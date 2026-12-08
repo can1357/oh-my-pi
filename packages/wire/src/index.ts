@@ -273,7 +273,7 @@ export interface AgentProgress {
 	/** Intent the model attached to the current call; undefined when that call carried none. */
 	currentToolIntent?: string;
 	currentToolStartMs?: number;
-	/** Programs the current call's shell run has started so far, from its trace (a `bash` call). */
+	/** Slowest finished and oldest running bash invocations, for the Work Tape's highlight. */
 	currentToolCommands?: TspTapeCommand[];
 	recentTools: {
 		tool: string;
@@ -284,7 +284,7 @@ export interface AgentProgress {
 		/** Lines an edit call added and removed, by its diff; absent for other calls and failed ones. */
 		added?: number;
 		removed?: number;
-		/** Programs the call's shell run ran, from its trace (a `bash` call). */
+		/** Long-running bash invocation selected from the finished call's trace. */
 		commands?: TspTapeCommand[];
 		endMs: number;
 	}[];

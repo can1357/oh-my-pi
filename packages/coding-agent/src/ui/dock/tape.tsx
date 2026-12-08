@@ -3,8 +3,8 @@
  * The Tape (`omp.tape`, native only): the fleet over time. One lane per tray
  * item in glance order, each holding spans of what the item did — its tool
  * calls, the asks it waited on, its result, a job's lifetime — with when they
- * began and ended; a shell call's or job's span holds the programs its run
- * started (`omp.tape.cmd`). Tern draws the axis, the cursor and the inspector; omp
+ * began and ended; a shell call or job may highlight one long-running command
+ * (`omp.tape.cmd`). Tern draws the axis, the cursor and the inspector; omp
  * only says what happened and when (the `TrayFeed` records it).
  *
  * Mounted in a full-size modal sheet (`omp.overlay.tape`). Its actions arrive
@@ -26,8 +26,8 @@ export interface TapeSpan {
 	readonly target: TspFleetTarget | undefined;
 	/** The tool the call ran (`read`, `bash`); undefined for a result or a job's life. */
 	readonly tool: string | undefined;
-	/** The programs a shell call or job ran, oldest first; undefined without a shell trace. */
-	readonly commands: readonly TspTapeCommand[] | undefined;
+	/** The single long-running invocation highlighted within this span, if any. */
+	readonly command: TspTapeCommand | undefined;
 }
 
 /** One fleet item over time. */
@@ -92,17 +92,15 @@ export function Tape(props: {
 								{...(span.target ? { target: span.target } : {})}
 								{...(span.tool ? { tool: span.tool } : {})}
 							>
-								{span.commands?.map((command, at) => (
+								{span.command && (
 									<row
-										key={String(at)}
 										role="omp.tape.cmd"
-										t0={command.t0}
-										{...(command.t1 !== undefined ? { t1: command.t1 } : {})}
-										state={command.state}
-										label={command.label}
-										{...(command.runs ? { runs: command.runs } : {})}
+										t0={span.command.t0}
+										{...(span.command.t1 !== undefined ? { t1: span.command.t1 } : {})}
+										state={span.command.state}
+										label={span.command.label}
 									/>
-								))}
+								)}
 							</row>
 						))}
 					</col>

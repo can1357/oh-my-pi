@@ -1453,7 +1453,7 @@ describe("fleet", () => {
 				label: "Read a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "read",
-				commands: undefined,
+				command: undefined,
 			},
 			{
 				t0: 16_000,
@@ -1462,7 +1462,7 @@ describe("fleet", () => {
 				label: "Edit a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "edit",
-				commands: undefined,
+				command: undefined,
 			},
 			{
 				t0: 24_000,
@@ -1471,7 +1471,7 @@ describe("fleet", () => {
 				label: "Bash rm -rf build",
 				target: undefined,
 				tool: "bash",
-				commands: undefined,
+				command: undefined,
 			},
 		]);
 		expect(open.lanes[1]!.spans).toEqual([
@@ -1482,7 +1482,7 @@ describe("fleet", () => {
 				label: "cargo build",
 				target: undefined,
 				tool: undefined,
-				commands: undefined,
+				command: undefined,
 			},
 		]);
 
@@ -1514,7 +1514,7 @@ describe("fleet", () => {
 				label: "Bash rm -rf build",
 				target: undefined,
 				tool: "bash",
-				commands: undefined,
+				command: undefined,
 			},
 			{
 				t0: 36_000,
@@ -1523,7 +1523,7 @@ describe("fleet", () => {
 				label: "Done: Cleaned the build",
 				target: undefined,
 				tool: undefined,
-				commands: undefined,
+				command: undefined,
 			},
 		]);
 
@@ -1532,24 +1532,15 @@ describe("fleet", () => {
 		expect(tray.model.tape.peek()).toBeUndefined();
 	});
 
-	it("breaks a shell call on the Tape into the programs it ran, live and once it ends, and names it by them", () => {
+	it("highlights one slow invocation as the Tape clock advances, keeping the shell call as its parent", () => {
 		const f = fixture();
 		let now = 10_000;
 		const { tray } = fleetHost(f, () => now);
 		f.refs.push(ref("Scout", "running", 1));
-		const args = "rg -n foo a; rg -n bar b; rg baz c | head -3; python3 sum.py";
-		const rg = (t0: number, runs?: number): TspTapeCommand => ({
-			t0,
-			t1: t0 + 100,
-			state: "ok",
-			name: "rg",
-			label: "rg -n foo a",
-			...(runs ? { runs } : {}),
-		});
+		const args = "cd src && ls && python3 sum.py";
 		const ran = [
-			rg(11_000),
-			rg(11_200, 2),
-			{ t0: 11_400, t1: 11_500, state: "ok", name: "head", label: "head -3" },
+			{ t0: 10_900, t1: 11_000, state: "ok", name: "cd", label: "cd src" },
+			{ t0: 11_000, t1: 11_500, state: "ok", name: "ls", label: "ls" },
 		] satisfies TspTapeCommand[];
 		const frame = (at: number, session: ObservableSession): TapeView => {
 			now = at;
@@ -1559,10 +1550,10 @@ describe("fleet", () => {
 		};
 		tray.act("fleet.tape", "on");
 
-		// Running: the programs it started so far, the last one open.
+		// Neither the short commands nor the still-young Python invocation get a row.
 		const python = { t0: 11_500, state: "run", name: "python3", label: "python3 sum.py" } satisfies TspTapeCommand;
 		const running = frame(
-			20_000,
+			16_499,
 			observed("Scout", "active", {
 				currentTool: "bash",
 				currentToolArgs: args,
@@ -1571,16 +1562,18 @@ describe("fleet", () => {
 				currentToolCommands: [...ran, python],
 			}),
 		);
-		expect(running.lanes[0]!.spans).toEqual([
+		expect(running.lanes[0]!.spans[0]).toMatchObject({ label: `Bash ${args}`, command: undefined });
+		now = 16_500;
+		tray.feed.refresh();
+		expect(tray.model.tape.peek()!.lanes[0]!.spans).toEqual([
 			{
 				t0: 10_900,
 				t1: undefined,
 				state: "run",
-				// Consecutive runs of one program are counted together.
-				label: "Bash rg ×3 · head · python3",
+				label: `Bash ${args}`,
 				target: undefined,
 				tool: "bash",
-				commands: [...ran, python],
+				command: python,
 			},
 		]);
 
@@ -1597,10 +1590,10 @@ describe("fleet", () => {
 				t0: 10_900,
 				t1: 19_100,
 				state: "err",
-				label: "Bash rg ×3 · head · python3",
+				label: `Bash ${args}`,
 				target: undefined,
 				tool: "bash",
-				commands: done,
+				command: done.at(-1),
 			},
 		]);
 	});
