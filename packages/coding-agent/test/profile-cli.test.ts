@@ -105,6 +105,41 @@ describe("global --profile flag", () => {
 		expect(getAgentDbPath()).toBe(path.join(agent, "agent.db"));
 	});
 
+	it.each([
+		["no profile given", {}],
+		["another profile inherited from the environment", { OMP_PROFILE: "home" }],
+	] as const)(
+		"resumes a session file in the profile that owns it with %s (#22120)",
+		async (_case, env) => {
+			using root = TempDir.createSync("omp-profile-cli-resume-");
+			const file = root.join("home", ".test-config", "profiles", "work", "agent", "sessions", "s.jsonl");
+			const [stdout, stderr, exit] = await runProbe(
+				["--resume", file, "--help"],
+				'"\\nPROFILE=" + process.env.OMP_PROFILE',
+				env,
+				root.path(),
+			);
+			expect(exit, stderr).toBe(0);
+			expect(stdout).toContain("PROFILE=work");
+			if ("OMP_PROFILE" in env) expect(stderr).toContain('Resuming in profile "work"');
+			else expect(stderr).not.toContain("Resuming in profile");
+		},
+		30_000,
+	);
+
+	it("refuses an explicit --profile other than the session file's owner", async () => {
+		using root = TempDir.createSync("omp-profile-cli-resume-conflict-");
+		const file = root.join("home", ".test-config", "profiles", "work", "agent", "sessions", "s.jsonl");
+		const [, stderr, exit] = await runProbe(
+			["--profile", "home", `--resume=${file}`, "--help"],
+			'""',
+			{},
+			root.path(),
+		);
+		expect(exit).toBe(1);
+		expect(stderr).toContain('belongs to profile "work"');
+	}, 30_000);
+
 	it("installs a shell alias and exits before command dispatch", async () => {
 		const installSpy = vi.spyOn(profileAliasCli, "installProfileAlias").mockResolvedValue({
 			shell: "bash",

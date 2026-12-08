@@ -50,6 +50,7 @@ import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } fr
 import {
 	blockUsageReports,
 	dedupeUsageReports,
+	isBlockDerivedReport,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
 	usageReportMetadataValue,
@@ -1096,9 +1097,11 @@ export class UsageService implements UsageApi {
 			const ownLocal = [...this.#runtimeUsageProviderOverrides.keys(), ...this.#configuredUsageProviders.keys()];
 			if (!reports || ownLocal.length === 0) return reports;
 
-			// The broker owns its reported providers; only extension and configured
-			// providers absent from its response need local credentials and a local probe.
-			const brokerProviders = new Set(reports.map(report => report.provider));
+			// The broker owns the providers it probed; extension and configured providers
+			// it only knows from retry-after blocks still get a local probe, whose report wins.
+			const brokerProviders = new Set(
+				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
+			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
 				if (options?.provider !== undefined && provider !== options.provider) continue;
@@ -1106,7 +1109,9 @@ export class UsageService implements UsageApi {
 			}
 			if (localProviders.size === 0) return reports;
 			const localReports = await this.#fetchLocalReports(options, localProviders);
-			return localReports?.length ? [...reports, ...localReports] : reports;
+			if (!localReports?.length) return reports;
+			const probed = new Set(localReports.map(report => report.provider));
+			return [...reports.filter(report => !probed.has(report.provider)), ...localReports];
 		}
 		return this.#fetchLocalReports(
 			options,
