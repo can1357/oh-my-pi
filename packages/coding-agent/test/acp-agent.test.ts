@@ -1389,6 +1389,17 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("replays stored plain-string user prompts without changing their text", async () => {
+		const text = " \tKeep this spacing.\r\nSecond line.\n\n";
+		const { harness } = await replay([userMessage(text), makeAssistantMessage("Stored reply.")]);
+		const chunks = updatesOf(harness, "user_message_chunk");
+
+		expect(chunks.map(update => update.content)).toEqual([{ type: "text", text }]);
+		expect(getChunkMessageId(chunks[0]!)).toBeDefined();
+		expect(chunkTexts(harness)).toEqual(["Stored reply."]);
+		expectAcpNotifications(harness.updates);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- ACP clients now show saved user prompts stored as plain text when loading a session.
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
