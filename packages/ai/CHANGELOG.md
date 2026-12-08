@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI turns recording $0 cost instead of the equivalent pay-as-you-go cost at the model's list prices ([#22222](https://github.com/can1357/oh-my-pi/issues/22222)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Added
