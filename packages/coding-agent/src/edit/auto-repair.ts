@@ -366,9 +366,10 @@ export async function attemptEditAutoRepair(options: {
 	// Repair against the bytes on disk, not the snapshot: a later operation in
 	// the same call or a format-on-write pass may have moved the file since the
 	// observation — and may even have restored the parse.
+	const file = Bun.file(snapshot.path);
 	let current: string;
 	try {
-		current = await Bun.file(snapshot.path).text();
+		current = await file.text();
 	} catch {
 		return undefined;
 	}
@@ -381,7 +382,11 @@ export async function attemptEditAutoRepair(options: {
 	const timeout = AbortSignal.timeout(REPAIR_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const complete = async (builtPrompt: string): Promise<string> => {
-		const journal = journalCompletion(session.sessionManager, { purpose: "edit-repair", role: "smol" });
+		const journal = journalCompletion(session.sessionManager, {
+			purpose: "edit-repair",
+			role: "smol",
+			usageOnly: true,
+		});
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
@@ -397,7 +402,7 @@ export async function attemptEditAutoRepair(options: {
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, builtPrompt);
+				journal?.(attempt);
 				return attempt;
 			},
 			{ signal, provider: model.provider },
@@ -419,8 +424,21 @@ export async function attemptEditAutoRepair(options: {
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);
 	if (!repair) return undefined;
+	// Re-check disk before writing: the repair model can take seconds, so a
+	// concurrent editor save or external tool may have modified or removed the
+	// file in the meantime.
+	let latest: string;
+	try {
+		latest = await file.text();
+	} catch {
+		return undefined;
+	}
+	if (latest !== current) {
+		logger.debug("Edit auto-repair skipped: file changed on disk during repair", { path: snapshot.path });
+		return undefined;
+	}
 
-	const written = await writethrough(snapshot.path, repair.content, options.signal, Bun.file(snapshot.path));
+	const written = await writethrough(snapshot.path, repair.content, options.signal, file);
 	session.recordFileChange?.({ path: snapshot.path, tool: "edit", before: current, after: written.finalContent });
 	logger.debug("Edit auto-repair applied", {
 		path: snapshot.path,
