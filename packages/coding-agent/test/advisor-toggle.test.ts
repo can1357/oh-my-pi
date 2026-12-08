@@ -863,7 +863,8 @@ describe("AgentSession advisor toggle", () => {
 	/** An in-memory session whose primary plays `responses`, with an advisor whose prompt fails on quota first. */
 	function quotaSession(responses: MockResponse[], overrides: Record<string, unknown> = {}) {
 		const mock = createMockModel({ responses });
-		const settings = Settings.isolated({ "compaction.enabled": false, ...overrides });
+		// These tests observe deferred notes; pin WIP delivery to defer so the aside default does not route them live.
+		const settings = Settings.isolated({ "compaction.enabled": false, "advisor.wipDelivery": "defer", ...overrides });
 		settings.setModelRole("advisor", advisorRole);
 		const live = newSession({ sessionManager: SessionManager.inMemory(), settings, streamFn: mock.stream });
 		expect(live.setAdvisorEnabled(true)).toBe(true);
@@ -984,7 +985,6 @@ describe("AgentSession advisor toggle", () => {
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"advisor.syncBacklog": "off",
-			"advisor.wipDelivery": "defer",
 		});
 		settings.setModelRole("advisor", replacementRole);
 		const live = newSession({

@@ -1131,15 +1131,18 @@ describe("advisor", () => {
 		});
 
 		it("holds in-progress updates the review gate passes on until the final review", async () => {
-			const promptInputs: Array<string | AgentMessage[]> = [];
-			const agent = makeAgent(promptInputs);
 			const gated: string[] = [];
-			const messages: AgentMessage[] = [{ role: "user", content: "routine step one", timestamp: 1 } as AgentMessage];
-			const runtime = new AdvisorRuntime(agent, {
-				snapshotMessages: () => messages,
-				gateReview: update => {
-					gated.push(update);
-					return Promise.resolve(false);
+			const {
+				runtime,
+				messages,
+				inputs: promptInputs,
+			} = advisorHarness({
+				messages: ["routine step one"],
+				host: {
+					gateReview: update => {
+						gated.push(update);
+						return Promise.resolve(false);
+					},
 				},
 			});
 
@@ -1161,14 +1164,15 @@ describe("advisor", () => {
 		});
 
 		it("does not let a late gate verdict review updates held after it", async () => {
-			const promptInputs: Array<string | AgentMessage[]> = [];
-			const agent = makeAgent(promptInputs);
 			const verdictA = Promise.withResolvers<boolean>();
 			const verdicts = [verdictA.promise, Promise.resolve(false)];
-			const messages: AgentMessage[] = [{ role: "user", content: "step A", timestamp: 1 } as AgentMessage];
-			const runtime = new AdvisorRuntime(agent, {
-				snapshotMessages: () => messages,
-				gateReview: () => verdicts.shift()!,
+			const {
+				runtime,
+				messages,
+				inputs: promptInputs,
+			} = advisorHarness({
+				messages: ["step A"],
+				host: { gateReview: () => verdicts.shift()! },
 			});
 
 			runtime.onTurnEnd(messages, { willContinue: true });
@@ -1189,12 +1193,13 @@ describe("advisor", () => {
 		});
 
 		it("reviews an in-progress update when the review gate fails", async () => {
-			const promptInputs: Array<string | AgentMessage[]> = [];
-			const agent = makeAgent(promptInputs);
-			const messages: AgentMessage[] = [{ role: "user", content: "risky step", timestamp: 1 } as AgentMessage];
-			const runtime = new AdvisorRuntime(agent, {
-				snapshotMessages: () => messages,
-				gateReview: () => Promise.reject(new Error("judge unavailable")),
+			const {
+				runtime,
+				messages,
+				inputs: promptInputs,
+			} = advisorHarness({
+				messages: ["risky step"],
+				host: { gateReview: () => Promise.reject(new Error("judge unavailable")) },
 			});
 
 			runtime.onTurnEnd(messages, { willContinue: true });
@@ -1205,16 +1210,20 @@ describe("advisor", () => {
 
 		/** Runtime whose gate always holds; `step(n)` ends an in-progress turn carrying "step n". */
 		function holdingGateRuntime(limits: { maxHolds: number; maxHoldMs: number }) {
-			const promptInputs: Array<string | AgentMessage[]> = [];
-			const messages: AgentMessage[] = [];
 			const judged: string[] = [];
-			const runtime = new AdvisorRuntime(makeAgent(promptInputs), {
-				snapshotMessages: () => messages,
-				gateReview: update => {
-					judged.push(update);
-					return Promise.resolve(false);
+			const {
+				runtime,
+				messages,
+				inputs: promptInputs,
+			} = advisorHarness({
+				messages: [],
+				host: {
+					gateReview: update => {
+						judged.push(update);
+						return Promise.resolve(false);
+					},
+					gateLimits: () => limits,
 				},
-				gateLimits: () => limits,
 			});
 			const step = (n: number): void => {
 				messages.push({ role: "user", content: `step ${n}`, timestamp: n } as AgentMessage);
