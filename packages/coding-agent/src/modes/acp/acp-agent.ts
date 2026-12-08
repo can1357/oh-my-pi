@@ -3117,12 +3117,11 @@ export class AcpAgent implements Agent {
 			message.role === "custom" ||
 			message.role === "hookMessage"
 		) {
-			return this.#wrapReplayContent(
-				sessionId,
-				this.#extractReplayContent(message.content, undefined),
-				"user_message_chunk",
-				crypto.randomUUID(),
-			);
+			const content: PromptRequest["prompt"] =
+				message.role === "user" && typeof message.content === "string" && message.content.length > 0
+					? [{ type: "text", text: message.content }]
+					: this.#extractReplayContent(message.content, undefined);
+			return this.#wrapReplayContent(sessionId, content, "user_message_chunk", crypto.randomUUID());
 		}
 		if (
 			message.role === "toolResult" &&
