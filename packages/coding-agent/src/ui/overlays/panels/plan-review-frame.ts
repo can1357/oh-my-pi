@@ -61,6 +61,15 @@ export interface PlanFrame {
 	readonly optionRows: ReadonlyMap<number, number>;
 	readonly tocRows: ReadonlyMap<number, number>;
 	readonly bodyRows: ReadonlySet<number>;
+	/** Clickable model-slider spans (`prev`, `next`, or segment index) on `row`. */
+	readonly sliderHits?: {
+		readonly row: number;
+		readonly spans: readonly {
+			readonly start: number;
+			readonly end: number;
+			readonly target: "prev" | "next" | number;
+		}[];
+	};
 	/** Clicks left of this column on a Contents row go to the Contents. */
 	readonly sidebarClickCols: number;
 }
@@ -239,29 +248,56 @@ function splitBodyWidth(width: number, sidebar: number): number {
 	return Math.max(0, width - sidebar - 7);
 }
 
-function sliderRows(model: PlanReviewModel, theme: Theme): string[] {
+function sliderLayout(
+	model: PlanReviewModel,
+	theme: Theme,
+	innerWidth: number,
+): {
+	rows: string[];
+	spans: { start: number; end: number; target: "prev" | "next" | number }[];
+} {
 	const slider = model.slider;
-	if (!slider) return [];
+	if (!slider) return { rows: [], spans: [] };
 	const index = model.sliderIndex;
 	let track = "";
+	const spans: { start: number; end: number; target: "prev" | "next" | number }[] = [];
+	const plainCaption = slider.caption ? `${slider.caption}  ` : "";
+	let col = 2 + visibleWidth(plainCaption);
+	spans.push({ start: col, end: col + 1, target: "prev" });
+	col += 3; // "◂  "
 	slider.segments.forEach((segment, i) => {
-		if (i > 0) track += i === index || i - 1 === index ? "  " : ` ${theme.fg("statusLineSep", "┆")} `;
+		if (i > 0) {
+			const gap = i === index || i - 1 === index ? 2 : 3;
+			track += i === index || i - 1 === index ? "  " : ` ${theme.fg("statusLineSep", "┆")} `;
+			col += gap;
+		}
 		const color = SEGMENT_COLORS[i % SEGMENT_COLORS.length]!;
 		if (i !== index) {
+			const w = visibleWidth(segment.label);
+			spans.push({ start: col, end: col + w, target: i });
+			col += w;
 			track += theme.fg(color, segment.label);
 			return;
 		}
+		const w = visibleWidth(`◀ ${segment.label} ▶`);
+		spans.push({ start: col, end: col + w, target: i });
+		col += w;
 		const probe = theme.fg(color, "\u0000");
 		const open = probe.slice(0, probe.indexOf("\u0000")).replace("\x1b[38;", "\x1b[48;");
 		track += `${theme.fg(color, "◀")}${open}${CHIP_TEXT}${theme.style("strong", ` ${segment.label} `)}\x1b[49m${theme.fg(color, "▶")}`;
 	});
+	col += 2; // "  "
+	spans.push({ start: col, end: col + 1, target: "next" });
+	const fullWidth = col + 1 - 2;
+	const maxEnd = fullWidth <= innerWidth ? 2 + innerWidth : 2 + Math.max(0, innerWidth - visibleWidth("…"));
+	const visibleSpans = innerWidth <= 0 ? [] : spans.filter(span => span.end <= maxEnd);
 	const left = theme.fg(index > 0 ? "accent" : "dim", "◂");
 	const right = theme.fg(index < slider.segments.length - 1 ? "accent" : "dim", "▸");
 	const caption = slider.caption ? `${theme.fg("dim", slider.caption)}  ` : "";
 	const rows = [`${caption}${left}  ${track}  ${right}`];
 	const detail = slider.segments[index]?.detail;
 	if (detail) rows.push(`  ${theme.fg("dim", "↳")} ${theme.fg("muted", detail)}`);
-	return rows;
+	return { rows, spans: visibleSpans };
 }
 
 function optionRows(model: PlanReviewModel, theme: Theme): string[] {
@@ -395,7 +431,8 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const bodyWidth = sidebarShown ? splitBodyWidth(width, sidebarWidth) : inner;
 
 	const committed = model.committed;
-	const slider = committed ? [] : sliderRows(model, theme);
+	const sliderData = committed ? { rows: [], spans: [] } : sliderLayout(model, theme, Math.max(0, width - 4));
+	const slider = sliderData.rows;
 	const options = committed
 		? [
 				theme.style(
@@ -448,7 +485,9 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 		rows.push(frame.split(pos < count ? tocEntry(model, pos, cursor, sidebarWidth, theme) : "", bodyLine(i)));
 	}
 	rows.push(frame.close);
-	for (const line of [...prompt, ...slider]) rows.push(frame.row(line));
+	for (const line of prompt) rows.push(frame.row(line));
+	const sliderRow = slider.length > 0 ? rows.length : -1;
+	for (const line of slider) rows.push(frame.row(line));
 	options.forEach((line, i) => {
 		if (!committed) optionRowsMap.set(rows.length, i);
 		rows.push(frame.row(line));
@@ -464,6 +503,9 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 		optionRows: optionRowsMap,
 		tocRows,
 		bodyRows,
+		...(sliderRow >= 0 && sliderData.spans.length > 0
+			? { sliderHits: { row: sliderRow, spans: sliderData.spans } }
+			: {}),
 		sidebarClickCols: sidebarShown ? sidebarWidth + 3 : 0,
 	};
 }

@@ -100,7 +100,12 @@ export function SelectCard(props: SelectCardProps): JSXNode {
 		return true;
 	};
 	return (
-		<card role={props.role ?? "omp.overlay"} head={sanitizeStatusText(props.title)} onKey={onKey}>
+		<card
+			role={props.role ?? "omp.overlay"}
+			head={sanitizeStatusText(props.title)}
+			term={{ onWheel: (delta: number) => step(delta, false) }}
+			onKey={onKey}
+		>
 			<spacer size="sm" />
 			<col role="omp.select">
 				<list

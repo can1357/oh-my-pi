@@ -24,7 +24,7 @@
 import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { KeyEvent } from "../../events";
 import type { UiNode } from "../../node";
-import { PICKER_HOVER, pickerNavIds, pickerPage, pickerTerm } from "../painters/picker";
+import { PICKER_HOVER, pickerItems, pickerNavIds, pickerPage, pickerTerm } from "../painters/picker";
 import { widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, nodeState, type WidgetContext } from "../widgets";
 
@@ -46,10 +46,15 @@ export function actionForKey(
 	return undefined;
 }
 
+function pickerActiveIds(props: TspPickerProps): string[] {
+	const enabled = pickerNavIds(props, { skipDisabled: true });
+	return enabled.length > 0 ? enabled : pickerNavIds(props);
+}
+
 /** The item id `delta` steps from the selection (`page` steps clamp; single steps wrap when allowed). */
 export function pickerStep(node: UiNode, delta: number, options?: { wrap?: boolean }): string | undefined {
 	const props = node.props() as TspPickerProps;
-	const ids = pickerNavIds(props);
+	const ids = pickerActiveIds(props);
 	if (ids.length === 0) return undefined;
 	const at = props.selected == null ? -1 : ids.indexOf(props.selected);
 	if (at < 0) return ids[delta < 0 ? ids.length - 1 : 0];
@@ -77,8 +82,8 @@ defineWidget("picker", {
 		if (widgetKeyMatches(key, "select.down")) return select(node, pickerStep(node, 1), cx);
 		if (widgetKeyMatches(key, "select.pageUp")) return select(node, pickerStep(node, -page), cx);
 		if (widgetKeyMatches(key, "select.pageDown")) return select(node, pickerStep(node, page), cx);
-		if (key.id === "home") return select(node, pickerNavIds(props)[0], cx);
-		if (key.id === "end") return select(node, pickerNavIds(props).at(-1), cx);
+		if (key.id === "home") return select(node, pickerActiveIds(props)[0], cx);
+		if (key.id === "end") return select(node, pickerActiveIds(props).at(-1), cx);
 		if (widgetKeyMatches(key, "select.confirm") && props.selected != null) {
 			cx.emit({ type: "activate", key: cx.keypath, item: props.selected });
 			return true;
@@ -92,8 +97,10 @@ defineWidget("picker", {
 	},
 	mouse(node, mouse, _at, cx, hit) {
 		if (mouse.action === "move") {
+			const props = node.props() as TspPickerProps;
 			const hover = nodeState<string | null>(node, PICKER_HOVER, () => null);
-			hover.set(hit.item ?? null);
+			const id = hit.item !== undefined && !pickerItems(props).get(hit.item)?.disabled ? hit.item : null;
+			hover.set(id);
 			return true;
 		}
 		if (mouse.button === "wheel-up" && mouse.action === "press")
@@ -102,10 +109,11 @@ defineWidget("picker", {
 			return select(node, pickerStep(node, 1, { wrap: false }), cx);
 		if (mouse.button === "left" && mouse.action === "press" && hit.item !== undefined) {
 			const props = node.props() as TspPickerProps;
+			if (pickerItems(props).get(hit.item)?.disabled) return true;
 			if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
 			else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
 			return true;
 		}
-		return false;
+		return true;
 	},
 });

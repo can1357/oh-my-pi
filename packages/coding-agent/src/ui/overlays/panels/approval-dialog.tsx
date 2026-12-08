@@ -168,6 +168,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const armed = () => now() - openedAt >= APPROVE_ARM_MS;
 	const choose = (id: string) => {
 		if (!ids.includes(id)) return;
+		resetCountdown();
 		if (id === "remember") remember.set(!untrack(remember));
 		else if (id === "deny") props.onDeny();
 		else if (!armed()) return;
@@ -188,6 +189,12 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		offset.set(
 			Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), details().length - DETAIL_ROWS)),
 		);
+	};
+	const scrollLines = (delta: number, maxOffset?: number) => {
+		resetCountdown();
+		const max = Math.max(0, maxOffset ?? details().length - DETAIL_ROWS);
+		const base = Math.max(0, Math.min(untrack(offset), max));
+		offset.set(Math.max(0, Math.min(base + delta, max)));
 	};
 	const toggle = () => {
 		if (!full) return;
@@ -228,6 +235,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				expandable: full !== undefined,
 				expanded: expanded(),
 				offset: offset(),
+				onWheel: scrollLines,
 			})}
 			onKey={key => {
 				if (key.kind === "release") return false;
@@ -310,6 +318,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				return true;
 			}}
 			onAction={act => {
+				resetCountdown();
 				if (act === "approve") {
 					if (armed()) props.onApprove({ kind: "once" });
 				} else if (act === "deny") props.onDeny();

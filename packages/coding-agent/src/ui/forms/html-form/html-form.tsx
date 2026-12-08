@@ -572,6 +572,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		skipNotice: props.skipNotice?.(),
 		remaining: remaining(),
 		terminalCursor: props.terminalCursor?.() ?? false,
+		onInteract: restart,
 	});
 	return (
 		<col

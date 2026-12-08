@@ -1,6 +1,7 @@
 /** The plan-save prompt: a `Save plan` box holding the path field and the keys. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspInputProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, propsOf, termOf } from "./common";
@@ -23,5 +24,16 @@ defineRolePainter("col", "omp.planSave", (node, cx): Block => {
 		"dim",
 		`${bindingGlyph("tui.input.submit", "enter", theme)} save · ${bindingGlyph("tui.select.cancel", "escape", theme)} cancel`,
 	);
-	return { rows: boxRows(theme, "Save plan", [`${prompt}${field}`, hints], cx.width) };
+	const rows = boxRows(theme, "Save plan", [`${prompt}${field}`, hints], cx.width);
+	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
+});
+
+defineRoleWidget("col", "omp.planSave", {
+	mouse(node, mouse, _at, cx) {
+		if (mouse.action === "press" && mouse.button === "left") {
+			const input = node.children().find(child => child.kind === "input");
+			cx.focus(input ?? node);
+		}
+		return true;
+	},
 });

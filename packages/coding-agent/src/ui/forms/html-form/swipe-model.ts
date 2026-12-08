@@ -206,6 +206,11 @@ export class SwipeDeckModel {
 		return true;
 	}
 
+	/** Give keyboard focus to the deck card (used by terminal pointer clicks). */
+	claimKeys(): void {
+		this.#callbacks.claimKeys?.();
+	}
+
 	/** A pointer action from node `key` (a key path): a button, or the top card thrown by the pointer. */
 	action(act: string, key: string): void {
 		this.#callbacks.claimKeys?.();
