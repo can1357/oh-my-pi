@@ -255,6 +255,18 @@ messages arrive in `message_end`, and opaque provider replay payloads are omitte
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+When `retry.*` settings allow it, a transient provider error retries the turn in
+both modes, even after the reply streamed some text. A turn is not replayed when
+it holds a tool call that may have run, a generated image, or a server tool. In
+JSON mode, when an attempt without tool calls ends with a `message_end` whose
+`stopReason` is `"error"` and `auto_retry_start` follows, the attempt was
+replayed: discard its streamed deltas. The retried reply starts with a new
+`message_start`, and `auto_retry_end` reports the outcome. A JSON-mode stream
+that stalls after text continues instead: no `auto_retry_start` follows, the
+failed attempt stays in context, and the next message picks up where its text
+stopped. After an attempt with tool calls, `auto_retry_start` can also precede a
+retry that keeps the failed turn, so it does not by itself mean the attempt was
+discarded.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

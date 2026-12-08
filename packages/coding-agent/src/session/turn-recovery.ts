@@ -311,6 +311,12 @@ export interface TurnRecoveryHost {
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
 	/** Whether streamed text has already been committed to the active output sink. */
 	textOutputCommitted(): boolean;
+	/**
+	 * Whether the active output sink lets its consumer discard a failed attempt's committed text (`--mode json`:
+	 * the attempt's `message_end` carries `stopReason: "error"` and `auto_retry_start` follows). Such text does not
+	 * block replaying a text-only turn, and a stalled stream still continues from it.
+	 */
+	textOutputDiscardable(): boolean;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -830,6 +836,9 @@ export class TurnRecovery {
 	 * is no executed side effect whose resumption policy it could change. So does a
 	 * Codex native-lane steer rejection: the server dropped the response over our
 	 * own `response.steer`, and the rejected steer drains as ordinary input next.
+	 * Discardable text (`--mode json`) continues too: the session checks this
+	 * before the replay {@link isRetryableError} would allow, so the streamed
+	 * prefix is kept and no retry budget is spent.
 	 */
 	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
 		const id = this.#classifyRetryMessage(message);
@@ -1922,9 +1931,10 @@ export class TurnRecovery {
 	 * routinely stall after long thinking with no visible output, and duplicated
 	 * thinking display is materially lower harm than duplicated final text.
 	 * Whitespace-only and buffered text are likewise safe since nothing meaningful
-	 * reached the user. Committed text, generated images, server tools, and retained
-	 * tool calls are NOT safe: each has already rendered or may have side effects,
-	 * so replaying the turn can duplicate user-visible output or work.
+	 * reached the user, and so is committed text whose consumer discards a failed
+	 * attempt (`--mode json`). Other committed text, generated images, server tools,
+	 * and retained tool calls are NOT safe: each has already rendered or may have
+	 * side effects, so replaying the turn can duplicate user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
 		return message.content.some(
@@ -1932,7 +1942,10 @@ export class TurnRecovery {
 				block.type === "toolCall" ||
 				block.type === "image" ||
 				block.type === "anthropicServerTool" ||
-				(block.type === "text" && this.#host.textOutputCommitted() && block.text.trim().length > 0),
+				(block.type === "text" &&
+					this.#host.textOutputCommitted() &&
+					!this.#host.textOutputDiscardable() &&
+					block.text.trim().length > 0),
 		);
 	}
 

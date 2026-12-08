@@ -121,6 +121,7 @@ let modelRegistry: ModelRegistry;
 interface HostOptions {
 	fallbackChains?: Record<string, string[]>;
 	textOutputCommitted?: boolean;
+	textOutputDiscardable?: boolean;
 	messages?: AgentMessage[];
 	lastModelChangeRole?: string;
 	modelRoles?: Record<string, string>;
@@ -155,6 +156,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
+		textOutputDiscardable: () => options.textOutputDiscardable === true,
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -307,6 +309,16 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		["uncommitted text beside a tool call", [TEXT, call()], false, false],
 	])("retry and hard fallback with a chain: %s → %p", (_label, content, committed, expected) => {
 		const recovery = rec({ fallbackChains: CHAIN, textOutputCommitted: committed });
+		const message = msg(content);
+		expect(recovery.isRetryableError(message)).toBe(expected);
+		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
+	});
+
+	it.each<[string, Block[], boolean]>([
+		["discardable committed text", [TEXT], true],
+		["discardable text beside a tool call", [TEXT, call()], false],
+	])("retry and hard fallback with a chain: %s → %p", (_label, content, expected) => {
+		const recovery = rec({ fallbackChains: CHAIN, textOutputDiscardable: true });
 		const message = msg(content);
 		expect(recovery.isRetryableError(message)).toBe(expected);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);

@@ -472,6 +472,13 @@ async function runPrintModeCore(
 	 * turn-scheduling commands (`/retry`): readiness binding, the strict
 	 * gate, the working indicator, and the uncommitted text output. Returns
 	 * whether the turn may run.
+	 *
+	 * Text mode prints nothing until the run settles, so its streamed text is
+	 * uncommitted. JSON mode streams it live but lets the consumer discard a
+	 * failed attempt: its `message_end` carries `stopReason: "error"`, and an
+	 * `auto_retry_start` follows when the turn is replayed. So a transient
+	 * provider error after partial text retries instead of ending the run,
+	 * while a stalled stream still continues from the streamed text.
 	 */
 	const prepareAgentTurn = async (): Promise<boolean> => {
 		await ensureReadiness();
@@ -481,6 +488,7 @@ async function runPrintModeCore(
 		}
 		writeTextWorkingIndicator();
 		if (mode === "text") session.setTextOutputCommitted(false);
+		else session.setTextOutputCommitted(true, { discardable: true });
 		return true;
 	};
 	// Read only once a prompt parses as `/skill:<name>`.
