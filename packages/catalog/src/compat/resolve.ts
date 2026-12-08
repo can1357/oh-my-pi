@@ -1511,6 +1511,11 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = { ...chat, ...pickResponsesOnly(responses) };
 	} else if (specUsesApi(spec, "openai-completions")) {
 		compat = resolveOpenAICompletionsPolicy(spec, facts, axes);
+	} else if (specUsesApi(spec, "openai-images")) {
+		// Image rows are OpenAI-compatible endpoints. They only read
+		// `compat.extraBody` (body passthrough), but resolving the shared policy keeps
+		// one compat shape for every OpenAI-compatible API.
+		compat = resolveOpenAICompletionsPolicy(spec as unknown as ModelSpec<"openai-completions">, facts, axes);
 	} else if (
 		specUsesApi(spec, "openai-responses") ||
 		specUsesApi(spec, "azure-openai-responses") ||
