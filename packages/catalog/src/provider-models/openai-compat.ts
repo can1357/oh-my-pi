@@ -3614,7 +3614,10 @@ export function qianwenAiModelManagerOptions(config?: ProviderConfig): ModelMana
 		config,
 		requireApiKey: true,
 		// The platform's `/models` rows carry no capabilities; the seeds hold the
-		// published Qwen4 limits, prices and video input, so they win over a bare id.
+		// published Qwen4 limits, prices and video input, so they win over a bare
+		// id. Discovery is not authoritative here either: `/models` omits models
+		// the platform serves (`qwen4-35b-a3b` answers while absent from the
+		// roster), so pruning the merge to the endpoint would hide them.
 		staticModels,
 		filterModel: (_entry, model) => !isExcludedModel("qianwenai", model.id),
 		mapModel: (entry, defaults, reference) => {
@@ -3630,7 +3633,6 @@ export function qianwenAiModelManagerOptions(config?: ProviderConfig): ModelMana
 			}
 			return mapWithBundledReference(entry, defaults, reference);
 		},
-		dynamicModelsAuthoritative: true,
 	});
 }
 

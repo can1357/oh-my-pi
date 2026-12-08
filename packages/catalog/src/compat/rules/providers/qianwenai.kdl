@@ -4,12 +4,13 @@
 provider "qianwenai" {
 	default-model "qwen4-max"
 	env "QIANWENAI_API_KEY"
-	dynamic-models-authoritative #true
 	discovery label="千问AI平台"
 
 	// 千问AI平台 CNY list prices converted to USD at the 0.1494 USD/CNY rate
-	// used by providers/minimax-cn.kdl. A successful `/models` response is
-	// authoritative and outranks these rows.
+	// used by providers/minimax-cn.kdl. `/models` is not authoritative — it
+	// omits models the platform serves (`qwen4-35b-a3b` answers while absent
+	// from the roster) — so these rows stay merged, and a same-id discovery
+	// row takes its capabilities from the seed.
 	seed api="openai-completions" base-url="https://maas.qianwenaiapi.com/compatible-mode/v1" bundle="fallback" precedence="seed" {
 		model "qwen4-max" name="Qwen4 Max" {
 			reasoning #true
