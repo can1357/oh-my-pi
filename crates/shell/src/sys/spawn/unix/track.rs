@@ -241,10 +241,14 @@ static HELPER: LazyLock<Option<Helper>> = LazyLock::new(|| {
 
 /// The host refused to exec the helper (an LSM or a `/proc` without the
 /// memfd); later tracked spawns fork at once instead of trying again.
-pub(super) static REFUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
+	/// [`REFUSED`] per thread in tests: a test's refusal never moves the
+	/// spawns of the tests running beside it onto the fork path.
+	pub(super) static REFUSED: AtomicBool = const { AtomicBool::new(false) };
 	/// Spawns on this thread find no helper, as where it cannot be built.
 	pub(super) static UNAVAILABLE: Cell<bool> = const { Cell::new(false) };
 	/// Helper launches on this thread exec `/dev/null` in its place, which
@@ -254,13 +258,25 @@ thread_local! {
 	pub(super) static REFUSALS: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Calls `f` with [`REFUSED`].
+#[cfg(not(test))]
+fn with_refused<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
+	f(&REFUSED)
+}
+
+/// Calls `f` with this thread's [`REFUSED`].
+#[cfg(test)]
+fn with_refused<T>(f: impl FnOnce(&AtomicBool) -> T) -> T {
+	REFUSED.with(f)
+}
+
 /// The helper, unless this process has none or the host refused it.
 fn helper() -> Option<&'static Helper> {
 	#[cfg(test)]
 	if UNAVAILABLE.get() {
 		return None;
 	}
-	if REFUSED.load(Ordering::Relaxed) {
+	if with_refused(|refused| refused.load(Ordering::Relaxed)) {
 		return None;
 	}
 	HELPER.as_ref()
@@ -349,7 +365,7 @@ impl Track {
 						error.raw_os_error(),
 						Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOEXEC)
 					) {
-					REFUSED.store(true, Ordering::Relaxed);
+					with_refused(|refused| refused.store(true, Ordering::Relaxed));
 				}
 				return spawned;
 			},

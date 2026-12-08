@@ -1219,13 +1219,13 @@ mod tests {
 	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
 	#[test]
 	fn a_refused_helper_forks_tracked_and_is_not_tried_again() {
-		/// Ends the refusal however the test ends: `REFUSED` holds for every
-		/// test of the process.
+		/// Ends the refusal however the test ends: `REFUSED` holds for the
+		/// rest of this thread.
 		struct Unrefuse;
 		impl Drop for Unrefuse {
 			fn drop(&mut self) {
 				track::REFUSING.set(false);
-				track::REFUSED.store(false, Ordering::Relaxed);
+				track::REFUSED.with(|refused| refused.store(false, Ordering::Relaxed));
 			}
 		}
 		let Some(tracked) = Tracked::new(&[]) else {
@@ -1236,7 +1236,7 @@ mod tests {
 		let first = tracked.run(Via::Spawner, "/bin/sh", &["-c", "echo one > one.txt"]);
 		let second = tracked.run(Via::Spawner, "/bin/sh", &["-c", "echo two > two.txt"]);
 		let refusals = track::REFUSALS.get();
-		let remembered = track::REFUSED.load(Ordering::Relaxed);
+		let remembered = track::REFUSED.with(|refused| refused.load(Ordering::Relaxed));
 		drop(unrefuse);
 		assert_eq!((first, second), (ExitStatus::Exited(0), ExitStatus::Exited(0)));
 		assert_eq!(refusals, 1, "the second spawn tried the helper again");
