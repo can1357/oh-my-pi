@@ -1289,6 +1289,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#runningJobCalls = new Set<string>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
+	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
@@ -2869,7 +2870,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
 			sessionId: () => this.sessionId,
-			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
@@ -3513,6 +3514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			onSpeculationChange: () => this.#emitSpeculationChange(),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
@@ -4705,6 +4707,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener(state);
 			} catch (error) {
 				logger.warn("AgentSession run-state listener threw", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	#emitSpeculationChange(): void {
+		for (const listener of this.#speculationListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("AgentSession speculation listener threw", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -7076,6 +7090,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return () => this.#runStateListeners.delete(listener);
 	}
 
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationListeners.add(listener);
+		return () => this.#speculationListeners.delete(listener);
+	}
+
 	/**
 	 * Epoch ms the current run started, stable across its loops and pauses and
 	 * across UI focus switches; undefined while no run is active.
@@ -7926,7 +7945,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
-		this.abortRetry();
+		this.#recovery.abortRetry();
 		this.abortCompaction();
 		// A process ending under a turn still in flight cuts it off instead of
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
@@ -8137,6 +8156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionId = this.sessionId;
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
+		this.#maintenance.cancelSpeculation();
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
@@ -8192,6 +8212,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
@@ -13914,7 +13935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -13946,8 +13967,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			await this.#cancelPostPromptTasks();
+			await this.#recovery.finishAbortedRetry();
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
 			// finishes, or the replacement turn's events are neither forwarded nor persisted.
@@ -14040,6 +14062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -15241,14 +15264,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Auto-Retry
 	// =========================================================================
 
-	/** Cancel an in-progress retry. */
+	/**
+	 * Cancel an in-progress retry. With the retried request already in flight, the
+	 * retry is that turn: stop it too, so one cancel ends both.
+	 */
 	abortRetry(): void {
+		const retriedRequestInFlight = this.isRetryRequestInFlight;
 		this.#recovery.abortRetry();
+		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
 	}
 
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
+	}
+
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	get isRetryRequestInFlight(): boolean {
+		return this.#recovery.isRetrying && this.agent.state.isStreaming;
 	}
 
 	/** Whether auto-retry is enabled. */
@@ -16093,6 +16126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16464,6 +16498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16614,6 +16649,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16920,6 +16956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#maintenance.cancelSpeculation();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

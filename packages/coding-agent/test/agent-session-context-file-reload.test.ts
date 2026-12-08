@@ -74,6 +74,21 @@ describe("AgentSession context-file reload on session reset", () => {
 			return reset;
 		});
 	});
+
+	// A repository lookup that never settles is a cwd beside a dead network mount. Costs one
+	// startup deadline (5 s): the deadline is a constant inside createAgentSession.
+	it("starts without a repo context when the repository lookup never settles, and newSession() does not retry it", async () => {
+		const lookup = vi
+			.spyOn(repoContext, "resolveActiveRepoContext")
+			.mockImplementation(() => new Promise<never>(() => {}));
+		await using kit = new LeanSessionKit("@pi-dead-mount-", { keys: ["openai"] });
+		const session = await kit.start({ contextFiles: undefined });
+		expect(lookup).toHaveBeenCalledTimes(1);
+		const started = performance.now();
+		expect(await session.newSession()).toBe(true);
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(lookup).toHaveBeenCalledTimes(1);
+	}, 20_000);
 });
 
 describe("workspace tree in the system prompt", () => {

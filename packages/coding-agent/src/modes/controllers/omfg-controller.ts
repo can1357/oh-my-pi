@@ -239,6 +239,8 @@ export class OmfgController {
 				const amendment = await this.ctx.showHookInput(
 					"Amend TTSR rule",
 					"e.g. Make it specific to Ruby string eval in tool:write(*.rb)",
+					undefined,
+					{ kind: "user" },
 				);
 				if (!this.#isActiveRequest(request)) return { kind: "aborted" };
 				const feedback = amendment?.trim();

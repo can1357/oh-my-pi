@@ -292,6 +292,7 @@ export interface SessionViewState {
 	contextUsageRevision: number;
 	contextUsage: ContextUsage | undefined;
 	isRetrying: boolean;
+	isRetryRequestInFlight: boolean;
 	retryAttempt: number;
 	isTtsrAbortPending: boolean;
 	hasInterruptibleInput: boolean;

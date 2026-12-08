@@ -49,6 +49,7 @@ interface EvalRenderContext {
 	readonly expanded?: boolean;
 	readonly previewLines?: number;
 	readonly timeout?: number;
+	readonly frozen?: boolean;
 }
 
 /** One cell as the terminal draws it. */
@@ -256,12 +257,12 @@ function outputNodes(output: string, views: readonly EvalViewEntry[] | undefined
 	});
 }
 
-function cellState(status: EvalCellResult["status"], cancelled: boolean): RunState | undefined {
+function cellState(status: EvalCellResult["status"], frozen: boolean, cancelled: boolean): RunState | undefined {
 	switch (status) {
 		case "pending":
 			return undefined;
 		case "running":
-			return cancelled ? "cancelled" : "running";
+			return cancelled ? "cancelled" : frozen ? "done" : "running";
 		case "complete":
 			return "done";
 		case "error":
@@ -312,9 +313,10 @@ function evalHead(
 	languages: readonly EvalLanguage[],
 	count: number,
 	details?: EvalToolDetails,
+	frozen?: boolean,
 ): ToolHead {
 	const badges: { text: string; title?: string }[] = [...new Set(languages)].map(language => ({ text: language }));
-	if (details?.async?.state === "running")
+	if (!frozen && details?.async?.state === "running")
 		badges.push({
 			text: "background",
 			title: `Backgrounded as job ${details.async.jobId}`,
@@ -356,6 +358,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const details = result.details;
 	const context = state.renderContext as EvalRenderContext | undefined;
 	const cancelled = state.cancelled === true;
+	const frozen = cancelled || context?.frozen === true;
 	const expanded = context?.expanded ?? state.expanded;
 	const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
 	const callFacts = {
@@ -367,13 +370,13 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		previewLines,
 		...(typeof context?.timeout === "number" ? { timeout: context.timeout } : {}),
 		...(details?.notice ? { notice: details.notice } : {}),
-		...(details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
+		...(!frozen && details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
 		...(details?.meta ? { meta: details.meta } : {}),
 	};
 	const cellResults = details?.cells;
 	if (cellResults && cellResults.length > 0) {
 		const languages = cellResults.map(cell => cell.language ?? details?.language ?? "python");
-		const states = cellResults.map(cell => cellState(cell.status, cancelled));
+		const states = cellResults.map(cell => cellState(cell.status, frozen, cancelled));
 		const factsIndex = states.findLastIndex(value => value !== undefined);
 		let earlierMs = 0;
 		const boxes = cellResults.map((cell, i) => {
@@ -412,12 +415,17 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		});
 		const cells: EvalTermCell[] = cellResults.map((cell, i) => {
 			const events = cell.statusEvents ?? [];
-			const agents = events.filter(event => event.op === "agent");
+			const agents = events
+				.filter(event => event.op === "agent")
+				.map(event =>
+					frozen && event.status === "running" ? { ...event, status: cancelled ? "aborted" : "completed" } : event,
+				);
+			const status = cell.status === "running" && frozen ? (cancelled ? "pending" : "complete") : cell.status;
 			return {
 				language: languages[i]!,
 				code: formatEvalCodeForDisplay(cell.code, languages[i]!),
 				...(cell.title !== undefined ? { title: cell.title } : {}),
-				status: cell.status,
+				status,
 				...(cell.durationMs !== undefined ? { durationMs: cell.durationMs } : {}),
 				output: cell.output,
 				...(cell.views ? { views: cell.views } : {}),
@@ -427,7 +435,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 			};
 		});
 		return {
-			head: evalHead(cellResults[0]!.title, languages, cellResults.length, details),
+			head: evalHead(cellResults[0]!.title, languages, cellResults.length, details, frozen),
 			body: boxes,
 			preview: "children",
 			term: {
@@ -464,6 +472,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 			calls.length > 0 ? calls.map(cell => cell.language) : languages,
 			calls.length,
 			details,
+			frozen,
 		),
 		body: runs.map((run, i) => <CellBox cell={run} index={i} total={runs.length} />),
 		preview: "children",
