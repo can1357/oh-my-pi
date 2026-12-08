@@ -142,11 +142,12 @@ describe("SelectorController tree branch summaries", () => {
 		harness.press(key);
 		await harness.navigation;
 		if (prompts) {
-			expect(harness.showHookSelector).toHaveBeenCalledWith("Summarize branch?", [
-				"No summary",
-				"Summarize",
-				"Summarize with custom prompt",
-			]);
+			expect(harness.showHookSelector).toHaveBeenCalledWith(
+				"Summarize branch?",
+				["No summary", "Summarize", "Summarize with custom prompt"],
+				undefined,
+				{ kind: "user" },
+			);
 		} else {
 			expect(harness.showHookSelector).not.toHaveBeenCalled();
 		}

@@ -5,6 +5,7 @@
 ### Added
 
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
+- ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
 
 ### Changed
 
@@ -14,9 +15,20 @@
 - The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
+- `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 
 ### Fixed
 
+- Fixed the terminal title's run indicator, OSC 7501 status and OSC 9;4 progress (Tern's busy dot) following the viewed session instead of the program: the main session's runs and auto-compaction now report while a subagent is focused, a subagent counts only for a run of its own you watch, and progress no longer sticks on after the main session finishes or you leave a running subagent
+- Fixed Cursor native edit writes failing when targeting internal URLs such as `local://` ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
+- ACP `session/cancel` now emits terminal `failed` `tool_call_update` notifications for open tool calls so client tool cards settle instead of spinning ([#22194](https://github.com/can1357/oh-my-pi/pull/22194) by [@asuffield](https://github.com/asuffield)).
+- Fixed settled speculative compaction indicators and unfocused subagent `time_spent` meters remaining active after work stopped ([#22204](https://github.com/can1357/oh-my-pi/pull/22204) by [@asuffield](https://github.com/asuffield)).
+- Fixed MCP connection status banners, `/mcp` inline connecting spinners, and add-server wizard health-check timers getting stuck when connections abort, fail during tool refresh, or are cancelled ([#22202](https://github.com/can1357/oh-my-pi/pull/22202) by [@asuffield](https://github.com/asuffield)).
+- Fixed stuck progress indicators in model downloads on worker disconnect, `/cleanse` on completion or error, and the login dialog when awaiting input or showing an error ([#22201](https://github.com/can1357/oh-my-pi/pull/22201) by [@asuffield](https://github.com/asuffield)).
+- Stopped spinners, shimmer effects, and live elapsed clocks on cancelled tool-call cards and historical or evicted background job replays ([#22206](https://github.com/can1357/oh-my-pi/pull/22206) by [@asuffield](https://github.com/asuffield)).
+- Cancelling an automatic retry (Esc on the retry indicator, RPC `abort_retry`) now always stops it: a cancel that arrives as the retry is announced, once its wait is over, or while the retried request is in flight no longer lets another attempt start, and the retry indicator always clears. One Esc also stops a retried request already in flight instead of needing a second press, asking first when `input.confirmInterrupt` is on.
+- Writing a plan and running `propose` in the same message reviews the plan just written instead of an older one; a `read`, `bash` or other command after a `local://` write in the same message now waits for it ([#22180](https://github.com/can1357/oh-my-pi/issues/22180))
+- Menus and prompts you open yourself (the large-paste and secret-paste menus, `/cleanse`, `/local`, `/goal`, `/modelpreset`, `/secrets`, the `/tree` summary choice) no longer mark the session as waiting on you in the terminal title or the terminal's program status, so terminals and desktop pets stop alerting when you paste
 - Resuming a session file stored under a named profile (`--resume ~/.omp/profiles/<name>/…`) now opens it in that profile; a conflicting `--profile` is refused ([#22120](https://github.com/can1357/oh-my-pi/issues/22120))
 - A custom `SYSTEM.md` is separated from the sections omp appends (skills, rules, secret placeholders) by a blank line instead of running into them ([#22208](https://github.com/can1357/oh-my-pi/issues/22208))
 - A tool command's approval prompt no longer lets its `bash` timeout run out while you decide, and a prompt left by a cancelled or finished run closes instead of running the tool when answered later ([#22214](https://github.com/can1357/oh-my-pi/issues/22214))
@@ -32,6 +44,7 @@
 - A session transcript deleted from outside omp while the session is open (for example with `rm`) is now recreated in full on the next save, instead of later turns going to the deleted file and being lost when omp exits ([#22160](https://github.com/can1357/oh-my-pi/pull/22160) by [@itsvedantkumar](https://github.com/itsvedantkumar))
 - Starting or resuming a session no longer hangs at `resolveActiveRepoContext` when the working directory contains a dead network mount (for example a stale ovnfs checkout in `/tmp`); the repository lookup now gives up after 5 seconds ([#22147](https://github.com/can1357/oh-my-pi/pull/22147) by [@yigithanyigit](https://github.com/yigithanyigit)).
 - Redis session storage whose key prefix contains `*`, `?`, `[`, `]` or `\` (such as `project[qa]:`) now keeps listing its own sessions after a refresh or restart, and no longer lists sessions stored under a similar prefix ([#22263](https://github.com/can1357/oh-my-pi/pull/22263) by [@sjawhar](https://github.com/sjawhar)).
+- `omp size-bench` no longer underestimates models that reason even with reasoning disabled: they get room to finish their answer, and replies cut off before answering are reported as unscored instead of counting as refusals or wrong guesses.
 
 ## [19.4.9] - 2026-12-08
 

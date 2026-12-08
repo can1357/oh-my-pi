@@ -87,7 +87,7 @@ import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { BlockedKind } from "../utils/run-status";
+import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
@@ -1235,13 +1235,14 @@ export interface InteractiveModeContext {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { kind?: BlockedKind },
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookSelector(): void;
 	showHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
@@ -1249,7 +1250,7 @@ export interface InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined>;
 	hideHookEditor(): void;
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void;

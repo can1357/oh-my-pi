@@ -109,7 +109,12 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			this.renderResult = (result: any, options: any, theme: Theme, args?: any) =>
 				registeredTool.definition.renderResult!(
 					result,
-					{ expanded: options.expanded, isPartial: options.isPartial, spinnerFrame: options.spinnerFrame },
+					{
+						expanded: options.expanded,
+						isPartial: options.isPartial,
+						spinnerFrame: options.spinnerFrame,
+						cancelled: options.cancelled,
+					},
 					extensionTheme(theme),
 					args,
 				);

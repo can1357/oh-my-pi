@@ -194,7 +194,7 @@ import { resumeCommand } from "../utils/resume-command";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
 import type { TokenRateReading } from "../utils/token-rate";
 import {
-	type BlockedKind,
+	type DialogKind,
 	disposeProgramStatus,
 	holdBlockedStatus,
 	initProgramStatus,
@@ -2274,6 +2274,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				error: event.error,
 				sourcePath: event.sourcePath,
 			});
+		} else if (event.type === "disconnected") {
+			status.delete(event.serverName);
 		} else {
 			status.set(event.serverName, event.type === "connected" ? "connected" : "pending");
 		}
@@ -2286,7 +2288,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			failedServers: entries.flatMap(([, value]) => (typeof value === "object" ? [value] : [])),
 		});
 		// A toast per change is noise on Tern, so it stays in the transcript; keyed to update in place.
-		if (message) this.showStatus(message, { toast: false, key: "mcp-status" });
+		if (message) {
+			this.showStatus(message, { toast: false, key: "mcp-status" });
+		} else if (this.#uiHelpers.clearKeyedStatus("mcp-status") === "retired") {
+			this.showStatus("MCP connections cancelled.", { toast: false, key: "mcp-status" });
+		}
 	}
 
 	playWelcomeIntro(): void {
@@ -5594,7 +5600,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #promptGoalObjective(): Promise<string | undefined> {
-		return (await this.showHookEditor("Goal objective", undefined, undefined, { promptStyle: true }))?.trim();
+		return (
+			await this.showHookEditor("Goal objective", undefined, undefined, { promptStyle: true, kind: "user" })
+		)?.trim();
 	}
 
 	async handleGoalModeCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
@@ -5712,7 +5720,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			state === "active"
 				? ["Show details", "Adjust budget…", "Pause", "Drop"]
 				: ["Resume", "Show details", "Adjust budget…", "Drop"];
-		const choice = await this.showHookSelector(title, items);
+		const choice = await this.showHookSelector(title, items, undefined, { kind: "user" });
 		if (choice && Object.hasOwn(menu, choice)) await this.#goalActions[menu[choice as keyof typeof menu]]();
 	}
 
@@ -5743,6 +5751,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const input = (
 			await this.showHookEditor("Goal budget (number, `off`, or empty to cancel)", prefill, undefined, {
 				promptStyle: true,
+				kind: "user",
 			})
 		)?.trim();
 		if (input) await this.#handleGoalBudgetCommand(input);
@@ -7892,7 +7901,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
 	): Promise<string | undefined> {
 		return this.#extensionUiController.showHookSelector(title, options, dialogOptions, extra);
 	}
@@ -7905,8 +7914,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#extensionUiController.showHookInput(title, placeholder, dialogOptions);
+		return this.#extensionUiController.showHookInput(title, placeholder, dialogOptions, extra);
 	}
 
 	invalidateSecretsAutocomplete(): void {
@@ -7921,9 +7931,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#extensionUiController.showHookEditor(title, prefill, dialogOptions, editorOptions);
+		return this.#extensionUiController.showHookEditor(title, prefill, dialogOptions, extra);
 	}
 
 	hideHookEditor(): void {

@@ -762,7 +762,7 @@ export function progressRows(
 	const frozen = live && cx.frozen;
 	const description = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: Seg[] = [];
-	if (progress.retryState && running) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
+	if (progress.retryState && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
 	else if (progress.retryFailure && (status === "failed" || status === "aborted"))
 		statusBadge = [seg(" "), seg(bracket(cx, "rate-limited"), "error")];
 	else if (status === "failed" || status === "aborted") statusBadge = [seg(" "), seg(bracket(cx, status), "error")];
@@ -801,6 +801,7 @@ export function progressRows(
 	lines.push(...routeLine(progress.resolvedModelRoute, cp, maxWidth));
 	lines.push(...taskSection(progress.assignment ?? progress.task, cp, cx.expanded));
 	const hook = seg(cx.glyph("tree.hook"));
+	// A frozen card keeps its agent's last activity; only the ticking elapsed clock stops.
 	if (running) {
 		if (progress.stage)
 			lines.push(truncLine([...cp, seg(replaceTabs(sanitizeText(progress.stage)), "muted")], maxWidth, ""));
@@ -812,7 +813,7 @@ export function progressRows(
 				progress.currentToolArgsKey,
 			);
 			if (detail) line.push(seg(": "), seg(previewLine(sanitizeText(detail), 40), "dim"));
-			if (progress.currentToolStartMs) {
+			if (progress.currentToolStartMs && !frozen) {
 				const elapsed = cx.nowMs - progress.currentToolStartMs;
 				if (elapsed > 5000) line.push(seg(cx.glyph("sep.dot")), seg(formatDuration(elapsed), "warning"));
 			}
@@ -825,7 +826,7 @@ export function progressRows(
 			lines.push(line);
 		}
 	}
-	if (progress.retryState && running) {
+	if (progress.retryState && running && !frozen) {
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";

@@ -353,14 +353,12 @@ export class EventController {
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
-	// Set when `auto_retry_start` fires and cleared by `auto_retry_end` (both
-	// outcomes) — true for exactly the window a retry is outstanding. Gates
-	// `sendErrorNotification`: the wire-level `agent_end` for a retryable
-	// failure is coalesced with every other attempt in the same saga while the
-	// prompt is in flight (see `AgentSession#emitSessionEvent`), so the single
-	// `agent_end` that survives to reach this controller can be either a
-	// mid-retry blip or the final settle — only the retry lifecycle events
-	// (never deferred) can tell them apart.
+	// Set when the viewed session's `auto_retry_start` fires and cleared by its
+	// `auto_retry_end` (both outcomes): true for exactly the window a retry is
+	// outstanding. Gates `sendErrorNotification` and the settled status of an
+	// `agent_end` handled in that window: the failure it carries is about to be
+	// started over, and only the retry lifecycle events tell that apart from the
+	// final settle.
 	#retryPending = false;
 	/** Next-message prediction offered as composer ghost text after a completed turn. */
 	readonly composerPrediction: ComposerPredictionController;
@@ -398,12 +396,26 @@ export class EventController {
 	#handlers: AgentSessionEventHandlers;
 	#terminalProgressActive = false;
 	/**
-	 * Whether the running auto-compaction turned terminal progress on itself.
-	 * Only then does its end turn progress off: a compaction inside a live turn
-	 * leaves the turn's progress for that turn's `agent_end`, so Tern (which
-	 * reads progress as busy state) never sees the agent stop mid-run.
+	 * The main session's run is open, from its `agent_start` until its end settles
+	 * ({@link #settleMainRun}). Tracked by the main-session subscription whatever
+	 * session the view shows.
 	 */
-	#compactionOwnsProgress = false;
+	#mainRunning = false;
+	/** The main session runs an auto-compaction. */
+	#mainCompacting = false;
+	/**
+	 * A focused session other than main has an open run, as its view events report
+	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
+	 */
+	#viewRunning = false;
+	/** A focused session other than main runs an auto-compaction. False while main is viewed. */
+	#viewCompacting = false;
+	/** Counts main's `agent_start`s: a settle queued for an older run is superseded by a newer one. */
+	#mainRunGeneration = 0;
+	/** Counts main's `agent_end`s: a run closed without one was abandoned by a transition or dispose. */
+	#mainRunEnds = 0;
+	/** Main's settled status held back while a focused subagent's run is shown; published when that view leaves. */
+	#heldMainStatus: RunFlowStatus | undefined;
 	/**
 	 * The working row names what a paused run awaits instead of the last intent,
 	 * until the next loop starts or the run ends.
@@ -415,6 +427,12 @@ export class EventController {
 	 * last loop's normal yield.
 	 */
 	#stoppedWaiting = false;
+	/** Ends the main session's run subscriptions ({@link #trackMainRun}). */
+	#unwatchMainRun: (() => void) | undefined;
+	/** {@link #retryPending} for the main session's run, whatever session the view shows. */
+	#mainRetryPending = false;
+	/** {@link #stoppedWaiting} for the main session's run status, consumed by its `agent_end`. */
+	#mainStoppedWaiting = false;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -591,6 +609,8 @@ export class EventController {
 		this.#toolArgsReveal.stop();
 		this.composerPrediction.cancel();
 		this.#setTerminalProgress(false);
+		this.#unwatchMainRun?.();
+		this.#unwatchMainRun = undefined;
 		for (const timer of this.#ircExpiryTimers.values()) {
 			clearTimeout(timer);
 		}
@@ -1146,6 +1166,152 @@ export class EventController {
 		// needs no serialization.
 		this.ctx.unsubscribe = this.ctx.session.subscribe(event => this.dispatchSessionEvent(event));
 		this.watchRequests(this.ctx.session);
+		// Outlives focus changes, which swap only `ctx.unsubscribe` onto the viewed session.
+		this.#unwatchMainRun?.();
+		const session = this.ctx.session;
+		this.#mainRunning = session.isRunActive;
+		if (this.#mainRunning) {
+			setRunStatus({ state: "working" });
+			this.#syncTerminalProgress();
+		}
+		const unsubscribeEvents = session.subscribe(event => this.#trackMainRun(event));
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.#watchMainRunClose();
+		});
+		this.#unwatchMainRun = () => {
+			unsubscribeEvents();
+			unsubscribeRunState();
+		};
+	}
+
+	/**
+	 * Follow the main session's run whatever session the view shows: the run
+	 * status (title separator, OSC 7501) and OSC 9;4 progress report the program,
+	 * and a focused subagent counts only for the work it does itself
+	 * ({@link #viewRunning}). Runs as the event is emitted, outside the view's
+	 * serialized dispatch, so a focus change cannot drop a transition.
+	 */
+	#trackMainRun(event: AgentSessionEvent): void {
+		switch (event.type) {
+			case "agent_start":
+				// A loop started before the interrupt landed; that abort ends it as a plain interrupt.
+				this.#mainStoppedWaiting = false;
+				this.#mainRunning = true;
+				this.#mainRunGeneration++;
+				setRunStatus({ state: "working" });
+				this.#syncTerminalProgress();
+				return;
+			case "auto_retry_start":
+				this.#mainRetryPending = true;
+				return;
+			case "auto_retry_end":
+				this.#mainRetryPending = false;
+				return;
+			case "auto_compaction_start":
+				this.#mainCompacting = true;
+				this.#syncTerminalProgress();
+				return;
+			case "auto_compaction_end":
+				this.#mainCompacting = false;
+				this.#syncTerminalProgress();
+				return;
+			case "agent_end": {
+				this.#mainRunEnds++;
+				const stoppedWaiting = this.#mainStoppedWaiting;
+				this.#mainStoppedWaiting = false;
+				const status = stoppedWaiting
+					? { state: "idle" as const }
+					: this.#settledRunStatus(event, this.#mainRetryPending);
+				const generation = this.#mainRunGeneration;
+				void this.runSerialized(async () => this.#settleMainRun(generation, status));
+				return;
+			}
+		}
+	}
+
+	/**
+	 * Main's run closed (`idle` run state). Its `agent_end` is emitted right after
+	 * the close; a transition or dispose abandons the run without one, which
+	 * settles it as `idle` once the dispatch chain gets to it.
+	 */
+	#watchMainRunClose(): void {
+		const ends = this.#mainRunEnds;
+		const generation = this.#mainRunGeneration;
+		// `runSerialized` awaits a flush before `run`, so even on a drained chain the
+		// `agent_end` emitted synchronously after the close is counted by then.
+		void this.runSerialized(async () => {
+			if (this.#mainRunEnds === ends) this.#settleMainRun(generation, { state: "idle" });
+		});
+	}
+
+	/**
+	 * Settle main's ended run as `status`, in the dispatch chain: behind the view's
+	 * own handling of the end for a local session, just ahead of it for a collab
+	 * guest's mirrored end ({@link dispatchMainEvent}), which the settle does not
+	 * depend on. A run that opened again by then (a subscriber or
+	 * queued input started the next one) leaves the status `working`: reporting
+	 * the older end would tell OSC 7501 receivers such as Rex the agent finished
+	 * while it still works (#17307). A focused subagent still running keeps it too.
+	 */
+	#settleMainRun(generation: number, status: RunFlowStatus): void {
+		if (generation !== this.#mainRunGeneration || this.ctx.session.isRunActive) return;
+		this.#mainRunning = false;
+		// A compaction does not outlive the run's end; a lost `auto_compaction_end` must not pin progress on.
+		this.#mainCompacting = false;
+		if (this.#viewRunning) this.#heldMainStatus = status;
+		else setRunStatus(status);
+		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * Feed a main-session event that reaches the UI without `session.subscribe`
+	 * (a collab guest's mirrored host event): it drives the run status and
+	 * progress as well as the view.
+	 */
+	dispatchMainEvent(event: AgentSessionEvent): Promise<void> {
+		this.#trackMainRun(event);
+		return this.dispatchSessionEvent(event);
+	}
+
+	/**
+	 * Align main's run with an activity snapshot whose `agent_start` or `agent_end`
+	 * never arrived (a collab guest across a reconnect).
+	 */
+	reconcileMainRun(running: boolean): void {
+		if (running === this.#mainRunning) return;
+		if (!running) {
+			this.#settleMainRun(this.#mainRunGeneration, { state: "idle" });
+			return;
+		}
+		this.#mainRunning = true;
+		this.#mainRunGeneration++;
+		setRunStatus({ state: "working" });
+		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * Re-point the view-side activity at `target` after a focus change, before its
+	 * rebuild replays an open run's `agent_start`. A focused subagent's own run
+	 * that is no longer shown stops counting: with main idle, the status goes idle.
+	 */
+	retargetView(target: AgentViewSession, running: boolean): void {
+		const other = target !== this.ctx.session;
+		const viewRunning = other && running;
+		if (this.#viewRunning && !viewRunning && !this.#mainRunning) {
+			setRunStatus(this.#heldMainStatus ?? { state: "idle" });
+		}
+		this.#heldMainStatus = undefined;
+		this.#viewRunning = viewRunning;
+		this.#viewCompacting = other && target.isCompacting;
+		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * OSC 9;4 progress (Tern's busy dot) while the program works: main's run or
+	 * auto-compaction, or a focused subagent's own.
+	 */
+	#syncTerminalProgress(): void {
+		this.#setTerminalProgress(this.#mainRunning || this.#mainCompacting || this.#viewRunning || this.#viewCompacting);
 	}
 
 	/**
@@ -1481,8 +1647,8 @@ export class EventController {
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
 		// A loop started before the interrupt landed; that abort ends this loop
-		// as a plain user interrupt.
-		this.#stoppedWaiting = false;
+		// as a plain user interrupt. Only main's run waits on outside work.
+		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
 		// A run with no user prompt in it (synthetic-only: `/goal` kickoff,
 		// approved-plan execution) must not measure prompt→yield from an unrelated
 		// earlier prompt. Normal user turns reseed via message_start before
@@ -1537,11 +1703,13 @@ export class EventController {
 		this.ctx.clearWorking("retry");
 		this.composerPrediction.cancel();
 		this.ctx.statusLine.markActivityStart();
-		// The turn owns progress from here; a compaction that started it hands it over.
-		this.#compactionOwnsProgress = false;
-		this.#setTerminalProgress(true);
+		if (this.ctx.viewSession !== this.ctx.session) {
+			// A focused subagent's run is the program's work too, whatever main does.
+			this.#viewRunning = true;
+			setRunStatus({ state: "working" });
+			this.#syncTerminalProgress();
+		}
 		this.ctx.ensureWorkingRow();
-		setRunStatus({ state: "working" });
 		reportProgramResume();
 	}
 
@@ -2678,24 +2846,25 @@ export class EventController {
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
 		this.#dropStalePendingReply();
-		const stoppedWaiting = this.#stoppedWaiting;
-		this.#stoppedWaiting = false;
-		const view = this.ctx.viewSession;
-		// A run is open again by the time this event reaches the serialized
-		// dispatch chain: a superseded end, or a subscriber that started the next
-		// run while this one waited. That ended run still owns its teardown, but
-		// it must not report `done`/`idle` now — that tells OSC 7501 receivers
-		// such as Rex the agent finished while it is still working (#17307).
-		const runActive = this.ctx.session.isRunActive;
-		if (view !== this.ctx.session && runActive) {
-			// A focused worker's run ended while main's run goes on: tear down
-			// only what the viewed worker owns (its working row); main's status stays
-			// `working` until main's own `agent_end`.
-			this.ctx.clearWorking("turn");
-			return;
+		const viewIsMain = this.ctx.viewSession === this.ctx.session;
+		// Only main's run waits on outside work; a focused worker's end must not consume that stop.
+		const stoppedWaiting = viewIsMain && this.#stoppedWaiting;
+		if (viewIsMain) this.#stoppedWaiting = false;
+		else {
+			this.#viewRunning = false;
+			if (this.ctx.session.isRunActive) {
+				// A focused worker's run ended while main's run goes on: tear down
+				// only what the viewed worker owns (its working row).
+				this.ctx.clearWorking("turn");
+				this.#syncTerminalProgress();
+				return;
+			}
+			// Main is idle: the worker's run was the program's work, and its end settles the status.
+			// The latest finished work wins: a main status held while this run showed is dropped.
+			this.#heldMainStatus = undefined;
+			setRunStatus(this.#settledRunStatus(event, this.#retryPending));
 		}
 		if (stoppedWaiting) {
-			if (!runActive) setRunStatus({ state: "idle" });
 			await this.#finishAgentEnd(event, { interrupted: true });
 			const running = this.ctx.session.getAsyncJobSnapshot()?.running.length ?? 0;
 			if (running > 0) {
@@ -2704,7 +2873,6 @@ export class EventController {
 				);
 			}
 		} else {
-			if (!runActive) setRunStatus(this.#settledRunStatus(event));
 			await this.#finishAgentEnd(event);
 		}
 		reportProgramResume();
@@ -2754,10 +2922,12 @@ export class EventController {
 	async stopAwaitingAsyncWork(): Promise<void> {
 		if (!this.isAwaitingAsyncWork()) return;
 		this.#stoppedWaiting = true;
+		this.#mainStoppedWaiting = true;
 		try {
 			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 		} catch (error) {
 			this.#stoppedWaiting = false;
+			this.#mainStoppedWaiting = false;
 			logger.warn("Ending the background-work wait failed", {
 				error: String(error),
 			});
@@ -2771,8 +2941,8 @@ export class EventController {
 	 * retry leaves the user at the prompt). Reads the turn's own `agent_end`
 	 * messages for the reason `sendErrorNotification` does.
 	 */
-	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>): RunFlowStatus {
-		if (this.#retryPending) return { state: "idle" };
+	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
+		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
 		if (!last || last.stopReason === "aborted") return { state: "idle" };
@@ -2784,7 +2954,7 @@ export class EventController {
 		options?: { interrupted?: boolean },
 	): Promise<void> {
 		this.#showingAsyncWait = false;
-		this.#setTerminalProgress(false);
+		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
 		this.#streamingReveal.stop();
@@ -2818,7 +2988,7 @@ export class EventController {
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;
-		if (this.#settledRunStatus(event).state === "done") this.composerPrediction.request();
+		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		this.sendCompletionNotification(event);
 	}
@@ -2839,9 +3009,9 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
 	): Promise<void> {
 		this.composerPrediction.cancel();
-		if (!this.#terminalProgressActive) {
-			this.#setTerminalProgress(true);
-			this.#compactionOwnsProgress = this.#terminalProgressActive;
+		if (this.ctx.viewSession !== this.ctx.session) {
+			this.#viewCompacting = true;
+			this.#syncTerminalProgress();
 		}
 		const reasonText =
 			event.reason === "overflow"
@@ -2872,9 +3042,9 @@ export class EventController {
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
-		if (this.#compactionOwnsProgress) {
-			this.#compactionOwnsProgress = false;
-			this.#setTerminalProgress(false);
+		if (this.ctx.viewSession !== this.ctx.session) {
+			this.#viewCompacting = false;
+			this.#syncTerminalProgress();
 		}
 		this.ctx.clearWorking("compaction");
 		const isHandoffAction = event.action === "handoff";

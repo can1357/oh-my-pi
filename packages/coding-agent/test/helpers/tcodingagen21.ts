@@ -143,6 +143,8 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		updateEditorBorderColor: noop,
 		eventController: {
 			dispatchSessionEvent: resolved,
+			dispatchMainEvent: resolved,
+			reconcileMainRun: noop,
 			handleEvent: resolved,
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: noop,

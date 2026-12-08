@@ -598,6 +598,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
+
 	/**
 	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:
 	 * section targets plus move/rename destinations. "write" while no target is known.

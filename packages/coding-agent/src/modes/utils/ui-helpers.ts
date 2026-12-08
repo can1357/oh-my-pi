@@ -307,6 +307,17 @@ export class UiHelpers {
 		this.#lastStatus = undefined;
 	}
 
+	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
+		const keyed = this.#keyedStatuses.get(key);
+		if (!keyed) return "missing";
+		this.#keyedStatuses.delete(key);
+		const transcript = this.ctx.shell.transcript;
+		if (!transcript.blocks().includes(keyed)) return "missing";
+		if (transcript.retired(keyed)) return "retired";
+		transcript.remove(keyed);
+		return "removed";
+	}
+
 	/** Remove the last collapsible status while nothing came after it in the transcript. */
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;
@@ -757,7 +768,23 @@ export class UiHelpers {
 				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
-					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+					const asyncDetails = message.details as
+						| { async?: { jobId?: unknown; jobIds?: unknown }; progress?: unknown }
+						| undefined;
+					const jobIds = new Set<string>();
+					if (typeof asyncDetails?.async?.jobId === "string") jobIds.add(asyncDetails.async.jobId);
+					if (Array.isArray(asyncDetails?.async?.jobIds)) {
+						for (const id of asyncDetails.async.jobIds) {
+							if (typeof id === "string") jobIds.add(id);
+						}
+					}
+					if (Array.isArray(asyncDetails?.progress)) {
+						for (const entry of asyncDetails.progress) {
+							if (entry && typeof entry === "object" && "jobId" in entry && typeof entry.jobId === "string") {
+								jobIds.add(entry.jobId);
+							}
+						}
+					}
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
 					const frame =
 						activeToolExecutionUpdates.find(event => event.toolCallId === message.toolCallId)?.partialResult ??
@@ -766,7 +793,7 @@ export class UiHelpers {
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
 						parksAsBackground(message.toolName, message.details, native) &&
-						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
+						(frame !== undefined || runningAsyncJobs.some(job => jobIds.has(job.id)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
 					const partial = isBackground && !followsViewportOnly(message.toolName, native);
 					// A background job call's persisted result is only its "still running"
