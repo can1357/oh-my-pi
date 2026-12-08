@@ -31,6 +31,9 @@
 
 - `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
 - The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
+### Added
+
+- `Shell.run` now reports paths created by `git worktree add` on `ShellRunResult.createdWorktrees` ([#22283](https://github.com/can1357/oh-my-pi/pull/22283) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 
