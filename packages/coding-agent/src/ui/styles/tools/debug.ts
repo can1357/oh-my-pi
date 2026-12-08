@@ -1,10 +1,10 @@
 /** The `debug` look: a pending one-liner, or a card with the session snapshot and the capped output. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { DebugTerm } from "../../tools/debug";
-import { expandHint, type FrameSection, frameRows, spinnerGlyph } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { edgePrefixWidth, expandHint, framedToolToggles, type FrameSection, frameRows, spinnerGlyph } from "./frame";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Output lines shown collapsed / expanded. */
 const COLLAPSED_LINES = 3;
@@ -15,10 +15,18 @@ function paintDebug(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as DebugTerm | undefined;
 	if (!term) return { rows: [] };
 	const theme = cx.theme;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
 	if (!term.result) {
 		const glyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
+		const rows = wrap(`${glyph} ${theme.fg("accent", "Debug")}: ${theme.fg("muted", term.description)}`, cx.width);
 		return {
-			rows: wrap(`${glyph} ${theme.fg("accent", "Debug")}: ${theme.fg("muted", term.description)}`, cx.width),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded }],
+					}
+				: {}),
 		};
 	}
 	const failed = props.tone === "error";
@@ -37,8 +45,8 @@ function paintDebug(node: UiNode, cx: PaintContext): Block {
 			),
 		});
 	}
-	const expanded = props.collapsed === false;
 	let lines: string[];
+	let hasHint = false;
 	if (!term.output) lines = ["No output"];
 	else {
 		const all = term.output.split("\n").map(line => replaceTabs(line));
@@ -48,15 +56,37 @@ function paintDebug(node: UiNode, cx: PaintContext): Block {
 		if (hidden > 0) {
 			const more = `${theme.symbols.ellipsis} ${hidden} more lines`;
 			lines.push(`${theme.fg("muted", `${more} `)}${expanded ? "" : expandHint(theme)}`);
+			hasHint = !expanded;
 		}
 	}
-	sections.push({ label: "Output", lines });
-	return {
-		rows: frameRows(theme, cx.width, {
+	sections.push({
+		label: "Output",
+		lines,
+		...(hasHint ? { tags: lines.map((_, i) => (i === lines.length - 1 ? "expand-hint" : undefined)) } : {}),
+	});
+	const rowTags: (string | undefined)[] = [];
+	const rows = frameRows(
+		theme,
+		cx.width,
+		{
 			head: `${glyph} Debug ${term.action}`,
 			sections,
 			border: failed ? "error" : props.status === "running" ? "accent" : "dim",
-		}),
+		},
+		rowTags,
+	);
+	return {
+		rows,
+		...(foldable
+			? {
+					toggles: framedToolToggles(node, rows, {
+						foldable,
+						expanded,
+						headWidth: edgePrefixWidth(theme, glyph),
+						rowTags,
+					}),
+				}
+			: {}),
 	};
 }
 

@@ -10,9 +10,10 @@
  * Reads the run box (`code#input`, `ansi#output`) and {@link BashTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { BashStat, BashTerm } from "../../tools/bash";
@@ -20,6 +21,8 @@ import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
 	bracketed,
 	capLines,
+	edgeLeadWidth,
+	edgePrefixWidth,
 	frameInner,
 	frameRows,
 	PREVIEW_WINDOW_ROWS,
@@ -27,7 +30,7 @@ import {
 	type StatusLine,
 	statusIcon,
 	statusLine,
-	tailRows,
+	tailRowsWithHint,
 } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
@@ -93,10 +96,12 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 			commandPrefix && command.startsWith(`${commandPrefix} `) ? command.slice(commandPrefix.length + 1) : command;
 		lines = commandLines(theme, body, commandPrefix);
 	}
+	const inputClipped = !expanded && lines.length > PREVIEW_WINDOW_ROWS;
 	const inputRows = expanded ? lines : capLines(theme, lines, PREVIEW_WINDOW_ROWS);
 	const outcome = term.outcome;
 	const title = typeof props.title === "string" ? props.title : "";
 	let header: string | undefined;
+	let headerPrefixWidth: number | undefined;
 	if (term.header) {
 		const glyph = !term.result
 			? statusIcon(cx, props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running")
@@ -105,15 +110,61 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 				: statusIcon(cx, outcome === "running" ? "pending" : outcome === "warning" ? "warning" : "error");
 		const line: StatusLine = { glyph, title, ...(term.intent ? { description: term.intent } : {}) };
 		header = statusLine(theme, line);
-	} else if (term.intent) header = statusLine(theme, { title: term.intent, titleColor: "muted" });
+		headerPrefixWidth = edgePrefixWidth(theme, glyph);
+	} else if (term.intent) {
+		header = statusLine(theme, { title: term.intent, titleColor: "muted" });
+		headerPrefixWidth = edgeLeadWidth(theme);
+	}
 
 	// Rows naming the call when the frame is cut (headAndTail): the titled edge, else the bare edge and the command.
 	const tags: (string | undefined)[] = [];
-	const named = (rows: string[]): Block => ({
-		rows,
-		heading: header === undefined ? Math.max(1, tags.lastIndexOf("command") + 1) : 1,
-	});
-	const command = { lines: inputRows, tags: inputRows.map(() => "command") };
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const named = (rows: string[]): Block => {
+		const lastCommand = tags.findLastIndex(tag => tag === "command" || tag === "command-hint");
+		const heading = header === undefined ? Math.max(1, lastCommand + 1) : 1;
+		if (!foldable) return { rows, heading };
+		const toggles: ToggleTarget[] = [];
+		if (rows.length > 0) {
+			if (header !== undefined) {
+				toggles.push({
+					row: 0,
+					height: 1,
+					col: 0,
+					width: headerPrefixWidth,
+					node,
+					collapsed: expanded,
+				});
+			} else {
+				// Pure top border has no selectable text; command row 1 restricts its hotzone to `│ $ `.
+				toggles.push({ row: 0, height: 1, node, collapsed: expanded });
+				if (rows.length > 1 && heading > 1 && tags[1] !== "command-hint") {
+					toggles.push({
+						row: 1,
+						height: 1,
+						col: 0,
+						width: visibleWidth(`${theme.symbols.box.vertical} $ `),
+						node,
+						collapsed: expanded,
+					});
+				}
+			}
+			if (!expanded) {
+				for (let r = 1; r < rows.length; r++) {
+					if (tags[r] === "command-hint" || tags[r] === "expand-hint") {
+						toggles.push({ row: r, height: 1, node, collapsed: false });
+					}
+				}
+				if (rows.length > heading) {
+					toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+				}
+			}
+		}
+		return { rows, heading, toggles };
+	};
+	const command = {
+		lines: inputRows,
+		tags: inputRows.map((_, i) => (inputClipped && i === 0 ? "command-hint" : "command")),
+	};
 	if (!term.result) {
 		// A call sealed while running keeps the time it ran.
 		const elapsed =
@@ -144,7 +195,10 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
+	const tail = expanded
+		? { rows: outputLines, hasHint: false }
+		: tailRowsWithHint(theme, outputLines, limit, frameInner(width));
+	const shown = [...tail.rows];
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (term.liveClock) {
@@ -165,7 +219,15 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 					...(cards.length > 0 ? [{ lines: cards }] : []),
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
-						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
+						: [
+								{
+									label: theme.fg("toolTitle", "Output"),
+									lines: shown,
+									...(tail.hasHint
+										? { tags: shown.map((_, i) => (i === 0 ? "expand-hint" : undefined)) }
+										: {}),
+								},
+							]),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,

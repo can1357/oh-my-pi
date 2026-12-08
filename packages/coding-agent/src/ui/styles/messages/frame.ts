@@ -11,10 +11,10 @@
  * keeps the full width, flush at the left edge.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, type PaintContext, type ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fillRow, propsOf, termOf } from "./fill";
 
@@ -46,14 +46,21 @@ export function outlinedRows(
 
 function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
-	const props = propsOf<{ head: unknown; collapsed: boolean }>(node);
+	const props = propsOf<{ head: unknown; collapsible?: boolean; collapsed?: boolean }>(node);
 	const term = termOf<FrameTerm>(node);
 	const contentWidth = Math.max(1, cx.width - 4);
 	const content: string[] = [""];
+	let tagStart: number | undefined;
+	let tagHeight = 0;
+	let tagGlyphWidth: number | undefined;
 	if (props.head !== undefined) {
 		const glyph = term.glyph ?? (term.icon ? theme.symbols.icon(term.icon) : "");
 		const tag = glyph ? `${glyph} ${term.tag ?? ""}` : (term.tag ?? "");
-		content.push(...wrap(theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m`), contentWidth), "");
+		const tagLines = wrap(theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m`), contentWidth);
+		tagStart = content.length;
+		tagHeight = tagLines.length;
+		if (glyph) tagGlyphWidth = 2 + visibleWidth(`${glyph} `);
+		content.push(...tagLines, "");
 	}
 	const body = node.children().find(child => child.kind === "md");
 	let text = body ? (propsOf<{ text: string }>(body).text ?? "") : "";
@@ -70,11 +77,33 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		hyperlinks: cx.hyperlinks,
 	});
 	content.push(...rows);
-	if (folded) content.push("…");
+	let ellipsisRow: number | undefined;
+	if (folded) {
+		ellipsisRow = content.length;
+		content.push("…");
+	}
 	content.push("");
-	return {
-		rows: outlinedRows(theme, content, cx.width, term.border ?? "borderMuted", "customMessageBg"),
-	};
+	const outlined = outlinedRows(theme, content, cx.width, term.border ?? "borderMuted", "customMessageBg");
+	if (props.collapsible !== true) return { rows: outlined };
+	const collapsed = props.collapsed === true;
+	const toggles: ToggleTarget[] = [];
+	if (outlined.length > 0) {
+		toggles.push({ row: 0, height: 1, node, collapsed: !collapsed });
+		if (tagStart !== undefined && tagHeight > 0) {
+			toggles.push({
+				row: 1 + tagStart,
+				height: 1,
+				...(tagGlyphWidth === undefined ? {} : { col: 0, width: tagGlyphWidth }),
+				node,
+				collapsed: !collapsed,
+			});
+		}
+		if (collapsed) {
+			if (ellipsisRow !== undefined) toggles.push({ row: 1 + ellipsisRow, height: 1, node, collapsed: false });
+			if (outlined.length > 1) toggles.push({ row: outlined.length - 1, height: 1, node, collapsed: false });
+		}
+	}
+	return { rows: outlined, toggles };
 }
 
 function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
@@ -83,12 +112,26 @@ function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
 		node.children().map(child => {
 			// A rows object owns its columns, as the old frame drew its component.
 			if (child.kind === "canvas") return cx.paint(child, cx.width);
-			const { rows } = cx.paint(child, inner);
-			return { rows: rows.map(row => (row === "" ? row : ` ${row}`)) };
+			const painted = cx.paint(child, inner);
+			return {
+				...painted,
+				rows: painted.rows.map(row => (row === "" ? row : ` ${row}`)),
+				...(painted.toggles !== undefined
+					? {
+							toggles: painted.toggles.map(target => ({
+								...target,
+								...(target.col === undefined ? {} : { col: target.col + 1 }),
+							})),
+						}
+					: {}),
+			};
 		}),
 		0,
 	);
-	return { rows: block.rows };
+	return {
+		rows: block.rows,
+		...(block.toggles !== undefined ? { toggles: block.toggles } : {}),
+	};
 }
 
 for (const role of ["omp.custom", "omp.custom.delegation", "omp.hook"]) {

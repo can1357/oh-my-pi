@@ -1,16 +1,29 @@
 /** Transcript containers: `omp.transcript` blocks set off by blank rows, `omp.activity` stacked, `omp.panel` sections. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { offsetBlock, stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { propsOf, termOf } from "./fill";
 
+/** A child block; bare `text` and `md` blocks one cell in from both edges. */
+function paintBlockChild(cx: PaintContext, node: UiNode): Block {
+	const bare = (node.kind === "text" || node.kind === "md") && propsOf<{ role: string }>(node).role === undefined;
+	if (!bare) return cx.paint(node, cx.width);
+	const block = cx.paint(node, Math.max(1, cx.width - 2));
+	const shifted = offsetBlock(block, 0, 1);
+	return {
+		...block,
+		rows: block.rows.map(row => ` ${row}`),
+		...(shifted.cursor ? { cursor: shifted.cursor } : {}),
+		...(shifted.hits ? { hits: shifted.hits } : {}),
+		...(shifted.toggles !== undefined ? { toggles: shifted.toggles } : {}),
+	};
+}
+
 /** A block's rows; bare `text` and `md` blocks one cell in from both edges. */
 export function blockRows(cx: PaintContext, node: UiNode): readonly string[] {
-	const bare = (node.kind === "text" || node.kind === "md") && propsOf<{ role: string }>(node).role === undefined;
-	if (!bare) return cx.paint(node, cx.width).rows;
-	return cx.paint(node, Math.max(1, cx.width - 2)).rows.map(row => ` ${row}`);
+	return paintBlockChild(cx, node).rows;
 }
 
 function blank(row: string): boolean {
@@ -41,7 +54,10 @@ function paintTranscript(node: UiNode, cx: PaintContext): Block {
 }
 
 function paintActivity(node: UiNode, cx: PaintContext): Block {
-	return { rows: node.children().flatMap(child => blockRows(cx, child)) };
+	return stack(
+		node.children().map(child => paintBlockChild(cx, child)),
+		0,
+	);
 }
 
 function paintPanel(node: UiNode, cx: PaintContext): Block {

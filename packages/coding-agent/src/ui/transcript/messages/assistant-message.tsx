@@ -225,6 +225,8 @@ type Part =
 			 */
 			took?: number;
 			hidden: boolean;
+			/** Explicit per-block fold override (`true`: collapsed, `false`: expanded, `undefined`: default). */
+			manualFold?: boolean;
 			spaceAfter: boolean;
 	  }
 	| {
@@ -321,10 +323,24 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const { model } = props;
 	const now = model.now ?? (() => performance.now());
 	const clocks = new Map<number, ThinkingClock>();
-	/** Thinking sections a native terminal folded or opened, by content index. */
+	/** Thinking sections a native terminal or pointer folded or opened, by content index. */
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
 		value === undefined ? fallback : read(value);
+	// A global Ctrl+T or expand-thinking change supersedes per-block manual toggles; streaming updates never do.
+	let prevHideThinking = untrack(() => flag(model.hideThinking, false));
+	let prevExpandThinking = untrack(() => flag(model.expandThinking, false));
+	effect(() => {
+		const nextHide = flag(model.hideThinking, false);
+		const nextExpand = flag(model.expandThinking, false);
+		if (nextHide !== prevHideThinking || nextExpand !== prevExpandThinking) {
+			prevHideThinking = nextHide;
+			prevExpandThinking = nextExpand;
+			untrack(() => {
+				if (toggled.peek().size > 0) toggled.set(new Map());
+			});
+		}
+	});
 
 	/** The reply as written (narration shown as answer) and as displayed (reaction lifted). */
 	const reply = computed(() => {
@@ -527,7 +543,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide && !thinkingLive) continue;
+				const manualFold = toggles.get(i);
+				if (hide && !thinkingLive && manualFold === undefined) continue;
 				const source = text.trim();
 				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
@@ -538,14 +555,15 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					termChips: shown?.termChips,
 					live: thinkingLive,
 					stream: streaming,
-					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
+					collapsed: manualFold ?? (hide || (!thinkingLive && !expand)),
 					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
 					start: clock?.start,
 					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
-					hidden: hide,
+					hidden: hide && manualFold === undefined,
+					manualFold,
 					spaceAfter: visibleAfter(i),
 				});
-				if (!hide && thinkingRenderers.length > 0) {
+				if ((!hide || manualFold === false) && manualFold !== true && thinkingRenderers.length > 0) {
 					out.set(`x${i}`, {
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
@@ -601,7 +619,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
 		const current = reply();
 		if (!current || !flag(model.hideThinking, false) || flag(model.finalized, false)) return undefined;
-		if (!flag(model.transient, false) || thinkingTail(current.answer) === undefined) return undefined;
+		if (!flag(model.transient, false)) return undefined;
+		const tail = thinkingTail(current.answer);
+		if (tail === undefined || toggled().get(tail) !== undefined) return undefined;
 		return {
 			tokens: current.answer.usage.reasoningTokens ?? current.answer.usage.output,
 			rate: read(model.thinkingRate) ?? 0,
@@ -653,12 +673,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
-				if (event.key === "request") {
+				const key = event.key.slice(event.key.lastIndexOf("/") + 1);
+				if (key === "request") {
 					requestFold.toggle(collapsed);
 					return;
 				}
-				if (!event.key.startsWith("k")) return;
-				const index = Number(event.key.slice(1));
+				if (!key.startsWith("k")) return;
+				const index = Number(key.slice(1));
 				if (!Number.isInteger(index)) return;
 				const next = new Map(toggled());
 				next.set(index, collapsed);
@@ -888,10 +909,15 @@ function ReplyPart(props: {
 					const took = thinking()?.took;
 					return took === undefined ? undefined : Math.max(0, Math.round(took));
 				}}
-				term={() => ({
-					hidden: thinking()?.hidden,
-					spaceAfter: thinking()?.spaceAfter,
-				})}
+				term={() => {
+					const part = thinking();
+					return {
+						hidden: part?.hidden,
+						spaceAfter: part?.spaceAfter,
+						label: live() ? "Thinking…" : thoughtLabel(part),
+						manualFold: part?.manualFold,
+					};
+				}}
 			>
 				{() =>
 					live() ? (

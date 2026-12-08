@@ -24,7 +24,13 @@
  *   reported stable.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	type Hit,
+	type PaintContext,
+	type ToggleTarget,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
@@ -34,7 +40,7 @@ import {
 	renderMarkdownFrame,
 	takeExtensionLinks,
 } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { RichTextTermChip } from "../../../atoms";
@@ -67,6 +73,8 @@ interface ProseTerm {
 interface SectionTerm {
 	hidden?: boolean;
 	spaceAfter?: boolean;
+	label?: string;
+	manualFold?: boolean;
 }
 
 interface ErrorTerm {
@@ -227,19 +235,23 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const rows: string[] = [];
 	const hits: Hit[] = [];
+	const toggles: ToggleTarget[] = [];
 	let stable = 0;
 	let rendered = false;
 	let toolImages = false;
 	let pulsed = false;
 	let afterFigure = false;
 	let deferredAt = Number.POSITIVE_INFINITY;
+	let liveThinkingNode: UiNode | undefined;
 	const dots = termOf<AssistantTerm>(node).thinkingDots;
 	const pulse = (): void => {
 		if (pulsed) return;
 		pulsed = true;
 		if (!dots) return;
 		if (rows.length > 0) rows.push("");
+		const row = rows.length;
 		rows.push(pulseRow(cx, dots));
+		if (liveThinkingNode) toggles.push({ row, height: 1, node: liveThinkingNode, collapsed: false });
 	};
 	const streamed = (frame: { rows: readonly string[]; stable: number }, streaming: boolean): void => {
 		if (streaming) stable = rows.length + frame.stable;
@@ -278,12 +290,41 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			rendered ||= frame.rows.length > 0;
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
-			if (term.hidden) continue;
-			const body = child.children().find(c => c.kind === "md");
-			if (body) {
-				const frame = markdownRows(body, cx, true);
-				streamed(frame, propsOf<{ stream: boolean }>(body).stream === true);
-				rendered ||= frame.rows.length > 0;
+			if (term.hidden) {
+				if (role === "omp.thinking.live") liveThinkingNode = child;
+				continue;
+			}
+			const pad = " ".repeat(terminalPaddingX());
+			if (term.manualFold === true) {
+				const row = rows.length;
+				const glyph = theme.fg("dim", theme.symbols.symbol("nav.expand"));
+				rows.push(
+					truncate(
+						`${pad}${glyph} ${theme.fg("muted", term.label ?? "Thought")}`,
+						cx.width,
+						theme.symbols.ellipsis,
+					),
+				);
+				toggles.push({ row, height: 1, node: child, collapsed: false });
+				rendered = true;
+			} else {
+				const body = child.children().find(c => c.kind === "md");
+				const frame = body ? markdownRows(body, cx, true) : undefined;
+				if (frame && frame.rows.length > 0) {
+					const row = rows.length;
+					if (role === "omp.thinking.live") deferredAt = Math.min(deferredAt, row);
+					const glyph = theme.fg("dim", theme.symbols.symbol("nav.collapse"));
+					rows.push(
+						truncate(
+							`${pad}${glyph} ${theme.fg("muted", term.label ?? "Thought")}`,
+							cx.width,
+							theme.symbols.ellipsis,
+						),
+					);
+					toggles.push({ row, height: 1, node: child, collapsed: true });
+					streamed(frame, propsOf<{ stream: boolean }>(body!).stream === true);
+					rendered = true;
+				}
 			}
 			if (term.spaceAfter) rows.push("");
 		} else if (role === "omp.thinking.extension") {
@@ -313,7 +354,13 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			if (!term.head?.length) continue;
 			if (rows.length > 0) rows.push("");
 			const line = (row: RequestRow): string => row.map(span => theme.fg(span.s ?? "muted", span.t)).join("");
-			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width));
+			const headRow = rows.length;
+			const headLines = paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width);
+			rows.push(...headLines);
+			if (headLines.length > 0) {
+				const collapsed = propsOf<{ collapsed?: boolean }>(child).collapsed === true;
+				toggles.push({ row: headRow, height: headLines.length, node: child, collapsed: !collapsed });
+			}
 			for (const row of term.details ?? []) rows.push(...paddedText(line(row), cx.width));
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
@@ -332,7 +379,12 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	}
 	pulse();
 	stable = Math.min(stable, deferredAt);
-	return { rows, ...(stable > 0 ? { stable } : {}), ...(hits.length > 0 ? { hits } : {}) };
+	return {
+		rows,
+		...(stable > 0 ? { stable } : {}),
+		...(hits.length > 0 ? { hits } : {}),
+		...(toggles.length > 0 ? { toggles } : {}),
+	};
 }
 
 defineRolePainter("col", "omp.assistant", paintAssistant);

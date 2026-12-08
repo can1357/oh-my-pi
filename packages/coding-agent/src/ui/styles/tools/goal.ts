@@ -1,10 +1,10 @@
 /** The `goal` look: a pending one-liner, or a card with the objective, usage and completion report. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { GoalTerm } from "../../tools/goal";
-import { type FrameSection, frameRows } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { edgePrefixWidth, framedToolToggles, type FrameSection, frameRows } from "./frame";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Objective characters a pending call / a card shows. */
 const CALL_OBJECTIVE = 60;
@@ -15,6 +15,8 @@ function paintGoal(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as GoalTerm | undefined;
 	if (!term) return { rows: [] };
 	const theme = cx.theme;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
 	const title = `${theme.fg("accent", "Goal")}: ${theme.fg("muted", term.op)}`;
 	const quote = (text: string, max: number) => theme.style("em", theme.fg("muted", `"${truncate(text, max)}"`));
 	if (!term.result) {
@@ -22,14 +24,29 @@ function paintGoal(node: UiNode, cx: PaintContext): Block {
 		if (term.objective) facts.push(quote(term.objective, CALL_OBJECTIVE));
 		if (term.budget) facts.push(term.budget);
 		const glyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
+		const rows = wrap(
+			`${glyph} ${title}${facts.length > 0 ? ` ${theme.fg("dim", facts.join(" · "))}` : ""}`,
+			cx.width,
+		);
 		return {
-			rows: wrap(`${glyph} ${title}${facts.length > 0 ? ` ${theme.fg("dim", facts.join(" · "))}` : ""}`, cx.width),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded }],
+					}
+				: {}),
 		};
 	}
 	if (term.empty !== undefined) {
 		const glyph = theme.fg("warning", theme.symbols.symbol("status.warning"));
+		const rows = wrap(`${glyph} ${title} ${theme.fg("dim", term.empty)}`, cx.width);
 		return {
-			rows: wrap(`${glyph} ${title} ${theme.fg("dim", term.empty)}`, cx.width),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded }],
+					}
+				: {}),
 		};
 	}
 	const failed = term.error !== undefined;
@@ -56,13 +73,23 @@ function paintGoal(node: UiNode, cx: PaintContext): Block {
 				lines: term.report.split("\n").map(line => theme.fg("muted", line)),
 			});
 	}
+	const rows = frameRows(theme, cx.width, {
+		head,
+		sections,
+		border: failed ? "error" : "borderMuted",
+		bg: failed ? "toolErrorBg" : "toolSuccessBg",
+	});
 	return {
-		rows: frameRows(theme, cx.width, {
-			head,
-			sections,
-			border: failed ? "error" : "borderMuted",
-			bg: failed ? "toolErrorBg" : "toolSuccessBg",
-		}),
+		rows,
+		...(foldable
+			? {
+					toggles: framedToolToggles(node, rows, {
+						foldable,
+						expanded,
+						headWidth: edgePrefixWidth(theme, glyph),
+					}),
+				}
+			: {}),
 	};
 }
 

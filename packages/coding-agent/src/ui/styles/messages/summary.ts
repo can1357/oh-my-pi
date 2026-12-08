@@ -33,9 +33,15 @@ export function detailBox(cx: PaintContext, markdown: string): string[] {
 
 function paintSummary(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<SummaryTerm>(node);
+	const props = propsOf<{ collapsible?: boolean; collapsed?: boolean }>(node);
 	const rows = ["", dividerRow(cx, term), ""];
-	if (propsOf<{ collapsed: boolean }>(node).collapsed === false) rows.push(...detailBox(cx, term.detail ?? ""));
-	return { rows };
+	const expanded = props.collapsed === false;
+	if (expanded) rows.push(...detailBox(cx, term.detail ?? ""));
+	if (props.collapsible !== true) return { rows };
+	return {
+		rows,
+		toggles: [{ row: 1, height: 1, node, collapsed: expanded }],
+	};
 }
 
 for (const role of ["omp.compaction", "omp.handoff", "omp.branch"]) defineRolePainter("section", role, paintSummary);

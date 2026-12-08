@@ -5,7 +5,7 @@
  * bodies end with; the bounds of JSON bodies.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import type { JsonLimits } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -45,6 +45,51 @@ export interface FrameSpec {
 	readonly bg?: string;
 	/** The tag whose rows draw on the hover band (`selectedBg`) instead of `bg`. */
 	readonly band?: string;
+}
+
+/** Visible cells before the head label on a frame's top edge (`╭─── `). */
+export function edgeLeadWidth(theme: Theme): number {
+	const box = theme.symbols.box;
+	return visibleWidth(`${box.topLeft}${box.horizontal.repeat(LEAD)} `);
+}
+
+/** Visible cells of a frame's top-edge lead plus its leading status glyph (`╭─── ✔ `). */
+export function edgePrefixWidth(theme: Theme, glyph: string): number {
+	return edgeLeadWidth(theme) + visibleWidth(`${glyph} `);
+}
+
+/** Structural toggle targets for a framed tool card: header prefix, tagged hint rows, and collapsed bottom border. */
+export function framedToolToggles(
+	node: UiNode,
+	rows: readonly string[],
+	options: {
+		readonly foldable: boolean;
+		readonly expanded: boolean;
+		readonly headWidth?: number;
+		readonly rowTags?: readonly (string | undefined)[];
+		readonly hintTag?: string;
+	},
+): ToggleTarget[] {
+	if (!options.foldable || rows.length === 0) return [];
+	const toggles: ToggleTarget[] = [
+		{
+			row: 0,
+			height: 1,
+			...(options.headWidth === undefined ? {} : { col: 0, width: options.headWidth }),
+			node,
+			collapsed: options.expanded,
+		},
+	];
+	if (!options.expanded) {
+		const hintTag = options.hintTag ?? "expand-hint";
+		if (options.rowTags) {
+			for (let r = 1; r < options.rowTags.length; r++) {
+				if (options.rowTags[r] === hintTag) toggles.push({ row: r, height: 1, node, collapsed: false });
+			}
+		}
+		if (rows.length > 1) toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+	}
+	return toggles;
 }
 
 /** An edge row: `left───` + ` text ` (cut to fit) + rule fill + `right`. */
@@ -260,9 +305,15 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
 
 /**
  * The tail of an output pane at `width`: lines wrapped, the last `limit`
- * rows kept below the hidden line count and the tool expansion hint.
+ * rows kept below the hidden line count and the tool expansion hint, plus
+ * whether an expand hint row leads the result.
  */
-export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
+export function tailRowsWithHint(
+	theme: Theme,
+	lines: readonly string[],
+	limit: number,
+	width: number,
+): { readonly rows: string[]; readonly hasHint: boolean } {
 	limit = Math.max(0, limit);
 	const columns = Math.max(1, width);
 	const shown: string[] = [];
@@ -287,7 +338,15 @@ export function tailRows(theme: Theme, lines: readonly string[], limit: number, 
 		);
 		shown.push(`${marker} ${expandHint(theme)}`);
 	}
-	return shown.reverse();
+	return { rows: shown.reverse(), hasHint: hidden > 0 };
+}
+
+/**
+ * The tail of an output pane at `width`: lines wrapped, the last `limit`
+ * rows kept below the hidden line count and the tool expansion hint.
+ */
+export function tailRows(theme: Theme, lines: readonly string[], limit: number, width: number): string[] {
+	return tailRowsWithHint(theme, lines, limit, width).rows;
 }
 
 /** `⟦text⟧` with the theme's brackets. */

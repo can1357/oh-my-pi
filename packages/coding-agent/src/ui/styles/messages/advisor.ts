@@ -1,11 +1,11 @@
 /** Advisor notes (`card` `omp.advisor`): a header, then each note on a severity-tinted rail, capped while collapsed. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, type PaintContext, type ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { AdvisorNote } from "../../../session/transcript/messages";
 import { COLLAPSED_ADVISOR_NOTES, noteSource } from "../../transcript/messages/advisor-message";
-import { termOf } from "./fill";
+import { propsOf, termOf } from "./fill";
 
 /** Widest a note's text runs. */
 const NOTE_LINE_WIDTH = 110;
@@ -66,14 +66,26 @@ function paintAdvisor(node: UiNode, cx: PaintContext): Block {
 	const body: string[] = [];
 	for (const note of shown) body.push(...noteRows(theme, note, inner));
 	const hidden = notes.length - shown.length;
+	let hasMoreHint = false;
 	if (hidden > 0) {
 		const rail = theme.fg("dim", theme.symbols.symbol("advisor.rail"));
 		body.push(`  ${rail} ${theme.fg("dim", `… +${hidden} more ${hidden === 1 ? "note" : "notes"}`)}`);
+		hasMoreHint = true;
 	}
 	const cap = term.expanded ? 0 : Math.max(0, Math.floor(term.collapsedLines ?? 0));
-	if (cap > 0) body.length = Math.min(body.length, cap);
+	if (cap > 0 && body.length > cap) {
+		body.length = cap;
+		hasMoreHint = false;
+	}
 	rows.push(...body.map(line => truncate(line, inner)));
-	return { rows: rows.map(row => ` ${row}`) };
+	const paintedRows = rows.map(row => ` ${row}`);
+	const collapsible = propsOf<{ collapsible?: boolean }>(node).collapsible === true;
+	if (!collapsible) return { rows: paintedRows };
+	const toggles: ToggleTarget[] = [{ row: 0, height: 1, node, collapsed: Boolean(term.expanded) }];
+	if (!term.expanded && hasMoreHint && paintedRows.length > 1) {
+		toggles.push({ row: paintedRows.length - 1, height: 1, node, collapsed: false });
+	}
+	return { rows: paintedRows, toggles };
 }
 
 defineRolePainter("card", "omp.advisor", paintAdvisor);

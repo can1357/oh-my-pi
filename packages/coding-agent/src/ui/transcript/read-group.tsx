@@ -644,6 +644,17 @@ export class ReadGroup {
 	presentation(entry: ReadEntry): ToolPresentation {
 		this.#presentationEpoch();
 		if (entry.expanded) return "full";
+		return this.#presenterAnswer(entry);
+	}
+
+	/** Whether `entry` would draw compact or concise if not expanded. */
+	hasCompactPresentation(entry: ReadEntry): boolean {
+		this.#presentationEpoch();
+		const answer = this.#presenterAnswer(entry);
+		return answer !== "full" && answer !== "hidden";
+	}
+
+	#presenterAnswer(entry: ReadEntry): ToolPresentation {
 		const presenter = this.#presenter();
 		return (
 			presenter?.({
@@ -708,6 +719,7 @@ export interface ReadTermRow {
 
 /** One content preview. */
 export interface ReadTermPreview {
+	readonly id: string;
 	readonly status: ReadStatus;
 	readonly head: ReadTermRow;
 	readonly markdown: boolean;
@@ -741,6 +753,8 @@ export type ReadGroupTerm = {
 	/** Tree rows (several rows), previews left out. */
 	readonly tree?: readonly ReadTermRow[];
 	readonly previews?: readonly ReadTermPreview[];
+	/** Expanded entries came from a compact/concise presentation and can fold back. */
+	readonly foldable?: boolean;
 };
 
 /** A path's display parts: `?q=…` queries read like selectors, after the path. */
@@ -1086,6 +1100,7 @@ function groupTerm(
 		);
 		const usage = group.usageOf(entry.id);
 		return {
+			id: entry.id,
 			status: entry.status,
 			head,
 			markdown: previewsMarkdown(entry),
@@ -1097,6 +1112,7 @@ function groupTerm(
 			...(usage ? { usage: usageLine(usage) } : {}),
 		};
 	});
+	const foldable = entries.some(entry => entry.expanded && group.hasCompactPresentation(entry));
 	if (rows.length === 1) {
 		const row = rows[0]!;
 		const rowPreviews = previews.filter((_, i) => row.targets.some(target => target.entry === previewed[i]));
@@ -1106,6 +1122,7 @@ function groupTerm(
 			count: 1,
 			...(single ? { single } : {}),
 			previews: rowPreviews,
+			...(foldable ? { foldable: true } : {}),
 		};
 	}
 	const listed = group.rows(entries.filter(entry => !group.previews(entry)));
@@ -1115,6 +1132,7 @@ function groupTerm(
 		count: rows.length,
 		tree: listed.map((row, index) => termRow(row, usage.get(index) ?? [])),
 		previews,
+		...(foldable ? { foldable: true } : {}),
 	};
 }
 

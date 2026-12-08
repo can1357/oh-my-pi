@@ -9,7 +9,7 @@ import { releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { FormBlock, FormField, HtmlForm } from "../../../tools/html-form/parse";
 import { MAX_PICTURE_ROWS, standaloneSvg } from "../../forms/html-form/media";
@@ -19,6 +19,8 @@ import { blockLines, CAPTION_MAX_ROWS, styled } from "../forms/html-form";
 import {
 	capLines,
 	capMoreLines,
+	edgePrefixWidth,
+	framedToolToggles,
 	frameInner,
 	frameRows,
 	hangingWrap,
@@ -230,35 +232,75 @@ function draftRows(
 }
 
 /** The tail of a collapsed draft: {@link PREVIEW_WINDOW_ROWS} rows, more where the cut would tear a picture. */
-function draftTail(theme: Theme, { lines, pictures }: DraftRows): string[] {
+function draftTail(
+	theme: Theme,
+	{ lines, pictures }: DraftRows,
+): { readonly rows: string[]; readonly clipped: boolean } {
 	// SIXEL and iTerm2 anchor a picture on its first row: a picture cut below its top would not draw.
 	const cut = lines.length - (PREVIEW_WINDOW_ROWS - 1);
 	const torn = pictures.find(picture => picture.start < cut && cut < picture.end);
-	return capLines(theme, lines, torn ? lines.length - torn.start + 1 : PREVIEW_WINDOW_ROWS);
+	const max = torn ? lines.length - torn.start + 1 : PREVIEW_WINDOW_ROWS;
+	return { rows: capLines(theme, lines, max), clipped: lines.length > max };
 }
 
 function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = props.term as Partial<AskTerm> | undefined;
 	const theme = cx.theme;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	if (term?.draft) {
 		const holder: UiNode & RasterHolder = node;
 		const rasters = cx.images && props.term?.showImages !== false ? (holder[kRasters] ??= new Map()) : undefined;
 		const draft = draftRows(cx, term.draft, frameInner(cx.width), rasters);
-		return {
-			rows: frameRows(theme, cx.width, {
-				head: statusLine(theme, { glyph: statusGlyph(node, cx), title: "Ask" }),
+		const expanded = props.term?.expanded === true;
+		const tail = expanded ? { rows: draft.lines, clipped: false } : draftTail(theme, draft);
+		const glyph = statusGlyph(node, cx);
+		const rowTags: (string | undefined)[] = [];
+		const rows = frameRows(
+			theme,
+			cx.width,
+			{
+				head: statusLine(theme, { glyph, title: "Ask" }),
 				// The transcript's expand state: a live call stays unfolded natively while its body streams.
-				sections: [{ lines: props.term?.expanded === true ? draft.lines : draftTail(theme, draft) }],
+				sections: [
+					{
+						lines: tail.rows,
+						...(tail.clipped ? { tags: tail.rows.map((_, i) => (i === 0 ? "expand-hint" : undefined)) } : {}),
+					},
+				],
 				border: "borderMuted",
 				bg: outcomeBg("pending"),
-			}),
+			},
+			rowTags,
+		);
+		return {
+			rows,
+			...(foldable
+				? {
+						toggles: framedToolToggles(node, rows, {
+							foldable,
+							expanded,
+							headWidth: edgePrefixWidth(theme, glyph),
+							rowTags,
+						}),
+					}
+				: {}),
 		};
 	}
 	if (term?.fallback !== undefined) {
-		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: "Ask" });
+		const glyph = statusIcon(cx, "warning");
+		const head = statusLine(theme, { glyph, title: "Ask" });
 		const text = term.fallback ? `${head}\n${theme.fg("dim", term.fallback)}` : head;
-		return { rows: wrap(text, cx.width) };
+		const rows = wrap(text, cx.width);
+		const expanded = isExpanded(props);
+		return {
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded }],
+					}
+				: {}),
+		};
 	}
 	if (!term?.answers) return EMPTY_BLOCK;
 	const width = cx.width;
@@ -268,13 +310,23 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	if (term.timedOut)
 		content.push(...hangingWrap(" ", " ", theme.fg("dim", "auto-selected after timeout — not a user choice"), inner));
 	const glyph = term.timedOut ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
+	const rows = frameRows(theme, width, {
+		head: statusLine(theme, { glyph, title: "Ask" }),
+		sections: content.length > 0 ? [{ lines: content }] : [],
+		border: "borderMuted",
+		bg: outcomeBg(term.timedOut ? "warning" : "success"),
+	});
 	return {
-		rows: frameRows(theme, width, {
-			head: statusLine(theme, { glyph, title: "Ask" }),
-			sections: content.length > 0 ? [{ lines: content }] : [],
-			border: "borderMuted",
-			bg: outcomeBg(term.timedOut ? "warning" : "success"),
-		}),
+		rows,
+		...(foldable
+			? {
+					toggles: framedToolToggles(node, rows, {
+						foldable,
+						expanded,
+						headWidth: edgePrefixWidth(theme, glyph),
+					}),
+				}
+			: {}),
 	};
 }
 

@@ -45,6 +45,8 @@ export interface ToolTerm {
 	readonly margin?: boolean;
 	/** The transcript's expand state (what a body-less node's `collapsed` cannot carry). */
 	readonly expanded?: boolean;
+	/** The call can fold back to a compact/concise row even if its full view has no body. */
+	readonly foldable?: boolean;
 	/** The call's args. */
 	readonly args?: unknown;
 	/** False when the terminal should suppress inline result pictures. */

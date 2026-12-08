@@ -8,8 +8,8 @@
  * issue list. Reads {@link AstGrepTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { AST_GREP_PREVIEW_ROWS, type AstGrepTerm, astGrepLimitAdvice } from "../../tools/ast-grep";
 import {
 	classifyGroupedLines,
@@ -26,6 +26,7 @@ import {
 	fileRowText,
 	fitGroupsToBudget,
 	groupedLink,
+	headGlyph,
 	type HeadGlyph,
 	numberedRowLine,
 	parseIssueRows,
@@ -49,14 +50,24 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as unknown as AstGrepTerm;
 	const theme = cx.theme;
 	const width = cx.width;
-	if (term.phase === "call")
-		return {
-			rows: wrap(head(cx, term, "pending", term.skip ? [`skip:${term.skip}`] : undefined), width),
-		};
-	if (term.phase === "error")
-		return {
-			rows: wrap(`${head(cx, term, "error")}\n${errorDetail(theme, term.error ?? "")}`, width),
-		};
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
+	const prefixToggle = (glyph: HeadGlyph): ToggleTarget => ({
+		row: 0,
+		height: 1,
+		col: 0,
+		width: visibleWidth(`${headGlyph(cx, glyph)} `),
+		node,
+		collapsed: expanded,
+	});
+	if (term.phase === "call") {
+		const rows = wrap(head(cx, term, "pending", term.skip ? [`skip:${term.skip}`] : undefined), width);
+		return { rows, ...(foldable && rows.length > 0 ? { toggles: [prefixToggle("pending")] } : {}) };
+	}
+	if (term.phase === "error") {
+		const rows = wrap(`${head(cx, term, "error")}\n${errorDetail(theme, term.error ?? "")}`, width);
+		return { rows, ...(foldable && rows.length > 0 ? { toggles: [prefixToggle("error")] } : {}) };
+	}
 	const matchCount = term.matchCount ?? 0;
 	if (matchCount === 0) {
 		const meta = [theme.fg("warning", "0 matches")];
@@ -66,7 +77,8 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 			lines.push(theme.fg("warning", "Query may be mis-scoped; narrow `path` before concluding absence"));
 			lines.push(...parseIssueRows(theme, term.parseErrors, term.parseErrorsTotal));
 		}
-		return { rows: wrap(lines.join("\n"), width) };
+		const rows = wrap(lines.join("\n"), width);
+		return { rows, ...(foldable && rows.length > 0 ? { toggles: [prefixToggle("warning")] } : {}) };
 	}
 	const meta = [
 		countText(matchCount, "match"),
@@ -74,7 +86,8 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 		`searched ${term.filesSearched ?? 0}`,
 	];
 	if (term.limitReached) meta.push(theme.fg("warning", "limit reached"));
-	const header = head(cx, term, term.limitReached ? "warning" : "search", meta);
+	const toneGlyph: HeadGlyph = term.limitReached ? "warning" : "search";
+	const header = head(cx, term, toneGlyph, meta);
 	const lines = (term.output ?? "").split("\n");
 	const rows = classifyGroupedLines(lines);
 	const owners = groupedRowOwners(rows, term.links?.scope);
@@ -82,7 +95,6 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 		const first = lines[indices[0]!]!;
 		return !first.startsWith("Result limit reached") && !first.startsWith("Parse issues:");
 	});
-	const expanded = isExpanded(props);
 	const fitted = fitGroupsToBudget(
 		expanded ? groups : groups.map(group => group.filter(index => !lines[index]!.startsWith("  meta:"))),
 		expanded ? Number.POSITIVE_INFINITY : AST_GREP_PREVIEW_ROWS,
@@ -108,9 +120,16 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 	if (term.limitReached) extra.push(theme.fg("warning", astGrepLimitAdvice(term.nextSkip)));
 	if (term.parseErrors?.length)
 		extra.push(theme.fg("warning", parseIssuesLabel(term.parseErrors, term.parseErrorsTotal)));
-	return {
-		rows: [...wrap(header, width), ...treeRows(theme, items, width), ...extra.map(row => truncate(row, width, ""))],
-	};
+	const headRows = wrap(header, width);
+	const tree = treeRows(theme, items, width);
+	const allRows = [...headRows, ...tree, ...extra.map(row => truncate(row, width, ""))];
+	if (!foldable) return { rows: allRows };
+	const toggles: ToggleTarget[] = [];
+	if (headRows.length > 0) toggles.push(prefixToggle(toneGlyph));
+	if (!expanded && fitted.summary && tree.length > 0) {
+		toggles.push({ row: headRows.length + tree.length - 1, height: 1, node, collapsed: false });
+	}
+	return { rows: allRows, toggles };
 }
 
 defineToolLook("ast_grep", { paint: paintAstGrep, margin: true, inset: true });

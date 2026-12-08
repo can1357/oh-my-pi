@@ -12,7 +12,7 @@
  * Spinners turn while the result streams (`term.spinning`).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -332,26 +332,56 @@ function paintWait(node: UiNode, cx: PaintContext): Block {
 	const term = props.term ?? {};
 	const wait = term.wait as WaitTerm | undefined;
 	const width = cx.width;
+	const foldable = props.collapsible === true || term.foldable === true;
+	const expanded = term.expanded === true;
 	const line = (glyph: string, meta?: string[]): string =>
 		truncate(statusLine(theme, { glyph, title: "Wait", meta }), width);
-	if (!wait) return { rows: [line(statusIcon(cx, "pending"))] };
-	if (wait.kind === "interrupted") return { rows: [line(statusIcon(cx, "info"), ["interrupted by message"])] };
-	if (wait.kind === "empty")
+	const headToggle = (glyph: string): ToggleTarget => ({
+		row: 0,
+		height: 1,
+		col: 0,
+		width: visibleWidth(`${glyph} `),
+		node,
+		collapsed: expanded,
+	});
+	if (!wait) {
+		const glyph = statusIcon(cx, "pending");
+		return { rows: [line(glyph)], ...(foldable ? { toggles: [headToggle(glyph)] } : {}) };
+	}
+	if (wait.kind === "interrupted") {
+		const glyph = statusIcon(cx, "info");
 		return {
-			rows: [
-				line(statusIcon(cx, "warning")),
-				truncate(`${statusIcon(cx, "warning")} ${theme.fg("muted", replaceTabs(wait.text))}`, width),
-			],
+			rows: [line(glyph, ["interrupted by message"])],
+			...(foldable ? { toggles: [headToggle(glyph)] } : {}),
 		};
+	}
+	if (wait.kind === "empty") {
+		const glyph = statusIcon(cx, "warning");
+		return {
+			rows: [line(glyph), truncate(`${glyph} ${theme.fg("muted", replaceTabs(wait.text))}`, width)],
+			...(foldable ? { toggles: [headToggle(glyph)] } : {}),
+		};
+	}
 	const paint: WaitPaint = {
 		cx,
 		theme,
 		width,
-		expanded: term.expanded === true,
+		expanded,
 		partial: term.spinning === true,
 		live: term.spinning === true && cx.spinnerInterval > 0,
 	};
-	return { rows: jobsRows(paint, wait) };
+	const rows = jobsRows(paint, wait);
+	if (!foldable || rows.length === 0) return { rows };
+	const counts = { failed: 0, running: 0 };
+	for (const job of wait.jobs) {
+		if (job.status === "failed") counts.failed++;
+		else if (job.status === "running") counts.running++;
+	}
+	const glyph = statusIcon(
+		cx,
+		counts.failed > 0 ? "warning" : counts.running > 0 || wait.agents.length > 0 ? "info" : "success",
+	);
+	return { rows, toggles: [headToggle(glyph)] };
 }
 
 defineToolLook("wait", { paint: paintWait, margin: true, animated: true });

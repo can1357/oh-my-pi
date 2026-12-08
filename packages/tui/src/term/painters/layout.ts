@@ -8,7 +8,15 @@ import type { TspSpace, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { CanvasProps, UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "../../text/width";
-import { type Block, type Cell, definePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "../paint";
+import {
+	type Block,
+	type Cell,
+	definePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+	type ToggleTarget,
+} from "../paint";
 import { defineWidget } from "../widgets";
 
 /** Blank rows a spacing step stands for. */
@@ -35,11 +43,25 @@ export function styledText(theme: Theme, content: TspText | undefined): string {
 	return out;
 }
 
-/** Shift a block's cursor and hits down by `rows` and right by `cols`. */
-export function offsetBlock(block: Block, rows: number, cols: number): { cursor?: Cell; hits?: Hit[] } {
+/** Shift a toggle target down by `rows` and, when column-bounded, right by `cols`. */
+export function shiftToggle(target: ToggleTarget, rows: number, cols = 0): ToggleTarget {
+	return {
+		...target,
+		row: target.row + rows,
+		...(target.col === undefined ? {} : { col: target.col + cols }),
+	};
+}
+
+/** Shift a block's cursor, hits and toggles down by `rows` and right by `cols`. */
+export function offsetBlock(
+	block: Block,
+	rows: number,
+	cols: number,
+): { cursor?: Cell; hits?: Hit[]; toggles?: ToggleTarget[] } {
 	const cursor = block.cursor ? { row: block.cursor.row + rows, col: block.cursor.col + cols } : undefined;
 	const hits = block.hits?.map(hit => ({ ...hit, row: hit.row + rows, col: hit.col + cols }));
-	return { cursor, hits };
+	const toggles = block.toggles?.map(target => shiftToggle(target, rows, cols));
+	return { cursor, hits, toggles };
 }
 
 /**
@@ -52,6 +74,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 	const rows: string[] = [];
 	let cursor: Cell | undefined;
 	let hits: Hit[] | undefined;
+	let toggles: ToggleTarget[] | undefined;
 	let stable = 0;
 	let open = true;
 	let covering = 0;
@@ -63,6 +86,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		const shifted = offsetBlock(block, top, 0);
 		cursor ??= shifted.cursor;
 		if (shifted.hits) (hits ??= []).push(...shifted.hits);
+		if (shifted.toggles) (toggles ??= []).push(...shifted.toggles);
 		rows.push(...block.rows);
 		if (open) {
 			const head = Math.min(block.stable ?? 0, block.rows.length);
@@ -77,6 +101,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		...(covering > 0 ? { covering } : {}),
 		...(cursor ? { cursor } : {}),
 		...(hits ? { hits } : {}),
+		...(toggles ? { toggles } : {}),
 	};
 }
 
@@ -156,14 +181,34 @@ function paintRow(node: UiNode, cx: PaintContext): Block {
 	}
 	let cursor: Cell | undefined;
 	const hits: Hit[] = [];
+	const toggles: ToggleTarget[] = [];
 	let col = lead;
 	for (let i = 0; i < blocks.length; i++) {
+		const blockWidth = widths[i]!;
 		const shifted = offsetBlock(blocks[i]!, 0, col);
 		cursor ??= shifted.cursor;
 		if (shifted.hits) hits.push(...shifted.hits);
-		col += widths[i]! + between;
+		if (shifted.toggles) {
+			for (const target of shifted.toggles) {
+				const maxSpan = Math.max(0, col + blockWidth - target.col!);
+				toggles.push(
+					target.col === undefined
+						? { ...target, col, width: target.width ?? blockWidth }
+						: {
+								...target,
+								width: target.width === undefined ? maxSpan : Math.min(target.width, maxSpan),
+							},
+				);
+			}
+		}
+		col += blockWidth + between;
 	}
-	return { rows, ...(cursor ? { cursor } : {}), ...(hits.length > 0 ? { hits } : {}) };
+	return {
+		rows,
+		...(cursor ? { cursor } : {}),
+		...(hits.length > 0 ? { hits } : {}),
+		...(toggles.length > 0 ? { toggles } : {}),
+	};
 }
 
 function paintSpacer(node: UiNode): Block {

@@ -207,6 +207,11 @@ function glyphText(theme: Theme, glyph: HubGlyph | undefined): string {
 	return theme.fg(glyph.color, glyph.text ?? theme.symbols.symbol(glyph.symbol!));
 }
 
+/** Visible cell width of the non-selectable clock and status-glyph prefix of {@link recentActivityRow}. */
+export function recentActivityPrefixWidth(theme: Theme, line: HubRecentLine, width: number): number {
+	return Math.min(width, visibleWidth(`${line.clock} ${glyphText(theme, line.glyph)} `));
+}
+
 /**
  * One recent-activity row, `21:59:20 ✓ bash Checking repo states`, cut to `width`: the hub
  * inspector's rows, and the transcript's tool calls under `display.toolActivity: concise`.

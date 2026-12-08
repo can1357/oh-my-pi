@@ -161,6 +161,11 @@ export type HeadGlyph = "pending" | "search" | "success" | "warning" | "error";
  * A status head: glyph, accent title, then `: subject in scope` (muted, `in`
  * dim) and the dim ` · `-joined meta.
  */
+export function headGlyph(cx: PaintContext, kind: HeadGlyph): string {
+	const theme = cx.theme;
+	return kind === "search" ? theme.fg("accent", theme.symbols.symbol("icon.search")) : statusIcon(cx, kind);
+}
+
 export function scopedHead(
 	cx: PaintContext,
 	head: {
@@ -172,8 +177,7 @@ export function scopedHead(
 	},
 ): string {
 	const theme = cx.theme;
-	const glyph =
-		head.glyph === "search" ? theme.fg("accent", theme.symbols.symbol("icon.search")) : statusIcon(cx, head.glyph);
+	const glyph = headGlyph(cx, head.glyph);
 	let out = `${glyph} ${theme.fg("accent", head.title)}`;
 	const subject = head.subject?.replace(/\r\n?|\n/g, " ");
 	if (subject || head.scope) {

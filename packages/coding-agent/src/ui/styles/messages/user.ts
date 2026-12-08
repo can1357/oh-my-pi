@@ -196,7 +196,10 @@ function paintSynthetic(node: UiNode, cx: PaintContext): Block {
 	const rows = [` ${theme.fg("dim", truncate(stripEscapes(summary), Math.max(10, cx.width - 1)))}`];
 	const prompt = node.children().find(child => child.kind === "md");
 	if (prompt && !props.collapsed) rows.push(...bubbleRows(cx, prompt, cx.width));
-	return { rows };
+	return {
+		rows,
+		toggles: [{ row: 0, height: 1, node, collapsed: props.collapsed !== true }],
+	};
 }
 
 defineRolePainter("card", "omp.user", paintUser);

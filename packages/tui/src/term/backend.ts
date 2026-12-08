@@ -38,7 +38,7 @@ import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
-import type { KeyEvent } from "../events";
+import type { KeyEvent, UiEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
 import {
 	type Accessor,
@@ -65,6 +65,7 @@ import {
 	paintNode,
 	type PointerHover,
 	releasePaintCache,
+	type ToggleTarget,
 } from "./paint";
 import { plainTranscriptText } from "./transcript-cells";
 import {
@@ -1617,7 +1618,71 @@ export class TermBackend {
 			wheelLines: options.wheelLines ?? (() => 0),
 			copyOnSelect: options.copyOnSelect ?? (() => true),
 			copy: options.copySelection,
+			click: (node, row, col) => this.#onTranscriptClick(node, row, col),
 		}));
+	}
+
+	/** Resolve a clean fullscreen transcript click into a standard TSP `toggle` event when it hits a fold target. */
+	#onTranscriptClick(node: UiNode, row: number, col: number): boolean {
+		const window = this.#window;
+		if (!this.#running || !window) return false;
+		const main = untrack(this.#surface.main);
+		if (!main.includes(node)) return false;
+		const block = this.#paint(node, window.width);
+		let target: ToggleTarget | undefined;
+		if (block.toggles !== undefined) {
+			for (let i = block.toggles.length - 1; i >= 0; i--) {
+				const candidate = block.toggles[i]!;
+				if (row < candidate.row || row >= candidate.row + candidate.height) continue;
+				if (
+					candidate.col !== undefined &&
+					(col < candidate.col || (candidate.width !== undefined && col >= candidate.col + candidate.width))
+				) {
+					continue;
+				}
+				target = candidate;
+				break;
+			}
+		}
+		if (!target) return false;
+		const path = pathTo([node], target.node);
+		if (path.length === 0) return false;
+		// Snapshot the pre-toggle reading anchor before bubbling mutates the node's painted rows or replaces the root.
+		const prevAnchor = this.#anchor;
+		const prevAnchorIndex = prevAnchor ? main.indexOf(prevAnchor.node) : -1;
+		const prevTop = prevAnchor ? undefined : window.top;
+		const prevDoc = prevTop ? this.#index?.read() : undefined;
+		const prevEntry = prevTop && prevDoc ? prevDoc.entry(prevTop.node) : undefined;
+		const prevIndex = prevTop ? main.indexOf(prevTop.node) : -1;
+		const preAnchor =
+			prevTop && prevDoc && prevEntry ? placeReadingAnchor(prevTop, prevEntry, prevDoc, window.width) : undefined;
+		const event: UiEvent = {
+			type: "toggle",
+			key: keypathOf(path),
+			collapsed: target.collapsed,
+			...(target.item === undefined ? {} : { item: target.item }),
+		};
+		const handled = bubbleEvent(path, event);
+		if (handled) {
+			const nextMain = untrack(this.#surface.main);
+			if (prevAnchor && this.#anchor === prevAnchor && !nextMain.includes(prevAnchor.node)) {
+				const replacement =
+					prevAnchor.node === node && prevAnchorIndex >= 0 && prevAnchorIndex < nextMain.length
+						? nextMain[prevAnchorIndex]
+						: undefined;
+				if (replacement) this.#anchor = { node: replacement, row: prevAnchor.row };
+			} else if (!this.#anchor && prevTop && preAnchor) {
+				// Anchor to the pre-toggle viewport top so expanding a block below does not jump its header offscreen.
+				// Collapsing or fitting within the window automatically clears the anchor on the next compose.
+				if (nextMain.includes(prevTop.node)) {
+					this.#anchor = preAnchor;
+				} else if (prevTop.node === node && prevIndex >= 0 && prevIndex < nextMain.length) {
+					const replacement = nextMain[prevIndex];
+					if (replacement) this.#anchor = { node: replacement, row: prevTop.row };
+				}
+			}
+		}
+		return handled;
 	}
 
 	#document(width: number): TranscriptDocument {

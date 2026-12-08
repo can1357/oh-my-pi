@@ -10,7 +10,7 @@
  * Reads {@link EvalTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -26,7 +26,7 @@ import { feedModel } from "../../tools/agent-common";
 import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage, mcpProgress } from "../../tools/eval";
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
-import { codeCellRows } from "./code-cell";
+import { codeCellPainted, type FramedCellResult } from "./code-cell";
 import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
@@ -424,74 +424,101 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const width = cx.width;
 	const expanded = term.cellsExpanded ?? isExpanded(props);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const appendCellToggles = (toggles: ToggleTarget[], start: number, cell: FramedCellResult): void => {
+		if (!foldable || cell.rows.length === 0) return;
+		toggles.push({
+			row: start,
+			height: 1,
+			col: 0,
+			width: cell.headPrefixWidth,
+			node,
+			collapsed: expanded,
+		});
+		if (!expanded) {
+			for (const hintRow of cell.hintRows) {
+				toggles.push({ row: start + hintRow, height: 1, node, collapsed: false });
+			}
+			if (cell.bottomRow > 0) {
+				toggles.push({ row: start + cell.bottomRow, height: 1, node, collapsed: false });
+			}
+		}
+	};
 	const cells = term.cells;
 	if (term.phase === "call") {
 		if (cells.length === 0)
 			return {
 				rows: wrap(theme.fg("toolTitle", `\x1b[1m${theme.fg("accent", ">>>")} …\x1b[22m`), width),
+				...(foldable ? { toggles: [] } : {}),
 			};
 		const rows: string[] = [];
+		const toggles: ToggleTarget[] = [];
 		cells.forEach((cell, i) => {
 			if (i > 0) rows.push("");
-			rows.push(
-				...codeCellRows(
-					cx,
-					{
-						code: cell.code,
-						language: highlightLanguage(cell.language),
-						showLanguage: true,
-						index: i,
-						total: cells.length,
-						...(cell.title !== undefined ? { title: cell.title } : {}),
-						status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
-						codeTail: true,
-						codeMaxLines: PREVIEW_WINDOW_ROWS,
-						expanded,
-					},
-					width,
-				),
+			const start = rows.length;
+			const painted = codeCellPainted(
+				cx,
+				{
+					code: cell.code,
+					language: highlightLanguage(cell.language),
+					showLanguage: true,
+					index: i,
+					total: cells.length,
+					...(cell.title !== undefined ? { title: cell.title } : {}),
+					status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
+					codeTail: true,
+					codeMaxLines: PREVIEW_WINDOW_ROWS,
+					expanded,
+				},
+				width,
 			);
+			rows.push(...painted.rows);
+			appendCellToggles(toggles, start, painted);
 		});
-		return { rows };
+		return { rows, ...(foldable ? { toggles } : {}) };
 	}
 	const previewLines = Math.min(term.previewLines ?? 10, PREVIEW_WINDOW_ROWS);
 	const notes = callNotes(theme, term);
 	if (term.phase === "cells") {
 		const rows: string[] = [];
+		const toggles: ToggleTarget[] = [];
 		cells.forEach((cell, i) => {
 			const status = statusRows(theme, cell.events ?? [], expanded, cell.elided);
 			const output = cellOutputRows(theme, cell, expanded, previewLines, width);
 			const lines = [...output.rows];
-			if (!expanded && output.hidden > 0)
+			const outputHintLine = !expanded && output.hidden > 0 ? lines.length : undefined;
+			if (outputHintLine !== undefined)
 				lines.push(theme.fg("dim", `… ${output.hidden} more lines (${expandKeyLabel(theme)} to expand)`));
 			if (status.length > 0) {
 				if (lines.length > 0) lines.push(theme.fg("dim", "Status"));
 				lines.push(...status);
 			}
-			rows.push(
-				...codeCellRows(
-					cx,
-					{
-						code: cell.code,
-						language: highlightLanguage(cell.language),
-						showLanguage: true,
-						index: i,
-						total: cells.length,
-						...(cell.title !== undefined ? { title: cell.title } : {}),
-						...(cell.status ? { status: cell.status } : {}),
-						...(cell.durationMs !== undefined ? { duration: cell.durationMs } : {}),
-						...(lines.length > 0 ? { output: lines.join("\n"), outputMaxLines: lines.length } : {}),
-						codeTail: true,
-						codeMaxLines: PREVIEW_WINDOW_ROWS,
-						expanded,
-					},
-					width,
-				),
+			const start = rows.length;
+			const painted = codeCellPainted(
+				cx,
+				{
+					code: cell.code,
+					language: highlightLanguage(cell.language),
+					showLanguage: true,
+					index: i,
+					total: cells.length,
+					...(cell.title !== undefined ? { title: cell.title } : {}),
+					...(cell.status ? { status: cell.status } : {}),
+					...(cell.durationMs !== undefined ? { duration: cell.durationMs } : {}),
+					...(lines.length > 0 ? { output: lines.join("\n"), outputMaxLines: lines.length } : {}),
+					...(outputHintLine !== undefined ? { outputHintLine } : {}),
+					codeTail: true,
+					codeMaxLines: PREVIEW_WINDOW_ROWS,
+					expanded,
+				},
+				width,
 			);
+			rows.push(...painted.rows);
+			appendCellToggles(toggles, start, painted);
 			if (cell.agents && cell.agents.length > 0) rows.push(...agentRows(cx, cell.agents, width));
 			if (i < cells.length - 1) rows.push("");
 		});
-		return { rows: [...rows, ...imagePlaceholderRows(node, cx), ...notes] };
+		return { rows: [...rows, ...imagePlaceholderRows(node, cx), ...notes], ...(foldable ? { toggles } : {}) };
 	}
 	const output = withoutDrawnPlaceholders(
 		term.output ?? "",
@@ -510,6 +537,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 	const styled = output.split("\n").map(line => theme.fg("toolOutput", line));
 	const tail = visualTail(["", ...styled], previewLines, width);
 	const rows: string[] = [];
+	const toggles: ToggleTarget[] = [];
 	if (tail.skipped > 0) {
 		rows.push(
 			"",
@@ -521,10 +549,11 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 				width,
 			),
 		);
+		if (foldable) toggles.push({ row: 1, height: 1, node, collapsed: false });
 	}
 	rows.push(...tail.rows);
 	for (const line of [...statusBlock, ...notes]) rows.push(truncate(line, width));
-	return { rows };
+	return { rows, ...(foldable && tail.skipped > 0 ? { toggles } : {}) };
 }
 
 defineToolLook("eval", { paint: paintEval, margin: true, animated: true });

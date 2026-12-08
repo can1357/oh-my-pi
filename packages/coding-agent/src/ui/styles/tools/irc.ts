@@ -1,6 +1,6 @@
 /** `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, type PaintContext, type ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { elapsedAt } from "@oh-my-pi/pi-tui/term/painters/elapsed";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatAge } from "@oh-my-pi/pi-utils";
@@ -14,7 +14,11 @@ const COLLAPSED_LINES = 3;
 const LINE_WIDTH = 100;
 const INDENT = "  ";
 
-function bodyRows(cx: PaintContext, body: string, expanded: boolean): string[] {
+function bodyRows(
+	cx: PaintContext,
+	body: string,
+	expanded: boolean,
+): { readonly rows: string[]; readonly hasHint: boolean } {
 	const theme = cx.theme;
 	const prefix = `${INDENT}${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} `;
 	const source = body.split("\n").filter(line => line.trim());
@@ -33,17 +37,20 @@ function bodyRows(cx: PaintContext, body: string, expanded: boolean): string[] {
 		cut ||= visibleWidth(text) > cap;
 		rows.push(`${prefix}${theme.fg("toolOutput", truncate(text, cap))}`);
 	}
+	const hasHint = !expanded && (hidden > 0 || cut);
 	if (hidden > 0 || cut) {
 		const marker = hidden > 0 ? `… +${hidden} more ${hidden === 1 ? "line" : "lines"}` : "…";
 		rows.push(`${prefix}${theme.fg("dim", `${marker} ${expanded ? "" : expandHint(theme)}`.trimEnd())}`);
 	}
-	return rows;
+	return { rows, hasHint };
 }
 
 function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const props = node.props() as {
 		head?: readonly TspSpan[];
+		collapsible?: boolean;
+		collapsed?: boolean;
 		term?: { message?: IrcMessage; expanded?: boolean };
 	};
 	const head = props.head ?? [];
@@ -57,13 +64,26 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 		const ms = elapsedAt(elapsed, elapsed.props() as TspElapsedProps, cx.now());
 		meta.push(formatAge(Math.max(1, Math.round(ms / 1000))));
 	}
+	const icon = `${theme.fg("accent", theme.symbols.symbol("tool.irc"))} `;
 	const title = props.term?.message ? ircTitle(props.term.message, theme) : (head[0]?.t ?? "");
-	let line = `${theme.fg("accent", theme.symbols.symbol("tool.irc"))} ${theme.fg("accent", title)}`;
+	let line = `${icon}${theme.fg("accent", title)}`;
 	if (meta.length > 0) line += ` ${theme.fg("dim", meta.join(" · "))}`;
 	const rows = [line];
+	const expanded = props.term?.expanded === true;
 	const md = children.find(child => child.kind === "md");
-	if (md) rows.push(...bodyRows(cx, (md.props() as { text?: string }).text ?? "", props.term?.expanded === true));
-	return { rows: rows.map(row => truncate(row, cx.width)) };
+	let hasHint = false;
+	if (md) {
+		const body = bodyRows(cx, (md.props() as { text?: string }).text ?? "", expanded);
+		rows.push(...body.rows);
+		hasHint = body.hasHint;
+	}
+	const painted = rows.map(row => truncate(row, cx.width));
+	if (props.collapsible !== true) return { rows: painted };
+	const toggles: ToggleTarget[] = [
+		{ row: 0, height: 1, col: 0, width: visibleWidth(icon), node, collapsed: expanded },
+	];
+	if (hasHint && painted.length > 1) toggles.push({ row: painted.length - 1, height: 1, node, collapsed: false });
+	return { rows: painted, toggles };
 }
 
 defineRolePainter("card", "omp.irc", paintIrcCard, { prefix: true });

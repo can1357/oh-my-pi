@@ -14,9 +14,9 @@
  * frame and tint.
  */
 import { isSettled, type UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { branchRows, checklistItemText, isClosedItem, phaseTitleRow } from "@oh-my-pi/pi-tui/term/painters/checklist";
-import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspChecklistItem, TspChecklistProps } from "@oh-my-pi/pi-wire";
 import {
@@ -26,7 +26,7 @@ import {
 	TODO_STRIKE_TOTAL_FRAMES,
 } from "../../../tools/details/todo";
 import { nodePlain, stillMark } from "./agent-common";
-import { frameRows } from "./frame";
+import { edgePrefixWidth, framedToolToggles, frameRows } from "./frame";
 import { defineToolLook, toolProps } from "./look";
 
 /** Open items a collapsed phase shows. */
@@ -125,7 +125,13 @@ function struckChars(item: TspChecklistItem, frame: number | undefined): number 
 	);
 }
 
-function listRows(checklist: UiNode, cx: PaintContext, expanded: boolean, animate: boolean, width: number): string[] {
+function listRows(
+	checklist: UiNode,
+	cx: PaintContext,
+	expanded: boolean,
+	animate: boolean,
+	width: number,
+): { readonly rows: string[]; readonly tags: (string | undefined)[] } {
 	const theme = cx.theme;
 	const props = checklist.props() as TspChecklistProps & {
 		term?: ChecklistTerm;
@@ -136,12 +142,19 @@ function listRows(checklist: UiNode, cx: PaintContext, expanded: boolean, animat
 	const multi = phases.length > 1;
 	const frame = animate && struck.size > 0 ? strikeFrame(cx, checklist) : undefined;
 	const rows: string[] = [];
+	const tags: (string | undefined)[] = [];
 	phases.forEach((phase, index) => {
 		if (touched && !touched.has(phase.id)) {
-			rows.push(...wrap(phaseTitleRow(theme, phase, index, true), width));
+			const wrapped = wrap(phaseTitleRow(theme, phase, index, true), width);
+			rows.push(...wrapped);
+			for (let i = 0; i < wrapped.length; i++) tags.push(undefined);
 			return;
 		}
-		if (multi) rows.push(...wrap(phaseTitleRow(theme, phase, index, false), width));
+		if (multi) {
+			const wrapped = wrap(phaseTitleRow(theme, phase, index, false), width);
+			rows.push(...wrapped);
+			for (let i = 0; i < wrapped.length; i++) tags.push(undefined);
+		}
 		const selection = expanded ? { items: phase.items, summary: "" } : collapsedSelection(phase.items);
 		const lines = selection.items.map(item =>
 			// An item without a status (a status the list does not know) draws as pending.
@@ -152,9 +165,19 @@ function listRows(checklist: UiNode, cx: PaintContext, expanded: boolean, animat
 			),
 		);
 		if (selection.summary) lines.push(theme.fg("muted", selection.summary));
-		rows.push(...branchRows(theme, lines, multi ? "  " : "", width));
+		const itemRows = branchRows(theme, lines.slice(0, selection.items.length), multi ? "  " : "", width);
+		if (selection.summary) {
+			const branched = branchRows(theme, lines, multi ? "  " : "", width);
+			rows.push(...branched);
+			for (let i = 0; i < branched.length; i++) {
+				tags.push(i >= itemRows.length ? "expand-hint" : undefined);
+			}
+		} else {
+			rows.push(...itemRows);
+			for (let i = 0; i < itemRows.length; i++) tags.push(undefined);
+		}
 	});
-	return rows;
+	return { rows, tags };
 }
 
 function paintTodo(node: UiNode, cx: PaintContext): Block {
@@ -163,11 +186,14 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
 	const children = node.children();
 	const checklist = children.find(child => child.kind === "checklist");
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = props.term?.expanded === true;
 	if (props.tone === "error" || props.status === "error") {
 		const message = children[0] ? nodePlain(children[0]) : "";
 		const [first = "", ...rest] = message.split("\n");
+		const errGlyph = theme.fg("error", theme.symbols.symbol("status.error"));
 		const rows = frameRows(theme, width, {
-			head: `${theme.fg("error", theme.symbols.symbol("status.error"))} ${theme.fg("accent", "Todo")}`,
+			head: `${errGlyph} ${theme.fg("accent", "Todo")}`,
 			// A multi-line message leaves the error color open over its first line's padding.
 			sections: [
 				{
@@ -182,17 +208,44 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 			border: "error",
 			bg: "toolErrorBg",
 		});
-		return { rows };
+		return {
+			rows,
+			...(foldable
+				? {
+						toggles: framedToolToggles(node, rows, {
+							foldable,
+							expanded,
+							headWidth: edgePrefixWidth(theme, errGlyph),
+						}),
+					}
+				: {}),
+		};
 	}
 	const term = (props.term ?? {}) as TodoTerm;
-	if (term.ops)
+	if (term.ops) {
+		const mark = stillMark(theme, props);
+		const rows = statusLine(theme, mark, "Todo", term.ops, width);
 		return {
-			rows: statusLine(theme, stillMark(theme, props), "Todo", term.ops, width),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${mark} `), node, collapsed: expanded }],
+					}
+				: {}),
 		};
+	}
 	const glyph = theme.fg("accent", theme.symbols.symbol("tool.todo"));
 	if (!checklist) {
 		const note = children[0] ? `\n  ${theme.fg("dim", nodePlain(children[0]))}` : "";
-		return { rows: statusLine(theme, glyph, "Todo", ["0 tasks"], width, note) };
+		const rows = statusLine(theme, glyph, "Todo", ["0 tasks"], width, note);
+		return {
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [{ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded }],
+					}
+				: {}),
+		};
 	}
 	const total = ((checklist.props() as TspChecklistProps).phases ?? []).reduce(
 		(sum, phase) => sum + phase.items.length,
@@ -202,14 +255,26 @@ function paintTodo(node: UiNode, cx: PaintContext): Block {
 	const inner = Math.max(1, width - 4);
 	// The view opens natively; the terminal follows the transcript's expand state. Only a live block
 	// animates: a settled one's rows may go to scrollback, so its fresh completions draw struck.
-	const body = listRows(checklist, cx, props.term?.expanded === true, !isSettled(node), inner);
-	return {
-		rows: frameRows(theme, width, {
+	const body = listRows(checklist, cx, expanded, !isSettled(node), inner);
+	const rowTags: (string | undefined)[] = [];
+	const rows = frameRows(
+		theme,
+		width,
+		{
 			head,
-			sections: body.length > 0 ? [{ lines: body }] : [],
+			sections: body.rows.length > 0 ? [{ lines: body.rows, tags: body.tags }] : [],
 			border: "borderMuted",
-		}),
-	};
+		},
+		rowTags,
+	);
+	if (!foldable) return { rows };
+	const toggles: ToggleTarget[] = framedToolToggles(node, rows, {
+		foldable,
+		expanded,
+		headWidth: edgePrefixWidth(theme, glyph),
+		rowTags,
+	});
+	return { rows, toggles };
 }
 
 defineToolLook("todo", { paint: paintTodo, margin: true, clocked: true });

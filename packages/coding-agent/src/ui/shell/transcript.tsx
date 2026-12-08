@@ -38,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, type PaintContext, type ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
@@ -486,14 +486,34 @@ function paintBlock(node: UiNode, cx: PaintContext): Block {
 	let end = rows.length;
 	while (start < end && blankRow(rows[start]!)) start++;
 	while (end > start && blankRow(rows[end - 1]!)) end--;
-	if (start === 0 && end === rows.length && !bare) return painted;
+	const sliced = start === 0 && end === rows.length ? rows : rows.slice(start, end);
 	const shift = bare ? 1 : 0;
+	let toggles: readonly ToggleTarget[] | undefined;
+	if (painted.toggles !== undefined) {
+		if (start === 0 && end === rows.length && !bare) return painted;
+		const height = sliced.length;
+		const shifted: ToggleTarget[] = [];
+		for (const target of painted.toggles) {
+			const top = Math.max(0, target.row - start);
+			const bottom = Math.min(height, target.row + target.height - start);
+			if (bottom <= top) continue;
+			shifted.push({
+				...target,
+				row: top,
+				height: bottom - top,
+				...(target.col === undefined ? {} : { col: target.col + shift }),
+			});
+		}
+		toggles = shifted;
+	}
+	if (start === 0 && end === rows.length && !bare) return painted;
 	return {
-		rows: rows.slice(start, end),
+		rows: sliced,
 		...(painted.cursor ? { cursor: { row: painted.cursor.row - start, col: painted.cursor.col + shift } } : {}),
 		...(painted.hits
 			? { hits: painted.hits.map(hit => ({ ...hit, row: hit.row - start, col: hit.col + shift })) }
 			: {}),
+		...(toggles !== undefined ? { toggles } : {}),
 		...(painted.stable !== undefined ? { stable: Math.max(0, painted.stable - start) } : {}),
 	};
 }

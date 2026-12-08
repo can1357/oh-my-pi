@@ -20,7 +20,14 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRise } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { coveredCells, hasGraphics } from "@oh-my-pi/pi-tui/driver/output/ansi";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+	type ToggleTarget,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -30,7 +37,7 @@ import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
 import { bodySpans, paintPresenterRows } from "../figures/presented";
-import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
+import { type HubRecentLine, recentActivityPrefixWidth, recentActivityRow } from "../pickers/agent-hub";
 import { lookFor, type ToolProps, toolProps } from "./look";
 
 /** `cx` with some fields replaced (its getters keep reading the paint environment). */
@@ -189,26 +196,81 @@ function headAndTail(block: Block, rows: number): Block | undefined {
 		return kept;
 	});
 	const cursorRow = block.cursor ? (to[block.cursor.row] ?? -1) : -1;
+	const toggles = block.toggles?.flatMap(target => {
+		const kept: ToggleTarget[] = [];
+		for (let source = target.row; source < target.row + target.height; source++) {
+			const row = to[source] ?? -1;
+			if (row < 0) continue;
+			const last = kept.at(-1);
+			if (last && last.row + last.height === row) kept[kept.length - 1] = { ...last, height: last.height + 1 };
+			else kept.push({ ...target, row, height: 1 });
+		}
+		return kept;
+	});
 	return {
 		rows: [...block.rows.slice(0, head), ...tail.map(source => block.rows[source]!)],
 		...(hits && hits.length > 0 ? { hits } : {}),
+		...(block.toggles !== undefined ? { toggles: toggles ?? [] } : {}),
 		...(block.cursor && cursorRow >= 0 ? { cursor: { row: cursorRow, col: block.cursor.col } } : {}),
 	};
+}
+
+/** Build default header toggle target for a collapsible tool look that did not provide its own. */
+function defaultToolToggles(node: UiNode, props: ToolProps, block: Block): ToggleTarget[] | undefined {
+	if (block.rows.length === 0) return undefined;
+	if (!props.collapsible && !props.term?.foldable) return undefined;
+	const collapsed = props.term?.expanded !== undefined ? !props.term.expanded : props.collapsed === true;
+	const headEnd = block.heading !== undefined && block.heading > 0 ? Math.min(block.rows.length, block.heading) : 1;
+	return [{ row: 0, height: headEnd, node, collapsed: !collapsed }];
 }
 
 /** An extension presenter's compact presentation: glyph and label (or the summary), then its rows. */
 function paintCompact(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const line = props.term?.activityLine;
-	if (props.term?.compact === "concise" && line) return paintConcise(props, line, cx);
+	if (props.term?.compact === "concise" && line) {
+		const block = paintConcise(props, line, cx);
+		return {
+			...block,
+			...(props.collapsible && block.rows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: recentActivityPrefixWidth(cx.theme, line, cx.width),
+								node,
+								collapsed: !(props.collapsed === true),
+							},
+						],
+					}
+				: {}),
+		};
+	}
 	const glyph = compactGlyph(node, props, cx);
 	const withLabel = props.term?.compact === "label";
 	const shown = withLabel ? styledText(cx.theme, props.target) : compactText(props, cx);
 	const rows = [truncate(`${glyph} ${shown}`, cx.width)];
 	if (withLabel) rows.push(...paintPresenterRows(bodySpans(node), cx));
 	const limit = cx.height;
+	const visible = limit === undefined ? rows : rows.slice(0, Math.max(0, limit));
 	return {
-		rows: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
+		rows: visible,
+		...(props.collapsible && visible.length > 0
+			? {
+					toggles: [
+						{
+							row: 0,
+							height: 1,
+							col: 0,
+							width: visibleWidth(`${glyph} `),
+							node,
+							collapsed: !(props.collapsed === true),
+						},
+					],
+				}
+			: {}),
 	};
 }
 
@@ -223,6 +285,9 @@ function paintToolBlock(node: UiNode, cx: PaintContext): Block {
 		...block,
 		rows: ["", ...block.rows, ""],
 		...(block.hits ? { hits: block.hits.map(hit => ({ ...hit, row: hit.row + 1 })) } : {}),
+		...(block.toggles !== undefined
+			? { toggles: block.toggles.map(target => ({ ...target, row: target.row + 1 })) }
+			: {}),
 		...(block.cursor ? { cursor: { row: block.cursor.row + 1, col: block.cursor.col } } : {}),
 	};
 }
@@ -253,7 +318,11 @@ function linkImagePlaceholders(node: UiNode, cx: PaintContext, block: Block): Bl
 
 /** The look's rows (a boxed look in its tinted box), without margins; image placeholders linked. */
 function paintLook(node: UiNode, cx: PaintContext): Block {
-	return linkImagePlaceholders(node, cx, withPictures(node, cx, paintLookRows(node, cx)));
+	const looked = paintLookRows(node, cx);
+	const props = toolProps(node);
+	const toggles = looked.toggles ?? defaultToolToggles(node, props, looked);
+	const block = toggles !== undefined && toggles !== looked.toggles ? { ...looked, toggles } : looked;
+	return linkImagePlaceholders(node, cx, withPictures(node, cx, block));
 }
 
 function paintLookRows(node: UiNode, cx: PaintContext): Block {
@@ -265,7 +334,19 @@ function paintLookRows(node: UiNode, cx: PaintContext): Block {
 		if (inner.rows.length === 0) return EMPTY_BLOCK;
 		const key = tint(toolProps(node));
 		const rows = ["", ...inner.rows.map(row => ` ${row}`), ""].map(row => tintRow(cx.theme, key, row, cx.width));
-		return { rows, ...(inner.heading === undefined ? {} : { heading: inner.heading + 1 }) };
+		return {
+			rows,
+			...(inner.heading === undefined ? {} : { heading: inner.heading + 1 }),
+			...(inner.toggles !== undefined
+				? {
+						toggles: inner.toggles.map(target => ({
+							...target,
+							row: target.row + 1,
+							...(target.col === undefined ? {} : { col: target.col + 1 }),
+						})),
+					}
+				: {}),
+		};
 	}
 	const paddingX = look.inset ? terminalPaddingX() : 0;
 	if (paddingX > 0) {
@@ -275,6 +356,14 @@ function paintLookRows(node: UiNode, cx: PaintContext): Block {
 			...inner,
 			rows: inner.rows.map(row => (row === "" ? row : pad + row)),
 			...(inner.hits ? { hits: inner.hits.map(hit => ({ ...hit, col: hit.col + paddingX })) } : {}),
+			...(inner.toggles !== undefined
+				? {
+						toggles: inner.toggles.map(target => ({
+							...target,
+							...(target.col === undefined ? {} : { col: target.col + paddingX }),
+						})),
+					}
+				: {}),
 			...(inner.cursor ? { cursor: { row: inner.cursor.row, col: inner.cursor.col + paddingX } } : {}),
 		};
 	}
