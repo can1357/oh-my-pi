@@ -99,6 +99,7 @@ export class ExtensionListModel {
 	focused = false;
 	hovered: number | null = null;
 	scrollOffset = 0;
+	scrollPinned = false;
 	/** The search field (its text filters once it changes). */
 	search = { text: "", cursor: 0 };
 	/** The query the rows are filtered by. */
@@ -106,6 +107,7 @@ export class ExtensionListModel {
 	rows: ListRow[] = [];
 	selected = -1;
 	#rev = 0;
+	readonly #scrollRev = signal(0);
 
 	constructor(
 		extensions: Extension[],
@@ -188,8 +190,46 @@ export class ExtensionListModel {
 	}
 
 	/** Keep the selection in the window. */
-	#syncScroll(): void {
-		this.scrollOffset = scrollToShow(this.scrollOffset, this.selected, this.rows.length, this.maxVisible);
+	#syncScroll(visible = this.maxVisible): void {
+		this.scrollPinned = false;
+		this.scrollOffset = scrollToShow(this.scrollOffset, this.selected, this.rows.length, visible);
+	}
+
+	/** Drawn start offset for a window of `visible` rows. */
+	windowStart(visible = this.maxVisible): number {
+		this.#scrollRev();
+		const offset = this.scrollPinned
+			? this.scrollOffset
+			: scrollToShow(this.scrollOffset, this.selected, this.rows.length, visible);
+		return clampOffset(offset, this.rows.length, visible);
+	}
+
+	/** Clear a manual scrollbar pin once the list fits within `visible` rows. */
+	clearStaleScrollPin(visible = this.maxVisible): void {
+		if (!this.scrollPinned || this.rows.length > visible) return;
+		this.scrollPinned = false;
+		this.scrollOffset = 0;
+		this.#scrollRev.set(this.#scrollRev.peek() + 1);
+	}
+
+	/** Pan the list viewport directly to `offset` (used by scrollbar click/drag). */
+	scrollTo(offset: number, visible = this.maxVisible): void {
+		if (this.rows.length <= visible) {
+			const changed = this.scrollOffset !== 0 || this.scrollPinned;
+			this.clearStaleScrollPin(visible);
+			if (changed) {
+				this.scrollOffset = 0;
+				this.touch();
+			}
+			return;
+		}
+		const next = clampOffset(offset, this.rows.length, visible);
+		const wasPinned = this.scrollPinned;
+		this.scrollPinned = true;
+		if (!wasPinned || next !== this.scrollOffset) {
+			this.scrollOffset = next;
+			this.touch();
+		}
 	}
 
 	#notify(): void {
@@ -238,6 +278,7 @@ export class ExtensionListModel {
 	resetSelection(): void {
 		this.selected = this.rows.length > 0 ? 0 : -1;
 		this.scrollOffset = 0;
+		this.scrollPinned = false;
 		this.#notify();
 		this.touch();
 	}
@@ -247,6 +288,7 @@ export class ExtensionListModel {
 		this.search = { text: query, cursor: query.length };
 		this.#setQuery(query);
 		this.scrollOffset = 0;
+		this.scrollPinned = false;
 		this.#notify();
 		this.touch();
 	}
@@ -275,11 +317,18 @@ export class ExtensionListModel {
 		this.touch();
 	}
 
-	#move(delta: -1 | 1): void {
+	#move(delta: -1 | 1, visible = this.maxVisible): void {
+		if (this.rows.length === 0) {
+			this.scrollPinned = false;
+			return;
+		}
 		const next = Math.max(0, Math.min(this.rows.length - 1, this.selected + delta));
-		if (this.rows.length === 0 || next === this.selected) return;
+		if (next === this.selected) {
+			if (this.scrollPinned) this.#syncScroll(visible);
+			return;
+		}
 		this.selected = next;
-		this.#syncScroll();
+		this.#syncScroll(visible);
 		this.#notify();
 	}
 
@@ -295,6 +344,7 @@ export class ExtensionListModel {
 			if (this.search.text !== before) {
 				this.#setQuery(this.search.text);
 				this.scrollOffset = 0;
+				this.scrollPinned = false;
 				this.#notify();
 			}
 		}
@@ -302,17 +352,17 @@ export class ExtensionListModel {
 	}
 
 	/** Rows drawn in the window. */
-	visibleCount(): number {
+	visibleCount(visible = this.maxVisible): number {
 		if (this.rows.length === 0) return 0;
-		const start = clampOffset(this.scrollOffset, this.rows.length, this.maxVisible);
-		return Math.min(this.rows.length, start + Math.max(0, this.maxVisible)) - start;
+		const start = this.windowStart(visible);
+		return Math.min(this.rows.length, start + Math.max(0, visible)) - start;
 	}
 
 	/** The row index on line `line` of the list's face (search and blank first), or null. */
-	hitTest(line: number): number | null {
+	hitTest(line: number, visible = this.maxVisible): number | null {
 		const at = line - 2;
-		if (at < 0 || at >= this.visibleCount()) return null;
-		const index = this.scrollOffset + at;
+		if (at < 0 || at >= this.visibleCount(visible)) return null;
+		const index = this.windowStart(visible) + at;
 		return index < this.rows.length ? index : null;
 	}
 
@@ -321,21 +371,30 @@ export class ExtensionListModel {
 		this.touch();
 	}
 
-	/** A wheel notch moves the selection one row. */
-	handleWheel(delta: -1 | 1): void {
-		this.#move(delta);
+	/** A wheel notch moves the selection one row (or pans while manually scrolled via scrollbar). */
+	handleWheel(delta: -1 | 1, visible = this.maxVisible): void {
+		if (this.scrollPinned && this.rows.length > visible) {
+			this.scrollTo(this.windowStart(visible) + delta, visible);
+			return;
+		}
+		if (this.scrollPinned) this.#syncScroll(visible);
+		this.#move(delta, visible);
 		this.touch();
 	}
 
 	/** A click selects the row under the pointer, or toggles it when already selected. */
-	handleClick(line: number): void {
-		const index = this.hitTest(line);
+	handleClick(line: number, visible = this.maxVisible): void {
+		const start = this.windowStart(visible);
+		const index = this.hitTest(line, visible);
 		if (index === null) return;
+		this.scrollPinned = false;
 		if (index === this.selected) {
+			this.scrollOffset = scrollToShow(start, this.selected, this.rows.length, visible);
 			this.activateSelected();
 			return;
 		}
 		this.selected = index;
+		this.scrollOffset = scrollToShow(start, this.selected, this.rows.length, visible);
 		this.#notify();
 		this.touch();
 	}

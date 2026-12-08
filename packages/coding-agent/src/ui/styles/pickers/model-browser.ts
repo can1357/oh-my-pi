@@ -21,7 +21,12 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
-import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
+import {
+	beginScrollbarDrag,
+	scrollbar,
+	scrollbarGeometry,
+	scrollbarOffsetForRow,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -217,7 +222,7 @@ export function modelBrowserRows(theme: Theme, view: ModelBrowserView, width: nu
 		out.push(truncate(theme.style("muted", view.empty), width, symbols.ellipsis));
 		for (let i = 1; i < view.maxVisible; i++) out.push("");
 	} else {
-		const rowWidth = width - 1;
+		const rowWidth = Math.max(0, width - 1);
 		const columns = windowColumns(theme, view.rows, width);
 		const rows = view.rows.map((row, i) =>
 			modelRow(theme, view, row, columns, rowWidth, {
@@ -259,23 +264,54 @@ defineRolePainter("col", "omp.model-browser", (node, cx) => {
 	return { rows, hits };
 });
 
+const browserScrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
+
 defineRoleWidget("col", "omp.model-browser", {
-	mouse(node, mouse, at) {
+	mouse(node, mouse, at, cx, hit) {
 		const browser = browserOf(node);
 		const line = at.row - MODEL_LIST_TOP;
+		const total = browser.visible.length;
+		const visible = Math.min(total, browser.maxVisible);
+		const overflow = total > visible && visible > 0 && hit.width >= 1;
+		const drag = browserScrollbarDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			if (overflow) {
+				const geom = scrollbarGeometry(total, browser.start, visible, visible);
+				const next = scrollbarOffsetForRow(geom, line, drag.grab);
+				if (next !== browser.start) browser.scrollTo(next);
+			}
+			if (mouse.action === "release") browserScrollbarDrags.delete(node);
+			return true;
+		}
 		const row = line >= 0 && line < browser.maxVisible ? line : null;
 		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
-			browser.wheel(mouse.button === "wheel-up" ? -1 : 1, row);
+			browser.wheel(mouse.button === "wheel-up" ? -1 : 1, overflow && at.col === hit.width - 1 ? null : row);
 			return true;
 		}
 		if (mouse.action === "move") {
-			browser.hover(row);
+			browser.hover(overflow && at.col === hit.width - 1 ? null : row);
 			return true;
 		}
-		if (mouse.action === "press" && mouse.button === "left" && row !== null) {
-			browser.click(row);
-			return true;
+		if (mouse.action === "press" && mouse.button === "left") {
+			if (overflow && row !== null && at.col === hit.width - 1) {
+				const geom = scrollbarGeometry(total, browser.start, visible, visible);
+				const { grab, jump } = beginScrollbarDrag(geom, row);
+				browserScrollbarDrags.set(node, { grab });
+				cx.capturePointer?.(() => {
+					browserScrollbarDrags.delete(node);
+				});
+				if (jump !== undefined && jump !== browser.start) browser.scrollTo(jump);
+				return true;
+			}
+			if (row !== null) {
+				browser.click(row);
+				return true;
+			}
 		}
 		return false;
+	},
+	leave(node) {
+		browserOf(node).clearHover();
 	},
 });

@@ -154,8 +154,16 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		const childProps = child.props();
 		return "modal" in childProps && childProps.modal === false;
 	});
-	const covering = popup ? cx.paint(popup, cx.width).rows : [];
+	const popupBlock = popup ? cx.paint(popup, cx.width) : undefined;
+	const covering = popupBlock ? popupBlock.rows : [];
+	const popupTop = rows.length;
 	rows.push(...covering);
+	if (!term.faint && popupBlock?.hits?.length) {
+		hits ??= [];
+		for (const hit of popupBlock.hits) {
+			hits.push({ ...hit, row: hit.row + popupTop });
+		}
+	}
 	return {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),

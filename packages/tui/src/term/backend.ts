@@ -279,6 +279,8 @@ interface Placed {
 /** Active widget-owned pointer drag capture (e.g. editor drag-select). */
 interface PointerCapture {
 	readonly node: UiNode;
+	readonly item?: string;
+	readonly act?: string;
 	readonly onCancel?: () => void;
 }
 
@@ -1801,7 +1803,15 @@ export class TermBackend {
 	#setHits(hits: { readonly hit: Hit; readonly top: number; readonly left: number }[]): void {
 		this.#hits = hits;
 		const captured = this.#captured;
-		if (captured && !hits.some(entry => entry.hit.node === captured.node)) this.#cancelCapture();
+		if (
+			captured &&
+			!hits.some(
+				entry =>
+					entry.hit.node === captured.node && entry.hit.item === captured.item && entry.hit.act === captured.act,
+			)
+		) {
+			this.#cancelCapture();
+		}
 	}
 
 	#cancelCapture(): void {
@@ -1819,7 +1829,8 @@ export class TermBackend {
 		let best: { readonly hit: Hit; readonly top: number; readonly left: number } | undefined;
 		let bestDistance = Number.POSITIVE_INFINITY;
 		for (const entry of this.#hits) {
-			if (entry.hit.node !== captured.node) continue;
+			if (entry.hit.node !== captured.node || entry.hit.item !== captured.item || entry.hit.act !== captured.act)
+				continue;
 			const start = entry.top + entry.hit.row;
 			const end = start + entry.hit.height - 1;
 			const distance = viewportRow < start ? start - viewportRow : viewportRow > end ? viewportRow - end : 0;
@@ -1843,8 +1854,7 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused) {
-				this.#cancelCapture();
-				if (this.#window) this.clearHover();
+				this.clearHover();
 			}
 		} else if (
 			event.type === "mouse" &&
@@ -1884,7 +1894,10 @@ export class TermBackend {
 		if (key.kind !== "release") this.#cancelCapture();
 		const focused = this.#surface.focused();
 		const path = focused ? pathTo(this.#regions(), focused) : [];
-		if (bubbleKey(path, key)) return;
+		if (bubbleKey(path, key)) {
+			if (focused && key.kind !== "release") widgetFor(focused)?.onKeyHandled?.(focused, key);
+			return;
+		}
 		if (focused && path.length > 0) {
 			const widget = widgetFor(focused);
 			if (widget?.key?.(focused, key, this.#widgetContext(path))) return;
@@ -1905,6 +1918,13 @@ export class TermBackend {
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
 		if (pointer?.capture(mouse, viewportRow)) return;
+		const cover =
+			pointer &&
+			this.#pointerCovers.findLast(
+				rect =>
+					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
+			);
+		const firstHit = cover ? cover.firstHit : 0;
 		const captured = this.#captured;
 		if (captured) {
 			if (mouse.action === "press" && !mouse.button.startsWith("wheel-")) {
@@ -1914,12 +1934,14 @@ export class TermBackend {
 			} else if (mouse.action === "drag" || mouse.action === "release") {
 				if (mouse.button !== "left" && mouse.button !== "none") {
 					this.#cancelCapture();
+					if (mouse.action === "release") this.#trackHover(viewportRow, mouse.col, firstHit);
 					return;
 				}
 				const path = pathTo(this.#regions(), captured.node);
 				const placement = path.length > 0 ? this.#capturedPlacement(captured, viewportRow) : undefined;
 				if (!placement) {
 					this.#cancelCapture();
+					if (mouse.action === "release") this.#trackHover(viewportRow, mouse.col, firstHit);
 					return;
 				}
 				const row = viewportRow - placement.top - placement.hit.row;
@@ -1937,17 +1959,13 @@ export class TermBackend {
 					if (mouse.action === "release") captured.onCancel?.();
 					else this.#cancelCapture();
 				}
+				if (mouse.action === "release" || !this.#captured) {
+					this.#trackHover(viewportRow, mouse.col, firstHit);
+				}
 				return;
 			}
 		}
-		const cover =
-			pointer &&
-			this.#pointerCovers.findLast(
-				rect =>
-					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
-			);
-		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
+		if (!this.#captured) this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
 			const { hit, top, left } = this.#hits[i]!;
 			const row = viewportRow - top - hit.row;
@@ -1959,7 +1977,12 @@ export class TermBackend {
 			const capture =
 				mouse.action === "press" && mouse.button === "left"
 					? (onCancel?: () => void) => {
-							this.#captured = { node: hit.node, ...(onCancel ? { onCancel } : {}) };
+							this.#captured = {
+								node: hit.node,
+								...(hit.item === undefined ? {} : { item: hit.item }),
+								...(hit.act === undefined ? {} : { act: hit.act }),
+								...(onCancel ? { onCancel } : {}),
+							};
 						}
 					: undefined;
 			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path, capture), hit)) {
@@ -1999,6 +2022,7 @@ export class TermBackend {
 		}
 		const current = this.#hover.peek();
 		if (current?.node === next?.node && current?.item === next?.item && current?.act === next?.act) return;
+		if (current && current.node !== next?.node) widgetFor(current.node)?.leave?.(current.node);
 		this.#hover.set(next);
 	}
 
@@ -2006,7 +2030,11 @@ export class TermBackend {
 	clearHover(): void {
 		this.#cancelCapture();
 		if (this.#pointer?.blur()) this.requestRender();
-		if (this.#hover.peek() !== null) this.#hover.set(null);
+		const current = this.#hover.peek();
+		if (current !== null) {
+			widgetFor(current.node)?.leave?.(current.node);
+			this.#hover.set(null);
+		}
 	}
 
 	/** The paint environment (for previews rendering through the same caches). */

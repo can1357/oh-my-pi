@@ -29,18 +29,26 @@ import {
 	isSearching,
 	menuOptions,
 	PREFS_HOVER,
+	PREFS_OPT_SCROLLBAR_HIT,
 	PREFS_OPTION_HOVER,
+	PREFS_OPTION_SCROLL,
+	PREFS_SCROLL,
+	PREFS_SCROLLBAR_HIT,
 	PREFS_TAB_HOVER,
 	type PrefsItem,
+	type PrefsScrollbarMeta,
+	type PrefsScrollPin,
 	prefsItems,
 	prefsProps,
 	type PrefsRun,
 	prefsRuns,
 	type PrefsTerm,
 	pageIcon,
+	resolvePrefsScrollPin,
 	rowValue,
 	runAt,
 	selectedRow,
+	withPrefsScrollbar,
 } from "./prefs-model";
 import { styledText } from "./layout";
 import { keyCapsFor } from "./picker";
@@ -163,13 +171,17 @@ export function selectList(
 	max: number,
 	hover?: number,
 	column?: { readonly min: number; readonly max: number },
+	pinnedStart?: number,
 ): { rows: string[]; first: number } {
 	if (options.length === 0) return { rows: [theme.fg("muted", "  No items")], first: 0 };
 	const budget = Math.max(1, Math.min(options.length, max));
 	const cursor = theme.symbols.symbol("nav.cursor") || ">";
 	const overflow = options.length > budget;
 	const rowWidth = Math.max(0, width - (overflow ? 1 : 0));
-	const first = windowStart(options.length, selected, budget);
+	const first =
+		pinnedStart !== undefined
+			? Math.max(0, Math.min(pinnedStart, Math.max(0, options.length - budget)))
+			: windowStart(options.length, selected, budget);
 	let labelColumn = MENU_LABEL_COLUMN;
 	if (column) {
 		let widest = 0;
@@ -209,6 +221,31 @@ export function selectList(
 	return { rows: out, first };
 }
 
+/** Leading header rows of a form field before its control. */
+function formHeader(
+	theme: Theme,
+	width: number,
+	parts: {
+		label: string;
+		description?: string;
+		preview?: readonly string[];
+	},
+): string[] {
+	const rows: string[] = [];
+	rows.push(...wrap(theme.style("strong", theme.fg("accent", parts.label)), width));
+	if (parts.description) {
+		rows.push("");
+		rows.push(...wrap(theme.fg("muted", parts.description), width));
+	}
+	if (parts.preview) {
+		rows.push("");
+		rows.push(...wrap(theme.fg("muted", "Preview:"), width));
+		rows.push(...parts.preview);
+	}
+	rows.push("");
+	return rows;
+}
+
 /** A form field: label, description, preview, the control, error, hint — blank rows between. */
 function formField(
 	theme: Theme,
@@ -222,18 +259,7 @@ function formField(
 		hint: string;
 	},
 ): { rows: string[]; controlAt: number } {
-	const rows: string[] = [];
-	rows.push(...wrap(theme.style("strong", theme.fg("accent", parts.label)), width));
-	if (parts.description) {
-		rows.push("");
-		rows.push(...wrap(theme.fg("muted", parts.description), width));
-	}
-	if (parts.preview) {
-		rows.push("");
-		rows.push(...wrap(theme.fg("muted", "Preview:"), width));
-		rows.push(...parts.preview);
-	}
-	rows.push("");
+	const rows = formHeader(theme, width, parts);
 	const controlAt = rows.length;
 	rows.push(...parts.control);
 	rows.push("");
@@ -285,6 +311,9 @@ interface ListGeometry {
 	/** Sidebar row → the first row of its section; the sidebar spans columns [0, sidebar). */
 	sidebarHit: (string | undefined)[];
 	sidebar: number;
+	listHeight: number;
+	listStart: number;
+	overflow: boolean;
 }
 
 /** One row of a settings list: what it draws and how. */
@@ -387,8 +416,17 @@ function settingsList(
 	width: number,
 	maxVisible: number,
 	hover: string | undefined,
+	pinnedStart?: number,
 ): ListGeometry {
-	const geometry: ListGeometry = { rows: [], hit: [], sidebarHit: [], sidebar: 0 };
+	const geometry: ListGeometry = {
+		rows: [],
+		hit: [],
+		sidebarHit: [],
+		sidebar: 0,
+		listHeight: 0,
+		listStart: 0,
+		overflow: false,
+	};
 	const rows = geometry.rows;
 	const searching = isSearching(props);
 	if (items.length === 0) {
@@ -403,14 +441,21 @@ function settingsList(
 	const sectionFocus = term?.sectionFocus === true;
 	const split =
 		!searching && runs.length >= 2
-			? splitList(theme, props, term, items, runs, selected, width, maxVisible, hover)
+			? splitList(theme, props, term, items, runs, selected, width, maxVisible, hover, pinnedStart)
 			: null;
 	if (split) return split;
 
 	const height = Math.min(maxVisible, items.length);
-	const start = Math.max(0, Math.min(selected - Math.floor(height / 2), items.length - height));
+	const maxStart = Math.max(0, items.length - height);
+	const start =
+		pinnedStart !== undefined
+			? Math.max(0, Math.min(pinnedStart, maxStart))
+			: Math.max(0, Math.min(selected - Math.floor(height / 2), maxStart));
+	geometry.listHeight = height;
+	geometry.listStart = start;
+	geometry.overflow = items.length > height;
 	const labelWidth = labelColumn(items, theme);
-	const rowWidth = Math.max(0, width - (items.length > height ? 1 : 0));
+	const rowWidth = Math.max(0, width - (geometry.overflow ? 1 : 0));
 	const active = runs[runAt(runs, selected)];
 	const headingIndex = sectionFocus && active?.name ? active.first - 1 : -1;
 	const itemRows: string[] = [];
@@ -443,6 +488,7 @@ function splitList(
 	width: number,
 	maxVisible: number,
 	hover: string | undefined,
+	pinnedStart?: number,
 ): ListGeometry | null {
 	const names = runs.map(run => run.name || "Other");
 	let nameWidth = 0;
@@ -463,11 +509,24 @@ function splitList(
 	});
 	const activeStart = active.name ? active.first - 1 : active.first;
 	const height = Math.min(maxVisible, items.length);
-	const start = Math.max(0, Math.min(selected - Math.floor(height / 2), items.length - height));
+	const maxStart = Math.max(0, items.length - height);
+	const start =
+		pinnedStart !== undefined
+			? Math.max(0, Math.min(pinnedStart, maxStart))
+			: Math.max(0, Math.min(selected - Math.floor(height / 2), maxStart));
+	const overflow = items.length > height;
 	const labelWidth = labelColumn(items, theme);
-	const rowWidth = Math.max(0, paneWidth - (items.length > height ? 1 : 0));
+	const rowWidth = Math.max(0, paneWidth - (overflow ? 1 : 0));
 	const itemRows: string[] = [];
-	const geometry: ListGeometry = { rows: [], hit: [], sidebarHit: [], sidebar };
+	const geometry: ListGeometry = {
+		rows: [],
+		hit: [],
+		sidebarHit: [],
+		sidebar,
+		listHeight: height,
+		listStart: start,
+		overflow,
+	};
 	for (let r = 0; r < height; r++) {
 		const index = start + r;
 		const item = items[index];
@@ -538,19 +597,25 @@ function choiceEditor(
 	option: string | undefined,
 	filter: { text: string; cursor: number } | undefined,
 	width: number,
+	maxContentRows: number,
 	preview: readonly string[] | undefined,
 	hover: number | undefined,
+	pinnedStart?: number,
 ): EditorRows {
 	const options = menuOptions(row.control);
 	const selected = Math.max(
 		0,
 		options.findIndex(candidate => candidate.value === option),
 	);
+	const search = filter ? [menuFilterLine(theme, filter, width)] : [];
+	const headerRows = formHeader(theme, width, { label: row.label, description: row.hint, preview }).length;
+	const optionBudget = Math.max(0, Math.min(MENU_ROWS, maxContentRows - headerRows - search.length));
 	const list =
 		filter && options.length === 0
 			? { rows: [theme.fg("muted", "  No matches")], first: 0 }
-			: selectList(theme, options, selected, width, MENU_ROWS, hover);
-	const search = filter ? [menuFilterLine(theme, filter, width)] : [];
+			: optionBudget === 0
+				? { rows: [], first: 0 }
+				: selectList(theme, options, selected, width, optionBudget, hover, undefined, pinnedStart);
 	const field = formField(theme, width, {
 		label: row.label,
 		description: row.hint,
@@ -562,7 +627,7 @@ function choiceEditor(
 		rows: field.rows,
 		optionsAt: field.controlAt + search.length,
 		firstOption: list.first,
-		optionCount: Math.min(options.length, MENU_ROWS),
+		optionCount: Math.min(options.length, optionBudget),
 	};
 }
 
@@ -579,7 +644,9 @@ function multiEditor(
 	control: Extract<TspPrefsControl, { k: "multi" }>,
 	option: string | undefined,
 	width: number,
+	maxContentRows: number,
 	hover: number | undefined,
+	pinnedStart?: number,
 ): EditorRows {
 	const ordered = control.ordered === true;
 	const options = control.options.map(candidate => {
@@ -596,7 +663,12 @@ function multiEditor(
 		0,
 		control.options.findIndex(candidate => candidate.value === option),
 	);
-	const list = selectList(theme, options, selected, width, MULTI_ROWS, hover);
+	const headerRows = formHeader(theme, width, { label: row.label, description: row.hint }).length;
+	const optionBudget = Math.max(0, Math.min(MULTI_ROWS, maxContentRows - headerRows));
+	const list =
+		optionBudget === 0
+			? { rows: [], first: 0 }
+			: selectList(theme, options, selected, width, optionBudget, hover, undefined, pinnedStart);
 	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
 		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
@@ -606,7 +678,7 @@ function multiEditor(
 		rows: field.rows,
 		optionsAt: field.controlAt,
 		firstOption: list.first,
-		optionCount: Math.min(options.length, MULTI_ROWS),
+		optionCount: Math.min(options.length, optionBudget),
 	};
 }
 
@@ -744,17 +816,45 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const contentTop = 1 + strip.rows.length + 1 + (searching ? 1 : 0);
 	let content: string[];
 	const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined)();
+	const listPin = nodeState<PrefsScrollPin | null>(node, PREFS_SCROLL, () => null)();
+	const optPin = nodeState<PrefsScrollPin | null>(node, PREFS_OPTION_SCROLL, () => null)();
 	const editingRow = editing ? findPrefsRow(props, editing.row) : undefined;
+	let scrollbarMeta: PrefsScrollbarMeta | undefined;
 	if (editorNode) {
+		resolvePrefsScrollPin(node, listPin, undefined, 0, false);
+		resolvePrefsScrollPin(node, optPin, undefined, 0, false);
 		content = [...cx.paint(editorNode, inner).rows];
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
 	} else if (editing && editingRow) {
+		resolvePrefsScrollPin(node, listPin, undefined, 0, false);
 		const control = editingRow.control;
+		const options =
+			control.k === "multi"
+				? control.options.map(option => option.value)
+				: control.k === "text"
+					? []
+					: menuOptions(control).map(o => o.value);
+		const optKey = `${editing.row}\0${editing.draft ?? ""}`;
 		let editor: EditorRows;
+		let optPinnedStart: number | undefined;
 		if (control.k === "text") {
+			resolvePrefsScrollPin(node, optPin, editing.option, 0, false, optKey);
 			editor = textEditor(theme, editingRow, editing.draft ?? "", editing.cursor, inner, term?.error);
 		} else if (control.k === "multi") {
-			editor = multiEditor(theme, editingRow, control, editing.option, inner, optionHover);
+			const headerRows = formHeader(theme, inner, { label: editingRow.label, description: editingRow.hint }).length;
+			const optionBudget = Math.max(0, Math.min(MULTI_ROWS, contentRows - headerRows));
+			const optOverflow = options.length > optionBudget && optionBudget > 0 && inner >= 1;
+			optPinnedStart = resolvePrefsScrollPin(node, optPin, editing.option, options.length, optOverflow, optKey);
+			editor = multiEditor(
+				theme,
+				editingRow,
+				control,
+				editing.option,
+				inner,
+				contentRows,
+				optionHover,
+				optPinnedStart,
+			);
 		} else {
 			const menuPreview = term?.menuPreview?.rows.includes(editingRow.id)
 				? wrap(styledText(theme, term.menuPreview.line), inner)
@@ -762,7 +862,25 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 			const filter = editing.draft
 				? { text: editing.draft, cursor: editing.cursor ?? editing.draft.length }
 				: undefined;
-			editor = choiceEditor(theme, editingRow, editing.option, filter, inner, menuPreview, optionHover);
+			const headerRows = formHeader(theme, inner, {
+				label: editingRow.label,
+				description: editingRow.hint,
+				preview: menuPreview,
+			}).length;
+			const optionBudget = Math.max(0, Math.min(MENU_ROWS, contentRows - headerRows - (filter ? 1 : 0)));
+			const optOverflow = options.length > optionBudget && optionBudget > 0 && inner >= 1;
+			optPinnedStart = resolvePrefsScrollPin(node, optPin, editing.option, options.length, optOverflow, optKey);
+			editor = choiceEditor(
+				theme,
+				editingRow,
+				editing.option,
+				filter,
+				inner,
+				contentRows,
+				menuPreview,
+				optionHover,
+				optPinnedStart,
+			);
 		}
 		const footerNode =
 			control.k === "text" || control.k === "multi"
@@ -771,30 +889,57 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 		content = footerNode ? [...editor.rows, "", ...cx.paint(footerNode, inner).rows] : editor.rows;
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
 		if (editor.optionsAt !== undefined) {
-			const options =
-				control.k === "multi"
-					? control.options.map(option => option.value)
-					: menuOptions(control).map(o => o.value);
-			for (let i = 0; i < (editor.optionCount ?? 0); i++) {
+			const visibleOptions = Math.max(0, Math.min(editor.optionCount ?? 0, contentRows - editor.optionsAt));
+			const overflow = options.length > visibleOptions && visibleOptions > 0 && inner >= 1;
+			const optWidth = overflow ? Math.max(0, inner - 1) : inner;
+			for (let i = 0; i < visibleOptions; i++) {
 				const value = options[(editor.firstOption ?? 0) + i];
 				if (value === undefined) continue;
+				if (optWidth > 0) {
+					hits.push({
+						row: contentTop + editor.optionsAt + i,
+						col: 2,
+						width: optWidth,
+						height: 1,
+						node,
+						item: `opt:${value}`,
+					});
+				}
+			}
+			if (overflow) {
 				hits.push({
-					row: contentTop + editor.optionsAt + i,
-					col: 2,
-					width: inner,
-					height: 1,
+					row: contentTop + editor.optionsAt,
+					col: 2 + inner - 1,
+					width: 1,
+					height: visibleOptions,
 					node,
-					item: `opt:${value}`,
+					item: PREFS_OPT_SCROLLBAR_HIT,
 				});
+				scrollbarMeta = {
+					kind: "opt",
+					total: options.length,
+					start: editor.firstOption ?? 0,
+					visible: visibleOptions,
+					height: visibleOptions,
+					selected: editing.option,
+					pinned: optPinnedStart !== undefined,
+					context: optKey,
+				};
 			}
 		}
 	} else if (term?.body && !searching) {
+		resolvePrefsScrollPin(node, listPin, undefined, 0, false);
+		resolvePrefsScrollPin(node, optPin, undefined, 0, false);
 		const body = cx.paint(term.body, inner);
 		content = [...body.rows];
 		for (const hit of body.hits ?? []) hits.push({ ...hit, row: hit.row + contentTop, col: hit.col + 2 });
 	} else {
+		resolvePrefsScrollPin(node, optPin, undefined, 0, false);
 		const hover = nodeState(node, PREFS_HOVER, () => undefined as string | undefined)();
-		const list = settingsList(theme, props, term, items, selectedId, inner, maxVisible, hover);
+		const listKey = `${props.page ?? ""}\0${props.query ?? ""}\0${searching ? 1 : 0}\0${term?.sectionFocus ? 1 : 0}`;
+		const listOverflow = items.length > maxVisible && inner >= 1;
+		const pinnedStart = resolvePrefsScrollPin(node, listPin, selectedId, items.length, listOverflow, listKey);
+		const list = settingsList(theme, props, term, items, selectedId, inner, maxVisible, hover, pinnedStart);
 		content = list.rows;
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "content" });
 		if (list.sidebar > 0) {
@@ -804,11 +949,39 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 					hits.push({ row: contentTop + i, col: 2, width: list.sidebar, height: 1, node, item: `jump:${id}` });
 			}
 		}
+		const rowHitWidth = (list.sidebar > 0 ? inner - list.sidebar : inner) - (list.overflow ? 1 : 0);
 		for (let i = 0; i < list.hit.length; i++) {
 			const id = list.hit[i];
 			if (id === undefined) continue;
 			const left = list.sidebar > 0 ? list.sidebar : 0;
-			hits.push({ row: contentTop + i, col: 2 + left, width: inner - left, height: 1, node, item: `row:${id}` });
+			hits.push({
+				row: contentTop + i,
+				col: 2 + left,
+				width: Math.max(0, rowHitWidth),
+				height: 1,
+				node,
+				item: `row:${id}`,
+			});
+		}
+		if (list.overflow && list.listHeight > 0) {
+			hits.push({
+				row: contentTop,
+				col: 2 + inner - 1,
+				width: 1,
+				height: list.listHeight,
+				node,
+				item: PREFS_SCROLLBAR_HIT,
+			});
+			scrollbarMeta = {
+				kind: "list",
+				total: items.length,
+				start: list.listStart,
+				visible: list.listHeight,
+				height: list.listHeight,
+				selected: selectedId,
+				pinned: pinnedStart !== undefined,
+				context: listKey,
+			};
 		}
 		if (items.length > 0) {
 			const selectedItem = items.find(item => !item.heading && item.id === selectedId);
@@ -839,7 +1012,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	rows.push(frameRule(theme, width, theme.symbols.box.teeRight, theme.symbols.box.teeLeft));
 	rows.push(frameRow(theme, theme.fg("dim", footerHint(theme, props, term, runs)), width));
 	rows.push(frameRule(theme, width, theme.symbols.box.bottomLeft, theme.symbols.box.bottomRight));
-	return { rows, hits };
+	return { rows, hits: withPrefsScrollbar(node, hits, scrollbarMeta) };
 }
 
 /** While searching, the strip highlights the page of the selected result. */

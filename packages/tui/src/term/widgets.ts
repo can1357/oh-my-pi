@@ -45,10 +45,14 @@ export interface WidgetContext {
 /** A focusable kind's input behaviour. Each returns true when it consumed the input. */
 export interface Widget {
 	key?(node: UiNode, key: KeyEvent, cx: WidgetContext): boolean;
+	/** Called after a non-release key event was consumed by an `onKey` handler while `node` was focused. */
+	onKeyHandled?(node: UiNode, key: KeyEvent): void;
 	paste?(node: UiNode, paste: PasteEvent, cx: WidgetContext): boolean;
 	/** A mouse event inside the node's block, in block coordinates. */
 	/** `at` is relative to the hit rect; `hit` names the item (tab, row, option) under the pointer. */
 	mouse?(node: UiNode, mouse: MouseEvent, at: Cell, cx: WidgetContext, hit: Hit): boolean;
+	/** Called when the pointer leaves `node`'s hits (moves elsewhere or terminal loses focus). */
+	leave?(node: UiNode): void;
 }
 
 const widgets = new Map<UiKind, Widget>();

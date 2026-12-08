@@ -277,6 +277,7 @@ export class ExtensionDashboardModel {
 		this.tabFiltered = this.tabFiltered.map(update);
 		this.searchFiltered = this.searchFiltered.map(update);
 		this.selected = this.selected ? update(this.selected) : null;
+		this.list.maxVisible = Math.max(3, this.#reference().contentRows - 2);
 		this.list.setExtensions(this.searchFiltered);
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.touch();
@@ -300,6 +301,7 @@ export class ExtensionDashboardModel {
 		this.#listIndex = selected ? this.searchFiltered.indexOf(selected) : 0;
 		const index = this.tabs.findIndex(tab => tab.id === current);
 		this.activeTab = index >= 0 ? index : Math.max(0, Math.min(this.activeTab, this.tabs.length - 1));
+		this.list.maxVisible = Math.max(3, this.#reference().contentRows - 2);
 		this.list.setExtensions(this.searchFiltered);
 		this.list.setMasterSwitchProvider(this.activeProviderId());
 		if (this.selected) this.inspector.setExtension(this.selected);
@@ -388,9 +390,11 @@ export class ExtensionDashboardModel {
 			const id = tabAt(layout.tabs, tabLine, innerCol);
 			return id === undefined ? undefined : this.tabViews().find(view => view.id === id);
 		};
+		const listVisible = Math.max(3, layout.contentRows - 2);
+		this.list.maxVisible = listVisible;
 		if (event.button === "wheel-up" || event.button === "wheel-down") {
 			const delta = event.button === "wheel-down" ? 1 : -1;
-			if (overList) this.list.handleWheel(delta);
+			if (overList) this.list.handleWheel(delta, listVisible);
 			else if (overInspector) {
 				const max = Math.max(0, layout.inspectorTotal - layout.contentRows);
 				this.inspectorScroll = Math.max(0, Math.min(this.inspectorScroll + delta, max));
@@ -398,12 +402,12 @@ export class ExtensionDashboardModel {
 		} else if (event.action === "move" || event.action === "drag") {
 			const tab = overTabs ? tabUnderPointer() : undefined;
 			this.hoverTab = tab && !tab.muted ? tab.id : null;
-			this.list.setHoverIndex(overList ? this.list.hitTest(bodyLine) : null);
+			this.list.setHoverIndex(overList ? this.list.hitTest(bodyLine, listVisible) : null);
 		} else if (event.button === "left" && event.action === "press") {
 			if (overTabs) {
 				const tab = tabUnderPointer();
 				if (tab) this.selectTab(tab.id);
-			} else if (overList) this.list.handleClick(bodyLine);
+			} else if (overList) this.list.handleClick(bodyLine, listVisible);
 		}
 		this.touch();
 	}
