@@ -677,6 +677,8 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Calls whose provider reported no token counts (`Usage.tokensMissing`): `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
 	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */

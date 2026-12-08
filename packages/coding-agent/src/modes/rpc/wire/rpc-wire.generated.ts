@@ -92,6 +92,8 @@ export interface Usage {
 	aiu?: Record<string, unknown>;
 	/** The model reports AI credits and this call's billing frame never arrived. */
 	aiuMissing?: boolean;
+	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
+	tokensMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -746,6 +748,8 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Calls whose provider reported no token counts: `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree. */
 	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
