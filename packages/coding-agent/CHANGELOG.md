@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
