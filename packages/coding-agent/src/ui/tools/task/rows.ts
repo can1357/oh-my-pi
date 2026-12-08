@@ -801,7 +801,8 @@ export function progressRows(
 	lines.push(...routeLine(progress.resolvedModelRoute, cp, maxWidth));
 	lines.push(...taskSection(progress.assignment ?? progress.task, cp, cx.expanded));
 	const hook = seg(cx.glyph("tree.hook"));
-	if (running && !frozen) {
+	// A frozen card keeps its agent's last activity; only the ticking elapsed clock stops.
+	if (running) {
 		if (progress.stage)
 			lines.push(truncLine([...cp, seg(replaceTabs(sanitizeText(progress.stage)), "muted")], maxWidth, ""));
 		if (progress.currentTool) {
@@ -812,7 +813,7 @@ export function progressRows(
 				progress.currentToolArgsKey,
 			);
 			if (detail) line.push(seg(": "), seg(previewLine(sanitizeText(detail), 40), "dim"));
-			if (progress.currentToolStartMs) {
+			if (progress.currentToolStartMs && !frozen) {
 				const elapsed = cx.nowMs - progress.currentToolStartMs;
 				if (elapsed > 5000) line.push(seg(cx.glyph("sep.dot")), seg(formatDuration(elapsed), "warning"));
 			}
