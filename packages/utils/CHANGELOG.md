@@ -10,6 +10,7 @@
 ### Fixed
 
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- `parseHTML` keeps the case of camel-case SVG element names (`linearGradient`, `clipPath`, `foreignObject`, …) instead of lowercasing them, so serialized SVG still draws its gradients, clip paths and filters
 
 ## [19.4.8] - 2026-12-07
 
