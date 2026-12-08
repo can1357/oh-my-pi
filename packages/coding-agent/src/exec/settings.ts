@@ -2,6 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import { DEFAULT_ENV_DENYLIST } from "@oh-my-pi/pi-utils";
 import { combine, register, type SettingValueOf } from "../config/registry";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
@@ -211,6 +212,19 @@ export const cfgBashAllowedEnvVars = register({
 		label: "Bash Allowed Environment Variables",
 		description:
 			"Exact environment variable names allowed as leading KEY=VALUE prefixes when matching bash.patterns allow rules (no wildcards). Any value is accepted, so list only benign build/test variables; execution-altering variables (PATH, LD_PRELOAD, BASH_ENV, *_RUNNER, *_WRAPPER) allow arbitrary command execution.",
+	},
+});
+
+export const cfgBashDeniedEnvVars = register({
+	id: "bash.deniedEnvVars",
+	type: "array",
+	default: DEFAULT_ENV_DENYLIST,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Denied Environment Variables",
+		description:
+			"Exact environment variable names withheld from the shells that run bash tool commands (background and pty runs included) and ! commands, and from the programs those start, even when omp itself was launched with them. Defaults to the provider API keys the Python kernel also withholds; a list replaces the defaults, and [] forwards every variable.",
 	},
 });
 

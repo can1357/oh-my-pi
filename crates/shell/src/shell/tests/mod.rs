@@ -121,6 +121,7 @@ const fn exit_code(outcome: &RunOutcome) -> i32 {
 async fn default_session() -> ShellSessionCore {
 	let config = ShellConfig {
 		session_env:   None,
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),

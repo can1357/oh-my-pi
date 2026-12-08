@@ -173,6 +173,8 @@ async fn requested_cwd(core: &ShellSessionCore, cwd: Option<&str>) -> Result<Opt
 #[derive(Clone)]
 struct ShellConfig {
 	session_env:   Option<HashMap<String, String>>,
+	/// Names dropped from the host environment ([`ShellOptions::env_remove`]).
+	env_remove:    Vec<String>,
 	snapshot_path: Option<String>,
 	minimizer:     Option<minimizer::MinimizerConfig>,
 	filesystem:    Fs,
@@ -186,6 +188,10 @@ struct ShellConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ShellOptions {
 	pub session_env:   Option<HashMap<String, String>>,
+	/// Names dropped from this process's environment before `session_env`
+	/// applies (without case on Windows), so the session and every process it
+	/// starts never see them; `session_env` and per-command env still set them.
+	pub env_remove:    Vec<String>,
 	pub snapshot_path: Option<String>,
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
@@ -319,6 +325,7 @@ impl Shell {
 		let config = match options {
 			None => ShellConfig {
 				session_env:   None,
+				env_remove:    Vec::new(),
 				snapshot_path: None,
 				minimizer:     None,
 				filesystem:    Fs::native(),
@@ -332,6 +339,7 @@ impl Shell {
 					.map(minimizer::MinimizerConfig::from_options);
 				ShellConfig {
 					session_env: opt.session_env,
+					env_remove: opt.env_remove,
 					snapshot_path: opt.snapshot_path,
 					minimizer,
 					filesystem: opt.filesystem,
@@ -356,6 +364,7 @@ impl Shell {
 	pub fn for_process(options: ShellOptions) -> Self {
 		let mut shell = Self::with_config(ShellConfig {
 			session_env:   options.session_env,
+			env_remove:    options.env_remove,
 			snapshot_path: options.snapshot_path,
 			minimizer:     None,
 			filesystem:    options.filesystem,
@@ -521,6 +530,7 @@ pub async fn execute_shell(
 		.map(minimizer::MinimizerConfig::from_options);
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		env_remove:    Vec::new(),
 		snapshot_path: options.snapshot_path,
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
@@ -565,6 +575,7 @@ pub async fn execute_shell_streams(
 ) -> Result<ShellExecuteResult> {
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		env_remove:    Vec::new(),
 		snapshot_path: options.snapshot_path,
 		minimizer:     None,
 		filesystem:    options.filesystem,
@@ -1012,10 +1023,30 @@ fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<S
 	}
 }
 
-/// The shell's starting environment: the host's, then the session env.
+/// Whether host variable `key` is one of `names`. Windows environment lookups
+/// are case-insensitive, as for [`is_git_repo_location_var`]; POSIX names are
+/// case-sensitive.
+#[cfg(windows)]
+fn is_named_env_var(names: &[String], key: &str) -> bool {
+	names.iter().any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// Whether host variable `key` is one of `names`. Windows environment lookups
+/// are case-insensitive, as for [`is_git_repo_location_var`]; POSIX names are
+/// case-sensitive.
+#[cfg(not(windows))]
+fn is_named_env_var(names: &[String], key: &str) -> bool {
+	names.iter().any(|name| name == key)
+}
+
+/// The shell's starting environment: the host's without the names of
+/// [`ShellOptions::env_remove`], then the session env.
 fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
 	let mut vars = HashMap::new();
 	copy_env_into(&mut vars, std::env::vars_os());
+	if !config.env_remove.is_empty() {
+		vars.retain(|key, _| !is_named_env_var(&config.env_remove, key));
+	}
 	if let Some(env) = config.session_env.as_ref() {
 		apply_session_env(&mut vars, env);
 	}

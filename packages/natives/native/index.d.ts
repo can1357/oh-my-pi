@@ -4067,6 +4067,12 @@ export interface PtyArgvStartOptions {
   cwd?: string
   /** Environment variables for this command. */
   env?: Record<string, string>
+  /**
+   * Variable names dropped from this process's environment before `env`
+   * applies (without case on Windows), so the program and its children
+   * inherit none of them.
+   */
+  envRemove?: Array<string>
   /** Timeout in milliseconds before cancelling. */
   timeoutMs?: number
   /** Abort signal for cancelling the operation. */
@@ -4911,6 +4917,12 @@ export interface ShellFsStatFs {
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
   sessionEnv?: Record<string, string>
+  /**
+   * Variable names dropped from this process's environment before
+   * `sessionEnv` applies (without case on Windows): the session and every
+   * process it starts inherit none of them.
+   */
+  envRemove?: Array<string>
   /** Optional snapshot file to source on session creation. */
   snapshotPath?: string
   /** Optional per-command output minimizer configuration. */

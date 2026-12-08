@@ -723,6 +723,8 @@ async function executeUserShellPty(run: {
 	command: string;
 	cwd: string | undefined;
 	env: Record<string, string>;
+	/** Names the program must not inherit from this process ({@link ShellConfig.envRemove}). */
+	envRemove: string[];
 	pty: BashPtyOptions;
 	timeoutMs: number | undefined;
 	signal: AbortSignal | undefined;
@@ -743,6 +745,7 @@ async function executeUserShellPty(run: {
 			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
 			cwd: run.cwd,
 			env: run.env,
+			envRemove: run.envRemove,
 			timeoutMs: run.timeoutMs,
 			signal: run.signal,
 			cols: run.pty.cols,
@@ -802,7 +805,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
-	const { shell, args, env: shellEnv, prefix } = shellConfig;
+	const { shell, args, env: shellEnv, envRemove, prefix } = shellConfig;
 	const bashShell = isBashShell(shell);
 	// `!` hotkey commands on zsh/fish run in a real PTY: interactive shell
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
@@ -916,6 +919,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				command: preflight.command,
 				cwd: commandCwd,
 				env: buildUserShellPtyEnv(shellEnv, commandEnv),
+				envRemove,
 				pty: ptyRequest,
 				timeoutMs: requestedMs === 0 ? undefined : Math.max(1_000, requestedMs ?? 300_000),
 				signal: options?.signal,
@@ -940,10 +944,19 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
+		envRemove,
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	const sessionKey = buildSessionKey(
+		shell,
+		prefix,
+		snapshotPath,
+		sessionEnv,
+		envRemove,
+		options?.sessionKey,
+		minimizer,
+	);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When
@@ -959,7 +972,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			options?.seedSessionKey === undefined
 				? undefined
 				: shellSessions.get(
-						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
+						buildSessionKey(
+							shell,
+							prefix,
+							snapshotPath,
+							sessionEnv,
+							envRemove,
+							options.seedSessionKey,
+							minimizer,
+						),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
 		shellSessions.set(sessionKey, shellSession);
@@ -1245,6 +1266,7 @@ function buildSessionKey(
 	prefix: string | undefined,
 	snapshotPath: string | null,
 	env: Record<string, string>,
+	envRemove: string[],
 	agentSessionKey?: string,
 	minimizer?: MinimizerOptions,
 ): string {
@@ -1252,7 +1274,13 @@ function buildSessionKey(
 	entries.sort(([a], [b]) => a.localeCompare(b));
 	const envSerialized = entries.map(([key, value]) => `${key}=${value}`).join("\n");
 	const minimizerSerialized = minimizer ? JSON.stringify(minimizer) : "";
-	return [agentSessionKey ?? "", shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
-		"\n",
-	);
+	return [
+		agentSessionKey ?? "",
+		shell,
+		prefix ?? "",
+		snapshotPath ?? "",
+		envSerialized,
+		envRemove.join(","),
+		minimizerSerialized,
+	].join("\n");
 }

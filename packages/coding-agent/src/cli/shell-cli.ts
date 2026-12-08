@@ -27,10 +27,15 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 
 	const cwd = cmd.cwd ? path.resolve(cmd.cwd) : getProjectDir();
 	const settings = await Settings.init({ cwd });
-	const { shell, env: shellEnv } = settings.getShellConfig();
+	const { shell, env: shellEnv, envRemove } = settings.getShellConfig();
 	const snapshotPath = cmd.noSnapshot || !shell.includes("bash") ? null : await getOrCreateSnapshot(shell, shellEnv);
 	const minimizer = buildMinimizerOptions(cfgShellMinimizer.get(settings));
-	const shellSession = new Shell({ sessionEnv: shellEnv, snapshotPath: snapshotPath ?? undefined, minimizer });
+	const shellSession = new Shell({
+		sessionEnv: shellEnv,
+		envRemove,
+		snapshotPath: snapshotPath ?? undefined,
+		minimizer,
+	});
 
 	let active = false;
 	let lastChar: string | null = null;

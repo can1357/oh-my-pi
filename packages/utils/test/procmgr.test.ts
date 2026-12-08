@@ -126,6 +126,28 @@ describe("refreshShellConfigCache", () => {
 		]);
 		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
 	});
+
+	// The default list holds the Python kernel's provider keys; a configured list replaces it.
+	it("drops denied names from child shell envs and rebuilds a cached config when the list changes", async () => {
+		const project = tempProject("");
+		const result = await probe(
+			project,
+			{ OPENAI_API_KEY: "fake-default-denied", OMP_DENY_PROBE_EXTRA: "fake-extra" },
+			[
+				"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
+				"const byDefault = pick(getShellConfig().env);",
+				'const listed = pick(getShellConfig(undefined, { envRemove: ["OMP_DENY_PROBE_EXTRA"] }).env);',
+				"refreshShellConfigCache();",
+				"const refreshed = pick(getShellConfig().env);",
+				"process.stdout.write(JSON.stringify({ byDefault, listed, refreshed }));",
+			],
+		);
+		expect(result).toEqual({
+			byDefault: [null, "fake-extra"],
+			listed: ["fake-default-denied", null],
+			refreshed: [null, "fake-extra"],
+		});
+	});
 });
 
 it.each([
