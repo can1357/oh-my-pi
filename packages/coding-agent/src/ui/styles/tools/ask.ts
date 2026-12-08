@@ -1,14 +1,20 @@
 /**
- * `ask`: the form as it streams in, in a pending frame; answered questions in an outcome-tinted frame, or the
- * fallback text; nothing while the call waits (the ask panel holds the form).
+ * `ask`: the form as it streams in, in a pending frame (its `<svg>` pictures drawn as they grow); answered
+ * questions in an outcome-tinted frame, or the fallback text; nothing while the call waits (the ask panel holds
+ * the form).
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { type Accessor, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import type { CellSize } from "@oh-my-pi/pi-tui/driver/images/fit";
+import { releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { FormField, HtmlForm } from "../../../tools/html-form/parse";
+import type { FormBlock, FormField, HtmlForm } from "../../../tools/html-form/parse";
+import { MAX_PICTURE_ROWS, standaloneSvg } from "../../forms/html-form/media";
 import type { AskTerm, AskTermAnswer } from "../../tools/ask";
+import { type FigureRaster, rasterizeFigure, rasterLabel, trackFigureWork } from "../../transcript/figures/svg";
 import { blockLines, CAPTION_MAX_ROWS, styled } from "../forms/html-form";
 import {
 	capLines,
@@ -75,41 +81,160 @@ function draftFieldLines(theme: Theme, field: FormField, width: number): string[
 	return rows;
 }
 
-/** The draft form's rows `width` cells wide, parted as the ask panel parts them; pictures stay stand-ins. */
-function draftLines(cx: PaintContext, form: HtmlForm, width: number): string[] {
+/** Least time between two draws of a growing `<svg>`: each draw sends the terminal a new picture. */
+const REDRAW_MS = 250;
+
+/** One draw of a draft `<svg>`. */
+interface SvgDraw {
+	readonly markup: string;
+	readonly cell: CellSize;
+	readonly theme: Theme;
+}
+
+/**
+ * The raster of one draft `<svg>` as it grows: one draw at a time, the newest markup next, at most every
+ * {@link REDRAW_MS}. A prefix that does not draw keeps the last raster; a superseded raster's blob is released.
+ */
+class DraftRaster {
+	readonly #raster = signal<FigureRaster | undefined>(undefined);
+	#wanted: SvgDraw;
+	#drawn: SvgDraw | undefined;
+	#drawnAt = 0;
+	#drawing = false;
+
+	constructor(first: SvgDraw) {
+		this.#wanted = first;
+		void trackFigureWork(this.#draw());
+	}
+
+	/** The last raster drawn (reactive). */
+	get raster(): Accessor<FigureRaster | undefined> {
+		return this.#raster;
+	}
+
+	/** Draw `next` once the running draw lands, unless it repeats the newest draw asked for. */
+	want(next: SvgDraw): void {
+		const wanted = this.#wanted;
+		if (
+			next.markup === wanted.markup &&
+			next.theme === wanted.theme &&
+			next.cell.w === wanted.cell.w &&
+			next.cell.h === wanted.cell.h
+		)
+			return;
+		this.#wanted = next;
+		if (!this.#drawing) void trackFigureWork(this.#draw());
+	}
+
+	async #draw(): Promise<void> {
+		this.#drawing = true;
+		try {
+			while (this.#wanted !== this.#drawn) {
+				const wait = this.#drawnAt + REDRAW_MS - Date.now();
+				if (wait > 0) await Bun.sleep(wait);
+				const draw = this.#wanted;
+				this.#drawn = draw;
+				this.#drawnAt = Date.now();
+				try {
+					const raster = await rasterizeFigure(
+						standaloneSvg(draw.markup, draw.theme),
+						draw.cell,
+						MAX_PICTURE_ROWS,
+					);
+					const old = this.#raster.peek();
+					this.#raster.set(raster);
+					if (old && old.blob !== raster.blob) releaseBlob(old.blob);
+				} catch {
+					// A prefix that does not draw yet keeps the last raster.
+				}
+			}
+		} finally {
+			this.#drawing = false;
+		}
+	}
+}
+
+const kRasters = Symbol("omp.ask.draftRasters");
+
+/** A streaming ask's tool node, holding its `<svg>` rasters by content key (`c<section>.<block>`, `k<card>.<block>`). */
+interface RasterHolder {
+	[kRasters]?: Map<string, DraftRaster>;
+}
+
+/** The draft form's rows `width` cells wide, as the ask panel parts them, and where each drawn picture's rows run. */
+interface DraftRows {
+	readonly lines: string[];
+	readonly pictures: { readonly start: number; readonly end: number }[];
+}
+
+/**
+ * The draft form's rows `width` cells wide, parted as the ask panel parts them. Its `<svg>` pictures draw from
+ * `rasters` (none where the terminal draws no images); other pictures stay stand-ins.
+ */
+function draftRows(
+	cx: PaintContext,
+	form: HtmlForm,
+	width: number,
+	rasters: Map<string, DraftRaster> | undefined,
+): DraftRows {
 	const theme = cx.theme;
 	const lines: string[] = [];
+	const pictures: { start: number; end: number }[] = [];
+	const cell = cx.images?.cell();
+	const contentLines = (key: string, block: FormBlock): string[] => {
+		if (block.kind !== "svg" || !rasters || !cell) return blockLines(cx, block, width, undefined, 0);
+		const draw = { markup: block.markup, cell, theme };
+		let slot = rasters.get(key);
+		if (slot) slot.want(draw);
+		else rasters.set(key, (slot = new DraftRaster(draw)));
+		const raster = slot.raster();
+		if (!raster) return blockLines(cx, block, width, undefined, 0);
+		const rows = paintPicture(raster, { ...cx, width }, theme.fg("muted", rasterLabel("svg", raster))).rows;
+		// Where the picture lands: `lines` grows by these rows next.
+		pictures.push({ start: lines.length, end: lines.length + rows.length });
+		return [...rows];
+	};
 	// What the next row hangs under: a legend keeps the next block tight, a short caption the next field.
 	let keep: "title" | "caption" | undefined;
 	const part = (tight: boolean): void => {
 		if (lines.length > 0 && !tight) lines.push("");
 	};
-	for (const section of form.sections) {
+	form.sections.forEach((section, s) => {
 		keep = undefined;
 		if (section.title.length > 0) {
 			part(false);
 			lines.push(...wrap(theme.style("strong", styled(theme, section.title, "text")), width));
 			keep = "title";
 		}
-		for (const block of section.blocks) {
+		section.blocks.forEach((block, b) => {
 			if (block.kind === "field") {
 				part(keep !== undefined);
 				keep = undefined;
 				lines.push(...draftFieldLines(theme, block.field, width));
-				continue;
+				return;
 			}
-			const rows = blockLines(cx, block, width, undefined, 0);
 			part(keep === "title");
+			const rows = contentLines(`c${s}.${b}`, block);
 			lines.push(...rows);
 			keep = block.kind === "text" && rows.length <= CAPTION_MAX_ROWS ? "caption" : undefined;
-		}
-	}
-	for (const card of form.cards) {
+		});
+	});
+	form.cards.forEach((card, k) => {
 		part(false);
-		for (const block of card.blocks) lines.push(...blockLines(cx, block, width, undefined, 0));
+		card.blocks.forEach((block, b) => {
+			lines.push(...contentLines(`k${k}.${b}`, block));
+		});
 		lines.push(`${theme.fg("error", `← ${card.no}`)}   ${theme.fg("success", `${card.yes} →`)}`);
-	}
-	return lines;
+	});
+	return { lines, pictures };
+}
+
+/** The tail of a collapsed draft: {@link PREVIEW_WINDOW_ROWS} rows, more where the cut would tear a picture. */
+function draftTail(theme: Theme, { lines, pictures }: DraftRows): string[] {
+	// SIXEL and iTerm2 anchor a picture on its first row: a picture cut below its top would not draw.
+	const cut = lines.length - (PREVIEW_WINDOW_ROWS - 1);
+	const torn = pictures.find(picture => picture.start < cut && cut < picture.end);
+	return capLines(theme, lines, torn ? lines.length - torn.start + 1 : PREVIEW_WINDOW_ROWS);
 }
 
 function paintAsk(node: UiNode, cx: PaintContext): Block {
@@ -117,12 +242,14 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as Partial<AskTerm> | undefined;
 	const theme = cx.theme;
 	if (term?.draft) {
-		const lines = draftLines(cx, term.draft, frameInner(cx.width));
+		const holder: UiNode & RasterHolder = node;
+		const rasters = cx.images && props.term?.showImages !== false ? (holder[kRasters] ??= new Map()) : undefined;
+		const draft = draftRows(cx, term.draft, frameInner(cx.width), rasters);
 		return {
 			rows: frameRows(theme, cx.width, {
 				head: statusLine(theme, { glyph: statusGlyph(node, cx), title: "Ask" }),
 				// The transcript's expand state: a live call stays unfolded natively while its body streams.
-				sections: [{ lines: props.term?.expanded === true ? lines : capLines(theme, lines, PREVIEW_WINDOW_ROWS) }],
+				sections: [{ lines: props.term?.expanded === true ? draft.lines : draftTail(theme, draft) }],
 				border: "borderMuted",
 				bg: outcomeBg("pending"),
 			}),

@@ -40,6 +40,7 @@
 - Automatically named background jobs whose name is a single word are now numbered (`test-1`, `sleep-1`), so replies can mention them; two-word names such as `bun-test` are unchanged.
 - The `ask` tool's form now appears in the transcript while the model is still writing it, with its text, questions, and options, instead of showing "Waiting for your answer…" before the form exists.
 - The `ask` tool's form now appears in the transcript while the model is still writing it, with its text, questions, and options (and in Tern its SVG pictures, drawn as they are written), instead of showing "Waiting for your answer…" before the form exists.
+- The `ask` tool's form now appears in the transcript while the model is still writing it, with its text, questions, options, and SVG pictures (drawn as they are written, in Tern and on terminals that show images), instead of showing "Waiting for your answer…" before the form exists.
 
 ### Fixed
 
