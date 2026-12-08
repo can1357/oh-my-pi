@@ -1080,7 +1080,15 @@ export class TurnRecovery {
 					...end,
 					...(retryErrors ? { retryErrors } : {}),
 				});
-				await Promise.race([delivery, extensionWaitReleased.promise]);
+				const released = extensionWaitReleased.promise.then(() => {
+					// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
+					delivery.catch(error => {
+						logger.warn("Retry end extension delivery failed after abort", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+				});
+				await Promise.race([delivery, released]);
 			} finally {
 				this.#clearPendingRetryErrors();
 				this.#retryAttempt = 0;

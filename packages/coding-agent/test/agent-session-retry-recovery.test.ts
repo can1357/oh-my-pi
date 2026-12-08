@@ -74,7 +74,8 @@ describe("AgentSession retry recovery", () => {
 	 * to the session model, and a virtual scheduler clock; collects `auto_retry_end` events.
 	 */
 	function start(options: SessionOptions & { retry?: Record<string, unknown> } = {}) {
-		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const sessionManager =
+			options.sessionManager ?? SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
 		harness.defer(() => sessionManager.close());
 		const created = harness.create({
 			...options,
@@ -238,6 +239,70 @@ describe("AgentSession retry recovery", () => {
 		await prompt("Resume explicitly after abort");
 		expect(mock.calls).toHaveLength(2);
 		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "resumed on request" }] });
+	});
+
+	it("an abort during a recovered retry's slow end delivery neither hangs nor ends the retry twice", async () => {
+		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const endReached = Promise.withResolvers<void>();
+		const releaseHandler = Promise.withResolvers<void>();
+		const extensionRunner = await harness.extensions(pi => {
+			pi.on("auto_retry_end", async () => {
+				endReached.resolve();
+				await releaseHandler.promise;
+			});
+		}, sessionManager);
+		const { session, agent, retryEndEvents, prompt } = start({
+			sessionManager,
+			extensionRunner,
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["recovered"] },
+					{ content: ["answered the next prompt"] },
+				],
+			},
+		});
+		try {
+			const recoveringPrompt = session.prompt("Recover, then get interrupted while observers hear about it");
+			await endReached.promise;
+			// The extension still holds the success end; abort must not wait for it or cancel the closed retry.
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await recoveringPrompt;
+			expect(retryEndEvents.splice(0)).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+
+			await prompt("Ask a new question");
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				content: [{ type: "text", text: "answered the next prompt" }],
+			});
+			expect(retryEndEvents).toEqual([]);
+		} finally {
+			releaseHandler.resolve();
+		}
+	});
+
+	it("an abort while a recovered retry records its result ends the retry once, as recovered", async () => {
+		const { session, sessionManager, retryEndEvents } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered"] }] },
+		});
+		const rewriteStarted = Promise.withResolvers<void>();
+		const resumeRewrite = Promise.withResolvers<void>();
+		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			rewriteStarted.resolve();
+			await resumeRewrite.promise;
+			await rewriteEntries();
+		});
+		const recoveringPrompt = session.prompt("Recover, then get interrupted while the recovery is recorded");
+		await rewriteStarted.promise;
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+		// Let abort reach its retry cleanup while the recovered retry is still being recorded.
+		const nextImmediate = Promise.withResolvers<void>();
+		setImmediate(nextImmediate.resolve);
+		await nextImmediate.promise;
+		resumeRewrite.resolve();
+		await aborting;
+		await recoveringPrompt;
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
 	});
 
 	it.each(["before dispatch", "in flight"])("ends a retry cancelled %s before the next prompt", async phase => {
