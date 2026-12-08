@@ -21,11 +21,10 @@ declare module "@oh-my-pi/pi-agent-core" {
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
-		 * Called when a tool waits on a user's verdict that the calling run must return in its own
-		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until
-		 * the returned release runs. Absent when nothing would background the run.
+		 * Pauses the run's deadline until the returned release runs. By default, also keeps the
+		 * run in the foreground for verdicts it must return itself (such as a plan review).
 		 */
-		awaitingVerdict?(): () => void;
+		awaitingVerdict?(options?: { keepForeground: boolean }): () => void;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */

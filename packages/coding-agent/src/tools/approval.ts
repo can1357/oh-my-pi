@@ -1004,8 +1004,8 @@ export interface ApprovalRequestOptions {
 	signal?: AbortSignal;
 	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
 	sanitizeText?: (text: string) => string;
-	/** Runs right before the host's dialog opens; not when an extension answered first. */
-	onDialog?: () => void;
+	/** Starts a wait when the host opens the dialog; its release runs when the approval settles. */
+	onDialog?: () => (() => void) | undefined;
 }
 
 export interface ApprovalOutcome {
@@ -1134,6 +1134,7 @@ export class ApprovalBroker {
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
+		let releaseDialog: (() => void) | undefined;
 		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
 		const finish = (outcome: ApprovalOutcome | Error): void => {
 			if (settled) return;
@@ -1164,13 +1165,17 @@ export class ApprovalBroker {
 			if (requestedHandlers) await this.reporting.emit(openEvent(subject, prompt, answerable, signal));
 			if (settled) return;
 			if (!ui) return finish({ answer: "deny", by: "local" });
-			options.onDialog?.();
+			releaseDialog = options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
 			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
 		})().catch(error => finish(toError(error)));
-		const outcome = await promise;
-		if (signal?.aborted) throw new AbortError(signal);
-		return outcome;
+		try {
+			const outcome = await promise;
+			if (signal?.aborted) throw new AbortError(signal);
+			return outcome;
+		} finally {
+			releaseDialog?.();
+		}
 	}
 
 	/** Answer an open approval as its dialog would ({@link acceptedApprovalAnswer}); false when it is not open or the prompt does not offer `answer`. */

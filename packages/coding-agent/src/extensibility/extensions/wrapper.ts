@@ -558,7 +558,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),
 						...(secrets && { sanitizeText: secrets.sanitizeText }),
-						onDialog: () => context?.onApprovalPrompt?.(),
+						onDialog: () => {
+							context?.onApprovalPrompt?.();
+							return context?.awaitingVerdict?.({ keepForeground: false });
+						},
 					},
 				);
 			} catch (err) {

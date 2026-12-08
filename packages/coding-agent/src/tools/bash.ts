@@ -817,12 +817,8 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 	return commands > 0;
 }
 
-/**
- * The release of one {@link AgentToolContext.awaitingVerdict} wait: `deadline` (the run's) pauses, since
- * the user's time is not the run's, and `hold` (the waiting call's foreground hold) is taken, until the
- * returned release runs once.
- */
-function verdictWait(deadline: ShellDeadline | undefined, hold?: () => () => void): () => void {
+/** Pause the deadline for a user decision, optionally keeping its caller in the foreground. */
+function userWait(deadline: ShellDeadline | undefined, hold?: () => () => void): () => void {
 	deadline?.pause();
 	const release = hold?.();
 	let open = true;
@@ -1242,32 +1238,40 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			recorder: ToolCommandRecorder;
 			onChange?: () => void;
 		},
-	): ShellCommands | undefined {
+	): { commands: ShellCommands; close: () => void } | undefined {
 		// A mounted tool of that name keeps it.
 		const namespaces = { services: this.#launchEnabled, mcp: this.#mcpEnabled };
 		const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
 		if (names.length === 0 && !o2ctl) return undefined;
 		const { recorder, onChange } = options;
+		// Native shell cancellation stops waiting for JS callbacks; it does not cancel those callbacks.
+		const lifetime = new AbortController();
+		const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
 		const tools = createToolCommandHandler({
 			session: this.session,
 			toolCallId: options.toolCallId,
-			signal: options.signal,
+			signal,
 			context: options.context && { ...options.context, parentToolCallId: options.toolCallId },
 			onDispatch: (dispatch, index) => {
+				if (lifetime.signal.aborted) return;
 				recorder.finish(dispatch, index);
 				onChange?.();
 			},
 			onProgress: (dispatch, index) => {
+				if (lifetime.signal.aborted) return;
 				recorder.progress(dispatch, index);
 				onChange?.();
 			},
 		});
 		return {
-			names: o2ctl ? [...names, O2CTL_COMMAND] : [...names],
-			handler: request =>
-				o2ctl && request.name === O2CTL_COMMAND
-					? runO2ctlCommand(this.session, request, namespaces, options.signal)
-					: tools(request),
+			commands: {
+				names: o2ctl ? [...names, O2CTL_COMMAND] : [...names],
+				handler: request =>
+					o2ctl && request.name === O2CTL_COMMAND
+						? runO2ctlCommand(this.session, request, namespaces, signal)
+						: tools(request),
+			},
+			close: () => lifetime.abort(),
 		};
 	}
 
@@ -1761,18 +1765,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				details: withReplies(latestProgressDetails ?? {}),
 			});
 		};
-		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
-		// run while the call still waits on it; once backgrounded the run just waits for the user.
 		const deadline = options.timeoutMs ? new ShellDeadline(options.timeoutMs) : undefined;
 		const { onApprovalPrompt, onAwaitingVerdict } = options;
-		const toolContext: AgentToolContext | undefined = options.context && {
-			...options.context,
-			...(onApprovalPrompt && {
-				onApprovalPrompt: () => {
-					if (!backgrounded) onApprovalPrompt();
-				},
-			}),
-			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
+		const baseContext = options.context ?? this.session.getToolContext?.();
+		const toolContext: AgentToolContext | undefined = baseContext && {
+			...baseContext,
+			onApprovalPrompt: () => {
+				if (!backgrounded) onApprovalPrompt?.();
+			},
+			awaitingVerdict: wait =>
+				userWait(deadline, backgrounded || wait?.keepForeground === false ? undefined : onAwaitingVerdict),
 		};
 
 		const jobId = manager.register(
@@ -1818,6 +1820,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// A cancelled job reports nothing more, even while its command is still shutting down.
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const wallTimeStart = performance.now();
+				const shellCommands = this.#shellCommands(options.toolCommands, {
+					toolCallId: options.toolCallId,
+					// The job outlives the tool call when it backgrounds.
+					signal: runSignal,
+					context: toolContext,
+					recorder: toolCommandRecorder,
+					onChange: () => {
+						void report(latestText, {
+							output: latestText,
+							async: { state: "running", jobId, type: "bash" },
+						});
+					},
+				});
 				try {
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
@@ -1849,19 +1864,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							access,
 						).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
-						commands: this.#shellCommands(options.toolCommands, {
-							toolCallId: options.toolCallId,
-							// The job's own signal: the run outlives a call that returned when it was backgrounded.
-							signal: runSignal,
-							context: toolContext,
-							recorder: toolCommandRecorder,
-							onChange: () => {
-								void report(latestText, {
-									output: latestText,
-									async: { state: "running", jobId, type: "bash" },
-								});
-							},
-						}),
+						commands: shellCommands?.commands,
 						allocateArtifact: this.session.allocateOutputArtifact,
 						sanitizeOutput,
 						onChunk: chunk => {
@@ -1890,6 +1893,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							pids = probe;
 						},
 					}).finally(() => {
+						shellCommands?.close();
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						outputTap.close();
@@ -2764,6 +2768,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					})
 			: undefined;
+		const baseContext = ctx ?? this.session.getToolContext?.();
+		const shellCommands = interactiveUi
+			? undefined
+			: this.#shellCommands(toolCommandNameList, {
+					toolCallId,
+					signal,
+					context: baseContext && {
+						...baseContext,
+						awaitingVerdict: () => userWait(deadline),
+					},
+					recorder: toolCommandRecorder,
+					onChange: emitFrame,
+				});
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,
@@ -2803,14 +2820,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						access,
 					).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
-					// The call is the run here: a tool command's approval prompt blocks it until answered.
-					commands: this.#shellCommands(toolCommandNameList, {
-						toolCallId,
-						signal,
-						context: ctx && { ...ctx, awaitingVerdict: () => verdictWait(deadline) },
-						recorder: toolCommandRecorder,
-						onChange: emitFrame,
-					}),
+					commands: shellCommands?.commands,
 					allocateArtifact: this.session.allocateOutputArtifact,
 					sanitizeOutput,
 					// Stream the sink's own inline view rather than re-buffering chunks.
@@ -2829,7 +2839,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				});
+				}).finally(() => shellCommands?.close());
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

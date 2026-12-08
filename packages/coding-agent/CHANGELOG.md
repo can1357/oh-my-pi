@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `bash` pauses its timeout while a tool command's approval box is open. If the run ends, the box closes and a late answer cannot run the tool ([#22214](https://github.com/can1357/oh-my-pi/issues/22214)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

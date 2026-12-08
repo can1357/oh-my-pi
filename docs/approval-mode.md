@@ -17,6 +17,8 @@ When an execute-time caller supplies neither settings nor `autoApprove`, approva
 
 A mounted tool called as a bash command is approved by its own tier and `tools.approval.<tool>` policy at dispatch time, exactly like a direct call: the gate is `ExtensionToolWrapper.execute` in `packages/coding-agent/src/extensibility/extensions/wrapper.ts`, which wraps every registry tool. The outer `bash` gate treats a line made only of tool commands as `read`, so each command then passes its own approval; any other line follows the normal `bash` approval. When a command raises a prompt while the bash call is running as a foreground-backed job, the run is promoted to a background job so the prompt can be answered while the command keeps running.
 
+Time spent waiting for an answer does not count toward the bash timeout. If the bash run ends before the answer, the approval box closes and the tool does not run.
+
 ## Modes
 
 Configure with `tools.approvalMode`:

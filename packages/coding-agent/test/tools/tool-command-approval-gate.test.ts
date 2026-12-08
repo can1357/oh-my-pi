@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { type AgentTool, type AgentToolContext, type ToolApproval } from "@oh-my-pi/pi-agent-core";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -118,7 +119,10 @@ function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["
 }
 
 /** Context whose settings drive the wrapper's approval gate. */
-function context(sessionManager: SessionManager, settings: Record<string, unknown>): AgentToolContext {
+function context(
+	sessionManager: SessionManager,
+	settings: Record<string, unknown>,
+): AgentToolContext & { settings: Settings } {
 	return {
 		sessionManager,
 		modelRegistry,
@@ -187,4 +191,100 @@ it.each([
 	expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, exitCode: denied ? 1 : 0, tier });
 	if (!denied) expect(dispatch).toMatchObject({ mode: "execute" });
 	expect(executed).toEqual(denied ? [] : [args]);
+});
+
+function approvalBash(select: ExtensionUIContext["select"]) {
+	const manager = new AsyncJobManager({});
+	const sessionManager = SessionManager.inMemory(root.path());
+	const ctx = context(sessionManager, {
+		"bash.autoBackground.thresholdMs": 1_000,
+		"tools.approval": { [COMMENT_TOOL]: "prompt" },
+	});
+	const runner = runnerWith(sessionManager, select);
+	const executed: unknown[] = [];
+	const tool = new BashTool(
+		toolSession(root.path(), {
+			settings: ctx.settings,
+			asyncJobManager: manager,
+			toolCommands: commandState(runner, mountedTool(COMMENT_TOOL, executed, "write")),
+			isToolActive: name => name === "bash",
+		}),
+	);
+	return { manager, ctx, runner, tool, executed };
+}
+
+it.skipIf(process.platform === "win32")("keeps a bash job alive while its approval box is open", async () => {
+	const asked = Promise.withResolvers<string>();
+	const answer = Promise.withResolvers<string>();
+	const { manager, tool, ctx, executed } = approvalBash(async (_title, [approve]) => {
+		if (typeof approve !== "string") throw new Error("expected an approval choice label");
+		asked.resolve(approve);
+		return answer.promise;
+	});
+	try {
+		const result = await tool.execute(
+			"slow-approval",
+			{ command: `${COMMENT_TOOL} hello`, timeout: 2 },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(resultText(result)).toContain("awaiting approval");
+		const approve = await asked.promise;
+		const id = result.details?.async?.jobId;
+		const job = id && manager.getJob(id);
+		if (!job) throw new Error("expected a background job");
+		// Native shell deadlines use the platform clock.
+		await Bun.sleep(2_100);
+		const statusBeforeAnswer = job.status;
+		answer.resolve(approve);
+		await job.promise;
+		expect({ status: statusBeforeAnswer, error: job.errorText }).toEqual({ status: "running", error: undefined });
+		expect(job.resultText).toContain("commented");
+		expect(executed).toEqual([{ body: "hello" }]);
+	} finally {
+		answer.resolve("Deny");
+		await manager.dispose();
+	}
+});
+
+it.skipIf(process.platform === "win32")("closes a pending approval when its bash job fails", async () => {
+	const readyPath = path.join(root.path(), "approval-open");
+	const asked = Promise.withResolvers<AbortSignal>();
+	const answer = Promise.withResolvers<string>();
+	const { manager, tool, ctx, runner } = approvalBash(async (_title, _choices, options) => {
+		if (!options?.signal) throw new Error("expected a dismissible dialog");
+		asked.resolve(options.signal);
+		return answer.promise;
+	});
+	try {
+		const result = await tool.execute(
+			"failing-approval",
+			{
+				command: [
+					`${COMMENT_TOOL} hello >/dev/null 2>&1 &`,
+					`while [[ ! -e ${JSON.stringify(readyPath)} ]]; do sleep 0.02; done`,
+					'kill "$!"; exit 7',
+				].join("\n"),
+				async: true,
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		const id = result.details?.async?.jobId;
+		const job = id && manager.getJob(id);
+		if (!job) throw new Error("expected a background job");
+		const signal = await asked.promise;
+		const [pending] = runner.approvalBroker.list();
+		if (!pending) throw new Error("expected an open approval");
+		await Bun.write(readyPath, "");
+		await job.promise;
+		expect(job.status).toBe("failed");
+		expect(signal.aborted).toBe(true);
+		expect(runner.approvalBroker.resolve(pending.approvalId, "once")).toBe(false);
+	} finally {
+		answer.resolve("Deny");
+		await manager.dispose();
+	}
 });
