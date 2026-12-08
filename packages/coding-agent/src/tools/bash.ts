@@ -818,6 +818,15 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 }
 
 /**
+ * The signal a run's tool commands get: it aborts with the run's `signal` or once `end` runs as the run
+ * settles, so an approval a timed-out run left open closes and a late answer runs nothing (#22214).
+ */
+function toolCommandSignal(signal: AbortSignal | undefined): { signal: AbortSignal; end: () => void } {
+	const ended = new AbortController();
+	return { signal: signal ? AbortSignal.any([signal, ended.signal]) : ended.signal, end: () => ended.abort() };
+}
+
+/**
  * The release of one {@link AgentToolContext.awaitingVerdict} wait: `deadline` (the run's) pauses, since
  * the user's time is not the run's, and `hold` (the waiting call's foreground hold) is taken, until the
  * returned release runs once.
@@ -1773,6 +1782,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				},
 			}),
 			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
+			awaitingApproval: () => verdictWait(deadline),
 		};
 
 		const jobId = manager.register(
@@ -1817,6 +1827,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						: undefined;
 				// A cancelled job reports nothing more, even while its command is still shutting down.
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
+				const commandSignal = toolCommandSignal(runSignal);
 				const wallTimeStart = performance.now();
 				try {
 					const result = await executeBash(options.command, {
@@ -1852,7 +1863,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
-							signal: runSignal,
+							signal: commandSignal.signal,
 							context: toolContext,
 							recorder: toolCommandRecorder,
 							onChange: () => {
@@ -1890,6 +1901,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							pids = probe;
 						},
 					}).finally(() => {
+						commandSignal.end();
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						outputTap.close();
@@ -2746,6 +2758,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const wallTimeStart = performance.now();
 		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
 		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
+		const commandSignal = toolCommandSignal(signal);
 		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
@@ -2806,8 +2819,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {
 						toolCallId,
-						signal,
-						context: ctx && { ...ctx, awaitingVerdict: () => verdictWait(deadline) },
+						signal: commandSignal.signal,
+						context: ctx && {
+							...ctx,
+							awaitingVerdict: () => verdictWait(deadline),
+							awaitingApproval: () => verdictWait(deadline),
+						},
 						recorder: toolCommandRecorder,
 						onChange: emitFrame,
 					}),
@@ -2829,7 +2846,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				});
+				}).finally(commandSignal.end);
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
