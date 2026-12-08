@@ -47,6 +47,7 @@
 
 ### Fixed
 
+- Preserved explicit OAuth session pins to `oauth-org-policy`-blocked accounts instead of silently falling back to a blocked sibling and overwriting the pin (while keeping non-OAuth fallbacks reachable), and surfaced org-policy exclusions in unrestricted pools when no sibling can serve ([#22195](https://github.com/can1357/oh-my-pi/pull/22195) by [@pedropaulovc](https://github.com/pedropaulovc)).
 - Switching to Claude no longer replays another model’s reasoning as assistant text, preventing reasoning-extraction refusals. To preserve structured reasoning notes in the original turns’ tool results, enable `StreamOptions.relocateDemotedReasoning`.
 - Antigravity CLI now keeps the conversation active across batches of tool calls and `/shake` history elisions. If a history replay is too large, it reports an error instead of silently dropping the latest prompt ([#22176](https://github.com/can1357/oh-my-pi/issues/22176), [#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
 - Fixed concurrent sessions signing out locally stored OAuth accounts when an auth broker is configured and another session has already used the refresh token.
