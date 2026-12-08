@@ -119,7 +119,9 @@ describe("/resume <id> switch failures", () => {
 
 		expect(await executeBuiltinSlashCommand("/resume unrestorable", { ctx: mode })).toBe(true);
 
-		expect(showErrorSpy).toHaveBeenCalledWith("Could not restore model missing-provider/missing-model");
+		expect(showErrorSpy).toHaveBeenCalledWith(
+			"Could not restore model missing-provider/missing-model: provider missing-provider is not available. To restore the model, add a retry.fallbackChains key that maps the old selector to the new one.",
+		);
 		expect(session.sessionFile).toBe(previousFile);
 	});
 });

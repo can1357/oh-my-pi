@@ -83,7 +83,7 @@ export async function transcribeOpenAI(
 	const form = new FormData();
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	form.append("response_format", request.responseFormat);
 	if (request.language !== undefined) form.append("language", request.language);
 	if (request.prompt !== undefined) form.append("prompt", request.prompt);

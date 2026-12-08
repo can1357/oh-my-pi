@@ -535,7 +535,7 @@ ModelRegistry composition order:
 
 1. Load `models.yml` / `models.yaml` to establish provider overrides, custom models, model overrides, and discovery configuration.
 2. Load built-in models from `@oh-my-pi/pi-catalog` (`getBundledProviders` / `getBundledModels`), applying provider overrides and context policies.
-3. Merge cached and runtime-discovered rows. Authoritative provider catalogs can replace their bundled chat roster.
+3. Merge cached and runtime-discovered rows. Authoritative provider catalogs can replace their bundled chat roster, as can a [redirected provider](#a-built-in-provider-at-your-own-endpoint).
 4. Merge configured custom `models`, then extension-registered models:
    - a matching `provider + id` replaces transport metadata and patches defined model fields
    - otherwise append a model, filling omitted metadata from a bundled reference or local defaults
@@ -544,6 +544,42 @@ ModelRegistry composition order:
 
 Background discovery repeats the merge with custom definitions and model overrides applied after
 the discovered rows, so explicit user configuration remains effective.
+
+### A built-in provider at your own endpoint
+
+A `baseUrl` on a built-in provider (`openai`, `anthropic`, `google`, …) that is not one of that
+provider's own endpoints points it at an endpoint of yours: a gateway, a proxy, a mirror. That
+endpoint serves what it serves, which is rarely the vendor's whole catalog. Once the endpoint
+answers that provider's own discovery with a listing that holds at least one model the provider
+owns, the bundled slice stops being the provider's roster: its chat roster becomes that listing
+plus the models you declared under `models:`. A bundled row that is neither is dropped: it is not
+offered by `omp models`, not resolvable as a selector, not available to a role, and not a
+candidate for the widest-context model a compaction falls back onto. A bundled row whose id the
+endpoint lists, or that you declared, stays as the metadata that row inherits.
+
+The bundled slice stays where nothing contradicts it:
+
+- a provider at one of its own catalog endpoints, including an explicitly configured one;
+- a redirect the endpoint has not answered: discovery failed, timed out, or ran offline with
+  nothing cached from that endpoint, or the endpoint listed no model the provider owns (an empty
+  list, or only aliases and other vendors' ids). The models you declared join the bundled slice
+  there;
+- a row the redirect does not move: a provider `baseUrl` scoped by `api` (its own `api`, or the
+  apis of the models you declared) leaves every other row at the vendor's address, where the
+  bundled catalog still describes it;
+- rows of other kinds (image, speech, transcription), which an endpoint's chat list does not speak
+  for;
+- a provider id this install does not generate, a `transport: "pi-native"` gateway, and a provider
+  whose manager publishes one roster at any endpoint (an aggregator, a local server).
+
+A provider with no discovery of its own (`google-vertex`) cannot ask the endpoint. Redirected, it
+keeps the bundled slice until you declare models under it; then the models you declared are its
+chat roster.
+
+A redirected provider caches under a namespace of its endpoint and the models your `models.yml`
+declares under it, so changing either re-reads the endpoint rather than serving the previous
+roster. Models an extension registers are not part of the namespace: startup reads the cache before
+extensions register.
 
 ### Provider-model cache and static fingerprint
 
@@ -566,6 +602,16 @@ The bundled catalog remains the startup and offline baseline. Startup loads conf
 Remote rows can supply current limits, pricing, modalities, and capability flags for newly added IDs, but they cannot introduce code, arbitrary headers, or an unregistered provider. Providers whose descriptors declare endpoint discovery authoritative use that result for their available chat roster. The shared catalog is not authoritative: it does not remove bundled models when a remote row disappears.
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
+
+When `providers.<id>.baseUrl` (in models.yml or a runtime override) points a built-in provider outside
+its own catalog endpoints, its discovered rows are stored under an endpoint-scoped cache key, and
+Google discovery calls that configured endpoint. A base URL that the catalog rows carry, such as one
+an environment variable sets, does not count. Its dynamic rows are
+limited to model families the built-in provider owns: an Anthropic entry cannot add a Gemini or GPT
+row, for example. A provider whose manager pins its own cache namespace (an aggregator, a local
+server) and a provider with `transport: "pi-native"` keep their full roster. Configure a custom
+provider with `discovery.type: proxy` or `openai-models-list` when an aggregate proxy roster is
+intentional.
 
 ## Provider and model identity
 

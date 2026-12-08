@@ -2154,9 +2154,9 @@ describe("ModelRegistry", () => {
 			expect(expectedIds.length).toBeGreaterThan(1);
 
 			const registry = create({ anthropic: withInvalidModels() }, { fetch: listing });
-			const expectRoster = async () => {
+			const expectRoster = async (ids: string[]) => {
 				const rows = providerModels(registry, "anthropic");
-				expect(rows.map(model => model.id).sort()).toEqual(expectedIds);
+				expect(rows.map(model => model.id).sort()).toEqual(ids);
 				for (const row of rows) {
 					expect(row.baseUrl).toBe(gateway);
 					expect(await registry.getApiKey(row)).toBe("TEST_KEY");
@@ -2164,9 +2164,11 @@ describe("ModelRegistry", () => {
 				expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
 			};
 
-			await expectRoster();
+			await expectRoster(expectedIds);
 			await registry.refreshProvider("anthropic", "online");
-			await expectRoster();
+			// The gateway has now listed models anthropic owns, so that listing is the
+			// roster of the rows the redirect moves; it still runs on the gateway's key.
+			await expectRoster(["claude-opus-5-5", "claude-sonnet-4-5"]);
 			const message = registry.getError()?.message;
 			expect(message).toContain('Provider anthropic, model claude-opus-5-5: no "api" specified.');
 			expect(message).toContain('Provider anthropic, model claude-gateway-only: no "api" specified.');

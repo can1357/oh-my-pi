@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Google model discovery ignoring the provider's configured `baseUrl` and sending the key in the URL; a built-in provider pointed away from its own endpoint now keeps its discovered roster within its own model families, cached apart from the vendor endpoint's, and a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) appears under its bare id, sent under the listed id ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

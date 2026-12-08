@@ -91,7 +91,7 @@ export async function embedOpenAI(
 ): Promise<EmbeddingResult> {
 	const fetchImpl = options.fetch ?? fetch;
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),

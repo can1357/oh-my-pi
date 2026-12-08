@@ -2442,7 +2442,8 @@ export async function runRootCommand(
 			createdSession = await createStartupSession();
 			notifs.push({
 				kind: "warn",
-				message: `Auto resume skipped: ${sanitizeDisplayWarnings([error.message])[0]}. Started a new session without the saved history.`,
+				// The refusal ends its own sentence; drop that stop before ours.
+				message: `Auto resume skipped: ${sanitizeDisplayWarnings([error.message])[0].replace(/\.$/, "")}. Started a new session without the saved history.`,
 			});
 		}
 		const {

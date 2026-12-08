@@ -143,14 +143,22 @@ export function providersWithAuthoritativeProjectCatalog(models: readonly Model<
 	return providers;
 }
 
-/** Removes a registry layer's provider models, optionally limited to one catalog kind. */
+/**
+ * Removes a registry layer's provider models, optionally limited to one catalog
+ * kind. `keep` spares single rows of those providers: a redirected provider's
+ * roster is its endpoint's, but rows that redirect never moved, and rows the
+ * operator declared, are not the endpoint's to list.
+ */
 export function dropProviderModels(
 	models: readonly Model<Api>[],
 	providers: ReadonlySet<string>,
-	options?: { kind?: ModelKind },
+	options?: { kind?: ModelKind; keep?: (model: Model<Api>) => boolean },
 ): Model<Api>[] {
 	return models.filter(
-		model => !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind),
+		model =>
+			!providers.has(model.provider) ||
+			(options?.kind !== undefined && modelKind(model) !== options.kind) ||
+			options?.keep?.(model) === true,
 	);
 }
 

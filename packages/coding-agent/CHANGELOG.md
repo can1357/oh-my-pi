@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names the key to add (and `--model` at launch), instead of falling back to the default model ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
+- A built-in provider pointed at an endpoint of your own (`providers.<id>.baseUrl` at a gateway, a proxy or a mirror) now offers what that endpoint lists plus the models you declared under it, instead of the whole bundled catalog for that vendor, once the endpoint has listed at least one model that provider owns. A model the endpoint does not serve is then no longer listed by `omp models`, chosen by a role, or picked as the widest-context fallback a compaction walks onto. Nothing changes for a provider at its own endpoint, and a redirect the endpoint has not answered — discovery failed, timed out or ran offline with nothing cached, or the listing held no model the provider owns — keeps its bundled catalog, with your declared models added ([#21151](https://github.com/can1357/oh-my-pi/pull/21151) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

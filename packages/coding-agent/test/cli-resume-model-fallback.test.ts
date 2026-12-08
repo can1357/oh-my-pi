@@ -146,7 +146,8 @@ describe("headless startup resume", () => {
 							{
 								type: "notice",
 								level: "error",
-								message: "Could not restore model local/missing-model",
+								// `local` is an implicit keyless provider, so only the model is missing.
+								message: "Could not restore model local/missing-model. Use --model to choose a model.",
 								source: "session-model-restore",
 							},
 						]);
