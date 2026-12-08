@@ -2903,7 +2903,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/** Automatic submissions clear the composer, so they hold while it has a draft. Image chips show in the text; a deleted chip's leftover `pendingImages` slot does not count. */
+	/**
+	 * Automatic submissions clear the composer, so they hold while it has a draft.
+	 * Image chips show in the text; a deleted chip's leftover `pendingImages` slot does not count.
+	 */
 	#composerHasDraft(): boolean {
 		return this.composer.text().trim().length > 0;
 	}
@@ -2949,7 +2952,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// An exhausted budget ends the loop before the condition command runs one last time for nothing.
 		if (isLoopLimitExhausted(this.loopLimit)) return this.disableLoopMode("Loop limit reached. Loop mode disabled.");
 		// A draft holds the iteration but never outlives the budget.
-		if (this.#isLoopIterationBlocked()) return defer();
+		if (this.#composerHasDraft()) return defer();
 		// The gate precedes the budget consume (a halt never burns an iteration) and follows the blocked check.
 		if (this.loopCondition && !(await this.#passesLoopCondition(prompt))) return;
 		// The gate awaited a child process: a turn or /vibe may have started meanwhile.
