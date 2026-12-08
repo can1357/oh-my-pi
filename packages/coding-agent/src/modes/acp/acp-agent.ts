@@ -3117,11 +3117,12 @@ export class AcpAgent implements Agent {
 			message.role === "custom" ||
 			message.role === "hookMessage"
 		) {
-			const content: PromptRequest["prompt"] =
-				message.role === "user" && typeof message.content === "string" && message.content.length > 0
-					? [{ type: "text", text: message.content }]
-					: this.#extractReplayContent(message.content, undefined);
-			return this.#wrapReplayContent(sessionId, content, "user_message_chunk", crypto.randomUUID());
+			return this.#wrapReplayContent(
+				sessionId,
+				this.#extractReplayContent(message.content, undefined),
+				"user_message_chunk",
+				crypto.randomUUID(),
+			);
 		}
 		if (
 			message.role === "toolResult" &&
@@ -3321,7 +3322,10 @@ export class AcpAgent implements Agent {
 
 	#extractReplayContent(content: unknown, errorMessage: string | undefined): PromptRequest["prompt"] {
 		const replay: PromptRequest["prompt"] = [];
-		if (Array.isArray(content)) {
+		// User, developer and custom messages may store their body as a plain string.
+		if (typeof content === "string") {
+			if (content.length > 0) replay.push({ type: "text", text: content });
+		} else if (Array.isArray(content)) {
 			for (const item of content) {
 				if (typeof item !== "object" || item === null || !("type" in item)) {
 					continue;
