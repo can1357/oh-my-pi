@@ -113,12 +113,13 @@ export class SessionFocusController {
 			if (!attachment) return;
 		} else {
 			++this.#attachGeneration;
+			const previousSession = this.#attachedSession;
 			this.#focusedAgentId = id;
 			this.#attachedSession = session;
 			const ref = this.registry.get(id);
 			this.#handedOverAt = ref?.status === "running" ? undefined : ref?.lifecycle?.acceptedAt;
 			this.#registryUnsubscribe ??= this.registry.onChange(e => this.#onRegistryEvent(e));
-			attachment = this.#attach(session);
+			attachment = this.#attach(session, previousSession);
 			this.#focusAttachment = attachment;
 		}
 		try {
@@ -157,9 +158,10 @@ export class SessionFocusController {
 	 */
 	async #detachToMain(): Promise<void> {
 		if (!this.#focusedAgentId) return;
+		const previousSession = this.#attachedSession;
 		this.#focusedAgentId = undefined;
 		this.#attachedSession = undefined;
-		await this.#attach(this.ctx.session);
+		await this.#attach(this.ctx.session, previousSession);
 	}
 
 	dispose(): void {
@@ -233,10 +235,14 @@ export class SessionFocusController {
 	}
 
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
-	async #attach(target: AgentViewSession): Promise<void> {
+	async #attach(target: AgentViewSession, previousSession?: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
+			if (previousSession && previousSession !== this.ctx.session && previousSession !== target) {
+				this.ctx.eventController.clearStaleAutoCompactionSpec(previousSession);
+			}
 			this.ctx.unsubscribe?.();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });
 			this.ctx.eventController.resetTranscriptAnchors();
@@ -310,7 +316,7 @@ export class SessionFocusController {
 				// Keep a failed main replay subscribed; never recursively recover it.
 				if (target !== this.ctx.session) {
 					try {
-						await this.#attach(this.ctx.session);
+						await this.#attach(this.ctx.session, target);
 					} catch (recoveryError) {
 						throw new AggregateError(
 							[error, recoveryError],
@@ -362,7 +368,19 @@ export class SessionFocusController {
 		this.ctx.eventController.retargetView(target, runOpen);
 		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		}
+		if (!target.isCompacting) {
+			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
+		} else {
+			const tracked = this.ctx.eventController.compactionWorkingSpec(target);
+			if (tracked) {
+				this.ctx.showWorking(tracked.kind, {
+					...tracked.spec,
+					interruptKey: this.ctx.maintenanceInterruptKey(),
+				});
+			}
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
