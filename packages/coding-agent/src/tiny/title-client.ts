@@ -282,19 +282,30 @@ export class TinyTitleClient {
 	#progressListeners = new Set<(event: TinyTitleProgressEvent) => void>();
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
+	#generation = 0;
 
-	async #openSpec(modelKey: TinyLocalModelKey): Promise<InferOpenSpec> {
+	async #openSpec(modelKey: TinyLocalModelKey, isActive: () => boolean): Promise<InferOpenSpec> {
+		const generation = this.#generation;
+		const active = (): boolean => this.#generation === generation && isActive();
 		const modelEnv = tinyModelEnv();
 		if (tinyWorkerUsesMlx()) {
 			try {
-				return await mlxOpenSpec(modelKey, modelEnv, event => this.#emitProgress(event));
+				return await mlxOpenSpec(modelKey, modelEnv, event => {
+					if (active()) this.#emitProgress(event);
+				});
 			} catch (error) {
+				if (!active()) {
+					throw new Error("tiny worker terminated");
+				}
 				mlxUnavailable = true;
 				const message = error instanceof Error ? error.message : String(error);
 				logger.warn("tiny-title: MLX worker unavailable; falling back to ONNX CPU", { modelKey, error: message });
 				// Ends a visible `mlx-lm` install row; the ONNX fallback tracks its own load.
 				this.#downloads.observe({ modelKey, status: "error" }, `MLX unavailable: ${message}`);
 			}
+		}
+		if (!active()) {
+			throw new Error("tiny worker terminated");
 		}
 		return onnxOpenSpec(modelKey, modelEnv);
 	}
@@ -428,10 +439,12 @@ export class TinyTitleClient {
 	}
 
 	async terminate(): Promise<void> {
+		this.#generation++;
 		const workers = [...this.#workers.values()];
 		this.#workers.clear();
 		for (const pending of this.#pending.values()) this.#fail(pending, undefined);
 		this.#pending.clear();
+		this.#downloads.failAllOpen("tiny worker terminated");
 		await Promise.all(workers.map(worker => worker.connection.close()));
 	}
 
@@ -448,7 +461,7 @@ export class TinyTitleClient {
 		const worker: ModelWorker = {
 			envKey,
 			connection: new InferConnection<TinyWorkerRequest, TinyWorkerResponse>(
-				() => this.#openSpec(modelKey),
+				() => this.#openSpec(modelKey, () => this.#workers.get(modelKey) === worker),
 				message => this.#handleMessage(modelKey, message),
 				error => {
 					// Only the current connection's loss matters; a replaced one was already dropped.
