@@ -43,7 +43,7 @@ There are two different listing pipelines:
 
 2. `SessionManager.list(...)` / `SessionManager.listAll()` (resume pickers and ID matching)
    - Normally reads a 4 KiB prefix plus a bounded 32 KiB tail per file. If neither window finds an assistant turn, a storage-provided fallback may scan body lines until it finds one, avoiding false empty-session classification.
-   - On file and memory storage, the original three-argument slice read validates the header and title normal loading adopts, including with older file-storage subclasses. Incomplete headers read further through the loader; a streamed blank first line also uses the real stream parser. See [file/memory header and parser boundaries](session.md#session-discovery-utilities). SQL and Redis behavior is unchanged.
+   - On file and memory storage, listing adoption reads through `readTextSlices`, including subclass overrides, and validates the header and title normal loading adopts. Incomplete headers read further through the loader; a streamed blank first line also uses the real stream parser. See [file/memory header and parser boundaries](session.md#session-discovery-utilities). SQL and Redis behavior is unchanged.
    - Builds `SessionInfo` (`path`, `id`, `cwd`, title/parent metadata, dates, size, message previews/count, and lifecycle status).
    - Uses prefix parsing plus marker counting for list text, and tail parsing for final-message lifecycle status; later messages beyond the prefix may not be present in `allMessagesText`.
    - Status is `complete`, `interrupted`, `aborted`, `error`, `pending`, or `unknown`.

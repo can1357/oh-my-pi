@@ -42,8 +42,17 @@ describe("resume picker title index", () => {
 		// The current header must retain its real project grouping at first paint.
 		const listing = await SessionManager.listAllForPicker();
 		expect(listing.sessions.find(row => row.path === titled)?.cwd).toBe(cwd);
-		expect(listing.sessions.find(row => row.path === titled)?.size).toBe(fs.statSync(titled).size);
 		expect((await listing.complete).map(row => row.cwd)).toEqual([cwd]);
+	});
+
+	it("reads a real project header for the first All projects rows when no transcript index exists", async () => {
+		const titled = await createSession("Draft guidelines");
+		const listing = await SessionManager.listAllForPicker();
+		expect(listing.sessions.find(row => row.path === titled)).toMatchObject({
+			cwd: dirs.cwd,
+			size: fs.statSync(titled).size,
+		});
+		await listing.complete;
 	});
 
 	it("backfills header titles the index lacks, so the next listing starts with them", async () => {
