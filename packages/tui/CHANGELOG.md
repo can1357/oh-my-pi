@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Added
 
 - Added `Host.renew()` to replace the document in Tern’s main view on the next frame and start at the end of the new document instead of preserving the previous scroll position.

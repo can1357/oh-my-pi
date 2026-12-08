@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Fixed
 
 - Fixed an “Another debugger is already attached” error when opening or controlling a Chrome tab while another omp session is using the same browser. Sessions can now share the tab.
