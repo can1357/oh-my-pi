@@ -1245,8 +1245,10 @@ export class EventController {
 	}
 
 	/**
-	 * Settle main's ended run as `status`, in the dispatch chain behind the view's
-	 * own handling of the end. A run that opened again by then (a subscriber or
+	 * Settle main's ended run as `status`, in the dispatch chain: behind the view's
+	 * own handling of the end for a local session, just ahead of it for a collab
+	 * guest's mirrored end ({@link dispatchMainEvent}), which the settle does not
+	 * depend on. A run that opened again by then (a subscriber or
 	 * queued input started the next one) leaves the status `working`: reporting
 	 * the older end would tell OSC 7501 receivers such as Rex the agent finished
 	 * while it still works (#17307). A focused subagent still running keeps it too.
@@ -2857,7 +2859,8 @@ export class EventController {
 				this.#syncTerminalProgress();
 				return;
 			}
-			// Main is idle: the worker's run was the program's work, and its later end settles the status.
+			// Main is idle: the worker's run was the program's work, and its end settles the status.
+			// The latest finished work wins: a main status held while this run showed is dropped.
 			this.#heldMainStatus = undefined;
 			setRunStatus(this.#settledRunStatus(event, this.#retryPending));
 		}
