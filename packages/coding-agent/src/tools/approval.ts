@@ -383,17 +383,27 @@ export interface ApprovalRestrictions {
 	 * argument, resolved against it), and relative configured folders resolve against it.
 	 */
 	cwd?: string;
+	/**
+	 * Directory the host set for this call (`AgentToolContext.workingDirectory`): a tool that names no
+	 * path is matched by it instead of `cwd`. Configured folders still resolve against `cwd`.
+	 */
+	workingDirectory?: string;
 }
 
 /** The restrictions `settings` configure for calls running in `cwd`; `undefined` when none are. */
 export function approvalRestrictions(
 	settings: Settings | undefined,
 	cwd: string | undefined,
+	workingDirectory?: string,
 ): ApprovalRestrictions | undefined {
 	if (!settings) return undefined;
 	const restrictedFolders = cfgToolsRestrictedFolders.get(settings);
 	if (restrictedFolders.length === 0) return undefined;
-	return cwd === undefined ? { restrictedFolders } : { restrictedFolders, cwd };
+	return {
+		restrictedFolders,
+		...(cwd === undefined ? {} : { cwd }),
+		...(workingDirectory === undefined ? {} : { workingDirectory }),
+	};
 }
 
 /**
@@ -559,13 +569,14 @@ function isWithinFolder(root: string, candidate: string): boolean {
  * Absolute filesystem paths a call touches, keyed like grants (symlinks resolved, case-folded on
  * Windows); `recursive` marks a search that reads the whole tree below its path. A call whose tool
  * reports no targets is matched by the directory it runs in — its own `cwd` argument when it names
- * one, else the session's — plus any `approvalRestrictionPaths`. Non-filesystem targets (internal
- * and web URLs) touch no folder.
+ * one, else the host-set working directory, else the session's — plus any `approvalRestrictionPaths`.
+ * Non-filesystem targets (internal and web URLs) touch no folder.
  */
 function restrictionSubjects(
 	tool: ApprovalSubject,
 	args: unknown,
 	cwd: string | undefined,
+	hostWorkingDirectory: string | undefined,
 ): { path: string; recursive: boolean }[] {
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
@@ -583,12 +594,12 @@ function restrictionSubjects(
 	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
 		.filter(target => path.isAbsolute(target))
 		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
-	if (cwd === undefined) return subjects;
-	let workingDirectory = cwd;
+	let workingDirectory = hostWorkingDirectory ?? cwd;
+	if (workingDirectory === undefined) return subjects;
 	const requested = isRecord(args) ? args.cwd : undefined;
 	if (typeof requested === "string" && requested.trim().length > 0) {
 		try {
-			workingDirectory = resolveToCwd(requested, cwd);
+			workingDirectory = resolveToCwd(requested, cwd ?? workingDirectory);
 		} catch {
 			// An internal-URL working directory is no local folder; the session's still applies.
 		}
@@ -619,7 +630,7 @@ export function restrictedFolderReason(
 		folders.push({ key: approvalCacheKeyForPath(label), label });
 	}
 	if (folders.length === 0) return undefined;
-	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
+	for (const subject of restrictionSubjects(tool, args, restrictions.cwd, restrictions.workingDirectory)) {
 		for (const { key, label } of folders) {
 			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;

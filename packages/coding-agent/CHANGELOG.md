@@ -101,6 +101,7 @@
 - `omp size-bench` gives models that reason despite disabled reasoning enough room to answer and marks truncated non-answers as unscored.
 - Anthropic remote compaction preserves retained tool results in summaries when an extension adds messages through a `context` hook ([#22308](https://github.com/can1357/oh-my-pi/issues/22308)).
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
+- Cursor models' shell commands run in the directory the model asked for again, instead of the session's directory ([#22467](https://github.com/can1357/oh-my-pi/pull/22467) by [@Winston-Hsiao](https://github.com/Winston-Hsiao)).
 
 ## [19.4.9] - 2026-12-08
 

@@ -2062,13 +2062,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
 		// host directory; anything else (URL targets included) stays with the shell.
 		// The target is a shell path: `/` is the filesystem root.
-		let cwd: string | undefined;
+		// A host-set directory (`ctx.workingDirectory`, never model input) replaces the session's as the start,
+		// and a leading `cd` resolves from it.
+		const startCwd = ctx?.workingDirectory ?? this.session.cwd;
+		let cwd: string | undefined = ctx?.workingDirectory;
 		const cd = extractLeadingCdTarget(command);
 		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
 		const semicolonDirectory =
 			cd?.separator === ";" &&
 			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
+			(await fs.promises.stat(resolveShellDirectory(cd.path, startCwd)).catch(() => null))?.isDirectory();
 		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
 			cwd = cd.path;
 			command = cd.rest;
@@ -2172,7 +2175,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);
+		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, startCwd) : this.session.cwd);
 		if (cwd) ran.cwd = commandCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;

@@ -57,6 +57,7 @@ import {
 	confineToWorkspace,
 	isInternalUrlPath,
 	resolveReadPath,
+	resolveShellDirectory,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
@@ -264,7 +265,10 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	workingDirectory?: string,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -274,6 +278,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 		context: base && {
 			...base,
 			rawImages: true,
+			...(workingDirectory === undefined ? {} : { workingDirectory }),
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
 			},
@@ -346,12 +351,23 @@ function buildUnavailableToolResult(
 	return createToolResultMessage(toolCallId, toolName, result, true);
 }
 
+/**
+ * Where a Cursor shell frame runs: its `working_directory` against the session's cwd, else the session's cwd. It rides
+ * beside the command in the tool context, so approval rules judge the command the model wrote, restricted folders
+ * judge this directory, and the bash result reports it back to Cursor.
+ */
+function shellWorkingDirectory(options: CursorExecBridgeOptions, workingDirectory: string): string {
+	const cwd = options.getCwd?.() ?? options.cwd;
+	return workingDirectory ? resolveShellDirectory(workingDirectory, cwd) : cwd;
+}
+
 async function executeTool(
 	options: CursorExecBridgeOptions,
 	toolName: string,
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	workingDirectory?: string,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -380,7 +396,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
+	const bridgeContext = createBridgeToolContext(options, workingDirectory);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -813,11 +829,14 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
-		const toolResultMessage = await executeTool(this.options, "bash", toolCallId, {
-			command: args.command,
-			cwd: args.workingDirectory || undefined,
-			timeout: timeoutSeconds,
-		});
+		const toolResultMessage = await executeTool(
+			this.options,
+			"bash",
+			toolCallId,
+			{ command: args.command, timeout: timeoutSeconds },
+			undefined,
+			shellWorkingDirectory(this.options, args.workingDirectory),
+		);
 		return toolResultMessage;
 	}
 
@@ -835,7 +854,6 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const timeoutSeconds = shellDeadlineSeconds(args);
 		const toolArgs = omitUndefinedArgs({
 			command: args.command,
-			cwd: args.workingDirectory || undefined,
 			timeout: timeoutSeconds,
 		});
 
@@ -880,7 +898,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
+		const bridgeContext = createBridgeToolContext(
+			this.options,
+			shellWorkingDirectory(this.options, args.workingDirectory),
+		);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 

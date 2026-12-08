@@ -148,7 +148,7 @@ export function createToolCommandHandler(options: {
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
 	const { session, toolCallId, signal, onDispatch, onProgress } = options;
 	const base = options.context ?? session.getToolContext?.();
-	const context = base && { ...base, programmatic: true };
+	const context = base && dispatchContext(base);
 	let invocations = 0;
 	return async request => {
 		throwIfAborted(signal);
@@ -217,4 +217,13 @@ export function createToolCommandHandler(options: {
 		throwIfAborted(signal);
 		return result;
 	};
+}
+
+/**
+ * The context a tool command runs under. A host-set `workingDirectory` is where the shell run started, not where its
+ * dispatches act: they resolve paths against the shell's own cwd, and approval judges them as it would after a `cd`
+ * the model typed.
+ */
+function dispatchContext({ workingDirectory: _shellStart, ...outer }: AgentToolContext): AgentToolContext {
+	return { ...outer, programmatic: true };
 }
