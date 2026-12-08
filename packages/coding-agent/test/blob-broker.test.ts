@@ -278,6 +278,7 @@ it.each([
 	["openai-completions", "kimi-code", false],
 	["anthropic-messages", "kimi-code", false],
 	["openai-completions", "moonshot", false],
+	["openai-completions", "refuseless", false],
 	["bedrock-converse-stream", "amazon-bedrock", false],
 ])("supportsRemoteImageUrls(%s via %s) is %p", (api, provider, expected) => {
 	expect(supportsRemoteImageUrls(makeModel(api, provider))).toBe(expected);

@@ -34,7 +34,7 @@ let extPath: string;
 let authStorage: AuthStorage;
 
 beforeEach(async () => {
-	tmp = await TempDir.create("@issue-13579-");
+	tmp = await TempDir.create("issue-13579-");
 	extPath = tmp.join("ext.ts");
 	await Bun.write(extPath, extensionSource("ext-usage", CREDITS));
 	authStorage = memoryAuthStorage();

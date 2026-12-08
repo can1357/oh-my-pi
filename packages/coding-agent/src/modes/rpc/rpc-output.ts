@@ -235,7 +235,7 @@ export class RpcOutputWriter {
 			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded`);
 		let spool = this.#spools.at(-1);
 		if (!spool || spool.written >= this.#segmentBytes) {
-			const dir = TempDir.createSync("@omp-rpc-output-");
+			const dir = TempDir.createSync("omp-rpc-output-");
 			try {
 				const file = dir.join("output");
 				const handle = Bun.file(file);

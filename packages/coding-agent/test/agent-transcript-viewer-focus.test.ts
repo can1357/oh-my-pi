@@ -24,7 +24,7 @@ import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { mountLayer } from "./helpers/layer-terminal";
 
 const AGENT_ID = "Main/agent";
-const tempDir = TempDir.createSync("@omp-transcript-viewer-");
+const tempDir = TempDir.createSync("omp-transcript-viewer-");
 const teardown: Array<() => void> = [];
 beforeEach(async () => {
 	resetSettingsForTest();

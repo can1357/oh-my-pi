@@ -50,6 +50,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -320,6 +321,7 @@ async function sendBedrockRequest(
 			signal: watchdog.signal,
 			fetch: options.fetch,
 			timeout: false,
+			onRetry: retry => notifyProviderRetry(options, model, retry),
 		});
 		if (!response.ok && endpoint === "invoke-with-response-stream")
 			responseBody = await response.text().catch(() => "");
