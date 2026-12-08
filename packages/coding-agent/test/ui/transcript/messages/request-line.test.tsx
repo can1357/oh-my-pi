@@ -110,6 +110,23 @@ describe("the live connection line", () => {
 		expect(painted).toContain("retry 1/10 · 529 · waited 2.0s");
 	});
 
+	test("an expanded line still leaves once data resumes and the reply shows thinking", () => {
+		const { trace: request, hooks, at } = trace();
+		at(1_000);
+		hooks.onSseEvent?.({ event: "response.reasoning_summary_part.added", data: "{}", raw: [] });
+		const thinking = reply([
+			{ type: "thinking", thinking: "**Diagnosing ETW create counts**", thinkingSignature: "x" },
+		]);
+		const open = { message: signal(thinking), request: signal(request), requestExpanded: true };
+		at(20_000);
+		expect(rows(open)).toContain("no data 19s");
+
+		at(21_000);
+		hooks.onSseEvent?.({ event: "response.reasoning_summary_text.delta", data: "{}", raw: [] });
+		at(22_000);
+		expect(rows(open)).not.toContain(model.id);
+	});
+
 	test("a settled reply drops the line even while its trace is open", () => {
 		const { trace: request, at } = trace();
 		at(30_000);

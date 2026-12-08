@@ -222,8 +222,6 @@ export function RequestLine(props: {
 	readonly content: Accessor<boolean>;
 	readonly finalized: Accessor<boolean>;
 	readonly expanded: Accessor<boolean>;
-	/** Opened by hand: the line stays while it is open. */
-	readonly pinned: Accessor<boolean>;
 	/** A host handles the line's actions. */
 	readonly actions: Accessor<boolean>;
 }): JSXNode {
@@ -252,7 +250,7 @@ export function RequestLine(props: {
 		const phase = requestPhase(trace, now);
 		const due = now - trace.startedAt >= LINE_DELAY_MS;
 		const quiet = !props.content() || phase.kind !== "receiving";
-		if (!props.pinned() && !(due && quiet)) return undefined;
+		if (!(due && quiet)) return undefined;
 		return { head: headRow(trace, phase), details: detailRows(trace, now) };
 	});
 	const shown = computed(() => view() !== undefined);
