@@ -1211,6 +1211,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"tokensMissing": {
+					"type": "boolean",
+					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
 				}
 			},
 			"required": [
@@ -3433,6 +3437,10 @@
 				},
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"
+				},
+				"tokensMissingCalls": {
+					"type": "integer",
+					"description": "Calls whose provider reported no token counts: `tokens` and `cost` undercount them."
 				},
 				"aiu": {
 					"$ref": "#/$defs/SessionAiu",

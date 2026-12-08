@@ -685,6 +685,8 @@ pub struct Usage {
 	pub aiu: Option<Map<String, Value>>,
 	/// The model reports AI credits and this call's billing frame never arrived.
 	pub aiu_missing: Option<bool>,
+	/// The provider reported no token counts: they and `cost` are unknown, not zero.
+	pub tokens_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -737,6 +739,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.aiu_missing {
 			map.serialize_entry("aiuMissing", value)?;
 		}
+		if let Some(value) = &self.tokens_missing {
+			map.serialize_entry("tokensMissing", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"input" if self.input.is_some() => continue,
@@ -754,6 +759,7 @@ impl Serialize for Usage {
 				"credits" if self.credits.is_some() => continue,
 				"aiu" if self.aiu.is_some() => continue,
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
+				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -781,6 +787,7 @@ impl<'de> Deserialize<'de> for Usage {
 			credits: take(&mut extra, "credits"),
 			aiu: take(&mut extra, "aiu"),
 			aiu_missing: take(&mut extra, "aiuMissing"),
+			tokens_missing: take(&mut extra, "tokensMissing"),
 			extra,
 		})
 	}
@@ -3489,6 +3496,9 @@ pub struct SessionStats {
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub credits: Option<SessionCredits>,
+	/// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	#[serde(rename = "tokensMissingCalls", default, skip_serializing_if = "Option::is_none")]
+	pub tokens_missing_calls: Option<i64>,
 	/// Server-reported AI credits of the session and its subagent tree.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub aiu: Option<SessionAiu>,

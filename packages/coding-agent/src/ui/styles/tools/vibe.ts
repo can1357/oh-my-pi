@@ -192,7 +192,7 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 	const elapsed = meta?.children().find(child => child.kind === "elapsed");
 	if (elapsed) {
 		const elapsedProps = elapsed.props() as TspElapsedProps;
-		parts.push(theme.fg("dim", formatDuration(elapsedAt(elapsed, elapsedProps, cx.now()))));
+		parts.push(theme.fg("dim", formatDuration(elapsedAt(elapsed, elapsedProps, elapsedProps.stopped ?? cx.now()))));
 	}
 	const model = head[3];
 	if (model) parts.push(theme.fg("muted", oneLine(model.t, 40)));
