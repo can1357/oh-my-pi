@@ -1387,7 +1387,8 @@ describe("openai-codex streaming", () => {
 	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
-			if (index >= stalls) return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
 			if (!request.signal) throw new Error("expected Codex request signal");
 			const signal = request.signal;
 			return new Response(
