@@ -1092,6 +1092,36 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
+		const errorMessage = "503 Service Unavailable";
+		const contextFit = "Fallback skipped for context fit: local/tiny-window.";
+		session.emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 2,
+			delayMs: 500,
+			errorMessage: `${errorMessage}\nraw-http-request=/tmp/omp-test-request.json`,
+		});
+		expect(harness.extNotifications).toEqual([]);
+
+		await advanceBootstrapGuard();
+		session.emit({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 1,
+			finalError: `${errorMessage}\nraw-http-request-save-failed=permission denied\n\n${contextFit}`,
+		});
+
+		expect(harness.extNotifications).toEqual([
+			{ method: "_omp/retry/start", params: { sessionId, attempt: 1, maxAttempts: 2, delayMs: 500, errorMessage } },
+			{
+				method: "_omp/retry/end",
+				params: { sessionId, attempt: 1, success: false, finalError: `${errorMessage}\n\n${contextFit}` },
+			},
+		]);
+	});
+
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
