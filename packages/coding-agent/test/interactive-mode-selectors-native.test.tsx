@@ -307,7 +307,7 @@ describe("inline selectors in a Tern terminal", () => {
 		const runtime = { ctx: h.mode, draftDetached: true };
 		await executeBuiltinSlashCommand("/secrets add name misplaced-value", runtime);
 		expect(warn.mock.lastCall?.[0]).toBe(
-			"Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.",
+			"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.",
 		);
 		expect(has(ui, "input")).toBe(false);
 
