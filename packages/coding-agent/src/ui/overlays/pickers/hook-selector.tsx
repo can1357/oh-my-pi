@@ -59,6 +59,8 @@ export interface HookSelectorProps {
 	readonly outline?: boolean;
 	/** Visible option rows (at least 3; default 12). */
 	readonly maxVisible?: number;
+	/** Type-to-search; by default it opens once the options and their descriptions outgrow the visible rows. */
+	readonly searchable?: boolean;
 	onLeft?(): void;
 	onRight?(): void;
 	/** Ctrl+G: edit the answer in the external editor. */
@@ -122,7 +124,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	const slider = props.slider && props.slider.segments.length > 0 ? props.slider : undefined;
 	const sliderIndex = signal(slider ? Math.max(0, Math.min(slider.index, slider.segments.length - 1)) : 0);
 	// Search opens once every option with its description no longer fits the visible rows.
-	const searchable = options.reduce((rows, option) => rows + (option.description ? 2 : 1), 0) > maxVisible;
+	const searchable =
+		props.searchable ?? options.reduce((rows, option) => rows + (option.description ? 2 : 1), 0) > maxVisible;
 
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const visible = computed<readonly number[]>(() => {

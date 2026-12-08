@@ -378,7 +378,7 @@ export interface InteractiveModeInitOptions {
 }
 
 export type InteractiveSelectorDialogOptions = ExtensionUIDialogOptions &
-	Pick<HookSelectorProps, "disabledIndices" | "inline">;
+	Pick<HookSelectorProps, "disabledIndices" | "inline" | "searchable">;
 
 /** How {@link InteractiveModeContext.handleResumeSession} picks the file it opens. */
 export interface ResumeSessionOptions {
