@@ -723,7 +723,8 @@ pub(super) fn spawn(
 		.map(|pid| Ok((pid, Place::Session)));
 	#[cfg(target_os = "linux")]
 	let (launched, report) = match (warm, report) {
-		(Some(warm), report) => (warm, report),
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
 		(None, Some(report)) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},

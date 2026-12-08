@@ -1315,7 +1315,8 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 								: item.command || item.name,
 						target: undefined,
 						tool: undefined,
-						command: state === "run" ? tapeHighlight(commands, now) : closedHighlight(commands, end ?? now, state),
+						command:
+							state === "run" ? tapeHighlight(commands, now) : closedHighlight(commands, end ?? now, state),
 					},
 				],
 			});
