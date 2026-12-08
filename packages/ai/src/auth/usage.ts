@@ -11,7 +11,7 @@ import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { resolveUsedFraction } from "../usage";
 import type {
 	ClientUsageReport,
 	ClientUsageSummary,
@@ -50,6 +50,7 @@ import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } fr
 import {
 	blockUsageReports,
 	dedupeUsageReports,
+	isBlockDerivedReport,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
 	usageReportMetadataValue,
@@ -1096,16 +1097,10 @@ export class UsageService implements UsageApi {
 			const ownLocal = [...this.#runtimeUsageProviderOverrides.keys(), ...this.#configuredUsageProviders.keys()];
 			if (!reports || ownLocal.length === 0) return reports;
 
-			// The broker owns its reported providers; only extension and configured
-			// providers absent from its response need local credentials and a local probe.
+			// The broker owns the providers it probed; extension and configured providers
+			// it only knows from retry-after blocks still get a local probe, whose report wins.
 			const brokerProviders = new Set(
-				reports
-					.filter(
-						report =>
-							report.limits.length === 0 ||
-							!report.limits.every(limit => limit.window?.id === RETRY_AFTER_WINDOW_ID),
-					)
-					.map(report => report.provider),
+				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
 			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
