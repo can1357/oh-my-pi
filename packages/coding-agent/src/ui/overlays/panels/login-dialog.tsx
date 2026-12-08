@@ -288,14 +288,13 @@ export class LoginDialogState {
 		if (!resolve) return;
 		this.#resolve = this.#reject = undefined;
 		const field = untrack(this.field);
-		const raw = untrack(field.text);
-		const answer = field.secret ? "********" : raw;
+		// Retire the answered prompt without echoing what was typed or pasted.
 		this.steps.set(
 			untrack(this.steps).map(step =>
-				step.kind === "input" && step.field === field && step.answer === undefined ? { ...step, answer } : step,
+				step.kind === "input" && step.field === field && step.answer === undefined ? { ...step, answer: "" } : step,
 			),
 		);
-		resolve(raw);
+		resolve(untrack(field.text));
 	}
 
 	cancel(): void {
