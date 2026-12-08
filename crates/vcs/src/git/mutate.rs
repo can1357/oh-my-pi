@@ -2603,10 +2603,9 @@ fn register_worktree(
 		format!("omp <omp@localhost> {now} +0000")
 	};
 	fs::create_dir_all(admin.join("logs"))?;
-	fs::write(
-		admin.join("logs/HEAD"),
-		format!("0000000000000000000000000000000000000000 {} {signature}\n", id.to_hex()),
-	)?;
+	let id = id.to_hex().to_string();
+	let zero = "0".repeat(id.len());
+	fs::write(admin.join("logs/HEAD"), format!("{zero} {id} {signature}\n"))?;
 	Ok(admin)
 }
 
