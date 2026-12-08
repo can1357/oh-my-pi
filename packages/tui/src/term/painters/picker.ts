@@ -32,6 +32,7 @@ import type { Theme } from "../../theme/contract";
 import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
+import { nodeState } from "../widgets";
 import { stack, styledText } from "./layout";
 
 // ─── Term facts ─────────────────────────────────────────────────────────────
@@ -132,7 +133,194 @@ export function pickerPage(node: UiNode): number {
 /** The item id under the pointer (set by the widget on pointer motion). */
 export const PICKER_HOVER = "hover";
 
+/** Sentinel hit item identifying a picker's scrollbar column. */
+export const PICKER_SCROLLBAR_HIT = "\u0000scrollbar";
+
+/** Picker state: a pointer-driven scroll window pin (cleared when selection, list count, query, or context changes). */
+export const PICKER_SCROLL = "scroll";
+
+/** Picker state: bumped whenever a manual scroll pin retires so cached size slots invalidate. */
+const PICKER_SCROLL_REV = "scroll.rev";
+
+/** Pinned viewport start from scrollbar interaction. */
+export interface PickerScrollPin {
+	readonly start: number;
+	readonly selected: string | null | undefined;
+	readonly count: number;
+	readonly query?: string | null;
+	readonly context?: string;
+}
+
+/** Scrollbar geometry of a painted overflowing picker list. */
+export interface PickerScrollbarMeta {
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selected: string | null | undefined;
+	/** Whether the last paint honored an active manual scrollbar pin. */
+	readonly pinned?: boolean;
+	/** Opaque painter context key (e.g. session title/search or tree filter) mirrored onto `PickerScrollPin`. */
+	readonly context?: string;
+	/** Custom scroll setter for pickers whose backing model owns scroll state (e.g. `ModelBrowserState`). */
+	readonly setStart?: (nextStart: number) => void;
+	/** Custom wheel handler for pickers whose backing model owns scroll state. */
+	readonly pan?: (delta: number) => void;
+}
+
+const kPickerScrollbarMeta = Symbol("pi-tui.picker.scrollbar-meta");
+
+interface PickerScrollbarHitMeta extends PickerScrollbarMeta {
+	readonly [kPickerScrollbarMeta]: true;
+}
+
+function isPickerScrollbarHitMeta(value: unknown): value is PickerScrollbarHitMeta {
+	return typeof value === "object" && value !== null && kPickerScrollbarMeta in value;
+}
+
+/** Read the painted scrollbar geometry carried on `hit`, if any. */
+export function pickerScrollbarOf(hit: Hit | undefined): PickerScrollbarMeta | undefined {
+	return hit && isPickerScrollbarHitMeta(hit.meta) ? hit.meta : undefined;
+}
+
+/** Attach immutable scrollbar metadata to every hit of `node` in `hits` (no-op when `meta` is undefined). */
+export function withPickerScrollbar(node: UiNode, hits: readonly Hit[], meta: PickerScrollbarMeta | undefined): Hit[] {
+	if (!meta) return [...hits];
+	const tagged = Object.freeze<PickerScrollbarHitMeta>({ ...meta, [kPickerScrollbarMeta]: true });
+	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+}
+
+const expiredPickerPins = new WeakSet<PickerScrollPin>();
+
+function pickerPinMatches(
+	pin: PickerScrollPin,
+	selected: string | null | undefined,
+	count: number,
+	query: string | null | undefined,
+	context: string | undefined,
+): boolean {
+	return (
+		pin.selected === selected &&
+		pin.count === count &&
+		(pin.query ?? null) === (query ?? null) &&
+		pin.context === context
+	);
+}
+
+/**
+ * Pure read-only check for whether `pin` currently matches `selected`, `count`, `query`, and `context`
+ * without retiring it or subscribing to retirement revisions (used by variable-height layouts that learn
+ * whether they still overflow only after laying out rows).
+ */
+export function peekPickerScrollPin(
+	pin: PickerScrollPin | null,
+	selected: string | null | undefined,
+	count: number,
+	query?: string | null,
+	context?: string,
+): number | undefined {
+	if (pin === null || expiredPickerPins.has(pin)) return undefined;
+	return pickerPinMatches(pin, selected, count, query, context) ? pin.start : undefined;
+}
+
+/**
+ * Resolve a manual scrollbar pin against the current selection, item count, query, and context.
+ * Once a pin mismatches or `valid` is false, it is permanently retired and the node's retirement
+ * counter increments so cached blocks at other terminal sizes invalidate immediately.
+ */
+export function resolvePickerScrollPin(
+	node: UiNode,
+	pin: PickerScrollPin | null,
+	selected: string | null | undefined,
+	count: number,
+	valid = true,
+	query?: string | null,
+	context?: string,
+): number | undefined {
+	if (pin === null || expiredPickerPins.has(pin)) return undefined;
+	const rev = nodeState<number>(node, PICKER_SCROLL_REV, () => 0);
+	if (!valid || !pickerPinMatches(pin, selected, count, query, context)) {
+		expiredPickerPins.add(pin);
+		rev.set(rev.peek() + 1);
+		return undefined;
+	}
+	rev();
+	return pin.start;
+}
+
+/** Clear any manual scrollbar pin on `node` so the window follows selection again. */
+export function clearPickerScroll(node: UiNode): void {
+	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null);
+	if (pin.peek() !== null) pin.set(null);
+}
+
+/**
+ * Visible slice `[start, end)` of `total` entries, honoring a manual scrollbar pin while `selectedId`,
+ * `total`, `query`, `context`, and `valid` match it, and falling back to {@link scrollWindow} otherwise.
+ */
+export function pickerScrollWindow(
+	node: UiNode,
+	total: number,
+	selectedIndex: number,
+	visible: number,
+	selectedId: string | null | undefined,
+	from?: number,
+	valid = true,
+	context?: string,
+): { start: number; end: number; pinned: boolean } {
+	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+	const query = (node.props() as TspPickerProps).query;
+	const pinnedStart = resolvePickerScrollPin(node, pin, selectedId, total, valid && total > visible, query, context);
+	if (total <= visible) return { start: 0, end: total, pinned: false };
+	if (pinnedStart !== undefined) {
+		const start = Math.max(0, Math.min(pinnedStart, total - visible));
+		return { start, end: start + visible, pinned: true };
+	}
+	return { ...scrollWindow(total, selectedIndex, visible, from), pinned: false };
+}
+
 // ─── Scrolling ──────────────────────────────────────────────────────────────
+
+/** Computed scrollbar thumb geometry for a track of `height` cells. */
+export interface ScrollbarGeometry {
+	readonly height: number;
+	readonly thumb: number;
+	readonly travel: number;
+	readonly top: number;
+	readonly maxStart: number;
+}
+
+/** Compute the thumb size, travel range, and top cell of a scrollbar. */
+export function scrollbarGeometry(total: number, start: number, visible: number, height = visible): ScrollbarGeometry {
+	const maxStart = Math.max(0, total - visible);
+	const thumb = Math.max(1, Math.min(height, Math.floor((height * visible) / Math.max(1, total))));
+	const travel = Math.max(0, height - thumb);
+	const clamped = Math.max(0, Math.min(start, maxStart));
+	const top = travel === 0 || maxStart === 0 ? 0 : Math.min(travel, Math.round((clamped * travel) / maxStart));
+	return { height, thumb, travel, top, maxStart };
+}
+
+/** Map a track-relative pointer row and thumb grab offset to a clamped scroll start offset. */
+export function scrollbarOffsetForRow(geom: ScrollbarGeometry, row: number, grab: number): number {
+	if (geom.travel <= 0 || geom.maxStart <= 0) return 0;
+	const thumbTop = Math.max(0, Math.min(geom.travel, row - grab));
+	return Math.round((thumbTop / geom.travel) * geom.maxStart);
+}
+
+/**
+ * Start a scrollbar pointer gesture at track-relative `row`: pressing the thumb grabs it in place;
+ * pressing the track outside the thumb centers the thumb on `row` and jumps immediately.
+ */
+export function beginScrollbarDrag(
+	geom: ScrollbarGeometry,
+	row: number,
+): { readonly grab: number; readonly jump: number | undefined } {
+	if (row >= geom.top && row < geom.top + geom.thumb) {
+		return { grab: row - geom.top, jump: undefined };
+	}
+	const grab = Math.floor(geom.thumb / 2);
+	return { grab, jump: scrollbarOffsetForRow(geom, row, grab) };
+}
 
 /**
  * The visible slice `[start, end)` of `total` rows showing `index`. Without
@@ -168,10 +356,7 @@ export const PICKER_WINDOW = "window";
  * `start`: one glyph per row (thumb in `accent`, track in `muted`).
  */
 export function scrollbar(theme: Theme, total: number, start: number, visible: number, height = visible): string[] {
-	const thumb = Math.max(1, Math.min(height, Math.floor((height * visible) / Math.max(1, total))));
-	const travel = height - thumb;
-	const range = Math.max(1, total - visible);
-	const top = Math.min(travel, Math.round((start * travel) / range));
+	const { thumb, top } = scrollbarGeometry(total, start, visible, height);
 	const out: string[] = [];
 	for (let i = 0; i < height; i++)
 		out.push(i >= top && i < top + thumb ? theme.style("accent", "█") : theme.style("muted", "│"));
@@ -305,13 +490,19 @@ export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] 
 // ─── The default sheet ──────────────────────────────────────────────────────
 
 /** The list rows of the default sheet, with hits. */
-export function paintPickerList(node: UiNode, theme: Theme, width: number): { rows: string[]; hits: Hit[] } {
+export function paintPickerList(
+	node: UiNode,
+	theme: Theme,
+	width: number,
+): { rows: string[]; hits: Hit[]; scrollbar?: PickerScrollbarMeta } {
 	const props = node.props() as TspPickerProps;
 	const term = pickerTerm(node);
 	const entries = pickerEntries(props);
 	const rows: string[] = [];
 	const hits: Hit[] = [];
 	if (entries.length === 0) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query);
 		const empty = term.empty ?? props.empty ?? (props.state === "loading" ? "Loading…" : "No items");
 		// Plain empty copy sits under the labels; spans are drawn as given.
 		const text = typeof empty === "string" ? theme.style("muted", `  ${empty}`) : styledText(theme, empty);
@@ -320,10 +511,19 @@ export function paintPickerList(node: UiNode, theme: Theme, width: number): { ro
 	}
 	const visible = pickerPage(node);
 	const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
-	const { start, end } = scrollWindow(entries.length, selectedIndex, visible);
-	const overflow = entries.length > visible;
-	const rowWidth = overflow ? width - 1 : width;
+	const { start, end, pinned } = pickerScrollWindow(
+		node,
+		entries.length,
+		selectedIndex,
+		visible,
+		props.selected,
+		undefined,
+		width >= 1,
+	);
+	const overflow = entries.length > visible && width >= 1;
+	const rowWidth = Math.max(0, overflow ? width - 1 : width);
 	const bar = overflow ? scrollbar(theme, entries.length, start, visible, end - start) : undefined;
+	const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
 	const current = new Set(props.current ?? []);
 	for (let i = start; i < end; i++) {
 		const entry = entries[i]!;
@@ -351,9 +551,22 @@ export function paintPickerList(node: UiNode, theme: Theme, width: number): { ro
 					labelWidth: term.labelWidth,
 				});
 			}
-			hits.push({ row: rows.length, col: 0, width, height: 1, node, item: item.id });
+			if (hover === item.id && !selected) row = theme.bg("selectedBg", padTo(row, rowWidth));
+			if (rowWidth > 0) hits.push({ row: rows.length, col: 0, width: rowWidth, height: 1, node, item: item.id });
 		}
 		rows.push(bar ? `${padTo(row, rowWidth)}${bar[i - start]}` : row);
+	}
+	if (overflow) {
+		hits.push({ row: 0, col: rowWidth, width: 1, height: end - start, node, item: PICKER_SCROLLBAR_HIT });
+		const meta: PickerScrollbarMeta = {
+			total: entries.length,
+			start,
+			visible,
+			height: end - start,
+			selected: props.selected,
+			pinned,
+		};
+		return { rows, hits: withPickerScrollbar(node, hits, meta), scrollbar: meta };
 	}
 	return { rows, hits };
 }
@@ -395,17 +608,22 @@ export function boxedSheet(
 	title: string | null | undefined,
 	body: readonly string[],
 	hits: readonly Hit[],
+	scrollbarMeta?: PickerScrollbarMeta,
 ): Block {
 	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return { rows, hits: withPickerScrollbar(node, [sheetHit(node, width, rows.length), ...hits], scrollbarMeta) };
 }
 
 /** The default sheet: frame, head rows, search, list, preview, hint and notes. */
 export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
-	if (width < 4) return EMPTY_BLOCK;
-	const theme = cx.theme;
 	const props = node.props() as TspPickerProps;
+	if (width < 4) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query);
+		return EMPTY_BLOCK;
+	}
+	const theme = cx.theme;
 	const term = pickerTerm(node);
 	const inner = width - 4;
 	const body: string[] = [];
@@ -415,7 +633,7 @@ export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 		body.push(queryRow(theme, props.query, inner, props.placeholder));
 	}
 	const list = paintPickerList(node, theme, inner);
-	for (const hit of list.hits) hits.push({ ...hit, row: hit.row + body.length + 1, col: 2 });
+	for (const hit of list.hits) hits.push({ ...hit, row: hit.row + body.length + 1, col: hit.col + 2 });
 	body.push(...list.rows);
 	const children = node.children();
 	if (children.length > 0) {
@@ -427,7 +645,7 @@ export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	body.push(...paintPickerFooter(node, theme, inner));
 	const title = term.title === undefined ? props.title : term.title;
-	return boxedSheet(node, theme, width, title, body, hits);
+	return boxedSheet(node, theme, width, title, body, hits, list.scrollbar);
 }
 
 const looks = new Map<string, Painter>();

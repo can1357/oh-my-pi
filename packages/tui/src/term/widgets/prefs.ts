@@ -25,7 +25,8 @@ import type { TspPrefsControl, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-w
 import type { MouseEvent } from "../../driver/contract";
 import type { KeyEvent } from "../../events";
 import type { UiNode } from "../../node";
-import type { Hit } from "../paint";
+import type { Cell, Hit } from "../paint";
+import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "../painters/picker";
 import {
 	cyclesInPlace,
 	findPrefsRow,
@@ -33,12 +34,19 @@ import {
 	menuOptions,
 	PREFS_DRAG,
 	PREFS_HOVER,
+	PREFS_OPT_SCROLLBAR_HIT,
 	PREFS_OPTION_HOVER,
+	PREFS_OPTION_SCROLL,
+	PREFS_SCROLL,
+	PREFS_SCROLLBAR_HIT,
 	PREFS_TAB_HOVER,
 	type PrefsItem,
+	type PrefsScrollbarMeta,
+	type PrefsScrollPin,
 	prefsItems,
 	prefsProps,
 	prefsRuns,
+	prefsScrollbarOf,
 	runAt,
 	selectedRow,
 } from "../painters/prefs-model";
@@ -157,13 +165,17 @@ function editingKey(
 		cx.emit({ type: "action", key: cx.keypath, act: "close", value: row.id, mods: [] });
 	};
 	if (widgetKeyMatches(key, "select.cancel")) {
+		clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 		close();
 		return true;
 	}
 	if (control.k === "text") return false;
 	const confirm = widgetKeyMatches(key, "select.confirm");
 	const options = control.k === "multi" ? control.options : menuOptions(control);
-	if (options.length === 0) return confirm;
+	if (options.length === 0) {
+		if (confirm) clearPrefsScroll(node, PREFS_OPTION_SCROLL);
+		return confirm;
+	}
 	const at = Math.max(
 		0,
 		options.findIndex(candidate => candidate.value === option),
@@ -182,16 +194,19 @@ function editingKey(
 	else if (key.id === "home") target = 0;
 	else if (key.id === "end") target = options.length - 1;
 	if (target !== undefined) {
+		clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 		highlight(target);
 		return true;
 	}
 	const current = options[at]!.value;
 	if (control.k === "multi") {
 		if (key.id === "space" || confirm) {
+			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			multiChange(row, toggled(control.values, current), cx);
 			return true;
 		}
 		if (control.ordered && (key.id === "left" || key.id === "right")) {
+			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			const from = control.values.indexOf(current);
 			const to = from + (key.id === "left" ? -1 : 1);
 			if (from !== -1 && to >= 0 && to < control.values.length) {
@@ -203,6 +218,7 @@ function editingKey(
 			return true;
 		}
 		if (control.ordered && key.text && /^[1-9]$/.test(key.text)) {
+			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			const next = control.values.filter(value => value !== current);
 			next.splice(Math.min(Number(key.text) - 1, next.length), 0, current);
 			multiChange(row, next, cx);
@@ -211,11 +227,50 @@ function editingKey(
 		return true;
 	}
 	if (confirm) {
+		clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 		cx.emit({ type: "change", key: cx.keypath, item: row.id, value: menuValue(control, current) });
 		return true;
 	}
-	void node;
 	return true;
+}
+
+/** Active scrollbar drag state per prefs node. */
+const prefsScrollbarDrags = new WeakMap<UiNode, { readonly grab: number; readonly kind: "list" | "opt" }>();
+
+function clearPrefsScroll(node: UiNode, key: typeof PREFS_SCROLL | typeof PREFS_OPTION_SCROLL): void {
+	const pin = nodeState<PrefsScrollPin | null>(node, key, () => null);
+	if (pin.peek() !== null) pin.set(null);
+}
+
+function setPrefsScroll(node: UiNode, meta: PrefsScrollbarMeta, nextStart: number): void {
+	const clamped = Math.max(0, Math.min(nextStart, Math.max(0, meta.total - meta.visible)));
+	const key = meta.kind === "opt" ? PREFS_OPTION_SCROLL : PREFS_SCROLL;
+	nodeState<PrefsScrollPin | null>(node, key, () => null).set({
+		start: clamped,
+		selected: meta.selected,
+		count: meta.total,
+		...(meta.context !== undefined ? { context: meta.context } : {}),
+	});
+}
+
+function isPrefsNavigationKey(key: KeyEvent): boolean {
+	if (key.kind === "release") return false;
+	return (
+		widgetKeyMatches(key, "select.up") ||
+		widgetKeyMatches(key, "select.down") ||
+		widgetKeyMatches(key, "select.pageUp") ||
+		widgetKeyMatches(key, "select.pageDown") ||
+		widgetKeyMatches(key, "select.confirm") ||
+		widgetKeyMatches(key, "select.cancel") ||
+		key.id === "home" ||
+		key.id === "end" ||
+		key.id === "left" ||
+		key.id === "right" ||
+		key.id === "tab" ||
+		key.id === "shift+tab" ||
+		key.id === "space" ||
+		key.id === "ctrl+j"
+	);
 }
 
 defineWidget("prefs", {
@@ -228,29 +283,64 @@ defineWidget("prefs", {
 			const row = findPrefsRow(props, editing.row);
 			return row ? editingKey(node, row, editing.option, key, cx) : false;
 		}
-		if (widgetKeyMatches(key, "select.up")) return moveRow(node, -1, true, cx);
-		if (widgetKeyMatches(key, "select.down")) return moveRow(node, 1, true, cx);
-		if (widgetKeyMatches(key, "select.pageUp")) return jumpSection(node, -1, cx);
-		if (widgetKeyMatches(key, "select.pageDown")) return jumpSection(node, 1, cx);
+		if (widgetKeyMatches(key, "select.up")) {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return moveRow(node, -1, true, cx);
+		}
+		if (widgetKeyMatches(key, "select.down")) {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return moveRow(node, 1, true, cx);
+		}
+		if (widgetKeyMatches(key, "select.pageUp")) {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return jumpSection(node, -1, cx);
+		}
+		if (widgetKeyMatches(key, "select.pageDown")) {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return jumpSection(node, 1, cx);
+		}
 		if (widgetKeyMatches(key, "select.cancel")) {
+			clearPrefsScroll(node, PREFS_SCROLL);
 			cx.emit({ type: "action", key: cx.keypath, act: "close", mods: [] });
 			return true;
 		}
 		if (widgetKeyMatches(key, "select.confirm") || key.id === "space") {
+			clearPrefsScroll(node, PREFS_SCROLL);
 			const items = itemsOf(node);
 			const id = selectedRow(props, props.term, items);
 			const row = id === undefined ? undefined : findPrefsRow(props, id);
 			if (row) activateRow(row, cx);
 			return true;
 		}
-		if (key.id === "left") return stepPage(node, -1, cx);
-		if (key.id === "right") return stepPage(node, 1, cx);
+		if (key.id === "left") {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return stepPage(node, -1, cx);
+		}
+		if (key.id === "right") {
+			clearPrefsScroll(node, PREFS_SCROLL);
+			return stepPage(node, 1, cx);
+		}
 		return false;
 	},
-	mouse(node, mouse, _at, cx, hit) {
+	onKeyHandled(node, key) {
+		const props = prefsProps(node);
+		if (props.role) return;
+		if (!isPrefsNavigationKey(key)) return;
+		clearPrefsScroll(node, PREFS_SCROLL);
+		clearPrefsScroll(node, PREFS_OPTION_SCROLL);
+	},
+	mouse(node, mouse, at, cx, hit) {
 		const props = prefsProps(node);
 		if (props.role) return false;
-		return pointer(node, props, mouse, cx, hit);
+		return pointer(node, props, mouse, at, cx, hit);
+	},
+	leave(node) {
+		const hover = nodeState(node, PREFS_HOVER, () => undefined as string | undefined);
+		if (hover.peek() !== undefined) hover.set(undefined);
+		const tabHover = nodeState(node, PREFS_TAB_HOVER, () => undefined as string | undefined);
+		if (tabHover.peek() !== undefined) tabHover.set(undefined);
+		const optHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined);
+		if (optHover.peek() !== undefined) optHover.set(undefined);
 	},
 });
 
@@ -258,9 +348,22 @@ function pointer(
 	node: UiNode,
 	props: TspPrefsProps & { role?: string },
 	mouse: MouseEvent,
+	at: Cell,
 	cx: WidgetContext,
 	hit?: Hit,
 ): boolean {
+	const barDrag = prefsScrollbarDrags.get(node);
+	if (barDrag && (mouse.action === "drag" || mouse.action === "release")) {
+		if (mouse.button !== "left" && mouse.button !== "none") return false;
+		const meta = prefsScrollbarOf(hit);
+		if (meta && meta.kind === barDrag.kind) {
+			const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+			const next = scrollbarOffsetForRow(geom, at.row, barDrag.grab);
+			if (next !== meta.start) setPrefsScroll(node, meta, next);
+		}
+		if (mouse.action === "release") prefsScrollbarDrags.delete(node);
+		return true;
+	}
 	const item = hit?.item ?? "";
 	const colon = item.indexOf(":");
 	const kind = colon < 0 ? item : item.slice(0, colon);
@@ -272,9 +375,48 @@ function pointer(
 		if (!row || row.control.k === "text") return true;
 		const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined);
 		const options = row.control.k === "multi" ? row.control.options : menuOptions(row.control);
+		if (item === PREFS_OPT_SCROLLBAR_HIT) {
+			if (mouse.action === "press" && mouse.button === "left") {
+				const meta = prefsScrollbarOf(hit);
+				if (meta && meta.kind === "opt") {
+					const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+					const { grab, jump } = beginScrollbarDrag(geom, at.row);
+					prefsScrollbarDrags.set(node, { grab, kind: "opt" });
+					cx.capturePointer?.(() => {
+						prefsScrollbarDrags.delete(node);
+					});
+					if (jump !== undefined && jump !== meta.start) setPrefsScroll(node, meta, jump);
+				}
+				return true;
+			}
+			if (wheel !== 0 && mouse.action === "press") {
+				const meta = prefsScrollbarOf(hit);
+				if (meta?.kind === "opt" && meta.pinned === true) {
+					setPrefsScroll(node, meta, meta.start + wheel);
+					return true;
+				}
+				clearPrefsScroll(node, PREFS_OPTION_SCROLL);
+				editingKey(node, row, editing.option, { id: wheel < 0 ? "up" : "down", kind: "press", raw: "" }, cx);
+				return true;
+			}
+			if (mouse.action === "move") {
+				optionHover.set(undefined);
+				return true;
+			}
+			return true;
+		}
 		// Only the option rows take the pointer while an editor is open.
-		if (kind !== "opt") return true;
+		if (kind !== "opt") {
+			if (mouse.action === "move") optionHover.set(undefined);
+			return true;
+		}
 		if (wheel !== 0) {
+			const meta = prefsScrollbarOf(hit);
+			if (meta?.kind === "opt" && meta.pinned === true) {
+				setPrefsScroll(node, meta, meta.start + wheel);
+				return true;
+			}
+			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			editingKey(node, row, editing.option, { id: wheel < 0 ? "up" : "down", kind: "press", raw: "" }, cx);
 			return true;
 		}
@@ -292,6 +434,7 @@ function pointer(
 			}
 			if (mouse.action === "press" && mouse.button === "left") {
 				if (index < 0) return true;
+				clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 				if (id !== editing.option) cx.emit({ type: "select", key: cx.keypath, item: `${row.id}=${id}` });
 				drag.set({ from: id, to: id });
 				return true;
@@ -302,9 +445,9 @@ function pointer(
 				if (!pressed) return true;
 				if (control.ordered && pressed.to !== pressed.from) {
 					const next = control.values.filter(value => value !== pressed.from);
-					const at = next.indexOf(pressed.to);
-					if (at >= 0) {
-						next.splice(at, 0, pressed.from);
+					const atIndex = next.indexOf(pressed.to);
+					if (atIndex >= 0) {
+						next.splice(atIndex, 0, pressed.from);
 						multiChange(row, next, cx);
 					}
 					return true;
@@ -318,14 +461,36 @@ function pointer(
 			return true;
 		}
 		if (mouse.action === "press" && mouse.button === "left" && index >= 0) {
+			clearPrefsScroll(node, PREFS_OPTION_SCROLL);
 			cx.emit({ type: "change", key: cx.keypath, item: row.id, value: menuValue(control, id) });
 		}
 		return true;
 	}
 	const hover = nodeState(node, PREFS_HOVER, () => undefined as string | undefined);
 	const tabHover = nodeState(node, PREFS_TAB_HOVER, () => undefined as string | undefined);
+	if (item === PREFS_SCROLLBAR_HIT && mouse.action === "press" && mouse.button === "left") {
+		const meta = prefsScrollbarOf(hit);
+		if (meta && meta.kind === "list") {
+			const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+			const { grab, jump } = beginScrollbarDrag(geom, at.row);
+			prefsScrollbarDrags.set(node, { grab, kind: "list" });
+			cx.capturePointer?.(() => {
+				prefsScrollbarDrags.delete(node);
+			});
+			if (jump !== undefined && jump !== meta.start) setPrefsScroll(node, meta, jump);
+		}
+		return true;
+	}
 	if (wheel !== 0) {
-		if (kind === "row" || kind === "content") moveRow(node, wheel, false, cx);
+		if (kind === "row" || kind === "content" || item === PREFS_SCROLLBAR_HIT) {
+			const meta = prefsScrollbarOf(hit);
+			if (meta?.kind === "list" && meta.pinned === true) {
+				setPrefsScroll(node, meta, meta.start + wheel);
+				return true;
+			}
+			clearPrefsScroll(node, PREFS_SCROLL);
+			moveRow(node, wheel, false, cx);
+		}
 		return true;
 	}
 	if (mouse.action === "move" || mouse.action === "drag") {
@@ -335,12 +500,14 @@ function pointer(
 	}
 	if (mouse.action !== "press" || mouse.button !== "left") return true;
 	if (kind === "tab") {
+		clearPrefsScroll(node, PREFS_SCROLL);
 		// While searching, a page click jumps to that page's first result (search stays open).
 		if (isSearching(props)) cx.emit({ type: "select", key: cx.keypath ? `${cx.keypath}/tabs` : "tabs", item: id });
 		else if (id !== props.page) cx.emit({ type: "action", key: cx.keypath, act: "page", value: id, mods: [] });
 		return true;
 	}
 	if (kind === "row" || kind === "jump") {
+		clearPrefsScroll(node, PREFS_SCROLL);
 		const items = itemsOf(node);
 		const wasSelected = selectedRow(props, prefsProps(node).term, items) === id;
 		if (!wasSelected) selectRow(node, id, cx);

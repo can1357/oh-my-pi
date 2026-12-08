@@ -13,11 +13,13 @@ import {
 	boxedSheet,
 	definePickerLook,
 	PICKER_HOVER,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
 	type PickerTerm,
 	pickerEntries,
+	pickerScrollWindow,
 	pointer,
 	scrollbar,
-	scrollWindow,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
@@ -62,10 +64,19 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 	const unavailable = new Set(term.unavailable);
 	const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
 	const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
-	const { start, end } = scrollWindow(entries.length, selectedIndex, term.maxRows);
-	const overflow = entries.length > end - start;
-	const rowWidth = overflow ? inner - 1 : inner;
+	const { start, end, pinned } = pickerScrollWindow(
+		node,
+		entries.length,
+		selectedIndex,
+		term.maxRows,
+		props.selected,
+		undefined,
+		inner >= 1 && term.maxRows > 0,
+	);
+	const overflow = entries.length > end - start && end > start && inner >= 1;
+	const rowWidth = Math.max(0, overflow ? inner - 1 : inner);
 	const bar = overflow ? scrollbar(theme, entries.length, start, end - start) : undefined;
+	const listTop = body.length + 1;
 	for (let i = start; i < end; i++) {
 		const entry = entries[i]!;
 		if (entry.kind !== "item") continue;
@@ -93,8 +104,20 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 			if (id === hover) line = theme.style("selectedBg", line);
 		}
 		line = truncate(line, rowWidth, theme.symbols.ellipsis);
-		hits.push({ row: body.length + 1, col: 2, width: inner, height: 1, node, item: id });
+		if (rowWidth > 0) hits.push({ row: body.length + 1, col: 2, width: rowWidth, height: 1, node, item: id });
 		body.push(bar ? `${padTo(line, rowWidth)}${bar[i - start]}` : line);
+	}
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
+	if (overflow) {
+		hits.push({ row: listTop, col: 2 + rowWidth, width: 1, height: end - start, node, item: PICKER_SCROLLBAR_HIT });
+		scrollbarMeta = {
+			total: entries.length,
+			start,
+			visible: term.maxRows,
+			height: end - start,
+			selected: props.selected,
+			pinned,
+		};
 	}
 	if (term.searchLine !== undefined) {
 		const line =
@@ -106,7 +129,7 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 	}
 	if (term.empty) body.push(truncate(theme.style("muted", term.empty), inner, theme.symbols.ellipsis));
 	if (term.status) body.push("", truncate(theme.style("warning", term.status), inner, theme.symbols.ellipsis));
-	return boxedSheet(node, theme, width, term.title, body, hits);
+	return boxedSheet(node, theme, width, term.title, body, hits, scrollbarMeta);
 }
 
 definePickerLook("omp.oauth", paintOAuth);

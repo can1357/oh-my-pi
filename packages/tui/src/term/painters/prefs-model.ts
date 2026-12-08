@@ -7,6 +7,8 @@
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspSpan } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
+import type { Hit } from "../paint";
+import { nodeState } from "../widgets";
 
 /** Terminal-only facts a program may put on a `prefs` node's `term` prop. */
 export type PrefsTerm = {
@@ -211,3 +213,80 @@ export const PREFS_HOVER = "hover";
 export const PREFS_TAB_HOVER = "tabHover";
 export const PREFS_OPTION_HOVER = "optionHover";
 export const PREFS_DRAG = "drag";
+export const PREFS_SCROLL = "scroll";
+export const PREFS_OPTION_SCROLL = "optionScroll";
+
+/** Hit items for prefs list and option-editor scrollbars. */
+export const PREFS_SCROLLBAR_HIT = "scrollbar";
+export const PREFS_OPT_SCROLLBAR_HIT = "opt-scrollbar";
+
+/** Manual scrollbar pin for a prefs list or option menu. */
+export interface PrefsScrollPin {
+	readonly start: number;
+	readonly selected: string | undefined;
+	readonly count: number;
+	readonly context?: string;
+}
+
+/** Last painted scrollbar geometry of a `prefs` window. */
+export interface PrefsScrollbarMeta {
+	readonly kind: "list" | "opt";
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selected: string | undefined;
+	/** Whether the last paint honored an active manual scrollbar pin. */
+	readonly pinned?: boolean;
+	/** Opaque painter context key (page/query/search or row/draft) mirrored onto `PrefsScrollPin`. */
+	readonly context?: string;
+}
+
+const PREFS_SCROLL_REV = "scroll.rev";
+const kPrefsScrollbarMeta = Symbol("pi-tui.prefs.scrollbar-meta");
+
+interface PrefsScrollbarHitMeta extends PrefsScrollbarMeta {
+	readonly [kPrefsScrollbarMeta]: true;
+}
+
+function isPrefsScrollbarHitMeta(value: unknown): value is PrefsScrollbarHitMeta {
+	return typeof value === "object" && value !== null && kPrefsScrollbarMeta in value;
+}
+
+/** Read the painted scrollbar geometry carried on `hit`, if any. */
+export function prefsScrollbarOf(hit: Hit | undefined): PrefsScrollbarMeta | undefined {
+	return hit && isPrefsScrollbarHitMeta(hit.meta) ? hit.meta : undefined;
+}
+
+/** Attach immutable scrollbar metadata to every hit of `node` in `hits` (no-op when `meta` is undefined). */
+export function withPrefsScrollbar(node: UiNode, hits: readonly Hit[], meta: PrefsScrollbarMeta | undefined): Hit[] {
+	if (!meta) return [...hits];
+	const tagged = Object.freeze<PrefsScrollbarHitMeta>({ ...meta, [kPrefsScrollbarMeta]: true });
+	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+}
+
+const expiredPrefsPins = new WeakSet<PrefsScrollPin>();
+
+/**
+ * Resolve a manual prefs scrollbar pin against the current selection, item count, and context.
+ * Once a pin mismatches or `valid` is false, it is permanently retired and the node's retirement
+ * counter increments so cached blocks at other terminal sizes invalidate immediately.
+ */
+export function resolvePrefsScrollPin(
+	node: UiNode,
+	pin: PrefsScrollPin | null,
+	selected: string | undefined,
+	count: number,
+	valid = true,
+	context?: string,
+): number | undefined {
+	if (pin === null || expiredPrefsPins.has(pin)) return undefined;
+	const rev = nodeState<number>(node, PREFS_SCROLL_REV, () => 0);
+	if (!valid || pin.selected !== selected || pin.count !== count || pin.context !== context) {
+		expiredPrefsPins.add(pin);
+		rev.set(rev.peek() + 1);
+		return undefined;
+	}
+	rev();
+	return pin.start;
+}

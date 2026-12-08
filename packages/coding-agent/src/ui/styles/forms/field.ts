@@ -18,9 +18,21 @@ import {
 	roleOf,
 } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { definePickerLook, type PickerTerm, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import {
+	definePickerLook,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
+	type PickerTerm,
+	pickerTerm,
+	resolvePickerScrollPin,
+	sheetHit,
+	withPickerScrollbar,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type {
@@ -275,11 +287,54 @@ definePickerLook(SELECT_LOOK, (node, cx): Block => {
 		0,
 		items.findIndex(item => item.id === props.selected),
 	);
-	rows.push(...selectList(theme, options, selected, cx.width, max).rows);
+	const hoverId = nodeState<string | null>(node, PICKER_HOVER, () => null)();
+	const hoverIdx = hoverId === null ? -1 : items.findIndex(item => item.id === hoverId);
+	const visible = Math.min(items.length, Math.max(0, max));
+	const overflow = items.length > max && visible > 0 && cx.width >= 1;
+	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+	const pinnedStart = resolvePickerScrollPin(node, pin, props.selected, items.length, overflow, props.query);
+	const listTop = rows.length;
+	const list = selectList(
+		theme,
+		options,
+		selected,
+		cx.width,
+		max,
+		hoverIdx >= 0 ? hoverIdx : undefined,
+		undefined,
+		pinnedStart,
+	);
+	rows.push(...list.rows);
 	if (items.length > max) rows.pop();
-	if (props.query !== undefined && props.query !== null && (props.query !== "" || items.length > max))
+	if (props.query !== undefined && props.query !== null && (props.query !== "" || overflow))
 		rows.push(statusRow(theme, props.query ? `Search: ${props.query}` : "Type to search", cx.width));
 	rows.push("");
 	if (term.error) rows.push(...wrap(theme.fg("error", term.error), cx.width));
-	return { rows };
+	const rowHitWidth = overflow ? Math.max(0, cx.width - 1) : Math.max(0, cx.width);
+	const hits: Hit[] = [sheetHit(node, cx.width, rows.length)];
+	for (let i = 0; i < visible; i++) {
+		const item = items[list.first + i];
+		if (item && rowHitWidth > 0)
+			hits.push({ row: listTop + i, col: 0, width: rowHitWidth, height: 1, node, item: item.id });
+	}
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
+	if (overflow) {
+		hits.push({
+			row: listTop,
+			col: cx.width - 1,
+			width: 1,
+			height: visible,
+			node,
+			item: PICKER_SCROLLBAR_HIT,
+		});
+		scrollbarMeta = {
+			total: items.length,
+			start: list.first,
+			visible,
+			height: visible,
+			selected: props.selected,
+			pinned: pinnedStart !== undefined,
+		};
+	}
+	return { rows, hits: withPickerScrollbar(node, hits, scrollbarMeta) };
 });

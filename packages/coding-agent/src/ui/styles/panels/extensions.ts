@@ -7,6 +7,7 @@
 import * as os from "node:os";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { type TabStrip, tabBar } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
@@ -22,12 +23,7 @@ import type { MCPConnectionHealth } from "../../../extensibility/inventory/mcp-r
 import { snapshotMcpRuntime } from "../../../extensibility/inventory/mcp-runtime";
 import { type Extension, type ExtensionState, isShadowedExtension } from "../../../extensibility/inventory/types";
 import type { ExtensionDashboardModel } from "../../overlays/panels/extensions-dashboard-model";
-import {
-	clampOffset,
-	type ExtensionListModel,
-	type ListRow,
-	scrollToShow,
-} from "../../overlays/panels/extension-list-model";
+import { clampOffset, type ExtensionListModel, type ListRow } from "../../overlays/panels/extension-list-model";
 import type { ExtensionInspectorModel } from "../../overlays/panels/extension-inspector-model";
 import {
 	CATALOG_ITEMS,
@@ -180,13 +176,13 @@ export function listRows(
 		"",
 	];
 	const rows = model.rows;
+	model.clearStaleScrollPin(maxVisible);
 	if (rows.length === 0) {
 		lines.push(theme.fg("muted", "  No extensions found for this provider."));
 		return lines;
 	}
 	const masterOff = model.masterDisabled();
-	const offset = scrollToShow(model.scrollOffset, model.selected, rows.length, maxVisible);
-	const start = clampOffset(offset, rows.length, maxVisible);
+	const start = model.windowStart(maxVisible);
 	const end = Math.min(rows.length, start + Math.max(0, maxVisible));
 	const rowWidth = Math.max(0, width - (rows.length > maxVisible ? 1 : 0));
 	const tools = snapshotTools(model.toolSource);
@@ -683,15 +679,119 @@ defineRolePainter("picker", "omp.extensions", (node, cx): Block => {
 	const model = dashboardOf(node);
 	if (!model || cx.width <= 0) return { rows: [] };
 	model.rev();
+	model.list.rev();
 	const layout = dashboardLayout(model, cx.width, cx.height ?? model.terminal.size().rows, cx.theme);
 	return { rows: layout.rows, hits: [{ row: 0, col: 0, width: cx.width, height: layout.rows.length, node }] };
 });
 
+const dashboardScrollbarDrags = new WeakMap<UiNode, { readonly pane: "list" | "inspector"; readonly grab: number }>();
+
 defineRoleWidget("picker", "omp.extensions", {
-	mouse(node, mouse, at, _cx, hit) {
+	mouse(node, mouse, at, cx, hit) {
 		const model = dashboardOf(node);
 		if (!model) return false;
-		model.mouse(dashboardLayout(model, hit.width, hit.height, model.terminal.theme()), mouse, at.row, at.col);
+		const layout = dashboardLayout(model, hit.width, hit.height, model.terminal.theme());
+		const bodyTop = layout.tabRows + 2;
+		const listVisible = Math.max(3, layout.contentRows - 2);
+		const listTop = bodyTop + 2;
+		const listTotal = model.list.rows.length;
+		const listOverflow = listTotal > listVisible && layout.left > 0;
+		const inspectorOverflow = layout.inspectorTotal > layout.contentRows && layout.right > 0;
+		const listStart = model.list.windowStart(listVisible);
+		const inspectorStart = Math.max(
+			0,
+			Math.min(model.inspectorScroll, Math.max(0, layout.inspectorTotal - layout.contentRows)),
+		);
+		const drag = dashboardScrollbarDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			if (drag.pane === "list" && listOverflow) {
+				model.list.maxVisible = listVisible;
+				const geom = scrollbarGeometry(listTotal, listStart, listVisible, listVisible);
+				const next = scrollbarOffsetForRow(geom, at.row - listTop, drag.grab);
+				if (next !== listStart) {
+					model.list.scrollTo(next, listVisible);
+					model.touch();
+				}
+			} else if (drag.pane === "inspector" && inspectorOverflow) {
+				const geom = scrollbarGeometry(
+					layout.inspectorTotal,
+					inspectorStart,
+					layout.contentRows,
+					layout.contentRows,
+				);
+				const next = scrollbarOffsetForRow(geom, at.row - bodyTop, drag.grab);
+				if (next !== inspectorStart) {
+					model.inspectorScroll = next;
+					model.touch();
+				}
+			}
+			if (mouse.action === "release") dashboardScrollbarDrags.delete(node);
+			return true;
+		}
+		const listBarCol = 2 + layout.left - 1;
+		const listRow = at.row - listTop;
+		if (
+			(mouse.action === "move" || mouse.action === "drag") &&
+			listOverflow &&
+			at.col === listBarCol &&
+			listRow >= 0 &&
+			listRow < listVisible
+		) {
+			model.hoverTab = null;
+			model.list.setHoverIndex(null);
+			model.touch();
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left") {
+			if (listOverflow && at.col === listBarCol && listRow >= 0 && listRow < listVisible) {
+				model.list.maxVisible = listVisible;
+				const geom = scrollbarGeometry(listTotal, listStart, listVisible, listVisible);
+				const { grab, jump } = beginScrollbarDrag(geom, listRow);
+				dashboardScrollbarDrags.set(node, { pane: "list", grab });
+				cx.capturePointer?.(() => {
+					dashboardScrollbarDrags.delete(node);
+				});
+				if (jump !== undefined) {
+					model.list.scrollTo(jump, listVisible);
+					model.touch();
+				}
+				return true;
+			}
+			const inspectorBarCol = 2 + layout.left + 3 + layout.right - 1;
+			const inspectorRow = at.row - bodyTop;
+			if (
+				inspectorOverflow &&
+				at.col === inspectorBarCol &&
+				inspectorRow >= 0 &&
+				inspectorRow < layout.contentRows
+			) {
+				const geom = scrollbarGeometry(
+					layout.inspectorTotal,
+					inspectorStart,
+					layout.contentRows,
+					layout.contentRows,
+				);
+				const { grab, jump } = beginScrollbarDrag(geom, inspectorRow);
+				dashboardScrollbarDrags.set(node, { pane: "inspector", grab });
+				cx.capturePointer?.(() => {
+					dashboardScrollbarDrags.delete(node);
+				});
+				if (jump !== undefined) {
+					model.inspectorScroll = jump;
+					model.touch();
+				}
+				return true;
+			}
+		}
+		model.mouse(layout, mouse, at.row, at.col);
 		return true;
+	},
+	leave(node) {
+		const model = dashboardOf(node);
+		if (!model) return;
+		model.hoverTab = null;
+		model.list.setHoverIndex(null);
+		model.touch();
 	},
 });

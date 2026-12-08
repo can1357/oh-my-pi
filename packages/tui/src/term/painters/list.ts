@@ -11,6 +11,7 @@ import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { padTo, truncate, visibleWidth } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit } from "../paint";
+import { LIST_ABOVE_HIT, LIST_MORE_HIT, listMaxItems, listWindow } from "../widgets/list";
 import { styledText } from "./layout";
 
 /** The one-row line of an item at `width`. */
@@ -35,11 +36,6 @@ definePainter("item", (node, cx) => {
 	return { rows: [itemLine(cx.theme, node.props() as TspItemProps, cx.width)] };
 });
 
-function maxItems(max: TspListProps["max"]): number | undefined {
-	if (max === undefined) return undefined;
-	return typeof max === "number" ? max : max.lines;
-}
-
 definePainter("list", (node, cx): Block => {
 	const props = node.props() as TspListProps;
 	const theme = cx.theme;
@@ -53,20 +49,29 @@ definePainter("list", (node, cx): Block => {
 			: EMPTY_BLOCK;
 	}
 	const selectable = props.selected !== undefined;
-	const limit = maxItems(props.max);
-	const shown = limit !== undefined && items.length > limit ? items.slice(0, Math.max(0, limit - 1)) : items;
+	const hovered = selectable ? cx.hovered(node)?.item : undefined;
+	const limit = listMaxItems(props.max);
+	const selectedIdx = selectable ? items.findIndex(item => item.key() === props.selected) : -1;
+	const win = listWindow(items.length, limit, selectedIdx);
+	const shown = items.slice(win.start, win.end);
 	const rows: string[] = [];
 	const hits: Hit[] = [];
 	const inner = Math.max(0, cx.width - 2);
+	if (win.showAbove) {
+		rows.push(truncate(theme.style("muted", `↑ ${win.start} more`), cx.width, ""));
+		if (selectable) hits.push({ row: 0, col: 0, width: cx.width, height: 1, node, item: LIST_ABOVE_HIT });
+	}
 	for (const item of shown) {
 		const key = item.key();
 		const selected = selectable && key !== undefined && key === props.selected;
+		const isHovered = selectable && !selected && key !== undefined && key === hovered;
 		const marker = selectable ? (selected ? theme.style("accent", "❯") : " ") : theme.style("dim", "•");
 		const block = cx.paint(item, inner);
 		const start = rows.length;
 		for (let r = 0; r < block.rows.length; r++) {
 			const row = block.rows[r]!;
-			rows.push(`${r === 0 ? marker : " "} ${selected ? theme.style("strong", row) : row}`);
+			const line = `${r === 0 ? marker : " "} ${selected ? theme.style("strong", row) : row}`;
+			rows.push(isHovered ? theme.bg("selectedBg", padTo(line, cx.width)) : line);
 		}
 		if (block.rows.length > 0)
 			hits.push({
@@ -78,7 +83,11 @@ definePainter("list", (node, cx): Block => {
 				item: key,
 			});
 	}
-	const hidden = items.length - shown.length;
-	if (hidden > 0) rows.push(truncate(theme.style("muted", `${theme.symbols.ellipsis} ${hidden} more`), cx.width, ""));
+	const hiddenBelow = items.length - win.end;
+	if (win.showBelow && hiddenBelow > 0) {
+		const moreRow = rows.length;
+		rows.push(truncate(theme.style("muted", `${theme.symbols.ellipsis} ${hiddenBelow} more`), cx.width, ""));
+		if (selectable) hits.push({ row: moreRow, col: 0, width: cx.width, height: 1, node, item: LIST_MORE_HIT });
+	}
 	return hits.length > 0 ? { rows, hits } : { rows };
 });

@@ -60,13 +60,26 @@ defineWidget("menu", {
 		return false;
 	},
 	mouse(node, mouse, _at, cx, hit) {
+		const props = node.props() as TspMenuProps;
+		if (mouse.action === "move") return props.open === true;
+		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+			if (!props.open) return false;
+			const rows = menuRows(props.items).filter(row => !row.disabled);
+			if (rows.length === 0) return true;
+			const at = rows.findIndex(row => row.id === props.active);
+			const delta = mouse.button === "wheel-up" ? -1 : 1;
+			const next =
+				rows[at < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + delta))]!;
+			if (next.id !== props.active) cx.emit({ type: "select", key: cx.keypath, item: next.id });
+			return true;
+		}
 		if (mouse.action !== "press" || mouse.button !== "left") return false;
 		const id = hit?.item;
 		if (!id) {
 			toggle(node, cx);
 			return true;
 		}
-		const row = menuRows((node.props() as TspMenuProps).items).find(candidate => candidate.id === id);
+		const row = menuRows(props.items).find(candidate => candidate.id === id);
 		if (row) choose(row, cx);
 		return true;
 	},

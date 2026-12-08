@@ -24,9 +24,26 @@
 import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { KeyEvent } from "../../events";
 import type { UiNode } from "../../node";
-import { PICKER_HOVER, pickerNavIds, pickerPage, pickerTerm } from "../painters/picker";
+import {
+	beginScrollbarDrag,
+	clearPickerScroll,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
+	pickerNavIds,
+	pickerPage,
+	pickerScrollbarOf,
+	pickerTerm,
+	scrollbarGeometry,
+	scrollbarOffsetForRow,
+} from "../painters/picker";
 import { widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, nodeState, type WidgetContext } from "../widgets";
+
+/** Active scrollbar thumb drag per picker node. */
+const scrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
 
 /** Widget actions an action's chord stands for: any of their keys runs it. */
 const ALIASED = ["select.cancel", "select.confirm"] as const;
@@ -63,9 +80,43 @@ export function pickerStep(node: UiNode, delta: number, options?: { wrap?: boole
 }
 
 function select(node: UiNode, id: string | undefined, cx: WidgetContext): boolean {
+	clearPickerScroll(node);
 	const props = node.props() as TspPickerProps;
 	if (id !== undefined && id !== props.selected) cx.emit({ type: "select", key: cx.keypath, item: id });
 	return true;
+}
+
+function applyScrollbarStart(node: UiNode, meta: PickerScrollbarMeta, nextStart: number): void {
+	const clamped = Math.max(0, Math.min(nextStart, Math.max(0, meta.total - meta.visible)));
+	if (meta.setStart) {
+		meta.setStart(clamped);
+		return;
+	}
+	const props = node.props() as TspPickerProps;
+	const scroll = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null);
+	scroll.set({
+		start: clamped,
+		selected: meta.selected,
+		count: meta.total,
+		query: props.query,
+		...(meta.context !== undefined ? { context: meta.context } : {}),
+	});
+}
+
+function isPickerNavigationKey(key: KeyEvent): boolean {
+	if (key.kind === "release") return false;
+	return (
+		widgetKeyMatches(key, "select.up") ||
+		widgetKeyMatches(key, "select.down") ||
+		widgetKeyMatches(key, "select.pageUp") ||
+		widgetKeyMatches(key, "select.pageDown") ||
+		key.id === "home" ||
+		key.id === "end" ||
+		key.id === "left" ||
+		key.id === "right" ||
+		key.id === "alt+up" ||
+		key.id === "alt+down"
+	);
 }
 
 defineWidget("picker", {
@@ -90,22 +141,77 @@ defineWidget("picker", {
 		}
 		return false;
 	},
-	mouse(node, mouse, _at, cx, hit) {
-		if (mouse.action === "move") {
-			const hover = nodeState<string | null>(node, PICKER_HOVER, () => null);
-			hover.set(hit.item ?? null);
+	onKeyHandled(node, key) {
+		if (isPickerNavigationKey(key)) clearPickerScroll(node);
+	},
+	mouse(node, mouse, at, cx, hit) {
+		const drag = scrollbarDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			const meta = pickerScrollbarOf(hit);
+			if (meta) {
+				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+				const next = scrollbarOffsetForRow(geom, at.row, drag.grab);
+				if (next !== meta.start) applyScrollbarStart(node, meta, next);
+			}
+			if (mouse.action === "release") scrollbarDrags.delete(node);
 			return true;
 		}
-		if (mouse.button === "wheel-up" && mouse.action === "press")
-			return select(node, pickerStep(node, -1, { wrap: false }), cx);
-		if (mouse.button === "wheel-down" && mouse.action === "press")
-			return select(node, pickerStep(node, 1, { wrap: false }), cx);
-		if (mouse.button === "left" && mouse.action === "press" && hit.item !== undefined) {
-			const props = node.props() as TspPickerProps;
-			if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
-			else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+		if (mouse.action === "move") {
+			const hover = nodeState<string | null>(node, PICKER_HOVER, () => null);
+			hover.set(hit.item && hit.item !== PICKER_SCROLLBAR_HIT ? hit.item : null);
+			return true;
+		}
+		if ((mouse.button === "wheel-up" || mouse.button === "wheel-down") && mouse.action === "press") {
+			const delta = mouse.button === "wheel-up" ? -1 : 1;
+			const meta = pickerScrollbarOf(hit);
+			if (meta?.pan) {
+				meta.pan(delta);
+				return true;
+			}
+			if (meta?.pinned === true) {
+				const props = node.props() as TspPickerProps;
+				const scroll = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null);
+				const maxStart = Math.max(0, meta.total - meta.visible);
+				scroll.set({
+					start: Math.max(0, Math.min(maxStart, meta.start + delta)),
+					selected: meta.selected,
+					count: meta.total,
+					query: props.query,
+					...(meta.context !== undefined ? { context: meta.context } : {}),
+				});
+				return true;
+			}
+			clearPickerScroll(node);
+			return select(node, pickerStep(node, delta, { wrap: false }), cx);
+		}
+		if (mouse.button === "left" && mouse.action === "press") {
+			if (hit.item === PICKER_SCROLLBAR_HIT) {
+				const meta = pickerScrollbarOf(hit);
+				if (!meta) return true;
+				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+				const { grab, jump } = beginScrollbarDrag(geom, at.row);
+				scrollbarDrags.set(node, { grab });
+				cx.capturePointer?.(() => {
+					scrollbarDrags.delete(node);
+				});
+				if (jump !== undefined && jump !== meta.start) applyScrollbarStart(node, meta, jump);
+				return true;
+			}
+			if (hit.item !== undefined) {
+				clearPickerScroll(node);
+				const props = node.props() as TspPickerProps;
+				if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
+				else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+				return true;
+			}
+			// Consume clicks on non-item areas of the sheet so they never leak through to the transcript.
 			return true;
 		}
 		return false;
+	},
+	leave(node) {
+		const hover = nodeState<string | null>(node, PICKER_HOVER, () => null);
+		if (hover.peek() !== null) hover.set(null);
 	},
 });

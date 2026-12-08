@@ -1,7 +1,17 @@
 /** The plugin selector (`plugins`): a rounded frame around the search row and the plugin select list. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { definePickerLook, PICKER_HOVER, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	definePickerLook,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
+	pickerTerm,
+	resolvePickerScrollPin,
+	withPickerScrollbar,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
@@ -17,7 +27,11 @@ function paint(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps;
 	const labels = pickerTerm(node).labels ?? {};
 	const items = props.items ?? [];
-	const hoverId = nodeState<string | undefined>(node, PICKER_HOVER, () => undefined)();
+	const body = Math.max(1, width - 4);
+	const overflow = items.length > PLUGIN_SELECTOR_ROWS && body >= 1;
+	const hoverId = nodeState<string | null>(node, PICKER_HOVER, () => null)();
+	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+	const pinnedStart = resolvePickerScrollPin(node, pin, props.selected, items.length, overflow, props.query);
 	const options = items.map(item => {
 		const look = labels[item.id];
 		return { label: look?.label ?? String(item.label), detail: look?.detail };
@@ -27,18 +41,11 @@ function paint(node: UiNode, cx: PaintContext): Block {
 		items.findIndex(item => item.id === props.selected),
 	);
 	const hover = items.findIndex(item => item.id === hoverId);
-	const body = Math.max(1, width - 4);
+	const visible = Math.min(items.length, PLUGIN_SELECTOR_ROWS);
 	const list =
 		items.length === 0
 			? undefined
-			: selectList(
-					theme,
-					options,
-					selected,
-					body,
-					Math.min(items.length, PLUGIN_SELECTOR_ROWS),
-					hover >= 0 ? hover : undefined,
-				);
+			: selectList(theme, options, selected, body, visible, hover >= 0 ? hover : undefined, undefined, pinnedStart);
 	const box = theme.symbols.box;
 	const border = (text: string): string => theme.fg("border", text);
 	const inner = Math.max(0, width - 2);
@@ -62,22 +69,47 @@ function paint(node: UiNode, cx: PaintContext): Block {
 	} else {
 		list.rows.forEach((line, index) => {
 			const item = items[list.first + index];
-			const styled =
-				item?.disabled && index < Math.min(items.length, PLUGIN_SELECTOR_ROWS) ? theme.fg("muted", line) : line;
+			const styled = item?.disabled && index < visible ? theme.fg("muted", line) : line;
 			rows.push(boxRow(styled));
 		});
 	}
 	rows.push(border(box.bottomLeft + box.horizontal.repeat(inner) + box.bottomRight));
 	const first = list?.first ?? 0;
-	const hits = items.slice(first, first + Math.min(items.length, PLUGIN_SELECTOR_ROWS)).map((item, index) => ({
-		row: listFirstRow + index,
-		col: 0,
-		width,
-		height: 1,
-		node,
-		item: item.id,
-	}));
-	return { rows, hits: [{ row: 0, col: 0, width, height: rows.length, node }, ...hits] };
+	const rowHitWidth = overflow ? Math.max(0, body - 1) : body;
+	const hits: Hit[] =
+		rowHitWidth > 0
+			? items.slice(first, first + visible).map((item, index) => ({
+					row: listFirstRow + index,
+					col: 2,
+					width: rowHitWidth,
+					height: 1,
+					node,
+					item: item.id,
+				}))
+			: [];
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
+	if (overflow) {
+		hits.push({
+			row: listFirstRow,
+			col: 2 + body - 1,
+			width: 1,
+			height: visible,
+			node,
+			item: PICKER_SCROLLBAR_HIT,
+		});
+		scrollbarMeta = {
+			total: items.length,
+			start: first,
+			visible,
+			height: visible,
+			selected: props.selected,
+			pinned: pinnedStart !== undefined,
+		};
+	}
+	return {
+		rows,
+		hits: withPickerScrollbar(node, [{ row: 0, col: 0, width, height: rows.length, node }, ...hits], scrollbarMeta),
+	};
 }
 
 definePickerLook("plugins", paint);
