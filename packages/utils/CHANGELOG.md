@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Breaking Changes
 
 - `TempDir.create()`/`createSync()` now create relative prefixes under the OS temp dir instead of the current working directory, and the `@` prefix marker is gone; pass an absolute prefix to choose another parent directory.

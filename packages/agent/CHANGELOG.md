@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Fixed
 
 - Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
