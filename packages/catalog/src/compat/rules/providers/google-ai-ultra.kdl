@@ -8,6 +8,12 @@ provider "google-ai-ultra" {
 	// hosts carry other limits, prices, and display names.
 	skip-cross-provider-reference-fills #true
 	use-model-names-in-picker #true
+	// Google Search grounding (`google_search` tool) runs on the per-user quota
+	// method; searches go to Flash-Lite, which draws the shared monthly
+	// allowance slowest. The plan serves no image model: every Nano Banana id
+	// answers "not supported for per-user quota requests" (2026-12-08).
+	web-search "gemini"
+	web-search-model "gemini-3.5-flash-lite"
 
 	// The per-user quota scope authorizes generation only: models.list and
 	// models.get answer 403, so the roster is the four release IDs Google
