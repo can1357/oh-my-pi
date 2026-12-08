@@ -2903,9 +2903,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/** Automatic submissions clear the composer, so they hold while it has text or images. */
+	/** Automatic submissions clear the composer, so they hold while it has a draft. Image chips show in the text; a deleted chip's leftover `pendingImages` slot does not count. */
 	#composerHasDraft(): boolean {
-		return this.composer.text().trim().length > 0 || this.composer.pendingImages.length > 0;
+		return this.composer.text().trim().length > 0;
 	}
 
 	/** A loop iteration also holds while the user is composing: its submission would replace the draft. */

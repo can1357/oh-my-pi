@@ -149,6 +149,20 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(mode.composer.text()).toBe("half-typed message");
 	});
 
+	it("holds the next iteration for an image-only draft and resumes once its chip is deleted", async () => {
+		const resolved = armLoop("check progress");
+		mode.composer.attachImage({ type: "image", mimeType: "image/png", data: "AAAA" });
+
+		await tick();
+		expect(resolved).toHaveLength(0);
+
+		mode.composer.field.fieldSelection!.anchor = 0;
+		mode.composer.setCursor(mode.composer.text().length);
+		mode.composer.cutSelection();
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+	});
+
 	it("does not recompact when a compact loop turn starts another prompt before resubmitting", async () => {
 		cfgLoopMode.set(settings, "compact");
 		const compact = vi.spyOn(mode, "handleCompactCommand").mockImplementation(async () => {
