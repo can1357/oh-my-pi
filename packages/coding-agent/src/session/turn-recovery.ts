@@ -1028,6 +1028,28 @@ export class TurnRecovery {
 		return (await recorded).switchedCredential;
 	}
 
+	/**
+	 * Appends a recorded pool-exhaustion diagnostic to a terminal usage-limit
+	 * turn that settled without retrying (for example, when committed visible
+	 * text vetoed replay or `retry.enabled` is false).
+	 */
+	async attachUsageLimitPoolReason(message: AssistantMessage): Promise<void> {
+		if (message.stopReason !== "error") return;
+		const recordedPromise = this.#usageLimitOutcomes.get(message);
+		if (!recordedPromise) return;
+		const recorded = await recordedPromise;
+		const reason = recorded.poolUnavailableReason;
+		if (!reason || recorded.switchedCredential) return;
+		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
+		const currentModel = this.#host.model();
+		if (requestProvider !== undefined && currentModel !== undefined && requestProvider !== currentModel.provider) {
+			return;
+		}
+		if (message.errorMessage?.includes(reason)) return;
+		const baseError = message.errorMessage || "Unknown error";
+		message.errorMessage = `${baseError}\n\n${reason}`;
+	}
+
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
 	 *  caller mark the exact moment its own run went live. */
@@ -3492,10 +3514,11 @@ export class TurnRecovery {
 			!switchedModel &&
 			!this.isRetryableError(message)
 		) {
+			if (poolUnavailableReason) message.errorMessage = terminalError;
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
+					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message },
 				);
 			}

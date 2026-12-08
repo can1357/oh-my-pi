@@ -878,11 +878,12 @@ export class CredentialSelector {
 								: undefined,
 						};
 					});
-		// Keep the candidate object: preflight may rebind its positional index
-		// after a peer changes the credential pool.
+		// Keep the candidate object and its durable row id: preflight and strict-pass
+		// prepareForRequest calls may compact the live pool, making positional indices stale.
 		const explicitPin = sessionPinIsExplicit
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
+		const explicitPinCredentialId = explicitPin ? credentialIds[explicitPin.selection.index] : undefined;
 		const preflightFailures = new Set<OAuthCandidate>();
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
@@ -1159,26 +1160,15 @@ export class CredentialSelector {
 			}
 			if (pass.allowBlocked && checkExplicitPinOrgPolicy) {
 				checkExplicitPinOrgPolicy = false;
-				if (explicitPin && !preflightFailures.has(explicitPin)) {
-					const explicitPinId = this.#deps.pool.entries(provider)[explicitPin.selection.index]?.id;
-					if (
-						explicitPinId !== undefined &&
-						this.#deps.blocks.isScopeBlocked(
-							provider,
-							providerKey,
-							explicitPin.selection.index,
-							OAUTH_ORG_POLICY_BLOCK_SCOPE,
-						)
-					) {
-						const reason = this.#deps.blocks.describeExplicitPinOrgPolicyExclusion(
-							provider,
-							explicitPinId,
-							sessionId,
-							this.#deps.affinity,
-							blockScopes,
-						);
-						if (reason) throw new AIError.MissingApiKeyError(provider, reason);
-					}
+				if (explicitPin && explicitPinCredentialId !== undefined && !preflightFailures.has(explicitPin)) {
+					const reason = this.#deps.blocks.describeExplicitPinOrgPolicyExclusion(
+						provider,
+						explicitPinCredentialId,
+						sessionId,
+						this.#deps.affinity,
+						blockScopes,
+					);
+					if (reason) throw new AIError.MissingApiKeyError(provider, reason);
 				}
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
