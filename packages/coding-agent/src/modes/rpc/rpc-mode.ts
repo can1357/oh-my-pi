@@ -50,6 +50,7 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
+import { sendOperatorMessage } from "../../registry/agent-chat";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type WordCompletionEngine,
@@ -111,7 +112,12 @@ import {
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
-import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
+import {
+	RpcSubagentRegistry,
+	readRpcSubagentTranscript,
+	resolveOwnedLiveSubagent,
+	resolveOwnedRunningSubagent,
+} from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -827,16 +833,20 @@ export async function handleRpcCancelSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 ): Promise<boolean> {
-	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
-	if (!owned) return false;
+	// A running agent without a local session (an extension runs it elsewhere) is stopped by the release alone:
+	// its `aborted` tombstone cancels the job that runs it.
+	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
+	if (!ref) return false;
+	// Captured first: the release detaches it from the ref synchronously.
+	const session = ref.session;
 	// Start the release first: it publishes the `aborted` tombstone synchronously,
 	// so the executor cannot accept the run's result (flipping the ref to idle)
 	// while the abort below is still settling. Settle both together so a failed
 	// tombstone write is reported here instead of escaping as an unhandled
 	// rejection while the abort is pending.
 	const [released, aborted] = await Promise.allSettled([
-		AgentLifecycleManager.global().release(subagentId, owned.ref, { tombstone: true }),
-		owned.session.abort({ reason: USER_INTERRUPT_LABEL }),
+		AgentLifecycleManager.global().release(subagentId, ref, { tombstone: true }),
+		session?.abort({ reason: USER_INTERRUPT_LABEL }),
 	]);
 	if (released.status === "rejected") throw released.reason;
 	if (aborted.status === "rejected") throw aborted.reason;
@@ -854,9 +864,12 @@ export async function handleRpcCancelSubagent(
  * is recorded in the subagent's transcript, never attributed to the parent.
  *
  * Only running subagents this session lists in `get_subagents` are reachable
- * (see {@link resolveOwnedLiveSubagent}); one whose result the parent already
- * accepted is refused. A running ref always holds a live session, so
- * `ensureLive` never revives here; it only cancels an in-flight idle park.
+ * (see {@link resolveOwnedRunningSubagent}); one whose result the parent already
+ * accepted, or that is idle between turns, is refused. A running local ref holds
+ * a live session, so `ensureLive` never revives here; it only cancels an
+ * in-flight idle park. A running agent an extension runs elsewhere has no
+ * session: the message goes to its extension's `onMessage`, and its refusal is
+ * returned as the error.
  *
  * Resolves once the message is accepted: queued into a running turn, or the
  * subagent's new turn started (`agent_start`). A refusal before that —
@@ -870,6 +883,15 @@ export async function handleRpcSteerSubagent(
 	message: string,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
+	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
+	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
+		try {
+			await sendOperatorMessage(subagentId, message, { lifecycle: AgentLifecycleManager.global() });
+			return undefined;
+		} catch (err) {
+			return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
 	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (!owned) return notRunning;
 	let session: AgentSessionHandle;

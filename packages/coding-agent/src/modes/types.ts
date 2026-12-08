@@ -456,6 +456,8 @@ export interface AgentHubOpenOptions {
 	initialSection?: "agents" | "activity";
 	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
 	trayFirst?: boolean;
+	/** Open this agent's transcript viewer over the hub (an agent with no local session to focus). */
+	transcript?: string;
 }
 
 export interface InteractiveModeContext {

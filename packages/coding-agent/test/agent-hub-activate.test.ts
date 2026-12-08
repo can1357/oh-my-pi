@@ -168,6 +168,23 @@ describe("Agent hub Enter activation", () => {
 		hub.dispose();
 	});
 
+	it.each(["running", "idle", "parked", "aborted"] as const)(
+		"Enter opens the transcript of a %s agent an extension runs elsewhere instead of focusing it",
+		status => {
+			const agents = new AgentRegistry();
+			agents.register(subAgent(AGENT_ID, { status, session: null, runsElsewhere: true }));
+			const focusAgent = vi.fn(async (_id: string) => {});
+			const openTranscript = vi.fn();
+			const hub = mount(agents, { focusAgent, openTranscript });
+
+			hub.press("enter");
+
+			expect(openTranscript.mock.calls).toEqual([[AGENT_ID, undefined]]);
+			expect(focusAgent).not.toHaveBeenCalled();
+			hub.dispose();
+		},
+	);
+
 	it("a focus failure keeps the hub open and shows the error as a notice", async () => {
 		const message = 'Agent "X" is aborted and cannot be revived';
 		const agents = new AgentRegistry();
