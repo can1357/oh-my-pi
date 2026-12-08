@@ -185,6 +185,14 @@ function validScanEntry(
 	return cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size ? cached : undefined;
 }
 
+/**
+ * The {@link scanSessionFile} cache key of `file`. `withStatus` changes what a scan reads (tail window) and returns,
+ * so the two variants are cached under distinct keys.
+ */
+function sessionScanCacheKey(file: string, withStatus: boolean): string {
+	return withStatus ? `s\0${file}` : `h\0${file}`;
+}
+
 function sanitizeSessionName(value: string | undefined): string | undefined {
 	if (!value) return undefined;
 	const newline = value.indexOf("\n");
@@ -621,11 +629,11 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
-/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
-async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionOrigin | undefined> {
+/** Session header from its 4 KB prefix alone; undefined when the prefix holds no session header or cannot be read. */
+async function readSessionListHeader(file: string, storage: SessionStorage): Promise<SessionListHeader | undefined> {
 	try {
 		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
+		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
 	} catch {
 		return undefined;
 	}
@@ -650,9 +658,7 @@ async function scanSessionFile(
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` changes what a scan reads (tail window) and returns, so the
-	// two variants are cached under distinct keys.
-	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
+	const cacheKey = sessionScanCacheKey(file, withStatus);
 	const cached = validScanEntry(cache, cacheKey, stat);
 	if (cached) {
 		return cached.info ? { ...cached.info } : undefined;
@@ -825,18 +831,71 @@ async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	sessionArg?: string,
 ): Promise<SessionInfo[]> {
+	if (sessionArg !== undefined) {
+		const session = await findMatchingSession(files, storage, withStatus, sessionArg);
+		return session ? [session] : [];
+	}
 	const sessions = await mapSessionFiles(files, file => scanSessionFile(file, storage, withStatus));
 	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
-function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
+function compareNewestFirst(
+	a: Pick<SessionInfo, "modified" | "created" | "path">,
+	b: Pick<SessionInfo, "modified" | "created" | "path">,
+): number {
 	return (
 		b.modified.getTime() - a.modified.getTime() ||
 		b.created.getTime() - a.created.getTime() ||
 		b.path.localeCompare(a.path)
 	);
+}
+
+/**
+ * The first session in listing order ({@link compareNewestFirst}) among `files` that `sessionArg` names, found without
+ * scanning unrelated transcripts. A file is matched by its cached {@link scanSessionFile} result while its stat
+ * identity is unchanged, else by its header. Headers are read in batches of {@link getSessionListWorkerCount} files,
+ * each extended through its last group of equal `modified` times (the millisecond {@link compareNewestFirst} compares),
+ * since creation time and path order such a group. A match whose scan fails, or whose scanned session no longer
+ * matches, is skipped, as listings skip it, and the next match in order is tried. No batch after the selected session's
+ * batch is read.
+ */
+async function findMatchingSession(
+	files: readonly string[],
+	storage: SessionStorage,
+	withStatus: boolean,
+	sessionArg: string,
+): Promise<SessionInfo | undefined> {
+	const stated = await statNewestFirst(files, storage);
+	const cache = getSessionScanCache(storage);
+	const batchSize = getSessionListWorkerCount(stated.length);
+	const readCandidate = async ({ file, stat }: StatedSessionFile) => {
+		const cached = validScanEntry(cache, sessionScanCacheKey(file, withStatus), stat);
+		if (cached) {
+			const { info } = cached;
+			return info ? { path: file, stat, id: info.id, created: info.created, modified: stat.mtime } : undefined;
+		}
+		const header = await readSessionListHeader(file, storage);
+		return header
+			? { path: file, stat, id: header.id, created: new Date(header.timestamp ?? ""), modified: stat.mtime }
+			: undefined;
+	};
+	for (let start = 0; start < stated.length;) {
+		let end = Math.min(start + batchSize, stated.length);
+		const lastTime = stated[end - 1].stat.mtime.getTime();
+		while (end < stated.length && stated[end].stat.mtime.getTime() === lastTime) end++;
+		// Every batch ends with a whole group, so sorting one batch orders it as the full listing does.
+		const candidates = await mapSessionFiles(stated, readCandidate, start, end);
+		for (const candidate of candidates.filter(entry => entry !== undefined).sort(compareNewestFirst)) {
+			if (!sessionMatchesResumeArg(candidate, sessionArg)) continue;
+			const session = await scanSessionFile(candidate.path, storage, withStatus, candidate.stat);
+			if (session && sessionMatchesResumeArg(session, sessionArg)) return session;
+		}
+		start = end;
+	}
+	return undefined;
 }
 
 /**
@@ -917,10 +976,11 @@ async function scanSessionDir(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
+	sessionArg?: string,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, withStatus, sessionArg);
 	} catch {
 		return [];
 	}
@@ -966,10 +1026,11 @@ export async function listAllSessions(
 async function scanAllSessions(
 	storage: SessionStorage,
 	sessionsRoot: string = getSessionsDir(),
+	sessionArg?: string,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
-		return await collectSessionsFromFiles(files, storage, true);
+		return await collectSessionsFromFiles(files, storage, true, sessionArg);
 	} catch {
 		return [];
 	}
@@ -1903,7 +1964,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
 		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
-		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
+		if (query.origin !== undefined && (await readSessionListHeader(file, storage))?.origin !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
@@ -2095,7 +2156,7 @@ export async function getRecentSessions(
 	return recent;
 }
 
-function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): boolean {
+function sessionMatchesResumeArg(session: Pick<SessionInfo, "id" | "path">, sessionArg: string): boolean {
 	const normalizedArg = sessionArg.toLowerCase();
 	const normalizedId = session.id.toLowerCase();
 	if (normalizedId.startsWith(normalizedArg)) {
@@ -2141,7 +2202,8 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const localSessions = await scanSessionDir(localSessionDir, storage, true);
+	const wholeId = SESSION_ID_RE.test(sessionArg.toLowerCase()) ? sessionArg : undefined;
+	const localSessions = await scanSessionDir(localSessionDir, storage, true, wholeId);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
@@ -2151,7 +2213,7 @@ export async function resolveResumableSession(
 		return undefined;
 	}
 
-	const globalSessions = await scanAllSessions(storage);
+	const globalSessions = await scanAllSessions(storage, getSessionsDir(), wholeId);
 	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (!globalMatch) {
 		return undefined;

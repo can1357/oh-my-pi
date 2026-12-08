@@ -444,10 +444,26 @@ With an argument:
 
 1. If value looks like path (`/`, `\`, or `.jsonl`), open directly. A path that does not exist fails with `Session "<path>" not found.` rather than creating a session there.
 2. Else `resolveResumableSession(...)` searches:
-   - current scope (`SessionManager.list(cwd, sessionDir)`)
-   - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
+   - the active session directory, or the current project's default directory
+   - global sessions only when no explicit `sessionDir` was provided
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`.
 4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+
+For a whole UUID, lookup reads 4 KiB session headers, newest-modified first, and
+reads a transcript only after it selects a match. A file whose listing scan is
+cached for its current size and modification time is matched from that scan
+without a read, including a file the scan found to hold no session. Headers are
+read in batches sized to the listing's worker count (one worker for up to 64
+files). As in session listings, files modified in the same millisecond are
+ordered by the header's creation time, then by path, so a batch extends to read
+every header in such a group before lookup selects one. A match is skipped when
+the listing cannot read its transcript, as the listing skips it, or when the
+scanned file no longer matches by id or filename; lookup then tries the next
+match in the same order. It reads no batch after the selected session's. A
+header id and a filename both count as a match, including a header whose id
+differs from its generated filename. A local match skips the global lookup, and
+global lookup starts only after every local file is ruled out. The one-time
+session-directory migration still runs before the default directory is searched.
 
 Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
 
