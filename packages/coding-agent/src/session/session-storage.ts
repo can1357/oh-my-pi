@@ -25,6 +25,7 @@ import { purgeDeletedSessionRows } from "./session-db-purge";
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+const utf8DecoderWithBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
@@ -206,8 +207,17 @@ export interface SessionStorage {
 	 * them, and reports the conflict instead on backends without it.
 	 */
 	readTextSync?(path: string): string;
-	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
-	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/**
+	 * Read the requested UTF-8 byte windows from the head and tail of the file.
+	 * File and memory storage can preserve the head's leading BOM for load-compatible header parsing.
+	 * Other backends keep their existing display-window behavior.
+	 */
+	readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		options?: { preserveBom?: boolean },
+	): Promise<[string, string]>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -1203,9 +1213,15 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.readFileSync(path, "utf8");
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		options?: { preserveBom?: boolean },
+	): Promise<[string, string]> {
+		const decoder = options?.preserveBom ? utf8DecoderWithBom : utf8Decoder;
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			utf8Decoder.decode(head),
+			decoder.decode(head),
 			utf8Decoder.decode(tail),
 		]);
 	}
@@ -1744,12 +1760,18 @@ function joinChunkRange(chunks: readonly string[], start: number, end: number): 
 	return content;
 }
 
-function decodeChunkByteRange(chunk: string, startByte: number, endByte: number, chunkSize: number): string {
+function decodeChunkByteRange(
+	chunk: string,
+	startByte: number,
+	endByte: number,
+	chunkSize: number,
+	preserveBom = false,
+): string {
 	if (startByte >= endByte) return "";
 	if (startByte === 0 && endByte === chunkSize) return chunk;
 	if (chunk.length === chunkSize) return chunk.slice(startByte, endByte);
 	const bytes = Buffer.from(chunk, "utf-8");
-	return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+	return (preserveBom ? utf8DecoderWithBom : utf8Decoder).decode(bytes.subarray(startByte, endByte));
 }
 
 function materializeMemoryEntry(entry: MemoryFileEntry): string {
@@ -1763,7 +1785,7 @@ function materializeMemoryEntry(entry: MemoryFileEntry): string {
 	return content;
 }
 
-function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number): string {
+function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number, preserveBom = false): string {
 	const limit = normalizeByteLimit(maxBytes, entry.size);
 	if (limit === 0) return "";
 	if (limit >= entry.size) return materializeMemoryEntry(entry);
@@ -1774,7 +1796,7 @@ function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number): string {
 	if (chunkEnd === limit) return joinChunkRange(entry.chunks, 0, boundaryIndex + 1);
 
 	const chunk = entry.chunks[boundaryIndex];
-	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart);
+	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart, preserveBom);
 	return joinChunkRange(entry.chunks, 0, boundaryIndex) + chunkPrefix;
 }
 
@@ -1890,10 +1912,18 @@ export class MemorySessionStorage implements SessionStorage {
 		return materializeMemoryEntry(entry);
 	}
 
-	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		options?: { preserveBom?: boolean },
+	): Promise<[string, string]> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
-		return Promise.resolve([sliceChunksHead(entry, prefixBytes), sliceChunksTail(entry, suffixBytes)]);
+		return Promise.resolve([
+			sliceChunksHead(entry, prefixBytes, options?.preserveBom),
+			sliceChunksTail(entry, suffixBytes),
+		]);
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {

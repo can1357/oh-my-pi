@@ -3,11 +3,11 @@
  *
  * - `session_titles`: session id → display title, written whenever a title is
  *   created or renamed ({@link SessionManager.setSessionName}) and backfilled by
- *   the recent-session fallback scan and the resume picker's full scan. Lets the
- *   welcome "Recent sessions" list resolve names from a stat + lookup, and the
- *   resume picker show its rows before reading any session file, instead of
- *   content-scanning every session file in the project directory (seconds on
- *   dirs with thousands of sessions). A title has no life beyond its session;
+ *   recent-session and resume-picker scans. The welcome list validates indexed
+ *   candidates against their current headers; picker candidates use the same
+ *   header, prompt and status scans as completed rows. The index selects
+ *   candidates, never their identities or display titles. A title has no life
+ *   beyond its session;
  *   `omp gc` drops rows of archived sessions.
  * - `session_recaps`: append-only journal of idle recaps
  *   ({@link SessionManager.recordRecap}). Recaps are side-channel output that
@@ -186,9 +186,9 @@ export function recordSessionTitles(titles: ReadonlyMap<string, string>): void {
 }
 
 /**
- * Every indexed title by session id, in one query: the resume picker
- * pre-populates its rows from it before any session file is read. Empty when
- * the index is unavailable or unreadable.
+ * Every indexed title by session id, in one query. The resume picker selects
+ * candidates from these ids, then reads their current headers, prompts and
+ * status. Empty when the index is unavailable or unreadable.
  */
 export function listSessionTitles(): Map<string, string> {
 	const titles = new Map<string, string>();

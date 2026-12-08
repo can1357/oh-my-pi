@@ -18,7 +18,7 @@ export class ChatMentionSource implements MentionSource {
 		this.#history = new HistoryMentions(host);
 	}
 
-	/** Warm history titles without loading transcripts or waiting for the mesh. */
+	/** Warm history from indexed candidates' header, prompt and status scans without waiting for the mesh. */
 	warm(): Promise<void> {
 		return this.#history.warm();
 	}

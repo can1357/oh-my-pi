@@ -4166,9 +4166,8 @@ export class SessionManager {
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
-		// Keep the recent-sessions title index current so welcome-screen lookups
-		// never have to content-scan this session's file. Another client's session
-		// stays out: the picker lists indexed titles without reading the header.
+		// Keep the title index current for header-validated welcome and picker candidates.
+		// Foreign sessions belong to their originating client, not the terminal picker.
 		if (this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
 			recordSessionTitle(this.#sessionId, title);
 		}
@@ -5544,8 +5543,9 @@ export class SessionManager {
 	/**
 	 * Picker-facing project listing in recency order (the picker floats pins),
 	 * untitled empties dropped. Titled empties stay — a title is user intent worth resuming.
-	 * Arrives in two passes: cached, title-indexed, or freshly scanned recent
-	 * rows first, the full listing in `complete` (see {@link listSessionsForPicker}).
+	 * Arrives in two passes: stat-validated cached rows or header, prompt and status
+	 * scans of indexed/recent candidates first, the full listing in `complete`
+	 * (see {@link listSessionsForPicker}).
 	 * By default includes the same folder in the repository's Git and ovnfs worktrees,
 	 * so a session `/wt` moved stays reachable from the checkout it left.
 	 * The directory scope limits the picker to its own session bucket.

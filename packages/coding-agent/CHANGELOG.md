@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- File and memory session lists now show the identities and titles used on load and omit files with rejected headers.
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

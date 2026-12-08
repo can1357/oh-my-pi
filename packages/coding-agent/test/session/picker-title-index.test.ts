@@ -3,14 +3,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionFileName, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
+import { lookupSessionTitle } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { listPanelPastSessions } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
 import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 /**
- * The resume picker opens on rows built from history.db titles, before any session file is read,
- * then completes with the full scan, which backfills the titles the index lacks.
+ * The resume picker validates indexed candidates against their current headers before showing them,
+ * then completes with the remaining content scans and backfills titles the index lacks.
  */
 describe("resume picker title index", () => {
 	const dirs = useTempAgentDir("omp-picker-titles-");
@@ -26,26 +26,23 @@ describe("resume picker title index", () => {
 		return file;
 	}
 
-	it("lists indexed titles without reading session files, then completes with the full scan", async () => {
+	it("validates indexed titles before showing them, then completes with the full scan", async () => {
 		const titled = await createSession("Indexed title");
 		const untitled = await createSession();
-		// Unreadable now: only the index can still name this session.
-		fs.truncateSync(titled, 0);
+		fs.utimesSync(titled, new Date(1_000_000), new Date(1_000_000));
 		const listing = await SessionManager.listForPicker(dirs.cwd);
 		expect(listing.sessions.map(session => [session.path, session.title])).toEqual([[titled, "Indexed title"]]);
-		expect((await listing.complete).map(session => session.path)).toEqual([untitled]);
+		expect((await listing.complete).map(session => session.path)).toEqual([untitled, titled]);
 	});
 
-	it("groups a cold All projects row under its real hyphenated directory before the title scan completes", async () => {
+	it("groups an initial All projects row under its real hyphenated directory before the full scan completes", async () => {
 		const cwd = path.join(dirs.cwd, "design-system");
 		fs.mkdirSync(cwd);
 		const titled = await createSession("Draft guidelines", cwd);
-		await syncTranscriptIndex();
-		// Only the indexed header can supply the original cwd at first paint.
-		fs.truncateSync(titled, 0);
+		// The current header must retain its real project grouping at first paint.
 		const listing = await SessionManager.listAllForPicker();
 		expect(listing.sessions.find(row => row.path === titled)?.cwd).toBe(cwd);
-		expect(await listing.complete).toEqual([]);
+		expect((await listing.complete).map(row => row.cwd)).toEqual([cwd]);
 	});
 
 	it("reads a real project header for the first All projects rows when no transcript index exists", async () => {
@@ -74,7 +71,7 @@ describe("resume picker title index", () => {
 		expect(first.sessions.map(session => session.title)).toEqual(["Legacy"]);
 		await first.complete;
 
-		fs.truncateSync(legacy, 0);
+		expect(lookupSessionTitle(id)).toBe("Legacy");
 		const second = await SessionManager.listForPicker(dirs.cwd);
 		expect(second.sessions.map(session => [session.path, session.title, session.created.toISOString()])).toEqual([
 			[legacy, "Legacy", timestamp],

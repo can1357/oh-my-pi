@@ -189,6 +189,65 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
+/**
+ * The header normal loading adopts, reusing an already-read prefix with its leading BOM preserved.
+ * A prefix is complete input only at the actual transcript end. Otherwise one parseChunk call may
+ * settle its first record, but recovery or an unfinished record goes through the normal loader.
+ */
+export async function adoptedSessionHeader(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+	head: string,
+	headBytes: number,
+): Promise<SessionHeader | undefined> {
+	const streamed = shouldStreamEntries(storage, size);
+	const text = !streamed && storage instanceof FileSessionStorage && head.startsWith("\uFEFF") ? head.slice(1) : head;
+	let first: FileEntry | undefined;
+	if (!streamed && size <= headBytes) {
+		first = parseSessionContent(text).entries[0];
+	} else {
+		first = firstLoadedRecord(text, streamed);
+		if (first === undefined) {
+			if (streamed) {
+				await visitEntriesFromFileStream(filePath, entry => {
+					first = entry;
+					return false;
+				});
+			} else {
+				first = (await loadWithKnownSize(filePath, storage, size)).loaded.entries[0];
+			}
+		}
+	}
+	return isValidSessionHeader(first) ? first : undefined;
+}
+
+/**
+ * Fast path through the load's own JSONL primitive, without finishing or recovering a cut prefix.
+ * Streamed loads peel a trimmed, decoded physical first line, then parse bytes; whole loads use
+ * splitTitleSlot and parse text. In particular, BOMs on either side of a slot are not interchangeable.
+ */
+function firstLoadedRecord(head: string, streamed: boolean): FileEntry | undefined {
+	let first: FileEntry | undefined;
+	let slot: SessionTitleUpdate | undefined;
+	if (streamed) {
+		const bytes = Buffer.from(head, "utf8");
+		const newline = bytes.indexOf(0x0a);
+		if (newline === -1) return undefined;
+		slot = titleUpdateFromSlot(parseTitleSlotLine(new TextDecoder().decode(bytes.subarray(0, newline)).trim()));
+		const body = slot ? bytes.subarray(newline + 1) : bytes;
+		const end = body.lastIndexOf(0x0a);
+		if (end === -1) return undefined;
+		first = Bun.JSONL.parseChunk(body.subarray(0, end + 1)).values[0] as FileEntry | undefined;
+	} else {
+		const split = splitTitleSlot(head);
+		slot = split.slot;
+		first = Bun.JSONL.parseChunk(split.body).values[0] as FileEntry | undefined;
+	}
+	applyTitleSlot(first, slot);
+	return first;
+}
+
 /** Read the session id from the header without parsing the rest of the transcript. */
 export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
 	try {

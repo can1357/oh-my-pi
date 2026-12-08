@@ -34,19 +34,22 @@ There are two different listing pipelines:
 
 1. `getRecentSessions(sessionDir, limit = 4)` (welcome/summary view)
    - Lists files and sorts by `mtime` descending.
-   - Uses the `history.db` session-title index to avoid reading indexed files.
-   - For files without an indexed title, uses the same prefix/tail scan and assistant-detection fallback as full listings, skips untitled empty stubs, and backfills discovered titles into the index.
+   - Uses the `history.db` session-title index to select a current-header check, never to authorize a rejected file or supply a stale display name.
+   - Checks each ordinary indexed candidate with a 4 KiB prefix, including candidates later omitted. An eligible current header with a non-empty title needs no tail or line scan.
+   - With 50 ordinary indexed sessions and limit four, reads only four headers when the four newest candidates are eligible and titled. Zero-byte indexed files are omitted.
+   - Uses each file's current adopted title and refreshes the index when needed. Files without an indexed title and files with cleared titles use the existing prefix/tail scan and assistant-detection fallback, skip untitled empty stubs, preserve first-prompt naming, and backfill current titles.
    - Understands current fixed-width title-slot files and legacy header-first files.
    - Returns lightweight `RecentSessionInfo` (`path`, `name`, `timeAgo`).
 
 2. `SessionManager.list(...)` / `SessionManager.listAll()` (resume pickers and ID matching)
    - Normally reads a 4 KiB prefix plus a bounded 32 KiB tail per file. If neither window finds an assistant turn, a storage-provided fallback may scan body lines until it finds one, avoiding false empty-session classification.
+   - On file and memory storage, the same read validates the header and title normal loading adopts. Incomplete headers read further through the loader; see [file/memory header and parser boundaries](session.md#session-discovery-utilities). SQL and Redis behavior is unchanged.
    - Builds `SessionInfo` (`path`, `id`, `cwd`, title/parent metadata, dates, size, message previews/count, and lifecycle status).
    - Uses prefix parsing plus marker counting for list text, and tail parsing for final-message lifecycle status; later messages beyond the prefix may not be present in `allMessagesText`.
    - Status is `complete`, `interrupted`, `aborted`, `error`, `pending`, or `unknown`.
    - The underlying scans sort by `modified` descending; manager APIs put pinned sessions first. Stat-keyed scan results are cached; large listings use bounded parallel workers.
 
-Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
+Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Initial indexed candidates use the same header-validated scan as completed rows; completion reuses those cached reads. A history.db title cannot make a zero-byte or rejected file visible, override a current title, or supply an identity from a filename. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
 
 Normal per-directory scans repair the newest orphaned `.bak` created by the EPERM atomic-rewrite fallback when its primary JSONL is absent. `listSessionsReadOnly` is the non-mutating variant.
 
@@ -60,7 +63,8 @@ For recent summaries (`RecentSessionInfo`):
 
 For `SessionInfo` list entries:
 
-- `title` is the fixed title-slot value when present, otherwise `header.title`, otherwise the last compaction `shortSummary` seen in the prefix
+- on file and memory storage, `title` is the adopted physical slot or header title; an empty or blank slot clears the display title and does not reveal a stale header title or compaction `shortSummary`
+- other storage backends retain their existing title fallback behavior
 - `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
 - the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope
 

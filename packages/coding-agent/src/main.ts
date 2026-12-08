@@ -2128,7 +2128,7 @@ export async function runRootCommand(
 			});
 			resumeStartupWatchdog();
 			if (!picked) exitWithNotice(parsedArgs, "No session selected");
-			// A preliminary row (indexed title, no content read) lacks the recorded cwd the stranded check needs.
+			// Read the selected session's metadata before continuation and stranded-cwd checks.
 			const selected = (await readSessionInfo(picked.path)) ?? picked;
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);

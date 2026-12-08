@@ -1,8 +1,8 @@
 /**
  * Unified mention source for past conversations / sessions (`session://<id>`).
  *
- * Warms from the title index. The first mention query fills in unindexed
- * sessions and prompt text in the background, then matches from memory.
+ * Warms by scanning indexed candidates' current headers, prompts and status.
+ * The first mention query fills in unindexed sessions in the background, then matches from memory.
  */
 import * as fs from "node:fs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -54,7 +54,7 @@ interface SessionSummary {
 interface SessionSnapshot {
 	readonly cwd: string;
 	readonly entries: readonly SessionSummary[];
-	/** Only a full refresh is fresh; a title-only warm never suppresses it. */
+	/** Only a full refresh is fresh; an indexed-candidate warm never suppresses it. */
 	readonly loadedAt?: number;
 	/** The session directory's mtime when the refresh that built this listing started. */
 	readonly dirMtimeMs?: number;
@@ -139,7 +139,7 @@ export class HistoryMentions implements MentionPart {
 		this.#host = host;
 	}
 
-	/** Publish indexed titles only; do not queue transcript reads before a query. */
+	/** Scan indexed candidates' headers, prompts and status without scanning unindexed files. */
 	async warm(): Promise<void> {
 		const cwd = this.#host.getCwd();
 		if (this.#snapshot?.cwd === cwd || this.#inflight?.cwd === cwd) return;

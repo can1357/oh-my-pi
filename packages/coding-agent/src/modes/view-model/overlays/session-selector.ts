@@ -33,7 +33,7 @@ export interface SessionSelectorEntry {
 
 /**
  * One picker scope's rows, possibly in two passes: `sessions` show at once
- * (e.g. rows built from a title index), and `complete` settles with the full
+ * (e.g. cached scans or header-validated indexed candidates), and `complete` settles with the full
  * listing that replaces them, keeping the query, the selected session, and
  * deletes/renames made meanwhile.
  */
