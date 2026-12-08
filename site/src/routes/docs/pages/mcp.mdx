@@ -1,0 +1,272 @@
+---
+group: Customize
+slug: mcp
+title: MCP servers
+lede: Connect omp to issue trackers, databases, and other external tools through Model Context Protocol servers.
+---
+
+An MCP server is a program or hosted service that publishes tools over the Model Context Protocol. Add one when a service already ships an MCP server and you want omp to use it. You configure the server once, then ask for the work in plain language.
+
+MCP is for tools someone else already built. To package your own prompts or scripts, use [skills](/docs/skills). To add a tool written in TypeScript, see [Authoring extensions](/docs/extension-authoring).
+
+## Add your first server
+
+Run the guided setup inside a session:
+
+```text
+/mcp add
+```
+
+The wizard asks for a name, how omp reaches the server (**Local command**, **Remote server**, or **Server-sent events**), how it authenticates, and where to save it: **Every project** or **This project**.
+
+If you already know the details, add the server in one line:
+
+```text
+/mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /Users/alice/Documents
+/mcp add acme --url https://mcp.example.com/mcp
+```
+
+Then check that it connects:
+
+```text
+/mcp test filesystem
+```
+
+Now ask for the work. You do not need to name the server's tools:
+
+> Summarize the Markdown files in my Documents folder.
+
+The one-line form takes these flags:
+
+| Flag | What it does |
+|---|---|
+| `--scope project` or `--scope user` | Save for this project or for every project. |
+| `--url <url>` | Add a remote server. |
+| `--transport http` or `--transport sse` | Pick the remote transport. `http` is the default. |
+| `--token <token>` | Send a bearer token with a remote server. Requires `--url`. |
+| `-- <command...>` | Add a local server started with this command. |
+
+## Edit the config file
+
+`/mcp add` writes a JSON file you can also edit by hand:
+
+| Scope | File |
+|---|---|
+| This project | `.omp/mcp.json` |
+| Every project | `~/.omp/agent/mcp.json` |
+| A named profile | `~/.omp/profiles/<name>/agent/mcp.json` |
+
+A file with one local server and one remote server:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/alice/Documents"]
+    },
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/"
+    }
+  }
+}
+```
+
+After you edit the file, run `/mcp reload`.
+
+| Field | Applies to | What it does |
+|---|---|---|
+| `command`, `args`, `env`, `cwd` | Local servers | The program omp starts, its arguments, environment, and working directory. |
+| `type` | All | `stdio` (local, the default), `http` (Streamable HTTP), or `sse` (older remote servers). |
+| `url`, `headers` | Remote servers | The endpoint and any request headers. |
+| `oauth` | Remote servers | OAuth client and callback settings. See [Sign in with OAuth](#sign-in-with-oauth). |
+| `enabled` | All | Set `false` to keep the entry but not connect. |
+| `timeout` | All | Request timeout in milliseconds. `0` turns it off. The default is 10 minutes for tool calls and 30 seconds for everything else. |
+| `instructions` | All | Set `false` to keep the server's own instructions out of the system prompt. Its tools stay available. |
+
+A server takes either `command` or `url`, not both.
+
+## Where omp finds servers
+
+omp reads server definitions from these places, highest priority first:
+
+1. `.omp/mcp.json` in the project, then your user `mcp.json`.
+2. Installed omp extension packages.
+3. `.claude/mcp.json` or `.claude/.mcp.json` in the project.
+4. Installed [plugins](/docs/plugins) that declare MCP servers, and `.codex/config.toml` in the project.
+5. `opencode.json` or `opencode.jsonc` in the project.
+6. `mcp.json` or `.mcp.json` at the project root.
+
+When two sources define the same server, the first one wins. Definitions are not merged. `/mcp list` shows each server and the file it came from.
+
+omp reads other tools' config only from the project directory. It never reads their home-directory config, and it never writes to their files. To stop loading every project-level source, set `mcp.enableProjectConfig` to `false`.
+
+## Pass tokens and API keys
+
+Put credentials for a local server in `env` and credentials for a remote server in `headers`. Reference a variable instead of committing the secret:
+
+```json
+{
+  "mcpServers": {
+    "acme": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${ACME_TOKEN}" }
+    }
+  }
+}
+```
+
+omp resolves values in three ways:
+
+| You write | omp uses |
+|---|---|
+| `${VAR}` or `${VAR:-default}` anywhere in a server entry | The variable's value, or the default. |
+| An `env` or `headers` value that is exactly a variable name, such as `"GITHUB_TOKEN"` | That variable's value when it is set. |
+| An `env` or `headers` value starting with `!` | The trimmed output of the shell command that follows. omp runs it again when the server reconnects or answers 401 or 403, so short-lived tokens keep working. |
+
+## Sign in with OAuth
+
+For a remote server that uses OAuth, leave the token out and run:
+
+```text
+/mcp reauth acme
+```
+
+omp opens the sign-in page and stores the credential with your other sign-ins, not in `mcp.json`. Run `/mcp unauth acme` to remove it.
+
+Credentials are tied to your profile and the server URL. A team can commit a server definition to `.omp/mcp.json`, and each person signs in as themselves.
+
+If the provider needs a registered client or specific scopes, add an `oauth` block:
+
+```json
+{
+  "mcpServers": {
+    "acme": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": {
+        "clientId": "${ACME_CLIENT_ID}",
+        "scope": "read:issues write:issues"
+      }
+    }
+  }
+}
+```
+
+| `oauth` field | What it does |
+|---|---|
+| `clientId`, `clientSecret` | The OAuth app registered with the provider. |
+| `scope` | The exact scopes omp requests, space-separated. It replaces the scopes the server advertises. Set it when sign-in fails because the server asks for scopes your client is not allowed to request. |
+| `redirectUri`, `callbackPort`, `callbackPath` | Where the provider sends you after sign-in. The local listener defaults to port `3000` and path `/callback`. |
+| `prompt` | The OAuth `prompt` parameter, such as `consent` or `select_account`. |
+
+An `Authorization` header you set yourself takes precedence over the stored OAuth credential. Remove a stale header before you run `/mcp reauth`.
+
+## Manage servers
+
+| Command | What it does |
+|---|---|
+| `/mcp list` | Show every server, the file it came from, and its state. |
+| `/mcp test <name>` | Try a connection and report the result. Press `Esc` to cancel. |
+| `/mcp reload` | Re-read all config files and reconnect. |
+| `/mcp reconnect <name>` | Restart one server. |
+| `/mcp enable <name>` | Turn a server on. |
+| `/mcp disable <name>` | Turn a server off, including one that came from another tool's config. |
+| `/mcp remove <name> [--scope project\|user]` | Delete a server from an omp config file. The default scope is `project`. |
+| `/mcp reauth <name>` | Sign in again with OAuth. |
+| `/mcp unauth <name>` | Remove the stored OAuth credential. |
+| `/mcp resources` | List the resources connected servers publish. |
+| `/mcp prompts` | List the prompts connected servers publish. Each one is a slash command named `/<server>:<prompt>`. |
+| `/mcp notifications` | Show which servers send resource updates. |
+| `/mcp help` | Show the command list. |
+
+`/mcp list` marks each server **connected**, **connecting**, **not connected**, **inactive**, or **disabled**.
+
+Server tools appear to the model as `mcp__<server>_<tool>`. You can see them in `/tools`.
+
+## Share servers across sessions
+
+omp does not start a separate copy of every server for every session. A background service, the omp daemon, hosts your MCP servers, and each session attaches to it. A server starts the first time a session calls it, not when omp starts.
+
+How a server is shared depends on the server:
+
+- A stateless server runs once and serves every session with matching configuration. It stops after five minutes without use, and the next call starts it again.
+- A server that keeps per-connection state gets one process per session, which stops when the session ends.
+
+omp detects which kind a server is. `/mcp list` shows each server's state, for example **running, pid 4821, shared by 3 sessions**.
+
+Two sessions share a local server only when its command, arguments, working directory, and `env` values match. A server without `cwd` is shared per project. Set `cwd` on servers that do not depend on the project so all your projects share one process.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `mcp.shared` | `true` | Host servers in the daemon and share them across sessions. When `false`, each omp process runs its own. |
+| `mcp.idleStopMinutes` | `5` | Stop a shared server after this many minutes without use. |
+| `mcp.startupTimeoutMs` | `250` | How long startup waits for servers to report their tools. `0` waits until every connection settles. |
+
+## Servers omp replaces with its own tools
+
+omp skips a few servers whose job a built-in tool already does:
+
+- Codex's `node_repl` server, while omp's own `eval` tool can run JavaScript.
+- Browser automation servers such as Playwright and Puppeteer, while the built-in [browser](/docs/web) is on.
+
+`/mcp list` shows a skipped `node_repl` under **Replaced by built-ins**. To connect it anyway:
+
+```text
+/mcp enable node_repl
+```
+
+Set `mcp.builtinTransforms` to `false` to stop replacing `node_repl`. To use a browser MCP server instead of the built-in browser, set `browser.enabled` to `false`.
+
+## When a server asks you a question
+
+A server can ask you for input in the middle of a tool call, for example to pick a workspace or confirm an action. omp shows the request as a form. You can submit it, decline it, or cancel it. If you send a new message while the form is open, omp treats the form as cancelled and the tool call continues.
+
+Forms need an interactive session. In print mode and other headless runs, omp tells the server that it cannot ask.
+
+## Let omp connect a server mid-session
+
+You can ask omp to connect a server without editing any file: "Mount the MCP server at `https://mcp.example.com/mcp` as `acme`." omp connects it for the current session, and its tools become available once it connects. If the server needs OAuth, omp opens the sign-in page and waits for you. A mounted server appears in `/mcp list` and is gone when the session ends. Use `/mcp add` to keep it.
+
+## Other settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `mcp.enableProjectConfig` | `true` | Load servers from project-level files. |
+| `mcp.evalNamespaces` | `false` | Give the model each server as a namespace inside the `eval` tool instead of as separate tools. Useful when servers publish many tools. |
+| `mcp.renderMarkdownResults` | `true` | Render text results as Markdown in the transcript. |
+| `mcp.notifications` | `false` | Add resource updates from servers to the conversation. |
+| `mcp.notificationDebounceMs` | `500` | How long omp groups resource updates before it adds them. |
+
+`OMP_MCP_TIMEOUT_MS` overrides every per-server `timeout` for one omp process.
+
+## Stay safe
+
+- A local server runs with your user permissions. Review a repository's MCP files before you open it.
+- A remote server receives the arguments of every call. Use endpoints you trust.
+- Grant the smallest directory roots, scopes, and API permissions that do the job.
+- A stored OAuth credential follows the server URL. Any checkout that defines a server at that URL uses it. Use a separate profile for projects you do not trust.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| The server is missing from `/mcp list` | Check that the JSON parses and has a top-level `mcpServers` object, then run `/mcp reload`. A `disabledServers` entry in your user `mcp.json` also hides a server by name. |
+| **Server "name": stdio server requires "command" field** | The entry is a remote server without a type. Add `"type": "http"`. |
+| **Server "name": both "command" and "url" are set …** | Keep one. `command` is for local servers, `url` for remote ones. |
+| **Server "name" is disabled. Run /mcp enable name first.** | Run `/mcp enable <name>`. |
+| A local server will not connect | Run `/mcp test <name>`. Check that the program is installed and the variables it needs are set in the shell that started omp. |
+| The server returns 401 or 403 | Run `/mcp reauth <name>`. For header auth, check that the variable is set. |
+| OAuth sign-in fails over scopes | Set `oauth.scope` to the scopes your client may request. |
+| Calls time out | Raise `timeout` on the server entry, then run `/mcp reload`. |
+| `node_repl` or a browser server never loads | See [Servers omp replaces with its own tools](#servers-omp-replaces-with-its-own-tools). |
+
+## Related
+
+- [Plugins & marketplaces](/docs/plugins): install packages that bundle MCP servers with skills and commands.
+- [Authoring MCP servers](/docs/mcp-authoring): build a server that works well with omp.
+- [Credentials & secrets](/docs/secrets): where OAuth sign-ins are stored.
+- [Settings](/docs/settings): change the `mcp.*` settings.

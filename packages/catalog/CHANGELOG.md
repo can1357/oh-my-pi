@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
+- Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
+- Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan allowance
+- Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
+
+### Changed
+
+- `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
+
 ### Fixed
 
 - SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
