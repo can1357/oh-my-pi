@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hindsight `retainMode: append` keeps one document per session and appends only the messages after the last one sent; `hindsight.retainMetadata`, `hindsight.retainEntityKeys`, `hindsight.retainExcludePatterns` and `hindsight.recallReferenceKeys` add metadata, entities, text cuts and recall references ([#21824](https://github.com/can1357/oh-my-pi/pull/21824) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - `/settings` and `/model` show changes immediately when your main config file is also listed in `PI_CONFIG_FILES` or `--config` ([#22221](https://github.com/can1357/oh-my-pi/issues/22221)).

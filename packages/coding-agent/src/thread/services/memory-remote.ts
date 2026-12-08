@@ -33,6 +33,8 @@ export class RemoteHindsightClient
 		refreshMentalModel: "call",
 		deleteMentalModel: "call",
 		getMentalModelHistory: "call",
+		getOperation: "call",
+		getBankConfig: "call",
 	})
 	implements HindsightClientApi {}
 
