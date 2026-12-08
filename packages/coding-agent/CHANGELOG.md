@@ -9,6 +9,10 @@
 - `glob` keeps the requested search path when its separate `pattern` is empty or whitespace-only instead of failing with an empty-path error ([#22232](https://github.com/can1357/oh-my-pi/pull/22232) by [@eggpeat](https://github.com/eggpeat))
 - ACP clients now show saved user, developer and custom messages stored as plain text when loading a session ([#22225](https://github.com/can1357/oh-my-pi/pull/22225) by [@sjawhar](https://github.com/sjawhar)).
 
+### Changed
+
+- The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
