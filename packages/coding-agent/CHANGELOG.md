@@ -12,6 +12,7 @@
 ### Changed
 
 - The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
+- Fixed a `/loop` iteration wiping a message you were typing: the next iteration now waits until the composer is empty, so a draft is never replaced by the loop prompt ([#22216](https://github.com/can1357/oh-my-pi/pull/22216) by [@Quentin-M](https://github.com/Quentin-M)).
 
 ## [19.4.9] - 2026-12-08
 
