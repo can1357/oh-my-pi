@@ -1391,7 +1391,7 @@ describe("ACP agent", () => {
 
 	it("replays stored plain-string user prompts without changing their text", async () => {
 		const text = " \tKeep this spacing.\r\nSecond line.\n\n";
-		const { harness } = await replay([userMessage(text), makeAssistantMessage("Stored reply.")]);
+		const { harness } = await replay([userMessage(text), userMessage(""), makeAssistantMessage("Stored reply.")]);
 		const chunks = updatesOf(harness, "user_message_chunk");
 
 		expect(chunks.map(update => update.content)).toEqual([{ type: "text", text }]);
