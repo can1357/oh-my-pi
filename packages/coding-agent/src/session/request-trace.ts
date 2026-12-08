@@ -24,8 +24,6 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 
-/** Silence (ms) after which the connection line reports that no data is arriving. */
-export const SILENCE_NOTICE_MS = 10_000;
 /** Silence (ms) a settled reply keeps as `longestSilenceMs`. */
 export const SILENCE_RECORD_MS = 60_000;
 /** Seconds of frame-rate history a trace keeps. */

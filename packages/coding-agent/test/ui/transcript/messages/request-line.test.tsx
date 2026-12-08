@@ -62,19 +62,19 @@ function rows(model: AssistantMessageModel): string {
 }
 
 describe("the live connection line", () => {
-	test("a request still retrying after ten seconds shows the failure and the retry countdown before any reply", () => {
+	test("a pending retry shows its failure and remaining countdown at twenty seconds", () => {
 		const { trace: request, hooks, at } = trace();
 		at(8_000);
 		hooks.onProviderRetry?.({ at: T + 8_000, attempt: 2, maxAttempts: 11, status: 529, delayMs: 20_000 });
-		at(9_000);
+		at(19_999);
 		const early = rows({ message: signal(undefined), request: signal(request) });
 		expect(early).not.toContain("retry 2/10");
-		at(12_000);
+		at(20_000);
 
-		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 16s");
+		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 8s");
 	});
 
-	test("a request answering within ten seconds shows nothing; one silent mid-reply reports how long, with its last ping", () => {
+	test("a fast reply shows no line; a silent stream reports the gap and its last ping", () => {
 		const { trace: request, hooks, at } = trace();
 		at(9_500);
 		const fast = rows({ message: signal(undefined), request: signal(request) });
@@ -118,10 +118,10 @@ describe("the live connection line", () => {
 			{ type: "thinking", thinking: "**Diagnosing ETW create counts**", thinkingSignature: "x" },
 		]);
 		const open = { message: signal(thinking), request: signal(request), requestExpanded: true };
-		at(20_000);
-		expect(rows(open)).toContain("no data 19s");
-
+		at(20_999);
+		expect(rows(open)).not.toContain(model.id);
 		at(21_000);
+		expect(rows(open)).toContain("no data 20s");
 		hooks.onSseEvent?.({ event: "response.reasoning_summary_text.delta", data: "{}", raw: [] });
 		at(22_000);
 		expect(rows(open)).not.toContain(model.id);

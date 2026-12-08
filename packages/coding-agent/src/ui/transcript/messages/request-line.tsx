@@ -7,7 +7,7 @@
  * - Live ({@link RequestLine}), at the tail of the pending reply: a spinner
  *   and the request's phase, from {@link LINE_DELAY_MS} after the request went
  *   out while the reply shows nothing, or whenever no data arrived for
- *   {@link SILENCE_NOTICE_MS}. The phase is waiting for a response, a provider
+ *   the same delay. The phase is waiting for a response, a provider
  *   retry counting down, waiting for the first event, receiving events, or no
  *   data (with the last keepalive ping). Expanded (natively a click; the
  *   transcript-wide expand everywhere) it adds the endpoint, request id,
@@ -28,16 +28,11 @@ import { type Accessor, computed, effect, type JSXNode, onCleanup, signal, untra
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import {
-	type RequestMonitor,
-	type RequestTrace,
-	SILENCE_NOTICE_MS,
-	SILENCE_RECORD_MS,
-} from "../../../session/request-trace";
+import { type RequestMonitor, type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
 import { MessageDivider } from "./markers";
 
-/** Request age (ms) before its line appears: a request that answers in time never shows one. */
-const LINE_DELAY_MS = 10_000;
+/** Wait before showing the connection line, measured from request start or the last data frame. */
+const LINE_DELAY_MS = 20_000;
 /** Silence (ms) from which the line warns. */
 const SILENCE_WARN_MS = 30_000;
 /** First-token wait (ms) a settled reply's note reports. */
@@ -81,7 +76,7 @@ function requestPhase(trace: RequestTrace, now: number): RequestPhase {
 			: { kind: "sent", sinceMs: now - trace.attemptStartedAt, attempt: trace.retries.length + 1 };
 	}
 	const silenceMs = now - lastFrame;
-	if (silenceMs < SILENCE_NOTICE_MS) return { kind: "receiving" };
+	if (silenceMs < LINE_DELAY_MS) return { kind: "receiving" };
 	const ping = trace.lastPingAt;
 	return { kind: "silent", silenceMs, pingAgoMs: ping !== undefined && ping > lastFrame ? now - ping : undefined };
 }
