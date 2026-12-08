@@ -17,6 +17,7 @@ import type { AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
@@ -413,6 +414,8 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
+import { presentRawSseViewer } from "../ui/apps/raw-sse";
+import { resolveRawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { combine, type SettingValueOf } from "../config/registry";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import {
@@ -1171,7 +1174,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Stopping a turn runs on the host's own session.");
 			return;
 		}
-		const handle = AgentRegistry.global().get(id)?.session;
+		const ref = AgentRegistry.global().get(id);
+		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends it: a kill.
+		if (ref?.runsElsewhere) {
+			this.#killTrayAgent(id);
+			return;
+		}
+		const handle = ref?.session;
 		if (!handle) return;
 		handle
 			.abort({ reason: USER_INTERRUPT_LABEL })
@@ -1486,6 +1495,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.session.sessionName;
 	}
 	focusAgentSession(id: string): Promise<void> {
+		// An agent an extension runs elsewhere has no session to focus: show its transcript.
+		if (!this.collabGuest && AgentRegistry.global().get(id)?.runsElsewhere) {
+			this.showAgentHub({ transcript: id });
+			return Promise.resolve();
+		}
 		// Viewing may revive the agent through `running`: the tray must not read that as work.
 		if (!this.#trayShown() || AgentRegistry.global().get(id)?.status === "running") {
 			return this.#focusController.focusAgent(id);
@@ -1507,6 +1521,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
 	): Promise<void> {
+		// An agent an extension runs elsewhere takes the text through its extension (images cannot cross).
+		if (AgentRegistry.global().get(id)?.runsElsewhere) {
+			if (images?.length) throw new Error(`Agent ${id} runs outside this session and takes text only.`);
+			await sendOperatorMessage(id, text, { lifecycle: AgentLifecycleManager.global() });
+			const receipt = richTextToPlainCopy(obfuscateRichText(richText ?? text, this.session.obfuscator));
+			this.#recordFleetRow({
+				customType: FLEET_SENT_MESSAGE_TYPE,
+				content: `You → ${id}: ${receipt}`,
+				details: { ref: id, text: receipt } satisfies FleetSentDetails,
+			});
+			return;
+		}
 		// A parked agent revives, as a message sent to it does; the view stays where it is.
 		const live = await AgentLifecycleManager.global().ensureLive(id);
 		if (!isAgentViewSession(live)) throw new Error(`Agent ${id} is homed on another thread: open it to message it.`);
@@ -1785,6 +1811,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				showAgentHub: () => this.showAgentHub(),
 				showJobsSheet: selected => this.showJobsSheet(selected),
+				sheetJobs: () => new Set(this.#jobsSheetSessions().flatMap(session => this.#sheetJobIds(session))),
 				steer: id => this.#steerAgent(id),
 				stopTurn: id => this.#stopTrayTurn(id),
 				killAgent: id => this.#killTrayAgent(id),
@@ -1793,7 +1820,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				cancelJob: id => {
 					this.session.cancelAsyncJob(id);
 				},
-				openThread: ref => this.#fleet.open(ref),
+				openThread: ref => {
+					this.#fleet.open(ref);
+				},
+				canOpenThread: ref => this.#fleet.canOpen(ref),
 				showTape: open => this.#showTapeSheet(open),
 			},
 			this.hud.tray,
@@ -1886,9 +1916,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				onChange: listener => observers.onChange(() => listener()),
 			},
 			jobs: () => this.session.asyncJobManager,
+			transcript: () => this.shell.transcript.blocks(),
 			toolCalls: () => this.#shownToolCalls(),
 			receipts: () => this.drawsFleetReceipts(),
 			record: row => this.#recordFleetRow(row),
+			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
 			now: () => Date.now(),
 		});
@@ -2149,7 +2181,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				return;
 			case "copy-answer":
 			case "copy-error":
+			case "copy-request":
 				if (copyText) void this.#copyToClipboardWithStatus(copyText);
+				return;
+			case "restart-request":
+				this.#inputController.restartRequest();
+				return;
+			case "open-raw-stream":
+				void this.#openRawStream();
 				return;
 			case "edit-turn":
 			case "retry-turn":
@@ -6231,7 +6270,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#disposeInlineImageLimits = undefined;
 		this.#hideSessionInfo();
 		if (this.#ownsStartedUi) {
-			void this.shell.stop();
+			void this.shell.stop().catch(error => {
+				logger.warn("Terminal hand-back failed during stop", { error: errorMessage(error) });
+			});
 			this.#ownsStartedUi = false;
 		}
 		// The Markdown painter's link schemes and the link-click provider are process-wide.
@@ -6470,7 +6511,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		else disposeProgramResume();
 		popTerminalTitle();
 		this.stop();
-		await this.shell.stop();
+		// Also waits out a hand-back an earlier stop() left in flight.
+		try {
+			await this.shell.stop();
+		} catch (error) {
+			logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
+		}
 	}
 
 	requestShutdown(): void {
@@ -6762,6 +6808,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/** Show the viewed session's raw provider stream (a connection line's Open raw stream). */
+	async #openRawStream(): Promise<void> {
+		await presentRawSseViewer(this.shell, resolveRawSseDebugBuffer(this.viewSession), message =>
+			this.showStatus(message, { dim: true }),
+		);
+	}
+
 	async #copyToClipboardWithStatus(text: string): Promise<void> {
 		try {
 			await copyToClipboard(text);
@@ -6771,10 +6824,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** The jobs pill's sheet: the viewed session's job tree (no Cancel from a subagent view), opened on `selected`. */
+	/** The sessions a jobs sheet may show, in preference order: the viewed one, then the main one. */
+	#jobsSheetSessions(): AgentViewSession[] {
+		const viewed = this.viewSession;
+		return viewed === this.session ? [viewed] : [viewed, this.session];
+	}
+
+	/** The jobs `session`'s jobs sheet lists. */
+	#sheetJobIds(session: AgentViewSession): string[] {
+		const tree = session.getAsyncJobTree();
+		return tree ? [...tree.running, ...tree.recent].map(job => job.id) : [];
+	}
+
+	/**
+	 * The jobs sheet: the viewed session's job tree, or the main session's when only it lists `selected`,
+	 * opened on `selected`; Cancel only on the main session's own tree.
+	 */
 	showJobsSheet(selected?: string): void {
 		if (this.#jobsSheetHandle) return;
-		const session = this.viewSession;
+		// The viewed session's sheet, unless only the main one lists the selected job (a mention of it).
+		const sessions = this.#jobsSheetSessions();
+		const session =
+			(selected !== undefined && sessions.find(candidate => this.#sheetJobIds(candidate).includes(selected))) ||
+			sessions[0]!;
 		if (!session.getAsyncJobTree()) {
 			this.showWarning("Async background jobs are unavailable in this session.");
 			return;
@@ -6790,7 +6862,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					source: {
 						load: () => session.getAsyncJobTree() ?? { running: [], recent: [] },
 						inspect: (id: string) => session.inspectAsyncJob(id),
-						...(this.focusedAgentId
+						...(session !== this.session
 							? {}
 							: {
 									cancel: (id: string) => {
@@ -7346,6 +7418,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async showDebugSelector(): Promise<void> {
 		await this.#selectorController.showDebugSelector();
+	}
+
+	async runDebugTool(id: string): Promise<void> {
+		await this.#selectorController.runDebugTool(id);
 	}
 
 	showAgentHub(options?: AgentHubOpenOptions): void {

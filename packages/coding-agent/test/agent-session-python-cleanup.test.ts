@@ -145,7 +145,7 @@ describe("AgentSession python cleanup", () => {
 	beforeEach(() => {
 		originalNullPrompt = Bun.env.NULL_PROMPT;
 		Bun.env.NULL_PROMPT = "true";
-		tempDir = TempDir.createSync(`@pi-agent-session-python-cleanup-${Snowflake.next()}-`);
+		tempDir = TempDir.createSync(`pi-agent-session-python-cleanup-${Snowflake.next()}-`);
 		tempDirs.push(tempDir);
 		cwd = tempDir.join("project");
 		fs.mkdirSync(cwd, { recursive: true });
@@ -172,7 +172,7 @@ describe("AgentSession python cleanup", () => {
 	function sessionOptions(overrides: Partial<CreateAgentSessionOptions> = {}): CreateAgentSessionOptions {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
-		const agentDir = TempDir.createSync("@pi-python-cleanup-agentdir-");
+		const agentDir = TempDir.createSync("pi-python-cleanup-agentdir-");
 		tempDirs.push(agentDir);
 		return {
 			cwd,

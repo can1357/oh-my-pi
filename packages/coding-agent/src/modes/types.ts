@@ -38,6 +38,7 @@ import type { DialogVim } from "../ui/composer/vim-editor";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
+import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
@@ -279,6 +280,8 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request: Signal<RequestTrace | undefined>;
 }
 
 /** A shown `!`/`$` run's presentation. */
@@ -413,6 +416,11 @@ export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
+	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
+	 * holding the old reading position.
+	 */
+	renew?: boolean;
+	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
 	 */
@@ -448,6 +456,8 @@ export interface AgentHubOpenOptions {
 	initialSection?: "agents" | "activity";
 	/** The agents-hub key: on a native host showing tray cards, focus moves into the tray instead. */
 	trayFirst?: boolean;
+	/** Open this agent's transcript viewer over the hub (an agent with no local session to focus). */
+	transcript?: string;
 }
 
 export interface InteractiveModeContext {
@@ -1089,6 +1099,8 @@ export interface InteractiveModeContext {
 	showProviderSetup(): Promise<void>;
 	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
+	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
+	runDebugTool(id: string): Promise<void>;
 	showAgentHub(options?: AgentHubOpenOptions): void;
 	resetObserverRegistry(): void;
 

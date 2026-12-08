@@ -23,7 +23,7 @@ import {
 
 const AGENT_ID = "HandedOff";
 const MOCK_API_SOURCE = "test/parked-subagent-prewalk-revive";
-const workspace = useMockWorkspace("@omp-prewalk-revive-", MOCK_API_SOURCE, { headless: true });
+const workspace = useMockWorkspace("omp-prewalk-revive-", MOCK_API_SOURCE, { headless: true });
 
 it.each([false, true])(
 	"revives a parked subagent on its prewalk handoff target, keeping its todo list and not re-arming (route-only=%s)",

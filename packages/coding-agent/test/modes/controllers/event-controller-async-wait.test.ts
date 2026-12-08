@@ -149,7 +149,7 @@ describe("EventController — ending the wait on a real session", () => {
 	});
 
 	it("folds a job result that lands after the wait was ended into context without starting a turn", async () => {
-		const tempDir = TempDir.createSync("@pi-async-wait-esc-");
+		const tempDir = TempDir.createSync("pi-async-wait-esc-");
 		cleanups.push(() => tempDir.remove());
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({

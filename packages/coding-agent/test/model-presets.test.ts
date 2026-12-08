@@ -58,7 +58,7 @@ describe("model presets", () => {
 	const tempDirs: TempDir[] = [];
 
 	beforeAll(async () => {
-		fixtureDir = TempDir.createSync("@pi-model-presets-fixture-");
+		fixtureDir = TempDir.createSync("pi-model-presets-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openrouter", "test-key");
@@ -111,7 +111,7 @@ describe("model presets", () => {
 
 	/** Settings with a real project layer and an optional `--config` overlay. */
 	async function projectSettings(options: { project?: string; overlay?: string; storage?: "global" | "project" }) {
-		const dir = TempDir.createSync("@pi-model-presets-project-");
+		const dir = TempDir.createSync("pi-model-presets-project-");
 		tempDirs.push(dir);
 		const projectDir = path.join(dir.path(), "project");
 		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });

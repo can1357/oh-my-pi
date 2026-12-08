@@ -37,7 +37,7 @@ describe("SelectorController model selector writes", () => {
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@pi-selector-model-writes-");
+		tempDir = TempDir.createSync("pi-selector-model-writes-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 	});

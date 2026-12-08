@@ -59,7 +59,7 @@ async function writeInstall(temp: TempDir, nested: boolean, withCodingAgent: boo
 // `createLegacyPiVirtualModulePlugin()` threw ENOENT for downstream hosts compiling from an npm install.
 describe("legacy pi virtual module package layout (issue #15208)", () => {
 	it.each([false, true])("collects the bundled packages from an npm install (nested=%p)", async nested => {
-		using temp = TempDir.createSync("@omp-legacy-pi-layout-");
+		using temp = TempDir.createSync("omp-legacy-pi-layout-");
 		const layout = await writeInstall(temp, nested, false);
 
 		const entries = await collectBundledPiEntries(layout);
@@ -82,7 +82,7 @@ describe("legacy pi virtual module package layout (issue #15208)", () => {
 	// Generated loaders import packages by bare name, so the virtual module must live inside the
 	// installed package: a nested install leaves the host no copy (`Could not resolve` before the fix).
 	it.each([false, true])("bundles the packages of an npm install (nested=%p)", async nested => {
-		using temp = TempDir.createSync("@omp-legacy-pi-layout-build-");
+		using temp = TempDir.createSync("omp-legacy-pi-layout-build-");
 		const layout = await writeInstall(temp, nested, true);
 		const entry = temp.join("entry.ts");
 		await Bun.write(

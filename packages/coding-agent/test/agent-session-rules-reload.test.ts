@@ -12,7 +12,7 @@ import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** Kit whose sessions discover rules from disk (`rules` left unset). */
-const newKit = () => new LeanSessionKit("@pi-rules-reload-", { keys: ["openai"] });
+const newKit = () => new LeanSessionKit("pi-rules-reload-", { keys: ["openai"] });
 
 /** Points the process-global agent dir (where user-scope `RULES.md` resolves, not `agentDir`) at `dir` until disposed. */
 function redirectAgentDir(dir: string): Disposable {

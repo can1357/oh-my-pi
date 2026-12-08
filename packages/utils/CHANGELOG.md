@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
+### Breaking Changes
+
+- `TempDir.create()`/`createSync()` now create relative prefixes under the OS temp dir instead of the current working directory, and the `@` prefix marker is gone; pass an absolute prefix to choose another parent directory.
+
+### Added
+
+- Added an `onRetry` callback to `fetchWithRetry` that reports the attempt number, HTTP status or error reason, and delay before each retry wait.
+- Added `getAgentCacheDir()` to locate the cache directory for regenerable per-agent files. It returns `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+
+### Fixed
+
+- `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
+
 ## [19.4.8] - 2026-12-07
 
 ### Added

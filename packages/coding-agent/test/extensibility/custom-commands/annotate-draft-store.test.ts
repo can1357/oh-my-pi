@@ -25,7 +25,7 @@ const DIFF = `diff --git a/src/value.ts b/src/value.ts
 
 describe("annotation drafts", () => {
 	it("keeps a closed diff draft without its parsed snapshot, restores it, and drops it once sent for review", async () => {
-		using tempDir = TempDir.createSync("@pi-annotation-drafts-");
+		using tempDir = TempDir.createSync("pi-annotation-drafts-");
 		const session = sessionIn(tempDir);
 		const target = createResolvedReviewTarget("uncommitted", "Uncommitted changes", DIFF, "No changes");
 		const state: AnnotationOverlayDraft = {
@@ -53,7 +53,7 @@ describe("annotation drafts", () => {
 	});
 
 	it("skips a draft whose state cannot be replayed", async () => {
-		using tempDir = TempDir.createSync("@pi-annotation-drafts-");
+		using tempDir = TempDir.createSync("pi-annotation-drafts-");
 		const session = sessionIn(tempDir);
 		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "P", text: "x" } } as const;
 		const key = annotationDraftKey(source);

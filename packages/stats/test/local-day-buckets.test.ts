@@ -14,7 +14,7 @@ const at = (iso: string) => Date.parse(iso);
  * with, and bun test pins JS `Date` to UTC. `expected` holds `[bucket start, requests]` pairs.
  */
 async function expectServerDaySeries(tz: string, timestamps: number[], expected: number[][]) {
-	using temp = TempDir.createSync("@pi-stats-local-day-");
+	using temp = TempDir.createSync("pi-stats-local-day-");
 	// Stats DB location follows PI_CONFIG_DIR / XDG_DATA_HOME, so isolate both.
 	const env = { ...process.env, PI_CONFIG_DIR: path.relative(os.homedir(), temp.join("config")), TZ: tz };
 	for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete env[key];

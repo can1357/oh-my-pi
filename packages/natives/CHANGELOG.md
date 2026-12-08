@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
