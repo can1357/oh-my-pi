@@ -29,7 +29,7 @@ import {
 	resolveSessionLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDirAsync } from "./session-paths";
+import { computeDefaultSessionDirAsync, sessionDirNamesForCwd } from "./session-paths";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -831,51 +831,12 @@ async function collectSessionsFromFiles(
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
-function compareNewestFirst(
-	a: Pick<SessionInfo, "modified" | "created" | "path">,
-	b: Pick<SessionInfo, "modified" | "created" | "path">,
-): number {
+function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
 	return (
 		b.modified.getTime() - a.modified.getTime() ||
 		b.created.getTime() - a.created.getTime() ||
 		b.path.localeCompare(a.path)
 	);
-}
-
-/**
- * Match headers in listing order without reading unrelated transcripts. Files whose `modified` times are equal (the
- * millisecond {@link compareNewestFirst} compares) need all their headers before selection: creation time and path
- * break the tie. Older groups are not read once a match is found.
- */
-async function findMatchingSessionFile(
-	files: readonly string[],
-	storage: SessionStorage,
-	matches: (session: Pick<SessionInfo, "id" | "path">) => boolean,
-): Promise<{ path: string; stat: SessionStorageStat } | undefined> {
-	const stated = await statNewestFirst(files, storage);
-	for (let start = 0; start < stated.length;) {
-		let end = start + 1;
-		const groupTime = stated[start].stat.mtime.getTime();
-		while (end < stated.length && stated[end].stat.mtime.getTime() === groupTime) end++;
-		const headers = await mapSessionFiles(
-			stated,
-			async ({ file, stat }) => {
-				const header = await readSessionListHeader(file, storage);
-				return header
-					? { path: file, stat, id: header.id, created: new Date(header.timestamp ?? ""), modified: stat.mtime }
-					: undefined;
-			},
-			start,
-			end,
-		);
-		const match = headers
-			.filter(header => header !== undefined)
-			.sort(compareNewestFirst)
-			.find(matches);
-		if (match) return match;
-		start = end;
-	}
-	return undefined;
 }
 
 /**
@@ -2079,30 +2040,58 @@ export function assertSessionIdFormat(sessionId: string): void {
 /**
  * True when a saved session in `dir` carries exactly `sessionId`: a file named for it, else any file whose header
  * names it, whatever its name (`current.jsonl`, or a generated name recording another id). A longer header id that
- * only begins with `sessionId` is another session. Headers are read newest first, up to the first match.
+ * only begins with `sessionId` is another session. Header reads use the listing worker limit and stop on a match.
  */
 async function directoryHoldsSessionId(dir: string, sessionId: string, storage: SessionStorage): Promise<boolean> {
 	if (storage.listFilesSync(dir, `*_${sessionId}.jsonl`).length > 0) return true;
 	const files = storage.listFilesSync(dir, "*.jsonl");
-	return (await findMatchingSessionFile(files, storage, session => session.id === sessionId)) !== undefined;
+	const cache = getSessionScanCache(storage);
+	const workerCount = Math.min(files.length, getSessionListWorkerCount(files.length));
+	let found = false;
+	await Promise.all(
+		Array.from({ length: workerCount }, async (_, worker) => {
+			for (let i = worker; i < files.length && !found; i += workerCount) {
+				const file = files[i];
+				const cacheKey = `s\0${file}`;
+				let cached: SessionScanCacheEntry | undefined;
+				if (cache.has(cacheKey)) {
+					try {
+						cached = validScanEntry(cache, cacheKey, storage.statSync(file));
+					} catch {
+						continue;
+					}
+				}
+				const id = cached ? cached.info?.id : (await readSessionListHeader(file, storage))?.id;
+				if (id === sessionId) found = true;
+			}
+		}),
+	);
+	return found;
 }
 
 /**
- * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * Decide whether to resume an exact caller-chosen id or create it. Check the local directories before scanning
  * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
 export async function resolveExplicitSessionId(
 	sessionId: string,
-	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	options: { sessionDir?: string; cwd?: string; resume: "never" | "local" | "global" },
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	const { sessionDir, resume } = options;
-	const savedLocally = sessionDir !== undefined && (await directoryHoldsSessionId(sessionDir, sessionId, storage));
-	if (savedLocally) {
+	const { sessionDir, cwd, resume } = options;
+	const sessionDirs = sessionDir === undefined ? [] : [sessionDir];
+	if (sessionDir === undefined && cwd !== undefined) {
+		const sessionsRoot = getSessionsDir();
+		for (const name of sessionDirNamesForCwd(cwd)) sessionDirs.push(path.join(sessionsRoot, name));
+	}
+	for (const dir of sessionDirs) {
+		if (!(await directoryHoldsSessionId(dir, sessionId, storage))) continue;
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+	}
+	if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";

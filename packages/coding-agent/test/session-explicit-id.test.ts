@@ -16,7 +16,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { sessionDirForCwd, sessionDirNamesForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
@@ -200,7 +201,7 @@ describe("--session-id", () => {
 });
 
 describe("--session-id project lookup", () => {
-	useTempAgentDir("omp-explicit-id-project-");
+	const dirs = useTempAgentDir("omp-explicit-id-project-");
 
 	it.skipIf(!SYMLINKS_USABLE)("reopens a session in the launch project's symlinked bucket", async () => {
 		const file = await persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID }));
@@ -309,6 +310,134 @@ describe("--session-id project lookup", () => {
 		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
 		expect(reopened.getSessionFile()).toBe(current);
 		expect(reopened.getEntries()).toMatchObject([{ message: { content: "newest global copy" } }]);
+	});
+
+	it("exhausts cold headers with bounded I/O and no ordering stats before creating a fresh id", async () => {
+		for (let i = 0; i < 130; i++) {
+			const id = `019ea530-5e55-7000-8000-${(0x100000000000 + i).toString(16)}`;
+			await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${id}.jsonl`, i === 129 ? ID : id);
+		}
+		let active = 0;
+		let peak = 0;
+		const readSlices = FileSessionStorage.prototype.readTextSlices;
+		const reads = vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementation(async function (
+			this: FileSessionStorage,
+			file: string,
+			prefix: number,
+			suffix: number,
+		) {
+			active++;
+			peak = Math.max(peak, active);
+			try {
+				return await readSlices.call(this, file, prefix, suffix);
+			} finally {
+				active--;
+			}
+		});
+		const stats = vi.spyOn(FileSessionStorage.prototype, "statSync");
+		const orderingStats = vi.spyOn(fs.promises, "stat");
+
+		const created = await launch({ sessionId: OTHER_ID, noSession: true });
+		expect(created.getSessionId()).toBe(OTHER_ID);
+		expect(reads.mock.calls).toHaveLength(130);
+		expect(reads.mock.calls.every(([, prefix, suffix]) => prefix === 4096 && suffix === 0)).toBe(true);
+		expect(peak).toBeLessThanOrEqual(16);
+		expect(stats).not.toHaveBeenCalled();
+		expect(orderingStats.mock.calls.filter(([file]) => path.dirname(String(file)) === sessionDir)).toEqual([]);
+		await expect(launch({ sessionId: ID, noSession: true })).rejects.toThrow(`Session id ${ID} is already in use.`);
+	});
+
+	it("refuses a filename collision even when its cached header carries another id", async () => {
+		await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, OTHER_ID);
+		await SessionManager.list(cwd, sessionDir);
+		const reads = vi.spyOn(FileSessionStorage.prototype, "readTextSlices");
+
+		await expect(launch({ sessionId: ID, noSession: true })).rejects.toThrow(`Session id ${ID} is already in use.`);
+		expect(reads).not.toHaveBeenCalled();
+	});
+
+	it("uses warm status scans, including negative results, without rereading unchanged headers", async () => {
+		await savedSession(sessionDir, "current.jsonl", ID);
+		await Bun.write(path.join(sessionDir, "invalid.jsonl"), "not a session\n");
+		await SessionManager.list(cwd, sessionDir);
+		const reads = vi.spyOn(FileSessionStorage.prototype, "readTextSlices");
+
+		const created = await launch({ sessionId: OTHER_ID, noSession: true });
+		expect(created.getSessionId()).toBe(OTHER_ID);
+		await expect(launch({ sessionId: ID, noSession: true })).rejects.toThrow(`Session id ${ID} is already in use.`);
+		expect(reads).not.toHaveBeenCalled();
+	});
+
+	it.each(["size", "mtime"] as const)("rechecks a cached header when only its %s changes", async changed => {
+		const file = await savedSession(sessionDir, "current.jsonl", OTHER_ID);
+		await fsp.utimes(file, 1, 1);
+		const before = await Bun.file(file).text();
+		const stat = await fsp.stat(file);
+		await SessionManager.list(cwd, sessionDir);
+		await Bun.write(file, before.replace(OTHER_ID, ID) + (changed === "size" ? "\n" : ""));
+		await fsp.utimes(file, stat.atime, changed === "mtime" ? new Date(stat.mtimeMs + 1_000) : stat.mtime);
+		const after = await fsp.stat(file);
+		if (changed === "size") {
+			expect(after.mtimeMs).toBe(stat.mtimeMs);
+			expect(after.size).toBeGreaterThan(stat.size);
+		} else {
+			expect(after.size).toBe(stat.size);
+			expect(after.mtimeMs).toBeGreaterThan(stat.mtimeMs);
+		}
+
+		await expect(launch({ sessionId: ID, noSession: true })).rejects.toThrow(`Session id ${ID} is already in use.`);
+	});
+
+	async function snapshotDirectory(root: string): Promise<Record<string, string>> {
+		const snapshot: Record<string, string> = {};
+		const visit = async (dir: string): Promise<void> => {
+			for (const entry of await fsp.readdir(dir, { withFileTypes: true })) {
+				const file = path.join(dir, entry.name);
+				const name = path.relative(root, file);
+				if (entry.isDirectory()) {
+					snapshot[name] = "directory";
+					await visit(file);
+				} else {
+					snapshot[name] = (await fsp.readFile(file)).toString("base64");
+				}
+			}
+		};
+		await visit(root);
+		return snapshot;
+	}
+
+	it.each([
+		{ label: "a malformed id", sessionId: ID.toUpperCase(), fork: false, noSession: false },
+		{ label: "a --fork id held in a legacy bucket", sessionId: ID, fork: true, noSession: false },
+		{ label: "a --no-session id held in a legacy bucket", sessionId: ID, fork: false, noSession: true },
+	])("refuses $label without changing legacy directory paths or bytes", async entry => {
+		const bucket = sessionDirForCwd(cwd);
+		const sessionsRoot = path.dirname(bucket);
+		for (const name of sessionDirNamesForCwd(cwd)) {
+			if (name === path.basename(bucket)) continue;
+			const legacy = path.join(sessionsRoot, name);
+			await savedSession(legacy, "current.jsonl", ID);
+			await Bun.write(path.join(legacy, "artifacts", "payload.bin"), new Uint8Array([0, 255, 10, 13]));
+			await fsp.mkdir(path.join(legacy, "empty"));
+		}
+		const source = await savedSession(temp.join("source"), "source.jsonl", OTHER_ID);
+		const before = { agent: await snapshotDirectory(dirs.dir), project: await snapshotDirectory(cwd) };
+
+		const caught = await createSessionManager(
+			args({ sessionId: entry.sessionId, fork: entry.fork ? source : undefined, noSession: entry.noSession }),
+			cwd,
+			stubSettings,
+		).catch((error: unknown) => error);
+		if (caught instanceof SessionManager) opened.push(caught);
+		expect(caught).toBeInstanceOf(SessionResolutionError);
+		expect(caught).toMatchObject({
+			message:
+				entry.sessionId === ID
+					? `Session id ${ID} is already in use.`
+					: `Session id "${entry.sessionId}" is not a lowercase UUID.`,
+			hint: expect.stringContaining("--session-id"),
+		});
+		expect({ agent: await snapshotDirectory(dirs.dir), project: await snapshotDirectory(cwd) }).toEqual(before);
 	});
 });
 
