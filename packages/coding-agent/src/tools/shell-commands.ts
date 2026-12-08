@@ -19,56 +19,103 @@ const PROGRAMS: Record<ShellTraceResolved, boolean> = {
 	none: false,
 };
 
-/** Commands one call keeps: the longest-running. Agent progress carries them, and a task's result keeps its last progress. */
-const COMMAND_LIMIT = 16;
+/** A single invocation must occupy at least this much of the Tape to earn a highlight. */
+const MIN_COMMAND_MS = 5_000;
 
 /** A command word that is its own literal text: nothing to unquote, expand or glob. */
 const LITERAL_WORD = /^[\w./+@%:,-]+$/;
 
-/**
- * The programs `trace`'s run started, on the epoch clock of a run that began at `runStartMs`: every simple
- * command the engine resolved to a program, the {@link COMMAND_LIMIT} longest-running (a running one first),
- * in the order they began. A callout's script (`timeout 60 "$@"`) is not listed: its calling command stands
- * for it.
- */
+/** Keep the longest finished invocation and the oldest live candidate, regardless of iteration count. */
 export function traceCommands(trace: ShellTrace, runStartMs: number): TspTapeCommand[] {
-	const script = Buffer.from(trace.script);
-	const found: { command: TspTapeCommand; busy: number }[] = [];
-	for (const unit of trace.units) {
+	const minimumNs = MIN_COMMAND_MS * 1e6;
+	if (trace.status !== undefined && trace.t_ns < minimumNs) return [];
+	type Visit = { u: number; n: number; start: number; end?: number; failed?: boolean };
+	let finished: Visit | undefined;
+	let running: Visit | undefined;
+	let longest = minimumNs;
+	let checkRepeats = false;
+
+	for (const [u, unit] of trace.units.entries()) {
 		if (unit.callout) continue;
+		for (const [n, node] of unit.nodes.entries()) {
+			if (node.k !== "simple" || node.at === undefined || !node.res || !PROGRAMS[node.res]) continue;
+			if (trace.status === undefined && node.live && (!running || node.at < running.start)) {
+				running = { u, n, start: node.at };
+			}
+			const duration = node.ns ?? 0;
+			if (duration < longest) continue;
+			if ((node.runs ?? 1) > 1) {
+				// The node's duration sums every visit. Only individual CmdEnds can qualify it.
+				checkRepeats = true;
+			} else if (!node.live) {
+				longest = duration;
+				finished = { u, n, start: node.at, end: node.end_ns ?? node.at + duration, failed: node.state === "fail" };
+			}
+		}
+	}
+	if (checkRepeats && trace.history) {
+		for (const event of trace.history) {
+			if (event.kind !== "CmdEnd" || event.dur_ns === undefined || event.dur_ns < longest) continue;
+			if (event.u === undefined || event.n === undefined) continue;
+			const unit = trace.units[event.u];
+			const node = unit?.nodes[event.n];
+			if (unit?.callout || node?.k !== "simple" || !node.res || !PROGRAMS[node.res] || (node.runs ?? 1) <= 1)
+				continue;
+			longest = event.dur_ns;
+			finished = {
+				u: event.u,
+				n: event.n,
+				start: Math.max(0, event.t_ns - longest),
+				end: event.t_ns,
+				failed: event.status !== 0,
+			};
+		}
+	}
+	const commands: TspTapeCommand[] = [];
+	let script: Buffer | undefined;
+	for (const visit of [finished, running]) {
+		if (!visit) continue;
+		const unit = trace.units[visit.u]!;
+		const node = unit.nodes[visit.n]!;
 		const source =
 			unit.at !== undefined
-				? script.subarray(unit.at)
+				? (script ??= Buffer.from(trace.script)).subarray(unit.at)
 				: typeof unit.source === "string"
 					? Buffer.from(unit.source)
 					: unit.source && Buffer.from(unit.source);
 		if (!source) continue;
-		for (let id = 0; id < unit.nodes.length; id++) {
-			const node = unit.nodes[id]!;
-			if (node.k !== "simple" || node.at === undefined || !node.res || !PROGRAMS[node.res]) continue;
-			const runs = node.runs ?? 1;
-			const ns = node.ns ?? 0;
-			const open = (node.live ?? 0) > 0;
-			const endNs = open ? undefined : (node.end_ns ?? node.at + ns);
-			// One run spans its last start to its end; repeated runs end at the last one and span their summed time.
-			const t0Ns = runs > 1 ? Math.max(0, (endNs ?? node.at) - ns) : node.at;
-			const name = commandName(unit.nodes, id, source);
-			found.push({
-				command: {
-					t0: Math.round(runStartMs + t0Ns / 1e6),
-					...(endNs !== undefined ? { t1: Math.round(runStartMs + endNs / 1e6) } : {}),
-					state: open ? "run" : node.state === "fail" ? "err" : "ok",
-					...(name ? { name } : {}),
-					label: previewLine(sanitizeText(source.toString("utf8", node.lo, node.hi)), TRUNCATE_LENGTHS.LINE),
-					...(runs > 1 ? { runs } : {}),
-				},
-				busy: open ? Number.POSITIVE_INFINITY : ns,
-			});
+		const name = commandName(unit.nodes, visit.n, source);
+		commands.push({
+			t0: Math.round(runStartMs + visit.start / 1e6),
+			...(visit.end !== undefined ? { t1: Math.round(runStartMs + visit.end / 1e6) } : {}),
+			state: visit.end === undefined ? "run" : visit.failed ? "err" : "ok",
+			...(name ? { name } : {}),
+			label: previewLine(sanitizeText(source.toString("utf8", node.lo, node.hi)), TRUNCATE_LENGTHS.LINE),
+		});
+	}
+	return commands;
+}
+
+/** One slow invocation under the bash span; the Tape clock advances even for a silent process. */
+export function tapeHighlight(
+	commands: readonly TspTapeCommand[] | undefined,
+	now: number,
+): TspTapeCommand | undefined {
+	let best: TspTapeCommand | undefined;
+	let duration = 0;
+	if (!commands) return undefined;
+	for (const command of commands) {
+		// Old progress frames stored the summed duration of a loop in a single entry.
+		if ((command.runs ?? 1) > 1) continue;
+		const elapsed = (command.t1 ?? now) - command.t0;
+		if (elapsed < MIN_COMMAND_MS) continue;
+		const live = command.state === "run";
+		if (!best || (live && best.state !== "run") || (live === (best.state === "run") && elapsed > duration)) {
+			best = command;
+			duration = elapsed;
 		}
 	}
-	const kept =
-		found.length > COMMAND_LIMIT ? found.toSorted((a, b) => b.busy - a.busy).slice(0, COMMAND_LIMIT) : found;
-	return kept.map(entry => entry.command).sort((a, b) => a.t0 - b.t0);
+	return best;
 }
 
 /**
