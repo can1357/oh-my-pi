@@ -1125,6 +1125,35 @@ impl GitRepo {
 		}
 	}
 
+	/// Whether `commit` records `data` at repo-relative `path`
+	/// (`/`-separated), compared as `git add` would stage it, as
+	/// [`GitRepo::checked_out`] compares. Reads objects alone, so it serves a
+	/// repository opened at the common dir of a linked worktree whose admin
+	/// directory is gone.
+	///
+	/// # Errors
+	///
+	/// Fails when `commit` is not an object id, or the commit, its tree, or a
+	/// clean filter cannot be read.
+	pub fn records(&self, commit: &str, path: &str, data: &[u8]) -> Result<bool> {
+		const OP: &str = "git ls-tree";
+		let repo = self.gix_objects()?;
+		let id = gix::ObjectId::from_hex(commit.as_bytes()).map_err(|e| Error::backend(OP, e))?;
+		let recorded = repo
+			.find_commit(id)
+			.map_err(|e| Error::backend(OP, e))?
+			.tree()
+			.map_err(|e| Error::backend(OP, e))?
+			.lookup_entry_by_path(path)
+			.map_err(|e| Error::backend(OP, e))?
+			.filter(|entry| entry.mode().is_blob())
+			.map(|entry| entry.object_id());
+		match recorded {
+			Some(id) => staged_blob_is(&repo, path, data, |staged| staged == id),
+			None => Ok(false),
+		}
+	}
+
 	/// Resolve Git LFS's local object directory.
 	pub fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
 		let base = self.info().common_dir.clone();
