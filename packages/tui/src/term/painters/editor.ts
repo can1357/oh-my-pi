@@ -18,13 +18,14 @@
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspEditorDecoration, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
+import { createRoot, type Signal, signal, structuralEffect } from "../../reactive";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
 import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
-import { widgetState } from "../widgets";
-import { type Block, type Cell, definePainter, type PaintContext } from "../paint";
+import { nodeState } from "../widgets";
+import { type Block, type Cell, definePainter, type Hit, type PaintContext } from "../paint";
 
 // ─── Graphemes ──────────────────────────────────────────────────────────────
 
@@ -202,7 +203,7 @@ interface LayoutHolder {
  * out once (painting and key handling ask for it several times per keystroke), and an edit
  * re-wraps only the lines it changed.
  */
-function layoutField(node: UiNode, text: string, width: number): readonly EditorRow[] {
+export function layoutField(node: UiNode, text: string, width: number): readonly EditorRow[] {
 	const holder = node as LayoutHolder;
 	const epoch = widthEpoch();
 	const last = holder[kLayout]?.epoch === epoch ? holder[kLayout] : undefined;
@@ -248,28 +249,150 @@ export function caretCell(text: string, rows: readonly EditorRow[], offset: numb
 	return { row, col: columnOf(text, rows[row]!, offset) };
 }
 
+/** One labeled range drawn on a painted row (`from..to` rendered as `width` cells). */
+export interface PaintedRowLabel {
+	readonly from: number;
+	readonly to: number;
+	readonly width: number;
+}
+
+/**
+ * The offset in `row` nearest cell column `col`, accounting for any labeled
+ * ranges drawn in place of their characters. Past the text it is the text's
+ * end, except on a row ending at a hard break, where it stays on the last
+ * grapheme.
+ */
+export function offsetAtRow(
+	text: string,
+	row: EditorRow,
+	col: number,
+	labels: readonly PaintedRowLabel[] = [],
+): number {
+	let cells = 0;
+	let last = row.start;
+	let at = row.start;
+	const walk = (from: number, to: number): number | undefined => {
+		for (const g of graphemes(text, from, to)) {
+			if (cells + g.width > col) return g.at;
+			cells += g.width;
+			last = g.at;
+		}
+		return undefined;
+	};
+	for (const label of labels) {
+		if (label.from < at || label.to > row.textEnd || label.from >= label.to) continue;
+		const hit = walk(at, label.from);
+		if (hit !== undefined) return hit;
+		if (col < cells + label.width) return col < cells + label.width / 2 ? label.from : label.to;
+		cells += label.width;
+		last = label.from;
+		at = label.to;
+	}
+	const hit = walk(at, row.textEnd);
+	if (hit !== undefined) return hit;
+	if (!row.last && row.textEnd === row.end && row.textEnd > row.start) return last;
+	return row.textEnd;
+}
+
 /**
  * The offset in row `row` nearest the cell column `col` (left of a grapheme
  * the column falls inside). Past the text it is the text's end, except on a
  * row ending at a hard break, where it stays on the row's last grapheme.
  */
 export function offsetAt(text: string, rows: readonly EditorRow[], row: number, col: number): number {
-	const r = rows[Math.max(0, Math.min(rows.length - 1, row))]!;
-	let cells = 0;
-	let last = r.start;
-	for (const g of graphemes(text, r.start, r.textEnd)) {
-		if (cells + g.width > col) return g.at;
-		cells += g.width;
-		last = g.at;
+	return offsetAtRow(text, rows[Math.max(0, Math.min(rows.length - 1, row))]!, col);
+}
+
+/** Terminal scroll state of an `editor` node. */
+export interface FieldScroll {
+	readonly top: number;
+	/**
+	 * When set, the viewport was scrolled by the wheel and stays at `top` even if the caret is
+	 * outside the window, until the field's `(text, cursor, mode)` revision advances.
+	 */
+	readonly pinRevision?: number;
+}
+
+/** The reactive scroll state of `node`. */
+export function fieldScrollState(node: UiNode): Signal<FieldScroll> {
+	return nodeState<FieldScroll>(node, "scroll", () => ({ top: 0 }));
+}
+
+const kRevision = Symbol("pi-tui.editor.revision");
+
+interface RevisionHolder {
+	[kRevision]?: {
+		readonly read: Signal<number>;
+		readonly dispose: () => void;
+	};
+}
+
+/** Monotonic revision incremented whenever `node`'s `(text, cursor, mode)` changes (even if later reverted). */
+export function fieldCaretRevision(node: UiNode): number {
+	const holder = node as RevisionHolder;
+	let entry = holder[kRevision];
+	if (!entry) {
+		entry = createRoot(dispose => {
+			const initial = node.props() as EditorProps;
+			let lastText = initial.text ?? "";
+			let lastCursor = caretOf(initial);
+			let lastMode = initial.mode;
+			const rev = signal(1);
+			structuralEffect(() => {
+				const props = node.props() as EditorProps;
+				const text = props.text ?? "";
+				const cursor = caretOf(props);
+				const mode = props.mode;
+				if (lastText !== text || lastCursor !== cursor || lastMode !== mode) {
+					lastText = text;
+					lastCursor = cursor;
+					lastMode = mode;
+					rev.set(rev.peek() + 1);
+				}
+			});
+			return { read: rev, dispose };
+		});
+		holder[kRevision] = entry;
+		node.onDispose(() => {
+			holder[kRevision]?.dispose();
+			holder[kRevision] = undefined;
+		});
 	}
-	if (!r.last && r.textEnd === r.end && r.textEnd > r.start) return last;
-	return r.textEnd;
+	return entry.read();
+}
+
+/** Immutable viewport geometry from one paint of a field, carried on its hits for pointer and wheel handling. */
+export interface PaintedField {
+	readonly text: string;
+	readonly wrapWidth: number;
+	readonly top: number;
+	readonly limit: number;
+	readonly visibleRows: number;
+	readonly totalRows: number;
+	readonly promptWidth: number;
+	readonly scrollCol: number;
+	readonly rowLabels: readonly (readonly PaintedRowLabel[])[];
+	/** The `FieldScroll` signal snapshot observed when this block was painted. */
+	readonly scroll: FieldScroll;
+	/** Visible field row index when a container split the field into single-row hits (non-contiguous shapes). */
+	readonly hitRow?: number;
 }
 
 const kWrapWidth = Symbol("pi-tui.editor.wrap-width");
+const kPainted = Symbol("pi-tui.editor.painted");
+const kPaintedMeta = Symbol("pi-tui.editor.painted-meta");
 
-interface WrapWidthHolder {
+interface FieldHitMeta extends PaintedField {
+	readonly [kPaintedMeta]: true;
+}
+
+interface FieldPaintHolder {
 	[kWrapWidth]?: number;
+	[kPainted]?: PaintedField;
+}
+
+function isFieldHitMeta(value: unknown): value is FieldHitMeta {
+	return typeof value === "object" && value !== null && kPaintedMeta in value;
 }
 
 /**
@@ -278,7 +401,45 @@ interface WrapWidthHolder {
  * before the first paint.
  */
 export function lastWrapWidth(node: UiNode): number | undefined {
-	return (node as WrapWidthHolder)[kWrapWidth];
+	return (node as FieldPaintHolder)[kWrapWidth];
+}
+
+/** The geometry from `node`'s last paint, or undefined before the first paint. */
+export function lastPaintedField(node: UiNode): PaintedField | undefined {
+	return (node as FieldPaintHolder)[kPainted];
+}
+
+/** Sync `node`'s fallback paint geometry from an active hit (e.g. after a `paintNode` size-cache hit). */
+export function recordPaintedField(node: UiNode, painted: PaintedField): void {
+	const holder = node as FieldPaintHolder;
+	holder[kWrapWidth] = painted.wrapWidth;
+	holder[kPainted] = painted;
+}
+
+/** The immutable `PaintedField` snapshot carried on `hit`, if any. */
+export function paintedFieldOf(hit: Hit | undefined): PaintedField | undefined {
+	return hit && isFieldHitMeta(hit.meta) ? hit.meta : undefined;
+}
+
+/** Return a copy of `hit` with horizontal column scroll `scrollCol` recorded in its painted geometry. */
+export function withFieldScrollCol(hit: Hit, scrollCol: number): Hit {
+	const painted = paintedFieldOf(hit);
+	if (!painted) return hit;
+	const meta: FieldHitMeta = { ...painted, scrollCol, [kPaintedMeta]: true };
+	return { ...hit, meta };
+}
+
+/** Return a copy of a single-row hit rect tagged with its visible field row index (for non-contiguous shapes). */
+export function withFieldHitRow(hit: Hit, row: number): Hit {
+	const painted = paintedFieldOf(hit);
+	if (!painted) return hit;
+	const meta: FieldHitMeta = { ...painted, hitRow: row, [kPaintedMeta]: true };
+	return { ...hit, meta };
+}
+
+/** Visible field row index recorded on `hit`, if any. */
+export function fieldHitRow(hit: Hit): number | undefined {
+	return paintedFieldOf(hit)?.hitRow;
 }
 
 /** The rows of `node`'s text as it was last painted (one row per logical line before any paint). */
@@ -544,7 +705,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const overflow = Math.max(0, term?.caretOverflow ?? 0);
 	const room = Math.max(1, cx.width - promptWidth);
 	const wrapWidth = options?.wrap === false ? Number.MAX_SAFE_INTEGER : Math.max(1, room - overflow);
-	(node as WrapWidthHolder)[kWrapWidth] = wrapWidth;
+	(node as FieldPaintHolder)[kWrapWidth] = wrapWidth;
 
 	const rows = layoutField(node, text, wrapWidth);
 	const caretRow = rowOf(rows, caret);
@@ -565,14 +726,16 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const caretMid = editable ? (term?.caret ?? "block") : "none";
 	const caretEnd = editable ? (term?.caretEnd ?? "bar") : "none";
 
-	// Visible window: every row, or `maxLines`/the fixed height around the caret.
+	// Visible window: every row, or `maxLines`/the fixed height around the caret (unless wheel-pinned).
 	const limit = Math.min(props.maxLines ?? Number.POSITIVE_INFINITY, cx.height ?? Number.POSITIVE_INFINITY);
+	const stored = fieldScrollState(node)();
 	let top = 0;
 	if (rows.length > limit) {
-		const stored = widgetState(node).get("scroll")?.() as number | undefined;
-		top = Math.max(0, Math.min(stored ?? 0, rows.length - limit));
-		if (caretRow < top) top = caretRow;
-		else if (caretRow >= top + limit) top = caretRow - limit + 1;
+		top = Math.max(0, Math.min(stored.top, rows.length - limit));
+		if (stored.pinRevision === undefined || stored.pinRevision !== fieldCaretRevision(node)) {
+			if (caretRow < top) top = caretRow;
+			else if (caretRow >= top + limit) top = caretRow - limit + 1;
+		}
 	}
 	const bottom = Math.min(rows.length, top + (Number.isFinite(limit) ? limit : rows.length));
 
@@ -580,6 +743,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		text === "" ? (term?.placeholder !== undefined ? term.placeholder : (props.placeholder ?? null)) : null;
 
 	const out: string[] = [];
+	const paintedLabels: (readonly PaintedRowLabel[])[] = [];
 	let cursor: Cell | undefined;
 	for (let r = top; r < bottom; r++) {
 		const row = rows[r]!;
@@ -669,6 +833,9 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);
+		paintedLabels.push(
+			labels.map(({ style, width: labelWidth }) => ({ from: style.from, to: style.to, width: labelWidth })),
+		);
 		// The mic glyph stands in for the caret: the hardware cursor stays hidden while it shows.
 		if (hasCaret && focused && term?.caretGlyph === undefined) {
 			let col = promptWidth + columnOf(text, row, caret);
@@ -676,7 +843,25 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			cursor = { row: r - top, col };
 		}
 	}
-	return { rows: out, ...(cursor ? { cursor } : {}) };
+	const meta: FieldHitMeta = {
+		text,
+		wrapWidth,
+		top,
+		limit,
+		visibleRows: out.length,
+		totalRows: rows.length,
+		promptWidth,
+		scrollCol: 0,
+		rowLabels: paintedLabels,
+		scroll: stored,
+		[kPaintedMeta]: true,
+	};
+	(node as FieldPaintHolder)[kPainted] = meta;
+	const hits: Hit[] | undefined =
+		out.length > 0 && cx.width > 0
+			? [{ row: 0, col: 0, width: cx.width, height: out.length, node, meta }]
+			: undefined;
+	return { rows: out, ...(cursor ? { cursor } : {}), ...(hits ? { hits } : {}) };
 }
 
 definePainter("editor", (node, cx) => paintField(node, cx));

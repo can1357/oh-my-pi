@@ -2179,7 +2179,18 @@ export class Composer {
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
 			this.#provisionalSpace = undefined;
-			this.#cursor.set(this.#document.peek().clampCursor(event.cursor, before.cursor));
+			const doc = this.#document.peek();
+			let next = doc.clampCursor(event.cursor, before.cursor);
+			if (this.#vim?.mode() === "normal") {
+				const ls = lineStart(text, next);
+				const le = lineEnd(text, next);
+				if (le > ls && next >= le) {
+					const last = previousBoundary(text, le);
+					const atom = doc.atoms.find(a => last >= a.from && last < a.to);
+					next = atom ? atom.from : last;
+				}
+			}
+			this.#cursor.set(next);
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
 			this.#vim?.edited(before);
 			return true;
