@@ -271,6 +271,16 @@ describe("searchGemini tools serialization", () => {
 		]);
 	});
 
+	it("keeps reading after malformed events and joins multiline SSE data", async () => {
+		const response = await searchGemini({
+			...makeParams("grounded"),
+			fetch: mockGeminiFetch(
+				`data: {bad}\r\n\r\ndata: {"candidates":\r\ndata: ${JSON.stringify([{ content: content(answer) }])}}\r\n\r\n`,
+			),
+		});
+		expect(response.answer).toBe(answer);
+	});
+
 	it("rejects a successful Gemini response with no answer or grounding results", async () => {
 		await expect(
 			searchGemini({

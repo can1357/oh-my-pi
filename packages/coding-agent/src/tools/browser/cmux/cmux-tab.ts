@@ -92,8 +92,11 @@ import {
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	type ScreenshotOptions,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
@@ -113,8 +116,9 @@ import {
 } from "./rpc";
 import type { CmuxSocketClient } from "./socket-client";
 
-interface PageScreenshotOptions extends ScreenshotOptions {
-	encoding?: "base64" | "binary";
+interface CmuxPageScreenshotOptions extends PageScreenshotOptions {
+	/** Scroll this selector into view before capturing the viewport. */
+	selector?: string;
 }
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
@@ -1769,10 +1773,32 @@ export class CmuxTab implements InProcessRunTab {
 		return await this.#evalScript<string>("document.documentElement.outerHTML");
 	}
 
-	async pageScreenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async pageScreenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
+		validatePageScreenshotOptions(opts, "cmux", "selector");
+		if (opts.fullPage) {
+			throw new ToolError(
+				"page.screenshot() fullPage is not supported on the cmux backend; it captures the viewport",
+			);
+		}
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
+		if (format !== "png") {
+			throw new ToolError(
+				`page.screenshot() type "${format}" is not supported on the cmux backend; it captures PNG`,
+			);
+		}
+		if (opts.quality !== undefined) {
+			throw new ToolError("page.screenshot() quality is not supported on the cmux backend; it captures PNG");
+		}
 		if (opts.selector) await this.scrollIntoView(opts.selector);
-		const result = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
-		return opts.encoding === "base64" ? result.png_base64 : Buffer.from(result.png_base64, "base64");
+		const { png_base64: png } = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
+		if (opts.encoding === "base64" && dest === undefined) return png;
+		const bytes = Buffer.from(png, "base64");
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? png : bytes;
 	}
 
 	async waitForFunction(
@@ -2464,7 +2490,7 @@ class CmuxPageFacade {
 		return await this.#tab.waitForResponse(pattern, opts);
 	}
 
-	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async screenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
 		return await this.#tab.pageScreenshot(opts);
 	}
 }

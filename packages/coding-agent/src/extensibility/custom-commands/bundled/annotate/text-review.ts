@@ -23,8 +23,7 @@ export function normalizeTextReviewContextSummary(text: string): string {
 }
 
 function sanitizePreviewLabel(value: string, maxLength = 96): string {
-	const withoutAnsi = value.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
-	const oneLine = withoutAnsi
+	const oneLine = Bun.stripANSI(value)
 		.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();

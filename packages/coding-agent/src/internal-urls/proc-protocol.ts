@@ -1,7 +1,5 @@
-import { collapseCommand } from "../cli/ps-model";
-import { formatDuration } from "@oh-my-pi/pi-utils";
-import type { UnitSnapshot } from "../daemon/daemon-types";
-import { formatBytes, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
+import { type PipeStreams, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { formatBytes, formatDuration, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
 import { jobOutputSources, type JobOutputSource, jobStreamUri } from "../async/job-output";
 import { resolveTailSelector } from "../tools/read-selector";
@@ -18,6 +16,8 @@ import {
 	settledJobIds,
 	snapshotJobs,
 } from "../async/job-control";
+import { collapseCommand } from "../cli/ps-model";
+import type { UnitSnapshot } from "../daemon/daemon-types";
 import {
 	findService,
 	listServicesTolerant,
@@ -205,14 +205,8 @@ async function streamPage(
 	return textResource(url, notes.length ? [content, ...notes].filter(Boolean).join("\n") : content);
 }
 
-async function streamsResource(
-	url: InternalUrl,
-	session: ToolSession,
-	id: string,
-	stream: number | undefined,
-	context?: ResolveContext,
-): Promise<InternalResource> {
-	const signal = context?.signal;
+/** The caller's job behind `proc://<id>/streams`; the error says what `id` is when it is not one. */
+async function streamsJob(session: ToolSession, id: string, signal: AbortSignal | undefined): Promise<AsyncJob> {
 	const job = ownerJobs(session).find(item => item.id === id);
 	if (!job) {
 		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
@@ -225,7 +219,37 @@ async function streamsResource(
 		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		throw new Error(evicted ? `No streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`);
 	}
+	return job;
+}
+
+/** The `|` stages and redirected files recorded for a job without output sources. */
+function pipeStreams(job: AsyncJob): PipeStreams {
+	const streams = job.process?.streams;
+	if (!streams)
+		throw new Error(
+			`proc://${job.id} has no streams: only bash jobs record their \`|\` stages and redirected files. Read proc://${job.id} for its output.`,
+		);
+	return streams;
+}
+
+/** In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row. */
+function assertStreamsRetained(session: ToolSession, job: AsyncJob): void {
+	const current = session.asyncJobManager?.getJob(job.id);
+	if (!current || current.generation !== job.generation || current.ownerId !== (session.getAgentId?.() ?? undefined)) {
+		throw new Error(`Stream no longer owned or retained: proc://${job.id}/streams`);
+	}
+}
+
+async function streamsResource(
+	url: InternalUrl,
+	session: ToolSession,
+	id: string,
+	stream: number | undefined,
+	context?: ResolveContext,
+): Promise<InternalResource> {
+	const job = await streamsJob(session, id, context?.signal);
 	if (job.outputs) {
+		if (stream === undefined && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const sources = await jobOutputSources(job);
 		let result: InternalResource;
 		if (stream === undefined) {
@@ -241,23 +265,12 @@ async function streamsResource(
 				throw new Error(`Stream not found: proc://${id}/streams/${stream}. List them with proc://${id}/streams.`);
 			result = await streamPage(url, source, context);
 		}
-		// In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row.
-		const current = session.asyncJobManager?.getJob(id);
-		if (
-			!current ||
-			current.generation !== job.generation ||
-			current.ownerId !== (session.getAgentId?.() ?? undefined)
-		) {
-			throw new Error(`Stream no longer owned or retained: proc://${id}/streams`);
-		}
+		assertStreamsRetained(session, job);
 		return result;
 	}
-	const streams = job.process?.streams;
-	if (!streams)
-		throw new Error(
-			`proc://${id} has no streams: only bash jobs record their \`|\` stages and redirected files. Read proc://${id} for its output.`,
-		);
+	const streams = pipeStreams(job);
 	if (stream === undefined) {
+		if (context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const rows = streams.list().map(info => {
 			// Stage source spans lines (`for …; do …; done`); a row shows each on one line. A file's path stays whole.
 			const producer = truncate(collapseCommand(info.producer), 80);
@@ -321,6 +334,38 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
 	}
 
+	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
+		const session = context?.session;
+		if (!session) throw new Error("proc:// requires a tool session");
+		const procTarget = target(url);
+		const { id } = procTarget;
+		if (procTarget.action === "streams" && procTarget.stream === undefined) {
+			const job = await streamsJob(session, id, context?.signal);
+			let streams: readonly { id: number }[];
+			if (job.outputs) {
+				streams = await jobOutputSources(job);
+				assertStreamsRetained(session, job);
+			} else streams = pipeStreams(job).list();
+			return streams.map(info => ({ name: String(info.id), fileType: ShellFsFileType.File }));
+		}
+		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
+
+		const names = new Map<string, "job" | "other">();
+		for (const job of ownerJobs(session)) names.set(job.id, "job");
+		for (const agent of runningAgentsOutsideJobs(session)) {
+			if (!names.has(agent.id)) names.set(agent.id, "other");
+		}
+		if (cfgLaunchEnabled.get(session.settings)) {
+			const { services } = await listServicesTolerant(session, context?.signal);
+			for (const { key } of services) {
+				// Only an exact job/service collision makes the bare URL ambiguous.
+				if (names.get(key) === "job") names.delete(key);
+				else names.set(key, "other");
+			}
+		}
+		return Array.from(names.keys(), name => ({ name, fileType: ShellFsFileType.File }));
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const session = context?.session;
 		if (!session) throw new Error("proc:// requires a tool session");
@@ -328,6 +373,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		const { id } = procTarget;
 		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
+		if (!id && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const jobs = ownerJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)

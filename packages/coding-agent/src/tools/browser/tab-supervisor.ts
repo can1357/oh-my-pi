@@ -13,7 +13,6 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
@@ -2790,6 +2789,8 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
+		// Browser navigation and reads do not need the eval tool bridge.
+		const { callSessionTool } = await import("../../eval/js/tool-bridge");
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
 			signal: ctrl.signal,

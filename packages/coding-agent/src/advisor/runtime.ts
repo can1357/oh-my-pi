@@ -1081,7 +1081,7 @@ export class AdvisorRuntime {
 					const newMsg: Record<string, unknown> = current as unknown as Record<string, unknown>;
 					const differingFields: string[] = [];
 					for (const key of new Set([...Object.keys(oldMsg), ...Object.keys(newMsg)])) {
-						if (JSON.stringify(oldMsg[key]) !== JSON.stringify(newMsg[key])) differingFields.push(key);
+						if (!Bun.deepEquals(oldMsg[key], newMsg[key])) differingFields.push(key);
 					}
 					logger.debug("advisor delivered prefix changed", { index: i, role: newMsg.role, differingFields });
 				} catch {}

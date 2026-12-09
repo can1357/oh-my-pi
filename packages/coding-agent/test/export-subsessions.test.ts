@@ -7,6 +7,7 @@ import { $ } from "bun";
 import { exportFromFile, exportSessionToHtml, type SessionData } from "../src/export/html";
 import type { SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { collectSubSessions } from "../src/session/sub-sessions";
 
 function sessionJsonl(
@@ -81,6 +82,24 @@ describe("collectSubSessions", () => {
 		expect(subs.Alpha.header?.id).toBe("alpha");
 		expect(subs["Alpha/Child"]).toMatchObject({ agentId: "Child", parent: "Alpha", leafId: "c1" });
 		expect(subs.Beta).toMatchObject({ agentId: "Beta", parent: null, leafId: "b1" });
+	});
+
+	test("includes child transcripts saved in the active manager's backend in HTML", async () => {
+		const storage = new MemorySessionStorage();
+		await storage.writeText(mainFile, sessionJsonl("main", ["m1"]));
+		await storage.writeText(path.join(root, "main", "Alpha.jsonl"), sessionJsonl("remote-alpha", ["a1"]));
+		await writeSubs({ "Alpha.jsonl": sessionJsonl("local-alpha", ["unrelated"]) });
+		const manager = await SessionManager.open(mainFile, undefined, storage, {
+			initialCwd: root,
+			suppressBreadcrumb: true,
+		});
+		try {
+			const outputPath = await exportSessionToHtml(manager, undefined, path.join(root, "remote.html"));
+			const { subSessions } = await readExportData(outputPath);
+			expect(subSessions?.Alpha).toMatchObject({ header: { id: "remote-alpha" }, leafId: "a1" });
+		} finally {
+			await manager.close();
+		}
 	});
 
 	test("selects the leaf a late completion-probe usage entry restored", async () => {

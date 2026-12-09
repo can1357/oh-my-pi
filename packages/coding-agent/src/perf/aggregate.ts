@@ -22,7 +22,7 @@
  */
 import { Database } from "bun:sqlite";
 import * as path from "node:path";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import type { PerfStall, PerfWindow } from "./protocol";
 import { drainWals, type WalDrain } from "./wal";
 
@@ -93,16 +93,10 @@ class PerfDb {
 	record(text: string): number {
 		let recorded = 0;
 		this.#db.transaction(() => {
-			for (const line of text.split("\n")) {
-				if (!line) continue;
-				let window: unknown;
-				try {
-					window = JSON.parse(line);
-				} catch {
-					// A writer killed mid-append leaves a torn last line.
-					logger.debug("perf: skipped a torn WAL line");
-					continue;
-				}
+			const windows = parseJsonlLenient(text, {
+				onMalformedRecord: () => logger.debug("perf: skipped a torn WAL line"),
+			});
+			for (const window of windows) {
 				if (!isPerfWindow(window)) {
 					logger.debug("perf: skipped a malformed WAL line");
 					continue;
