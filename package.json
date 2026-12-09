@@ -1,4 +1,11 @@
 {
+	"devEngines": {
+		"packageManager": {
+			"name": "bun",
+			"version": ">=1.4",
+			"onFail": "error"
+		}
+	},
 	"name": "omp",
 	"private": true,
 	"homepage": "https://omp.sh",
