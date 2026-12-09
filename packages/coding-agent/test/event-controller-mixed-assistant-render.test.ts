@@ -84,6 +84,27 @@ function createFixture(
 describe("EventController mixed assistant text/tool rendering", () => {
 	useEventControllerEnv();
 
+	it("does not consume a stash when an older queued user message is delivered", async () => {
+		const { controller, ctx } = createFixture();
+		let stashedDraft = "rich draft";
+		Object.assign(ctx, {
+			restoreStashAfterSubmit: () => {
+				stashedDraft = "";
+			},
+		});
+		ctx.locallySubmittedUserSignatures.add("queued before stash\u00000");
+		await emit(controller, "message_start", {
+			message: {
+				role: "user",
+				content: [{ type: "text", text: "queued before stash" }],
+				attribution: "user",
+				timestamp: Date.now(),
+			},
+		});
+		expect(ctx.locallySubmittedUserSignatures.has("queued before stash\u00000")).toBe(false);
+		expect(stashedDraft).toBe("rich draft");
+	});
+
 	it("finalizes and removes an orphaned streaming component on the next message_start", async () => {
 		// A stream that died between message_start and message_end left its component live; one unfinalized
 		// block at the retirement frontier blocks history commits for everything after it.

@@ -11,6 +11,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { ModeCommandResult } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -23,6 +24,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
+import { key, sendKey } from "./ui/composer/harness";
 
 function stubTool(name: string): AgentTool {
 	return {
@@ -156,6 +158,21 @@ describe("InteractiveMode vibe mode toggle", () => {
 		};
 		return { calls, hung: hung.promise };
 	}
+
+	it("restores a stashed draft after a local /vibe exit", async () => {
+		const { mode } = h;
+		await mode.init({ suppressWelcomeIntro: true });
+		await mode.handleVibeModeCommand();
+		mode.composer.setText("saved draft");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		mode.composer.setText("/vibe exit");
+		mode.composer.setText(""); // Enter detaches the submitted text before onSubmit.
+
+		await mode.composer.onSubmit?.("/vibe exit", ["/vibe exit"]);
+
+		expect(mode.vibeModeEnabled).toBe(false);
+		expect(mode.composer.text()).toBe("saved draft");
+	});
 
 	it.each<{ name: string; builtIns: string[]; inVibe: string[] }>([
 		{ name: "preserves the parent Todo tool", builtIns: ["read", "todo"], inVibe: ["read", "todo"] },
@@ -491,7 +508,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		await ticks();
 
 		// Each submit parks on tool activation; none dispatches on the stale toolset or overtakes another.
-		const submitted: Promise<boolean>[] = [];
+		const submitted: Promise<ModeCommandResult>[] = [];
 		for (const text of prompts) {
 			submitted.push(h.mode.handleVibeModeCommand(text));
 			await ticks();

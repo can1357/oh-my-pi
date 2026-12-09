@@ -48,7 +48,9 @@ export interface ParsedSlashCommand {
 
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
- * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
+ * `{ consumed: true }` mean handled (`agentInvoked: true` in TUI means a prompt was
+ * scheduled and its `onAccepted` callback owns stashed-draft restoration); `{ prompt }`
+ * passes `prompt` on as the new user input.
  */
 export type SlashCommandResult =
 	| undefined
@@ -108,7 +110,7 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "onAccepted">;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */

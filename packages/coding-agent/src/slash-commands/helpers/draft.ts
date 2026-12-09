@@ -1,6 +1,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText } from "@oh-my-pi/pi-wire";
 import { shiftImageAtoms } from "../../atoms";
+import type { ModeCommandResult } from "../../modes/types";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
@@ -52,23 +53,44 @@ export function refuseImages(command: ParsedSlashCommand, runtime: TuiSlashComma
 export async function runWithDetachedDraft(
 	command: ParsedSlashCommand,
 	runtime: TuiSlashCommandRuntime,
-	run: () => Promise<boolean>,
+	run: () => Promise<ModeCommandResult>,
 	options?: { restoreText?: boolean },
-): Promise<void> {
+): Promise<boolean> {
 	const { composer } = runtime.ctx;
+	// Detached submissions may have the same text as a newer draft.
 	if (!runtime.draftDetached) composer.clearDraft();
 	try {
 		const submitted = await run();
 		const hasAttachments = (runtime.input?.images?.length ?? 0) > 0 || (runtime.input?.imageLinks?.length ?? 0) > 0;
-		if (submitted || !(hasAttachments || options?.restoreText)) return;
-		if (runtime.draftDetached || options?.restoreText) {
+		if (submitted !== true && runtime.draftDetached && hasAttachments) {
 			restoreDetachedDraft(
 				composer,
 				runtime.input?.richText ?? command.text,
 				runtime.input?.images,
 				runtime.input?.imageLinks,
 			);
-			return;
+			return false;
+		}
+		if (submitted !== false) return submitted === true;
+		if (runtime.draftDetached || options?.restoreText) {
+			if (!(hasAttachments || options?.restoreText || runtime.input?.onAccepted)) return false;
+			// Newer typing may already sit in the editor: merge the submission
+			// back beside it so each draft's image markers keep their images.
+			restoreDetachedDraft(
+				composer,
+				runtime.input?.richText ?? command.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
+			return false;
+		}
+		if (runtime.input?.onAccepted && !composer.text() && composer.pendingImages.length === 0) {
+			composer.setRichText(
+				runtime.input?.richText ?? command.text,
+				runtime.input?.images ?? [],
+				runtime.input?.imageLinks,
+			);
+			return false;
 		}
 		const images = runtime.input?.images;
 		if (images?.length) {
@@ -79,6 +101,7 @@ export async function runWithDetachedDraft(
 				runtime.input?.imageLinks,
 			);
 		}
+		return false;
 	} catch (error) {
 		if (runtime.draftDetached) {
 			// The caller already took this draft out of the editor before
@@ -96,5 +119,6 @@ export async function runWithDetachedDraft(
 			);
 		}
 		runtime.ctx.showError(error instanceof Error ? error.message : String(error));
+		return false;
 	}
 }

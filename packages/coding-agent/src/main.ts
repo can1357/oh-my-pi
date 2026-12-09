@@ -458,10 +458,13 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, {
+				streamingBehavior,
+				...(input.onAccepted ? { onAccepted: input.onAccepted } : {}),
+			});
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
-			await session.resume();
+			await session.resume(input.onAccepted ? { onAccepted: input.onAccepted } : undefined);
 		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
@@ -471,6 +474,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				...(input.onAccepted ? { onAccepted: input.onAccepted } : {}),
 			});
 		} else {
 			let forwarded = false;
@@ -481,7 +485,9 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					...(input.onAccepted ? { onAccepted: input.onAccepted } : {}),
 				});
+				if (!forwarded) input.onAccepted?.();
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
 			}
