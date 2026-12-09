@@ -358,3 +358,38 @@ swift_darwin_resources = use_repo_rule("//bazel/toolchains/swift:linux.bzl", "sw
 
 swift_darwin_resources(name = "swift_darwin_resources")
 # --- end darwin cross toolchain -------------------------------------------------
+
+# --- OPA CLI (hermetic Rego strict/schema verification in //crates/permissions) -
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "opa_linux_amd64",
+    downloaded_file_path = "opa",
+    executable = True,
+    sha256 = "5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a",
+    urls = ["https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_amd64_static"],
+)
+
+http_file(
+    name = "opa_linux_arm64",
+    downloaded_file_path = "opa",
+    executable = True,
+    sha256 = "488a597d39a09eb2909663f75d6ab918bcf38cd31a67c4475eb73313938fbd6b",
+    urls = ["https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_arm64_static"],
+)
+
+http_file(
+    name = "opa_darwin_arm64",
+    downloaded_file_path = "opa",
+    executable = True,
+    sha256 = "d20ed65d9aefffa419eb59a270f95f00104d98177649c292eb2761eaa1e03651",
+    urls = ["https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_darwin_arm64_static"],
+)
+
+http_file(
+    name = "opa_darwin_amd64",
+    downloaded_file_path = "opa",
+    executable = True,
+    sha256 = "d62067007a9473aa9d7efc5936e901d7ef49afffdbcdadf23f5daa95045f9903",
+    urls = ["https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_darwin_amd64"],
+)

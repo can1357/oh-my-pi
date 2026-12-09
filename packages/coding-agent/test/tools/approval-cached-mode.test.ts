@@ -8,7 +8,6 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
-	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionContextActions,
 	ExtensionUIContext,
@@ -18,14 +17,17 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
-	APPROVAL_CACHE_FILENAME,
-	type ApprovalGrants,
 	approvalDirectoryKey,
 	approvalGrantKey,
+	approvalTargetKey,
+	approvalTreeSearchKey,
+} from "../../src/permissions";
+import {
+	APPROVAL_CACHE_FILENAME,
+	type ApprovalGrants,
 	clearApprovalGrants,
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -177,13 +179,13 @@ describe("grant choices in the prompt", () => {
 			select: async () => undefined,
 			approve: async (prompt: ExtensionApprovalPrompt) => {
 				prompts.push(prompt);
-				return "once" as const;
+				return { kind: "once" } as const;
 			},
 		};
 		return { ui, prompts };
 	}
 
-	it.each<[string, (dir: string) => string[], ExtensionApprovalGrant["scope"][]]>([
+	it.each<[string, (dir: string) => string[], string[]]>([
 		[
 			"a directory and a file in another directory",
 			(dir: string) => [approvalDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
@@ -203,7 +205,7 @@ describe("grant choices in the prompt", () => {
 		const tool: AgentTool = { ...pathTool("read", "read", dir), approvalCacheTargets: () => targets(dir) };
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool, {}, { grants: true, broker: null });
-		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(scopes);
+		expect(prompts[0]!.options?.map(opt => opt.id)).toEqual(scopes);
 	});
 
 	it("offers the folder and the file, and names and lists the folder a grant would cover", async () => {
@@ -220,9 +222,9 @@ describe("grant choices in the prompt", () => {
 			{ grants: true, broker: null },
 		);
 		const label = shortenPath(approvalDirectoryKey(desktop).replace(/[\\/]+$/, ""));
-		expect(prompts[0]!.grants).toEqual([
-			{ scope: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
-			{ scope: "target", label: "Approve File", alwaysLabel: "Always Approve File" },
+		expect(prompts[0]!.options).toEqual([
+			{ id: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
+			{ id: "target", label: "Approve File", alwaysLabel: "Always Approve File" },
 		]);
 		expect(prompts[0]!.full.split("\n")).toEqual([
 			"Allow tool: read",
@@ -308,16 +310,21 @@ describe("grant choices in the prompt", () => {
 		const write = pathTool("write", "write", agentDir);
 		const options: string[][] = [];
 		const select = { select: async (_title: string, choices: string[]) => (options.push(choices), choices[0]) };
-		expect((await requestApproval(select, write, { path: "a.txt" }, { broker: null })).answer).toBe("once");
+		expect((await requestApproval(select, write, { path: "a.txt" }, { broker: null })).answer).toEqual({
+			kind: "once",
+		});
 		expect(options[0]).toEqual(["Approve", "Deny"]);
 
 		const { answer } = await requestApproval(
-			{ select: async () => undefined, approve: async () => ({ grant: "folder", always: true }) as const },
+			{
+				select: async () => undefined,
+				approve: async () => ({ kind: "option", id: "folder", always: true }) as const,
+			},
 			write,
 			{ path: "a.txt" },
 			{ broker: null },
 		);
-		expect(answer).toBe("deny");
+		expect(answer).toEqual({ kind: "deny" });
 	});
 
 	it("maps select labels back to grants for hosts without a dialog", async () => {
@@ -328,9 +335,9 @@ describe("grant choices in the prompt", () => {
 		});
 		const pickAnswer = async (label: string) =>
 			(await requestApproval(pick(label), write, { path: "a.txt" }, { grants: true, broker: null })).answer;
-		expect(await pickAnswer("Always Approve File")).toEqual({ grant: "target", always: true });
-		expect(await pickAnswer("Approve Directory")).toEqual({ grant: "folder", always: false });
-		expect(await pickAnswer("Approve Once")).toBe("once");
+		expect(await pickAnswer("Always Approve File")).toEqual({ kind: "option", id: "target", always: true });
+		expect(await pickAnswer("Approve Directory")).toEqual({ kind: "option", id: "folder", always: false });
+		expect(await pickAnswer("Approve Once")).toEqual({ kind: "once" });
 	});
 });
 

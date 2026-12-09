@@ -1,0 +1,37 @@
+[package]
+name = "omp-permissions"
+description = "Regorus-powered permissions engine for omp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-std = "3.4"
+fancy-regex.workspace = true
+lru = { version = "0.19", default-features = false }
+omp-shell.workspace = true
+parking_lot.workspace = true
+redb.workspace = true
+regorus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url = "2.5"
+walkdir = "2.5"
+xxhash-rust.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1.0"
+
+[dev-dependencies]
+tempfile.workspace = true

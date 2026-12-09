@@ -9,12 +9,12 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
-	type ApprovalGrantStore,
 	approvalDirectoryKey,
 	approvalGrantKey,
-	getApprovalGrants,
-} from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+	approvalTargetKey,
+	approvalTreeSearchKey,
+} from "../../src/permissions";
+import { type ApprovalGrantStore, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";

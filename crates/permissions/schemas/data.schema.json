@@ -1,0 +1,144 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OMP Permissions Rego Data",
+  "description": "Shape of `data` injected into each trust layer by `omp-permissions` (`crates/permissions/src/engine.rs`).",
+  "type": "object",
+  "required": ["layer", "authority", "config", "plugins"],
+  "additionalProperties": false,
+  "definitions": {
+    "layerConfig": {
+      "type": "object",
+      "required": [
+        "approval_mode",
+        "tools_approval",
+        "restricted_folders",
+        "capabilities",
+        "bash",
+        "bash_interceptor",
+        "tool_interceptor",
+        "plugins"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "approval_mode": {
+          "type": "string",
+          "enum": ["yolo", "write", "always-ask", "always-ask-cached"],
+          "description": "Effective approval mode (`yolo` approves all, `write` approves read+write, `always-ask` prompts every call, `always-ask-cached` reuses path/session grants)."
+        },
+        "tools_approval": {
+          "type": "object",
+          "description": "Per-tool policy map (`tools.approval.<name>` → `allow`, `deny`, or `prompt`).",
+          "additionalProperties": {
+            "type": "string",
+            "enum": ["allow", "deny", "prompt"]
+          }
+        },
+        "restricted_folders": {
+          "type": "array",
+          "description": "Canonicalized folder prefixes that require explicit uncacheable approval.",
+          "items": {
+            "type": "object",
+            "required": ["key", "label"],
+            "additionalProperties": false,
+            "properties": {
+              "key": { "type": "string", "description": "Canonical folder path prefix." },
+              "label": { "type": "string", "description": "Human-readable folder label shown in prompts." }
+            }
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "description": "Map of capability ID (from `permissions.capabilities`) to action string or decision object."
+        },
+        "bash": {
+          "type": "object",
+          "description": "`bash.patterns` allow/prompt/deny configuration for this layer.",
+          "required": ["patterns", "allowed_env_vars", "allow_compound_commands"],
+          "additionalProperties": false,
+          "properties": {
+            "patterns": {
+              "type": "array",
+              "description": "Ordered glob-star rules matched against bash commands.",
+              "items": {
+                "type": "object",
+                "required": ["match", "approval", "env"],
+                "additionalProperties": false,
+                "properties": {
+                  "match": { "type": "string", "description": "Anchored `*`-only glob pattern." },
+                  "approval": { "type": "string", "enum": ["allow", "prompt", "deny"], "description": "Rule outcome when matched." },
+                  "env": { "type": "array", "items": { "type": "string" }, "description": "Leading environment variable names permitted for this `allow` rule." }
+                }
+              }
+            },
+            "allowed_env_vars": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Global leading environment variable names permitted on any `allow` rule."
+            },
+            "allow_compound_commands": {
+              "type": "boolean",
+              "description": "When true, literal `&&` chains may be auto-approved if every clause matches an `allow` rule."
+            }
+          }
+        },
+        "bash_interceptor": {
+          "type": "object",
+          "description": "`bashInterceptor` rules redirecting shell commands to dedicated tools.",
+          "required": ["enabled", "rules"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "description": "Whether bash interception is enabled." },
+            "rules": {
+              "type": "array",
+              "description": "PCRE rules checked against `omp.internal.bash_interception_candidates(...)`.",
+              "items": {
+                "type": "object",
+                "required": ["pattern", "flags", "tool", "message"],
+                "additionalProperties": false,
+                "properties": {
+                  "pattern": { "type": "string", "description": "PCRE regex pattern." },
+                  "flags": { "type": "string", "description": "Regex flags (`i`, `m`, `s`)." },
+                  "tool": { "type": "string", "description": "Suggested tool name (rule fires only if present in `input.available_tools`)." },
+                  "message": { "type": "string", "description": "Reason/directions shown when intercepted." }
+                }
+              }
+            }
+          }
+        },
+        "tool_interceptor": {
+          "type": "object",
+          "description": "`toolInterceptor` rules matching tool calls by name/args/LLM judge.",
+          "required": ["enabled", "rules"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "description": "Whether tool interception is enabled." },
+            "rules": { "type": "array", "description": "Configured tool interceptor rule objects." }
+          }
+        },
+        "plugins": {
+          "type": "object",
+          "description": "Non-secret plugin settings keyed by plugin name (`secret: true` settings are stripped)."
+        }
+      }
+    }
+  },
+  "properties": {
+    "layer": {
+      "type": "string",
+      "enum": ["operator", "project"],
+      "description": "Active trust layer being evaluated (`operator` or `project`)."
+    },
+    "authority": {
+      "$ref": "#/definitions/layerConfig",
+      "description": "Operator-level settings (never overridden by project config)."
+    },
+    "config": {
+      "$ref": "#/definitions/layerConfig",
+      "description": "Effective settings for this layer (`authority` in operator layer, merged project settings in project layer)."
+    },
+    "plugins": {
+      "type": "object",
+      "description": "Alias for `config.plugins`."
+    }
+  }
+}
