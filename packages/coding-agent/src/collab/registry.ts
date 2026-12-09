@@ -82,7 +82,7 @@ export interface CollabHostSnapshot {
 	/** Whether a host-side question is waiting for an answer a writable guest could give. */
 	inputRequired: boolean;
 	/** Most urgent pending request (approval, ask, then dialog); null for none, absent if unknown. */
-	inputKind?: "ask" | "approval" | "dialog" | null;
+	inputKind?: CollabInputKind | null;
 	/**
 	 * Whether the session is running a turn: streaming a response or executing
 	 * tools. A poller watching this fall from `true` to `false` sees the host
@@ -230,6 +230,9 @@ const SnapshotShape = type({
 	"busy?": "boolean | null",
 	access: Access,
 });
+
+/** What a pending mirrored request asks of a writer, most urgent first: a permission, a question, any other dialog. */
+export type CollabInputKind = "approval" | "ask" | "dialog";
 
 function parseSnapshot(raw: unknown): CollabHostSnapshot | null {
 	const snapshot = SnapshotShape(raw);
