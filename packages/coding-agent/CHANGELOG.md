@@ -46,10 +46,7 @@
 
 ### Fixed
 
-- Codex and Kiro accounts that join after model discovery ran (a new `/login`, or logins lent by an extension's `credentials` source) now share load with the other accounts and are used for `/ultrafast` when their plan offers it; before, requests kept returning to the accounts discovery had seen
 - Fixed cache warming refreshing too late, or after the entry expired, when a response reported a different cache retention tier than assumed at send ([#22273](https://github.com/can1357/oh-my-pi/issues/22273), [#22356](https://github.com/can1357/oh-my-pi/pull/22356) by [@koeria](https://github.com/koeria))
-- `omp git` AI staging now brings along the imports and callers its picked changes need, and stages new files before hunks so a failure no longer leaves them out
-- Fixed an `ask` form freezing, Ctrl+C included, when a video file was dropped into a free-text answer; the path now lands as text
 - `omp --restore` and `/restart` no longer fail a workpool worker cut off in its second or later batch with `schema_violation: missing required fields` naming its first batch's items; the restored batch is checked against its own items ([#22352](https://github.com/can1357/oh-my-pi/pull/22352) by [@joswha](https://github.com/joswha))
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
