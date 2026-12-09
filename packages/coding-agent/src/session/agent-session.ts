@@ -14111,6 +14111,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			// The new session is committed: the outgoing session's UI goes now, so a later step that
+			// throws cannot leave it on the new session, and before the hooks below register the new one's.
+			this.#beginSessionUiTeardown().commit();
 
 			this.#clearSessionScopedToolState();
 			this.#clearCheckpointRuntimeState();
@@ -14174,9 +14177,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
-			// The new session is committed: the outgoing session's UI goes now, before the hooks
-			// below register the incoming one's. Nothing after this point rolls the switch back.
-			this.#beginSessionUiTeardown().commit();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
