@@ -233,7 +233,7 @@ async function loadSessionPicker(init?: {
 		{ HistoryStorage },
 		{ loadPinnedSessionIds, setSessionPinned },
 		{ FileSessionStorage },
-		{ searchResumeSessions },
+		{ createResumeSemanticSearcher },
 	] = await Promise.all([
 		import("./cli/session-picker"),
 		import("./session/history-storage"),
@@ -270,30 +270,13 @@ async function loadSessionPicker(init?: {
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
 						...(init?.settings && init?.registry
 							? {
-									semanticSearch: async ({ query, sessions: scopeSessions, scope, signal, onProgress }) => {
-										await init.hydrateModelCaches?.();
-										let historyMatcher: SessionHistoryMatcher | undefined;
-										try {
-											historyMatcher = getHistoryMatcher();
-										} catch {
-											historyMatcher = undefined;
-										}
-										const result = await searchResumeSessions({
-											query,
-											sessions: scopeSessions,
-											cwd: scope === "folder" ? init.cwd : undefined,
-											settings: init.settings!,
-											registry: init.registry!,
-											historyMatcher,
-											signal,
-											onProgress,
-										});
-										return {
-											hits: result.hits,
-											backend: result.backend,
-											notice: result.notice,
-										};
-									},
+									semanticSearch: createResumeSemanticSearcher({
+										cwd: init.cwd,
+										settings: init.settings,
+										registry: init.registry,
+										beforeSearch: () => init.hydrateModelCaches?.() ?? Promise.resolve(),
+										getHistoryMatcher,
+									}),
 								}
 							: {}),
 					}),

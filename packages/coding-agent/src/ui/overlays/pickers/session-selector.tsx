@@ -879,6 +879,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
 	};
 	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
+	const highlightSpans = (text: string, ranges: readonly [number, number][]): TspSpan[] => {
+		const spans: TspSpan[] = [];
+		let pos = 0;
+		for (const [start, end] of ranges) {
+			if (start > pos) spans.push({ t: text.slice(pos, start) });
+			spans.push({ t: text.slice(start, end), s: "accent strong" });
+			pos = end;
+		}
+		if (pos < text.length) spans.push({ t: text.slice(pos) });
+		return spans;
+	};
 	const passageFor = structural(() => {
 		const sem = activeSemantic();
 		if (sem) {
@@ -897,14 +908,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				if (!combined) return undefined;
 				const text = truncateToWidth(combined, TRUNCATE_LENGTHS.LINE);
 				const ranges = tokens.length > 0 ? tokenHits(text, tokens) : [];
-				const spans: TspSpan[] = [];
-				let pos = 0;
-				for (const [start, end] of ranges) {
-					if (start > pos) spans.push({ t: text.slice(pos, start) });
-					spans.push({ t: text.slice(start, end), s: "accent strong" });
-					pos = end;
-				}
-				if (pos < text.length) spans.push({ t: text.slice(pos) });
+				const spans = highlightSpans(text, ranges);
 				return { text, spans, hits: ranges };
 			};
 		}
@@ -953,14 +957,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const normalized = words.locate(text);
 				if (normalized) ranges.push([normalized.start, normalized.end]);
 			}
-			const spans: TspSpan[] = [];
-			let pos = 0;
-			for (const [start, end] of ranges) {
-				if (start > pos) spans.push({ t: text.slice(pos, start) });
-				spans.push({ t: text.slice(start, end), s: "accent strong" });
-				pos = end;
-			}
-			if (pos < text.length) spans.push({ t: text.slice(pos) });
+			const spans = highlightSpans(text, ranges);
 			const passage: Passage = { text, spans, hits: ranges };
 			cache.set(row.path, passage);
 			return passage;
