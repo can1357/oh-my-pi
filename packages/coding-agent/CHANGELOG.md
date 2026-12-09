@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Live voice sessions hold delegated results and progress while you speak and send them 700 ms after your turn ends (3 s after your last words without a turn end, 15 s at most), so the voice answers what you said instead of reading out a result over you. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once.
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

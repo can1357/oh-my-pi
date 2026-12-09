@@ -81,6 +81,19 @@ export const cfgLiveSleepPrevention = register({
 	},
 });
 
+export const cfgLiveHoldContextWhileUserSpeaks = register({
+	id: "live.holdContextWhileUserSpeaks",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Hold Results While Speaking",
+		description:
+			"Hold delegated results and progress for the live voice while you speak; they follow 700 ms after your turn ends (3 s without new words, 15 s at most)",
+	},
+});
+
 /** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
 export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
 	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;
