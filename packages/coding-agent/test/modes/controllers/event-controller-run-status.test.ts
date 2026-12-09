@@ -1,6 +1,8 @@
 /** The run status `EventController` publishes (title separator + OSC 7501): the main session's run, what a settled turn leaves behind. */
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
@@ -166,5 +168,133 @@ describe("EventController settle with a queued compaction", () => {
 		await controller.handleEvent(agentEnd([last]));
 		expect(runYieldCompaction).toHaveBeenCalledTimes(runs ? 1 : 0);
 		expect(restoreCompactionQueueToEditor).toHaveBeenCalledTimes(runs ? 0 : 1);
+	});
+});
+
+describe("EventController reconcileMainRun and resetMainRun", () => {
+	const compactionStart = {
+		type: "auto_compaction_start",
+		reason: "threshold",
+		action: "context-full",
+	} as AgentSessionEvent;
+
+	it("preserves terminal progress during active auto-compaction when settling or already idle, and clears it on isCompacting: false", () => {
+		const { ctx, controller, emit } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		emit(AGENT_START);
+		emit(compactionStart);
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		// Settling an open run with isCompacting: true keeps terminal progress active.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).not.toHaveBeenLastCalledWith(false);
+
+		// Reconciling again while already idle with isCompacting: true still preserves progress.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).not.toHaveBeenLastCalledWith(false);
+
+		// Explicitly reporting isCompacting: false turns terminal progress off.
+		controller.reconcileMainRun(false, { isCompacting: false });
+		expect(progress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("leaves #mainCompacting untouched when reconcileMainRun(false) omits isCompacting while main is idle", () => {
+		const { ctx, controller, emit } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		emit(compactionStart);
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		// Simulates a failed /join rollback before replica activation or an older host omitting flags.
+		controller.reconcileMainRun(false);
+		expect(progress).toHaveBeenCalledTimes(1);
+		expect(progress).toHaveBeenLastCalledWith(true);
+	});
+
+	it("resetMainRun clears compaction progress, resets status to idle, and fences out queued agent_end", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, settled } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		emit(AGENT_START);
+		emit(compactionStart);
+		emit(agentEnd([assistant("error", "boom")]));
+		// Leave room before the queued agent_end settlement runs on the dispatch chain.
+		controller.resetMainRun();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+		expect(progress).toHaveBeenLastCalledWith(false);
+
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("resetMainRun preserves a focused running subagent's working status and clears held main status", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { ctx, controller, emit, settled } = subscribedController({ focused: true });
+		ctx.unsubscribe?.();
+		await controller.handleEvent(AGENT_START);
+
+		// Main finishes with an error while a focused subagent is running: heldMainStatus captures error.
+		emit(AGENT_START);
+		emit(agentEnd([assistant("error", "boom")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		report.mockClear();
+		controller.resetMainRun();
+		expect(report).not.toHaveBeenCalled();
+
+		// Leaving the focused subagent must publish idle, not the cleared stale heldMainStatus.
+		controller.retargetView(ctx.session, false);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("turns progress on for a snapshot reporting compaction the guest never saw start", () => {
+		const { ctx, controller } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		// Joined during the host's idle auto-compaction: no auto_compaction_start was mirrored.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		controller.reconcileMainRun(false, { isCompacting: false });
+		expect(progress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("keeps a settled snapshot's row cleanup behind an older retry start still queued", async () => {
+		const { ctx, controller, emit, settled } = subscribedController();
+		const blocker = Promise.withResolvers<void>();
+		const blocked = controller.runSerialized(() => blocker.promise);
+
+		emit(AGENT_START);
+		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		// The host's settled snapshot arrives while the mirrored start still waits its turn.
+		const reconciled = controller.reconcileHostViewActivity(true, { isRetrying: false, isCompacting: false });
+		blocker.resolve();
+		await blocked;
+		await reconciled;
+		await settled();
+
+		expect(ctx.working).not.toBe("retry");
+	});
+
+	it("reconcileMainRun(false, { isRetrying: false }) clears #mainRetryPending after a missed auto_retry_end", async () => {
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, emit, settled } = subscribedController();
+
+		emit(AGENT_START);
+		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		controller.reconcileMainRun(false, { isRetrying: false });
+		await settled();
+
+		emit(AGENT_START);
+		emit(agentEnd([assistant("error", "boom")]));
+		await settled();
+		expect(report).toHaveBeenLastCalledWith({ state: "error", msg: "boom" });
 	});
 });

@@ -79,6 +79,12 @@ import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
+/** Host compaction/retry activity from a collab `state` snapshot; absent from hosts that predate it. */
+export interface GuestHostActivity {
+	readonly isCompacting?: boolean;
+	readonly isRetrying?: boolean;
+}
+
 /** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
 export interface CompactionWorkingRow {
 	kind: "compaction" | "maintenance";
@@ -1278,13 +1284,16 @@ export class EventController {
 	 * the older end would tell OSC 7501 receivers such as Rex the agent finished
 	 * while it still works (#17307). A focused subagent still running keeps it too.
 	 */
-	#settleMainRun(generation: number, status: RunFlowStatus): void {
+	#settleMainRun(generation: number, status: RunFlowStatus, options?: { preserveCompacting?: boolean }): void {
 		if (generation !== this.#mainRunGeneration || this.ctx.session.isRunActive) return;
 		this.#mainRunning = false;
-		// A compaction does not outlive the run's end; a lost `auto_compaction_end` must not pin progress on.
-		this.#mainCompacting = false;
-		if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
-			this.#compactionWorkingSpecs.delete(this.ctx.session);
+		// A compaction does not outlive the run's end (a lost `auto_compaction_end` must not pin progress on)
+		// unless a snapshot explicitly reports it still active.
+		if (!options?.preserveCompacting) {
+			this.#mainCompacting = false;
+			if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
+				this.#compactionWorkingSpecs.delete(this.ctx.session);
+			}
 		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
 		else setRunStatus(status);
@@ -1302,18 +1311,75 @@ export class EventController {
 	}
 
 	/**
-	 * Align main's run with an activity snapshot whose `agent_start` or `agent_end`
-	 * never arrived (a collab guest across a reconnect).
+	 * Align main's run, compaction and retry latches with an activity snapshot whose
+	 * `agent_start`, `agent_end` or compaction/retry edges never arrived (a collab
+	 * guest across a reconnect, or one that joined mid-compaction). A reported
+	 * `isCompacting` sets the compaction latch either way; absent (an older host), it
+	 * stays as the mirrored events left it. `isRetrying: false` clears the retry latch.
 	 */
-	reconcileMainRun(running: boolean): void {
-		if (running === this.#mainRunning) return;
+	reconcileMainRun(running: boolean, options?: GuestHostActivity): void {
+		if (options?.isRetrying === false) this.#mainRetryPending = false;
+		const compacting = options?.isCompacting;
+		if (compacting !== undefined) this.#mainCompacting = compacting;
 		if (!running) {
-			this.#settleMainRun(this.#mainRunGeneration, { state: "idle" });
+			if (this.#mainRunning) {
+				this.#settleMainRun(
+					this.#mainRunGeneration,
+					{ state: "idle" },
+					{ preserveCompacting: compacting === true },
+				);
+				return;
+			}
+			this.#syncTerminalProgress();
 			return;
 		}
-		this.#mainRunning = true;
+		if (!this.#mainRunning) {
+			this.#mainRunning = true;
+			this.#mainRunGeneration++;
+			setRunStatus({ state: "working" });
+		}
+		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * Take down the main view's retry and compaction rows a host activity snapshot reports
+	 * inactive. Serialized behind the mirrored events already queued, so an older
+	 * `auto_retry_start`/`auto_compaction_start` cannot put a row back after it; a run still
+	 * open gets its turn row back.
+	 */
+	reconcileHostViewActivity(running: boolean, activity: GuestHostActivity): Promise<void> {
+		return this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			let cleared = false;
+			if (activity.isRetrying === false) {
+				this.#retryPending = false;
+				cleared = this.ctx.clearWorking("retry") || cleared;
+			}
+			if (activity.isCompacting === false) {
+				this.clearStaleAutoCompactionSpec(this.ctx.session);
+				cleared = this.ctx.clearWorking("compaction") || cleared;
+			}
+			if (cleared && running) this.ctx.ensureWorkingRow();
+		});
+	}
+
+	/**
+	 * Unconditionally clear main's mirrored run and compaction state when leaving a
+	 * collab room after the replica took over. Bumps the run generation so any
+	 * queued host `agent_end` settlement cannot overwrite local status.
+	 */
+	resetMainRun(): void {
 		this.#mainRunGeneration++;
-		setRunStatus({ state: "working" });
+		this.#mainRunning = false;
+		this.#mainCompacting = false;
+		this.clearStaleAutoCompactionSpec(this.ctx.session);
+		this.#mainRetryPending = false;
+		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
+		this.#mainStoppedWaiting = false;
+		this.#heldMainStatus = undefined;
+		if (!this.#viewRunning) {
+			setRunStatus({ state: "idle" });
+		}
 		this.#syncTerminalProgress();
 	}
 
