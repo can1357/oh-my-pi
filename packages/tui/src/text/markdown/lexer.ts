@@ -16,7 +16,7 @@ import {
 } from "@oh-my-pi/pi-utils/marked";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { mathBlockInContext, mathSpanInContext, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
-import { escapeLength } from "../ansi";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
 
 /** A math span or block. */
 export interface MathToken {
@@ -170,13 +170,18 @@ const boundedAutolinkExtension: TokenizerAndRendererExtension = {
 /** `~~text~~` with no space inside either delimiter; a single `~` is text, and a pair inside an escape is neither. */
 function strikeClose(source: string, open: number, end: number): number {
 	if (/\s|~/.test(source[open + 2] ?? " ")) return -1;
-	for (let at = open + 3; at + 1 < end; at++) {
+	const candidates = /~~|\x1b/g;
+	candidates.lastIndex = open + 3;
+	for (let match = candidates.exec(source); match && match.index + 1 < end; match = candidates.exec(source)) {
+		const at = match.index;
 		const escape = escapeLength(source, at);
 		if (escape > 0) {
-			at += escape - 1;
+			candidates.lastIndex = at + escape;
 			continue;
 		}
-		if (source[at] !== "~" || source[at + 1] !== "~") continue;
+		if (match[0] !== "~~") continue;
+		// Overlapping pairs (`~~~`) are retried one character on, as indexOf did.
+		candidates.lastIndex = at + 1;
 		if (source[at - 1] === "\\" || /\s/.test(source[at - 1] ?? " ")) continue;
 		if (source[at + 2] === "~") continue;
 		return at;

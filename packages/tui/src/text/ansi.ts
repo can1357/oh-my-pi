@@ -9,8 +9,6 @@
 
 import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
 
-export { escapeLength };
-
 /** Call `visit` with the start and length of each complete escape sequence in `text`, in order. */
 export function forEachEscape(text: string, visit: (at: number, length: number) => void): void {
 	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
