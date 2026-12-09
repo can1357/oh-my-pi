@@ -326,12 +326,10 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(render()).not.toBe(before);
 	});
 
-	it("mirrors the worker's live request trace and routes its restart home", async () => {
+	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), {});
 		const remote = mirrorOf("W1");
-		const view = focusHarness();
-		await view.controller.focusAgent("W1");
 
 		await probe.beginRequest("W1");
 		await waitFor(() => remote.requests.live?.frames === 1);

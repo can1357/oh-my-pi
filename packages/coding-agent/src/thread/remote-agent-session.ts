@@ -279,7 +279,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
-	/** Mirrors the home thread's request trace, kept current while watched (see {@link applyRequest}). */
+	/** Mirrors the home thread's request trace, kept current whether watched or not (see {@link applyRequest}). */
 	readonly requests = new RequestMonitor();
 	/** Mirrors the home thread's raw SSE capture while its viewer is open. */
 	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));

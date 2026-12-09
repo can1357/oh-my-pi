@@ -5,7 +5,8 @@
  * - `profile`: CPU-profiles the main thread and every booted subagent worker
  *   for the same window; one directory per capture with a `.cpuprofile` and
  *   folded stacks per thread plus `summary.md`.
- * - `report`: the `/debug` dump bundle for this process's main session.
+ * - `report`: the `/debug` dump bundle for this process's main session, with
+ *   every agent's state, latest provider request and raw SSE capture.
  * - `memory`: post-GC memory counters as JSON, plus the `/debug` memory bundle.
  *
  * Actions need the main event loop: a wedged main thread never answers.
@@ -14,7 +15,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { formatBytes, getReportsDir, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { existingSubagentWorkerPool } from "../thread/subagent-worker";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { cpuProfileToFolded, renderCpuProfile } from "../utils/cpuprofile";
@@ -27,6 +28,7 @@ import {
 	parseDebugRequest,
 } from "./debug-request";
 import { type CpuProfile, captureCpuProfile, collectMemoryStats } from "./profiler";
+import { snapshotAgents } from "./agents";
 import { createReportBundle, type ReportBundleOptions } from "./report-bundle";
 
 /** How long a worker may overrun the profile window before its capture counts as failed. */
@@ -191,21 +193,21 @@ function mainSession(): AgentSessionHandle | undefined {
 	return ref?.session ?? undefined;
 }
 
-/** Bundle inputs for the main session, as `/debug` builds them from its host. */
-function mainSessionBundleOptions(): ReportBundleOptions {
+/** Bundle inputs for the main session plus every agent's state, as `/debug` builds them from its host. */
+async function mainSessionBundleOptions(): Promise<ReportBundleOptions> {
+	// The snapshot flushes every live transcript, so it goes before the bundle reads them.
+	const agents = await snapshotAgents();
 	const session = mainSession();
-	if (!session) return { sessionFile: undefined };
-	// The registered main session is home on this thread, so its capture is local.
-	const rawSseText = isLocalAgentSession(session) ? session.rawSseDebugBuffer.toRawText() : "";
+	if (!session) return { sessionFile: undefined, agents };
 	return {
 		sessionFile: session.sessionFile,
 		settings: { model: session.model?.id, thinkingLevel: session.thinkingLevel },
-		rawSseText: rawSseText.trim().length > 0 ? rawSseText : undefined,
+		agents,
 	};
 }
 
 async function runReport(): Promise<DebugActionOutput> {
-	const bundle = await createReportBundle(mainSessionBundleOptions());
+	const bundle = await createReportBundle(await mainSessionBundleOptions());
 	return { path: bundle.path, summary: `Report bundle with ${bundle.files.length} files` };
 }
 
@@ -215,7 +217,7 @@ async function runMemory(_request: DebugRequest, reportsDir: string): Promise<De
 	const file = path.join(reportsDir, `omp-memory-${process.pid}-${stamp}.json`);
 	await fs.mkdir(reportsDir, { recursive: true });
 	await Bun.write(file, `${JSON.stringify(memoryStats, null, 2)}\n`);
-	const bundle = await createReportBundle({ ...mainSessionBundleOptions(), memoryStats });
+	const bundle = await createReportBundle({ ...(await mainSessionBundleOptions()), memoryStats });
 	const { rss } = memoryStats.process;
 	const { heapSize, objectCount } = memoryStats.heap;
 	return {

@@ -2,7 +2,8 @@
  * Wire model of agent sessions homed on another thread.
  *
  * A worker's `SessionPublisher` pushes a {@link PublishedSessionState} (plus the
- * message list and, while watched, the event stream) to the main thread, where
+ * message list, every provider request's facts and, while watched, the event
+ * stream) to the main thread, where
  * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it,
  * deriving on main what reads main-owned data (see {@link PublishedSessionState}).
  * Workers reach sessions homed elsewhere through `PeerAgentSession`, which
