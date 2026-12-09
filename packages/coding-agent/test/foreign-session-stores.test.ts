@@ -559,6 +559,10 @@ describe("AgySessionStore", () => {
 		} finally {
 			trajectory.close();
 		}
+		// Prompt history naming a conversation must not bypass its own trajectory's verdict.
+		await writeJsonl(path.join(agyRoot(), "history.jsonl"), [
+			{ display: "delegated", timestamp: 1_796_850_068_948, workspace, conversationId: ids.unsyncedSubagent },
+		]);
 
 		const sessions = await new AgySessionStore(agyRoot()).list();
 		expect(sessions.map(session => session.id).toSorted()).toEqual([ids.main, ids.fork, ids.unsynced].toSorted());
@@ -571,10 +575,11 @@ describe("AgySessionStore", () => {
 		});
 		expect(main?.created.toISOString()).toBe("2026-12-09T21:01:08.000Z");
 		expect(sessions.find(session => session.id === ids.fork)?.forkedFrom).toBe(ids.main);
-		// Not yet synced into agy's index: created comes from the transcript itself.
-		expect(sessions.find(session => session.id === ids.unsynced)?.created.toISOString()).toBe(
-			"2026-12-09T20:00:00.000Z",
-		);
+		// Not yet synced into agy's index: created comes from the transcript itself, and with no
+		// recorded workspace the session opens where the import was started, not in home.
+		const unsynced = sessions.find(session => session.id === ids.unsynced);
+		expect(unsynced?.created.toISOString()).toBe("2026-12-09T20:00:00.000Z");
+		expect(unsynced?.cwd).toBe(process.cwd());
 	});
 
 	it("pairs tool results logged out of order by step index", async () => {
@@ -682,14 +687,18 @@ describe("AgySessionStore", () => {
 				content: "Tool is running as a background task with task id: t1",
 			}),
 			agyStep(4, "SYSTEM_MESSAGE", { content: "Background task t1 finished." }),
+			agyStep(5, "USER_INPUT", { content: "again" }),
+			agyStep(6, "PLANNER_RESPONSE", { status: "CANCELED" }),
 		]);
-		const [failed, planner] = assistants(manager);
+		const [failed, planner, cancelled] = assistants(manager);
 		expect(failed).toMatchObject({ stopReason: "error", errorMessage: "model overloaded", content: [] });
 		expect(planner?.stopReason).toBe("toolUse");
+		// An empty cancelled turn survives, so `/retry` can still find it.
+		expect(cancelled).toMatchObject({ stopReason: "aborted", content: [] });
 		expect(toolResults(manager)).toMatchObject([
 			{ isError: false, content: [{ type: "text", text: "Tool is running as a background task with task id: t1" }] },
 		]);
-		expect(transcriptEntries(manager).at(-1)).toMatchObject({
+		expect(transcriptEntries(manager).at(-3)).toMatchObject({
 			type: "custom_message",
 			content: [{ type: "text", text: "Background task t1 finished." }],
 		});
@@ -726,14 +735,16 @@ describe("AgySessionStore", () => {
 		expect(texts.some(text => text.includes("next request"))).toBe(true);
 	});
 
-	it("records the catalog model and effort for an effort-suffixed agy label", async () => {
+	it("records the catalog model and effort for an agy label, resetting to the default for a bare one", async () => {
 		const label = "gemini-4-hydrogen-high";
 		const collapsed = collapseVariantId("antigravity-cli", label);
-		expect(getBundledModel("antigravity-cli", collapsed.logicalId)).toBeDefined();
-		const manager = await loadOnly([
+		const bundled = getBundledModel("antigravity-cli", collapsed.logicalId);
+		expect(bundled).toBeDefined();
+		const firstTurn = [
 			agyStep(0, "USER_INPUT", { content: "hi" }),
 			agyStep(1, "PLANNER_RESPONSE", { model: label, content: "hello" }),
-		]);
+		];
+		const manager = await loadOnly(firstTurn);
 		const entries = manager.getEntries();
 		expect(entries.find(entry => entry.type === "model_change")).toMatchObject({
 			model: `antigravity-cli/${collapsed.logicalId}`,
@@ -742,19 +753,40 @@ describe("AgySessionStore", () => {
 			thinkingLevel: collapsed.effort,
 		});
 		expect(assistantOf(manager).model).toBe(label);
+
+		// A later bare id carries no effort; the suffix's effort must not stay in force.
+		const switched = await loadOnly([
+			...firstTurn,
+			agyStep(2, "USER_INPUT", { content: "more" }),
+			agyStep(3, "PLANNER_RESPONSE", { model: collapsed.logicalId, content: "sure" }),
+		]);
+		const levels = switched.getEntries().flatMap(entry => (entry.type === "thinking_level_change" ? [entry] : []));
+		expect(levels.at(-1)?.thinkingLevel).toBe(bundled?.thinking?.defaultLevel ?? collapsed.effort);
 	});
 
-	it("marks implicit user input synthetic and notes media it cannot embed", async () => {
-		const image = path.join(tempRoot, "shot.png");
-		await Bun.write(image, new Uint8Array([137, 80, 78, 71]));
+	it("embeds only images agy saved for the conversation and notes every other attachment", async () => {
+		// A 1x1 PNG: signature plus IHDR, enough for the header sniff.
+		const png = new Uint8Array([
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+			2, 0, 0, 0,
+		]);
+		const saved = path.join(agyLogs(ids.main), "media", "step_0_media_0.png");
+		const outside = path.join(tempRoot, "private.png");
+		await Bun.write(saved, png);
+		await Bun.write(outside, png);
 		const manager = await loadOnly([
 			agyStep(0, "USER_INPUT", {
 				source: "USER_IMPLICIT",
 				content: "<USER_REQUEST>\nreview this\n</USER_REQUEST>",
 				media: [
-					{ mime_type: "image/png", uri: Bun.pathToFileURL(image).href },
+					{ mime_type: "image/png", uri: Bun.pathToFileURL(saved).href },
+					// The transcript cannot authorize reading files outside agy's media directory.
+					{ mime_type: "image/png", uri: Bun.pathToFileURL(outside).href },
 					{ mime_type: "application/pdf", uri: Bun.pathToFileURL(path.join(tempRoot, "spec.pdf")).href },
-					{ mime_type: "image/png", uri: Bun.pathToFileURL(path.join(tempRoot, "gone.png")).href },
+					{
+						mime_type: "image/png",
+						uri: Bun.pathToFileURL(path.join(agyLogs(ids.main), "media", "gone.png")).href,
+					},
 				],
 			}),
 		]);
@@ -766,15 +798,17 @@ describe("AgySessionStore", () => {
 				synthetic: true,
 				content: [
 					{ type: "text", text: "review this" },
+					{ type: "text", text: `[attachment: image/png ${outside}]` },
 					{ type: "text", text: `[attachment: application/pdf ${path.join(tempRoot, "spec.pdf")}]` },
 					{ type: "text", text: "[attachment unavailable: image/png]" },
-					{ type: "image", mimeType: "image/png", data: Buffer.from([137, 80, 78, 71]).toString("base64") },
+					{ type: "image", mimeType: "image/png", data: Buffer.from(png).toString("base64") },
 				],
 			},
 		});
 	});
 
-	it("reads chunked transcripts in order when the top-level file is gone", async () => {
+	it("reads chunked transcripts in order when the top-level file has no readable steps", async () => {
+		await Bun.write(path.join(agyLogs(ids.main), "transcript_full.jsonl"), "{torn\n");
 		const chunks = path.join(agyLogs(ids.main), "chunks", "transcript_full");
 		await writeJsonl(path.join(chunks, "00000001.jsonl"), [agyStep(1, "PLANNER_RESPONSE", { content: "second" })]);
 		await writeJsonl(path.join(chunks, "00000000.jsonl"), [agyStep(0, "USER_INPUT", { content: "first" })]);

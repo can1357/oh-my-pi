@@ -16,8 +16,9 @@ import type {
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type MessageCodec, type ProtoMessage, pb } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { $env, isRecord } from "@oh-my-pi/pi-utils";
-import { readForeignJsonRecords } from "./foreign-session-jsonl";
+import { $env, isEnoent, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
+import { numberField, readForeignJsonRecords, stringField, timestampMs } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type {
 	CompactionEntry,
@@ -150,25 +151,6 @@ interface AgyIndexEntry {
 interface Transcript {
 	readonly path: string;
 	readonly modified: number;
-}
-
-function stringField(record: Record<string, unknown>, key: string): string | undefined {
-	const value = record[key];
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function numberField(record: Record<string, unknown>, key: string): number {
-	const value = record[key];
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function timestampMs(value: unknown, fallback: number): number {
-	if (typeof value === "number" && Number.isFinite(value)) return value;
-	if (typeof value === "string") {
-		const parsed = Date.parse(value);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return fallback;
 }
 
 function cleanPreview(value: string | undefined): string | undefined {
@@ -322,14 +304,23 @@ async function readAnnotationTitle(root: string, id: string): Promise<string | u
 	}
 }
 
-/** The untruncated transcript, its chunk directory when only chunks remain, else the compact transcript. */
-async function findTranscript(root: string, id: string): Promise<Transcript | undefined> {
-	const logs = path.join(root, "brain", id, ".system_generated", "logs");
-	for (const candidate of [
+function logsDir(root: string, id: string): string {
+	return path.join(root, "brain", id, ".system_generated", "logs");
+}
+
+/** The untruncated transcript, its chunk directory, then the compact transcript, in preference order. */
+function transcriptCandidates(root: string, id: string): string[] {
+	const logs = logsDir(root, id);
+	return [
 		path.join(logs, FULL_TRANSCRIPT),
 		path.join(logs, "chunks", "transcript_full"),
 		path.join(logs, COMPACT_TRANSCRIPT),
-	]) {
+	];
+}
+
+/** The most complete transcript form agy left on disk. */
+async function findTranscript(root: string, id: string): Promise<Transcript | undefined> {
+	for (const candidate of transcriptCandidates(root, id)) {
 		try {
 			const stats = await fs.stat(candidate);
 			if (stats.isDirectory() && (await transcriptFiles(candidate)).length === 0) continue;
@@ -427,8 +418,33 @@ function toolArguments(value: unknown, compact: boolean): Record<string, unknown
 	return args;
 }
 
-/** Images agy attached to a step, and a note for each attachment that cannot travel as an image. */
-async function mediaParts(value: unknown): Promise<{ images: ImageContent[]; notes: TextContent[] }> {
+/**
+ * An image agy saved for this conversation. A transcript only vouches for agy's
+ * own media directory, so only a bounded regular file directly inside it, whose
+ * bytes are an image, is read; the type comes from those bytes, not the label.
+ */
+async function mediaImage(file: string, mediaDir: string | undefined): Promise<ImageContent | "missing" | undefined> {
+	if (!mediaDir) return undefined;
+	let realFile: string;
+	try {
+		const stats = await fs.lstat(file);
+		if (!stats.isFile() || stats.size > MAX_IMAGE_INPUT_BYTES) return undefined;
+		realFile = await fs.realpath(file);
+	} catch (error) {
+		// Unreadable media is noted by path rather than failing the whole import.
+		return isEnoent(error) ? "missing" : undefined;
+	}
+	if (path.dirname(realFile) !== mediaDir) return undefined;
+	const bytes = await fs.readFile(realFile);
+	const mimeType = parseImageMetadata(bytes)?.mimeType;
+	return mimeType ? { type: "image", mimeType, data: bytes.toString("base64") } : undefined;
+}
+
+/** Images agy attached to a step, and a note for each attachment that is not embedded. */
+async function mediaParts(
+	value: unknown,
+	mediaDir: string | undefined,
+): Promise<{ images: ImageContent[]; notes: TextContent[] }> {
 	const images: ImageContent[] = [];
 	const notes: TextContent[] = [];
 	if (!Array.isArray(value)) return { images, notes };
@@ -437,19 +453,10 @@ async function mediaParts(value: unknown): Promise<{ images: ImageContent[]; not
 		const mimeType = stringField(item, "mime_type") ?? "application/octet-stream";
 		const uri = stringField(item, "uri");
 		const file = uri ? fileUriPath(uri) : undefined;
-		if (!file) {
-			notes.push({ type: "text", text: `[attachment unavailable: ${mimeType}]` });
-			continue;
-		}
-		if (!mimeType.startsWith("image/")) {
-			notes.push({ type: "text", text: `[attachment: ${mimeType} ${file}]` });
-			continue;
-		}
-		try {
-			images.push({ type: "image", mimeType, data: (await fs.readFile(file)).toString("base64") });
-		} catch {
-			notes.push({ type: "text", text: `[attachment unavailable: ${mimeType}]` });
-		}
+		const image = file && mimeType.startsWith("image/") ? await mediaImage(file, mediaDir) : undefined;
+		if (image === "missing" || !file) notes.push({ type: "text", text: `[attachment unavailable: ${mimeType}]` });
+		else if (image) images.push(image);
+		else notes.push({ type: "text", text: `[attachment: ${mimeType} ${file}]` });
 	}
 	return { images, notes };
 }
@@ -508,12 +515,16 @@ function assistantMessage(
 	};
 }
 
-/** The bundled omp model and effort an agy model label names, when the catalog knows it. */
+/**
+ * The bundled omp model and effort an agy model label names, when the catalog
+ * knows it. A bare id runs at the model's default effort: agy's separate thought
+ * level is not in the transcript, and an earlier suffix's effort must not carry over.
+ */
 function catalogModel(label: string): { id: string; effort?: string } | undefined {
 	const collapsed = collapseVariantId(PROVIDER, label);
-	if (getBundledModel(PROVIDER, collapsed.logicalId)) return { id: collapsed.logicalId, effort: collapsed.effort };
-	if (getBundledModel(PROVIDER, label)) return { id: label };
-	return undefined;
+	const model = getBundledModel(PROVIDER, collapsed.logicalId);
+	if (!model) return undefined;
+	return { id: collapsed.logicalId, effort: collapsed.effort ?? model.thinking?.defaultLevel };
 }
 
 type ImportedItem =
@@ -548,12 +559,18 @@ export class AgySessionStore implements ForeignSessionStore {
 	async list(): Promise<ForeignSessionInfo[]> {
 		const index = new Map<string, AgyIndexEntry>();
 		readSummaryIndex(this.#root, index);
+		const indexed = new Set(index.keys());
 		await readHistoryIndex(this.#root, index);
 		const brain = await fs.readdir(path.join(this.#root, "brain"), { withFileTypes: true }).catch(() => []);
 		for (const entry of brain) {
-			if (!entry.isDirectory() || index.has(entry.name)) continue;
-			index.set(entry.name, { hidden: trajectoryHidden(this.#root, entry.name) });
+			if (entry.isDirectory() && !index.has(entry.name)) index.set(entry.name, {});
 		}
+		// agy's index has not synced these yet; their own trajectory says whether agy hides them.
+		for (const [id, entry] of index) {
+			if (!indexed.has(id)) entry.hidden = trajectoryHidden(this.#root, id);
+		}
+		// A conversation with no recorded workspace opens where the import was started.
+		const fallbackCwd = process.cwd();
 
 		const sessions: ForeignSessionInfo[] = [];
 		for (const [id, entry] of index) {
@@ -565,7 +582,7 @@ export class AgySessionStore implements ForeignSessionStore {
 				source: this.source,
 				id,
 				path: transcript.path,
-				cwd: entry.cwd ?? os.homedir(),
+				cwd: entry.cwd ?? fallbackCwd,
 				title: entry.title ?? (await readAnnotationTitle(this.#root, id)),
 				created: new Date(created),
 				modified: new Date(Math.max(entry.modified ?? 0, transcript.modified)),
@@ -582,15 +599,34 @@ export class AgySessionStore implements ForeignSessionStore {
 	/** Converts one agy transcript into a non-persistent OMP session. */
 	async load(info: ForeignSessionInfo): Promise<SessionManager> {
 		if (info.source !== this.source) throw new Error(`Cannot load ${info.source} session with AgySessionStore`);
-		let steps: Record<string, unknown>[];
-		try {
-			steps = orderSteps(await readSteps(info.path));
-		} catch (error) {
-			throw new Error(`Unable to read Antigravity session ${info.id} at ${info.path}`, { cause: error });
+		// The listed form first, then any other form agy left, until one has readable steps.
+		const candidates = [info.path, ...transcriptCandidates(this.#root, info.id).filter(file => file !== info.path)];
+		let steps: Record<string, unknown>[] = [];
+		let source = info.path;
+		let failure: unknown;
+		for (const candidate of candidates) {
+			try {
+				steps = await readSteps(candidate);
+			} catch (error) {
+				if (!isEnoent(error)) failure ??= error;
+				continue;
+			}
+			if (steps.length === 0) continue;
+			source = candidate;
+			break;
 		}
-		if (steps.length === 0) throw new Error(`Antigravity session ${info.id} at ${info.path} has no readable steps`);
+		if (steps.length === 0) {
+			throw new Error(`Antigravity session ${info.id} at ${info.path} has no readable steps`, { cause: failure });
+		}
+		steps = orderSteps(steps);
 
-		const compact = path.basename(info.path) === COMPACT_TRANSCRIPT;
+		const compact = path.basename(source) === COMPACT_TRANSCRIPT;
+		let mediaDir: string | undefined;
+		try {
+			mediaDir = await fs.realpath(path.join(logsDir(this.#root, info.id), "media"));
+		} catch {
+			// No saved media: nothing is embedded.
+		}
 		const coverage = steps.some(step => step.type === "CHECKPOINT")
 			? checkpointCoverage(this.#root, info.id)
 			: new Map<number, number>();
@@ -629,7 +665,7 @@ export class AgySessionStore implements ForeignSessionStore {
 			fallback = Math.max(fallback, timestamp);
 			const content = typeof step.content === "string" ? step.content : "";
 			const error = stringField(step, "error");
-			const media = await mediaParts(step.media);
+			const media = await mediaParts(step.media, mediaDir);
 			const failed = status !== undefined && FAILED_STATUSES[status] === true;
 
 			if (type === "USER_INPUT") {
@@ -681,7 +717,8 @@ export class AgySessionStore implements ForeignSessionStore {
 				if (status === "ERROR" || status === "INVALID") stopReason = "error";
 				else if (status === "CANCELED" || status === "INTERRUPTED") stopReason = "aborted";
 				else stopReason = pending > 0 ? "toolUse" : "stop";
-				if (blocks.length === 0 && stopReason !== "error") continue;
+				// An empty error or aborted turn still records that the turn ended there (`/retry` needs it).
+				if (blocks.length === 0 && stopReason !== "error" && stopReason !== "aborted") continue;
 				const message = assistantMessage(blocks, modelLabel, stopReason, timestamp, usage(step));
 				if (stopReason === "error") message.errorMessage = error ?? "Antigravity planner step failed";
 				converted.push({ item: { kind: "message", message }, stepIndex, timestamp });
