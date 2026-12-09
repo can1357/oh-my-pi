@@ -89,6 +89,8 @@ interface HarnessOptions {
 	model?: Model;
 	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
+	/** Value of the `composer.predictionTimeoutMs` setting; unset leaves the setting unconfigured. */
+	predictionTimeoutMs?: number;
 	meterProvider?: MeterProvider;
 	sessionManager?: SessionManager;
 }
@@ -129,6 +131,9 @@ function harness(options: HarnessOptions = {}) {
 		settings: Settings.isolated({
 			"composer.predictions": options.enabled ?? true,
 			"composer.predictionAlternatives": options.alternatives ?? false,
+			...(options.predictionTimeoutMs === undefined
+				? {}
+				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
 		}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
@@ -267,6 +272,28 @@ describe("ComposerPredictionController", () => {
 		await promise;
 
 		expect(signal.reason).toBeInstanceOf(DOMException);
+		expect((signal.reason as DOMException).name).toBe("TimeoutError");
+	});
+
+	it("bounds the prediction request with composer.predictionTimeoutMs instead of the built-in deadline (#22244)", async () => {
+		const { controller, turns } = harness({ predictionTimeoutMs: 1_000 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => resolve(), { once: true });
+		await promise;
+
+		expect((signal.reason as DOMException).name).toBe("TimeoutError");
+	});
+
+	it("lets an explicit deadlineMs win over composer.predictionTimeoutMs", async () => {
+		const { controller, turns } = harness({ predictionTimeoutMs: 60_000, deadlineMs: 20 });
+		controller.request();
+		const signal = turns[0]!.options.signal!;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => resolve(), { once: true });
+		await promise;
+
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
