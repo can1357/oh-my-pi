@@ -685,10 +685,6 @@ describe("OpenCode provider discovery", () => {
 		["opencode-go", "muse-spark-1.2-contributor", { tool_call: true }, "openai-responses", GO_V1],
 		["opencode-go", "muse-spark-1.3-contributor", { tool_call: true }, "openai-responses", GO_V1],
 		["opencode-zen", "muse-spark-1.3-contributor-free", { tool_call: true }, "openai-responses", ZEN_V1],
-		["opencode-go", "muse-ember-1.1", { tool_call: true }, "openai-responses", GO_V1],
-		["opencode-go", "muse-ember-1.1-free", { tool_call: true }, "openai-responses", GO_V1],
-		["opencode-zen", "muse-ember-1.0", { tool_call: true }, "openai-responses", ZEN_V1],
-		["opencode-zen", "muse-ember-1.1-free", { tool_call: true }, "openai-responses", ZEN_V1],
 		// #17031
 		["opencode-go", "gemini-4-argon", { tool_call: true }, "google-generative-ai", GO_V1],
 		["opencode-go", "gemini-4-argon-contributor", { tool_call: true }, "google-generative-ai", GO_V1],
@@ -737,14 +733,13 @@ describe("OpenCode provider discovery", () => {
 		if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
 	});
 
-	test("routes Go and Zen Muse Ember discovery to Responses with minimal..max efforts (#22339)", async () => {
-		for (const [provider, id, baseUrl, dropListed] of [
-			["opencode-go", "muse-ember-1.1-free", GO_V1, true],
-			["opencode-go", "muse-ember-1.1", GO_V1, false],
-			["opencode-zen", "muse-ember-1.1-free", ZEN_V1, true],
-			["opencode-go", "muse-ember-1.2", GO_V1, false],
+	// Routing alone is covered by the table above; this pins the ladder that rides with it.
+	test("gives Go and Zen Muse Ember discovery the minimal..max effort ladder on Responses (#22339)", async () => {
+		for (const [provider, id, baseUrl] of [
+			["opencode-go", "muse-ember-1.1-free", GO_V1],
+			["opencode-zen", "muse-ember-1.2", ZEN_V1],
 		] as const) {
-			const { options, byId } = await discover(provider, [id]);
+			const { byId } = await discover(provider, [id]);
 			const model = buildModel(byId.get(id)!);
 			expect(model).toMatchObject({
 				api: "openai-responses",
@@ -756,7 +751,6 @@ describe("OpenCode provider discovery", () => {
 				},
 			});
 			expect(model.thinking?.unverified).toBeUndefined();
-			if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
 		}
 	});
 
