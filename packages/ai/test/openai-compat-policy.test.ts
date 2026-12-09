@@ -437,3 +437,35 @@ describe("serving-engine endpoint types", () => {
 		},
 	);
 });
+
+describe("Z.ai preserved thinking through the compat policy", () => {
+	const zaiCompat: OpenAICompat = { thinkingFormat: "zai", reasoningDisableMode: "zai-thinking-disabled" };
+
+	it("is emitted by applyChatCompletionsCompatPolicy alone", () => {
+		const params = chatParams();
+		applyChatCompletionsCompatPolicy(
+			params,
+			resolveOpenAICompatPolicy(compatModel("openai-completions", { ...zaiCompat, zaiPreservedThinking: true }), {
+				endpoint: "chat-completions",
+				reasoning: Effort.High,
+			}),
+		);
+		expect(params.thinking).toEqual({ type: "enabled", clear_thinking: false });
+	});
+
+	it("follows the whenThinking override rather than the base compat", () => {
+		const params = chatParams();
+		applyChatCompletionsCompatPolicy(
+			params,
+			resolveOpenAICompatPolicy(
+				compatModel("openai-completions", {
+					...zaiCompat,
+					zaiPreservedThinking: false,
+					whenThinking: { zaiPreservedThinking: true },
+				}),
+				{ endpoint: "chat-completions", reasoning: Effort.High },
+			),
+		);
+		expect(params.thinking).toEqual({ type: "enabled", clear_thinking: false });
+	});
+});
