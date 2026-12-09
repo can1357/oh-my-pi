@@ -24,6 +24,10 @@ import {
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
 } from "../../session/messages";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	isIdleCompactionMarkerInfo,
+} from "../../session/transcript/idle-compaction-marker";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
@@ -46,6 +50,7 @@ import {
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
+import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
@@ -226,6 +231,12 @@ function customFace(
 			),
 			presented: message,
 		};
+	}
+	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+		const { details } = message;
+		return isIdleCompactionMarkerInfo(details)
+			? { face: () => <IdleCompactionMarker info={details} />, compact: () => true }
+			: undefined;
 	}
 	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Record<string, unknown>>).details;

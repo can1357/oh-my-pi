@@ -14,7 +14,13 @@
  *   captured response body for the strict-tools fallback and the responses
  *   chain-state detectors, which regex over `error.message`.
  */
-import { fetchWithRetry, isRecord, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import {
+	type FetchRetry,
+	fetchWithRetry,
+	isRecord,
+	readSseJsonOrText,
+	type SseEventObserver,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
 
@@ -81,6 +87,8 @@ export interface OpenAIStreamRequestInit {
 	onSseEvent?: SseEventObserver;
 	/** Called when the stream ends on the OpenAI `[DONE]` sentinel; independent of {@link onSseEvent}. */
 	onDoneSentinel?: () => void;
+	/** Called right before each transport retry wait (see `FetchWithRetryOptions.onRetry`). */
+	onRetry?: (retry: FetchRetry) => void;
 }
 
 export interface OpenAIStreamHandle<TEvent> {
@@ -108,6 +116,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+			onRetry: init.onRetry,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429
 			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of

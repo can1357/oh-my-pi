@@ -150,7 +150,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: wait for this run's background jobs and start another turn in the same session with each result, even when `async.printWake` is off (the default is on). See [Headless / print mode](#headless--print-mode). |
+| `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
@@ -226,27 +226,32 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
+- `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
-Print mode does not exit while the run's background jobs (`bash` or `task`
-calls run asynchronously, or slow calls auto-backgrounded) are still running:
-each job's result is delivered to the same session as it is in the TUI,
-starting another turn, and a turn may start further jobs (or child agents that
-message back). The process exits once the run ends — nothing streaming and
-nothing left that could resume it — and text mode prints the answer of the
-last turn. Bound unattended runs with `--max-time`.
+By default, print and JSON runs stay open for ordinary commands and eval cells
+that move to the background, and for background subagents. A result can start
+another turn in the same session. Text mode prints the answer of the last turn.
+Use `--max-time` to bound unattended runs.
 
-With `async.printWake: false`, print mode is single-shot: once its prompts are
-answered it disposes the session, which cancels background jobs the run
-started. Because no job result could reach the model, slow `bash` and `eval`
-calls are then not auto-backgrounded (`bash.autoBackground.enabled` and
-`eval.autoBackground.enabled` are forced off); they run in the foreground until
-their own timeout. `--wait-async` restores the waiting behavior for one run.
+With `async.printWake: false`, print and JSON runs return once their prompts are
+answered. Slow `bash` and `eval` calls stay in the foreground instead of moving
+to the background on a timer. `--wait-async` restores the default behavior for
+one run.
+
+When a shell command returns, any jobs it leaves running (such as `cmd &` or
+`nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
+open, even with `--wait-async`. Use `wait` before answering if you need their results.
+
+Interactive sessions stop unregistered background work at session end, even
+with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
+and do not offer `o2ctl services`. Shell builtins still running in the background
+end when omp exits. Named services launched with bash's `name` option are
+available in every mode when `launch.enabled` is on.
 
 ```sh
-# Start a long build in the background, then react to its result in the same session
-omp -p --max-time 2h "Run the integration suite in the background and fix what fails"
+# Run a long command directly and use its result in the same session
+omp -p --max-time 2h "Run the integration suite and fix what fails"
 ```
 
 `--mode json` emits a session header followed by events as JSON lines.
@@ -258,6 +263,9 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
+
+In print mode the system prompt omits TUI-only guidance (visuals, LaTeX/color
+formatting, emoji reactions, personality).
 
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.

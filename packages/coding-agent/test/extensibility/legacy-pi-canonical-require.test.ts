@@ -45,7 +45,7 @@ describe("legacy-pi specifier shim", () => {
 	}, 30_000);
 
 	it("keeps a plugin's canonical subpath import on the host copy, not a plugin-local install", async () => {
-		tempDir = TempDir.createSync("@pi-legacy-canonical-shadow-");
+		tempDir = TempDir.createSync("pi-legacy-canonical-shadow-");
 		const localPackage = tempDir.join("node_modules/@oh-my-pi/pi-ai");
 		await Bun.write(
 			path.join(localPackage, "package.json"),

@@ -426,7 +426,7 @@ function nextSessionEvent(session: AgentSession, type: AgentSessionEvent["type"]
 
 /** Runs `run` against a throwaway dir and auth DB, isolated from the shared fixture's keys and caches. */
 async function withScratchAuth(run: (dir: TempDir, auth: AuthStorage) => Promise<void>): Promise<void> {
-	using dir = TempDir.createSync("@omp-fallback-scratch-");
+	using dir = TempDir.createSync("omp-fallback-scratch-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		await run(dir, auth);
@@ -2580,8 +2580,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },

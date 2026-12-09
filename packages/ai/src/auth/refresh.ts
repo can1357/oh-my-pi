@@ -223,11 +223,11 @@ export class OAuthRefresher {
 		this.#recentMints.set(id, { provider, access: credential.access, at: now });
 	}
 
-	/** Whether refreshes run the provider token exchange in this process rather than delegating it. */
-	#mintsLocally(): boolean {
-		return this.#deps.override
-			? this.#deps.overrideMints === true
-			: this.#deps.store.refreshOAuthCredential === undefined;
+	/** Whether refreshing `credentialId` runs the provider token exchange in this process rather than delegating it. */
+	#mintsLocally(credentialId: number): boolean {
+		const { override, overrideMints, store } = this.#deps;
+		if (override) return overrideMints === true;
+		return store.refreshOAuthCredential === undefined || store.refreshMintsLocally?.(credentialId) === true;
 	}
 
 	/**
@@ -480,6 +480,7 @@ export class OAuthRefresher {
 		provider: string,
 		options: StoredOAuthRefreshOptions<T>,
 		refreshSkewMs: number,
+		credentialId = options.credentialId,
 	): RefreshTarget<T> {
 		const rows = this.#deps.store.listAuthCredentials(provider);
 		this.#deps.pool.replace(
@@ -487,9 +488,7 @@ export class OAuthRefresher {
 			rows.map(row => ({ id: row.id, credential: row.credential })),
 		);
 		const row = rows.find(
-			entry =>
-				entry.credential.type === "oauth" &&
-				(options.credentialId === undefined || entry.id === options.credentialId),
+			entry => entry.credential.type === "oauth" && (credentialId === undefined || entry.id === credentialId),
 		);
 		if (row?.credential.type !== "oauth") {
 			return { settled: { credential: undefined, refreshed: false, removed: false } };
@@ -537,7 +536,9 @@ export class OAuthRefresher {
 		options: StoredOAuthRefreshOptions<T>,
 	): Promise<StoredOAuthRefreshResult<T>> {
 		const refreshSkewMs = options.refreshSkewMs ?? oauthRefreshSkewMs(provider);
-		const leaseStore = hasRefreshLeases(this.#deps.store) ? this.#deps.store : undefined;
+		const store = this.#deps.store;
+		let target: RefreshTarget<T>;
+		let leaseStore: CredentialRefreshLeaseStore | undefined;
 		const owner = crypto.randomUUID();
 		let leasedCredentialId: number | undefined;
 		let takenOverFrom: CredentialRefreshLeaseHolder | undefined;
@@ -545,12 +546,14 @@ export class OAuthRefresher {
 		// Waiting on a peer's lease counts against the same budget as the exchange.
 		const waitDeadline = Date.now() + budgetMs;
 
-		while (leaseStore) {
+		while (true) {
 			if (this.#shuttingDown) throw new AIError.AbortError("OAuth refresh stopped during shutdown");
 			if (options.signal?.aborted) throw new AIError.AbortError("OAuth refresh ownership aborted by caller");
-			const target = this.#refreshTarget(provider, options, refreshSkewMs);
+			target = this.#refreshTarget(provider, options, refreshSkewMs);
 			if ("settled" in target) return target.settled;
 			const { row, current } = target;
+			leaseStore = hasRefreshLeases(store, row.id) ? store : undefined;
+			if (!leaseStore) break;
 			// A caller whose budget ran out must not start an exchange it will not wait for.
 			if (Date.now() >= waitDeadline) return this.#budgetExceeded(provider, options, current);
 			// This process already had this refresh token rejected after taking over
@@ -603,9 +606,11 @@ export class OAuthRefresher {
 		}
 
 		try {
-			// Re-check after acquiring the lease: a peer that held it may have just rotated the row.
-			const target = this.#refreshTarget(provider, options, refreshSkewMs);
-			if ("settled" in target) return target.settled;
+			if (leasedCredentialId !== undefined) {
+				// A peer may have just rotated the row. Re-check the row we actually leased.
+				target = this.#refreshTarget(provider, options, refreshSkewMs, leasedCredentialId);
+				if ("settled" in target) return target.settled;
+			}
 			const { row, current } = target;
 			// Arm the drain first: once exit has begun, arming it sets `#shuttingDown`, so a
 			// refresh that starts then stops here instead of spending a token nobody saves.
@@ -894,7 +899,7 @@ export class OAuthRefresher {
 			}
 			saved = true;
 			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
-			if (this.#mintsLocally()) {
+			if (this.#mintsLocally(row.id)) {
 				this.#rememberMint(provider, row.id, merged);
 			}
 			// Re-read rather than reuse `rows`: siblings may have been removed while the exchange ran.
@@ -1101,7 +1106,7 @@ export class OAuthRefresher {
 			.then(refreshed => {
 				// A delegated refresh may have returned a broker-cached token rather
 				// than minting one. Only direct local requests can establish mint time.
-				if (!hasRefreshLeases(this.#deps.store) && this.#mintsLocally()) {
+				if (this.#mintsLocally(credentialId) && !hasRefreshLeases(this.#deps.store, credentialId)) {
 					this.#rememberMint(provider, credentialId, refreshed);
 				}
 				return refreshed;
@@ -1122,7 +1127,7 @@ export class OAuthRefresher {
 		reason?: OAuthRefreshReason,
 		rejectedAccess?: string,
 	): Promise<OAuthCredentials> {
-		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store)) {
+		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store, credentialId)) {
 			const forceRefresh = credential.expires === 0;
 			const result = await this.refreshStored(provider, {
 				credentialId,

@@ -146,10 +146,14 @@ async function launchRelayFixture(
 	extensions: string[] = [],
 ): Promise<RelayFixture> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
+	const hello = Promise.withResolvers<void>();
 	const server = startRelayServer({
 		port: 0,
 		group: false,
-		log,
+		log(message, data) {
+			if (message === "extension connected") hello.resolve();
+			log?.(message, data);
+		},
 		installRegistryFile: path.join(root, "omp", "installs.json"),
 	});
 	let install: FixtureRelayExtension;
@@ -258,7 +262,13 @@ async function launchRelayFixture(
 		await Bun.write(backgroundPath, TEST_BACKGROUND + (await Bun.file(backgroundPath).text()));
 		const { browser, inExtension } = await launchBrowser();
 		const cdpUrl = `http://127.0.0.1:${server.port}`;
-		// Finish the extension hello before the native CDP client attaches to the sentinel.
+		// The relay logs only after processing the hello; avoid polling while Chrome starts the extension.
+		const timer = setTimeout(() => hello.reject(new Error("Relay fixture extension did not connect")), 10_000);
+		try {
+			await hello.promise;
+		} finally {
+			clearTimeout(timer);
+		}
 		const outcome = await waitForRelayExtension(cdpUrl);
 		if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
 		return {

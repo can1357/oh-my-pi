@@ -50,6 +50,7 @@ import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } fr
 import {
 	blockUsageReports,
 	dedupeUsageReports,
+	isBlockDerivedReport,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
 	usageReportMetadataValue,
@@ -755,14 +756,16 @@ export class UsageService implements UsageApi {
 		if (credential.orgName && metadata.orgName === undefined) metadata.orgName = credential.orgName;
 		const report: UsageReport = { ...parsedReport, metadata };
 
-		const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
-		if (storeIngest) {
-			const ingested = storeIngest(provider, credential, report);
-			if (ingested) this.#usageHeaderIngestAt.set(cacheKey, now);
-			return ingested;
+		// A login the store lends rather than holds keeps its reports in this cache.
+		if (this.#deps.store.coversUsage?.(provider, credential) ?? true) {
+			const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
+			if (storeIngest) {
+				const ingested = storeIngest(provider, credential, report);
+				if (ingested) this.#usageHeaderIngestAt.set(cacheKey, now);
+				return ingested;
+			}
+			if (this.#deps.store.fetchUsageReports) return false;
 		}
-
-		if (this.#deps.store.fetchUsageReports) return false;
 		const priorEntry = this.#deps.cache.getStale<UsageReport | null>(cacheKey);
 		const prior = priorEntry?.value;
 		let merged = report;
@@ -992,8 +995,13 @@ export class UsageService implements UsageApi {
 		// less-throttled IP, and falling back to the local per-credential fetch
 		// would defeat the point of routing through it. API-key credentials do
 		// not have a broker per-credential hook, so they use the normal cached
-		// provider fetch path.
-		if (credential.type === "oauth") {
+		// provider fetch path, as do providers the store keeps on this machine and
+		// logins it lends rather than holds.
+		if (
+			credential.type === "oauth" &&
+			!this.#deps.store.localUsageProviders?.().has(provider) &&
+			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
+		) {
 			const storeHook = this.#deps.store.getUsageReport?.bind(this.#deps.store);
 			if (storeHook) {
 				const report = await storeHook(provider, credential, options?.signal);
@@ -1130,20 +1138,35 @@ export class UsageService implements UsageApi {
 					? fetched.filter(report => report.provider === options.provider)
 					: fetched;
 			if (reports) this.#deps.blocks.reconcileReports(reports);
-			const ownLocal = [...this.#runtimeUsageProviderOverrides.keys(), ...this.#configuredUsageProviders.keys()];
-			if (!reports || ownLocal.length === 0) return reports;
+			// Logins the store lends rather than holds get a local probe beside the broker's reports.
+			const uncovered = this.#uncoveredUsageRequests(options);
+			const lent = uncovered.length > 0 ? ((await this.#fetchRequestedReports(uncovered, options)) ?? []) : [];
+			const combined = lent.length > 0 ? [...(reports ?? []), ...lent] : reports;
+			const ownLocal = [
+				...this.#runtimeUsageProviderOverrides.keys(),
+				...this.#configuredUsageProviders.keys(),
+				...(this.#deps.store.localUsageProviders?.() ?? []),
+			];
+			if (!reports || ownLocal.length === 0) return combined;
 
-			// The broker owns its reported providers; only extension and configured
-			// providers absent from its response need local credentials and a local probe.
-			const brokerProviders = new Set(reports.map(report => report.provider));
+			// The broker owns the providers it probed; extension and configured providers
+			// it only knows from retry-after blocks, and providers the store keeps on this
+			// machine, still get a local probe, whose report wins.
+			const brokerProviders = new Set(
+				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
+			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
 				if (options?.provider !== undefined && provider !== options.provider) continue;
 				if (!brokerProviders.has(provider)) localProviders.add(provider);
 			}
-			if (localProviders.size === 0) return reports;
+			if (localProviders.size === 0) return combined;
 			const localReports = await this.#fetchLocalReports(options, localProviders);
-			return localReports?.length ? [...reports, ...localReports] : reports;
+			if (!localReports?.length) return combined;
+			// A local provider probe covers its lent logins too.
+			const probed = new Set(localReports.map(report => report.provider));
+			const unprobed = (report: UsageReport) => !probed.has(report.provider);
+			return [...reports.filter(unprobed), ...lent.filter(unprobed), ...localReports];
 		}
 		return this.#fetchLocalReports(
 			options,
@@ -1156,7 +1179,34 @@ export class UsageService implements UsageApi {
 		options?: UsageReportsOptions,
 		providerFilter?: ReadonlySet<Provider>,
 	): Promise<UsageReport[] | null> {
-		const requests = await this.#collectUsageRequests(options, providerFilter);
+		return this.#fetchRequestedReports(await this.#collectUsageRequests(options, providerFilter), options);
+	}
+
+	/** Probe requests for the pool's OAuth logins whose usage the store's hooks do not cover. */
+	#uncoveredUsageRequests(options?: UsageReportsOptions): UsageRequestDescriptor[] {
+		const store = this.#deps.store;
+		if (!store.coversUsage) return [];
+		const requests: UsageRequestDescriptor[] = [];
+		for (const provider of options?.provider !== undefined ? [options.provider] : this.#deps.pool.providers()) {
+			const providerImpl = this.providerFor(provider);
+			if (!providerImpl) continue;
+			const baseUrl = options?.baseUrlResolver?.(provider);
+			for (const entry of this.#deps.pool.entries(provider)) {
+				if (entry.credential.type !== "oauth" || store.coversUsage(provider, entry.credential)) continue;
+				const request = oauthUsageRequest(provider, entry.credential, baseUrl);
+				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				request.credentialId = entry.id;
+				requests.push(request);
+			}
+		}
+		return requests;
+	}
+
+	/** Fetch `requests` with per-credential caching, sharing an identical in-flight batch. */
+	async #fetchRequestedReports(
+		requests: UsageRequestDescriptor[],
+		options?: UsageReportsOptions,
+	): Promise<UsageReport[] | null> {
 		if (requests.length === 0) return [];
 
 		this.logger?.debug("Usage fetch requested", {

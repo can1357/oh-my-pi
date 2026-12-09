@@ -406,3 +406,69 @@ it("persists a foreign session with a fresh OMP identity and source provenance",
 		await reopened.close();
 	}
 });
+
+it("imports an exact Claude file into the requested worktree even when the original checkout exists", async () => {
+	const { info, store } = await createClaudeFixture();
+	const worktree = path.join(tempRoot, "selected worktree");
+	const sessions = path.join(tempRoot, "omp-sessions");
+	await fs.mkdir(info.cwd);
+	await fs.mkdir(worktree);
+	const before = await fs.readFile(info.path, "utf8");
+	const imported = await store.importTranscript(info.path, worktree, {
+		sessionDir: sessions,
+		suppressBreadcrumb: true,
+	});
+	const file = imported.getSessionFile()!;
+	await imported.close();
+	const reopened = await SessionManager.open(file, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		expect(reopened.getRecordedCwd()).toBe(worktree);
+		expect(
+			reopened.getEntries().find(entry => entry.type === "custom" && entry.customType === "foreign_session_import"),
+		).toMatchObject({ data: { sourceCwd: info.cwd } });
+		expect(reopened.getEntries()).toContainEqual(
+			expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "First prompt" }) }),
+		);
+		expect(await fs.readFile(info.path, "utf8")).toBe(before);
+	} finally {
+		await reopened.close();
+	}
+	await expect(store.importTranscript(info.path, path.join(tempRoot, "missing"))).rejects.toThrow(
+		"Working directory is missing or cannot be entered",
+	);
+	const unrelated = await writeJsonl(path.join(tempRoot, "unrelated.jsonl"), [{ type: "metadata" }]);
+	await expect(store.importTranscript(unrelated, worktree, { sessionDir: sessions })).rejects.toThrow(
+		"No conversation messages",
+	);
+});
+
+it("rejects a directory named like a Claude transcript", async () => {
+	const directory = path.join(tempRoot, "directory.jsonl");
+	await fs.mkdir(directory);
+	await expect(new ClaudeSessionStore(claudeRoot).importTranscript(directory, tempRoot)).rejects.toThrow(
+		"Expected a regular file",
+	);
+});
+
+it("does not claim the destination was Claude's source when the transcript records no directory", async () => {
+	const file = await writeJsonl(path.join(tempRoot, "claude.jsonl"), [claudeUser("Continue here")]);
+	const sessions = path.join(tempRoot, "omp-sessions");
+	const imported = await new ClaudeSessionStore(claudeRoot).importTranscript(file, tempRoot, {
+		sessionDir: sessions,
+		suppressBreadcrumb: true,
+	});
+	const sessionFile = imported.getSessionFile()!;
+	await imported.close();
+	const reopened = await SessionManager.open(sessionFile, sessions, new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	try {
+		const provenance = reopened
+			.getEntries()
+			.find(entry => entry.type === "custom" && entry.customType === "foreign_session_import");
+		expect(provenance).toMatchObject({ data: { sourcePath: file } });
+		expect(provenance).not.toHaveProperty("data.sourceCwd");
+	} finally {
+		await reopened.close();
+	}
+});

@@ -186,6 +186,11 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 
 const RETRY_AFTER_NOTE = "From retry-after refusals: an account reads exhausted until the provider's stated reset.";
 
+/** True for a report {@link blockUsageReports} derived from retry-after blocks rather than a provider probe. */
+export function isBlockDerivedReport(report: UsageReport): boolean {
+	return report.limits.length > 0 && report.limits.every(limit => limit.window?.id === RETRY_AFTER_WINDOW_ID);
+}
+
 /**
  * Usage reports for a provider without a usage endpoint, read off its live
  * usage-limit blocks (the retry-after deadlines its refusals stated). Every

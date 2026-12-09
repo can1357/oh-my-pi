@@ -1,0 +1,216 @@
+---
+group: Build & integrate
+slug: mcp-authoring
+title: Authoring MCP servers
+lede: Build an MCP server, connect it to omp, and shape its tools, results, and errors so omp uses them well.
+---
+
+An MCP server exposes tools over the Model Context Protocol. Build one when the integration should run outside omp's process, be written in any language, or be shared by a team as a hosted service. For a tool that only omp needs and that fits in a TypeScript file, an [extension](/docs/extension-authoring) is smaller.
+
+This page covers what omp expects from a server. For connecting servers as a user, see [MCP servers](/docs/mcp).
+
+## Build a minimal server
+
+The official SDK handles the protocol. Install it in your project:
+
+```sh
+npm install @modelcontextprotocol/server zod
+```
+
+Save this as `mcp/hello.mjs`:
+
+```js
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import * as z from "zod/v4";
+
+function createServer() {
+  const server = new McpServer({ name: "hello", version: "1.0.0" });
+
+  server.registerTool(
+    "greet",
+    {
+      description: "Greet one person by name.",
+      inputSchema: z.object({ name: z.string().min(1).describe("The person's name") }),
+    },
+    async ({ name }) => ({ content: [{ type: "text", text: `Hello, ${name}!` }] }),
+  );
+
+  return server;
+}
+
+void serveStdio(createServer);
+console.error("hello server running");
+```
+
+Connect it from a session in the same project, then test it:
+
+```text
+/mcp add hello --scope project -- node ./mcp/hello.mjs
+/mcp test hello
+```
+
+`/mcp test` connects and lists the server's tools. It does not call one. To run your handler, ask for the work:
+
+> Greet Ada with the hello server.
+
+After you change the server's code, run `/mcp reconnect hello`.
+
+## How omp presents your tools
+
+| What you define | What omp does with it |
+|---|---|
+| Tool name | Becomes `mcp__<server>_<tool>`, lowercased, with every character outside `a-z`, `0-9`, and `_` turned into `_`. A leading `<server>_` in the tool name is dropped once. Names over 64 characters are cut and given a hash suffix. |
+| Tool description | Shown to the model. The model often sees only the first line until it looks the tool up, so make that line say what the tool does. |
+| Input schema | Used to validate arguments before the call reaches you. |
+| Server instructions | Added to the system prompt, up to 4,000 characters per server. Users can turn them off per server. |
+| Annotations such as `readOnlyHint` | Recorded with the tool. They do not change approvals: every MCP tool is treated as a write. See [Tool approvals](/docs/approvals). |
+
+Two tools whose names normalize to the same string collide, and omp keeps one. Use short, distinct, lowercase names such as `search_issues` and `create_invoice`.
+
+## Write schemas that survive the trip
+
+omp cleans up arguments before it sends them:
+
+- An optional field with an empty string or an empty object is left out. Required fields, `0`, `false`, `null`, and arrays are sent as they are.
+- A `null` on an optional field is dropped unless your schema allows `null` there.
+- omp's own file addresses, such as `local://` paths, are replaced with real filesystem paths.
+
+So validate what arrives, and do not expect placeholder values for fields the model left blank.
+
+Good schemas also help the model call you correctly:
+
+- Describe every property, and use enums and bounds where they apply.
+- Mark a field `required` only when the call cannot work without it.
+- Check permissions in the handler. A schema is not authorization.
+- Keep names stable once people depend on them.
+
+## Return results and errors
+
+Return `content` from every call. Text is the most portable:
+
+```js
+return { content: [{ type: "text", text: "Created invoice INV-1042." }] };
+```
+
+| You return | omp does |
+|---|---|
+| Text content | Passes it to the model. Rendered as Markdown in the transcript. |
+| Image content | Passes the image to the model. |
+| Embedded resource content | Combines it with the text. |
+| `structuredContent` | Keeps it, and adds it to the result as a JSON block unless your text already contains the same JSON. |
+| `isError: true` | Marks the call as failed and shows your text to the model. |
+
+Use `isError: true` for failures the model can act on:
+
+```js
+return { content: [{ type: "text", text: "Customer C-17 does not exist." }], isError: true };
+```
+
+Keep protocol errors for real faults: an unavailable dependency or a bug. Do not put secrets or stack traces in either kind of error.
+
+## Handle long calls
+
+| Situation | What omp does |
+|---|---|
+| A tool call runs long | Waits up to 10 minutes by default. Users can change this per server with `timeout`. |
+| You send progress notifications | Shows them as live updates on the tool call. Each one restarts the deadline, up to one hour in total. |
+| The user presses `Esc` | Sends `notifications/cancelled`. Stop the work. |
+| Other requests, such as listing tools | Time out after 30 seconds. |
+
+Send progress for anything that takes more than a few seconds.
+
+## Support stateless requests
+
+omp speaks MCP revision `2026-07-28` and falls back to the `initialize` handshake of `2025-11-25` and earlier. It detects which one your server speaks and remembers it.
+
+The difference matters to your users:
+
+| Your server | How omp runs it |
+|---|---|
+| Stateless, `2026-07-28` | One process, or one remote endpoint, serves every omp session with matching configuration. It starts on first use and stops when idle. |
+| Needs the `initialize` handshake | One process per omp session, for as long as that session runs. |
+
+A current SDK gives you the stateless revision. Do not keep per-connection state in memory if you can avoid it. A shared server can be stopped when idle and started again for the next call.
+
+omp caches your tool, prompt, and resource lists, so it can show them without starting your server. If the lists change, declare `listChanged` and send the matching `notifications/tools/list_changed`, `notifications/prompts/list_changed`, or `notifications/resources/list_changed`. omp then refreshes without a restart.
+
+## Ask the user for input
+
+A server on the `2026-07-28` revision can ask the user a question in the middle of a tool call, a prompt, or a resource read. omp shows your requested schema as a form. The user can submit it, decline it, or cancel it.
+
+- omp supports form requests only. It does not support URL requests.
+- omp declares the capability only when a person is there to answer. In print mode and other headless runs, it does not. Check the request's capabilities before you ask, and have a fallback.
+- Use plain fields: strings, numbers, booleans, and choices. Give every required field a definition.
+
+omp also answers `roots/list` with the session's project directory.
+
+## Offer prompts and resources
+
+- **Prompts** become slash commands named `/<server>:<prompt>`. Declared arguments are filled from what the user types after the command.
+- **Resources** are listed in `/mcp resources`. When the user turns on `mcp.notifications`, omp subscribes to resource updates and adds them to the conversation.
+
+## Run over HTTP
+
+A local stdio server suits one machine. For a hosted or shared service, serve Streamable HTTP and have users add it with `"type": "http"` and your URL.
+
+- Authenticate every request. For OAuth, answer `401` with a standard `WWW-Authenticate` challenge so omp can find your authorization server. Users sign in with `/mcp reauth <name>`.
+- If a tool needs more permission than the session has, return an error result with `_meta["mcp/www_authenticate"]`. omp reauthorizes and retries the call once.
+- omp sets its own `MCP-Protocol-Version` header. On the `2026-07-28` revision it also sends `Mcp-Method` and `Mcp-Name`.
+- New servers should not use the older HTTP+SSE transport. omp supports it only for existing servers.
+
+## Local server details
+
+- omp starts a stdio server in the project directory unless the user sets `cwd`. Relative paths in your arguments resolve from there.
+- Write one JSON-RPC message per line on stdout. Send logs to stderr.
+- When your process exits or fails to start, omp shows the last part of stderr in the error. Print a clear message there before you exit.
+- On shutdown, omp closes stdin, then sends `SIGTERM`, then `SIGKILL`. Exit when stdin closes.
+- Accept both numeric and string request IDs. omp sends numbers by default.
+
+## Ship it
+
+Give users one command to run:
+
+```text
+/mcp add hello -- npx -y @you/hello-mcp
+```
+
+Or commit the definition to the repository as `.omp/mcp.json`, so everyone on the project gets the server:
+
+```json
+{
+  "mcpServers": {
+    "hello": {
+      "command": "npx",
+      "args": ["-y", "@you/hello-mcp"]
+    }
+  }
+}
+```
+
+To bundle the server with skills and commands, put a `.mcp.json` in a [plugin](/docs/extension-authoring#package-an-extension-as-a-plugin).
+
+## Debug a server
+
+1. Run it without omp. The MCP Inspector lists and calls your tools: `npx @modelcontextprotocol/inspector node ./mcp/hello.mjs`.
+2. Run `/mcp test hello` to check that omp can connect and list tools.
+3. Ask omp to do the work, and read the tool result in the transcript.
+4. Run `/mcp reconnect hello` after each code change, and `/mcp reload` after a config change.
+
+| Symptom | Check |
+|---|---|
+| `ENOENT`, or the command is not found | The `command`, the path in `args`, and `cwd`. |
+| The test hangs or times out | The server must answer the first request. Look at what it prints to stderr. |
+| The server disconnects at once | It crashed on start. The error includes its last stderr output. |
+| The test passes but a real call fails | `/mcp test` does not call tools. Reproduce the call in the Inspector. |
+| A tool is missing | Two names normalize to the same string, or another server definition with the same name wins. Run `/mcp list`. |
+| New tools do not appear | Run `/mcp reconnect <name>`, or send `notifications/tools/list_changed`. |
+| The server returns 401 or 403 | Check the token or run `/mcp reauth <name>`. |
+| Your question never reaches the user | The session has no form UI, or the server is on an older revision. |
+
+## Related
+
+- [MCP servers](/docs/mcp): how users add, authenticate, and manage your server.
+- [Authoring extensions](/docs/extension-authoring): write an in-process tool instead, or package your server in a plugin.
+- [Tool approvals](/docs/approvals): how users control when your tools run.
+- [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28): the protocol your server implements.
