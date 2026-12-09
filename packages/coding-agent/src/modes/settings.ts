@@ -1002,7 +1002,7 @@ export const cfgDisplayStepSummaries = register({
 		group: "Display",
 		label: "Step Summaries",
 		description:
-			"Caption each tool-calling step in plain English above its usage row. One small request per step to the tiny role's model, which may be another provider unless models.offline is on; a local tiny model is tried alone, with no online fallback. It carries your request, clipped tool output, and the model's thinking. At most two requests run at once, and a step that finds both taken gets no caption. Where providers.maxInFlightRequests caps that provider, a caption holds a slot the agent's next request can wait for (up to 15 s)",
+			"Caption each tool-calling step in plain English above its usage row. Read-only steps are captioned locally; each other step sends one small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries your request, clipped tool output, and the model's thinking.",
 		condition: "tokenUsageShown",
 	},
 });

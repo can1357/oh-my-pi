@@ -25,11 +25,10 @@ export interface SideRequestOptions {
 	costGate?: () => CostGateApi | undefined;
 	/** Provider of the session's active model; offline mode (`models.offline`) sends requests only there. */
 	getSessionProvider?: () => string | undefined;
-	/** Provider metadata sent with a request to `provider`. */
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/**
 	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies
-	 * `providers.maxInFlightRequests` and the session's stream hooks, since side requests run beside its stream.
+	 * the session's provider metadata, `providers.maxInFlightRequests` and stream hooks, since side requests
+	 * run beside its stream.
 	 */
 	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
 	/**
@@ -129,7 +128,6 @@ export async function completeSideRequest(
 			maxTokens: request.maxTokens,
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
-			metadata: options.metadataResolver?.(model.provider),
 		};
 		const response = await instrumentedCompleteSimple(
 			model,

@@ -4,6 +4,7 @@
  * redirect, and never an earlier run's prompt carried into a run that has none.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -14,12 +15,23 @@ import { StepSummarizer } from "@oh-my-pi/pi-coding-agent/step-summary/step-summ
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { initTheme } from "../../../src/ui/theme/service";
-import { createInteractiveModeContext, createSessionStub } from "../../helpers/interactive-mode-context";
+import {
+	type ContextOverrides,
+	createInteractiveModeContext,
+	createSessionStub,
+} from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => initTheme());
 
 let requests: (string | undefined)[] = [];
+/** The session's messages, as the agent keeps them: the event helpers below append to it. */
+let transcript: AgentMessage[] = [];
+
+/** A context whose session holds {@link transcript}, which a caption's request is read from. */
+function createContext(overrides: ContextOverrides = {}) {
+	return createInteractiveModeContext({ ...overrides, session: { ...overrides.session, messages: transcript } });
+}
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -29,6 +41,7 @@ beforeEach(async () => {
 	vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 	vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 	requests = [];
+	transcript = [];
 	// Record the request each step is captioned against instead of calling a model.
 	vi.spyOn(StepSummarizer.prototype, "summarize").mockImplementation(async input => {
 		requests.push(input.request);
@@ -72,11 +85,13 @@ let clock = Date.UTC(2026, 0, 1);
 
 function userMessage(text: string, attribution?: "agent"): AgentSessionEvent {
 	const message = { role: "user", content: text, timestamp: ++clock, ...(attribution ? { attribution } : {}) };
+	transcript.push(message as AgentMessage);
 	return { type: "message_end", message } as unknown as AgentSessionEvent;
 }
 
 function syntheticPrompt(text: string): AgentSessionEvent {
 	const message = { role: "developer", content: text, synthetic: true, timestamp: ++clock };
+	transcript.push(message as AgentMessage);
 	return { type: "message_start", message } as unknown as AgentSessionEvent;
 }
 
@@ -115,7 +130,9 @@ async function runStep(
 	];
 	await controller.handleEvent({ type: "message_start", message } as AgentSessionEvent);
 	await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
+	transcript.push(message);
 	await controller.handleEvent({ type: "message_end", message } as AgentSessionEvent);
+	transcript.push(...toolResults);
 	await controller.handleEvent({ type: "turn_end", message, toolResults } as unknown as AgentSessionEvent);
 	// A caption is requested once the step's messages are persisted, a turn after `turn_end`.
 	await nextTurn();
@@ -133,7 +150,7 @@ const readGroupBlocks = (ctx: InteractiveModeContext) =>
 
 describe("EventController step caption request", () => {
 	it("captions against the current run's operator request only", async () => {
-		const controller = new EventController(createInteractiveModeContext());
+		const controller = new EventController(createContext());
 
 		// An agent-attributed redirect does not replace the operator's request.
 		await controller.handleEvent(AGENT_START);
@@ -155,22 +172,30 @@ describe("EventController step caption request", () => {
 		await controller.handleEvent(syntheticPrompt("Execute the approved plan"));
 		await runStep(controller, "d");
 
-		// A transcript reset (focus moved, new session) does not carry the request across.
-		await controller.handleEvent(userMessage("Update the changelog"));
-		controller.resetTranscriptAnchors();
-		await runStep(controller, "e");
+		expect(requests).toEqual(["Fix the flaky parser test", undefined, "Rename the config flag", undefined]);
+	});
 
-		expect(requests).toEqual([
-			"Fix the flaky parser test",
-			undefined,
-			"Rename the config flag",
-			undefined,
-			undefined,
-		]);
+	it("keeps captioning a run's later steps against its request after a focus move", async () => {
+		const ctx = createContext();
+		const controller = new EventController(ctx);
+		await controller.handleEvent(AGENT_START);
+		await controller.handleEvent(userMessage("Fix the flaky parser test"));
+		await runStep(controller, "a");
+
+		// Focus a subagent and return: the transcript is rebuilt and its anchors are dropped.
+		const main = ctx.viewSession;
+		const subagent = createSessionStub(ctx.sessionManager, settings);
+		Object.defineProperty(ctx, "viewSession", { get: () => subagent, configurable: true });
+		controller.resetTranscriptAnchors();
+		Object.defineProperty(ctx, "viewSession", { get: () => main, configurable: true });
+		controller.resetTranscriptAnchors();
+		await runStep(controller, "b");
+
+		expect(requests).toEqual(["Fix the flaky parser test", "Fix the flaky parser test"]);
 	});
 
 	it("requests no caption for a step whose usage folded into a compact read group", async () => {
-		const ctx = createInteractiveModeContext();
+		const ctx = createContext();
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent(userMessage("Read the parser"));
@@ -188,7 +213,7 @@ describe("EventController step caption request", () => {
 	});
 
 	it("requests no caption for a host's step mirrored onto a collab guest", async () => {
-		const ctx = Object.assign(createInteractiveModeContext(), { collabGuest: {} });
+		const ctx = Object.assign(createContext(), { collabGuest: {} });
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent(userMessage("Fix the flaky parser test"));
@@ -201,7 +226,7 @@ describe("EventController step caption request", () => {
 
 	it("requests no caption while display.stepSummaries is off", async () => {
 		cfgDisplayStepSummaries.set(settings, false);
-		const ctx = createInteractiveModeContext();
+		const ctx = createContext();
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent(userMessage("Fix the flaky parser test"));
@@ -214,7 +239,7 @@ describe("EventController step caption request", () => {
 
 	it("requests no caption for a step the user interrupted mid tool batch", async () => {
 		// Esc ends the step with `toolUse` and abort-error results while the run is still aborting.
-		const ctx = createInteractiveModeContext({ session: { isAborting: true } });
+		const ctx = createContext({ session: { isAborting: true } });
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		await controller.handleEvent(userMessage("Fix the flaky parser test"));
@@ -226,7 +251,7 @@ describe("EventController step caption request", () => {
 	});
 
 	it("does not let a failure while landing a caption escape as an unhandled rejection", async () => {
-		const ctx = createInteractiveModeContext();
+		const ctx = createContext();
 		const controller = new EventController(ctx);
 		await controller.handleEvent(AGENT_START);
 		const unhandled = await unhandledRejectionsDuring(async () => {
@@ -251,7 +276,7 @@ describe("EventController step caption request", () => {
 		it("is kept across a focus move, so a caption in flight is not aborted", async () => {
 			const services = recordServices();
 			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
-			const controller = new EventController(createInteractiveModeContext());
+			const controller = new EventController(createContext());
 			await controller.handleEvent(AGENT_START);
 			await runStep(controller, "a");
 
@@ -266,7 +291,7 @@ describe("EventController step caption request", () => {
 		it("is replaced when its session is, and dropped when the main run is reset", async () => {
 			const services = recordServices();
 			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
-			const ctx = createInteractiveModeContext({ session: { sessionId: "first" } });
+			const ctx = createContext({ session: { sessionId: "first" } });
 			const controller = new EventController(ctx);
 			await controller.handleEvent(AGENT_START);
 			await runStep(controller, "a");
@@ -287,7 +312,7 @@ describe("EventController step caption request", () => {
 			const services = recordServices();
 			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
 			const addDisposer = vi.fn<(teardown: () => void) => void>();
-			const ctx = createInteractiveModeContext({ session: { addDisposer } });
+			const ctx = createContext({ session: { addDisposer } });
 			const controller = new EventController(ctx);
 			await controller.handleEvent(AGENT_START);
 			await runStep(controller, "a");
@@ -309,7 +334,7 @@ describe("EventController step caption request", () => {
 
 		/** A step on a persisted branch whose caption request is still open; `land` delivers the caption. */
 		async function openStep() {
-			const ctx = createInteractiveModeContext();
+			const ctx = createContext();
 			const sessionManager = ctx.sessionManager;
 			const promptId = sessionManager.appendMessage(userEntry("Fix the flaky parser test"));
 			const stepId = sessionManager.appendMessage(userEntry("stands in for the step's last entry"));
@@ -426,7 +451,7 @@ describe("EventController step caption request", () => {
 	describe("a step whose messages are still being persisted", () => {
 		it("lands its caption behind the step's tool results, once they are persisted", async () => {
 			const persisted = Promise.withResolvers<void>();
-			const ctx = createInteractiveModeContext({
+			const ctx = createContext({
 				session: { settleInFlightMessagePersistence: () => persisted.promise },
 			});
 			const sessionManager = ctx.sessionManager;
