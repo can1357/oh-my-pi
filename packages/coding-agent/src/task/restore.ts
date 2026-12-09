@@ -43,6 +43,7 @@ import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import { buildWorkPoolOutputSchema } from "./workpool-yield";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -207,7 +208,11 @@ async function startRevival(
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
-				outputSchema: init.outputSchema,
+				// A workpool worker's `session_init` keeps its first batch's keyed schema; the batch
+				// it was cut off in is the one its items name, and its yields are keyed to those.
+				outputSchema: init.workPoolYieldItems
+					? buildWorkPoolOutputSchema(init.workPoolYieldItems)
+					: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
 				signal,
 				eventBus: options.eventBus,

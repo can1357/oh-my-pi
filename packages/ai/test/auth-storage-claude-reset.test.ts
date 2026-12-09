@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import {
 	AuthStorage,
 	type ListResetCreditsOptions,
@@ -404,7 +404,10 @@ describe("Claude saved reset account safety", () => {
 	it("keeps a report fetched after a lost reset response when the spend is reconciled", async () => {
 		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
 		await f.redeem();
-		// This report postdates the lost spend: its exhausted 5h window is real.
+		// This report postdates the lost spend: its exhausted 5h window is real. A real
+		// round trip outlasts the millisecond the claim was stamped in; loopback may not.
+		cleanups.push(() => setSystemTime());
+		setSystemTime(Date.now() + 1);
 		await f.storage.usage.invalidate("anthropic");
 		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
 		f.state.remaining = 1;

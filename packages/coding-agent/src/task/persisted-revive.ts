@@ -40,6 +40,7 @@ import { customSessionStorage, type SessionStorage } from "../session/session-st
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
+	cacheRetentionSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
@@ -420,6 +421,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				}
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
+		...cacheRetentionSettings(init.cacheRetention),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and

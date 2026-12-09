@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Fixed
 
-- Fixed local embeddings spending a full 512-token pass on every input, which made short recall queries over 10x slower and often timed out automatic recall into keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
 
 ## [19.4.8] - 2026-12-07
 

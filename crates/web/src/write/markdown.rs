@@ -19,12 +19,11 @@ use std::{fmt::Write as _, mem, ops::Range};
 
 use url::Url;
 
+use super::math;
 use crate::{
 	dom::{Element, Node},
 	select::Selection,
 };
-
-use super::math;
 
 /// Render the selected nodes as Markdown.
 ///
@@ -599,11 +598,14 @@ impl<'a> Writer<'a> {
 				Node::Tag(el) => el,
 			};
 			// MathJax 2 keeps its inert source script after the visual output.
-			// Only suppress frames whose matching source is still in this selection.
+			// Only suppress frames whose matching source is still in this
+			// selection.
 			if let Some(id) = mathjax_frame(self.nodes, el)
 				&& siblings.clone().find_map(|node| match node {
 					Node::Text(text) if text.chars().all(is_ws) => None,
-					Node::Tag(script) => Some(script.math_script().is_some() && script.attr("id") == Some(id)),
+					Node::Tag(script) => {
+						Some(script.math_script().is_some() && script.attr("id") == Some(id))
+					},
 					_ => Some(false),
 				}) == Some(true)
 			{
@@ -1193,7 +1195,9 @@ impl<'a> Writer<'a> {
 			let Some(language) = self.source_cells(el.children.clone(), &mut rows) else {
 				return false;
 			};
-			lang = language.or_else(|| code_lang(el, true)).or_else(|| self.lang.clone());
+			lang = language
+				.or_else(|| code_lang(el, true))
+				.or_else(|| self.lang.clone());
 			for (index, cell) in rows.iter().enumerate() {
 				if index != 0 {
 					code.push('\n');
@@ -1208,7 +1212,11 @@ impl<'a> Writer<'a> {
 			if !role_is(el, "table") {
 				return false;
 			}
-			let Some(language) = el.attr("data-markdown-slug").map(str::trim).filter(|lang| is_lang(lang)) else {
+			let Some(language) = el
+				.attr("data-markdown-slug")
+				.map(str::trim)
+				.filter(|lang| is_lang(lang))
+			else {
 				return false;
 			};
 			lang = Some(language.to_owned());
@@ -1224,6 +1232,10 @@ impl<'a> Writer<'a> {
 
 	/// An HTML source viewer has one explicitly marked code cell per row and
 	/// only line-number gutters beside it, as in GitHub and Pygments.
+	#[expect(
+		clippy::option_option,
+		reason = "not a source viewer, or one whose language may be unknown"
+	)]
 	fn source_cells(
 		&self,
 		range: Range<usize>,
@@ -1251,23 +1263,34 @@ impl<'a> Writer<'a> {
 				match node {
 					Node::Text(text) if text.chars().all(is_ws) => {},
 					Node::Tag(cell) if cell.name() == "td" && is_gutter(cell) => gutter = true,
-					Node::Tag(cell) if cell.name() == "td" && code.is_none()
-						&& ["blob-code", "code", "rouge-code", "lines"].iter().any(|name| has_class(cell, name)) =>
+					Node::Tag(cell)
+						if cell.name() == "td"
+							&& code.is_none()
+							&& ["blob-code", "code", "rouge-code", "lines"]
+								.iter()
+								.any(|name| has_class(cell, name)) =>
 					{
-						let pre = self.descendants(cell.children.clone()).find_map(|node| match node {
-							Node::Tag(child) if child.name() == "pre" => Some(child),
-							_ => None,
-						});
-						needs_gutter = has_class(cell, "lines") || (has_class(cell, "code") && pre.is_none());
+						let pre = self
+							.descendants(cell.children.clone())
+							.find_map(|node| match node {
+								Node::Tag(child) if child.name() == "pre" => Some(child),
+								_ => None,
+							});
+						needs_gutter =
+							has_class(cell, "lines") || (has_class(cell, "code") && pre.is_none());
 						code = Some(pre.unwrap_or(cell));
-						lang = lang.or_else(|| pre.and_then(|pre| code_lang(pre, true)))
+						lang = lang
+							.or_else(|| pre.and_then(|pre| code_lang(pre, true)))
 							.or_else(|| code_lang(cell, false));
 					},
-					Node::Tag(cell) if cell.name() == "td"
-						&& self.descendants(cell.children.clone()).all(|node| match node {
-							Node::Text(text) => text.chars().all(is_ws),
-							Node::Tag(tag) => tag.name() == "pre",
-						}) => {},
+					Node::Tag(cell)
+						if cell.name() == "td"
+							&& self
+								.descendants(cell.children.clone())
+								.all(|node| match node {
+									Node::Text(text) => text.chars().all(is_ws),
+									Node::Tag(tag) => tag.name() == "pre",
+								}) => {},
 					_ => return None,
 				}
 			}
@@ -1376,7 +1399,8 @@ impl<'a> Writer<'a> {
 		}
 		// HTML ignores one opening newline in a pre. The remaining leading
 		// blank lines, indentation and trailing spaces belong to the source.
-		let body = if matches!(self.nodes.get(el.children.start), Some(Node::Text(text)) if text.starts_with('\n')) {
+		let body = if matches!(self.nodes.get(el.children.start), Some(Node::Text(text)) if text.starts_with('\n'))
+		{
 			code.strip_prefix('\n').unwrap_or(&code)
 		} else {
 			&code
@@ -1475,8 +1499,13 @@ impl<'a> Writer<'a> {
 					}
 				},
 				"img" => {
-					let alt = tag.attr("alt").map(str::trim).filter(|alt| !is_decorative_alt(alt));
-					if self.images && let Some(alt) = alt {
+					let alt = tag
+						.attr("alt")
+						.map(str::trim)
+						.filter(|alt| !is_decorative_alt(alt));
+					if self.images
+						&& let Some(alt) = alt
+					{
 						if let Some(src) = self.image_src(tag) {
 							out.push_str("<img src=\"");
 							push_html(out, &src, false, false);
@@ -1488,10 +1517,12 @@ impl<'a> Writer<'a> {
 						}
 					}
 				},
-				"table" | "thead" | "tbody" | "tfoot" | "caption" | "tr" | "td" | "th"
-				| "p" | "div" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "blockquote"
-				| "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i"
-				| "del" | "s" | "sub" | "sup" | "q" | "code" | "kbd" | "tt" | "samp" | "pre" if !pre_block => {
+				"table" | "thead" | "tbody" | "tfoot" | "caption" | "tr" | "td" | "th" | "p"
+				| "div" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "blockquote" | "h1" | "h2"
+				| "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i" | "del" | "s" | "sub"
+				| "sup" | "q" | "code" | "kbd" | "tt" | "samp" | "pre"
+					if !pre_block =>
+				{
 					let _ = write!(out, "<{name}");
 					if matches!(name, "td" | "th") {
 						for key in ["colspan", "rowspan"] {
@@ -1499,7 +1530,8 @@ impl<'a> Writer<'a> {
 								let _ = write!(out, " {key}=\"{value}\"");
 							}
 						}
-						if let Some(scope @ ("row" | "col" | "rowgroup" | "colgroup")) = tag.attr("scope") {
+						if let Some(scope @ ("row" | "col" | "rowgroup" | "colgroup")) = tag.attr("scope")
+						{
 							let _ = write!(out, " scope=\"{scope}\"");
 						}
 					}
@@ -1767,37 +1799,64 @@ impl<'a> Writer<'a> {
 		shape.rows.retain(|row| !row.is_empty());
 		let rows = &shape.rows;
 		let width = |row: &[&Element]| -> usize {
-			row.iter().map(|cell| cell_span(cell, "colspan").unwrap_or(1)).sum()
+			row.iter()
+				.map(|cell| cell_span(cell, "colspan").unwrap_or(1))
+				.sum()
 		};
 		let columns = rows.iter().map(|row| width(row)).max().unwrap_or(0);
 		let full_width = |row: &[&Element]| {
-			columns > 1 && row.len() == 1 && row[0].name() == "td"
+			columns > 1
+				&& row.len() == 1
+				&& row[0].name() == "td"
 				&& (width(row) == columns
-					|| row[0].attr("colspan").is_some_and(|span| span.trim().ends_with('%')))
+					|| row[0]
+						.attr("colspan")
+						.is_some_and(|span| span.trim().ends_with('%')))
 		};
 		let is_grid = role_is(el, "grid") || role_is(el, "treegrid");
 		let layout = shape.layout
-			|| role_is(el, "presentation") || role_is(el, "none")
-			|| (!shape.header && shape.caption.is_none() && !role_is(el, "table")
-				&& !is_grid && (rows.len() < 2 || (columns < 2 && !shape.complex))
-				&& !rows.iter().flatten().any(|cell| cell_span(cell, "rowspan").is_some_and(|span| span != 1)));
+			|| role_is(el, "presentation")
+			|| role_is(el, "none")
+			|| (!shape.header
+				&& shape.caption.is_none()
+				&& !role_is(el, "table")
+				&& !is_grid
+				&& (rows.len() < 2 || (columns < 2 && !shape.complex))
+				&& !rows
+					.iter()
+					.flatten()
+					.any(|cell| cell_span(cell, "rowspan").is_some_and(|span| span != 1)));
 		if rows.is_empty() || layout {
 			return self.block(el);
 		}
 		let start = rows.iter().position(|row| !full_width(row)).unwrap_or(0);
-		let end = rows.iter().rposition(|row| !full_width(row)).map_or(rows.len(), |index| index + 1);
+		let end = rows
+			.iter()
+			.rposition(|row| !full_width(row))
+			.map_or(rows.len(), |index| index + 1);
 		let body = &rows[start..end];
 		// In interactive grids, a single full-width status cell is an empty
 		// state/template, not a row of data.
 		if is_grid && body.len() == 1 && end < rows.len() {
 			return self.block(el);
 		}
-		let pipe = self.prefix.is_empty() && !shape.complex
-			&& body.first().is_some_and(|row| row.iter().all(|cell| cell.name() == row[0].name()))
-			&& body.iter().all(|row| row.len() == columns
-				&& row.iter().all(|cell| cell_span(cell, "colspan").is_none_or(|span| span == 1)
-					&& cell_span(cell, "rowspan").is_none_or(|span| span == 1)))
-			&& body.iter().skip(1).flatten().all(|cell| cell.name() == "td");
+		let pipe = self.prefix.is_empty()
+			&& !shape.complex
+			&& body
+				.first()
+				.is_some_and(|row| row.iter().all(|cell| cell.name() == row[0].name()))
+			&& body.iter().all(|row| {
+				row.len() == columns
+					&& row.iter().all(|cell| {
+						cell_span(cell, "colspan").is_none_or(|span| span == 1)
+							&& cell_span(cell, "rowspan").is_none_or(|span| span == 1)
+					})
+			})
+			&& body
+				.iter()
+				.skip(1)
+				.flatten()
+				.all(|cell| cell.name() == "td");
 		self.flush();
 		self.gap();
 		if pipe {
@@ -2967,11 +3026,16 @@ fn push_repeated(out: &mut String, ch: char, count: usize) {
 
 fn cell_span(cell: &Element, attr: &str) -> Option<usize> {
 	let span = cell.attr(attr)?.trim().parse::<usize>().ok()?;
-	Some(if attr == "rowspan" { span.min(65534) } else { span.clamp(1, 1000) })
+	Some(if attr == "rowspan" {
+		span.min(65534)
+	} else {
+		span.clamp(1, 1000)
+	})
 }
 
 fn role_is(el: &Element, role: &str) -> bool {
-	el.attr("role").is_some_and(|value| value.trim().eq_ignore_ascii_case(role))
+	el.attr("role")
+		.is_some_and(|value| value.trim().eq_ignore_ascii_case(role))
 }
 
 fn mathjax_frame<'a>(nodes: &'a [Node], el: &'a Element) -> Option<&'a str> {
@@ -2984,10 +3048,12 @@ fn mathjax_frame<'a>(nodes: &'a [Node], el: &'a Element) -> Option<&'a str> {
 		if !has_class(el, "MathJax_Display") {
 			return None;
 		}
-		nodes[el.children.clone()].iter().find_map(|node| match node {
-			Node::Tag(tag) => frame_id(tag),
-			Node::Text(_) => None,
-		})
+		nodes[el.children.clone()]
+			.iter()
+			.find_map(|node| match node {
+				Node::Tag(tag) => frame_id(tag),
+				Node::Text(_) => None,
+			})
 	})
 }
 
@@ -3132,32 +3198,35 @@ mod tests {
 			    thing.</p></td></tr><tr><td>b</td><td>B</td></tr><tr><td><a \
 			    href=\"javascript:x\"><img src=\"/i.png\"></a></td><td></td></tr><tr><td \
 			    colspan=\"100%\"><p>See more.</p></td></tr></table>"),
-			"<table><tr><th colspan=\"2\">Parameters</th></tr><tr><td><p><code>a</code></p></td>\
-			 <td><p>A thing.</p></td></tr><tr><td>b</td><td>B</td></tr><tr><td></td><td></td></tr>\
-			 <tr><td><p>See more.</p></td></tr></table>\n",
+			"<table><tr><th \
+			 colspan=\"2\">Parameters</th></tr><tr><td><p><code>a</code></p></td><td><p>A \
+			 thing.</p></td></tr><tr><td>b</td><td>B</td></tr><tr><td></td><td></td></\
+			 tr><tr><td><p>See more.</p></td></tr></table>\n",
 		);
 	}
 
 	#[test]
 	fn layout_table_flattens_to_blocks() {
 		assert_eq!(
-			md("<table role=\"presentation\"><tr><td><p>One</p><p>Two</p></td><td>Three</td></tr></table>"),
+			md("<table role=\"presentation\"><tr><td><p>One</p><p>Two</p></td><td>Three</td></tr></\
+			    table>"),
 			"One\n\nTwo\n\nThree\n",
 		);
 		assert_eq!(
-			md("<table role=\"table\"><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></\
-			    td></tr></table>"),
-			"<table><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></td></tr></table>\n",
+			md("<table role=\"table\"><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</\
+			    td></tr></table></td></tr></table>"),
+			"<table><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></\
+			 td></tr></table>\n",
 		);
 	}
 
 	#[test]
 	fn single_column_block_rows_keep_their_grouping() {
 		assert_eq!(
-			md("<table><tr><td><p>First entry.</p><p>Details.</p></td></tr>\
-				<tr><td><p>Second entry.</p></td></tr></table>"),
-			"<table><tr><td><p>First entry.</p><p>Details.</p></td></tr>\
-			 <tr><td><p>Second entry.</p></td></tr></table>\n",
+			md("<table><tr><td><p>First entry.</p><p>Details.</p></td></tr><tr><td><p>Second \
+			    entry.</p></td></tr></table>"),
+			"<table><tr><td><p>First entry.</p><p>Details.</p></td></tr><tr><td><p>Second \
+			 entry.</p></td></tr></table>\n",
 		);
 	}
 
@@ -3166,8 +3235,8 @@ mod tests {
 		assert_eq!(
 			md("<table><tr><th>A</th><th>B</th></tr><tr><td \
 			    rowspan=\"2\">x</td><td>1</td></tr><tr><td>22</td></tr></table>"),
-			"<table><tr><th>A</th><th>B</th></tr><tr><td rowspan=\"2\">x</td><td>1</td></tr>\
-			 <tr><td>22</td></tr></table>\n",
+			"<table><tr><th>A</th><th>B</th></tr><tr><td \
+			 rowspan=\"2\">x</td><td>1</td></tr><tr><td>22</td></tr></table>\n",
 		);
 	}
 
@@ -3192,15 +3261,16 @@ mod tests {
 		assert_eq!(
 			md(r#"<p>At \(a_i &lt; b\), pay $5 or $10.</p>
 				<p>\[\frac{a}{b} + c_{t}\]</p><p><code>\(a\)</code> and $$x^2$$.</p>"#),
-			"At $a_i < b$, pay $5 or $10.\n\n$$\n\\frac{a}{b} + c_{t}\n$$\n\n`\\(a\\)` and\
-			 \n\n$$\nx^2\n$$\n\n.\n",
+			"At $a_i < b$, pay $5 or $10.\n\n$$\n\\frac{a}{b} + c_{t}\n$$\n\n`\\(a\\)` \
+			 and\n\n$$\nx^2\n$$\n\n.\n",
 		);
 	}
 
 	#[test]
 	fn generated_math_prefers_equation_source_and_does_not_repeat_the_styling_markup() {
 		assert_eq!(
-			md(r#"<span class="katex"><span class="katex-mathml"><math alttext="description"><semantics><mi>wrong</mi>
+			md(
+				r#"<span class="katex"><span class="katex-mathml"><math alttext="description"><semantics><mi>wrong</mi>
 				<annotation encoding="application/x-tex">x_i &lt; y</annotation></semantics></math></span>
 				<span class="katex-html">duplicate</span></span>
 				<div class="MathJax_Display"><span id="MathJax-Element-1-Frame">duplicate</span></div>
@@ -3208,7 +3278,8 @@ mod tests {
 				<mjx-container><mjx-assistive-mml aria-hidden="true"><math><mfrac><msup><mi>x</mi>
 				<mn>2</mn></msup><mn>3</mn></mfrac></math></mjx-assistive-mml></mjx-container>
 				<span data-latex="\alpha + 1">duplicate</span>
-				<img src="/cgi-bin/mimetex.cgi?x_1%20%2B%202">"#),
+				<img src="/cgi-bin/mimetex.cgi?x_1%20%2B%202">"#
+			),
 			"$x_i < y$\n\n$$\n\\sqrt{x}\n$$\n\n$\\frac{x^{2}}{3}$ $\\alpha + 1$ $x_1 + 2$\n",
 		);
 	}
@@ -3216,7 +3287,8 @@ mod tests {
 	#[test]
 	fn keyboard_shortcuts_remain_keyboard_markup_and_code_spans_do_not_merge() {
 		assert_eq!(
-			md("<p>Press <kbd>Ctrl</kbd> and compare <code>a</code><code>b</code> in <tt>fixed width</tt>.</p>"),
+			md("<p>Press <kbd>Ctrl</kbd> and compare <code>a</code><code>b</code> in <tt>fixed \
+			    width</tt>.</p>"),
 			"Press <kbd>Ctrl</kbd> and compare `a` `b` in <tt>fixed width</tt>.\n",
 		);
 	}
@@ -3224,9 +3296,9 @@ mod tests {
 	#[test]
 	fn an_empty_treegrid_shows_its_status_as_prose() {
 		assert_eq!(
-			md("<table role='treegrid'><thead><tr><th>Name</th><th>Size</th></tr></thead>\
-				<tbody><tr><td colspan='2'><p>No folders yet.</p><p>Create a folder to start.</p>\
-				</td></tr></tbody></table>"),
+			md("<table role='treegrid'><thead><tr><th>Name</th><th>Size</th></tr></\
+			    thead><tbody><tr><td colspan='2'><p>No folders yet.</p><p>Create a folder to \
+			    start.</p></td></tr></tbody></table>"),
 			"Name\n\nSize\n\nNo folders yet.\n\nCreate a folder to start.\n",
 		);
 	}
@@ -3234,7 +3306,8 @@ mod tests {
 	#[test]
 	fn pipe_table_preserves_cell_breaks() {
 		assert_eq!(
-			md("<table><thead><tr><th>Name</th></tr></thead><tbody><tr><td>a<br>b</td></tr></tbody></table>"),
+			md("<table><thead><tr><th>Name</th></tr></thead><tbody><tr><td>a<br>b</td></tr></\
+			    tbody></table>"),
 			"| Name |\n| --- |\n| a<br>b |\n",
 		);
 	}
@@ -3242,10 +3315,11 @@ mod tests {
 	#[test]
 	fn html_source_viewer_keeps_indentation_and_ignores_gutters() {
 		assert_eq!(
-			md("<table class='language-rust'><tbody><tr><td class='blob-num'>1</td><td class='blob-code'>\
-			    <span>let a</span> = &quot;*&lt;&gt;&quot;;  </td></tr><tr><td class='blob-num'>2</td>\
-			    <td class='blob-code'></td></tr><tr><td class='blob-num'>3</td><td class='blob-code'>\
-			    \x20  call(a);</td></tr></tbody></table>"),
+			md("<table class='language-rust'><tbody><tr><td class='blob-num'>1</td><td \
+			    class='blob-code'><span>let a</span> = &quot;*&lt;&gt;&quot;;  </td></tr><tr><td \
+			    class='blob-num'>2</td><td class='blob-code'></td></tr><tr><td \
+			    class='blob-num'>3</td><td class='blob-code'>\x20  \
+			    call(a);</td></tr></tbody></table>"),
 			"```rust\nlet a = \"*<>\";  \n\n   call(a);\n```\n",
 		);
 	}
@@ -3253,9 +3327,9 @@ mod tests {
 	#[test]
 	fn cgit_source_viewer_ignores_line_numbers_and_the_spacer_cell() {
 		assert_eq!(
-			md("<table class='blob'><tr><td class='linenumbers'><pre>1\\n2</pre></td>\
-			    <td><pre> </pre></td><td class='lines'><pre class='language-rust'>let a = 1;\n\
-			    \x20  use_a(a);</pre></td></tr></table>"),
+			md("<table class='blob'><tr><td class='linenumbers'><pre>1\\n2</pre></td><td><pre> \
+			    </pre></td><td class='lines'><pre class='language-rust'>let a = 1;\n\x20  \
+			    use_a(a);</pre></td></tr></table>"),
 			"```rust\nlet a = 1;\n   use_a(a);\n```\n",
 		);
 	}
@@ -3263,11 +3337,11 @@ mod tests {
 	#[test]
 	fn complex_tables_escape_markup_and_omit_event_handlers() {
 		assert_eq!(
-			md("<table><tr><th colspan='2' onclick='x()'>Columns</th></tr><tr>\
-			    <td><a href='javascript:x()' title='ignore'>&lt;/td&gt;</a><br>next</td>\
-			    <td rowspan='0'>\\(x\\) costs $5.</td></tr></table>"),
-			"<table><tr><th colspan=\"2\">Columns</th></tr><tr><td>&lt;/td&gt;<br>next</td>\
-			 <td rowspan=\"0\">$x$ costs $5.</td></tr></table>\n",
+			md("<table><tr><th colspan='2' onclick='x()'>Columns</th></tr><tr><td><a \
+			    href='javascript:x()' title='ignore'>&lt;/td&gt;</a><br>next</td><td \
+			    rowspan='0'>\\(x\\) costs $5.</td></tr></table>"),
+			"<table><tr><th colspan=\"2\">Columns</th></tr><tr><td>&lt;/td&gt;<br>next</td><td \
+			 rowspan=\"0\">$x$ costs $5.</td></tr></table>\n",
 		);
 	}
 
@@ -3566,22 +3640,25 @@ mod tests {
 			    thead><tr><td><svg></svg></td><td colspan=\"2\"><a \
 			    href=\"/up\">../</a></td></tr><tr><td><svg></svg></td><td>a.svg</td><td>7 \
 			    kB</td></tr></table>"),
-			"<table><thead><tr><th></th><th>Filename</th><th>Size</th></tr></thead><tr><td></td>\
-			 <td colspan=\"2\"><a href=\"/up\">../</a></td></tr><tr><td></td><td>a.svg</td>\
-			 <td>7 kB</td></tr></table>\n",
+			"<table><thead><tr><th></th><th>Filename</th><th>Size</th></tr></thead><tr><td></td><td \
+			 colspan=\"2\"><a href=\"/up\">../</a></td></tr><tr><td></td><td>a.svg</td><td>7 \
+			 kB</td></tr></table>\n",
 		);
 	}
 
 	#[test]
 	fn property_tables_keep_block_content_with_its_cell() {
 		assert_eq!(
-			md("<table class=\"properties\"><tr><th colspan=\"2\">Parameters</th></tr><tr><td><code>\
-			    c2coff</code></td><td><p><code>string</code></p><p>Enables search.</p></td></\
-			    tr><tr><td><code>cx</code></td><td><p><code>string</code></p><p>The ID.</p></td></\
-			    tr></table>"),
-			"<table><tr><th colspan=\"2\">Parameters</th></tr><tr><td><code>c2coff</code></td>\
-			 <td><p><code>string</code></p><p>Enables search.</p></td></tr><tr><td><code>cx</code>\
-			 </td><td><p><code>string</code></p><p>The ID.</p></td></tr></table>\n",
+			md("<table class=\"properties\"><tr><th \
+			    colspan=\"2\">Parameters</th></tr><tr><td><code>c2coff</code></\
+			    td><td><p><code>string</code></p><p>Enables \
+			    search.</p></td></tr><tr><td><code>cx</code></td><td><p><code>string</code></\
+			    p><p>The ID.</p></td></tr></table>"),
+			"<table><tr><th \
+			 colspan=\"2\">Parameters</th></tr><tr><td><code>c2coff</code></td><td><p><code>string</\
+			 code></p><p>Enables \
+			 search.</p></td></tr><tr><td><code>cx</code></td><td><p><code>string</code></p><p>The \
+			 ID.</p></td></tr></table>\n",
 		);
 	}
 

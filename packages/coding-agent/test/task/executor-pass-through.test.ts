@@ -31,7 +31,12 @@ import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersCacheRetention,
+	cfgTierAnthropic,
+	cfgTierGoogle,
+	cfgTierOpenai,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
@@ -346,6 +351,28 @@ describe("runSubprocess per-agent compaction threshold overrides", () => {
 		const grandchildCompaction = cfgCompaction.get(grandchildSettings);
 		expect(resolveThresholdTokens(200_000, grandchildCompaction)).toBe(40_000);
 		expect(shouldCompact(50_000, 200_000, grandchildCompaction)).toBe(true);
+	});
+});
+
+describe("runSubprocess per-agent cache retention overrides", () => {
+	it("applies the override to the named child only, not to agents that child spawns", async () => {
+		const spy = mockCreateAgentSession(yieldingSession().session);
+
+		await runSubprocess(
+			executorOptions({
+				settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+				cacheRetentionOverride: "short",
+			}),
+		);
+		const childSettings = spy.mock.calls[0]?.[0]?.settings;
+		if (!childSettings) throw new Error("Expected child settings");
+		expect(cfgProvidersCacheRetention.get(childSettings)).toBe("short");
+
+		// A grandchild without its own entry is spawned from the child's settings.
+		await runSubprocess(executorOptions({ settings: childSettings }));
+		const grandchildSettings = spy.mock.calls[1]?.[0]?.settings;
+		if (!grandchildSettings) throw new Error("Expected grandchild settings");
+		expect(cfgProvidersCacheRetention.get(grandchildSettings)).toBe("long");
 	});
 });
 
