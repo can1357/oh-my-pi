@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
@@ -64,7 +65,7 @@ function fakeSpotlight(options: {
 	onSource?: (source: string) => void;
 }): typeof fetch {
 	return (async (_url: string | URL | Request, init?: RequestInit) => {
-		const body = JSON.parse(String(init?.body)) as {
+		const body = JSON.parse(requestBodyText(init)!) as {
 			items: string[];
 			questions: Record<string, unknown>;
 			source: string;
@@ -285,7 +286,7 @@ describe("spotlight shaping hooks", () => {
 	it("sends the intent-grounded probe when the call has an intent and falls back to SHAPE_PROBE when empty", async () => {
 		const probes: string[] = [];
 		const client = spotlightClient((async (_url: string | URL | Request, init?: RequestInit) => {
-			const body = JSON.parse(String(init?.body)) as {
+			const body = JSON.parse(requestBodyText(init)!) as {
 				items: string[];
 				questions: Record<string, { probe: string }>;
 			};
@@ -350,6 +351,52 @@ describe("spotlight shaping hooks", () => {
 		expect((await score()).scores).toEqual([0.5]);
 		expect((await score()).scores).toBeNull();
 		expect(missing).toBe(2);
+	});
+});
+
+describe("Spotlight request transport", () => {
+	it.each([
+		{ name: "plain", item: "🔭", encoding: null },
+		{ name: "zstd", item: "🔭\t星\n".repeat(130_000), encoding: "zstd" },
+	])("round-trips $name Unicode JSON with the original bearer", async ({ item, encoding }) => {
+		const client = spotlightClient(
+			asGlobalFetch((_url, init) => {
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe("Bearer test-token");
+				expect(headers.get("content-type")).toBe("application/json");
+				expect(headers.get("content-encoding")).toBe(encoding);
+				expect(JSON.parse(requestBodyText(init)!)).toMatchObject({
+					items: [item],
+					questions: { q: { probe: "?" } },
+				});
+				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
+			}),
+		);
+		expect((await client.rank({ state: {}, source: "read", items: [item], questions: { q: "?" } })).scores).toEqual({
+			q: [1],
+		});
+	});
+
+	it("does not upload a large request after caller cancellation", async () => {
+		const sent = vi.fn(() => new Response(null, { status: 500 }));
+		const client = spotlightClient(asGlobalFetch(sent));
+		const controller = new AbortController();
+		const result = client.rank(
+			{ state: {}, source: "read", items: ["x".repeat(1_300_000)], questions: { q: "?" } },
+			controller.signal,
+		);
+		controller.abort();
+		await expect(result).rejects.toMatchObject({ status: 0, code: "transport" });
+		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it("rejects compressible JSON above the UTF-8 byte limit before sending", async () => {
+		const sent = vi.fn(() => new Response(null, { status: 500 }));
+		const client = spotlightClient(asGlobalFetch(sent));
+		await expect(
+			client.rank({ state: {}, source: "read", items: ["🔭".repeat(8 * 1024 * 1024)], questions: { q: "?" } }),
+		).rejects.toMatchObject({ status: 413, code: "payload_too_large" });
+		expect(sent).not.toHaveBeenCalled();
 	});
 });
 

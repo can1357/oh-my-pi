@@ -8,14 +8,12 @@
  * use Cloud's error envelope, `{ error: <code>, message }`, which the Spotlight client already reads.
  */
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
 import { json, mirrorRequestAbort } from "../http";
 
-/** Largest accepted body, as on the other JSON routes. */
-const MAX_SPOTLIGHT_BODY_BYTES = 8 * 1024 * 1024;
 /** Longest wait for Cloud: the Spotlight client's cold-start (warm-up) budget. */
 const UPSTREAM_TIMEOUT_MS = 120_000;
 /** Cloud's headers the Spotlight client reads: its cost and request id, and every backoff hint it honours. */
@@ -49,7 +47,11 @@ export async function handleSpotlight(
 		return spotlightError(403, "forbidden", `Client ${client.name} may not use Spotlight`);
 	}
 
-	const tooLarge = new Error("Request payload exceeds the 8 MiB limit");
+	const encoding = req.headers.get("content-encoding");
+	if (encoding !== null && !/^(?:identity|gzip|zstd)$/i.test(encoding)) {
+		return spotlightError(415, "unsupported_content_encoding", "Spotlight accepts identity, gzip or zstd");
+	}
+	const tooLarge = new Error("Request payload exceeds the 32 MiB limit");
 	let body: Uint8Array;
 	try {
 		body = await readBoundedRequestBody(req, MAX_SPOTLIGHT_BODY_BYTES, () => tooLarge);
@@ -84,6 +86,7 @@ export async function handleSpotlight(
 			headers: {
 				authorization: `Bearer ${apiKey.apiKey}`,
 				"content-type": "application/json",
+				...(encoding !== null && { "content-encoding": encoding }),
 				"user-agent": USER_AGENT,
 			},
 			body,

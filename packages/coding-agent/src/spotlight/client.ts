@@ -2,7 +2,7 @@ import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
 
@@ -12,6 +12,8 @@ const WARM_TIMEOUT_MS = 120_000;
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
 /** Pause after a 429 or 503 that names no usable `Retry-After`. */
 const BUSY_BACKOFF_MS = 60_000;
+/** Keep short ranking and warm-up requests as ordinary JSON. */
+const ZSTD_THRESHOLD_BYTES = 16 * 1024;
 
 /** An answer that stands until `until`: requests in between fail with it instead of being sent. */
 interface Pause {
@@ -101,7 +103,7 @@ export interface SpotlightReply {
 export class SpotlightError extends Error {
 	constructor(
 		message: string,
-		/** HTTP status, or 0 when the request never got an answer. */
+		/** HTTP status (including a locally enforced 413), or 0 for non-HTTP errors. */
 		readonly status: number,
 		/** The error code the service sent, if any. */
 		readonly code: string | null,
@@ -233,7 +235,7 @@ export class SpotlightClient {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
 		const questions: Record<string, { probe: string }> = {};
 		for (const id in request.questions) questions[id] = { probe: request.questions[id] };
-		const body = JSON.stringify({
+		const json = JSON.stringify({
 			model: this.model,
 			state: request.state,
 			source: request.source,
@@ -241,19 +243,32 @@ export class SpotlightClient {
 			questions,
 			thinking: request.thinking ?? "low",
 		});
+		const size = Buffer.byteLength(json);
+		if (size > MAX_SPOTLIGHT_BODY_BYTES) {
+			throw new SpotlightError("spotlight: JSON exceeds the 32 MiB limit", 413, "payload_too_large");
+		}
 		const deadline = AbortSignal.timeout(timeoutMs);
 		const started = performance.now();
+		const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let response: Response;
 		try {
+			requestSignal.throwIfAborted();
+			let body: string | Uint8Array = json;
+			if (size >= ZSTD_THRESHOLD_BYTES) {
+				const compressed = await Bun.zstdCompress(json, { level: 1 });
+				requestSignal.throwIfAborted();
+				if (compressed.byteLength < size) body = compressed;
+			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
 				headers: {
 					authorization: `Bearer ${token}`,
 					"content-type": "application/json",
+					...(typeof body !== "string" && { "content-encoding": "zstd" }),
 					"user-agent": USER_AGENT,
 				},
 				body,
-				signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+				signal: requestSignal,
 			});
 		} catch (error) {
 			const timedOut = deadline.aborted && !signal?.aborted;
