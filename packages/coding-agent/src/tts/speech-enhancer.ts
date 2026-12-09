@@ -19,8 +19,7 @@ import { type AssistantMessage, completeSimple, retryTransientCompletion } from 
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { roleCandidatePool } from "../config/model-roles";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
+import { resolveSideRequestTinyModel } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import speechRewritePrompt from "../prompts/system/speech-rewrite.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
@@ -76,18 +75,8 @@ export class SpeechEnhancer {
 	async rewrite(block: string, signal?: AbortSignal): Promise<string | null> {
 		try {
 			const { settings, registry, sessionId } = this.#deps;
-			// `@tiny` expands a configured `modelRoles.tiny` and otherwise falls
-			// through tiny's alias to the smol priority chain — unlike bare role
-			// lookup, this resolves even with no roles configured.
-			const pool = roleCandidatePool("tiny", settings, registry);
-			const eligible = cfgOffline.get(settings)
-				? pool.filter(candidate => candidate.provider === this.#deps.getSessionProvider?.())
-				: pool;
-			const model = resolveModelRoleValue("@tiny", eligible, {
-				settings,
-				matchPreferences: getModelMatchPreferences(settings),
-			}).model;
-			if (!model || (cfgOffline.get(settings) && model.provider !== this.#deps.getSessionProvider?.())) return null;
+			const model = resolveSideRequestTinyModel(settings, registry, this.#deps.getSessionProvider?.());
+			if (!model) return null;
 			const apiKey = await registry.getApiKey(model, sessionId);
 			if (!apiKey) return null;
 			// Resolve metadata after getApiKey so the session-sticky credential is recorded first.

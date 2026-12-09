@@ -212,7 +212,7 @@ describe("EventController step caption request", () => {
 				await promise;
 				await Promise.resolve();
 			};
-			return { sessionManager, promptId, stepId, row: row!, captions, land, reportUsage: () => reportUsage };
+			return { ctx, sessionManager, promptId, stepId, row: row!, captions, land, reportUsage: () => reportUsage };
 		}
 
 		it("lands on the row and in the session while the step is still on the selected branch", async () => {
@@ -237,6 +237,17 @@ describe("EventController step caption request", () => {
 			expect(captions()).toHaveLength(0);
 			// The rewound leaf is untouched, so the re-submitted prompt parents on it.
 			expect(sessionManager.getLeafId()).toBe(promptId);
+		});
+
+		it("is persisted without a display replay once its row has gone to scrollback", async () => {
+			const { ctx, captions, land } = await openStep();
+			vi.spyOn(ctx.shell.transcript, "retired").mockReturnValue(true);
+			const redraw = vi.spyOn(ctx.shell.transcript, "redraw");
+
+			await land();
+
+			expect(redraw).not.toHaveBeenCalled();
+			expect(captions()).toHaveLength(1);
 		});
 
 		it("journals the request's usage under the step without moving a rewound leaf", async () => {

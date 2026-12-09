@@ -399,4 +399,30 @@ describe("StepSummarizer requests", () => {
 		expect(record).toHaveBeenCalledWith(0.002);
 		expect(onUsage).toHaveBeenCalledWith(reply);
 	});
+
+	it("uses the session's credentials and stream preparation, routing under its own id", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+			role: "assistant",
+			content: [{ type: "text", text: "Ran the build checks" }],
+			stopReason: "stop",
+			usage: { cost: { total: 0 } },
+		} as never);
+		const getApiKey = vi.spyOn(registry, "getApiKey");
+		const resolver = vi.spyOn(registry, "resolver");
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			prepareStreamOptions: options => ({ ...options, maxInFlightRequests: { deepseek: 1 } }),
+		});
+
+		expect(await service.summarize(step)).toBe("Ran the build checks");
+
+		// The session's sticky or pinned account, not one hashed from a derived id.
+		expect(getApiKey.mock.calls[0]?.[1]).toBe("s");
+		expect(resolver.mock.calls[0]?.[1]).toBe("s");
+		const options = complete.mock.calls[0]?.[2];
+		expect(options?.maxInFlightRequests).toEqual({ deepseek: 1 });
+		expect(options?.sessionId).toBe("s-step-summary");
+	});
 });
