@@ -23,7 +23,7 @@ If Tern installed omp for you, Tern also keeps it updated. `omp update` and the 
 
 | Area | In Tern |
 | --- | --- |
-| Subagents and background jobs | Live cards in a tray, with progress and controls |
+| Subagents | Live cards in a tray, with progress and controls |
 | Plan review | Edit the plan in place and attach comments to selected text |
 | Voice | A microphone button in the composer, and a call panel for `/live` |
 | Browser | Tabs omp opens float over its pane as picture-in-picture |
@@ -35,7 +35,9 @@ If Tern installed omp for you, Tern also keeps it updated. `omp update` and the 
 
 ## Watch agents and jobs
 
-When omp starts a [subagent](/docs/subagents) or a background command, a card appears in the tray. Each card shows what the agent or job is doing, its progress, and its status. Cards are sorted by urgency, and a failed card shows why it failed.
+When omp starts a [subagent](/docs/subagents), a card appears in the tray. Each card shows what the agent is doing, its progress, and its status. Cards are sorted by urgency, and a failed card shows why it failed.
+
+A background command is not a card. As in any terminal, it shows as one line under the working row with its latest output and how long it has run. Click the line to open the command in the jobs sheet, where you can also cancel it.
 
 Click a card to open that agent's chat. A card and its menu offer these actions:
 
@@ -45,8 +47,6 @@ Click a card to open that agent's chat. A card and its menu offer these actions:
 | **Stop turn** | Stop the agent's current turn |
 | **Kill** | End the agent |
 | **Retry** | Run a failed agent again |
-| **Cancel** | Stop a running background command |
-| **Re-run** | Run a failed background command again |
 
 A finished background agent leaves a receipt in the conversation with its time, cost, and lines changed. A finished background command leaves a receipt with **Show** and **Re-run**.
 

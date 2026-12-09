@@ -236,6 +236,7 @@ export class SessionFocusController {
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
 		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
+		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
