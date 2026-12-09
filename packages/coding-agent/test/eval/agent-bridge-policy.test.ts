@@ -412,6 +412,7 @@ describe("runEvalAgent", () => {
 				keepAlive: options.keepAlive !== false,
 				isolated: options.worktree !== undefined,
 				agentIdleTtlMs: 0,
+				maxIdleAgents: 0,
 				reviveSession: null,
 			});
 			return singleResult(options);

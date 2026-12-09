@@ -780,6 +780,12 @@ export class HtmlFormModel {
 		return true;
 	}
 
+	/** Type `text` at the caret of the open box as it is, without {@link paste}'s attachment-path detection. */
+	insertText(text: string): void {
+		const box = this.#activeBox();
+		if (box) this.#pasteInto(box, text);
+	}
+
 	/**
 	 * Insert an image atom at the caret of the open box (see
 	 * {@link HtmlFormCallbacks.onPasteImage}); false when the box takes no images.

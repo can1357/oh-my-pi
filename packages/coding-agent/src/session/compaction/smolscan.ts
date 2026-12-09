@@ -30,7 +30,6 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import smolscanMarkPrompt from "../../prompts/session/smolscan-mark.md" with { type: "text" };
-import type { CompactionDriver } from "./types";
 
 /** Default target token budget for `@smol` marked transcript assembly. */
 export const DEFAULT_SMOLSCAN_TARGET_TOKENS = 40_000;
@@ -48,13 +47,6 @@ const KEY_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
 const KEY_LENGTH = 6;
 const LIVE_TURN_PROMPT_CHARS = 6_000;
 const MAX_LISTED_FILES = 80;
-
-/** Unified {@link CompactionDriver} descriptor for `@smol` line-protocol compaction (`smolscan`). */
-export const smolscanCompactionDriver: CompactionDriver = {
-	method: "smolscan",
-	requiresWarmPrefix: false,
-	canRun: () => true,
-};
 
 /** A cell `@smol` kept; with `note`, the note replaces the cell's verbatim content. */
 export interface SmolscanMark {

@@ -681,6 +681,11 @@ export class ModelRegistry {
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
 	#lastDiscoveryRetryAt = Number.NEGATIVE_INFINITY;
+	/** Account-coverage discovery passes in flight, by provider; see {@link #checkDiscoveryAccountCoverage}. */
+	readonly #accountCoveragePasses = new Map<string, Promise<void>>();
+	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
+	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
+	#accountCoverageCheckQueued = false;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -986,7 +991,12 @@ export class ModelRegistry {
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) {
+			this.authStorage.keys.setResolver(resolveConfigValue);
+			// Logins join the pool after discovery ran: a new `/login`, or the logins an
+			// extension's credential source lends, which list seconds after startup discovery.
+			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (!hasRuntimeProviderRules()) {
@@ -3203,7 +3213,82 @@ export class ModelRegistry {
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
+			// A pass may land a roster that misses accounts the pool already holds.
+			this.#queueAccountCoverageCheck();
 		}
+	}
+
+	#queueAccountCoverageCheck(): void {
+		if (this.#accountCoverageCheckQueued) return;
+		this.#accountCoverageCheckQueued = true;
+		queueMicrotask(() => {
+			this.#accountCoverageCheckQueued = false;
+			this.#checkDiscoveryAccountCoverage();
+		});
+	}
+
+	/**
+	 * Re-discover each account-scoped provider (Codex, Kiro) whose OAuth pool
+	 * holds accounts its landed roster does not tag. Their discovery lists every
+	 * account's own catalog into `Model.accountAccess`, and credential selection
+	 * prefers the tagged accounts for a model and judges service tiers
+	 * (Ultrafast) by their tags, so an untagged account only serves once every
+	 * tagged one is blocked. Each account is fetched once per process: one that
+	 * discovery still does not tag afterwards (denied, listing nothing) stays
+	 * untagged until the next regular refresh.
+	 */
+	#checkDiscoveryAccountCoverage(): void {
+		const accountsByProvider = new Map<string, Set<string>>();
+		for (const { provider, credential } of this.authStorage.credentials.list()) {
+			const key = credential.type === "oauth" ? oauthAccountKey(credential) : undefined;
+			if (key === undefined) continue;
+			const accounts = accountsByProvider.get(provider);
+			if (accounts) accounts.add(key);
+			else accountsByProvider.set(provider, new Set([key]));
+		}
+		for (const [provider, accounts] of accountsByProvider) {
+			if (this.#accountCoveragePasses.has(provider)) continue;
+			// Only a landed discovery tags this machine's accounts; bundled rows carry none of them.
+			const source = this.#providerDiscoveryStates.get(provider)?.source;
+			if (source !== "provider" && source !== "cache") continue;
+			const undiscoverable = this.#undiscoverableAccounts.get(provider);
+			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
+			if (missing.length === 0) continue;
+			const pass = (async () => {
+				// A refresh still fetching without these accounts would land after this pass and untag them again.
+				await this.awaitBackgroundRefresh();
+				if (this.#untaggedAccounts(provider, missing).length === 0) return;
+				await this.refreshDiscoverableProviders([provider], "online");
+			})()
+				.catch(error => {
+					logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
+				})
+				.finally(() => {
+					const untagged = this.#untaggedAccounts(provider, missing);
+					if (untagged.length > 0) {
+						const skipped = this.#undiscoverableAccounts.get(provider) ?? new Set<string>();
+						for (const key of untagged) skipped.add(key);
+						this.#undiscoverableAccounts.set(provider, skipped);
+					}
+					this.#accountCoveragePasses.delete(provider);
+					// Accounts pooled while this pass ran were skipped above.
+					this.#queueAccountCoverageCheck();
+				});
+			this.#accountCoveragePasses.set(provider, pass);
+		}
+	}
+
+	/**
+	 * The `accounts` no model of `provider` tags in `accountAccess`; none when no
+	 * model carries tags, as discovery for that provider is not account-scoped.
+	 */
+	#untaggedAccounts(provider: string, accounts: Iterable<string>): string[] {
+		const tagged = new Set<string>();
+		for (const model of this.getProviderModels(provider)) {
+			for (const key in model.accountAccess) tagged.add(key);
+		}
+		if (tagged.size === 0) return [];
+		return Array.from(accounts).filter(key => !tagged.has(key));
 	}
 
 	async #runRuntimeDiscoveries(

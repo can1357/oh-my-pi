@@ -4,14 +4,14 @@
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
-import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
-import { SpotlightClient, SpotlightError } from "../spotlight/client";
+import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
+import { SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scorableLines } from "../spotlight/shape/run";
-import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
+import { cfgSpotlightThinking } from "../spotlight/settings";
 import { encodeHeat, heatRanks } from "../tools/details/spotlight";
 import { decodeText, lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -171,7 +171,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
-	if (cfgNoSpotlight.get(settings) || cfgOffline.get(settings)) {
+	if (!spotlightAllowed(settings)) {
 		console.error(chalk.red("Error: Spotlight calls are disabled by settings (models.noSpotlight / models.offline)"));
 		process.exit(1);
 	}
@@ -189,11 +189,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const source = splitLines(read.text);
 	const query = cmd.query?.trim() ?? "";
 	const thinking = cfgSpotlightThinking.get(settings);
-	const client = new SpotlightClient({
-		url: cfgSpotlightUrl.get(settings),
-		model: cfgSpotlightModel.get(settings),
-		timeoutMs: RANK_TIMEOUT_MS,
-	});
+	const client = createSpotlightClient(settings, { timeoutMs: RANK_TIMEOUT_MS });
 	try {
 		const { items, align } = scorableLines(source);
 		const started = performance.now();

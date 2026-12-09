@@ -29,14 +29,6 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
-import type { CompactionDriver } from "./types";
-
-/** Unified {@link CompactionDriver} descriptor for oneshot handoff compaction (`handoff`). */
-export const handoffCompactionDriver: CompactionDriver = {
-	method: "handoff",
-	requiresWarmPrefix: true,
-	canRun: ({ reason }) => reason !== "overflow",
-};
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");

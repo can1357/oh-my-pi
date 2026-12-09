@@ -704,6 +704,44 @@ describe("AsyncJobManager", () => {
 		expect(await manager.drainDeliveries({ timeoutMs: 200 })).toBe(true);
 	});
 
+	test("tells delivery-settle listeners only once the attempt has left the pending deliveries", async () => {
+		const sinkReleased = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", () => sinkReleased.promise);
+		/** What the owner still had pending each time it was told a delivery settled. */
+		const pendingAtNotice: string[][] = [];
+		manager.onDeliverySettled(() => {
+			pendingAtNotice.push(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds);
+		});
+
+		const jobId = manager.register("bash", "build", async () => "built", { ownerId: "Main" });
+		await manager.waitForAll();
+		expect(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds).toEqual([jobId]);
+		expect(pendingAtNotice).toEqual([]);
+
+		sinkReleased.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 200, filter: { ownerId: "Main" } })).toBe(true);
+		expect(pendingAtNotice).toEqual([[]]);
+		await manager.dispose();
+	});
+
+	test("counts an in-flight /tan delivery as pending but not as holding its owner's run", async () => {
+		const sinkReleased = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", () => sinkReleased.promise);
+		const options = { ownerId: "Main", agentId: "Tan-1", request: "sketch the design" };
+		const tanId = manager.register("task", "/tan sketch the design", async () => "Design: A", options);
+		const buildId = manager.register("bash", "build", async () => "built", { ownerId: "Main" });
+		await manager.waitForAll();
+
+		expect(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds).toEqual([tanId, buildId]);
+		expect(manager.getDeliveryState({ ownerId: "Main" }, true).pendingJobIds).toEqual([buildId]);
+
+		sinkReleased.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 200 })).toBe(true);
+		await manager.dispose();
+	});
+
 	test("scoped delivery drain returns once matching owner deliveries finish", async () => {
 		const mainStarted = Promise.withResolvers<void>();
 		const mainReleased = Promise.withResolvers<void>();

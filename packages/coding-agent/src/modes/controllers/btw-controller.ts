@@ -732,9 +732,10 @@ export class BtwController {
 			node: handle.node,
 			attachImage: image => {
 				const marker = panel.attachImage(image);
-				if (marker) panel.paste(marker);
+				if (marker) panel.insertText(marker);
 			},
 			setText: text => panel.setDraft({ text, cursor: text.length }),
+			insertText: text => panel.insertText(text),
 		};
 		return panel;
 	}

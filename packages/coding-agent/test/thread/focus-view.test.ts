@@ -154,7 +154,7 @@ function focusHarness(): FocusHarness {
 			},
 			refresh() {},
 		},
-		hud: { status: { background: { inView: { set() {} } } } },
+		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
 		clearWorking: () => false,
 		clearTransientSessionUi() {},
 		renderInitialMessages: async () => {

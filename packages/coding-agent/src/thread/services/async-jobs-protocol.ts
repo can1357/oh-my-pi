@@ -164,6 +164,7 @@ export type AsyncJobManagerProtocol = {
 	setResultTail: RpcMethod<[id: string, generation: number, tail: JobResultTail | undefined], void>;
 	setEndTime: RpcMethod<[id: string, generation: number, time: number | undefined], void>;
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
+	onDeliverySettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
