@@ -310,13 +310,13 @@ async function syncAllSessionsLocked(
 	// Explicit paths (a live watcher's changed files) get the same exclusions as a
 	// full walk: a transcript copied under `local/` or `node_modules/` must not
 	// count in live ingest while a fresh full scan ignores it.
-	const explicit = opts?.files
-		? (() => {
-				const root = getSessionsDir();
-				return opts.files.filter(file => !isExcludedTranscriptPath(path.relative(root, file)));
-			})()
-		: undefined;
-	const files = explicit ?? (await orderForIngest(await listAllSessionFiles()));
+	let files: string[];
+	if (opts?.files) {
+		const sessionsDir = getSessionsDir();
+		files = opts.files.filter(file => !isExcludedTranscriptPath(path.relative(sessionsDir, file)));
+	} else {
+		files = await orderForIngest(await listAllSessionFiles());
+	}
 	let totalProcessed = 0;
 	let totalChanges = 0;
 	let filesProcessed = 0;
