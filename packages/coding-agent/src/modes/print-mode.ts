@@ -8,16 +8,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import {
-	$flag,
-	errorMessage,
-	isRecord,
-	logger,
-	postmortem,
-	prompt,
-	sanitizeText,
-	stringifyJsonLine,
-} from "@oh-my-pi/pi-utils";
+import { $flag, errorMessage, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -32,13 +23,18 @@ import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
-import printYieldReminderTemplate from "../prompts/system/print-yield-reminder.md" with { type: "text" };
-import { asyncResultHoldsRun, isAsyncResultInjection } from "../session/async-job-delivery";
 import { finalizeSubprocessOutput } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
+import {
+	dispatchPrompt,
+	endsRunOnYield,
+	isIncrementalYield,
+	isYieldItem,
+	remindUntilYield,
+	supersedesYield,
+} from "../task/yield-driver";
 import { resetYieldTurnState } from "../tools/yield";
-import { buildNamedToolChoice } from "../utils/tool-choice";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
 	formatPersistenceDurabilityFailure,
@@ -91,14 +87,6 @@ export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
-
-/** Reminders sent to a model that stopped without yielding; the last one forces the `yield` tool. */
-const MAX_YIELD_REMINDERS = 3;
-
-/** Whether `value` is the item the `yield` handler extracts from a successful or aborted call. */
-function isYieldItem(value: unknown): value is YieldItem {
-	return isRecord(value) && (value.status === "success" || value.status === "aborted");
-}
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -453,13 +441,11 @@ async function runPrintModeCore(
 			event.type === "message_start" &&
 			yielded &&
 			!yieldAbortSent &&
-			isAsyncResultInjection(event.message) &&
-			asyncResultHoldsRun(event.message)
+			supersedesYield(event.message)
 		) {
 			// The result of a job that holds the run, arriving after a recorded yield, supersedes it unless the run
 			// is already being ended on a forced final yield: the model must yield again, and the ladder demands it
-			// if it does not. A passive job's result (`cmd &`) is only noted; subagent runs still reset on any
-			// async result.
+			// if it does not. A passive job's result (`cmd &`) is only noted.
 			resetYieldState();
 		}
 		if (yieldHandler && event.type === "tool_execution_end" && event.toolName === "yield") {
@@ -472,11 +458,9 @@ async function runPrintModeCore(
 			});
 			if (isYieldItem(item)) {
 				yieldItems.push(item);
-				const incremental = Array.isArray(item.type) && item.type.length > 0;
 				const forcedFinal = session.forcedFinalYield;
-				// An incremental section does not end the run unless it is the forced final yield or completes it.
-				if (!incremental || item.complete === true || item.status === "aborted" || forcedFinal) yielded = true;
-				if (incremental && forcedFinal && item.complete !== true) {
+				if (endsRunOnYield(item, forcedFinal)) yielded = true;
+				if (isIncrementalYield(item) && forcedFinal && item.complete !== true) {
 					// The pinned tool choice would keep the model submitting sections: end the run, as the executor does.
 					yieldAbortSent = true;
 					session.abort().catch(error => logger.debug("Print yield abort failed", { error: errorMessage(error) }));
@@ -675,73 +659,72 @@ async function runPrintModeCore(
 		if (printWake || remindsForYield) armDeadline();
 		await settleRun();
 
-		// A top-level model often ends with prose instead of the `yield` the schema run needs. Remind it up
-		// to MAX_YIELD_REMINDERS times, forcing the tool on the last one, as the task executor does. Every
-		// reminder starts only once the run has ended, and the last one is followed by the same wait, so no
-		// job a reminder turn started is cancelled unseen. A provider error, the cost cap, the `--max-time`
-		// deadline or signal teardown ends the ladder: another prompt would hit the same wall.
+		// A top-level model often ends with prose instead of the `yield` the schema run needs: the executor's
+		// reminder ladder asks for it. Every reminder starts only once the run has ended, and each is followed
+		// by the same wait, so no job a reminder turn started is cancelled unseen. A provider error, the cost
+		// cap, the `--max-time` deadline or signal teardown ends the ladder: another prompt would hit the
+		// same wall.
 		if (remindsForYield) {
-			const yieldToolChoice = buildNamedToolChoice("yield", session.model);
-			let attempt = 0;
-			while (!yielded && !deadlineExpired && attempt < MAX_YIELD_REMINDERS) {
-				if (signalTeardownActive()) break;
-				if (options.deadline !== undefined && Date.now() >= options.deadline) {
-					deadlineExpired = true;
-					writeStderrLine("Error: --max-time reached before the model called yield.");
-					break;
-				}
-				const last = session.getLastAssistantMessage();
-				if (!last || last.stopReason === "error") break;
-				if (session.costCapRefusal !== costCapRefusalBeforeTurn) break;
-				// A run still open here is a scheduling pause (without `async.printWake` nothing waited for it):
-				// something can wake it, so a reminder would not count yet.
-				if (session.isRunActive) break;
-				attempt++;
-				const final = attempt === MAX_YIELD_REMINDERS;
-				const reminder = prompt.render(printYieldReminderTemplate, {
-					attempt,
-					maxAttempts: MAX_YIELD_REMINDERS,
-					final,
-				});
-				// The last chance: the next accepted yield ends the run even when it is an incremental section.
-				if (final) session.forcedFinalYield = true;
-				let failed = false;
-				const turn = (async (): Promise<void> => {
-					try {
-						await session.prompt(reminder, {
-							attribution: "agent",
-							synthetic: true,
-							runCommands: false,
-							...(final && yieldToolChoice ? { toolChoice: yieldToolChoice } : {}),
+			const reminderAbort = new AbortController();
+			const reminderEnv = {
+				session,
+				signal: reminderAbort.signal,
+				costCapRefusal: () =>
+					session.costCapRefusal !== costCapRefusalBeforeTurn ? session.costCapRefusal : undefined,
+				checkAbort: () => reminderAbort.signal.throwIfAborted(),
+				awaitAbortable: <T>(promise: Promise<T>): Promise<T> => promise,
+			};
+			await remindUntilYield({
+				session,
+				structured: true,
+				yielded: () => yielded,
+				stopped: () => {
+					if (deadlineExpired || signalTeardownActive()) return true;
+					if (options.deadline !== undefined && Date.now() >= options.deadline) {
+						deadlineExpired = true;
+						writeStderrLine("Error: --max-time reached before the model called yield.");
+						return true;
+					}
+					return !session.getLastAssistantMessage() || session.costCapRefusal !== costCapRefusalBeforeTurn;
+				},
+				send: async (reminder, promptOptions, final) => {
+					const turn = (async (): Promise<void> => {
+						await dispatchPrompt(reminderEnv, reminder, promptOptions, "yield reminder", {
+							forceFinalYield: final,
 						});
 						await session.waitForIdle();
-					} catch (error) {
-						failed = true;
-						// An abort print mode sent itself (forced section, deadline) rejects the prompt: not a failure.
-						const deadlinePassed = options.deadline !== undefined && Date.now() >= options.deadline;
-						if (deadlinePassed && !deadlineExpired && !signalTeardownActive() && !yielded) {
-							// The agent's own deadline abort can reject the prompt before print mode's timer fires.
-							deadlineExpired = true;
-							writeStderrLine("Error: --max-time reached before the model called yield.");
-						} else if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
-							writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
-						}
-					} finally {
-						session.forcedFinalYield = false;
+					})();
+					if ((await expires(turn)) && !(yielded && !session.isRunActive)) {
+						deadlineExpired = true;
+						reminderAbort.abort();
+						writeStderrLine(
+							yielded
+								? "Error: --max-time reached before the run ended; unfinished holding jobs were cancelled."
+								: "Error: --max-time reached before the model called yield.",
+						);
 					}
-				})();
-				if ((await expires(turn)) && !(yielded && !session.isRunActive)) {
-					deadlineExpired = true;
-					writeStderrLine(
-						yielded
-							? "Error: --max-time reached before the run ended; unfinished holding jobs were cancelled."
-							: "Error: --max-time reached before the model called yield.",
-					);
-					break;
-				}
-				if (failed) break;
-				await settleRun();
-			}
+				},
+				onError: error => {
+					// The agent's own deadline abort can reject the prompt before print mode's timer fires.
+					if (
+						options.deadline !== undefined &&
+						Date.now() >= options.deadline &&
+						!deadlineExpired &&
+						!signalTeardownActive() &&
+						!yielded
+					) {
+						deadlineExpired = true;
+						writeStderrLine("Error: --max-time reached before the model called yield.");
+					} else {
+						// A dropped or aborted reminder (a forced section's own abort included) is not a result;
+						// the next reminder, or the missing yield, reports it.
+						logger.debug("Print yield reminder failed", { error: errorMessage(error) });
+					}
+				},
+				afterReminder: async () => {
+					if (!deadlineExpired) await settleRun();
+				},
+			});
 		}
 	} finally {
 		clearTimeout(deadlineTimer);

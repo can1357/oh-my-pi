@@ -77,7 +77,6 @@ import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
-import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import {
 	AgentIdOwnedError,
 	AgentLifecycleManager,
@@ -93,13 +92,7 @@ import {
 	createAgentSession,
 	discoverAuthStorage,
 } from "../sdk";
-import {
-	type AgentSession,
-	type AgentSessionEvent,
-	type Prewalk,
-	PromptDroppedError,
-	type PromptOptions,
-} from "../session/agent-session";
+import { type AgentSession, type AgentSessionEvent, type Prewalk, type PromptOptions } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
@@ -138,7 +131,6 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
-import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
@@ -152,6 +144,12 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import {
+	dispatchPrompt as dispatchPromptWithRetry,
+	endsRunOnYield,
+	PromptDispatchError,
+	remindUntilYield,
+} from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -2242,16 +2240,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
-			const incremental = Array.isArray(item?.type) && item.type.length > 0;
 			// A forced final yield ends the run. Once the reminder ladder has
 			// pinned `toolChoice` to `yield`, an incremental section satisfies
 			// the pin without terminating the run, so re-prompting loops
 			// forever: take the section as the final report it was asked for.
-			yieldCalled =
-				!incremental ||
-				(activeSession !== null && activeSession.forcedFinalYield) ||
-				item?.complete === true ||
-				item?.status === "aborted";
+			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
 			if (yieldCalled) {
@@ -3074,9 +3067,6 @@ function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield
 	return typeof assembled.data === "string" ? assembled.data : JSON.stringify(assembled.data, null, 2);
 }
 
-const MAX_YIELD_RETRIES = 3;
-const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
-const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
 
 /** `id (label), …`: the running jobs a notice names. */
@@ -3102,8 +3092,6 @@ function pendingJobsPolicy(
 	return parentId === undefined || isolated ? undefined : { mode, parentId };
 }
 
-class PromptDispatchError extends Error {}
-
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
 	return err instanceof PromptDispatchError || err instanceof CostCapError;
@@ -3113,7 +3101,7 @@ function endsRun(err: unknown): boolean {
  * Drive one assignment through a live session: send the prompt (with `restore`,
  * go on with the turn the previous process left unfinished instead:
  * {@link AgentSession.restoreInterruptedTurn}), wait for idle,
- * remind the agent to `yield` (up to {@link MAX_YIELD_RETRIES} times), then
+ * remind the agent to `yield` (up to `MAX_YIELD_REMINDERS` times), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
  * come back as a real report. Without a `yield` tool (`structured: false`) an
@@ -3180,46 +3168,19 @@ async function driveSessionToResult(
 		}
 	};
 	const awaitAbortable = <T>(promise: Promise<T>): Promise<T> => raceAbort(promise, abortSignal, checkAbort);
-	/**
-	 * Send a headless prompt, retrying pre-provider drops (`PromptDroppedError`).
-	 * Local slash commands are disabled so an assignment always reaches the
-	 * model. `forceFinalYield` arms the monitor's forced-final latch only while
-	 * an attempt dispatches, so another turn's incremental `yield` during drop
-	 * recovery stays incremental.
-	 */
-	const dispatchPrompt = async (
+	const dispatchPrompt = (
 		text: string,
 		promptOptions: PromptOptions,
 		label: string,
-		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
-	): Promise<void> => {
-		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
-			if (forceFinalYield) session.forcedFinalYield = true;
-			try {
-				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
-				return;
-			} catch (err) {
-				if (!(err instanceof PromptDroppedError)) throw err;
-			}
-			const refusal = costCapRefusal();
-			if (refusal) throw new CostCapError(refusal);
-			if (forceFinalYield) session.forcedFinalYield = false;
-			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
-				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
-			}
-			const deadline = AbortSignal.timeout(PROMPT_DISPATCH_IDLE_TIMEOUT_MS);
-			try {
-				await untilAborted(AbortSignal.any([abortSignal, deadline]), () => session.waitForIdle());
-			} catch (err) {
-				checkAbort();
-				if (deadline.aborted) {
-					throw new PromptDispatchError(`${label} dropped before provider dispatch; session did not become idle`);
-				}
-				throw err;
-			}
-			await untilAborted(abortSignal, () => Bun.sleep(250 * 2 ** (attempt - 1)));
-		}
-	};
+		options: { forceFinalYield?: boolean } = {},
+	): Promise<void> =>
+		dispatchPromptWithRetry(
+			{ session, signal: abortSignal, costCapRefusal, checkAbort, awaitAbortable },
+			text,
+			promptOptions,
+			label,
+			options,
+		);
 
 	/**
 	 * Send one turn's prompt and wait for idle. A budget stop or a yield
@@ -3263,60 +3224,23 @@ async function driveSessionToResult(
 			}
 		});
 
-		// The forced final turn must answer through `yield`, or with no tools at all.
-		const reminderToolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
-
-		const runYieldLadder = async (): Promise<void> => {
-			let retryCount = 0;
-			let retriesForced = false;
-			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
+		const runYieldLadder = (): Promise<void> =>
+			remindUntilYield({
+				session,
+				structured,
+				yielded: () => monitor.yieldCalled(),
+				stopped: () => abortSignal.aborted,
 				// A budget stop collapses the reminder ladder to a single forced
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
-				const budgetStop = monitor.budgetStopRequested();
-				if (!structured && !budgetStop) break;
-				if (budgetStop) {
-					retryCount = MAX_YIELD_RETRIES - 1;
-					await monitor.waitForBudgetStop();
-					if (monitor.yieldCalled() || abortSignal.aborted) break;
-				}
-				// Skip reminders when the model returned a terminal error (e.g.
-				// rate-limit cap hit, auth failure). Re-prompting would just
-				// hit the same wall, multiplying the failure noise without
-				// any chance of producing a yield.
-				const lastBeforeReminder = session.getLastAssistantMessage();
-				if (lastBeforeReminder?.stopReason === "error") break;
-				// A run still open once its loop stopped is a scheduling pause:
-				// something can wake it. The outer barrier waits for the run to
-				// end before a reminder counts against it.
-				if (!budgetStop && session.isRunActive) break;
-				try {
-					retryCount++;
-					const reminder = prompt.render(submitReminderTemplate, {
-						retryCount,
-						maxRetries: MAX_YIELD_RETRIES,
-						budgetStop,
-						structured,
-					});
-
-					const isFinalRetry = retryCount >= MAX_YIELD_RETRIES;
-					// Last chance: the next accepted yield ends the run, incremental
-					// or not, so the pinned model cannot answer the pin forever.
-					// Armed for this prompt's turn only — the quiescence barrier's
-					// later notice turn may legitimately submit more sections.
-					retriesForced = isFinalRetry;
-					await dispatchPrompt(
-						reminder,
-						{
-							attribution: "agent",
-							synthetic: true,
-							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
-						},
-						"yield reminder",
-						{ forceFinalYield: isFinalRetry },
-					);
+				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
+				// Forced for this prompt's turn only: the quiescence barrier's later
+				// notice turn may legitimately submit more sections.
+				send: async (reminder, promptOptions, final) => {
+					await dispatchPrompt(reminder, promptOptions, "yield reminder", { forceFinalYield: final });
 					await awaitAbortable(session.waitForIdle());
-				} catch (err) {
+				},
+				onError: err => {
 					if (endsRun(err)) throw err;
 					if (abortSignal.aborted || err instanceof ToolAbortError) {
 						// Benign control-flow exit — user cancel (^C) or compaction aborting
@@ -3329,14 +3253,8 @@ async function driveSessionToResult(
 							error: err instanceof Error ? err.message : String(err),
 						});
 					}
-				} finally {
-					if (retriesForced) {
-						retriesForced = false;
-						session.forcedFinalYield = false;
-					}
-				}
-			}
-		};
+				},
+			});
 
 		// Yield ladder + quiescence barrier (structured concurrency), one
 		// loop: a turn without a yield first waits for its run to end, then
