@@ -13,9 +13,13 @@ const OVERRIDES = "task.agentCacheRetentionOverrides";
 describe(OVERRIDES, () => {
 	it("rejects malformed maps and entries with the offending setting path", () => {
 		for (const map of ["reviewer-a: short", [], 5]) expect(() => validate(map)).toThrow(`Invalid ${OVERRIDES}:`);
-		for (const reviewer of ["5m", "Short", 300, null, ["short"]]) {
+		for (const reviewer of ["5m", "Short", 300, ["short"]]) {
 			expect(() => validate({ reviewer })).toThrow(`${OVERRIDES}.reviewer`);
 		}
+	});
+
+	it("treats a null entry as cleared, so a higher-priority config can remove an inherited one", () => {
+		expect(validate({ reviewer: null, scout: "none" })).toEqual({ scout: "none" });
 	});
 
 	it("rejects a malformed value on settings load", async () => {

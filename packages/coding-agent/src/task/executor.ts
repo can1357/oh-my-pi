@@ -1400,30 +1400,31 @@ function inheritedSubagentServiceTiers(
 }
 
 /**
- * Compaction thresholds of the root (non-subagent) settings a subagent chain
- * started from. Per-agent `task.agentCompactionThresholdOverrides` entries
- * replace `compaction.threshold*` and switch off `compaction.modelThresholds`
- * only for the agent they name; every other descendant resolves against these
- * root values, not an ancestor's override.
+ * Values of the root (non-subagent) settings a subagent chain started from.
+ * Per-agent entries (`task.agentCompactionThresholdOverrides`,
+ * `task.agentCacheRetentionOverrides`) apply only to the agent they name; every
+ * other descendant resolves against these root values, not an ancestor's override.
  */
-const kRootCompactionThresholds = Symbol("task.rootCompactionThresholds");
+const kChainRoot = Symbol("task.chainRoot");
 
-/** Root compaction thresholds a subagent chain pins (see {@link kRootCompactionThresholds}). */
+/** Root compaction thresholds a subagent chain pins (see {@link kChainRoot}). */
 export interface RootCompactionThresholds extends CompactionThresholdPair {
 	modelThresholdsEnabled: boolean;
 }
 
 /**
- * `providers.cacheRetention` of the root settings a subagent chain started
- * from. A `task.agentCacheRetentionOverrides` entry applies only to the agent
- * it names; that agent's own children resolve against this root value.
+ * The root settings' values for every per-agent override: compaction thresholds and, likewise for a
+ * `task.agentCacheRetentionOverrides` entry, `providers.cacheRetention`. One record, so every path that
+ * moves settings (warm revive, worker placement) carries all of them together.
  */
-const kRootCacheRetention = Symbol("task.rootCacheRetention");
+interface SubagentChainRoot {
+	compactionThresholds: RootCompactionThresholds;
+	cacheRetention: CacheRetentionSettingValue;
+}
 
-/** Settings from {@link createSubagentSettings}, tagged with its chain's root compaction thresholds and cache retention. */
+/** Settings from {@link createSubagentSettings}, tagged with its chain's root values. */
 interface SubagentChainSettings extends Settings {
-	[kRootCompactionThresholds]?: RootCompactionThresholds;
-	[kRootCacheRetention]?: CacheRetentionSettingValue;
+	[kChainRoot]?: SubagentChainRoot;
 }
 
 /** Settings overrides applying an exact-name prompt-cache retention entry to one subagent. */
@@ -1480,15 +1481,17 @@ export function createSubagentSettings(
 	const subagentTiers = resolveSubagentServiceTier(cfgTierSubagent.get(baseSettings), inheritedTiers);
 	// A parent subagent's own per-agent threshold must not leak to its children: descendants
 	// of a subagent pin the root's thresholds. A root parent's children read them through live.
-	const inheritedRootThresholds = baseSettings[kRootCompactionThresholds];
-	const rootThresholds = inheritedRootThresholds ?? {
-		thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
-		thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
-		modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
+	// The same holds for a parent subagent's own cache retention entry.
+	const inheritedRoot = baseSettings[kChainRoot];
+	const inheritedRootThresholds = inheritedRoot?.compactionThresholds;
+	const chainRoot: SubagentChainRoot = inheritedRoot ?? {
+		compactionThresholds: {
+			thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
+			thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
+			modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
+		},
+		cacheRetention: cfgProvidersCacheRetention.get(baseSettings),
 	};
-	// Same rule for a parent subagent's own cache retention entry.
-	const inheritedRootCacheRetention = baseSettings[kRootCacheRetention];
-	const rootCacheRetention = inheritedRootCacheRetention ?? cfgProvidersCacheRetention.get(baseSettings);
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
 	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
 		{
@@ -1497,7 +1500,7 @@ export function createSubagentSettings(
 				"compaction.thresholdTokens": inheritedRootThresholds.thresholdTokens,
 				"compaction.modelThresholdsEnabled": inheritedRootThresholds.modelThresholdsEnabled,
 			}),
-			...cacheRetentionSettings(inheritedRootCacheRetention),
+			...cacheRetentionSettings(inheritedRoot?.cacheRetention),
 			// A subagent's thinking level is chosen at spawn (agent definition, `effort`, or this
 			// snapshot of the parent default); a later parent default edit must not re-steer it.
 			defaultThinkingLevel: cfgDefaultThinkingLevel.get(baseSettings),
@@ -1531,8 +1534,7 @@ export function createSubagentSettings(
 		},
 		{ derived: true },
 	);
-	subagentSettings[kRootCompactionThresholds] = rootThresholds;
-	subagentSettings[kRootCacheRetention] = rootCacheRetention;
+	subagentSettings[kChainRoot] = chainRoot;
 	return subagentSettings;
 }
 
@@ -5159,16 +5161,16 @@ async function refreshSubagentIrcRoot(
 interface SubagentSettingsRecipe {
 	parent: Settings;
 	layers: OverlayLayers;
-	rootThresholds: RootCompactionThresholds | undefined;
+	chainRoot: SubagentChainRoot | undefined;
 }
 
 function captureSubagentSettings(parent: Settings, settings: SubagentChainSettings): SubagentSettingsRecipe {
-	return { parent, layers: settings.overlayLayers(), rootThresholds: settings[kRootCompactionThresholds] };
+	return { parent, layers: settings.overlayLayers(), chainRoot: settings[kChainRoot] };
 }
 
 function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 	const settings: SubagentChainSettings = recipe.parent.restoreOverlay(recipe.layers);
-	settings[kRootCompactionThresholds] = recipe.rootThresholds;
+	settings[kChainRoot] = recipe.chainRoot;
 	return settings;
 }
 
@@ -5395,20 +5397,20 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 export interface SubagentRunRequest {
 	/** The caller's options, after `bridgeIntegrationOptions`. */
 	readonly options: ExecutorOptions;
-	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
-	readonly rootThresholds: RootCompactionThresholds | undefined;
+	/** Chain root values tagged on `options.settings` (a symbol property, which never crosses). */
+	readonly chainRoot: SubagentChainRoot | undefined;
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	return { options, chainRoot: settings?.[kChainRoot] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
-	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
+	if (settings && request.chainRoot) settings[kChainRoot] = request.chainRoot;
 	return runSubprocessOnThisThread(request.options);
 }
 
