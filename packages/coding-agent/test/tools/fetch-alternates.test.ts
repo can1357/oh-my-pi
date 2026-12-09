@@ -6,7 +6,8 @@ import { toolSession } from "../helpers/ucodingagen7";
 const filler = "Page content that a reader must not silently replace with a site-wide alternate. ".repeat(6);
 const markdown = "text/markdown";
 const feed = "application/rss+xml";
-const codeExamples = "    first();\n\n\n    second();\n\n\n````js\nthird();\n```\n\n\nfourth();\n````\n\n\n<pre>last\n\n\nline</pre>\n\n\nDone.";
+const codeExamples =
+	"    first();\n\n\n    second();\n\n\n````js\nthird();\n```\n\n\nfourth();\n````\n\n\n<pre>last\n\n\nline</pre>\n\n\nDone.";
 const response = (body: string, type = "text/html") => new Response(body, { headers: { "content-type": type } });
 const link = (type: string, href: string) => `<link rel="alternate" type="${type}" href="${href}">`;
 const html = (title: string, ...alternates: string[]) =>
