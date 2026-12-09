@@ -1682,6 +1682,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
+					try {
+						await reportProgress(
+							`Aborted background task ${agentId} before execution`,
+							buildDetails() as unknown as Record<string, unknown>,
+						);
+					} catch {
+						// Preserve the abort error if progress reporting throws.
+					}
 					throw new Error("Aborted before execution");
 				}
 				try {
