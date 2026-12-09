@@ -164,8 +164,7 @@ export const secretsHelp = {
 } satisfies CommandMetadata;
 
 export const sessionHelp = {
-	description:
-		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
+	description: "Transfer, import, or check ownership of saved sessions",
 } satisfies CommandMetadata;
 
 export const shareHelp = {
