@@ -506,7 +506,7 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 		}
 	});
 
-	it("does not synthesize untracked worker compaction and clears cached worker auto-compaction spec on leave", async () => {
+	it("does not synthesize untracked worker compaction, restores a still-compacting worker's row, and drops it once compaction ended off-screen", async () => {
 		const h = createHarness();
 		try {
 			h.registerWorker("WorkerA", {
@@ -527,7 +527,6 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			expect(h.workingCalls.some(call => call.kind === "compaction")).toBe(false);
 			expect(h.ctx.working).not.toBe("compaction");
 
-			// Leaving a worker mid-auto-compaction clears its cached spec so refocusing does not restore a stale label.
 			await h.focusController.focusAgent("WorkerB");
 			workerB.state.isCompacting = true;
 			workerB.emit({
@@ -537,9 +536,21 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			});
 			await h.settled();
 			expect(h.workingCalls.at(-1)?.kind).toBe("compaction");
-			expect(h.workingCalls.at(-1)?.spec.label).toBe("Context overflow detected, Auto-shake…");
+			const original = h.workingCalls.at(-1)!.spec;
+			expect(original.label).toBe("Context overflow detected, Auto-shake…");
 
+			// Still compacting on return: the row comes back with its label and elapsed time.
 			await h.focusController.unfocus();
+			h.workingCalls.length = 0;
+			await h.focusController.focusAgent("WorkerB");
+			const restored = h.workingCalls.findLast(call => call.kind === "compaction");
+			expect(restored?.spec.label).toBe(original.label);
+			expect(restored?.spec.startedAt).toBe(original.startedAt);
+			expect(h.ctx.working).toBe("compaction");
+
+			// Compaction ended while another view was shown: no stale row on return.
+			await h.focusController.unfocus();
+			workerB.state.isCompacting = false;
 			h.workingCalls.length = 0;
 			await h.focusController.focusAgent("WorkerB");
 			expect(h.workingCalls.some(call => call.kind === "compaction")).toBe(false);

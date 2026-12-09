@@ -29,6 +29,7 @@ describe("executeCompaction UI lifecycle", () => {
 			session,
 			viewSession: session,
 			eventController: {
+				compactionWorkingSpec: () => undefined,
 				setManualCompactionSpec() {},
 				clearManualCompactionSpec() {},
 			},

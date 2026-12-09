@@ -219,7 +219,6 @@ export class CommandController {
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
-	#foregroundCompacting = false;
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -2315,7 +2314,9 @@ export class CommandController {
 		if (
 			session.isBackgroundCompacting ||
 			(background && session.isCompacting) ||
-			(!background && this.#foregroundCompacting)
+			// A foreground `/compact` already running on this session (the composer stays usable while
+			// another view is focused).
+			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
 		) {
 			this.ctx.showWarning("Context compaction is already in progress");
 			return "failed";
@@ -2342,7 +2343,6 @@ export class CommandController {
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
 			};
-			this.#foregroundCompacting = true;
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {
 				this.ctx.showWorking("maintenance", manualSpec);
@@ -2357,7 +2357,6 @@ export class CommandController {
 				if (background) {
 					this.ctx.hud.status.background.run.set(undefined);
 				} else {
-					this.#foregroundCompacting = false;
 					if (manualSpec) this.ctx.eventController.clearManualCompactionSpec(session, manualSpec);
 					if (this.ctx.viewSession === session) {
 						this.ctx.clearWorking("maintenance");
