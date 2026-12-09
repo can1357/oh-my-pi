@@ -336,7 +336,10 @@ describe("print mode with an output schema", () => {
 		});
 	};
 
-	it("keeps a yield when only a passive job's result arrives after it", async () => {
+	it.each([
+		["", false],
+		[" whose job record is gone before the injection", true],
+	])("keeps a yield when only a passive job's result arrives after it%s", async (_name, evicted) => {
 		const { code, mock } = await runWithJobs(
 			async session => {
 				const manager = session.asyncJobManager!;
@@ -348,10 +351,14 @@ describe("print mode with an output schema", () => {
 				await settled.promise;
 				off();
 				// The result is formatted before it queues for the next boundary.
+				const giveUpAt = Date.now() + 5000;
 				while (!session.yieldQueue.hasDeliverable("passive-job-result")) {
+					if (Date.now() > giveUpAt) throw new Error("the passive result never queued");
 					// The delivery is formatted off the manager's event loop and emits no event when it queues.
 					await Bun.sleep(1);
 				}
+				// The delivery message itself says the job was passive, whatever the manager still knows of it.
+				if (evicted) vi.spyOn(manager, "getJob").mockReturnValue(undefined);
 				// Once the yield is recorded the held run is woken by something other than a job result.
 				afterYield(session, () => {
 					void session.sendCustomMessage(
