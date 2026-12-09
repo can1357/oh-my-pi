@@ -101,6 +101,19 @@ behavior {
 		fallback "auto" substring="composer"
 	}
 
+	// Antigravity CLI reports quota through `agy usage --json` in up to three
+	// buckets: general Gemini, an account-optional separate Gemini 4 Argon bucket,
+	// and the shared Claude/GPT bucket.
+	quota-tiers provider="antigravity-cli" {
+		tier "claude-gpt" "claude-sonnet-5-5" "claude-opus-5-5" "gpt-oss-120b-medium"
+		tier "argon" "gemini-4-argon"
+		tier "gemini" "gemini-4-neon" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-3.8-flash"
+		fallback "claude-gpt" substring="claude-"
+		fallback "claude-gpt" substring="gpt-"
+		fallback "argon" substring="gemini-4-argon"
+		fallback "gemini" substring="gemini-"
+	}
+
 	// Codex Spark consumes an independent meter. The broad chat fallback follows
 	// Spark so the specific suffix wins for discovered ids.
 	quota-tiers provider="openai-codex" {
