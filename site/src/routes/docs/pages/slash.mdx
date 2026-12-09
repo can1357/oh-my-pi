@@ -1,0 +1,283 @@
+---
+group: Reference & help
+slug: slash
+title: Slash commands
+lede: Find the in-session command for a job and the exact form to type.
+---
+
+Slash commands control a running session: switch models, compact context, start a mode, share the transcript. They differ from the [CLI](/docs/cli), which you run from your shell before or outside a session.
+
+Type `/` in the prompt to open the command menu. Keep typing to filter, press `Tab` to complete, and `Enter` to run.
+
+```text
+/rename investigate checkout timeout
+/compact focus on the failing test
+/mcp test github
+```
+
+In the tables below, `[value]` is optional, `<value>` is required, and `a|b` means pick one. Type a command and a space to see its subcommands in the menu. `/hotkeys` lists keyboard shortcuts; there is no `/help` command.
+
+## Sessions
+
+| Command | What it does |
+|---|---|
+| `/new` | Start a new session. The current one stays saved. |
+| `/resume [session-id\|@claude\|@codex]` | Switch to another session. With no argument, open the picker. `@claude` and `@codex` import a session from those tools. |
+| `/rename [title]` | Rename the session. With no title, generate one. |
+| `/pin [session-id]` | Pin or unpin a session at the top of the resume list. |
+| `/unpin [session-id]` | Unpin a session. |
+| `/delete` | Delete the current session and start a new one. |
+| `/session info` | Show session details and statistics. |
+| `/session delete` | Delete the current session and return to the picker. |
+| `/session pin [account]` | Use one stored account for the current provider in this session. |
+| `/move [path]` | Move the session to a different directory. |
+| `/wt [branch]` | Move the session into a new git worktree, uncommitted changes included. Alias: `/worktree`. |
+| `/add-dir <path>` | Add a second workspace directory to the session. |
+| `/remove-dir <path>` | Remove an added workspace directory. |
+| `/dirs` | List the session's workspace directories. |
+| `/restart` | Restart omp with the same launch flags and resume this session and its running subagents. |
+| `/exit`, `/quit` | Quit omp. `/q` is an alias of `/quit`. |
+
+See [Sessions](/docs/sessions).
+
+## History and branching
+
+| Command | What it does |
+|---|---|
+| `/tree` | Open the session tree and switch to another branch. |
+| `/branch` | Rewind to an earlier message in a new session and leave this one unchanged. Alias: `/rewind`. |
+| `/fork` | Copy this session into a new one. |
+| `/fork pane\|window\|tab` | Open the fork in a new terminal pane or window. |
+| `/retry` | Retry the last failed turn. |
+
+See [Session tree](/docs/session-tree).
+
+## Context and memory
+
+| Command | What it does |
+|---|---|
+| `/context` | Show what is using the context window. |
+| `/compact [focus]` | Summarize older history to free context. Optional text tells the summary what to keep. |
+| `/compact soft\|remote\|snapcompact\|handoff [focus]` | Compact with one specific method. `snapcompact` takes no focus text. |
+| `/handoff [focus]` | Write a handoff summary in the background and compact. Same as `/compact handoff`. |
+| `/shake [elide\|images\|thinking]` | Drop heavy content without summarizing: tool results and large blocks (default), images, or thinking blocks. |
+| `/clear` | Clear the conversation context and keep the session. |
+| `/fresh` | Reset the connection state with the provider. The transcript does not change. |
+| `/extended-context [on\|off\|status]` | Turn larger context windows on or off. |
+| `/memory view` | Show the memory text currently added to the session. `/memory` alone does the same. |
+| `/memory stats`, `/memory diagnose` | Show memory statistics or run diagnostics. |
+| `/memory queue`, `/memory sync` | Show memory updates waiting to be merged, or merge them now. |
+| `/memory clear` | Delete stored memory. Alias: `/memory reset`. |
+| `/memory enqueue` | Schedule memory maintenance. Alias: `/memory rebuild`. |
+| `/memory mm list\|show\|refresh\|history\|seed\|delete\|reload` | Manage mental models on the Hindsight memory backend. |
+| `/local [name]` | Open one of the session's `local://` scratch files in your editor. With no name, pick from a list. |
+
+See [Context & compaction](/docs/context) and [Memory](/docs/memory).
+
+## Models, speed, and accounts
+
+| Command | What it does |
+|---|---|
+| `/model` | Open the model picker and assign models to roles. Alias: `/models`. |
+| `/switch [model]` | Switch model for this session only. Accepts a loose name, `provider/id`, `@role`, and a `:level` suffix. |
+| `/effort [level]` | Set the thinking level for this session: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto`. |
+| `/modelpreset` | Pick a saved model preset to switch to. `/modelpreset list` prints them. |
+| `/modelpreset save\|switch\|delete <name>` | Save the current role models and thinking level as a preset, apply one, or delete one. |
+| `/fast [on\|off]` | Toggle fast service (priority tier). |
+| `/ultrafast [on\|off]` | Toggle Ultrafast service on supported OpenAI-family models. |
+| `/slow [on\|off\|status]` | Toggle slow mode: the flex tier on OpenAI and Google models; on Anthropic, keep working at low priority after the session limit. |
+| `/usage` | Show provider usage and limits. |
+| `/usage reset [target]` | Spend a saved rate-limit reset. With no target, pick an account. |
+| `/login [provider]` | Sign in to a provider. During a manual sign-in, paste the redirect URL as the argument. |
+| `/logout [provider]` | Sign out of a provider. |
+| `/setup` | Open provider setup for sign-in and web search. Alias: `/providers`. |
+
+See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Providers](/docs/providers).
+
+## Modes and autonomy
+
+| Command | What it does |
+|---|---|
+| `/plan [prompt]` | Toggle plan mode: omp plans and waits for approval before changing anything. |
+| `/plan-review` | Reopen the review for the latest plan. Plan mode only. |
+| `/goal [objective]` | Toggle goal mode: omp keeps working toward one objective. |
+| `/goal set <objective>` | Set or replace the goal. |
+| `/goal show\|pause\|resume\|drop` | Inspect, pause, resume, or remove the goal. |
+| `/goal budget <N\|off>` | Change or remove the goal's token budget. |
+| `/guided-goal [rough objective]` | Let omp interview you, then set up goal mode. |
+| `/loop [count\|duration] [--while\|--until '<cmd>'] [prompt]` | Toggle loop mode: your next prompt is sent again after every turn. Bound it with a count or duration, or gate it on a shell command. `/loop` again turns it off. |
+| `/autoresearch [goal\|off\|clear]` | Toggle autoresearch: omp runs a benchmark, changes code, and measures again in a loop. |
+| `/ratchet [flow and goal]` | Build or reuse an evaluation for a model-driven flow, then improve the flow against it unattended. |
+| `/prewalk [into]` | Arm prewalk: plan on the current model, then switch to a faster one at the first edit. `into` names the model to switch to. |
+| `/prewalk restart [from] [into]` | Go back to the planning model and arm the switch again. |
+| `/prewalk off` | Cancel the pending switch. |
+| `/vibe [prompt]` | Toggle vibe mode: the session directs persistent worker sessions. |
+| `/advisor [on\|off\|status]` | Toggle the advisor, a second model that reviews each turn. |
+| `/advisor configure` | Open the advisor configuration editor. |
+| `/advisor dump [raw]` | Copy the advisor's transcript to the clipboard. |
+
+See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Prewalk](/docs/prewalk), [Vibe mode](/docs/vibe), and [Advisor](/docs/advisor).
+
+## Steering a turn
+
+| Command | What it does |
+|---|---|
+| `/queue <message>` | Send a message after the current turn ends. |
+| `/schedule <when> <prompt>` | Send a prompt later. `when` is a duration (`2h30m`), a clock time (`14:05`), or `reset` for when your usage limit resets. |
+| `/schedule list` | List scheduled prompts. `/schedule` alone does the same. |
+| `/schedule cancel <id>\|all` | Cancel scheduled prompts. |
+| `/btw [question]` | Ask a side question without interrupting the main work. With no question, browse earlier side questions. |
+| `/tan <work>` | Start a full background agent on tangential work. |
+| `/force <tool-name> [prompt]` | Make the next turn use a specific tool. `/force:<tool-name>` also works. |
+| `/pause` | Freeze the main agent, subagents, and advisor until you resume. |
+
+See [Using omp](/docs/using).
+
+## Subagents, jobs, and todos
+
+| Command | What it does |
+|---|---|
+| `/hub` | Open the Agent Hub: live and finished subagents. Alias: `/subagents`. |
+| `/agents` | Open agent settings: per-agent model, prewalk, and advisor. |
+| `/jobs` | Show background jobs. `/jobs full` shows whole command lines. |
+| `/jobs kill <id>\|all` | Cancel a background job. |
+| `/todo` | Show omp's todo list. |
+| `/todo edit` | Edit the list as Markdown in your editor. |
+| `/todo append [phase] <task>` | Add a task. |
+| `/todo start <task>` | Mark a task in progress. |
+| `/todo done\|drop\|rm [task\|phase]` | Complete, abandon, or remove a task, a phase, or everything. |
+| `/todo copy` | Copy the list as Markdown. |
+| `/todo export\|import [path]` | Write the list to a Markdown file or replace it from one. Default: `TODO.md`. |
+| `/todo expand\|collapse` | Show every task in the on-screen list, or the short preview. |
+
+See [Subagents](/docs/subagents).
+
+## Code, git, and review
+
+| Command | What it does |
+|---|---|
+| `/commit [instructions]` | Commit only the changes this session and its subagents made. |
+| `/git [revision]` | Open the git view: diffs, staging, and a commit box. |
+| `/review` | Start a code review of local changes, a commit, or a pull request. |
+| `/annotate [last\|session\|code-review]` | Add notes to the latest reply, a message from this session, or a diff, and send them back to omp. A file path or quoted text also works as the target. |
+| `/green` | Send a prompt that has omp iterate on CI failures until the branch is green. |
+| `/cleanse [request] [--all]` | Find project diagnostics, such as type errors, and fix them with parallel subagents. |
+| `/init` | Have omp explore the repository and write an `AGENTS.md` for it. |
+| `/security <subcommand>` | Plan, run, and inspect security scans. |
+| `/omfg <complaint>` | Turn a complaint about recurring behavior into a stream rule that stops it. |
+
+See [Commits & git](/docs/commit), [Code review](/docs/review), [GitHub & GitLab](/docs/github), [Security scans](/docs/security), and [Stream rules](/docs/ttsr).
+
+`/security` subcommands: `plan`, `scan`, `status`, `cancel`, `scans`, `show`, `import`, `export`, `validate`, `compare`, and `disposition`.
+
+## Tools and capabilities
+
+| Command | What it does |
+|---|---|
+| `/tools` | Show the tools omp can use right now. |
+| `/browser [headless\|visible]` | Switch the browser between headless and visible. |
+| `/computer [on\|off]` | Turn desktop control on or off for this session. |
+| `/live` | Start realtime voice mode. Run it again to stop. |
+| `/skills search <query>` | Search the skill registry. |
+| `/skills install <spec>... [--global]` | Install skills from the registry. |
+| `/skills installed`, `/skills update [spec]...` | List or update installed registry skills. |
+| `/skills learned`, `/skills forget <name>` | Review skills omp learned on its own, or delete one. |
+| `/skillful [on\|off\|status]` | Turn the skills listing in the system prompt on or off for this session. |
+| `/forget-approvals` | Forget every file and folder approval that the **Ask and remember** approval mode recorded. |
+| `/ssh add <name> --host <host>` | Save an SSH host. Also accepts `--user`, `--port`, `--key`, and `--scope project\|user`. |
+| `/ssh list`, `/ssh remove <name>` | List or remove saved hosts. |
+
+See [Built-in tools](/docs/tools), [Web & browser](/docs/web), [Desktop control](/docs/computer), [Voice](/docs/voice), [Skills](/docs/skills), and [Tool approvals](/docs/approvals).
+
+## MCP servers
+
+| Command | What it does |
+|---|---|
+| `/mcp list` | List configured servers. |
+| `/mcp add <name> [--scope project\|user] [--url <url>] [-- <command...>]` | Add a server. With no arguments, open the setup wizard. |
+| `/mcp remove <name> [--scope project\|user]` | Remove a server. |
+| `/mcp test <name>` | Test the connection to a server. |
+| `/mcp enable <name>`, `/mcp disable <name>` | Turn a server on or off. |
+| `/mcp reconnect <name>` | Reconnect one server. |
+| `/mcp reload` | Reload all servers and their tools. |
+| `/mcp reauth <name>`, `/mcp unauth <name>` | Sign in to a server again, or remove its sign-in. |
+| `/mcp resources`, `/mcp prompts` | List resources or prompts from connected servers. |
+| `/mcp notifications` | Show notification support and subscriptions. |
+
+See [MCP servers](/docs/mcp).
+
+## Copy, export, and share
+
+| Command | What it does |
+|---|---|
+| `/copy` | Pick text or code from the conversation to copy. |
+| `/copy code\|cmd\|link\|local` | Copy the last code block, the last command, the last link, or the path of the session's scratch folder. |
+| `/open` | Open the last link from the conversation in your browser. |
+| `/export [--themes] [path]` | Export the session to an HTML file. |
+| `/dump` | Copy the transcript to the clipboard. |
+| `/dump all` | Write a zip with the transcript, the model request, and one file per subagent. |
+| `/dump anon` | Write a zip of the session with contents redacted, for bug reports. |
+| `/share` | Share the session through an encrypted link. |
+| `/collab [start] [relay-url]` | Share this session live so others can join and prompt. |
+| `/collab view` | Share a read-only link. |
+| `/collab status\|list\|stop` | Show the link and participants, list shared sessions on this machine, or stop sharing. |
+| `/join <link>` | Join a shared session. |
+| `/leave` | Leave the shared session. |
+| `/record` | Start or stop recording the screen to a file you can replay with `omp play`. |
+
+See [Sessions](/docs/sessions) and [Collab & streaming](/docs/collab).
+
+## Settings, plugins, and diagnostics
+
+| Command | What it does |
+|---|---|
+| `/settings` | Open the settings menu. |
+| `/hotkeys` | Show keyboard shortcuts, including your remaps. |
+| `/extensions` | Open the Extension Control Center: what is loaded, from where, and switches to turn items on or off. Alias: `/status`. |
+| `/plugins [list]` | List installed plugins. Alias: `/plugin`. |
+| `/plugins enable\|disable <plugin>` | Turn an installed plugin on or off. |
+| `/marketplace` | Browse and install marketplace plugins. |
+| `/marketplace add <source>`, `/marketplace remove <name>` | Add or remove a marketplace. |
+| `/marketplace list`, `/marketplace update [name]` | List marketplaces or refresh their catalogs. |
+| `/marketplace discover [marketplace]` | List available plugins. |
+| `/marketplace install [--force] [name@marketplace]` | Install a plugin. |
+| `/marketplace installed` | List installed marketplace plugins. |
+| `/marketplace uninstall\|upgrade [name@marketplace]` | Remove or upgrade a plugin. |
+| `/reload-plugins` | Reload plugin skills, commands, agents, and MCP servers. Extension hooks and tools need a restart. |
+| `/stats [--port <port>] [--host <host>]` | Open the local usage dashboard. |
+| `/trace` | Open this session's trace in the usage dashboard. |
+| `/changelog` | Show recent changes. `/changelog full` shows everything; `/changelog last [N]` shows the last N releases. |
+| `/debug` | Open the debug menu: logs, system info, terminal tests, and report bundles. |
+
+See [Settings](/docs/settings), [Plugins & marketplaces](/docs/plugins), and [Troubleshooting](/docs/troubleshooting).
+
+## Commands you add
+
+The command menu also lists commands that do not ship with omp:
+
+| Kind | Form | Where it comes from |
+|---|---|---|
+| Skills | `/skill:<name> [arguments]` | Every loaded skill, when skill commands are on. See [Skills](/docs/skills). |
+| Prompt templates | `/<filename>` | Markdown files in a `commands/` folder. See [Prompt templates & keywords](/docs/prompt-templates). |
+| MCP prompts | `/<server>:<prompt>` | Prompts published by connected MCP servers. See [MCP servers](/docs/mcp). |
+| Extension commands | `/<name>` | Extensions and plugins. See [Ways to extend omp](/docs/extend). |
+
+Built-in names are reserved. `/review`, `/green`, `/annotate`, and `/init` ship with omp but are ordinary commands, so a command of your own with the same name replaces them.
+
+## Shortcuts for typing commands
+
+| Setting | Default | What it does |
+|---|---|---|
+| `input.bareExitOnEmptySession` | `true` | Typing exactly `exit`, `quit`, or `q` before the first message quits omp. |
+| `input.bareSlashCommands` | `false` | Typing a command name without the `/`, such as `model` or `compact`, runs that command. |
+
+## While a session is shared
+
+Guests in a shared session can run only `/dump`, `/export`, `/copy`, `/open`, `/hotkeys`, `/settings`, `/leave`, `/collab`, `/exit`, and `/quit`. Every other command belongs to the host.
+
+## Related
+
+- [CLI reference](/docs/cli): commands and flags you run from the shell
+- [Keybindings](/docs/keybindings): shortcuts for the same actions
+- [Prompt templates & keywords](/docs/prompt-templates): write your own slash commands
+- [Using omp](/docs/using): how the prompt and transcript work

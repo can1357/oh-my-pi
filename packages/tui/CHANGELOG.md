@@ -4,7 +4,17 @@
 
 ### Fixed
 
-- Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Added `Host.renew()` to replace the document in Tern’s main view on the next frame and start at the end of the new document instead of preserving the previous scroll position.
+
+### Fixed
+
+- Fixed an issue where exiting while terminal output was backed up could hang or leave synchronized output enabled ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.8] - 2026-12-07
 

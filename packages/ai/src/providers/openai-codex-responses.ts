@@ -17,6 +17,7 @@ import {
 	asRecord,
 	toError,
 	cloneJsonTree,
+	type FetchRetry,
 	fetchWithRetry,
 	getInstallId,
 	logger,
@@ -77,6 +78,7 @@ import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import { compactGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
@@ -194,9 +196,9 @@ export interface OpenAICodexResponsesOptions extends StreamOptions {
 	preferWebsockets?: boolean;
 	serviceTier?: ServiceTier;
 	/**
-	 * Responses Lite transport opt-in. Normal inference defaults to full
-	 * Responses; provider-native compaction explicitly follows the model's
-	 * `useResponsesLite` flag.
+	 * Responses Lite transport opt-in. Defaults to full Responses unless
+	 * `PI_CODEX_RESPONSES_LITE` opts in; provider-native compaction resolves
+	 * the same way so it matches the normal turn's shape.
 	 */
 	responsesLite?: boolean;
 	/**
@@ -1468,7 +1470,9 @@ function applyCodexStableEffort(
 	body: RequestBody,
 	options: OpenAICodexResponsesOptions | undefined,
 ): void {
-	if (!model.compat.supportsConfigurationUpdate || options?.codexCompaction) return;
+	// Compaction requests skip the planner (V1 `/responses/compact` rejects the
+	// items) unless they re-issue the turn and fork its controls (V2).
+	if (!model.compat.supportsConfigurationUpdate || (options?.codexCompaction && !options.forkEffortControls)) return;
 	const effort = body.reasoning?.effort;
 	if (effort === undefined || effort === "none" || !body.input) return;
 	const providerState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1479,6 +1483,7 @@ function applyCodexStableEffort(
 		id => `${model.id}\u0000${id}`,
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		options?.forkEffortControls,
 	);
 	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {
@@ -1947,6 +1952,7 @@ async function openCodexSseTransport(
 				options?.onResponse
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
+				retry => notifyProviderRetry(options, model, retry),
 			),
 		);
 	};
@@ -4121,6 +4127,7 @@ async function openCodexSseEventStream(
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
+	onRetry?: (retry: FetchRetry) => void,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4176,6 +4183,7 @@ async function openCodexSseEventStream(
 			headers,
 			body: JSON.stringify(withCodexRoutingFieldsFirst(body)),
 			signal,
+			onRetry,
 			prepareInit: () => {
 				// A retried non-2xx attempt leaves its guard armed for the retry-status
 				// body read; disarm it before arming the next attempt's guard.

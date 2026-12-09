@@ -171,6 +171,10 @@ function createResponse(message: IncomingMessage, method: string, signal: AbortS
 	const status = message.statusCode;
 	if (status === undefined) throw new Error("Cowork transport received a response without an HTTP status.");
 	const hasBody = method !== "HEAD" && status !== 204 && status !== 304;
+	// A bodyless response still has to be read to its end: until then the message never
+	// emits `close`, so the caller's abort listener stays armed and a later abort destroys
+	// the request after the fact, and the socket never returns to the keep-alive pool.
+	if (!hasBody) message.resume();
 	const body = hasBody ? withFetchParityErrors(stream.Readable.toWeb(decodedResponseStream(message)), signal) : null;
 	return new Response(body, {
 		status,

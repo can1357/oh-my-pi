@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 function tempDir(): string {
-	const dir = TempDir.createSync("@pi-peek-");
+	const dir = TempDir.createSync("pi-peek-");
 	tempDirs.push(dir);
 	return dir.path();
 }

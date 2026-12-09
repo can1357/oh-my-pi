@@ -143,6 +143,7 @@ function attachTerminal(fixture: Fixture) {
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
 		redescribe: () => {},
+		renew: () => {},
 	});
 	return {
 		term,

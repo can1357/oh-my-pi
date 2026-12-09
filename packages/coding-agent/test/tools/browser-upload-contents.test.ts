@@ -384,8 +384,8 @@ return { errors, dropped: await tab.evaluate(() => window.dropped.map(file => fi
 		await using h = await connected("contents", { maxMessageBytes });
 		const { run } = h;
 		// Base64 in a single message would come to 4/3 of the file, over the cap.
-		const digest = await writeRandomFile(path.join(tempDir, "large.bin"), maxMessageBytes);
-		// Three 11 MiB uploads: the budget covers slow hosts, since this checks chunking, not throughput.
+		const digest = await writeRandomFile(path.join(tempDir, "large.bin"), 8.5 * 1024 * 1024);
+		// Three uploads: the budget covers slow hosts, since this checks chunking, not throughput.
 		const errors = await run(uploadCalls("large.bin"), 60);
 		expect(errors).toEqual([]);
 		expect(await run(readDigests)).toEqual([digest, digest, digest]);

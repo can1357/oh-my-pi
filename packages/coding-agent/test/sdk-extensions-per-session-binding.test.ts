@@ -17,7 +17,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 type BindingProbe = typeof globalThis & { __bindings?: EventBus[] };
 
 describe("per-session extension and custom-tool binding (#2190)", () => {
-	const kit = new LeanSessionKit("@pi-ext-binding-");
+	const kit = new LeanSessionKit("pi-ext-binding-");
 	afterAll(async () => {
 		await kit[Symbol.asyncDispose]();
 		delete (globalThis as BindingProbe).__bindings;

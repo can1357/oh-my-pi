@@ -14,7 +14,7 @@ import { readTableSql } from "./helpers/sqlite-inspect";
 let dir: TempDir;
 let dbPath: string;
 beforeEach(() => {
-	dir = TempDir.createSync("@omp-auth-salvage-");
+	dir = TempDir.createSync("omp-auth-salvage-");
 	dbPath = dir.join("agent.db");
 	vi.spyOn(logger, "warn").mockImplementation(() => {});
 });

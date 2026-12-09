@@ -59,8 +59,8 @@ let agentDir: TempDir;
 let tempDir: TempDir;
 
 beforeEach(() => {
-	agentDir = TempDir.createSync("@omp-resume-continuation-agent-");
-	tempDir = TempDir.createSync("@omp-resume-continuation-");
+	agentDir = TempDir.createSync("omp-resume-continuation-agent-");
+	tempDir = TempDir.createSync("omp-resume-continuation-");
 	setAgentDir(agentDir.join("agent"));
 });
 
@@ -495,7 +495,7 @@ describe("--resume of a session that continued in a sibling file", () => {
 		const { original, continuation } = await moveOff();
 		const byId = await argsFor("id", original);
 		// Another session's journal now sits at the original's path.
-		using otherDir = TempDir.createSync("@omp-resume-continuation-other-");
+		using otherDir = TempDir.createSync("omp-resume-continuation-other-");
 		await Bun.write(original, await Bun.file(await createSession(otherDir)).text());
 		const otherId = await readSessionHeaderId(original);
 		expect(otherId).not.toBe(byId.resume);

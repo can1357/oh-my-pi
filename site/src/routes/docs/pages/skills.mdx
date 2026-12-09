@@ -1,0 +1,202 @@
+---
+group: Customize
+slug: skills
+title: Skills
+lede: Use, install, and write skills so omp follows the right playbook for each kind of task.
+---
+
+A skill is a folder with a `SKILL.md` file: a playbook for one kind of work, such as reviewing a database migration or cutting a release. omp shows the model each skill's name and description. When your request matches one, the model reads the full playbook before it starts.
+
+A skill differs from a [context file](/docs/context-files), which is sent in full on every request. A skill's body costs nothing until it is used. It also differs from a [prompt template](/docs/prompt-templates), which runs only when you type its command.
+
+## Use a skill
+
+Ask for the task in plain words. If a skill's description matches, omp uses it:
+
+```text
+Review migrations/042_add_status.sql for locking and rollback risks.
+```
+
+To make sure a particular skill is used, name it with `/skill:<name>`:
+
+```text
+/skill:postgres Review migrations/042_add_status.sql for lock risk.
+```
+
+The token also works in the middle of a sentence: `Review this migration with /skill:postgres and propose a safer rollout.` Type `/skill:` to see the available names.
+
+A prompt on the command line can start with a skill too:
+
+```sh
+omp "/skill:postgres review migrations/042_add_status.sql"
+```
+
+## Write a skill
+
+Create `.omp/skills/release-check/SKILL.md` in your project:
+
+```md
+---
+name: release-check
+description: Use when preparing or reviewing a release. Checks the version, changelog, and build artifacts.
+---
+
+# Release check
+
+1. Find the version and the release tag.
+2. Confirm the changelog describes what shipped.
+3. Check the build artifacts before publishing.
+4. Report blockers before you change a tag or publish.
+```
+
+That is a complete skill. Call it with `/skill:release-check`, or ask omp to prepare a release and let the description match.
+
+### Frontmatter
+
+| Field | What it does |
+|---|---|
+| `description` | Tells the model when to use the skill. Required for skills in `.omp/skills/`. |
+| `name` | The name used in `/skill:<name>`. Defaults to the folder name. |
+| `hide: true` | Keeps the skill out of the list the model sees. You can still call it with `/skill:<name>`. |
+| `disable-model-invocation: true` | Same effect as `hide: true`, in the spelling other agents use. |
+| `enabled: false` | Turns the skill off without deleting it. |
+
+The description decides whether the skill is ever used, so make it concrete. Name the action, the thing acted on, and the boundary:
+
+```yaml
+description: Use when adding or reviewing Vitest tests in src/importer. Covers fixtures, snapshots, and integration setup.
+```
+
+### Supporting files
+
+Keep scripts, templates, and long reference material next to `SKILL.md` and mention them in the playbook by relative path:
+
+```text
+release-check/
+├── SKILL.md
+├── references/
+│   └── registry-checks.md
+└── scripts/
+    └── verify-artifacts.sh
+```
+
+When you call a skill with `/skill:<name>`, omp tells the model which folder the skill lives in, so relative paths resolve. The model can also read a file by its address, `skill://release-check/references/registry-checks.md`. Supporting files are not loaded or run automatically; the playbook must say when to use them.
+
+## Where skills are found
+
+Each skill is one folder directly inside a skills directory. `skills/postgres/SKILL.md` is found; `skills/databases/postgres/SKILL.md` is not.
+
+| Location | Scope | Notes |
+|---|---|---|
+| `.omp/skills/` | Project | Checked in the directory you start omp from and each parent up to the repository root. |
+| `~/.omp/agent/skills/` | User | Available in every project. |
+| `.claude/skills/` | Project | Checked up to the repository root. |
+| `.agents/skills/` or `.agent/skills/` | Project | Checked up to the repository root. |
+| `~/.agents/skills/` or `~/.agent/skills/` | User | Available in every project. |
+| `.codex/skills/`, `.opencode/skills/` | Project | Checked only in the directory you start omp from. |
+| Installed plugins | Either | A plugin can bundle skills. See [Plugins & marketplaces](/docs/plugins). |
+| Folders in `skills.customDirectories` | Either | Any other folder you list in settings. |
+
+omp does not read skills from another agent's home directory, such as `~/.claude/skills/` or `~/.codex/skills/`. Copy the ones you want into `~/.omp/agent/skills/`.
+
+When two different skills share a name, one keeps the plain name and the other stays reachable as `<namespace>/<name>`, for example `/skill:my-plugin/postgres`. A skill you wrote wins over one installed from the registry, and a skill in `skills.customDirectories` wins over the default locations. omp prints a warning that names both paths.
+
+> **Warning:** A project skill is part of the repository, so a repository you clone can bring instructions with it. Read a skill and its scripts before you rely on it. Skills run with the permissions your session already has.
+
+## Install skills from the registry
+
+omp has a public skill registry at `https://skills.omp.sh`. Search and install from inside a session:
+
+```text
+/skills search postgres
+/skills install @alice/pdf-tools
+/skills installed
+/skills update
+```
+
+| Command | What it does |
+|---|---|
+| `/skills search <query>` | Searches the registry. |
+| `/skills install <@scope/name>` | Installs into this project. Add `-g` to install for your user. Add `@<range>` to pin a version range. |
+| `/skills installed` | Lists installed registry skills. |
+| `/skills update` | Updates installed skills within their version ranges. Name packages to update only those. |
+
+A project install is recorded in `.omp/skills.json`. Commit that file, and a teammate gets the same skills by running `omp skill install` with no arguments.
+
+If a skill ships scripts, omp asks **Install skill with scripts?** before it installs.
+
+The same actions work from a shell:
+
+```sh
+omp skill search "pdf" --sort downloads
+omp skill install @alice/pdf-tools
+omp skill install -g @alice/pdf-tools@^1.2
+omp skill update
+omp skill uninstall @alice/pdf-tools
+omp skill list
+```
+
+`omp skill list` prints the skills a session in the current directory would load, with any warnings. Run `omp skill` with no arguments for the full list of actions, including `publish` for sharing your own.
+
+## Learned skills
+
+With auto-learn on, omp can write skills for itself. After the agent finishes, omp prompts it to capture what it learned, and that can create a new skill or improve an existing one. Auto-learn is experimental and off by default. Turn it on with **Auto-Learn (experimental)** in `/settings`, or:
+
+```sh
+omp config set autolearn.enabled true
+```
+
+Learned skills are stored in `~/.omp/agent/managed-skills/`, apart from the skills you write. omp shows a notice when it creates one. A skill you wrote always wins over a learned skill with the same name.
+
+| Command | What it does |
+|---|---|
+| `/skills learned` | Lists learned skills, with when each was created and updated and which sessions and projects it came from. |
+| `/skills forget <name>` | Deletes a learned skill. |
+
+## Control which skills load
+
+| You want to | Do this |
+|---|---|
+| Stop listing skills to the model for this session | `/skillful off`. Turn it back on with `/skillful on`. |
+| Stop listing skills by default | Set `skillful` to `false`. |
+| Run once with no skills | `omp --no-skills` |
+| Run once with only some skills | `omp --skills 'git-*,postgres'` |
+| Turn one skill off | Switch it off in `/extensions`, or add `skill:<name>` to the `disabledExtensions` setting. |
+| Keep a third-party skill but call it only by hand | Add its name to `skills.manualSkills`. |
+
+With the listing off, the model does not know which skills exist, which saves context. `/skill:<name>` still works.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `skillful` | `true` | Lists available skills in the system prompt. |
+| `skills.enabled` | `true` | Turns skill loading on or off entirely. |
+| `skills.enableSkillCommands` | `true` | Registers each skill as a `/skill:<name>` command. |
+| `skills.includeSkills` | `[]` | Name patterns to load. Empty means all. |
+| `skills.ignoredSkills` | `[]` | Name patterns to leave out. |
+| `skills.manualSkills` | `[]` | Name patterns to load but hide from the model. |
+| `skills.customDirectories` | `[]` | Extra folders to scan for skills. |
+| `autolearn.enabled` | `false` | Lets omp create and improve learned skills. |
+
+## When changes take effect
+
+omp reads a skill's body from disk each time the skill is used, so edits to the playbook apply the next time it runs.
+
+A skill added during a session is found the first time you call it by name. To refresh the list the model sees and the `/skill:` completions, run `/reload-plugins` or start a new session.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A skill never triggers on its own. | Rewrite its `description` to name the task in the words you use. Check that `/skillful` is on and the skill does not set `hide: true`. |
+| A skill in `.omp/skills/` is not found. | Add a `description` to its frontmatter. Check that `SKILL.md` is one folder deep. |
+| `/skill:<name>` is not offered. | Run `/reload-plugins`. Check that `skills.enableSkillCommands` is `true` and that the skill is on in `/extensions`. |
+| A skill from `~/.claude/skills/` is missing. | omp does not read that folder. Copy the skill to `~/.omp/agent/skills/`. |
+| Two skills have the same name. | The warning names both paths. Rename one, or call the second by its `<namespace>/<name>` form. |
+| `/skills install` fails with **This directory is not a project root; pass --global to install for your user.** | Run it inside a project, or add `-g`. |
+
+## Related
+
+- [Context files](/docs/context-files): instructions that apply to every task
+- [Prompt templates & keywords](/docs/prompt-templates): prompts you run by typing a command
+- [Plugins & marketplaces](/docs/plugins): install bundles that include skills
+- [Memory](/docs/memory): what else omp can remember across sessions
