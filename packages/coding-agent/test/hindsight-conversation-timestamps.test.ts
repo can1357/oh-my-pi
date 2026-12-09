@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -8,8 +10,8 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 
-function retainHarness(timestamp: string) {
-	const items: { content: string; timestamp: string }[] = [];
+function retainHarness(timestamp: string, settings = Settings.isolated(), retainTags?: string[]) {
+	const items: { content: string; timestamp: string; tags?: string[] }[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (_url, init) => {
 			const body = JSON.parse(String(init?.body));
@@ -23,7 +25,8 @@ function retainHarness(timestamp: string) {
 		sessionId,
 		client: new HindsightApi({ baseUrl: "http://hindsight.local" }),
 		bankId: "personal",
-		config: hindsightConfig({ bankId: "personal", scoping: "per-project-tagged" }),
+		config: hindsightConfig({ conversationTags: loadHindsightConfig(settings).conversationTags }),
+		retainTags,
 		session: {
 			sessionId,
 			sessionManager: {
@@ -155,5 +158,31 @@ describe("Hindsight conversation source timestamps", () => {
 		const retainedAt = Date.parse(items[0].timestamp);
 		expect(retainedAt).toBeGreaterThanOrEqual(before - 1_000);
 		expect(retainedAt).toBeLessThanOrEqual(Date.now());
+	});
+});
+
+describe("Hindsight conversation tags", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("trims and deduplicates configured tags against project and conversation tags", async () => {
+		const settings = Settings.isolated({
+			"hindsight.conversationTags": [" source:chat", "harness:omp ", " project:pi ", "source:chat"],
+		});
+		const { items, retain } = retainHarness(SESSION_START, settings, ["project:pi"]);
+		await retain();
+		expect(items[0].tags).toEqual(["project:pi", "source:chat", "harness:omp"]);
+	});
+
+	it("uses configured tags without a project tag and skips invalid entries", async () => {
+		const settings = Settings.isolated({ "hindsight.conversationTags": ["harness:omp", 42, " "] });
+		const { items, retain } = retainHarness(SESSION_START, settings);
+		await retain();
+		expect(items[0].tags).toEqual(["harness:omp"]);
+	});
+
+	it("preserves the original tags when no conversation tags are configured", async () => {
+		const { items, retain } = retainHarness(SESSION_START, Settings.isolated(), ["project:pi"]);
+		await retain();
+		expect(items[0].tags).toEqual(["project:pi"]);
 	});
 });
