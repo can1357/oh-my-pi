@@ -17,6 +17,7 @@
 ### Changed
 
 - Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+- Gemini Interactions (Google AI Ultra) streams now fail as a retryable stall after 5 minutes without an event, instead of waiting up to an hour
 
 ### Fixed
 
