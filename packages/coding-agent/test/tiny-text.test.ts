@@ -50,7 +50,7 @@ describe("preprocessTinyMessage", () => {
 
 	it("strips ANSI and XML noise while shortening full hashes", () => {
 		const prepared = preprocessTinyMessage(
-			"\u001b[31mmerge\u001b[0m <tool>ignore this output</tool> 54783db3f0f17c74cae81976f0e825a909deb71e",
+			"\u001b[31m\u001b]8;;https://example.org\u0007merge\u001b]8;;\u0007\u001b[0m <tool>ignore this output</tool> 54783db3f0f17c74cae81976f0e825a909deb71e",
 		);
 		expect(prepared).toBe("merge 54783db");
 	});

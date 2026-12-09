@@ -41,14 +41,13 @@ import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
-import type { CompactMode } from "../session/compact-modes";
+import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
-import type { ShakeMode } from "../session/shake-types";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
@@ -624,8 +623,9 @@ export interface InteractiveModeContext {
 	 */
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void;
 	/** Clear working rows, transient HUD/pending slots, streaming state, and pending tools. `viewOnly`
-	 *  (focus switch, main session unchanged) keeps the main session's compaction queues. */
-	clearTransientSessionUi(options?: { viewOnly?: boolean }): void;
+	 *  (focus switch, main session unchanged) keeps the main session's compaction queues;
+	 *  `sessionReplaced` (the main session is a different one now) also drops the old run's status and progress. */
+	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];

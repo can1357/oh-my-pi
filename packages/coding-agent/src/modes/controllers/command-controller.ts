@@ -46,6 +46,7 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
@@ -56,7 +57,13 @@ import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown"
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
-import { type CompactMode, findCompactMode } from "../../session/compact-modes";
+import {
+	type CompactMode,
+	findCompactMode,
+	formatShakeSummary,
+	type ShakeMode,
+	type ShakeResult,
+} from "../../session/compaction";
 import {
 	currentRuntimeIdentity,
 	formatRuntimeIdentity,
@@ -72,7 +79,6 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -103,6 +109,7 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
@@ -1442,8 +1449,6 @@ export class CommandController {
 	}
 
 	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
-		this.ctx.clearTransientSessionUi();
-
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1451,11 +1456,8 @@ export class CommandController {
 			}
 		}
 		if (!(await this.ctx.session.newSession(options))) return;
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
-		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+		// Unfocus any subagent before resetting the transcript so the new session starts on main.
+		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
@@ -1463,7 +1465,7 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
+		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
 		this.ctx.present(() => successLineView(label));
@@ -1502,10 +1504,11 @@ export class CommandController {
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.clearTransientSessionUi();
+		this.ctx.resetTranscript();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
@@ -2279,7 +2282,11 @@ export class CommandController {
 
 		const dropped =
 			result.toolResultsDropped +
+			(result.toolResultsCompacted ?? 0) +
 			result.blocksDropped +
+			(result.blocksCompacted ?? 0) +
+			(result.proseDropped ?? 0) +
+			(result.proseCompacted ?? 0) +
 			(result.imagesDropped ?? 0) +
 			(result.thinkingBlocksDropped ?? 0) +
 			(result.interruptedThinkingNotesDropped ?? 0);
@@ -2310,17 +2317,24 @@ export class CommandController {
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
-		if (session.isBackgroundCompacting || (background && session.isCompacting)) {
+		if (
+			session.isBackgroundCompacting ||
+			(background && session.isCompacting) ||
+			// A foreground `/compact` already running on this session (the composer stays usable while
+			// another view is focused).
+			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
+		) {
 			this.ctx.showWarning("Context compaction is already in progress");
 			return "failed";
 		}
 		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
 		const inView = () =>
-			!background || (this.ctx.viewSession === session && this.ctx.sessionManager.getSessionId() === sessionId);
+			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
 		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
 		const label = background ? `${verb} in the background` : verb;
 		const startedAt = Date.now();
+		let manualSpec: WorkingSpec | undefined;
 		if (background) {
 			// The composer stays free: the run takes the status row only while no turn holds it.
 			this.ctx.hud.status.background.run.set({
@@ -2329,12 +2343,16 @@ export class CommandController {
 				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
 			});
 		} else {
-			this.ctx.showWorking("maintenance", {
+			manualSpec = {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
-			});
+			};
+			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
+			if (this.ctx.viewSession === session) {
+				this.ctx.showWorking("maintenance", manualSpec);
+			}
 		}
 
 		let outcome: CompactionOutcome = "ok";
@@ -2342,8 +2360,14 @@ export class CommandController {
 			try {
 				await session.compact(instructions, options);
 			} finally {
-				if (background) this.ctx.hud.status.background.run.set(undefined);
-				else this.ctx.clearWorking("maintenance");
+				if (background) {
+					this.ctx.hud.status.background.run.set(undefined);
+				} else {
+					if (manualSpec) this.ctx.eventController.clearManualCompactionSpec(session, manualSpec);
+					if (this.ctx.viewSession === session) {
+						this.ctx.clearWorking("maintenance");
+					}
+				}
 			}
 			if (inView()) {
 				this.ctx.rebuildChatFromMessages();
@@ -2441,11 +2465,8 @@ function resolveProviderUsageTotal(reports: UsageReport[]): number {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme): string {
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window") return "";
-	if (normalizedLabel.includes(normalizedWindow)) return "";
-	return uiTheme.fg("dim", `(${windowLabel})`);
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
 /** ` (org · plan)` suffix for providers whose orgName is an organization. */

@@ -108,6 +108,7 @@ export const IMAGE_GENERATION_APIS = [
 	"openai-responses",
 	"openai-codex-responses",
 	"factory-droid-agent",
+	"antigravity-acp",
 ] as const;
 export type ImageGenerationApi = (typeof IMAGE_GENERATION_APIS)[number];
 

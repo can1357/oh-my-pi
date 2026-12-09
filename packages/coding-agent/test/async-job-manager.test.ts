@@ -8,6 +8,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { logger } from "@oh-my-pi/pi-utils";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
@@ -291,6 +293,75 @@ describe("AsyncJobManager", () => {
 
 		expect(manager.getJob(jobId)?.status).toBe("cancelled");
 		expect(completions).toHaveLength(0);
+	});
+
+	test("a quick unattended child is silent, but its result reaches one explicit wait", async () => {
+		const { manager, completions } = recordingManager();
+		const id = manager.register("bash", "quick helper", async () => "exit 0", {
+			origin: "shellChild",
+			quietEligible: true,
+			holdsRun: false,
+		});
+		await settle(manager);
+		expect(completions).toEqual([]);
+		const tool = new WaitTool({
+			asyncJobManager: manager,
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			hasUI: false,
+		});
+		const first = await tool.execute("first", {});
+		expect(first.details?.jobs?.map(job => job.id)).toContain(id);
+		expect(manager.getJob(id)?.resultText).toBe("exit 0");
+		expect((await tool.execute("second", {})).details?.jobs).toEqual([]);
+		await manager.dispose();
+	});
+
+	test("a quick shell-child failure and a watched quick success are not quiet", async () => {
+		const { manager, completions } = recordingManager();
+		const options = { origin: "shellChild", quietEligible: true } as const;
+		const failed = manager.register(
+			"bash",
+			"fail",
+			async () => {
+				throw new Error("exit 7");
+			},
+			options,
+		);
+		const done = Promise.withResolvers<string>();
+		const watched = manager.register("bash", "watched", () => done.promise, options);
+		manager.watchJobs([watched]);
+		done.resolve("requested");
+		await settle(manager);
+		manager.unwatchJobs([watched]);
+		await manager.drainDeliveries();
+		expect(completions).toEqual([
+			{ jobId: failed, text: "exit 7" },
+			{ jobId: watched, text: "requested" },
+		]);
+		await manager.dispose();
+	});
+
+	test("a late receipt from an evicted generation cannot consume a new job under the same id", async () => {
+		const delivery = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({ onJobComplete: () => delivery.promise });
+		const old = manager.register("bash", "old", async () => "old", { id: "shared" });
+		await manager.waitForAll();
+		manager.evictCompletedJobs();
+		const fresh = manager.register("bash", "new", async () => "new", {
+			id: "shared",
+			origin: "shellChild",
+			quietEligible: true,
+		});
+		expect(fresh).toBe(old);
+		await manager.waitForAll();
+		delivery.resolve();
+		await manager.drainDeliveries();
+		expect(manager.isJobResultConsumed(fresh)).toBe(false);
+		expect(manager.consumeJobResults([fresh])).toBe(1);
+		await manager.dispose();
 	});
 
 	test("bounds owner-job reap while preserving late settlement", async () => {
@@ -764,12 +835,14 @@ describe("AsyncJobManager", () => {
 				await release.promise;
 				return "built";
 			},
-			{ id: "build", ownerId: "Sub" },
+			{ id: "build", ownerId: "Sub", origin: "shellChild", holdsRun: false, quietEligible: true },
 		);
 		const done = manager.register("bash", "done", async () => "done", { id: "done", ownerId: "Sub" });
 		await manager.getJob(done)?.promise;
 
-		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
+		expect(manager.transferJobs("Sub", "Main")).toEqual([
+			{ id: build, label: "build", deadlineAt: undefined, observeOnly: true },
+		]);
 		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
 		expect(reap.settled).toBe(true);
 		expect(manager.getJob(build)?.status).toBe("running");

@@ -181,6 +181,8 @@ export function createSessionStub(
 		waitForRunEnd: async () => {},
 		getAsyncJobSnapshot: () => null,
 		subscribe: vi.fn(() => () => {}),
+		subscribeRunState: vi.fn(() => () => {}),
+		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
 	if (overrides) layer(stub, overrides);
 	return stub as unknown as AgentSession;

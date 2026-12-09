@@ -1,7 +1,8 @@
+import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
+import { DEFAULT_SPOTLIGHT_URL, MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
 
@@ -11,6 +12,8 @@ const WARM_TIMEOUT_MS = 120_000;
 export const DENIED_BACKOFF_MS = 6 * 60 * 60_000;
 /** Pause after a 429 or 503 that names no usable `Retry-After`. */
 const BUSY_BACKOFF_MS = 60_000;
+/** Keep short ranking and warm-up requests as ordinary JSON. */
+const ZSTD_THRESHOLD_BYTES = 16 * 1024;
 
 /** An answer that stands until `until`: requests in between fail with it instead of being sent. */
 interface Pause {
@@ -38,6 +41,39 @@ function deniedKey(url: string, token: string): string {
 	return `${url}\n${accountOf(token)}`;
 }
 
+/**
+ * Whether `token`'s Stencil account is currently under a process-wide
+ * 403 `waitlisted`/`forbidden` denial at `url` (see {@link DENIED_BACKOFF_MS}).
+ */
+export function isSpotlightAccessDenied(url: string, token: string): boolean {
+	const pause = pauses.get(deniedKey(url, token));
+	return pause !== undefined && pause.until > Date.now();
+}
+
+/**
+ * What a non-200 answer says: Cloud's `{ error, message }`, else the text of whatever answered in Cloud's place. A
+ * Cloudflare challenge or an HTML page (a firewall block, a proxy's error page) reduces to one line, tagged with its
+ * `cf-ray` so the refusal can be found in Cloudflare's security events.
+ */
+function refusalOf(response: Response, text: string): { code: string | null; message: string } {
+	try {
+		const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+		return {
+			code: typeof parsed.error === "string" ? parsed.error : null,
+			message: typeof parsed.message === "string" ? parsed.message : text.slice(0, 300),
+		};
+	} catch {
+		// Not Cloud's JSON: something in front of it answered.
+	}
+	const headers = response.headers;
+	const message =
+		headers.get("cf-mitigated") === "challenge"
+			? "Cloudflare challenged the request"
+			: (summarizeHtmlErrorBody(text, response.status, headers.get("content-type")) ?? text.slice(0, 300));
+	const ray = headers.get("cf-ray");
+	return { code: null, message: ray ? `${message} (cf-ray ${ray})` : message };
+}
+
 /** Spotlight's `state`: the conversation context sent with the output. */
 export interface SpotlightState {
 	/** The user turn. */
@@ -55,7 +91,7 @@ export interface SpotlightRequest {
 	state: SpotlightState;
 	/** The command whose output the items are. */
 	source: string;
-	/** Output items, one or more lines each; at most 32,768 prompt tokens per question. */
+	/** Output items, one or more lines each; at most 1,048,576 prompt tokens per question (windowed server-side past 32K). */
 	items: readonly string[];
 	/** Question id → probe Spotlight scores each item's relevance under (1–32 questions). */
 	questions: Readonly<Record<string, string>>;
@@ -76,7 +112,7 @@ export interface SpotlightReply {
 export class SpotlightError extends Error {
 	constructor(
 		message: string,
-		/** HTTP status, or 0 when the request never got an answer. */
+		/** HTTP status (including a locally enforced 413), or 0 for non-HTTP errors. */
 		readonly status: number,
 		/** The error code the service sent, if any. */
 		readonly code: string | null,
@@ -208,7 +244,7 @@ export class SpotlightClient {
 		if (!this.#allowRequest()) throw new SpotlightError("spotlight: disabled by model policy", 0, "policy");
 		const questions: Record<string, { probe: string }> = {};
 		for (const id in request.questions) questions[id] = { probe: request.questions[id] };
-		const body = JSON.stringify({
+		const json = JSON.stringify({
 			model: this.model,
 			state: request.state,
 			source: request.source,
@@ -216,19 +252,32 @@ export class SpotlightClient {
 			questions,
 			thinking: request.thinking ?? "low",
 		});
+		const size = Buffer.byteLength(json);
+		if (size > MAX_SPOTLIGHT_BODY_BYTES) {
+			throw new SpotlightError("spotlight: JSON exceeds the 32 MiB limit", 413, "payload_too_large");
+		}
 		const deadline = AbortSignal.timeout(timeoutMs);
 		const started = performance.now();
+		const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let response: Response;
 		try {
+			requestSignal.throwIfAborted();
+			let body: string | Uint8Array = json;
+			if (size >= ZSTD_THRESHOLD_BYTES) {
+				const compressed = await Bun.zstdCompress(json, { level: 1 });
+				requestSignal.throwIfAborted();
+				if (compressed.byteLength < size) body = compressed;
+			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
 				headers: {
 					authorization: `Bearer ${token}`,
 					"content-type": "application/json",
+					...(typeof body !== "string" && { "content-encoding": "zstd" }),
 					"user-agent": USER_AGENT,
 				},
 				body,
-				signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+				signal: requestSignal,
 			});
 		} catch (error) {
 			const timedOut = deadline.aborted && !signal?.aborted;
@@ -241,15 +290,7 @@ export class SpotlightClient {
 		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
 		if (response.status !== 200) {
-			let code: string | null = null;
-			let message = text.slice(0, 300);
-			try {
-				const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-				if (typeof parsed.error === "string") code = parsed.error;
-				if (typeof parsed.message === "string") message = parsed.message;
-			} catch {
-				// A non-JSON body (proxy page) keeps its first characters as the message.
-			}
+			const { code, message } = refusalOf(response, text);
 			this.#pauseAfter(token, response, message, code);
 			throw new SpotlightError(`spotlight HTTP ${response.status}: ${message}`, response.status, code);
 		}

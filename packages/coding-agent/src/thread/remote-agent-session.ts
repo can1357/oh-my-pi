@@ -109,6 +109,8 @@ import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../sess
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { RawSseMirror } from "../debug/raw-sse-buffer";
+import { RequestMonitor, type RequestTraceState } from "../session/request-trace";
 import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -277,8 +279,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
-	/** Request traces stay on the worker that sends the requests. */
-	readonly requests = undefined;
+	/** Mirrors the home thread's request trace, kept current whether watched or not (see {@link applyRequest}). */
+	readonly requests = new RequestMonitor();
+	/** Mirrors the home thread's raw SSE capture while its viewer is open. */
+	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
@@ -494,6 +498,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get systemPrompt(): string[] {
 		return this.#view.systemPrompt;
+	}
+
+	get activeRepoRoot(): string | undefined {
+		return this.#view.activeRepoRoot;
 	}
 
 	get skills(): readonly Skill[] {
@@ -1017,6 +1025,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 	}
 
+	/**
+	 * Bridge only: a request's facts at home. Mirrors the live trace (or the one
+	 * that just ended) and routes its restart back to the worker.
+	 */
+	applyRequest(state: RequestTraceState): void {
+		if (this.#closed !== undefined) return;
+		this.requests.mirror(state, () => this.#notify("restartRequest"));
+	}
+
+	/** The home thread's captured raw SSE stream as text; a live view reads {@link rawSseDebugBuffer} instead. */
+	rawSseText(): Promise<string> {
+		return this.#command("rawSseText");
+	}
+
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
@@ -1050,6 +1072,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
+		this.requests.dispose();
+		this.rawSseDebugBuffer.close();
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
