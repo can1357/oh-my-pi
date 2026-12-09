@@ -278,6 +278,14 @@ describe("collab registry", () => {
 		expect((await listCollabHosts({ dir })).map(host => [host.sessionId, host.busy])).toEqual([["older-host", null]]);
 	});
 
+	it("keeps a legacy host's unclassified input distinct from no input", async () => {
+		const dir = await tempDir();
+		await publish(dir, makeFixture({ inputRequired: true }));
+		const [host] = await listCollabHosts({ dir });
+		expect(host?.inputRequired).toBe(true);
+		expect(host).not.toHaveProperty("inputKind");
+	});
+
 	it("keeps both URLs and room secrets off disk even after resolving links", async () => {
 		const dir = await tempDir();
 		const f = makeFixture();

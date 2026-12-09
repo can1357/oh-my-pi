@@ -573,6 +573,24 @@ describe("collab host registry lifecycle (#6099)", () => {
 		expect((await listed())[0]!.busy).toBe(false);
 	});
 
+	it("lists the most urgent mirrored input, falling back as each request closes", async () => {
+		const host = await start(makeHostContext().ctx);
+		const dialog = new AbortController();
+		const approval = new AbortController();
+		const ask = new AbortController();
+		host.requestGuestUi({ kind: "editor", title: "Instructions" }, dialog.signal);
+		expect((await listed())[0]).toMatchObject({ inputRequired: true, inputKind: "dialog" });
+		host.requestGuestUi({ kind: "select", approval: true, title: "Allow?", options: ["Yes"] }, approval.signal);
+		host.requestGuestUi({ kind: "editor", ask: true, title: "Which project?" }, ask.signal);
+		expect((await listed())[0]?.inputKind).toBe("approval");
+		approval.abort();
+		expect((await listed())[0]?.inputKind).toBe("ask");
+		ask.abort();
+		expect((await listed())[0]?.inputKind).toBe("dialog");
+		dialog.abort();
+		expect((await listed())[0]).toMatchObject({ inputRequired: false, inputKind: null });
+	});
+
 	it("suspends mirroring and discovery while another session is active and resumes when the switch rolls back", async () => {
 		const { ctx, state } = makeHostContext();
 		await start(ctx);

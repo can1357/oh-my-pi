@@ -379,6 +379,16 @@ export class CollabHost {
 		return this.#pendingUi.size > 0;
 	}
 
+	#inputKind(): CollabHostSnapshot["inputKind"] {
+		let kind: "ask" | "dialog" | null = null;
+		for (const { request } of this.#pendingUi.values()) {
+			if (request.kind === "select" && request.approval) return "approval";
+			if (request.ask) kind = "ask";
+			else kind ??= "dialog";
+		}
+		return kind;
+	}
+
 	get relayConnected(): boolean {
 		return this.#relayConnected;
 	}
@@ -815,6 +825,7 @@ export class CollabHost {
 			participants: this.participants.length,
 			relayConnected: this.#relayConnected,
 			inputRequired: this.inputRequired,
+			inputKind: this.#inputKind(),
 			// Same source as the guest footer's `isStreaming`, read at query time:
 			// true for the whole turn, including tool execution, and false once
 			// the agent ends — so a poller sees the session stop while the room

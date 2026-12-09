@@ -5,6 +5,7 @@
 ### Added
 
 - Added `isCompacting` and `isRetrying` to the collaboration `SessionState` API ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield))
+- Collab guests can distinguish ask and form prompts from ordinary selectors and editors ([#22028](https://github.com/can1357/oh-my-pi/pull/22028) by [@alphastorm](https://github.com/alphastorm))
 
 ## [19.4.9] - 2026-12-08
 
