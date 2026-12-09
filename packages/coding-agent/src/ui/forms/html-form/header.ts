@@ -7,6 +7,18 @@ export function sanitizeAskTitle(title: string | undefined): string | undefined 
 	return flattenLine(sanitizeText(title)).trim() || undefined;
 }
 
+/** Format the shared heading across TUI dialogs, field-by-field fallbacks, and ACP elicitation. */
+export function formatAskHeading(options?: {
+	title?: string;
+	sourceAgentId?: string;
+	nonBlocking?: boolean;
+}): string | undefined {
+	const title = sanitizeAskTitle(options?.title);
+	const source = sanitizeAskTitle(options?.sourceAgentId);
+	const base = source && title ? `${source}: ${title}` : source ? `Ask · ${source}` : title;
+	return options?.nonBlocking ? (base ? `${base} · async` : "Ask · async") : base;
+}
+
 /** Format the ask header metadata (`progress · +N queued`), omitting empty segments. */
 export function formatAskHeaderMeta(progress: string, queued?: number): string {
 	const queuedLabel = queued !== undefined && queued > 0 ? `+${queued} queued` : "";

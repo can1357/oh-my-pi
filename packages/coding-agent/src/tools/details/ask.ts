@@ -10,4 +10,6 @@ export interface AskToolDetails {
 	timedOut?: boolean;
 	/** Background job id when dispatched with `async: true`. */
 	asyncJobId?: string;
+	/** True when dismissed by the user without aborting the turn. */
+	cancelled?: boolean;
 }

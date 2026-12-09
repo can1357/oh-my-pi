@@ -302,6 +302,10 @@ export interface ExtensionUIDialogOptions {
 	 * TUI/ACP/fallback render `title`; interactive TUI honors `nonBlocking`; RPC forwards `html`/`timeout`.
 	 */
 	nonBlocking?: boolean;
+	/** Originating agent ID when a subagent bridges `ask` through the root UI. */
+	sourceAgentId?: string;
+	/** Originating working directory for resolving relative media paths in bridged forms. */
+	cwd?: string;
 }
 
 /** Raw terminal input listener for extensions. */

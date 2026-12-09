@@ -41,6 +41,7 @@ export interface AskDetails {
 	/** The deadline submitted the form's current values instead of the user. */
 	readonly timedOut?: boolean;
 	readonly asyncJobId?: string;
+	readonly cancelled?: boolean;
 }
 
 interface AskArgs {
@@ -69,8 +70,10 @@ export interface AskTerm {
 	/** The args still stream in. */
 	readonly spinning?: boolean;
 	readonly asyncJobId?: string;
+	readonly cancelled?: boolean;
 }
 
+export const ASK_CANCELLED_LABEL = "Cancelled by user";
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
 const NO_ANSWER = "(no answer)";
 
@@ -331,6 +334,13 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 				head: deckHead(form) ?? askHead(title ?? namedQuestions(form)[0]),
 				body: <text spans={[{ t: status, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
 				term: { look: "ask", ...(title ? { title } : {}), asyncJobId: jobId } satisfies AskTerm,
+			};
+		}
+		if (result.details?.cancelled === true) {
+			return {
+				head: deckHead(form) ?? askHead(title ?? namedQuestions(form)[0]),
+				body: <text spans={[{ t: ASK_CANCELLED_LABEL, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
+				term: { look: "ask", ...(title ? { title } : {}), cancelled: true } satisfies AskTerm,
 			};
 		}
 		const answers = detailsAnswers(result.details);

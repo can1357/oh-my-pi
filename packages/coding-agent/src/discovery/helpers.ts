@@ -275,6 +275,8 @@ export interface ParsedAgentFields {
 	prewalk?: boolean | string;
 	/** `true` = advise with the default advisor-role model; string = advise with that model pattern. */
 	advisor?: boolean | string;
+	/** Explicit opt-in enabling bridged `ask` tool access for subagents. */
+	ask?: boolean;
 }
 
 /**
@@ -345,6 +347,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
 	const memory = parseBoolean(frontmatter.memory);
+	const ask = parseBoolean(frontmatter.ask);
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -386,6 +389,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		memory,
 		prewalk,
 		advisor,
+		ask,
 	};
 }
 

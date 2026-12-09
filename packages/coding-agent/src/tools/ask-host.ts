@@ -16,7 +16,7 @@ import type { Settings } from "../config/settings";
 import { cfgAskNotify } from "../modes/settings";
 import { actionKey, formatKeyHint } from "../ui/keys/hints";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
-import { sanitizeAskTitle } from "../ui/forms/html-form/header";
+import { formatAskHeading } from "../ui/forms/html-form/header";
 import {
 	cardContext,
 	cardQuestion,
@@ -41,7 +41,7 @@ import {
 
 export type AskDialogHostOptions = Pick<
 	ExtensionUIDialogOptions,
-	"signal" | "timeout" | "acceptImages" | "onAbandon" | "title" | "nonBlocking"
+	"signal" | "timeout" | "acceptImages" | "onAbandon" | "title" | "nonBlocking" | "sourceAgentId" | "cwd"
 >;
 
 /** Narrow form-presentation surface shared by live `AskTool`, `/tree` `#reanswerAsk`, and bridged subagents. */
@@ -49,6 +49,24 @@ export interface AskDialogHost {
 	presentForm(html: string, options?: AskDialogHostOptions): Promise<ExtensionFormDialogResult | undefined>;
 	notifyAsk(): void;
 	isAvailable(): boolean;
+}
+
+export const kAskDialogHost = Symbol.for("oh-my-pi.askDialogHost");
+
+/** Brand an {@link AskDialogHost} instance so thread RPC codecs can recognize it. */
+export function brandAskDialogHost<T extends AskDialogHost>(host: T): T {
+	Object.defineProperty(host, kAskDialogHost, { value: true, enumerable: false, configurable: true });
+	return host;
+}
+
+/** Type guard for branded {@link AskDialogHost} instances. */
+export function isAskDialogHost(value: unknown): value is AskDialogHost {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		kAskDialogHost in value &&
+		(value as Record<symbol, unknown>)[kAskDialogHost] === true
+	);
 }
 
 export interface LinkedUserSteeringSignal {
@@ -158,6 +176,7 @@ async function promptWithTimeout<T>(
 	const dialogOptions: ExtensionUIDialogOptions = {
 		title: baseOptions?.title,
 		nonBlocking: baseOptions?.nonBlocking,
+		sourceAgentId: baseOptions?.sourceAgentId,
 		timeout,
 		signal: dialogSignal,
 		onTimeout: () => {
@@ -329,7 +348,12 @@ async function askText(
 				ui.editor(
 					title,
 					prefill,
-					{ signal, title: baseOptions?.title, nonBlocking: baseOptions?.nonBlocking },
+					{
+						signal,
+						title: baseOptions?.title,
+						nonBlocking: baseOptions?.nonBlocking,
+						sourceAgentId: baseOptions?.sourceAgentId,
+					},
 					field.multiline ? undefined : { promptStyle: true },
 				),
 			);
@@ -377,8 +401,7 @@ async function askFieldByField(
 	form: HtmlForm,
 	dialogOptions: AskDialogHostOptions | undefined,
 ): Promise<{ data: HtmlFormData; timedOut: boolean } | undefined> {
-	const normalizedTitle = sanitizeAskTitle(dialogOptions?.title);
-	const effectiveOptions = dialogOptions ? { ...dialogOptions, title: normalizedTitle } : undefined;
+	const effectiveOptions = dialogOptions ? { ...dialogOptions, title: formatAskHeading(dialogOptions) } : undefined;
 	const data = defaultFormData(form);
 	const partialData: HtmlFormData = {};
 	const questions = fieldQuestions(form);
@@ -461,7 +484,7 @@ export function createUiAskDialogHost(
 	settings: Settings,
 	options?: { allowNotify?: boolean },
 ): AskDialogHost {
-	return {
+	return brandAskDialogHost({
 		isAvailable(): boolean {
 			return getUi() !== undefined;
 		},
@@ -491,5 +514,5 @@ export function createUiAskDialogHost(
 			const form = parseHtmlForm(html);
 			return await askFieldByField(ui, form, dialogOptions);
 		},
-	};
+	});
 }

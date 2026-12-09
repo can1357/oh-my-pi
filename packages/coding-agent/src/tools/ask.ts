@@ -176,7 +176,11 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	readonly description = prompt.render(askDescription);
 
 	static createIf(session: ToolSession): AskTool | null {
-		return (session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk ? new AskTool(session) : null;
+		return (session.canPromptUser ?? session.hasUI) ||
+			Boolean(session.askHost?.isAvailable()) ||
+			session.advertiseHeadlessAsk
+			? new AskTool(session)
+			: null;
 	}
 
 	async #answerImageBlocks(
@@ -278,9 +282,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			? createUiAskDialogHost(() => localUi, this.session.settings, {
 					allowNotify: this.session.tuiTranscript === true,
 				})
-			: undefined;
-		// Headless fallback
-		if (!host || !host.isAvailable()) {
+			: this.session.askHost;
+		if (!host?.isAvailable()) {
 			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
 			// prompt-cache prefix. Aborting would end its run with no final answer, and the
 			// parent would receive an empty result; let the model put the question there.
@@ -315,6 +318,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 
 		const isAsync = params.async === true;
+		const sourceAgentId = (this.session.taskDepth ?? 0) > 0 ? (this.session.getAgentId?.() ?? undefined) : undefined;
 		const title =
 			typeof params.title === "string" ? flattenLine(sanitizeText(params.title)).trim() || undefined : undefined;
 		if (
@@ -373,6 +377,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 						acceptImages: true,
 						title,
 						nonBlocking: true,
+						sourceAgentId,
+						cwd: this.session.cwd,
 					});
 					if (ctx.signal.aborted) {
 						throw new AbortError(ctx.signal);
@@ -433,6 +439,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		};
 		const cancelAsk = (): AgentToolResult<AskToolDetails> => {
 			if (steering.userSteered()) throw abortError();
+			if (!localUi) {
+				return {
+					content: [{ type: "text", text: ASK_CANCELLED_NON_ABORTING }],
+					details: { answers: [], cancelled: true },
+				};
+			}
 			context?.abort();
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
@@ -441,15 +453,22 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 		let answered: ExtensionFormDialogResult | undefined;
 		try {
-			answered = await host.presentForm(html, {
-				timeout: timeoutMs,
-				signal: steering.signal,
-				acceptImages: true,
-				title,
-				onAbandon: partial => {
-					given = partial;
-				},
-			});
+			const presentSync = () =>
+				host.presentForm(html, {
+					timeout: timeoutMs,
+					signal: steering.signal,
+					acceptImages: true,
+					title,
+					sourceAgentId,
+					cwd: this.session.cwd,
+					onAbandon: partial => {
+						given = partial;
+					},
+				});
+			answered =
+				!localUi && timeoutMs === undefined && this.session.trackUserWait
+					? await this.session.trackUserWait(presentSync)
+					: await presentSync();
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
 			throw error;

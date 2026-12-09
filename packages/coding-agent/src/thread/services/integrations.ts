@@ -25,11 +25,23 @@
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
-import type { TSchema } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
-import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
+import type {
+	ExtensionFactory,
+	ExtensionFormDialogResult,
+	PreparedExtension,
+} from "../../extensibility/extensions/types";
+import {
+	type AskDialogHost,
+	type AskDialogHostOptions,
+	brandAskDialogHost,
+	isAskDialogHost,
+} from "../../tools/ask-host";
+import type { OptionNote } from "../../tools/html-form/data";
+import { type ImageAttachmentSource, imageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import {
 	MCPManager,
@@ -42,7 +54,7 @@ import { AgentRegistry } from "../../registry/agent-registry";
 import type { ExecutorOptions } from "../../task/executor";
 import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
-import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
+import { RpcClosedError, type RpcCodec, type RpcServe, rpcSync } from "../rpc";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
@@ -54,6 +66,8 @@ import { toolContextCodec } from "./tool-context";
 export const LOCAL_PROTOCOL_OPTIONS_KIND = "local-protocol-options";
 /** Codec kind of `PreparedExtension`. */
 export const PREPARED_EXTENSION_KIND = "prepared-extension";
+/** Codec kind of `AskDialogHost`. */
+export const ASK_DIALOG_HOST_KIND = "ask-dialog-host";
 
 /** Boot globals of {@link integrationsThreadService}. */
 export interface IntegrationsThreadGlobals {
@@ -205,6 +219,160 @@ const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
 	is: isLocalProtocolOptions,
 	encode: encodeLocalProtocolOptions,
 	decode: decodeLocalProtocolOptions,
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AskDialogHost
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface WireImageWithSource {
+	readonly image: ImageContent;
+	readonly source?: ImageAttachmentSource;
+}
+
+interface WireFormDialogResult {
+	readonly data: ExtensionFormDialogResult["data"];
+	readonly timedOut?: boolean;
+	readonly notes?: Array<Omit<OptionNote, "images"> & { images?: WireImageWithSource[] }>;
+	readonly images?: Array<[string, WireImageWithSource[]]>;
+}
+
+type WireAskDialogHostOptions = Omit<AskDialogHostOptions, "onAbandon"> & {
+	readonly onAbandon?: (partial: WireFormDialogResult) => void;
+};
+
+interface WireAskDialogHost {
+	presentForm(html: string, opts?: WireAskDialogHostOptions): Promise<WireFormDialogResult | undefined>;
+	notifyAsk(): void;
+	isAvailable(): boolean;
+}
+
+function isWireAskDialogHost(value: unknown): value is WireAskDialogHost {
+	if (typeof value !== "object" || value === null) return false;
+	return (
+		typeof Reflect.get(value, "presentForm") === "function" &&
+		typeof Reflect.get(value, "notifyAsk") === "function" &&
+		typeof Reflect.get(value, "isAvailable") === "function"
+	);
+}
+
+function encodeImageWithSource(image: ImageContent): WireImageWithSource {
+	const source = imageAttachmentSource(image);
+	return source ? { image, source } : { image };
+}
+
+function encodeFormResult(result: ExtensionFormDialogResult): WireFormDialogResult {
+	const notes = result.notes?.map(note => ({
+		...note,
+		images: note.images?.map(encodeImageWithSource),
+	}));
+	const images =
+		result.images instanceof Map
+			? Array.from(result.images.entries(), ([name, list]): [string, WireImageWithSource[]] => [
+					name,
+					list.map(encodeImageWithSource),
+				])
+			: undefined;
+	return {
+		data: result.data,
+		...(result.timedOut !== undefined ? { timedOut: result.timedOut } : undefined),
+		...(notes ? { notes } : undefined),
+		...(images ? { images } : undefined),
+	};
+}
+
+function decodeFormResult(wire: WireFormDialogResult): ExtensionFormDialogResult {
+	const notes = wire.notes?.map(note => ({
+		...note,
+		images: note.images?.map(entry =>
+			entry.source ? tagImageAttachmentSource(entry.image, entry.source.path, entry.source.kind) : entry.image,
+		),
+	}));
+	const images = Array.isArray(wire.images)
+		? new Map<string, ImageContent[]>(
+				wire.images.map(([name, list]) => [
+					name,
+					list.map(entry =>
+						entry.source
+							? tagImageAttachmentSource(entry.image, entry.source.path, entry.source.kind)
+							: entry.image,
+					),
+				]),
+			)
+		: undefined;
+	return {
+		data: wire.data,
+		...(wire.timedOut !== undefined ? { timedOut: wire.timedOut } : undefined),
+		...(notes ? { notes } : undefined),
+		...(images ? { images } : undefined),
+	};
+}
+
+function encodeAskDialogHost(host: AskDialogHost): WireAskDialogHost {
+	return {
+		presentForm: async (html: string, opts?: WireAskDialogHostOptions) => {
+			const onAbandon = opts?.onAbandon;
+			const wrappedOpts: AskDialogHostOptions | undefined = onAbandon
+				? {
+						...opts,
+						onAbandon: given => {
+							try {
+								void Promise.resolve(onAbandon(encodeFormResult(given))).catch(err => {
+									logger.debug("ask-dialog-host: onAbandon failed", { err });
+								});
+							} catch (err) {
+								logger.debug("ask-dialog-host: onAbandon failed", { err });
+							}
+						},
+					}
+				: opts
+					? { ...opts, onAbandon: undefined }
+					: undefined;
+			const result = await host.presentForm(html, wrappedOpts);
+			return result ? encodeFormResult(result) : undefined;
+		},
+		notifyAsk: () => host.notifyAsk(),
+		isAvailable: rpcSync(() => host.isAvailable()),
+	};
+}
+
+function decodeAskDialogHost(data: unknown): AskDialogHost {
+	if (!isWireAskDialogHost(data)) {
+		throw new Error("ask-dialog-host: malformed wire value");
+	}
+	return brandAskDialogHost({
+		presentForm: async (html: string, opts?: AskDialogHostOptions) => {
+			const onAbandon = opts?.onAbandon;
+			const wrappedOpts: WireAskDialogHostOptions | undefined = onAbandon
+				? {
+						...opts,
+						onAbandon: given => onAbandon(decodeFormResult(given)),
+					}
+				: opts
+					? { ...opts, onAbandon: undefined }
+					: undefined;
+			const wire = await data.presentForm(html, wrappedOpts);
+			return wire ? decodeFormResult(wire) : undefined;
+		},
+		notifyAsk: () => {
+			void Promise.resolve(data.notifyAsk()).catch(() => {});
+		},
+		isAvailable: () => {
+			try {
+				return data.isAvailable() === true;
+			} catch (err) {
+				if (err instanceof RpcClosedError) return false;
+				throw err;
+			}
+		},
+	});
+}
+
+const askDialogHostCodec: RpcCodec<AskDialogHost> = {
+	kind: ASK_DIALOG_HOST_KIND,
+	is: isAskDialogHost,
+	encode: encodeAskDialogHost,
+	decode: decodeAskDialogHost,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -459,6 +627,7 @@ function registerCodecs(link: MainThreadLink | WorkerThreadLink): void {
 	link.codec(toolContextCodec);
 	link.codec(localProtocolOptionsCodec);
 	link.codec(preparedExtensionCodec);
+	link.codec(askDialogHostCodec);
 }
 
 /** MCP, tool-context, local-protocol and prepared-extension bridging for subagent workers. */

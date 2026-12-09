@@ -73,6 +73,7 @@ function toFrontmatter(agent: AgentDefinition): Record<string, unknown> {
 	if (agent.memory !== undefined) frontmatter.memory = agent.memory;
 	if (agent.prewalk !== undefined) frontmatter.prewalk = agent.prewalk;
 	if (agent.advisor !== undefined) frontmatter.advisor = agent.advisor;
+	if (agent.ask !== undefined) frontmatter.ask = agent.ask;
 
 	return frontmatter;
 }

@@ -122,6 +122,21 @@ describe("task schema per-call model field", () => {
 	afterEach(() => vi.restoreAllMocks());
 });
 
+describe("task schema per-call ask field", () => {
+	it("advertises ask only when askEnabled is true", () => {
+		for (const batchEnabled of [false, true]) {
+			for (const isolationEnabled of [false, true]) {
+				const disabled = JSON.stringify(getTaskSchema({ batchEnabled, isolationEnabled }).toJsonSchema());
+				expect(disabled).not.toContain('"ask"');
+				const enabled = JSON.stringify(
+					getTaskSchema({ batchEnabled, isolationEnabled, askEnabled: true }).toJsonSchema(),
+				);
+				expect(enabled).toContain('"ask":{"type":"boolean"}');
+			}
+		}
+	});
+});
+
 describe("task spawn validation", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();

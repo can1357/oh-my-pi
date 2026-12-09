@@ -13,7 +13,7 @@ import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { FormBlock, FormField, HtmlForm } from "../../../tools/html-form/parse";
 import { MAX_PICTURE_ROWS, standaloneSvg } from "../../forms/html-form/media";
-import { type AskTerm, type AskTermAnswer, formatAsyncAskDispatched } from "../../tools/ask";
+import { ASK_CANCELLED_LABEL, type AskTerm, type AskTermAnswer, formatAsyncAskDispatched } from "../../tools/ask";
 import { type FigureRaster, rasterizeFigure, rasterLabel, trackFigureWork } from "../../transcript/figures/svg";
 import { blockLines, CAPTION_MAX_ROWS, styled } from "../forms/html-form";
 import {
@@ -261,6 +261,15 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 			glyph: theme.fg("accent", theme.symbols.symbol("tool.ask")),
 			title: askTitle,
 			description: formatAsyncAskDispatched(term.asyncJobId),
+		});
+		return { rows: wrap(head, cx.width) };
+	}
+	if (term?.cancelled) {
+		const head = statusLine(theme, {
+			glyph: theme.fg("muted", theme.symbols.symbol("tool.ask")),
+			title: askTitle,
+			titleColor: "muted",
+			description: ASK_CANCELLED_LABEL,
 		});
 		return { rows: wrap(head, cx.width) };
 	}

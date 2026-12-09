@@ -52,6 +52,8 @@ import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
 import type { WorkspaceTree } from "../workspace-tree";
 import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owner";
+import type { AskDialogHost } from "./ask-host";
+import type { UserWaitTracker } from "../extensibility/extensions/user-wait";
 import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
@@ -616,6 +618,12 @@ export interface ToolSession {
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Return image attachments visible to tools for resolving labels such as `Image #1`. */
 	getImageAttachments?: () => ImageAttachmentEntry[];
+	/** Root session's raw-UI ask host, propagated down spawn and revival trees. */
+	rootAskHost?: AskDialogHost;
+	/** Subagent-scoped ask host; set only when explicitly opted in. */
+	askHost?: AskDialogHost;
+	/** Session user-wait tracker, used by subagents for their own blocking bridged asks. */
+	trackUserWait?: UserWaitTracker;
 }
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;

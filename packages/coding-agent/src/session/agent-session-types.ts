@@ -55,6 +55,7 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
+import type { AskDialogHost } from "../tools/ask-host";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
@@ -338,6 +339,8 @@ export interface AgentSessionConfig {
 	 * passes its `interactivePrompts` option. Default: true.
 	 */
 	interactivePrompts?: boolean;
+	/** Root session's ask dialog host, forwarded across persisted subagent revival. */
+	rootAskHost?: AskDialogHost;
 	/** Whether the startup model may be replaced by refreshed same-selector registry metadata. */
 	rebindModelAfterDiscovery?: boolean;
 	/** Tool registry for LSP and settings. */
