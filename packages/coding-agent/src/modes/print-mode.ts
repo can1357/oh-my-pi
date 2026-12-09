@@ -33,7 +33,8 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import printYieldReminderTemplate from "../prompts/system/print-yield-reminder.md" with { type: "text" };
-import { isAsyncResultInjection } from "../session/async-job-delivery";
+import { holdsOwnerRun } from "../async/job-manager";
+import { type AsyncResultDetails, isAsyncResultInjection } from "../session/async-job-delivery";
 import { finalizeSubprocessOutput } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
@@ -437,6 +438,20 @@ async function runPrintModeCore(
 	// The run was aborted on purpose after a forced final section yield delivered the result.
 	let yieldAbortSent = false;
 	const yieldHandler = schemaRun ? subprocessToolRegistry.getHandler("yield") : undefined;
+	/**
+	 * Only results of jobs that hold the run supersede a yield: a passive job (`cmd &`, delivered as
+	 * `passive-job-result`) can never re-wake the run, so its result is only noted. The delivery message is
+	 * the same either way; the job manager tells them apart. A job already gone counts as holding, as in the executor.
+	 */
+	const holdsRunDelivery = (message: AgentMessage): boolean => {
+		const manager = session.asyncJobManager;
+		const jobs = message.role === "custom" ? (message.details as AsyncResultDetails | undefined)?.jobs : undefined;
+		if (!manager || !jobs?.length) return true;
+		return jobs.some(({ jobId }) => {
+			const job = manager.getJob(jobId);
+			return !job || holdsOwnerRun(job);
+		});
+	};
 	/** Forget the recorded result: a new prompt, or a background result that supersedes it, demands a fresh yield. */
 	const resetYieldState = (): void => {
 		if (!schemaRun) return;
@@ -453,7 +468,8 @@ async function runPrintModeCore(
 			event.type === "message_start" &&
 			yielded &&
 			!yieldAbortSent &&
-			isAsyncResultInjection(event.message)
+			isAsyncResultInjection(event.message) &&
+			holdsRunDelivery(event.message)
 		) {
 			// A background result arriving after a recorded yield supersedes it, as in the task executor, unless
 			// the run is already being ended on a forced final yield (the executor's aborted-run guard):
