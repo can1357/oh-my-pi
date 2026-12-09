@@ -345,6 +345,14 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+	/**
+	 * Documents a queue restore rendered into the draft, keyed by the `=>` shorthand body it produced.
+	 * The shorthand carries the delivery mode but not the exact text (the enumerated form indents
+	 * continuation lines), so an unedited restored draft re-queues these documents verbatim. Consumed
+	 * by the next submit: once the user edits the draft, its body no longer matches and it is parsed
+	 * as typed.
+	 */
+	#restoredQueueDraft: { body: string; messages: readonly RichText[] } | undefined;
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -1666,6 +1674,9 @@ export class InputController {
 
 			if (!text && !hasInputImages && !richText?.length) return;
 
+			// A restored queue draft carries its messages out of band; any other submit retires them.
+			const restoredQueue = this.#restoredQueueDraft;
+			this.#restoredQueueDraft = undefined;
 			const queueBody = parseQueueShorthand(text);
 			if (queueBody !== undefined) {
 				await this.#queueForYield(queueBody, {
@@ -1674,6 +1685,10 @@ export class InputController {
 					richText: stripDraftPrefix(richText, 2),
 					images: inputImages,
 					imageLinks: inputImageLinks,
+					messages:
+						restoredQueue && restoredQueue.body === parseQueueShorthand(raw.trim())
+							? restoredQueue.messages
+							: undefined,
 				});
 				return;
 			}
@@ -2535,6 +2550,8 @@ export class InputController {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			original?: { text: string; richText?: readonly RichTextPart[] };
+			/** Documents the draft was rendered from, when a queue restore wrote it (see {@link #restoredQueueDraft}). */
+			messages?: readonly RichText[];
 		},
 	): Promise<void> {
 		const composer = this.ctx.composer;
@@ -2547,8 +2564,11 @@ export class InputController {
 
 		const messages: { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[] }[] = [];
 		const hasAtoms = options.richText?.some(part => typeof part !== "string");
-		if (hasAtoms && options.richText) {
-			for (const rich of splitQueuedRichText(options.richText)) {
+		const documents =
+			options.messages?.map(message => flattenRichText(message)) ??
+			(hasAtoms && options.richText ? splitQueuedRichText(options.richText) : undefined);
+		if (documents) {
+			for (const rich of documents) {
 				const compacted = options.images ? compactImageAtoms(rich, options.images) : undefined;
 				const richText = compacted?.richText ?? rich;
 				const imageList = compacted?.keep.map(index => options.images![index]!) ?? options.images;
@@ -2962,21 +2982,32 @@ export class InputController {
 		const current = options?.currentText;
 		const draft =
 			current === undefined || current === composer.text() ? composer.richText() : legacyTextToRichText(current);
-		const queuedDraft = options?.queued && parseQueueShorthand(richTextToLlmText(draft).trim()) !== undefined;
-		const combined: RichText =
-			options?.queued && (queuedDraft || !flattenRichText(draft).length)
-				? formatQueuedRichText(
-						queuedDraft
-							? [...restored, ...splitQueuedRichText(stripDraftPrefix(flattenRichText(draft), 2) ?? [])]
-							: restored,
-					)
-				: [
-						...(options?.keepQueuePrefix
-							? [formatQueuedRichText(restored)]
-							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
-						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
-					];
+		const draftBody = parseQueueShorthand(richTextToLlmText(draft).trim());
+		// The shorthand cannot spell every message back (a message that is itself a list, or a
+		// multi-line one), so a queue restore keeps its documents next to the draft.
+		let messages: readonly RichText[] | undefined;
+		if (options?.queued && (draftBody !== undefined || !flattenRichText(draft).length)) {
+			// A draft an earlier restore wrote and nobody edited keeps its documents too.
+			const earlier = this.#restoredQueueDraft;
+			const drafted =
+				draftBody === undefined
+					? []
+					: earlier?.body === draftBody
+						? earlier.messages
+						: splitQueuedRichText(stripDraftPrefix(flattenRichText(draft), 2) ?? []);
+			messages = [...restored, ...drafted];
+		}
+		const combined: RichText = messages
+			? formatQueuedRichText(messages)
+			: [
+					...(options?.keepQueuePrefix
+						? [formatQueuedRichText(restored)]
+						: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
+					...(flattenRichText(draft).length ? ["\n\n", draft] : []),
+				];
 		composer.setRichText(combined, images, links);
+		const body = messages && parseQueueShorthand(composer.expandedText().trim());
+		this.#restoredQueueDraft = messages && body !== undefined ? { body, messages } : undefined;
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}
