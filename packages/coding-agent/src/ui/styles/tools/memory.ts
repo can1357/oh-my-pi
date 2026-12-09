@@ -1,10 +1,10 @@
 /** The `memory` look (retain, recall, reflect): a status head, then the memories or matched lines. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { MemoryTerm } from "../../tools/memory";
 import { expandHint, standaloneErrorRows } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Retained memories listed while collapsed. */
 const COLLAPSED_ITEMS = 8;
@@ -16,8 +16,28 @@ function paintMemory(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as MemoryTerm | undefined;
 	if (!term) return { rows: [] };
 	const theme = cx.theme;
-	if (term.error !== undefined) return { rows: standaloneErrorRows(cx, term.error) };
-	const expanded = props.collapsed === false;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
+	if (term.error !== undefined) {
+		const rows = standaloneErrorRows(cx, term.error);
+		return {
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: visibleWidth(`${theme.symbols.symbol("status.error")} `),
+								node,
+								collapsed: expanded,
+							},
+						],
+					}
+				: {}),
+		};
+	}
 	const glyph = !term.result
 		? theme.fg("muted", theme.symbols.symbol("status.pending"))
 		: props.tone === "warning"
@@ -28,8 +48,15 @@ function paintMemory(node: UiNode, cx: PaintContext): Block {
 	if (term.outcome) head += ` ${theme.fg("dim", term.outcome)}`;
 	// A pending call wraps its query; a result keeps its head to one row.
 	const rows = term.result ? [truncate(head, cx.width, "")] : wrap(head, cx.width);
-	const more = (text: string | undefined) =>
+	const toggles: ToggleTarget[] = [];
+	if (foldable && rows.length > 0) {
+		toggles.push({ row: 0, height: 1, col: 0, width: visibleWidth(`${glyph} `), node, collapsed: expanded });
+	}
+	const more = (text: string | undefined) => {
+		const row = rows.length;
 		rows.push(truncate(`  ${text ? `${theme.fg("dim", text)} ` : ""}${expandHint(theme)}`, cx.width, ""));
+		if (foldable && !expanded) toggles.push({ row, height: 1, node, collapsed: false });
+	};
 	if (term.items && term.items.length > 0) {
 		const items = term.items;
 		const shown = expanded ? items : items.slice(0, COLLAPSED_ITEMS);
@@ -50,7 +77,7 @@ function paintMemory(node: UiNode, cx: PaintContext): Block {
 			else more(count);
 		}
 	}
-	return { rows };
+	return { rows, ...(foldable ? { toggles } : {}) };
 }
 
 defineToolLook("memory", { paint: paintMemory, margin: true });

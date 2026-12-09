@@ -9,12 +9,12 @@
  * Reads {@link ReadTerm} (and the `md` child of a Markdown read).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ReadTerm } from "../../tools/read";
-import { codeCellRows, markdownCellRows } from "./code-cell";
+import { codeCellPainted, type FramedCellResult, markdownCellPainted } from "./code-cell";
 import { fileLink } from "./file-common";
 import { bracketed, frameInner, frameRows, outcomeBg, statusIcon, statusLine } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
@@ -82,19 +82,32 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 	if (term?.conflicts)
 		title += ` ${theme.fg("warning", `(${theme.symbols.symbol("status.warning")} ${term.conflicts} conflict${term.conflicts === 1 ? "" : "s"})`)}`;
 	const output = warnings.length > 0 ? warnings.join("\n") : undefined;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const finish = (cell: FramedCellResult): Block => {
+		if (!foldable) return { rows: cell.rows };
+		const toggles: ToggleTarget[] = [];
+		if (cell.rows.length > 0) {
+			toggles.push({ row: 0, height: 1, col: 0, width: cell.headPrefixWidth, node, collapsed: expanded });
+			if (!expanded) {
+				for (const hintRow of cell.hintRows) toggles.push({ row: hintRow, height: 1, node, collapsed: false });
+				if (cell.bottomRow > 0) toggles.push({ row: cell.bottomRow, height: 1, node, collapsed: false });
+			}
+		}
+		return { rows: cell.rows, toggles };
+	};
 	if (phase === "markdown") {
 		const md = node.children().find(child => child.kind === "md");
 		const rendered = md && (term?.content ?? "").trim() ? cx.paint(md, Math.max(20, frameInner(width))).rows : [];
-		return {
-			rows: markdownCellRows(
+		return finish(
+			markdownCellPainted(
 				cx,
 				{ title, status: "complete", expanded, rendered, ...(output ? { output } : {}) },
 				width,
 			),
-		};
+		);
 	}
-	return {
-		rows: codeCellRows(
+	return finish(
+		codeCellPainted(
 			cx,
 			{
 				code: term?.content ?? "",
@@ -108,7 +121,7 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 			},
 			width,
 		),
-	};
+	);
 }
 
 defineToolLook("read", { paint: paintRead, margin: true });

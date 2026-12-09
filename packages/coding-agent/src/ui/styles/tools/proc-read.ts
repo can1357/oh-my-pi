@@ -7,8 +7,8 @@
  * Every row is cut to the width. Reads {@link ProcReadTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { jobLabel, type ProcJob, type ProcReadTerm, safeText } from "../../tools/proc-read";
@@ -51,8 +51,13 @@ function jobRow(cx: PaintContext, job: ProcJob): string {
 }
 
 /** A body quoted under a dim rail: its non-blank lines (3 collapsed, 12 expanded), each cut to 110 cells. */
-function quoted(theme: Theme, body: string, expanded: boolean, tone: string): string[] {
-	if (!body.trim()) return [];
+function quoted(
+	theme: Theme,
+	body: string,
+	expanded: boolean,
+	tone: string,
+): { readonly rows: string[]; readonly hasHint: boolean } {
+	if (!body.trim()) return { rows: [], hasHint: false };
 	const prefix = `  ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} `;
 	const source = body.split("\n").filter(line => line.trim());
 	const shown = source.slice(0, expanded ? EXPANDED_LINES : COLLAPSED_LINES);
@@ -64,11 +69,16 @@ function quoted(theme: Theme, body: string, expanded: boolean, tone: string): st
 		cut ||= clipped !== text;
 		return `${prefix}${theme.fg(tone, clipped)}`;
 	});
+	const hasHint = !expanded && (hidden > 0 || cut);
 	if (hidden > 0 || cut) {
 		const marker = hidden > 0 ? `… +${hidden} more lines` : "…";
 		rows.push(`${prefix}${theme.fg("dim", marker)}${expanded ? "" : ` ${expandHint(theme)}`}`);
 	}
-	return rows;
+	return { rows, hasHint };
+}
+
+function headerPrefixWidth(cx: PaintContext, glyph: "pending" | "error" | "info"): number {
+	return visibleWidth(`${statusIcon(cx, glyph)} `);
 }
 
 function header(
@@ -89,13 +99,21 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 	const term = props.term as unknown as ProcReadTerm;
 	const theme = cx.theme;
 	const expanded = isExpanded(props);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	let rows: string[];
-	if (term.phase === "call") rows = [header(cx, term, "pending")];
-	else if (term.phase === "error")
+	let headGlyph: "pending" | "error" | "info" = "info";
+	let hintRow: number | undefined;
+	if (term.phase === "call") {
+		headGlyph = "pending";
+		rows = [header(cx, term, "pending")];
+	} else if (term.phase === "error") {
+		headGlyph = "error";
 		rows = [header(cx, term, "error"), errorDetail(theme, term.error ?? "Process read failed.")];
-	else if (term.job)
-		rows = [header(cx, term, "info"), jobRow(cx, term.job), ...quoted(theme, term.log ?? "", expanded, "toolOutput")];
-	else if (term.service) {
+	} else if (term.job) {
+		const q = quoted(theme, term.log ?? "", expanded, "toolOutput");
+		rows = [header(cx, term, "info"), jobRow(cx, term.job), ...q.rows];
+		if (q.hasHint) hintRow = rows.length - 1;
+	} else if (term.service) {
 		const meta = [
 			theme.fg(stateColor(term.service.state), term.service.state),
 			...term.service.facts.map(fact => theme.fg("dim", fact)),
@@ -105,8 +123,10 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 		const visible = output
 			.slice(-limit)
 			.map(line => `  ${styleReplayedRow(truncate(safeText(line), LINE_WIDTH), "")}`);
+		const hasEarlier = !expanded && output.length > limit;
 		if (output.length > limit) visible.unshift(theme.fg("dim", `  … ${output.length - limit} earlier lines`));
 		rows = [header(cx, term, "info", meta), ...visible];
+		if (hasEarlier) hintRow = 1;
 	} else if (term.table) {
 		const { jobs, services, agents } = term.table;
 		const counts = [`${jobs.length} jobs`, `${services.length} services`];
@@ -124,6 +144,7 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 		];
 		const shown = expanded ? items : items.slice(0, COLLAPSED_ITEMS);
 		const tree = shown.map(item => [item]);
+		const hasMore = !expanded && shown.length < items.length;
 		if (shown.length < items.length)
 			tree.push([theme.fg("muted", `… ${items.length - shown.length} more processes`)]);
 		rows = [
@@ -136,10 +157,29 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 			...treeRows(theme, tree, Number.POSITIVE_INFINITY),
 			...(items.length ? [] : [theme.fg("dim", "No background jobs or services.")]),
 		];
-	} else rows = [header(cx, term, "info"), ...quoted(theme, term.text ?? "", expanded, "toolOutput")];
-	return {
-		rows: rows.flatMap(row => row.split("\n")).map(row => truncate(row, cx.width)),
-	};
+		if (hasMore && items.length > 0) hintRow = rows.length - 1;
+	} else {
+		const q = quoted(theme, term.text ?? "", expanded, "toolOutput");
+		rows = [header(cx, term, "info"), ...q.rows];
+		if (q.hasHint) hintRow = rows.length - 1;
+	}
+	const paintedRows = rows.flatMap(row => row.split("\n")).map(row => truncate(row, cx.width));
+	if (!foldable) return { rows: paintedRows };
+	const toggles: ToggleTarget[] = [];
+	if (paintedRows.length > 0) {
+		toggles.push({
+			row: 0,
+			height: 1,
+			col: 0,
+			width: headerPrefixWidth(cx, headGlyph),
+			node,
+			collapsed: expanded,
+		});
+	}
+	if (!expanded && hintRow !== undefined && hintRow < paintedRows.length) {
+		toggles.push({ row: hintRow, height: 1, node, collapsed: false });
+	}
+	return { rows: paintedRows, toggles };
 }
 
 defineToolLook("proc-read", { paint: paintProcRead, margin: true });

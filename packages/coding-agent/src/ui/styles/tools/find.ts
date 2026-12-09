@@ -7,17 +7,17 @@
  */
 import * as path from "node:path";
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspProgressProps, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../../internal-urls/url-scheme";
 import type { FindTerm } from "../../tools/find";
 import { fileLink, uriLink } from "./file-common";
 import { standaloneErrorRows } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 import { moreItem, pathText, searchGlyph, searchHeadRows, type TreeItem, treeRows } from "./search";
 
 /** Cells of a hit's score bar. */
@@ -75,29 +75,77 @@ function paintFind(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = (props.term ?? { look: "find" }) as FindTerm;
 	const theme = cx.theme;
-	if (term.error !== undefined) return { rows: standaloneErrorRows(cx, term.error) };
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
+	if (term.error !== undefined) {
+		const rows = standaloneErrorRows(cx, term.error);
+		return {
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: visibleWidth(`${theme.symbols.symbol("status.error")} `),
+								node,
+								collapsed: expanded,
+							},
+						],
+					}
+				: {}),
+		};
+	}
 	const target = term.query ? `"${term.query}"` : undefined;
 	const meta = [...(term.facts ?? [])];
 	if (!term.result) {
 		for (const fact of props.meta ?? [])
 			if (typeof fact !== "string") for (const span of fact) if (span.fx === "shimmer") meta.push(span.t);
+		const rows = searchHeadRows(cx, {
+			glyph: "pending",
+			title: props.title,
+			target,
+			meta,
+		});
 		return {
-			rows: searchHeadRows(cx, {
-				glyph: "pending",
-				title: props.title,
-				target,
-				meta,
-			}),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: visibleWidth(`${searchGlyph(theme, "pending")} `),
+								node,
+								collapsed: expanded,
+							},
+						],
+					}
+				: {}),
 		};
 	}
 	for (const warning of term.warnings ?? []) meta.push(theme.fg("warning", warning));
+	const glyph = props.tone === "warning" ? "warning" : "search";
 	const rows = searchHeadRows(cx, {
-		glyph: props.tone === "warning" ? "warning" : "search",
+		glyph,
 		title: props.title,
 		target,
 		meta,
 	});
 	const heading = rows.length;
+	const headToggle: ToggleTarget | undefined =
+		foldable && heading > 0
+			? {
+					row: 0,
+					height: 1,
+					col: 0,
+					width: visibleWidth(`${searchGlyph(theme, glyph)} `),
+					node,
+					collapsed: expanded,
+				}
+			: undefined;
 	const failures = (term.failures ?? []).map(failure => truncate(theme.fg("warning", failure), cx.width, ""));
 	if (term.empty !== undefined) {
 		rows.push(...wrap(`${searchGlyph(theme, "warning")} ${theme.fg("muted", term.empty)}`, cx.width));
@@ -109,19 +157,29 @@ function paintFind(node: UiNode, cx: PaintContext): Block {
 					"",
 				),
 			);
-		return { rows: [...rows, ...failures], heading };
+		return {
+			rows: [...rows, ...failures],
+			heading,
+			...(headToggle ? { toggles: [headToggle] } : {}),
+		};
 	}
 	const items = node
 		.children()
 		.filter(child => (child.props() as { role?: string }).role === "omp.tool.find.hit")
 		.map(hit => hitItem(cx, hit, term.cwd));
 	if (term.more) items.push(moreItem(theme, term.more, "hits"));
-	rows.push(...treeRows(theme, items, cx.width));
-	if (props.collapsed === false) {
+	const tree = treeRows(theme, items, cx.width);
+	rows.push(...tree);
+	const toggles: ToggleTarget[] = [];
+	if (headToggle) toggles.push(headToggle);
+	if (foldable && !expanded && term.more && tree.length > 0) {
+		toggles.push({ row: heading + tree.length - 1, height: 1, node, collapsed: false });
+	}
+	if (expanded) {
 		if (term.keywords) rows.push(truncate(theme.fg("dim", term.keywords), cx.width, ""));
 		rows.push(...failures);
 	}
-	return { rows, heading };
+	return { rows, heading, ...(foldable ? { toggles } : {}) };
 }
 
 defineToolLook("find", { paint: paintFind, margin: true, inset: true, animated: true });

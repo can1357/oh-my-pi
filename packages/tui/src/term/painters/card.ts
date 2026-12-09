@@ -5,18 +5,53 @@
  * `… N more lines` row, without one it shows its head only. Also the
  * disclosure helpers `section` and the generic `tool` share.
  */
-import type { TspCardProps, TspCardStatus, TspPreview, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCardProps, TspCardStatus, TspPreview, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import { padTo, truncate, visibleWidth } from "../../text/width";
 import type { Theme } from "../../theme/contract";
-import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
-import { styledText } from "./layout";
+import { type Block, definePainter, EMPTY_BLOCK, type PaintContext, type ToggleTarget } from "../paint";
+import { shiftToggle, styledText } from "./layout";
+
+/** Children painted at `width`, stacked with their shifted toggle targets. */
+export function bodyParts(
+	node: UiNode,
+	cx: PaintContext,
+	width: number,
+): { readonly rows: string[]; readonly toggles: ToggleTarget[] } {
+	const rows: string[] = [];
+	const toggles: ToggleTarget[] = [];
+	for (const child of node.children()) {
+		const top = rows.length;
+		const block = cx.paint(child, Math.max(1, width));
+		rows.push(...block.rows);
+		for (const target of block.toggles ?? []) toggles.push(shiftToggle(target, top));
+	}
+	return { rows, toggles };
+}
 
 /** Children painted at `width`, stacked. */
 export function bodyRows(node: UiNode, cx: PaintContext, width: number): string[] {
-	const rows: string[] = [];
-	for (const child of node.children()) rows.push(...cx.paint(child, Math.max(1, width)).rows);
-	return rows;
+	return bodyParts(node, cx, width).rows;
+}
+
+/** A collapsed body clamped to its preview (`… N more lines` after), plus whether a hint row was added. */
+export function disclosedBody(
+	theme: Theme,
+	rows: readonly string[],
+	collapsed: boolean,
+	preview: TspPreview | TspToolProps["preview"] | undefined,
+): { readonly rows: string[]; readonly truncated: boolean } {
+	if (!collapsed) return { rows: [...rows], truncated: false };
+	if (preview === undefined || preview === null || typeof preview !== "object" || !("lines" in preview)) {
+		return { rows: [], truncated: false };
+	}
+	const keep = Math.max(0, preview.lines);
+	if (rows.length <= keep) return { rows: [...rows], truncated: false };
+	const hidden = rows.length - keep;
+	return {
+		rows: [...rows.slice(0, keep), theme.style("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"}`)],
+		truncated: true,
+	};
 }
 
 /** A collapsed body clamped to its preview (`… N more lines` after), or dropped without one. */
@@ -26,12 +61,7 @@ export function disclosed(
 	collapsed: boolean,
 	preview: TspPreview | undefined,
 ): string[] {
-	if (!collapsed) return [...rows];
-	if (preview === undefined || preview === "auto" || typeof preview !== "object") return [];
-	const keep = Math.max(0, preview.lines);
-	if (rows.length <= keep) return [...rows];
-	const hidden = rows.length - keep;
-	return [...rows.slice(0, keep), theme.style("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"}`)];
+	return disclosedBody(theme, rows, collapsed, preview).rows;
 }
 
 export function marker(theme: Theme, collapsible: boolean | undefined, collapsed: boolean | undefined): string {
@@ -66,20 +96,63 @@ definePainter("card", (node, cx): Block => {
 	const props = node.props() as TspCardProps & { tone?: TspTone };
 	const theme = cx.theme;
 	if (cx.width <= 0) return EMPTY_BLOCK;
-	const head = `${marker(theme, props.collapsible, props.collapsed)}${styledText(theme, props.head)}`;
+	const mark = marker(theme, props.collapsible, props.collapsed);
+	const title = styledText(theme, props.head);
+	const head = `${mark}${title}`;
 	const bare = props.variant === "bare";
-	const body = disclosed(
-		theme,
-		bodyRows(node, cx, bare ? cx.width : cx.width - 4),
-		props.collapsed === true,
-		props.preview,
-	);
+	const collapsed = props.collapsed === true;
+	const childBody = bodyParts(node, cx, bare ? cx.width : cx.width - 4);
+	const { rows: body, truncated } = disclosedBody(theme, childBody.rows, collapsed, props.preview);
+	const toggles: ToggleTarget[] = [];
 	if (bare) {
 		const rows = head ? [truncate(head, cx.width, theme.symbols.ellipsis)] : [];
+		const offset = rows.length;
 		for (const row of body) rows.push(truncate(row, cx.width, ""));
-		return { rows };
+		if (props.collapsible && rows.length > 0) {
+			if (head) {
+				toggles.push({
+					row: 0,
+					height: 1,
+					...(title ? { col: 0, width: visibleWidth(mark) } : {}),
+					node,
+					collapsed: !collapsed,
+				});
+			}
+			if (truncated) toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+		}
+		if (!collapsed) {
+			for (const target of childBody.toggles) toggles.push(shiftToggle(target, offset));
+		}
+		return { rows, ...(props.collapsible || toggles.length > 0 ? { toggles } : {}) };
 	}
-	return {
-		rows: boxRows(theme, body, cx.width, head, borderOf(props.tone, props.status)),
-	};
+	const rows = boxRows(theme, body, cx.width, head, borderOf(props.tone, props.status));
+	const boxed = cx.width >= 4;
+	if (boxed) {
+		if (props.collapsible && rows.length > 0) {
+			const box = theme.symbols.box;
+			toggles.push({
+				row: 0,
+				height: 1,
+				...(title ? { col: 0, width: visibleWidth(`${box.topLeft}${box.horizontal} ${mark}`) } : {}),
+				node,
+				collapsed: !collapsed,
+			});
+			if (collapsed) {
+				if (truncated && rows.length >= 2)
+					toggles.push({ row: rows.length - 2, height: 1, node, collapsed: false });
+				if (rows.length > 1) toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+			}
+		}
+		if (!collapsed) {
+			for (const target of childBody.toggles) toggles.push(shiftToggle(target, 1, 2));
+		}
+	} else {
+		if (props.collapsible && truncated && rows.length > 0) {
+			toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+		}
+		if (!collapsed) {
+			for (const target of childBody.toggles) toggles.push(target);
+		}
+	}
+	return { rows, ...(props.collapsible || toggles.length > 0 ? { toggles } : {}) };
 });

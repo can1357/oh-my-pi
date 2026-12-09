@@ -28,6 +28,8 @@ interface PointerHost {
 	wheelLines(): number;
 	copyOnSelect(): boolean;
 	copy?: (text: string) => void;
+	/** Clean unmodified left single-click on a transcript block row (not drag, multi-click, or selection clear). */
+	click?: (node: UiNode, row: number, col: number) => boolean;
 }
 
 /** A span on a painted block row, independent of the window and of any nodes inserted above it. */
@@ -133,6 +135,9 @@ export class TranscriptPointer {
 	#unit: Unit = "cell";
 	#active = false;
 	#press?: Pointer;
+	#moved = false;
+	#clickCount = 0;
+	#hadSelection = false;
 	#lastClick?: { word: Span; time: number; count: number };
 	#grab?: number;
 	#thumbRow = 0;
@@ -180,6 +185,9 @@ export class TranscriptPointer {
 		this.#wheel.reset();
 		this.#origin = this.#focus = this.#press = this.#grab = this.#lastClick = undefined;
 		this.#active = false;
+		this.#moved = false;
+		this.#clickCount = 0;
+		this.#hadSelection = false;
 		this.#preferredColumn = undefined;
 	}
 
@@ -193,14 +201,13 @@ export class TranscriptPointer {
 	}
 
 	#bounds(doc = this.#view?.doc): Bounds | undefined {
-		if (!doc || !this.#origin || !this.#focus) return undefined;
+		if (!this.#active || !doc || !this.#origin || !this.#focus) return undefined;
 		const a = resolve(doc, this.#origin);
 		const b = resolve(doc, this.#focus);
 		if (a === undefined || b === undefined) {
 			this.reset();
 			return undefined;
 		}
-		if (!this.#active) return undefined;
 		const bounds =
 			a < b || (a === b && this.#origin.start <= this.#focus.start)
 				? { first: a, start: this.#origin.start, last: b, end: this.#focus.end }
@@ -351,12 +358,49 @@ export class TranscriptPointer {
 			if (mouse.action === "release") this.#grab = undefined;
 			return true;
 		}
+		const press = this.#press!;
 		const pointer = { row, col: mouse.col };
-		this.#extend(pointer);
+		if (row !== press.row || mouse.col !== press.col) this.#moved = true;
+		if (mouse.action !== "release" || this.#moved || this.#active) {
+			this.#extend(pointer);
+		}
 		if (mouse.action === "release") {
+			const origin = this.#origin;
+			const moved = this.#moved;
+			const clickCount = this.#clickCount;
+			const hadSelection = this.#hadSelection;
+			const active = this.#active;
 			this.#stopEdge();
 			this.#press = undefined;
-			if (this.host.copyOnSelect()) this.copy();
+			this.#moved = false;
+			this.#clickCount = 0;
+			this.#hadSelection = false;
+			if (active) {
+				if (this.host.copyOnSelect()) this.copy();
+			} else if (
+				!moved &&
+				clickCount === 1 &&
+				!hadSelection &&
+				mouse.mods.length === 0 &&
+				row >= 0 &&
+				row < this.#view.content &&
+				mouse.col >= 0 &&
+				mouse.col < this.#view.width
+			) {
+				const docRow = this.#view.top + row;
+				const entry = this.#view.doc.at(docRow);
+				const blockRow = entry ? docRow - entry.top - entry.lead : -1;
+				if (
+					entry &&
+					origin &&
+					entry.node === origin.node &&
+					blockRow === origin.row &&
+					blockRow >= 0 &&
+					this.host.click?.(entry.node, blockRow, mouse.col)
+				) {
+					this.#lastClick = undefined;
+				}
+			}
 		} else {
 			this.#lastClick = undefined;
 			this.#autoScroll(pointer);
@@ -394,6 +438,7 @@ export class TranscriptPointer {
 			this.reset();
 			return;
 		}
+		const hadSelection = this.#bounds(view.doc) !== undefined;
 		this.#preferredColumn = undefined;
 		const pointer = { row, col: mouse.col };
 		const word = spanAt(view, pointer, "word");
@@ -407,5 +452,8 @@ export class TranscriptPointer {
 		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(view, pointer, this.#unit);
 		this.#press = pointer;
 		this.#active = count > 1;
+		this.#moved = false;
+		this.#clickCount = count;
+		this.#hadSelection = hadSelection;
 	}
 }

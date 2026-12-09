@@ -16,9 +16,16 @@
  *   the glyph and header, then a blank row and the body texts.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type PaintContext,
+	type ToggleTarget,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { padTo, replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
 import type { NoticeBox, StatusRow } from "../../transcript/messages/notices";
 import { fillRow, paddedText, propsOf, termOf } from "./fill";
@@ -93,29 +100,80 @@ interface BoxTerm {
 	leadingSpace?: boolean;
 }
 
-/** The rows of a notice box at `width`. */
-export function noticeBoxRows(cx: PaintContext, term: Partial<BoxTerm>): string[] {
+function noticeBoxLayout(
+	cx: PaintContext,
+	term: Partial<BoxTerm>,
+): {
+	readonly rows: string[];
+	readonly headerRow: number;
+	readonly headerHeight: number;
+	readonly headerPrefixWidth?: number;
+	readonly hintRow: number;
+	readonly hintHeight: number;
+} {
 	const box = term.box;
-	if (!box) return [];
+	if (!box) return { rows: [], headerRow: -1, headerHeight: 0, hintRow: -1, hintHeight: 0 };
 	const theme = cx.theme;
 	const inner = Math.max(1, cx.width - 2);
 	const glyph = box.icon ? theme.symbols.icon(box.icon) : "";
-	const lines = wrap(replaceTabs(glyph ? `${glyph} ${box.header}` : box.header), inner);
+	const headerLines = wrap(replaceTabs(glyph ? `${glyph} ${box.header}` : box.header), inner);
+	const lines = [...headerLines];
+	let hintRowStart = -1;
+	let hintRowHeight = 0;
 	if (box.body && box.body.length > 0) {
 		lines.push("");
-		for (const text of box.body) lines.push(...wrap(replaceTabs(text), inner));
+		box.body.forEach((text, index) => {
+			const start = lines.length;
+			const wrapped = wrap(replaceTabs(text), inner);
+			lines.push(...wrapped);
+			if (box.hintIndex === index && wrapped.some(line => stripEscapes(line).trim().length > 0)) {
+				hintRowStart = start;
+				hintRowHeight = wrapped.length;
+			}
+		});
 	}
 	// Each line closes its attributes and color before the fill runs on to the edge.
 	const content = ["", ...lines, ""].map(line => padTo(` ${line}${line ? CLOSE : ""}`, cx.width));
 	const fill = term.background
 		? (row: string) => fillRow(theme, term.background!, row, cx.width)
 		: (row: string) => theme.style(`inverse ${term.severity ?? "warning"}`, row);
-	const rows = content.map(fill);
-	return term.leadingSpace === false ? rows : ["", ...rows];
+	const filled = content.map(fill);
+	const lead = term.leadingSpace === false ? 0 : 1;
+	const rows = lead === 0 ? filled : ["", ...filled];
+	const headerHasText = headerLines.some(line => stripEscapes(line).trim().length > 0);
+	const firstNonEmpty = lines.findIndex(line => stripEscapes(line).trim().length > 0);
+	const headerRow = headerHasText ? lead + 1 : firstNonEmpty >= 0 ? lead + 1 + firstNonEmpty : -1;
+	const headerHeight = headerHasText ? headerLines.length : firstNonEmpty >= 0 ? 1 : 0;
+	const headerPrefixWidth = headerHasText && glyph ? 1 + visibleWidth(`${glyph} `) : undefined;
+	const hintRow = hintRowStart >= 0 ? lead + 1 + hintRowStart : -1;
+	return { rows, headerRow, headerHeight, headerPrefixWidth, hintRow, hintHeight: hintRowHeight };
+}
+
+/** The rows of a notice box at `width`. */
+export function noticeBoxRows(cx: PaintContext, term: Partial<BoxTerm>): string[] {
+	return noticeBoxLayout(cx, term).rows;
 }
 
 function paintNoticeBox(node: UiNode, cx: PaintContext): Block {
-	return { rows: noticeBoxRows(cx, termOf<BoxTerm>(node)) };
+	const layout = noticeBoxLayout(cx, termOf<BoxTerm>(node));
+	if (layout.rows.length === 0) return { rows: [] };
+	const props = propsOf<{ collapsible: boolean; collapsed: boolean }>(node);
+	if (props.collapsible !== true || typeof props.collapsed !== "boolean") return { rows: layout.rows };
+	const nextCollapsed = !props.collapsed;
+	const toggles: ToggleTarget[] = [];
+	if (layout.headerRow >= 0 && layout.headerHeight > 0) {
+		toggles.push({
+			row: layout.headerRow,
+			height: 1,
+			...(layout.headerPrefixWidth === undefined ? {} : { col: 0, width: layout.headerPrefixWidth }),
+			node,
+			collapsed: nextCollapsed,
+		});
+	}
+	if (props.collapsed && layout.hintRow >= layout.headerRow + layout.headerHeight && layout.hintHeight > 0) {
+		toggles.push({ row: layout.hintRow, height: layout.hintHeight, node, collapsed: false });
+	}
+	return { rows: layout.rows, toggles };
 }
 
 defineRolePainter("row", "omp.notice", paintNoticeRow, { prefix: true });

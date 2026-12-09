@@ -6,14 +6,14 @@
  * while collapsed.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { argsSummaryCells } from "../../tools/args";
 import type { McpTerm } from "../../tools/mcp";
 import { COLLAPSED_JSON, EXPANDED_JSON, expandHint, hangingWrap, moreLinesHint, spinnerGlyph } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 
 /** Fewest cells a pending call's args summary gets. */
@@ -27,11 +27,14 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 	const term = (props.term ?? { look: "mcp" }) as McpTerm;
 	const theme = cx.theme;
 	const title = theme.fg("accent", styledText(theme, props.title));
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const expanded = isExpanded(props);
 	// The call's part: its head never animates, and its args summary hangs under it.
 	const callRows: string[] = [];
+	const pendingGlyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
 	if (term.call || !term.result) {
 		const callTitle = term.callTitle === undefined ? title : theme.fg("accent", term.callTitle);
-		callRows.push(...wrap(`${theme.fg("muted", theme.symbols.symbol("status.pending"))} ${callTitle}`, cx.width));
+		callRows.push(...wrap(`${pendingGlyph} ${callTitle}`, cx.width));
 		// The summary gets at least SUMMARY_MIN cells; a narrower row wraps it under the branch.
 		if (term.args) {
 			const summary = argsSummaryCells(term.args, Math.max(SUMMARY_MIN, cx.width - 4));
@@ -45,7 +48,26 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 			);
 		}
 	}
-	if (!term.result) return { rows: callRows, heading: callRows.length };
+	if (!term.result) {
+		return {
+			rows: callRows,
+			heading: callRows.length,
+			...(foldable && callRows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: visibleWidth(`${pendingGlyph} `),
+								node,
+								collapsed: expanded,
+							},
+						],
+					}
+				: {}),
+		};
+	}
 	const glyph =
 		props.status === "running"
 			? spinnerGlyph(cx)
@@ -54,9 +76,9 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 				: term.error !== undefined
 					? theme.fg("error", theme.symbols.symbol("status.error"))
 					: theme.fg("accent", theme.symbols.symbol("tool.mcp"));
+	const resultHeadRow = callRows.length;
 	const rows = [...callRows, ...wrap(`${glyph} ${title}`, cx.width)];
 	const heading = rows.length;
-	const expanded = props.collapsed === false;
 	const output: string[] = [];
 	let hint: string | undefined;
 	if (term.json !== undefined) {
@@ -95,8 +117,37 @@ function paintMcp(node: UiNode, cx: PaintContext): Block {
 				]
 			: output;
 	for (const line of lines) rows.push(...(line === "" ? [""] : wrap(line, cx.width)));
-	if (hint) rows.push(...wrap(hint, cx.width));
-	return { rows, heading };
+	const toggles: ToggleTarget[] = [];
+	if (foldable) {
+		if (callRows.length > 0) {
+			toggles.push({
+				row: 0,
+				height: 1,
+				col: 0,
+				width: visibleWidth(`${pendingGlyph} `),
+				node,
+				collapsed: expanded,
+			});
+		}
+		if (rows.length > resultHeadRow) {
+			toggles.push({
+				row: resultHeadRow,
+				height: 1,
+				col: 0,
+				width: visibleWidth(`${glyph} `),
+				node,
+				collapsed: expanded,
+			});
+		}
+	}
+	if (hint) {
+		const hintStart = rows.length;
+		rows.push(...wrap(hint, cx.width));
+		if (foldable && !expanded && rows.length > hintStart) {
+			toggles.push({ row: hintStart, height: rows.length - hintStart, node, collapsed: false });
+		}
+	}
+	return { rows, heading, ...(foldable ? { toggles } : {}) };
 }
 
 defineToolLook("mcp", { paint: paintMcp, boxed: true });

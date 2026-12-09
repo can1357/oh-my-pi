@@ -6,15 +6,15 @@
  * the first line and `… N more lines`), other answers as a tree of lines.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import type { LspDiagnostic, LspLocationFile, LspTerm } from "../../tools/lsp";
 import { expandHint, hangingWrap, spinnerGlyph } from "./frame";
-import { defineToolLook, toolProps } from "./look";
+import { defineToolLook, isExpanded, toolProps } from "./look";
 import { moreItem, pathText, type TreeItem, treeRows } from "./search";
 
 /** Diagnostics and answer lines listed while collapsed. */
@@ -63,7 +63,8 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = (props.term ?? { look: "lsp", description: "" }) as LspTerm;
 	const theme = cx.theme;
-	const expanded = props.collapsed === false;
+	const expanded = isExpanded(props);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	let glyph: string;
 	if (!term.result) glyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
 	else if (props.status === "running") glyph = spinnerGlyph(cx);
@@ -75,6 +76,7 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 	if (term.newName !== undefined) head += ` ${theme.fg("dim", `new:${replaceTabs(term.newName)}`)}`;
 	if (term.facts && term.facts.length > 0) head += ` ${theme.fg("dim", term.facts.join(" · "))}`;
 	let body: string[] = [];
+	let hasMoreHint = false;
 	if (term.error !== undefined) {
 		body = term.error
 			.split("\n")
@@ -83,6 +85,7 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 		const all = term.diagnostics;
 		const shown = expanded || all.length <= COLLAPSED_DIAGNOSTICS ? all : all.slice(0, COLLAPSED_DIAGNOSTICS);
 		const items = shown.map(diagnostic => diagnosticItem(theme, diagnostic, expanded));
+		hasMoreHint = !expanded && shown.length < all.length;
 		if (shown.length < all.length) items.push(moreItem(theme, all.length - shown.length, "diagnostics"));
 		body = treeRows(theme, items, cx.width);
 	} else if (term.locations && term.locations.length > 0) {
@@ -117,6 +120,7 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 		if (shown.length < files.length) {
 			const more = files.length - shown.length;
 			items.push(moreItem(theme, more, more === 1 ? "file" : "files"));
+			hasMoreHint = !expanded;
 		}
 		body = treeRows(theme, items, cx.width, theme.symbols.ellipsis);
 	} else if (term.hover !== undefined) {
@@ -125,6 +129,7 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 		if (hidden > 0) {
 			head += expandHint(theme);
 			body.push(theme.fg("muted", `${theme.symbols.ellipsis} ${hidden} more ${hidden === 1 ? "line" : "lines"}`));
+			hasMoreHint = !expanded;
 		}
 		body = body.flatMap(row => wrap(row, cx.width));
 	} else if (term.lines) {
@@ -136,10 +141,30 @@ function paintLsp(node: UiNode, cx: PaintContext): Block {
 			const parts = expanded ? wrap(text, Math.max(1, cx.width - 3)) : [];
 			return parts.length > 0 ? parts : [text];
 		});
-		if (shown.length < all.length) items.push(moreItem(theme, all.length - shown.length, "lines"));
+		if (shown.length < all.length) {
+			items.push(moreItem(theme, all.length - shown.length, "lines"));
+			hasMoreHint = !expanded;
+		}
 		body = treeRows(theme, items, cx.width);
 	}
-	return { rows: [...wrap(head, cx.width), ...body] };
+	const headRows = wrap(head, cx.width);
+	const allRows = [...headRows, ...body];
+	if (!foldable) return { rows: allRows };
+	const toggles: ToggleTarget[] = [];
+	if (headRows.length > 0) {
+		toggles.push({
+			row: 0,
+			height: 1,
+			col: 0,
+			width: visibleWidth(`${glyph} `),
+			node,
+			collapsed: expanded,
+		});
+	}
+	if (hasMoreHint && body.length > 0) {
+		toggles.push({ row: allRows.length - 1, height: 1, node, collapsed: false });
+	}
+	return { rows: allRows, toggles };
 }
 
 defineToolLook("lsp", { paint: paintLsp, margin: true });

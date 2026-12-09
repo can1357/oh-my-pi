@@ -108,16 +108,17 @@ export function styledPath(theme: Theme, filePath: string): string {
 /**
  * The diagnostics tree: `✘ Diagnostics (summary)`, then per file `└─ icon
  * path` with its diagnostics (`✘:11:20 message (code)`) on branches, five
- * while collapsed and a row counting additional diagnostics with an expand hint.
+ * while collapsed and a row counting additional diagnostics with an expand hint,
+ * plus whether a trailing expand hint row was appended.
  */
-export function diagnosticsRows(
+export function diagnosticsRowsWithHint(
 	theme: Theme,
 	diag: FileDiagnostics,
 	expanded: boolean,
 	langIcon: (filePath: string) => string,
 	title = "Diagnostics",
-): string[] {
-	if (diag.messages.length === 0) return [];
+): { readonly rows: string[]; readonly hasHint: boolean } {
+	if (diag.messages.length === 0) return { rows: [], hasHint: false };
 	const tree = theme.symbols;
 	const branchGlyph = tree.symbol("tree.branch");
 	const lastGlyph = tree.symbol("tree.last");
@@ -184,9 +185,25 @@ export function diagnosticsRows(
 		rows.push(` ${theme.fg("dim", glyph)} ${theme.fg(color, message)}`);
 		shown++;
 	}
-	if (total > shown)
+	const hasHint = total > shown;
+	if (hasHint)
 		rows.push(` ${theme.fg("dim", lastGlyph)} ${theme.fg("muted", `… ${total - shown} more`)} ${expandHint(theme)}`);
-	return rows;
+	return { rows, hasHint };
+}
+
+/**
+ * The diagnostics tree: `✘ Diagnostics (summary)`, then per file `└─ icon
+ * path` with its diagnostics (`✘:11:20 message (code)`) on branches, five
+ * while collapsed and a row counting additional diagnostics with an expand hint.
+ */
+export function diagnosticsRows(
+	theme: Theme,
+	diag: FileDiagnostics,
+	expanded: boolean,
+	langIcon: (filePath: string) => string,
+	title = "Diagnostics",
+): string[] {
+	return diagnosticsRowsWithHint(theme, diag, expanded, langIcon, title).rows;
 }
 
 /** The diagnostics report a section node carries for the terminal. */

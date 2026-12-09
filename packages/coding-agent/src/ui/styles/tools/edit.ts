@@ -11,7 +11,7 @@
  * Everything comes from the presenter's `term.edit` (see `EditTerm`).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { renderDiff, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -20,8 +20,8 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { EditBodyPart, EditCard, EditTerm } from "../../tools/edit";
 import { displayPath } from "../../tools/file-common";
-import { diagnosticsRows, fileLink } from "./file-common";
-import { edgeRow, expandHint, PREVIEW_WINDOW_ROWS, spinnerGlyph } from "./frame";
+import { diagnosticsRowsWithHint, fileLink } from "./file-common";
+import { edgeLeadWidth, edgePrefixWidth, edgeRow, expandHint, PREVIEW_WINDOW_ROWS, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
 
 /** Changed hunks a collapsed diff keeps. */
@@ -175,9 +175,14 @@ function trimDiff(
 	};
 }
 
+interface TaggedLines {
+	readonly rows: string[];
+	readonly hintLines?: readonly number[];
+}
+
 /** A result's diff rows: whole when expanded, else trimmed to {@link COLLAPSED_LINES} rows with a remainder note. */
-function diffRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): string[] {
-	if (expanded) return renderDiff(diff, { theme, path }).flatMap(row => wrapDiffRow(row, inner));
+function diffRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): TaggedLines {
+	if (expanded) return { rows: renderDiff(diff, { theme, path }).flatMap(row => wrapDiffRow(row, inner)) };
 	const trimmed = trimDiff(diff, COLLAPSED_HUNKS, COLLAPSED_LINES);
 	const rendered = renderDiff(trimmed.text, { theme, path });
 	const rows: string[] = [];
@@ -194,15 +199,17 @@ function diffRows(theme: Theme, diff: string, path: string, expanded: boolean, i
 		break;
 	}
 	const hiddenLines = trimmed.hiddenLines + rendered.length - complete;
+	const hintLines: number[] = [];
 	if (trimmed.hiddenHunks > 0 || hiddenLines > 0) {
 		const remainder = [
 			trimmed.hiddenHunks > 0 ? `${trimmed.hiddenHunks} more hunks` : undefined,
 			hiddenLines > 0 ? `${hiddenLines} more lines` : undefined,
 		].filter(Boolean);
+		hintLines.push(rows.length);
 		// The old renderer opened its color on the row before, so the note itself reads plain.
 		rows.push(`… (${remainder.join(", ")}) ${expandHint(theme)}`);
 	}
-	return rows;
+	return { rows, hintLines };
 }
 
 // ─── Streamed previews ──────────────────────────────────────────────────────
@@ -233,25 +240,33 @@ function streamTail(diff: string, inner: number, budget: number): { text: string
 	return { text: lines.slice(start).join("\n"), hidden: start > 0 };
 }
 
-function streamRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): string[] {
-	if (!diff) return [];
+function streamRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): TaggedLines {
+	if (!diff) return { rows: [] };
 	const budget = expanded ? PREVIEW_WINDOW_ROWS : Math.min(STREAM_ROWS, PREVIEW_WINDOW_ROWS);
 	const tail = streamTail(diff, inner, budget);
 	const rows = ["", ""];
-	if (tail.hidden) rows.push(theme.fg("dim", "… (content above)"));
+	const hintLines: number[] = [];
+	if (tail.hidden) {
+		hintLines.push(rows.length);
+		rows.push(theme.fg("dim", "… (content above)"));
+	}
 	rows.push(...renderDiff(tail.text, { theme, path }));
-	return rows;
+	return { rows, hintLines };
 }
 
 /** Replacement text: its first lines, each cut to {@link TEXT_WIDTH} cells, then `… N more lines`; trailing blank lines dropped. */
-function textRows(theme: Theme, text: string): string[] {
+function textRows(theme: Theme, text: string): TaggedLines {
 	const lines = sanitizeText(text).split("\n");
 	const rows = ["", ""];
+	const hintLines: number[] = [];
 	for (const line of lines.slice(0, TEXT_LINES))
 		rows.push(theme.fg("toolOutput", truncate(replaceTabs(line), TEXT_WIDTH)));
-	if (lines.length > TEXT_LINES) rows.push(theme.fg("dim", `… ${lines.length - TEXT_LINES} more lines`));
+	if (lines.length > TEXT_LINES) {
+		hintLines.push(rows.length);
+		rows.push(theme.fg("dim", `… ${lines.length - TEXT_LINES} more lines`));
+	}
 	while (rows.length > 0 && visibleWidth(rows[rows.length - 1]!) === 0) rows.pop();
-	return rows;
+	return { rows, hintLines: hintLines.filter(index => index < rows.length) };
 }
 
 // ─── Cards ──────────────────────────────────────────────────────────────────
@@ -290,7 +305,7 @@ function headGlyph(state: PaintState, icon: EditCard["icon"]): string {
 }
 
 /** `glyph Title: icon path → rename` plus suffixes, its paths middle-cut until it fits the top edge. */
-function headRow(state: PaintState, card: EditCard, width: number): string {
+function headRow(state: PaintState, card: EditCard, width: number): { readonly text: string; readonly glyph: string } {
 	const theme = state.cx.theme;
 	const glyph = headGlyph(state, card.icon);
 	let suffix = "";
@@ -320,50 +335,60 @@ function headRow(state: PaintState, card: EditCard, width: number): string {
 	const head = build();
 	// The top edge leaves `╭─── ` and ` ╮`.
 	const overflow = visibleWidth(head.text) - Math.max(0, width - 7);
-	if (overflow <= 0 || head.pathWidth <= 1) return head.text;
+	if (overflow <= 0 || head.pathWidth <= 1) return { text: head.text, glyph };
 	const count = Math.max(1, (card.path ? 1 : 0) + (card.rename !== undefined ? 1 : 0));
-	return build(Math.max(1, Math.floor((head.pathWidth - overflow) / count))).text;
+	return { text: build(Math.max(1, Math.floor((head.pathWidth - overflow) / count))).text, glyph };
 }
 
-function partRows(state: PaintState, part: EditBodyPart, inner: number, width: number): string[] {
+function partRows(state: PaintState, part: EditBodyPart, inner: number, width: number): TaggedLines {
 	const theme = state.cx.theme;
 	switch (part.k) {
 		case "stream":
 			return streamRows(theme, part.diff, part.path, state.expanded, inner);
 		case "files": {
 			const rows: string[] = [];
+			const hintLines: number[] = [];
 			for (const file of part.files) {
 				if (!file.diff && !file.error && !file.notice) continue;
 				// The rule's dim color opened on the blank rows before it: the rule itself reads plain.
 				rows.push(...(rows.length === 0 ? ["", ""] : [""]), `── ${headPath(file.path)} ──`);
 				if (file.error) rows.push(theme.fg("error", replaceTabs(file.error)));
 				else if (file.notice) rows.push(theme.fg("dim", replaceTabs(file.notice)));
-				else rows.push(...streamRows(theme, file.diff!, file.path, state.expanded, inner).slice(1));
+				else {
+					const streamed = streamRows(theme, file.diff!, file.path, state.expanded, inner);
+					const base = rows.length;
+					rows.push(...streamed.rows.slice(1));
+					for (const index of streamed.hintLines ?? []) {
+						if (index >= 1) hintLines.push(base + index - 1);
+					}
+				}
 			}
-			return rows;
+			return { rows, hintLines };
 		}
 		case "text":
 			return textRows(theme, part.text);
 		case "raw":
-			return part.text.split("\n");
+			return { rows: part.text.split("\n") };
 		case "diff":
 			return diffRows(theme, part.diff, part.path, state.expanded, inner);
 		case "error":
 			// Only the first line takes the error color (the old renderer colored the text before splitting it).
-			return replaceTabs(part.text)
-				.split("\n")
-				.map((line, index) => (index === 0 ? theme.fg("error", line) : line));
+			return {
+				rows: replaceTabs(part.text)
+					.split("\n")
+					.map((line, index) => (index === 0 ? theme.fg("error", line) : line)),
+			};
 		case "patchError":
-			return [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))];
+			return { rows: [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))] };
 		case "note":
-			return [theme.fg("dim", part.text)];
-		case "diagnostics":
-			return [
-				"",
-				...diagnosticsRows(theme, part.diagnostics, state.expanded, file =>
-					theme.symbols.langIcon(languageFromPath(file)),
-				),
-			];
+			return { rows: [theme.fg("dim", part.text)] };
+		case "diagnostics": {
+			const diag = diagnosticsRowsWithHint(theme, part.diagnostics, state.expanded, file =>
+				theme.symbols.langIcon(languageFromPath(file)),
+			);
+			const rows = ["", ...diag.rows];
+			return { rows, hintLines: diag.hasHint ? [rows.length - 1] : undefined };
+		}
 	}
 }
 
@@ -381,22 +406,58 @@ const PHASE_BG: Record<EditCard["phase"], string> = {
 	error: "toolErrorBg",
 };
 
-function cardRows(state: PaintState, card: EditCard, width: number): string[] {
+function cardPainted(
+	state: PaintState,
+	card: EditCard,
+	width: number,
+): {
+	readonly rows: string[];
+	readonly hintRows: readonly number[];
+	readonly bottomRow: number;
+	readonly headPrefixWidth: number;
+} {
 	const theme = state.cx.theme;
-	const head = headRow(state, card, width);
-	if (card.kind === "inline") return [truncate(head, width)];
+	const { text: head, glyph } = headRow(state, card, width);
+	if (card.kind === "inline") {
+		return {
+			rows: [truncate(head, width)],
+			hintRows: [],
+			bottomRow: 0,
+			headPrefixWidth: glyph ? visibleWidth(`${glyph} `) : Math.min(width, visibleWidth(card.title)),
+		};
+	}
+	const headPrefixWidth = glyph ? edgePrefixWidth(theme, glyph) : edgeLeadWidth(theme);
 	const inner = Math.max(1, width - 2);
 	const lines: string[] = [];
-	for (const part of card.body) lines.push(...partRows(state, part, inner, width));
+	const hints: boolean[] = [];
+	for (const part of card.body) {
+		const painted = partRows(state, part, inner, width);
+		const hintSet = painted.hintLines?.length ? new Set(painted.hintLines) : undefined;
+		painted.rows.forEach((line, index) => {
+			lines.push(line);
+			hints.push(hintSet?.has(index) ?? false);
+		});
+	}
 	// A streamed preview's leading blank rows go; a per-file preview keeps its rule's.
-	if (card.body[0]?.k !== "files") while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+	if (card.body[0]?.k !== "files") {
+		while (lines.length > 0 && lines[0]!.trim() === "") {
+			lines.shift();
+			hints.shift();
+		}
+	}
 	const border = card.phase === "error" ? "error" : "borderMuted";
 	const box = theme.symbols.box;
 	const v = theme.fg(border, box.vertical);
 	const rows = [edgeRow(theme, width, box.topLeft, box.topRight, head, border)];
-	for (const line of lines)
-		for (const row of line === "" ? [""] : wrapDiffRow(line, inner))
+	const hintRows: number[] = [];
+	lines.forEach((line, index) => {
+		const isHint = hints[index] === true;
+		for (const row of line === "" ? [""] : wrapDiffRow(line, inner)) {
+			if (isHint) hintRows.push(rows.length);
 			rows.push(`${v}${padTo(truncate(row, inner), inner)}${v}`);
+		}
+	});
+	const bottomRow = rows.length;
 	rows.push(
 		edgeRow(
 			theme,
@@ -407,7 +468,12 @@ function cardRows(state: PaintState, card: EditCard, width: number): string[] {
 			border,
 		),
 	);
-	return rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width));
+	return {
+		rows: rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width)),
+		hintRows,
+		bottomRow,
+		headPrefixWidth,
+	};
 }
 
 function paintEdit(node: UiNode, cx: PaintContext): Block {
@@ -420,11 +486,33 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 		expanded: term.expanded === true,
 		spinning: term.spinning === true && props.status !== "cancelled",
 	};
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	const width = cx.width;
 	const rows: string[] = [];
+	const toggles: ToggleTarget[] = [];
 	edit.cards.forEach((card, index) => {
 		if (index > 0) rows.push("");
-		rows.push(...cardRows(state, card, width));
+		const start = rows.length;
+		const painted = cardPainted(state, card, width);
+		rows.push(...painted.rows);
+		if (foldable && painted.rows.length > 0) {
+			toggles.push({
+				row: start,
+				height: 1,
+				col: 0,
+				width: painted.headPrefixWidth,
+				node,
+				collapsed: state.expanded,
+			});
+			if (!state.expanded) {
+				for (const hintRow of painted.hintRows) {
+					toggles.push({ row: start + hintRow, height: 1, node, collapsed: false });
+				}
+				if (painted.bottomRow > 0) {
+					toggles.push({ row: start + painted.bottomRow, height: 1, node, collapsed: false });
+				}
+			}
+		}
 	});
 	const pending = edit.pending ?? 0;
 	if (pending > 0) {
@@ -437,8 +525,11 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 				width,
 			),
 		);
+		if (foldable && toggles.length === 0) {
+			toggles.push({ row: rows.length - 1, height: 1, node, collapsed: state.expanded });
+		}
 	}
-	return { rows };
+	return { rows, ...(foldable ? { toggles } : {}) };
 }
 
 defineToolLook("edit", { paint: paintEdit, margin: true, animated: true });

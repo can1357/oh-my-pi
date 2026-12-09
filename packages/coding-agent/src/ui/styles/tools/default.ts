@@ -12,7 +12,7 @@
  * pictures under the card.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -65,9 +65,14 @@ export interface DefaultCard {
 	readonly body: readonly UiNode[];
 }
 
-/** Body rows of the card at the content width. */
-function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
+/** Body rows of the card at the content width, plus row indices of collapsed expand-hint rows. */
+function bodyRows(
+	card: DefaultCard,
+	theme: Theme,
+	content: number,
+): { readonly rows: string[]; readonly hintIndices: ReadonlySet<number> } {
 	const rows: string[] = [];
+	const hintIndices = new Set<number>();
 	const args = argsRecord(card.args);
 	if (!card.expanded && args && visibleArgKeys(args).length > 0) {
 		const branch = theme.symbols.symbol("tree.last");
@@ -92,6 +97,7 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 		}
 		const shown = lines.length > COLLAPSED_LINES ? lines.slice(0, COLLAPSED_LINES) : lines;
 		for (const line of shown) rows.push(truncate(line, content));
+		hintIndices.add(rows.length);
 		rows.push(
 			lines.length > COLLAPSED_LINES ? moreLinesHint(theme, lines.length - COLLAPSED_LINES) : expandHint(theme),
 		);
@@ -122,27 +128,50 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 		}
 	}
 	flush();
-	return rows;
+	return { rows, hintIndices };
 }
 
 /** A generic card at `width`: padded by one cell and one row, tinted; its heading is the pad and the (wrapped) title. */
-export function defaultCard(theme: Theme, card: DefaultCard, width: number): Block {
+export function defaultCard(theme: Theme, card: DefaultCard, width: number, toggleNode?: UiNode): Block {
 	const content = Math.max(1, width - 2);
 	const row = (text: string): string => tintRow(theme, card.tint, ` ${text}`, width);
 	const pad = tintRow(theme, card.tint, "", width);
 	const title = wrap(`${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`, content).map(row);
 	const rows = [pad, ...title];
-	for (const line of bodyRows(card, theme, content)) {
-		for (const part of line === "" ? [""] : wrap(line, content)) rows.push(row(part));
-	}
+	const body = bodyRows(card, theme, content);
+	const hintRows: number[] = [];
+	body.rows.forEach((line, index) => {
+		const isHint = body.hintIndices.has(index);
+		for (const part of line === "" ? [""] : wrap(line, content)) {
+			if (isHint) hintRows.push(rows.length);
+			rows.push(row(part));
+		}
+	});
 	rows.push(pad);
-	return { rows, heading: 1 + title.length };
+	const heading = 1 + title.length;
+	if (!toggleNode) return { rows, heading };
+	const toggles: ToggleTarget[] = [];
+	if (title.length > 0) {
+		toggles.push({
+			row: 1,
+			height: 1,
+			col: 0,
+			width: Math.min(width, 1 + visibleWidth(`${card.glyph} `)),
+			node: toggleNode,
+			collapsed: card.expanded,
+		});
+	}
+	if (!card.expanded) {
+		for (const hintRow of hintRows) toggles.push({ row: hintRow, height: 1, node: toggleNode, collapsed: false });
+	}
+	return { rows, heading, toggles };
 }
 
 function paintDefault(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const children = node.children();
 	const drawnPictures = resultPictures(node, cx);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	return defaultCard(
 		cx.theme,
 		{
@@ -155,6 +184,7 @@ function paintDefault(node: UiNode, cx: PaintContext): Block {
 			body: drawnPictures.length > 0 ? children.filter(child => !drawnPictures.includes(child)) : children,
 		},
 		cx.width,
+		foldable ? node : undefined,
 	);
 }
 

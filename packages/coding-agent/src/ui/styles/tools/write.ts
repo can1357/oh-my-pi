@@ -12,7 +12,7 @@
  * a setting's `previous → value`.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, EMPTY_BLOCK, type PaintContext, type ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -20,8 +20,19 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { nodePlain, nodeStyle } from "./agent-common";
-import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
-import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
+import { diagnosticsRowsWithHint, fileLink, sectionDiagnostics, wrapGutterRow } from "./file-common";
+import {
+	bracketed,
+	edgeLeadWidth,
+	edgePrefixWidth,
+	expandHint,
+	framedToolToggles,
+	frameInner,
+	frameRows,
+	isActive,
+	spinnerGlyph,
+	statusIcon,
+} from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
 /** Lines a collapsed result shows. */
@@ -62,37 +73,51 @@ function codeLines(theme: Theme, text: string, lang: string | undefined, plainTa
 	return [...(head.length > 0 ? highlightCode(head.join("\n"), lang, theme) : []), lines[lines.length - 1]!];
 }
 
-function sourceRows(cx: PaintContext, source: UiNode, term: WriteTerm, expanded: boolean, inner: number): string[] {
+function sourceRows(
+	cx: PaintContext,
+	source: UiNode,
+	term: WriteTerm,
+	expanded: boolean,
+	inner: number,
+): { readonly rows: string[]; readonly hintLine?: number } {
 	const theme = cx.theme;
 	const text = (source.props() as { text?: string }).text ?? "";
-	if (!text) return [];
+	if (!text) return { rows: [] };
 	const lang = languageFromPath(term.path ?? "");
 	const lines = text.split("\n");
 	const total = lines.length;
 	const gutter = Math.max(GUTTER_MIN, String(total).length);
 	const rows: string[] = [];
 	if (term.call) {
-		if (total === 1 && lines[0] === "") return [];
+		if (total === 1 && lines[0] === "") return { rows: [] };
 		const start = expanded ? 0 : Math.max(0, total - STREAM_ROWS);
 		// Highlight from the top so the shown tail keeps the file's lexical state.
 		const highlighted = codeLines(theme, text, lang ?? "text", term.streaming === true).slice(start);
+		const hintLine = start > 0 ? 0 : undefined;
 		if (start > 0) rows.push(theme.fg("dim", `… (${start} earlier line${start === 1 ? "" : "s"})`));
 		highlighted.forEach((line, i) =>
 			rows.push(...wrapGutterRow(theme, start + i + 1, gutter, replaceTabs(line), inner)),
 		);
-		return rows;
+		return { rows, hintLine };
 	}
 	const shown = expanded ? total : Math.min(total, PREVIEW_ROWS);
 	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) =>
 		rows.push(...wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner)),
 	);
 	const hidden = total - shown;
-	if (!expanded && hidden > 0)
+	let hintLine: number | undefined;
+	if (!expanded && hidden > 0) {
+		hintLine = rows.length;
 		rows.push(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
-	return rows;
+	}
+	return { rows, hintLine };
 }
 
-function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
+function fileHead(
+	cx: PaintContext,
+	props: ToolProps,
+	term: WriteTerm,
+): { readonly head: string; readonly prefixWidth: number } {
 	const theme = cx.theme;
 	const failed = props.tone === "error" || props.status === "error";
 	let glyph = "";
@@ -111,7 +136,10 @@ function fileHead(cx: PaintContext, props: ToolProps, term: WriteTerm): string {
 		if (term.executable) description += `${theme.fg("dim", " · ")}${theme.fg("success", "made executable!")}`;
 	}
 	const title = `${theme.fg("accent", "Write")}: ${theme.fg("muted", description)}`;
-	return glyph ? `${glyph} ${title}` : title;
+	return {
+		head: glyph ? `${glyph} ${title}` : title,
+		prefixWidth: glyph ? edgePrefixWidth(theme, glyph) : edgeLeadWidth(theme),
+	};
 }
 
 function paintWrite(node: UiNode, cx: PaintContext): Block {
@@ -127,22 +155,38 @@ function paintWrite(node: UiNode, cx: PaintContext): Block {
 	const failed = props.tone === "error" || props.status === "error";
 	const children = node.children();
 	const lines: string[] = [];
+	const lineTags: (string | undefined)[] = [];
 	if (failed) {
 		const error = children.find(child => (child.props() as { role?: string }).role === "omp.tool.error");
 		lines.push(errorDetail(theme, error ? nodePlain(error) : ""));
+		lineTags.push(undefined);
 	} else {
 		const source = children.find(child => child.kind === "code");
 		const progress = children.find(child => child.kind === "text");
-		const code = source ? sourceRows(cx, source, term, expanded, inner) : [];
-		if (progress) lines.push(theme.fg("muted", replaceTabs(truncate(nodePlain(progress), LINE_MAX))), "", "");
-		lines.push(...code);
+		const code = source ? sourceRows(cx, source, term, expanded, inner) : { rows: [] };
+		if (progress) {
+			lines.push(theme.fg("muted", replaceTabs(truncate(nodePlain(progress), LINE_MAX))), "", "");
+			lineTags.push(undefined, undefined, undefined);
+		}
+		code.rows.forEach((row, index) => {
+			lines.push(row);
+			lineTags.push(code.hintLine === index ? "expand-hint" : undefined);
+		});
 		const section = children.find(child => child.kind === "section");
 		const diagnostics = section ? sectionDiagnostics(section) : undefined;
-		if (diagnostics)
-			lines.push(
-				...diagnosticsRows(theme, diagnostics, expanded, file => theme.symbols.langIcon(languageFromPath(file))),
+		if (diagnostics) {
+			const diag = diagnosticsRowsWithHint(theme, diagnostics, expanded, file =>
+				theme.symbols.langIcon(languageFromPath(file)),
 			);
-		while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+			diag.rows.forEach((row, index) => {
+				lines.push(row);
+				lineTags.push(diag.hasHint && index === diag.rows.length - 1 ? "expand-hint" : undefined);
+			});
+		}
+		while (lines.length > 0 && lines[0]!.trim() === "") {
+			lines.shift();
+			lineTags.shift();
+		}
 	}
 	const bg = failed
 		? "toolErrorBg"
@@ -151,13 +195,29 @@ function paintWrite(node: UiNode, cx: PaintContext): Block {
 			: "toolSuccessBg";
 	const source = children.find(child => child.kind === "code");
 	const foot = term.call && term.streaming && source ? theme.fg("dim", "streaming") : undefined;
-	return {
-		rows: frameRows(theme, width, {
-			head: fileHead(cx, props, term),
-			sections: lines.length > 0 ? [{ lines }] : [],
+	const rowTags: (string | undefined)[] = [];
+	const { head, prefixWidth } = fileHead(cx, props, term);
+	const rows = frameRows(
+		theme,
+		width,
+		{
+			head,
+			sections: lines.length > 0 ? [{ lines, tags: lineTags }] : [],
 			foot,
 			border: failed ? "error" : "borderMuted",
 			bg,
+		},
+		rowTags,
+	);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	if (!foldable) return { rows };
+	return {
+		rows,
+		toggles: framedToolToggles(node, rows, {
+			foldable,
+			expanded,
+			headWidth: prefixWidth,
+			rowTags,
 		}),
 	};
 }
@@ -215,7 +275,13 @@ function looseSpans(theme: Theme, spans: readonly TspSpan[]): string {
  * given) shows whole and wrapped once expanded, its collapsed rows cut to the
  * card; a process input keeps a fixed budget.
  */
-function quoteRows(theme: Theme, body: string, spine: boolean, expanded: boolean, width?: number): string[] {
+function quoteRows(
+	theme: Theme,
+	body: string,
+	spine: boolean,
+	expanded: boolean,
+	width?: number,
+): { readonly rows: string[]; readonly hasHint: boolean } {
 	const rail = theme.symbols.symbol(spine ? "tree.vertical" : "md.quoteBorder");
 	const prefix = `  ${theme.fg("dim", rail)} `;
 	const source = body.split("\n").filter(line => line.trim());
@@ -235,14 +301,19 @@ function quoteRows(theme: Theme, body: string, spine: boolean, expanded: boolean
 		cut ||= visibleWidth(text) > cap;
 		rows.push(`${prefix}${theme.fg("dim", truncate(text, cap))}`);
 	}
+	const hasHint = (hidden > 0 || cut) && !expanded;
 	if (hidden > 0 || cut) {
 		const marker = hidden > 0 ? `… +${hidden} more lines` : "…";
 		rows.push(`${prefix}${theme.fg("dim", `${marker}${expanded ? "" : ` ${expandHint(theme)}`}`)}`);
 	}
-	return rows;
+	return { rows, hasHint };
 }
 
-function receiptRows(theme: Theme, list: UiNode, expanded: boolean): string[] {
+function receiptRows(
+	theme: Theme,
+	list: UiNode,
+	expanded: boolean,
+): { readonly rows: string[]; readonly hasMore: boolean } {
 	const items = list.children();
 	const shown = expanded ? items : items.slice(0, RECEIPTS_COLLAPSED);
 	const rows = shown.map((item, index) => {
@@ -265,7 +336,7 @@ function receiptRows(theme: Theme, list: UiNode, expanded: boolean): string[] {
 		rows.push(
 			`  ${theme.fg("dim", theme.symbols.symbol("tree.last"))} ${theme.fg("muted", `… ${hidden} more recipients`)}`,
 		);
-	return rows;
+	return { rows, hasMore: hidden > 0 };
 }
 
 /** Cancelled jobs: `  └─ ⏹ ⟦bash⟧ build-42 Build assets 2.0s ⟦cancelled⟧`. */
@@ -311,7 +382,8 @@ function paintCard(node: UiNode, cx: PaintContext): Block {
 	if (!card) return EMPTY_BLOCK;
 	const message = term.message === true;
 	const title = message ? `IRC ${theme.symbols.symbol("nav.selected")} ${card.title}` : card.title;
-	let head = `${cardIcon(theme, card.icon)} ${theme.fg("accent", title)}`;
+	const icon = `${cardIcon(theme, card.icon)} `;
+	let head = `${icon}${theme.fg("accent", title)}`;
 	if (card.description) head += `: ${theme.fg("muted", card.description)}`;
 	const meta = (card.meta ?? []).map(span => theme.style(span.s, span.t));
 	if (meta.length > 0) head += ` ${theme.fg("dim", meta.join(theme.fg("dim", " · ")))}`;
@@ -319,6 +391,9 @@ function paintCard(node: UiNode, cx: PaintContext): Block {
 	const rows = [head];
 	// The transcript's expand state: a live call stays unfolded natively while its body streams.
 	const expanded = props.term?.expanded === true;
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	const toggles: ToggleTarget[] = [];
+	if (foldable) toggles.push({ row: 0, height: 1, col: 0, width: visibleWidth(icon), node, collapsed: expanded });
 	const spine = node.children().some(child => child.kind === "list");
 	for (const child of node.children()) {
 		const childProps = child.props() as {
@@ -327,15 +402,27 @@ function paintCard(node: UiNode, cx: PaintContext): Block {
 		};
 		if (child.kind === "list" && childProps.role === "omp.tool.proc.cancelled")
 			rows.push(...cancelledRows(cx, child));
-		else if (child.kind === "list") rows.push(...receiptRows(theme, child, expanded));
-		else if (childProps.role === "omp.tool.proc.preview")
-			rows.push(...quoteRows(theme, nodePlain(child), spine, expanded, message ? cx.width : undefined));
-		else if (childProps.role === "omp.tool.error") rows.push(errorDetail(theme, nodePlain(child)));
+		else if (child.kind === "list") {
+			const receipt = receiptRows(theme, child, expanded);
+			rows.push(...receipt.rows);
+			if (foldable && !expanded && receipt.hasMore && rows.length > 1) {
+				toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+			}
+		} else if (childProps.role === "omp.tool.proc.preview") {
+			const quoted = quoteRows(theme, nodePlain(child), spine, expanded, message ? cx.width : undefined);
+			rows.push(...quoted.rows);
+			if (foldable && quoted.hasHint && rows.length > 1) {
+				toggles.push({ row: rows.length - 1, height: 1, node, collapsed: false });
+			}
+		} else if (childProps.role === "omp.tool.error") rows.push(errorDetail(theme, nodePlain(child)));
 		else if (nodeStyle(child) === "muted" && childProps.spans?.length === 1)
 			rows.push(`  ${theme.fg("muted", nodePlain(child))}`);
 		else rows.push(`  ${looseSpans(theme, childProps.spans ?? [])}`);
 	}
-	return { rows: rows.map(row => truncate(row, cx.width)) };
+	return {
+		rows: rows.map(row => truncate(row, cx.width)),
+		...(foldable ? { toggles } : {}),
+	};
 }
 
 defineToolLook("write-card", { paint: paintCard, margin: true });

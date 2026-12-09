@@ -325,6 +325,12 @@ export class ToolCall {
 		this.#scope.dispose();
 	}
 
+	/** Effective expansion: a per-call fold override wins over the transcript-wide state. */
+	#isExpanded(): boolean {
+		const fold = this.#fold();
+		return fold === undefined ? this.#expanded() : !fold;
+	}
+
 	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
 		const startedAt = this.#startedAt();
 		const settledAt = this.#settledAt();
@@ -333,7 +339,7 @@ export class ToolCall {
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
 			// A native fold wins over the transcript's expand state until it changes.
-			expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
+			expanded: this.#isExpanded(),
 			isPartial: result === undefined || this.#partial(),
 			argsComplete: this.#argsComplete(),
 			executionStarted: startedAt !== undefined,
@@ -551,7 +557,7 @@ export class ToolCall {
 		if (this.name === "bash") {
 			if (result) context.output = output();
 			context.frozen = this.#sealed() || (result !== undefined && !this.#partial() && !this.#backgroundParked());
-			context.expanded = this.#expanded();
+			context.expanded = this.#isExpanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
 				args !== null && typeof args === "object" ? (args as { timeout?: unknown }).timeout : undefined;
@@ -569,7 +575,7 @@ export class ToolCall {
 			}
 		} else if (this.name === "eval" && result) {
 			context.output = output();
-			context.expanded = this.#expanded();
+			context.expanded = this.#isExpanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
@@ -658,9 +664,13 @@ export class ToolCall {
 			showImages: this.#showImages,
 			presentation: () => {
 				const presentation = this.#presentation();
-				// A concise row the user unfolds (Ctrl+O, or natively) opens into its full card.
-				if (this.#expanded() || (presentation === "concise" && this.#fold() === false)) return "full";
+				if (presentation === "hidden") return this.#expanded() ? "full" : "hidden";
+				if (presentation !== "full" && this.#isExpanded()) return "full";
 				return presentation;
+			},
+			compactable: () => {
+				const presentation = this.#presentation();
+				return presentation !== "full" && presentation !== "hidden";
 			},
 			activity: () => this.activity(),
 			running: () => !this.#sealed() && (this.#result() === undefined || this.#partial()),
@@ -683,6 +693,7 @@ interface ToolCallFacts {
 	readonly activityVisible: Accessor<boolean>;
 	readonly showImages: Accessor<boolean>;
 	readonly presentation: Accessor<ToolPresentation>;
+	readonly compactable: Accessor<boolean>;
 	readonly activity: Accessor<ToolActivity>;
 	readonly running: Accessor<boolean>;
 	readonly args: Accessor<unknown>;
@@ -807,6 +818,8 @@ export interface ToolNodeInput {
 	readonly interruptSkip?: boolean;
 	readonly hidden?: boolean;
 	readonly presentation?: ToolPresentation;
+	/** The call's underlying presentation is compact/concise and can fold back to it. */
+	readonly compactable?: boolean;
 	/** The compact row's summary. */
 	readonly activity?: ToolActivity;
 	/** The concise row (presentation `concise`). */
@@ -952,6 +965,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 			...(input.running ? { running: true } : {}),
 			...(view?.inline ? { inline: true } : {}),
 			...(input.showImages === false ? { showImages: false } : {}),
+			...(input.compactable ? { foldable: true } : {}),
 			...(input.imageLinks ? { imageLinks: input.imageLinks } : {}),
 		},
 	};
@@ -1045,6 +1059,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 				!facts.activityVisible() ||
 				(call.name === "wait" && result !== undefined && !facts.partial() && isInterruptSkip(result)),
 			presentation: facts.presentation(),
+			compactable: facts.compactable(),
 			activity: facts.activity(),
 			activityLine: activityLine(),
 			running: facts.running(),

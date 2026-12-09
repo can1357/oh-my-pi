@@ -15,7 +15,14 @@
  * snapshots as tree rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+	type ToggleTarget,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -27,7 +34,15 @@ import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import type { TaskTerm } from "../../tools/task";
 import { assignmentSource, contextSource, flatAgentLabel, noticeLines, runTally } from "../../tools/task/model";
 import { agentLines, callLines, type Line, nestedResultLines, type RowContext } from "../../tools/task/rows";
-import { type FrameSection, frameInner, frameRows, outcomeBg, statusLine } from "./frame";
+import {
+	edgePrefixWidth,
+	framedToolToggles,
+	type FrameSection,
+	frameInner,
+	frameRows,
+	outcomeBg,
+	statusLine,
+} from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Markdown sections render this many cells narrower than the card. */
@@ -77,13 +92,16 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 	const brief = markdownSection(theme, assignmentSource(args), width);
 	const inkLines = (lines: readonly Line[]): string[] => lines.map(line => ink(theme, line));
 	const glyph = (key: string, color: string): string => theme.fg(color, theme.symbols.symbol(key));
+	const foldable = props.collapsible === true || props.term?.foldable === true;
 	let head: string;
+	let headMark: string;
 	let outcome: Outcome;
 	let border = "borderMuted";
 
 	if (facts.phase === "call") {
 		outcome = "pending";
-		head = statusLine(theme, { glyph: glyph("tool.task", "accent"), title: "Task", description: label });
+		headMark = glyph("tool.task", "accent");
+		head = statusLine(theme, { glyph: headMark, title: "Task", description: label });
 		if (args?.isolated === true) head += `${theme.symbols.symbol("sep.dot")}isolated`;
 		if (!facts.hasResult) {
 			if (context) sections.push(context);
@@ -95,8 +113,9 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 		const errored = facts.isError === true;
 		outcome = errored ? "error" : "success";
 		if (errored) border = "error";
+		headMark = errored ? glyph("status.error", "error") : glyph("status.success", "success");
 		head = statusLine(theme, {
-			glyph: errored ? glyph("status.error", "error") : glyph("status.success", "success"),
+			glyph: headMark,
 			title: "Task",
 			description: label,
 		});
@@ -112,14 +131,14 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 		if (failed) border = "error";
 		const count = details.results.length > 0 ? details.results.length : (details.progress?.length ?? 0);
 		const meta = count > 0 ? `${count} ${count === 1 ? "agent" : "agents"}` : label;
-		const headGlyph = facts.isPartial
+		headMark = facts.isPartial
 			? glyph("tool.task", "accent")
 			: failed
 				? glyph("status.error", "error")
 				: tally.mergeFailed > 0
 					? glyph("status.warning", "warning")
 					: glyph("status.success", "success");
-		head = statusLine(theme, { glyph: headGlyph, title: "Task", meta: meta ? [meta] : undefined });
+		head = statusLine(theme, { glyph: headMark, title: "Task", meta: meta ? [meta] : undefined });
 		// A live card's running agents: their rows focus the agent on click and band under the pointer.
 		const owners: (string | undefined)[] = [];
 		const lines = inkLines(agentLines(rows, details, tally, frameInner(width), facts.frozen ? undefined : owners));
@@ -136,10 +155,25 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 			const rowTags: (string | undefined)[] = [];
 			const band = cx.hovered(node)?.item;
 			const painted = frameRows(theme, width, { head, sections, border, bg: outcomeBg(outcome), band }, rowTags);
-			return { rows: painted, hits: agentHits(node, rowTags, width) };
+			const toggles: ToggleTarget[] = foldable
+				? framedToolToggles(node, painted, { foldable, expanded, headWidth: edgePrefixWidth(theme, headMark) })
+				: [];
+			return { rows: painted, hits: agentHits(node, rowTags, width), ...(foldable ? { toggles } : {}) };
 		}
 	}
-	return { rows: frameRows(theme, width, { head, sections, border, bg: outcomeBg(outcome) }) };
+	const paintedRows = frameRows(theme, width, { head, sections, border, bg: outcomeBg(outcome) });
+	return {
+		rows: paintedRows,
+		...(foldable
+			? {
+					toggles: framedToolToggles(node, paintedRows, {
+						foldable,
+						expanded,
+						headWidth: edgePrefixWidth(theme, headMark),
+					}),
+				}
+			: {}),
+	};
 }
 
 /** One hit per run of rows a running agent draws, naming it (`item`) and focusing it on click. */

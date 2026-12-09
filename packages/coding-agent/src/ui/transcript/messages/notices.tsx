@@ -282,6 +282,8 @@ export interface NoticeBox {
 	readonly icon?: string;
 	/** Body texts under a blank row. */
 	readonly body?: readonly string[];
+	/** Zero-based index inside `body` of a collapsed disclosure hint line. */
+	readonly hintIndex?: number;
 }
 
 /** Native presentation of a boxed notice. */
@@ -416,6 +418,7 @@ function ttsrBox(rules: readonly NotificationRule[], expanded: boolean): NoticeB
 			icon: "status.warning",
 			header,
 			body: [italic(`${lines.slice(0, 2).join("\n")}…`), italic(expandHint)],
+			hintIndex: 1,
 		};
 	}
 	const visible = expanded ? rules : rules.slice(0, MAX_COLLAPSED_RULES);
@@ -432,12 +435,19 @@ function ttsrBox(rules: readonly NotificationRule[], expanded: boolean): NoticeB
 		body.push(line);
 	}
 	const hidden = rules.length - visible.length;
-	if (hidden > 0) body.push(italic(`… +${hidden} more${expandHint}`));
-	else if (elided) body.push(italic(expandHint));
+	let hintIndex: number | undefined;
+	if (hidden > 0) {
+		hintIndex = body.length;
+		body.push(italic(`… +${hidden} more${expandHint}`));
+	} else if (elided) {
+		hintIndex = body.length;
+		body.push(italic(expandHint));
+	}
 	return {
 		icon: "status.warning",
 		header: `Injecting ${rules.length} rules:  ${rewind}`,
 		body,
+		...(hintIndex !== undefined ? { hintIndex } : {}),
 	};
 }
 

@@ -6,15 +6,15 @@
  * missing/binary notes follow in the warning color.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { type GrepGroup, type GrepTerm, parseGrepOutput } from "../../tools/grep";
 import { hangingWrap } from "./frame";
 import { groupedLink } from "./grouped-output";
-import { defineToolLook, toolProps } from "./look";
-import { moreItem, pathText, type SearchHead, searchHeadRows, type TreeItem, treeRows } from "./search";
+import { defineToolLook, isExpanded, toolProps } from "./look";
+import { moreItem, pathText, type SearchHead, searchGlyph, searchHeadRows, type TreeItem, treeRows } from "./search";
 
 /** Rows of output (tree rows, notes, the summary) shown collapsed / expanded. */
 const COLLAPSED_ROWS = 6;
@@ -62,14 +62,31 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = (props.term ?? { look: "grep" }) as GrepTerm;
 	const theme = cx.theme;
-	const expanded = props.collapsed === false;
-	if (term.empty)
+	const expanded = isExpanded(props);
+	const foldable = props.collapsible === true || props.term?.foldable === true;
+	if (term.empty) {
+		const rows = wrap(
+			`${theme.fg("warning", theme.symbols.symbol("status.warning"))} ${theme.fg("muted", term.empty)}`,
+			cx.width,
+		);
 		return {
-			rows: wrap(
-				`${theme.fg("warning", theme.symbols.symbol("status.warning"))} ${theme.fg("muted", term.empty)}`,
-				cx.width,
-			),
+			rows,
+			...(foldable && rows.length > 0
+				? {
+						toggles: [
+							{
+								row: 0,
+								height: 1,
+								col: 0,
+								width: visibleWidth(`${theme.symbols.symbol("status.warning")} `),
+								node,
+								collapsed: expanded,
+							},
+						],
+					}
+				: {}),
 		};
+	}
 	const isResult = term.error !== undefined || term.output !== undefined || term.detailed === true;
 	const truncated = props.badges?.some(badge => badge.text === "truncated") ?? false;
 	const meta: string[] = [];
@@ -96,19 +113,33 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 	};
 	const rows = searchHeadRows(cx, head);
 	const heading = rows.length;
+	const headPrefixWidth = visibleWidth(`${searchGlyph(theme, head.glyph)} `);
+	const finish = (allRows: string[], moreRow?: number): Block => {
+		if (!foldable) return { rows: allRows, heading };
+		const toggles: ToggleTarget[] = [];
+		if (heading > 0) {
+			toggles.push({ row: 0, height: 1, col: 0, width: headPrefixWidth, node, collapsed: expanded });
+		}
+		if (!expanded && moreRow !== undefined && moreRow >= heading && moreRow < allRows.length) {
+			toggles.push({ row: moreRow, height: 1, node, collapsed: false });
+		}
+		return { rows: allRows, heading, toggles };
+	};
 	if (term.error !== undefined) {
 		rows.push(...hangingWrap("  ", "  ", theme.fg("error", term.error), cx.width));
-		return { rows, heading };
+		return finish(rows);
 	}
 	const notes = term.notes ?? [];
 	const noteRows = notes.flatMap(note => wrap(theme.fg("warning", note), cx.width));
-	if (term.output === undefined) return { rows: [...rows, ...noteRows], heading };
+	if (term.output === undefined) return finish([...rows, ...noteRows]);
 	if (plain) {
 		const count = !expanded && plain.length > COLLAPSED_ROWS ? COLLAPSED_ROWS - 1 : plain.length;
 		const shown: TreeItem[] = [];
 		for (let i = 0; i < count; i++) shown.push([theme.fg("muted", replaceTabs(plain[i]!))]);
-		if (count < plain.length) shown.push(moreItem(theme, plain.length - count, "items"));
-		return { rows: [...rows, ...treeRows(theme, shown, cx.width)], heading };
+		const hasMore = count < plain.length;
+		if (hasMore) shown.push(moreItem(theme, plain.length - count, "items"));
+		const tree = treeRows(theme, shown, cx.width);
+		return finish([...rows, ...tree], hasMore && tree.length > 0 ? rows.length + tree.length - 1 : undefined);
 	}
 	const groups = parseGrepOutput(term.output);
 	const marked = groups.some(group => group.lines.some(line => line.match));
@@ -151,14 +182,19 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 		used += item.length;
 		if (take < count) break;
 	}
-	if (shownMatches < total)
+	const hasMoreMatches = shownMatches < total;
+	if (hasMoreMatches)
 		items.push(moreItem(theme, total - shownMatches, total - shownMatches === 1 ? "match" : "matches"));
 	else if (expanded && i < groups.length) {
 		// All matches fit, but some context did not; file headers are not source lines.
 		const hidden = groups.reduce((n, group) => n + group.lines.length, 0) - shownLines;
 		items.push(moreItem(theme, hidden, hidden === 1 ? "line" : "lines"));
 	}
-	return { rows: [...rows, ...treeRows(theme, items, cx.width), ...noteRows], heading };
+	const tree = treeRows(theme, items, cx.width);
+	return finish(
+		[...rows, ...tree, ...noteRows],
+		!expanded && hasMoreMatches && tree.length > 0 ? rows.length + tree.length - 1 : undefined,
+	);
 }
 
 defineToolLook("grep", { paint: paintGrep, margin: true, inset: true });

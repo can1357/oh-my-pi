@@ -12,7 +12,7 @@
  * Reads {@link ReadGroupTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext, ToggleTarget } from "@oh-my-pi/pi-tui/term/paint";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -26,10 +26,10 @@ import {
 	type ReadTermRow,
 } from "../../transcript/read-group";
 import { paintPresenterRows } from "../figures/presented";
-import { recentActivityRow } from "../pickers/agent-hub";
-import { codeCellRows, markdownCellRows } from "../tools/code-cell";
+import { recentActivityPrefixWidth, recentActivityRow } from "../pickers/agent-hub";
+import { codeCellPainted, type FramedCellResult, markdownCellPainted } from "../tools/code-cell";
 import { fileLink, webLink } from "../tools/file-common";
-import { frameInner, hangingWrap, statusIcon } from "../tools/frame";
+import { edgeLeadWidth, frameInner, hangingWrap, statusIcon } from "../tools/frame";
 import { defineToolLook, toolProps } from "../tools/look";
 import { pathText } from "../tools/search";
 
@@ -70,12 +70,12 @@ function title(cx: PaintContext): string {
 	return cx.theme.fg("toolTitle", bold("Read"));
 }
 
-function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number): string[] {
+function previewPainted(cx: PaintContext, preview: ReadTermPreview, width: number): FramedCellResult {
 	const theme = cx.theme;
 	const head = preview.head.path ? `Read ${readPath(cx, preview.head)}` : "Read";
 	const status = preview.status === "success" ? "complete" : preview.status;
-	const rows = preview.markdown
-		? markdownCellRows(
+	const cell = preview.markdown
+		? markdownCellPainted(
 				cx,
 				{
 					rendered: preview.text.trim() ? renderMarkdown(preview.text, frameInner(width), { theme }) : [],
@@ -86,7 +86,7 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 				},
 				width,
 			)
-		: codeCellRows(
+		: codeCellPainted(
 				cx,
 				{
 					code: preview.text,
@@ -100,48 +100,104 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 				},
 				width,
 			);
+	const rows = [...cell.rows];
 	if (preview.usage) {
 		const paddingX = terminalPaddingX(3);
 		const pad = " ".repeat(paddingX);
 		rows.push(...wrap(theme.fg("dim", preview.usage), Math.max(1, width - 2 * paddingX)).map(row => pad + row));
 	}
-	return rows;
+	return {
+		rows,
+		hintRows: cell.hintRows,
+		bottomRow: cell.bottomRow,
+		headPrefixWidth: edgeLeadWidth(theme) + visibleWidth("Read "),
+	};
+}
+
+function appendPreviewToggles(
+	targetNode: UiNode,
+	preview: ReadTermPreview,
+	startRow: number,
+	painted: FramedCellResult,
+	toggles: ToggleTarget[],
+): void {
+	if (painted.rows.length === 0) return;
+	toggles.push({
+		row: startRow,
+		height: 1,
+		col: 0,
+		width: painted.headPrefixWidth,
+		node: targetNode,
+		collapsed: preview.expanded,
+	});
+	if (preview.expanded) return;
+	for (const hintRow of painted.hintRows) {
+		toggles.push({ row: startRow + hintRow, height: 1, node: targetNode, collapsed: false });
+	}
+	if (painted.bottomRow > 0) {
+		toggles.push({ row: startRow + painted.bottomRow, height: 1, node: targetNode, collapsed: false });
+	}
 }
 
 function paintReadGroup(node: UiNode, cx: PaintContext): Block {
-	const term = toolProps(node).term as unknown as ReadGroupTerm;
+	const props = toolProps(node);
+	const term = props.term as unknown as ReadGroupTerm;
 	const theme = cx.theme;
 	const width = cx.width;
 	if (term.presented) {
 		const compact = term.presented;
-		if (compact.activityLine) return { rows: [recentActivityRow(theme, compact.activityLine, width)] };
 		const mark = compact.status === "success" ? theme.fg("dim", "•") : glyph(cx, compact.status);
-		const label =
-			compact.label !== undefined
-				? styledText(theme, compact.label)
-				: `${title(cx)}${compact.path ? theme.fg("muted", ` ${compact.path}`) : ""}`;
-		return { rows: [truncate(`${mark} ${label}`, width), ...paintPresenterRows(compact.rows, cx)] };
+		const rows = compact.activityLine
+			? [recentActivityRow(theme, compact.activityLine, width)]
+			: (() => {
+					const label =
+						compact.label !== undefined
+							? styledText(theme, compact.label)
+							: `${title(cx)}${compact.path ? theme.fg("muted", ` ${compact.path}`) : ""}`;
+					return [truncate(`${mark} ${label}`, width), ...paintPresenterRows(compact.rows, cx)];
+				})();
+		const prefixWidth = compact.activityLine
+			? recentActivityPrefixWidth(theme, compact.activityLine, width)
+			: visibleWidth(`${mark} `);
+		return {
+			rows,
+			...(rows.length > 0
+				? { toggles: [{ row: 0, height: 1, col: 0, width: prefixWidth, node, collapsed: false }] }
+				: {}),
+		};
 	}
 	const bullet = theme.symbols.symbol("format.bullet");
 	const pad = " ".repeat(terminalPaddingX());
 	const indent = `${pad}  `;
-	const previews = (term.previews ?? []).flatMap(preview => previewRows(cx, preview, width));
 	const bulletPrefix = `${pad}${bullet} `;
 	const bulletHang = " ".repeat(visibleWidth(bulletPrefix));
+	const toggles: ToggleTarget[] = [];
 	if (!term.count) return { rows: hangingWrap(bulletPrefix, bulletHang, title(cx), width) };
 	if (term.count === 1) {
 		const rows: string[] = [];
 		const single = term.single;
 		if (single) {
 			const prefix = `${pad}${glyph(cx, single.status)} `;
-			rows.push(
-				...hangingWrap(prefix, " ".repeat(visibleWidth(prefix)), `${title(cx)} ${readPath(cx, single)}`, width),
-			);
+			const prefixWidth = visibleWidth(prefix);
+			const headLines = hangingWrap(prefix, " ".repeat(prefixWidth), `${title(cx)} ${readPath(cx, single)}`, width);
+			rows.push(...headLines);
+			if ((props.collapsible || term.foldable) && headLines.length > 0) {
+				toggles.push({ row: 0, height: 1, col: 0, width: prefixWidth, node, collapsed: props.collapsed !== true });
+			}
 			for (const usage of single.usage) rows.push(...hangingWrap(indent, indent, theme.fg("dim", usage), width));
 		}
-		return { rows: [...rows, ...previews] };
+		for (const preview of term.previews ?? []) {
+			const start = rows.length;
+			const painted = previewPainted(cx, preview, width);
+			rows.push(...painted.rows);
+			appendPreviewToggles(node, preview, start, painted, toggles);
+		}
+		return { rows, ...(props.collapsible || term.foldable || toggles.length > 0 ? { toggles } : {}) };
 	}
 	const rows = hangingWrap(bulletPrefix, bulletHang, `${title(cx)}${theme.fg("dim", ` (${term.count})`)}`, width);
+	if ((props.collapsible || term.foldable) && rows.length > 0) {
+		toggles.push({ row: 0, height: rows.length, node, collapsed: props.collapsed !== true });
+	}
 	const tree = term.tree ?? [];
 	const branch = theme.symbols.symbol("tree.branch");
 	const last = theme.symbols.symbol("tree.last");
@@ -164,7 +220,15 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 		const usagePrefix = theme.fg("dim", `${indent}${continuation} `);
 		for (const usage of row.usage) rows.push(...hangingWrap(usagePrefix, usagePrefix, theme.fg("dim", usage), width));
 	});
-	return { rows: [...rows, ...previews] };
+	const children = node.children();
+	for (const preview of term.previews ?? []) {
+		const start = rows.length;
+		const painted = previewPainted(cx, preview, width);
+		rows.push(...painted.rows);
+		const target = children.find(child => child.key() === `p${preview.id}`) ?? node;
+		appendPreviewToggles(target, preview, start, painted, toggles);
+	}
+	return { rows, ...(props.collapsible || term.foldable || toggles.length > 0 ? { toggles } : {}) };
 }
 
 defineToolLook("read-group", { paint: paintReadGroup, animated: true });

@@ -16,6 +16,7 @@ import type { CellSize } from "../driver/images/fit";
 import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
 import { type Accessor, computed, createRoot, signal } from "../reactive";
+import { stripEscapes } from "../text/ansi";
 import type { Theme } from "../theme/contract";
 
 /** A cell position inside a block. */
@@ -38,6 +39,22 @@ export interface Hit {
 	readonly act?: string;
 }
 
+/** A row range (or column-bounded rectangle) inside a painted block whose clean single-click dispatches a `toggle` event. */
+export interface ToggleTarget {
+	readonly row: number;
+	readonly height: number;
+	/** Optional starting column (inclusive); unset covers the full painted width. */
+	readonly col?: number;
+	/** Optional column span when {@link col} is set. */
+	readonly width?: number;
+	/** The node receiving the `toggle` event (may be the block itself or a descendant). */
+	readonly node: UiNode;
+	/** The `collapsed` state to dispatch (`true` to collapse, `false` to expand). */
+	readonly collapsed: boolean;
+	/** Optional bare wire key/item for the `toggle` event. */
+	readonly item?: string;
+}
+
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
 export interface Block {
 	readonly rows: readonly string[];
@@ -47,6 +64,8 @@ export interface Block {
 	readonly cursor?: Cell;
 	/** Mouse targets, in this block's coordinates. */
 	readonly hits?: readonly Hit[];
+	/** Release-time fold toggle targets in this block's coordinates (never preempt drag selection on press). */
+	readonly toggles?: readonly ToggleTarget[];
 	/**
 	 * Leading rows that can no longer change while the node streams (an
 	 * answer's finished paragraphs): the main surface may move them into
@@ -108,6 +127,24 @@ function sameBlock(a: Block, b: Block): boolean {
 					x.col !== y.col ||
 					x.width !== y.width ||
 					x.height !== y.height)
+			)
+				return false;
+		}
+	}
+	if (a.toggles !== b.toggles) {
+		if (!a.toggles || !b.toggles || a.toggles.length !== b.toggles.length) return false;
+		for (let i = 0; i < a.toggles.length; i++) {
+			const x = a.toggles[i]!;
+			const y = b.toggles[i]!;
+			if (
+				x !== y &&
+				(x.node !== y.node ||
+					x.row !== y.row ||
+					x.height !== y.height ||
+					x.col !== y.col ||
+					x.width !== y.width ||
+					x.collapsed !== y.collapsed ||
+					x.item !== y.item)
 			)
 				return false;
 		}
@@ -273,6 +310,22 @@ interface CachedNode {
 /** Most sizes cached per node before the oldest is dropped. */
 const MAX_SIZES_PER_NODE = 4;
 
+/** Populate fallback header/tail toggle targets once at the painter layer when a collapsible block omitted them. */
+function withFallbackToggles(node: UiNode, block: Block): Block {
+	if (block.toggles !== undefined || block.rows.length === 0) return block;
+	const props = node.props() as { collapsible?: boolean; collapsed?: boolean };
+	if (props.collapsible !== true || typeof props.collapsed !== "boolean") return block;
+	const first = block.rows.findIndex(line => stripEscapes(line).trim().length > 0);
+	if (first < 0) return block;
+	const collapsed = !props.collapsed;
+	const toggles: ToggleTarget[] = [{ row: first, height: 1, node, collapsed }];
+	if (props.collapsed) {
+		const last = block.rows.findLastIndex(line => stripEscapes(line).trim().length > 0);
+		if (last > first) toggles.push({ row: last, height: 1, node, collapsed });
+	}
+	return { ...block, toggles };
+}
+
 /**
  * Paint `node` at a size in `env`, through its per-size cache. Painting a
  * node whose kind has no painter throws: every kind must be covered.
@@ -305,7 +358,7 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 					if (node.props().hidden === true) return EMPTY_BLOCK;
 					const painter = painterFor(node);
 					if (!painter) throw new Error(`pi-tui: no terminal painter for <${node.kind}>`);
-					return painter(node, cx);
+					return withFallbackToggles(node, painter(node, cx));
 				},
 				{ equals: sameBlock },
 			),
