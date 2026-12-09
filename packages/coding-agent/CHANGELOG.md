@@ -45,6 +45,7 @@
 
 ### Fixed
 
+- Fixed the working row staying on `Waiting for background work` with nothing left to wait for: a running `/tan` no longer holds the main session's turn open, and a paused turn ends as soon as its last background result is delivered or dropped
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
 - SDK task, Vibe, and extension subagents now save and reopen their transcripts through the parent session’s custom storage, so child history survives a restart along with the parent ([#22327](https://github.com/can1357/oh-my-pi/issues/22327))

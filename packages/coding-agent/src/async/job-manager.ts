@@ -184,7 +184,8 @@ export interface AsyncJob {
 	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
-	 * record linking the output, never as an `async-result` turn.
+	 * record linking the output, never as an `async-result` turn, and the job
+	 * never holds the owner's run open ({@link holdsOwnerRun}).
 	 */
 	request?: string;
 	abortController: AbortController;
@@ -354,7 +355,17 @@ interface AsyncJobDelivery {
 		| "agentId"
 		| "agentOutputPublished"
 		| "latestDetails"
+		| "request"
 	>;
+}
+
+/**
+ * Whether `job`'s owner keeps its run open for the job's result. An observed job
+ * (`holdsRun: false`) is only noted, and a `/tan` ({@link AsyncJob.request}) was the
+ * user's work: neither completion starts a turn in the owner.
+ */
+export function holdsOwnerRun(job: Pick<AsyncJob, "holdsRun" | "request">): boolean {
+	return job.holdsRun !== false && job.request === undefined;
 }
 
 export interface AsyncJobDeliveryState {
@@ -446,6 +457,14 @@ export interface AsyncJobManagerApi {
 	/** Calls `listener` whenever a job settles; returns the unsubscribe. */
 	onJobSettled(listener: () => void): () => void;
 	/**
+	 * Calls `listener` whenever a completion may have stopped being pending for its
+	 * owner with no job settling at that moment: a delivery attempt ended (delivered,
+	 * dropped, or queued for a retry), or deliveries were acknowledged (consuming a
+	 * result, retiring a shell job and evicting a settled job acknowledge too). An
+	 * owner re-checks what it still waits on. Returns the unsubscribe.
+	 */
+	onDeliverySettled(listener: () => void): () => void;
+	/**
 	 * Calls `listener` whenever what a job view shows may have moved: a job was
 	 * registered, started, reported progress, settled, was promoted to the
 	 * background, had its result consumed, or was evicted. Pass ids to watch only those jobs.
@@ -480,6 +499,10 @@ export interface AsyncJobManagerApi {
 	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
+	/**
+	 * Queued and in-flight deliveries; `holdingOnly` counts only those of jobs that
+	 * hold their owner's run ({@link holdsOwnerRun}).
+	 */
 	getDeliveryState(filter?: AsyncJobFilter, holdingOnly?: boolean): AsyncJobDeliveryState;
 	hasPendingDeliveries(filter?: AsyncJobFilter): boolean;
 	watchJobs(jobIds: string[]): number;
@@ -602,6 +625,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Live widgets of this root's jobs; set by the root session when widgets are available. */
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
+	readonly #deliverySettleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
 
 	/**
@@ -614,6 +638,25 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return () => {
 			this.#settleListeners.delete(listener);
 		};
+	}
+
+	onDeliverySettled(listener: () => void): () => void {
+		this.#deliverySettleListeners.add(listener);
+		return () => {
+			this.#deliverySettleListeners.delete(listener);
+		};
+	}
+
+	#notifyDeliverySettled(): void {
+		for (const listener of this.#deliverySettleListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job delivery settle listener failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
@@ -1063,6 +1106,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			...this.#deliveries.filter(delivery => !this.isDeliverySuppressed(delivery.jobId)),
 		);
 		this.#notifyDeliveryQueueChanged();
+		this.#notifyDeliverySettled();
 		return before - this.#deliveries.length;
 	}
 
@@ -1221,7 +1265,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * awaited too. Returns false when `timeoutMs` elapses first.
 	 *
 	 * `excludeSuppressed` skips jobs whose delivery is suppressed (acknowledged
-	 * or `wait`-watched): those can never re-wake a run, so quiescence barriers
+	 * or `wait`-watched) and jobs that do not hold their owner's run
+	 * ({@link holdsOwnerRun}): those can never re-wake a run, so quiescence barriers
 	 * pass it to share one contract with the pending-async-wake predicate.
 	 * Teardown reaps omit it — worktree safety concerns every owner process.
 	 */
@@ -1236,7 +1281,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const pending = this.#filterJobs(this.#jobs.values(), { ownerId }).filter(
 				job =>
 					!awaited.has(job.generation) &&
-					(!options?.excludeSuppressed || (job.holdsRun !== false && !this.isDeliverySuppressed(job.id))),
+					(!options?.excludeSuppressed || (holdsOwnerRun(job) && !this.isDeliverySuppressed(job.id))),
 			);
 			if (pending.length === 0) return true;
 			for (const job of pending) awaited.add(job.generation);
@@ -1649,7 +1694,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#deliveries.filter(
 			delivery =>
 				(!filter || delivery.ownerId === filter.ownerId) &&
-				(!holdingOnly || delivery.jobSnapshot?.holdsRun !== false) &&
+				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
 				this.#currentDelivery(delivery) &&
 				!this.isDeliverySuppressed(delivery.jobId),
 		);
@@ -1659,7 +1704,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#inFlightDeliveries.filter(
 			delivery =>
 				(!filter || delivery.ownerId === filter.ownerId) &&
-				(!holdingOnly || delivery.jobSnapshot?.holdsRun !== false) &&
+				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
 				this.#currentDelivery(delivery) &&
 				!this.isDeliverySuppressed(delivery.jobId),
 		);
@@ -1758,6 +1803,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						agentId: job.agentId,
 						agentOutputPublished: job.agentOutputPublished,
 						latestDetails: job.latestDetails,
+						request: job.request,
 					}
 				: undefined,
 		});
@@ -1890,6 +1936,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			// The owner's last look saw this attempt in flight: tell it once the attempt is gone.
+			this.#notifyDeliverySettled();
 		})();
 		delivery.promise = promise;
 		return promise;

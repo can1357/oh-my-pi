@@ -126,9 +126,9 @@ export type AgentSessionEvent =
  * stops; see {@link AgentSession.wakeSources}.
  */
 export interface WakeSources {
-	/** Owned background jobs whose result will be delivered into the run. */
+	/** Owned background jobs whose result will be delivered into the run; never a `/tan`, which starts no turn. */
 	readonly jobs: readonly string[];
-	/** Child agents whose run is still open; a message from one wakes the run. */
+	/** Child agents whose run is still open, a `/tan`'s clone aside; a message from one wakes the run. */
 	readonly agents: readonly string[];
 	/** Job results, launch completions or peer messages already queued for a wake turn. */
 	readonly queued: boolean;
