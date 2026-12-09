@@ -236,6 +236,12 @@ function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
 
+/** Working-row text while the primary loop is parked until its advisors catch up on review. */
+function formatAdvisorWaitLabel(advisors: readonly string[]): string {
+	const named = describeWaitedIds(advisors, "advisor");
+	return named ? `Waiting for review by ${named}` : "Waiting for advisor review";
+}
+
 /** Render args for a live card: the harness strips `i` from executed args, but the stored block keeps it. */
 function renderArgsWithIntent(args: unknown, intent: string | undefined): unknown {
 	if (intent === undefined || !isRecord(args) || INTENT_FIELD in args) return args;
@@ -434,10 +440,14 @@ export class EventController {
 	/** Main's settled status held back while a focused subagent's run is shown; published when that view leaves. */
 	#heldMainStatus: RunFlowStatus | undefined;
 	/**
-	 * The working row names what a paused run awaits instead of the last intent,
-	 * until the next loop starts or the run ends.
+	 * What the run is parked on, which names the working row instead of the last
+	 * intent: outside work after the run yielded (`async`, until the next loop
+	 * starts or the run ends) or its advisors' review at a turn boundary
+	 * (`advisor`, until `advisor_catchup_end`).
 	 */
-	#showingAsyncWait = false;
+	#waitPhase: "async" | "advisor" | undefined;
+	/** The `advisor` wait's row text. */
+	#advisorWaitLabel = "";
 	/**
 	 * The user ended a wait on outside work ({@link stopAwaitingAsyncWork}): the
 	 * run's next `agent_end` is a user interrupt, though its messages are the
@@ -577,6 +587,8 @@ export class EventController {
 			advisor_cost_changed: async () => {
 				this.ctx.statusLine.refresh();
 			},
+			advisor_catchup_start: async e => this.#handleAdvisorCatchupStart(e),
+			advisor_catchup_end: async () => this.#handleAdvisorCatchupEnd(),
 			advisor_yielded: async () => {
 				// The advisor finished reviewing the yielded primary turn (no more
 				// comments coming): the closed-eye state lands.
@@ -1132,7 +1144,7 @@ export class EventController {
 		this.#workingIntentCallId = toolCallId;
 		if (intent === this.#workingIntent) return;
 		this.#workingIntent = intent;
-		if (!this.ctx.session.isAborting && !this.#showingAsyncWait) this.ctx.setWorkingMessage(intent);
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage(intent);
 	}
 
 	/**
@@ -1658,7 +1670,7 @@ export class EventController {
 		this.#liveIrcCards.clear();
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		this.#showingAsyncWait = false;
+		this.#waitPhase = undefined;
 		this.#stoppedWaiting = false;
 		this.#todoSnapshotsInHistory.clear();
 		this.#lastTtsrNotification = undefined;
@@ -1810,9 +1822,9 @@ export class EventController {
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
 		this.#toolReplyBlocks.clear();
-		// A new loop must not inherit a tool intent or an outside-work label.
-		if (this.#workingIntentCallId !== undefined || this.#showingAsyncWait) this.ctx.setWorkingMessage();
-		this.#showingAsyncWait = false;
+		// A new loop must not inherit a tool intent or a wait label.
+		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
+		this.#waitPhase = undefined;
 		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -1884,6 +1896,9 @@ export class EventController {
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
 			} else {
 				this.ctx.addMessageToChat(event.message);
+				if (event.message.role !== "custom" || event.message.display) {
+					this.#repositionPendingReply();
+				}
 			}
 			// Queued custom-message chips are derived from the agent queue; refresh the
 			// pending bar when the queued custom is consumed so the chip disappears
@@ -1960,6 +1975,7 @@ export class EventController {
 		} else if (event.message.role === "fileMention") {
 			this.#resetReadGroup();
 			this.ctx.addMessageToChat(event.message);
+			this.#repositionPendingReply();
 		} else if (event.message.role === "assistant") {
 			// A streaming component left over from an attempt that never saw its
 			// message_end (a mid-stream throw the loop could not pair) must not stay
@@ -1998,6 +2014,7 @@ export class EventController {
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
 		const blocks = this.ctx.addMessageToChat(event.message);
+		this.#repositionPendingReply();
 		this.#scheduleIrcExpiry(signature, blocks);
 		this.#enforceIrcCardCap(signature);
 	}
@@ -2416,6 +2433,7 @@ export class EventController {
 			this.ctx.updatePendingMessagesDisplay();
 			return;
 		}
+		if (event.message.role === "assistant") this.#releaseIntentAfterReply(event.message);
 		const unlockedThinkingVisibility =
 			event.message.role === "assistant" && this.ctx.noteDisplayableThinkingContent(event.message);
 		if (unlockedThinkingVisibility && this.ctx.streaming) this.#streamingReveal.resyncVisibility();
@@ -3014,24 +3032,74 @@ export class EventController {
 	 * repeating the last tool call's intent. The label is live, so a job
 	 * cancelled without a wake (`/jobs kill`) leaves the row at once. Shown
 	 * when the run yields into the wait (its `agent_pause`, a focus return), and
-	 * again by {@link restoreAsyncWait}; the next loop or the run's `agent_end`
+	 * again by {@link restoreWaitLabel}; the next loop or the run's `agent_end`
 	 * takes it over.
 	 */
 	showAsyncWait(): void {
 		const session = this.ctx.session;
 		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
-		this.#showingAsyncWait = true;
+		this.#waitPhase = "async";
 		this.ctx.ensureWorkingRow();
 		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
 	}
 
 	/**
 	 * Put the wait row back after another row (an error, a maintenance step, the
-	 * prompt's own settle) came down while a yielded run still waits. A gap the
-	 * run did not yield in (a continuation between its loops) gets no wait label.
+	 * prompt's own settle) came down while the run still waits on outside work or
+	 * its advisors. A gap the run did not yield in (a continuation between its
+	 * loops) gets no wait label.
 	 */
-	restoreAsyncWait(): void {
-		if (this.#showingAsyncWait) this.showAsyncWait();
+	restoreWaitLabel(): void {
+		if (this.#waitPhase === "async") this.showAsyncWait();
+		else if (this.#waitPhase === "advisor") this.#showAdvisorWaitLabel();
+	}
+
+	#showAdvisorWaitLabel(): void {
+		this.ctx.ensureWorkingRow();
+		this.ctx.setWorkingMessage(this.#advisorWaitLabel);
+	}
+
+	/** The loop is parked until its advisors catch up: the row names that wait, not the last work. */
+	#handleAdvisorCatchupStart(event: Extract<AgentSessionEvent, { type: "advisor_catchup_start" }>): void {
+		this.#showAdvisorWait(event.advisors);
+	}
+
+	#showAdvisorWait(advisors: readonly string[]): void {
+		if (this.ctx.session.isAborting) return;
+		this.#waitPhase = "advisor";
+		this.#advisorWaitLabel = formatAdvisorWaitLabel(advisors);
+		this.#showAdvisorWaitLabel();
+	}
+
+	/**
+	 * Name the main run's advisor wait again when the view returns to it mid-wait:
+	 * the `advisor_catchup_start` it missed while another session was shown is not replayed.
+	 */
+	restoreAdvisorWait(): void {
+		const session = this.ctx.session;
+		const advisors = session.advisorCatchup;
+		if (this.ctx.viewSession !== session || advisors === undefined) return;
+		this.#showAdvisorWait(advisors);
+	}
+
+	/** The review wait ended: the row names the last work again, or `Working…` after a final reply. */
+	#handleAdvisorCatchupEnd(): void {
+		if (this.#waitPhase !== "advisor") return;
+		this.#waitPhase = undefined;
+		if (!this.ctx.session.isAborting) this.ctx.setWorkingMessage(this.#workingIntent);
+	}
+
+	/**
+	 * A reply without tool calls ends the work the last intent named: the row
+	 * falls back to `Working…` for whatever follows (advisor review, maintenance,
+	 * a queued follow-up's request) instead of implying that work still runs.
+	 */
+	#releaseIntentAfterReply(message: AssistantMessage): void {
+		if (message.stopReason === "aborted" || message.stopReason === "error") return;
+		if (this.#workingIntent === undefined || this.#runningToolIntents.size > 0) return;
+		if (message.content.some(block => block.type === "toolCall")) return;
+		this.#resetToolIntents();
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage();
 	}
 
 	/** The main run is paused waiting only on outside sources, and the interrupt key would end that wait. */
@@ -3080,7 +3148,7 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
-		this.#showingAsyncWait = false;
+		this.#waitPhase = undefined;
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

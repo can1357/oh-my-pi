@@ -1004,6 +1004,7 @@ export class ExtensionUiController {
 								node: askNode,
 								attachImage: (image, dims) => void model.attachImage(image, dims),
 								setText: text => void model.setBoxText(text),
+								insertText: text => model.insertText(text),
 							};
 							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
@@ -1042,11 +1043,11 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1072,7 +1073,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, { data: model.data() });
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1329,6 +1330,7 @@ export class ExtensionUiController {
 							if (marker) editor?.paste(marker);
 						},
 						setText: text => editor?.setText(text),
+						insertText: text => editor?.paste(text),
 					};
 				return promise;
 			};

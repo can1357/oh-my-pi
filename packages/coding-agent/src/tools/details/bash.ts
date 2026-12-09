@@ -61,8 +61,11 @@ export interface BashToolDetails {
 	 * Files the run's builtins and redirections changed, each as the tool that would have made the change
 	 * shows it: an `edit` dispatch (diff) for a file that existed before the run, a `write` dispatch
 	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
+	 * At most 32 cards and 256 KiB of card text, in the order first changed.
 	 */
 	changes?: ToolCommandRenderDispatch[];
+	/** Changed files past the {@link changes} caps, which got no card; absent when every change has one. */
+	changesOmitted?: number;
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */
@@ -115,6 +118,11 @@ export function formatOutputIncompleteNotice(exitCode: number | undefined): stri
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */
 export function formatTimeoutClampNotice(requestedSec: number, effectiveSec: number): string {
 	return `[timeout clamped: ${requestedSec}s → ${effectiveSec}s]`;
+}
+
+/** The user-facing line of a bash or eval card whose run changed `count` more files than it lists cards for. */
+export function formatChangesOmitted(count: number): string {
+	return `+${count} more file${count === 1 ? "" : "s"} changed`;
 }
 
 /** Formats the model-facing command exit status notice. */
