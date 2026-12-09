@@ -42,7 +42,7 @@
 - The connection line counts SSE keep-alive comments as pings, so a stream that is connected but quiet reads `ping Ns ago`
 
 ### Fixed
-- Fixed `omp --help` on Windows failing to load the native addon when Bun runs with `--no-addons`; startup dotenv reading no longer expands the project path until a child shell needs it ([#21705](https://github.com/can1357/oh-my-pi/pull/21705) by [@jchanghong023](https://github.com/jchanghong023))
+- Fixed `omp --help` on Windows failing to load the native addon when Bun runs with `--no-addons` ([#21705](https://github.com/can1357/oh-my-pi/pull/21705) by [@jchanghong023](https://github.com/jchanghong023))
 
 - Daemons that escaped a running background job's tree, such as Chrome's double-forked crashpad handler, are no longer listed as leftovers while that job runs; they are reported once the job ends
 - CPU profiles from `/debug` and `omp debug profile`, and `.cpuprofile` summaries in `read`, show regular expressions as `(regexp)` instead of their source, which could contain secret values from the secrets redaction pattern
