@@ -19,6 +19,7 @@ mod frames;
 mod fsprobe;
 mod glob;
 mod jobctl;
+pub(crate) use jobctl::death_signal;
 mod locale;
 mod mode;
 mod nested;
@@ -73,7 +74,7 @@ use crate::bash::{
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::File,
 	host::{EnvView, Host, StdFd, Verdict},
-	ids::{CallId, CmdTag, Dialect, JobId, ModeId, RunId, ToolRef, UnitId, Vpid},
+	ids::{CallId, CmdTag, Dialect, JobId, JobToken, ModeId, RunId, ToolRef, UnitId, Vpid},
 	image::Records,
 	ir::{self, Unit},
 	signal::{DefaultAction, SigTarget, Signal},
@@ -543,6 +544,8 @@ pub struct Kernel {
 	/// Background jobs whose pid is still to be settled
 	/// ([`proc::Bang`]): imaged (a restored job still decides).
 	pub bangs:              Vec<proc::Bang>,
+	/// Live observed background commands, indexed independently of Bash's job tables.
+	units:                  HashMap<Vpid, BackgroundUnit>,
 	/// `(job, OS pid)`: jobs settled on their program's OS pid during the
 	/// turn, written into the job tables and `$!` of every vproc by the
 	/// scheduler after it (`Shell::adopt`); empty between turns, not
@@ -564,6 +567,15 @@ pub struct Kernel {
 	/// Job control of the interactive shell (process groups, the
 	/// terminal, stop events); not imaged.
 	pub jobctl:             jobctl::JobCtl,
+}
+
+struct BackgroundUnit {
+	token: JobToken,
+	job: JobId,
+	parent: Option<JobToken>,
+	run: RunId,
+	// A pipeline's `$!` is its last stage, not a transferable single program.
+	pipeline: bool,
 }
 
 /// A child vproc's entry in the process table ([`Kernel::proc_state`]).
@@ -667,6 +679,7 @@ impl Kernel {
 			run_usage: HashMap::new(),
 			reported_usage: None,
 			bangs: Vec::new(),
+			units: HashMap::new(),
 			settled: Vec::new(),
 			pid_owners: Vec::new(),
 			math_opts: None,
@@ -1902,9 +1915,15 @@ impl Shell {
 		// (`Kernel::sync_root`).
 		let vpid = Vpid(self.k.next_vpid);
 		self.k.next_vpid += 1;
-		let parent_lineage = self.procs[parent].lineage;
+		let parent = &self.procs[parent];
 		let mut vp = Vproc::new(vpid, Some(parent_vpid), fds, cwd, Some(Image::default()), true);
-		vp.lineage = lineage.unwrap_or(parent_lineage);
+		vp.lineage.clone_from(&parent.lineage);
+		let mut route = lineage.unwrap_or(*parent.lineage);
+		route.unit = parent.lineage.unit;
+		let root_run = if parent.parent.is_none() {
+			parent.runs.front().map_or(id, |r| r.id)
+		} else { parent.lineage.run() };
+		vp.lineage.set(route, root_run);
 		vp.source_snapshot = script.source_snapshot;
 		vp.status = status;
 		vp.mode = mode;
@@ -2043,6 +2062,9 @@ impl Shell {
 			edits.apply(vp);
 		}
 		for p in &self.k.spawned {
+			if p.lineage.detached && let Some(token) = p.lineage.unit {
+				cx.host.unit_identified(token, None, None, true);
+			}
 			let rec = Record::Proc { parent: p.parent, status: None };
 			self
 				.k
@@ -2050,7 +2072,7 @@ impl Shell {
 				.write(cx.store, Change::Put(Key::Proc(p.vpid), rec));
 		}
 		self.procs.append(&mut self.k.spawned);
-		self.apply_settled();
+		self.apply_settled(cx.host);
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
@@ -2078,8 +2100,11 @@ impl Shell {
 	/// ([`Kernel::settled`]) into every job table listing them (the
 	/// parent's, a command substitution's copies) and every `$!` naming
 	/// them.
-	fn apply_settled(&mut self) {
+	fn apply_settled(&mut self, host: &mut dyn Host) {
 		for (job, pid) in std::mem::take(&mut self.k.settled) {
+			if let Some(unit) = self.k.units.get(&job) && !unit.pipeline {
+				host.unit_identified(unit.token, None, Some(pid), false);
+			}
 			for p in &mut self.procs {
 				if p.last_bg.is(job) {
 					p.last_bg.set_os(pid);
@@ -2132,6 +2157,12 @@ impl Shell {
 	/// for it is done (`jobs`, `wait` see it) and a parent trapping
 	/// `SIGCHLD` owes one more run of the trap.
 	fn reaped(&mut self, cx: &mut Cx<'_>, parent: Option<Vpid>, vpid: Vpid, status: i32) {
+		if let Some(unit) = self.k.units.remove(&vpid) {
+			for child in self.k.units.values_mut().filter(|v| v.parent == Some(unit.token)) {
+				child.parent = unit.parent;
+			}
+			cx.host.unit_ended(unit.token, status);
+		}
 		// Its own children are orphans now.
 		if self.k.engine.config().end_orphan_jobs {
 			self.gone.push(vpid);
@@ -2243,7 +2274,7 @@ impl Shell {
 			let spared: Vec<Vpid> = self
 				.procs
 				.iter()
-				.filter(|p| p.lineage.detached || self.in_prior_job(p.vpid))
+				.filter(|p| p.lineage.detached || p.lineage.unit.is_some() || self.in_prior_job(p.vpid))
 				.map(|p| p.vpid)
 				.collect();
 			for i in (0..self.procs.len()).rev() {
@@ -2544,19 +2575,26 @@ impl Shell {
 				.iter()
 				.flat_map(|p| p.jobs.iter())
 				.find(|job| job.id == id)
-				.map(|job| job.vpid),
+				.map(|job| job.vpid)
+				.or_else(|| self.k.units.iter().find_map(|(&v, unit)| (unit.job == id).then_some(v))),
 			_ => None,
 		};
+		let unit = job_root.and_then(|v| self.k.units.get(&v).map(|u| u.token));
 		let mut hits: Vec<usize> = (0..self.procs.len())
 			.filter(|&i| match target {
 				SigTarget::Vpid(v) => self.procs[i].vpid == v,
 				SigTarget::All => true,
-				SigTarget::Job(_) => job_root.is_some_and(|v| self.in_job(self.procs[i].vpid, v)),
+				SigTarget::Job(_) => unit.map_or_else(
+					|| job_root.is_some_and(|v| self.in_job(self.procs[i].vpid, v)),
+					|token| self.procs[i].lineage.unit == Some(token),
+				),
 				SigTarget::Label(l) => l != 0 && self.procs[i].lineage.label == l,
 				SigTarget::Tree(v) => self.in_job(self.procs[i].vpid, v),
 			})
 			.collect();
-		self.callout_trees(&mut hits);
+		if unit.is_none() {
+			self.callout_trees(&mut hits);
+		}
 		let stand_ins = self.nested_stand_ins(&mut hits);
 		// Vprocs this signal stopped or continued (job states follow).
 		let mut changed: Vec<(Vpid, Option<Signal>)> = Vec::new();
@@ -2720,6 +2758,41 @@ impl Shell {
 				.iter()
 				.chain(&self.k.spawned)
 				.any(|p| p.lineage.label == label)
+	}
+
+	pub(crate) fn unit_live(&self, token: JobToken) -> bool {
+		self.k.units.values().any(|u| u.token == token)
+	}
+
+	/// Signal one tracked command, even when it has been disowned.
+	pub fn cancel_unit(&mut self, _store: &mut dyn StateStore, token: JobToken, sig: Signal) -> bool {
+		if !self.unit_live(token) { return false; }
+		let mut targets = vec![token];
+		let mut at = 0;
+		while at < targets.len() {
+			let parent = targets[at];
+			targets.extend(self.k.units.values().filter(|u| u.parent == Some(parent)).map(|u| u.token));
+			self.signal_unit(parent, sig);
+			at += 1;
+		}
+		true
+	}
+
+	/// Signal one unit only. Session control queues each nested unit with its
+	/// own KILL deadline, so escalation survives a parent's earlier exit.
+	pub(crate) fn signal_unit(&mut self, token: JobToken, sig: Signal) -> bool {
+		let Some(job) = self.k.units.values().find(|u| u.token == token).map(|u| u.job) else {
+			return false;
+		};
+		for p in self.procs.iter_mut().chain(&mut self.k.spawned).filter(|p| p.lineage.unit == Some(token)) {
+			for frame in &mut p.frames {
+				if let Some(Live::Ext(ext)) = frame.scratch.as_mut().map(|s| &mut s.live) {
+					ext.take_custody();
+				}
+			}
+		}
+		self.control().signal(SigTarget::Job(job), sig);
+		true
 	}
 
 	/// Whether root run `run` (a [`VprocSel::Root`] script) ended through
@@ -3143,7 +3216,7 @@ impl Vproc {
 			coprocs: Vec::new(),
 			restore_opts: Vec::new(),
 			rlimits: Vec::new(),
-			lineage: crate::bash::host::Lineage::default(),
+			lineage: proc::ProcLineage::default(),
 			source_snapshot: None,
 			usage: None,
 			trace_base: 0,
@@ -3243,7 +3316,7 @@ impl Vproc {
 		vp.getopts.clone_from(&self.getopts);
 		vp.command.clone_from(&self.command);
 		vp.rlimits.clone_from(&self.rlimits);
-		vp.lineage = self.lineage;
+		vp.lineage.clone_from(&self.lineage);
 		vp.source_snapshot.clone_from(&self.source_snapshot);
 		jobctl::inherit(k, vp.vpid, self.vpid);
 		vp.mode = self.mode;

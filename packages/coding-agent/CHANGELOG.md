@@ -6,6 +6,7 @@
 
 - Added `/perf [days]`: a report of the CPU sampling `dev.perfSampling` records, with the top CPU eaters per thread and the worst event-loop stalls; Tern shows busy meters, an inclusive-vs-self scatter of the hottest functions and a stall-duration histogram
 - Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
+- Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
 - `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
 - `tab.goto` resolves a relative address against the page currently shown
 - Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
@@ -21,6 +22,8 @@
 
 - Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
 - Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
+- Bash no longer accepts `async`: run a command directly, or use `cmd &` to return immediately. `notify` watches output without backgrounding the command. Ordinary long bash and eval calls now share a 60-second foreground window; the `async.enabled`, `bash.autoBackground.*`, and `eval.autoBackground.*` settings are gone.
+- In an interactive session, unregistered shell children survive turns but stop at session end, even with `nohup`. Non-interactive sessions never reap those processes or expose `o2ctl services`. External programs can outlive the host; work still running inside the embedded shell ends with it. The `bash.reapBackground` setting is gone.
 - Tool args and JSON results (eval, MCP, yield) keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip, more than 50 rows show as index ranges, and containers past the shown depth fold to a one-line preview instead of `…`
 - Selector waits without an explicit `timeout` now fail fast when the selector still matches nothing, and their errors name the covering element and suggest `observe`/`ariaSnapshot` or `scrollIntoView`
 - Browser tool guidance now describes `observe`'s returned object and warns that `extract` can find nothing on search results and listings, that `waitForUrl` should match a short distinctive part, that `waitForText` matches case-insensitively as a substring of rendered text, and that `evaluate` should take a function instead of a code string

@@ -540,6 +540,16 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 }
 
+export interface PublishedShellJob {
+	id: string;
+	token: number;
+	label: string;
+	observeOnly: boolean;
+	streams: boolean;
+	pid?: number;
+	deadlineAt?: number;
+}
+
 export interface BashResult {
 	output: string;
 	cancelled: boolean;
@@ -548,6 +558,8 @@ export interface BashResult {
 	totalBytes: number;
 	outputLines: number;
 	outputBytes: number;
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: PublishedShellJob[];
 	exitCode?: number;
 	timedOut?: boolean;
 	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */

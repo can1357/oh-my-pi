@@ -143,10 +143,12 @@ import {
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
+	CLOSED_ASYNC_DELIVERY,
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
+	type JobNotify,
 	type NotifyBatch,
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
@@ -416,7 +418,7 @@ import {
 	buildTanResultMessages,
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
-import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash-runner";
+import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
@@ -622,7 +624,7 @@ import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
-import { type IdleDelivery, YieldQueue } from "./yield-queue";
+import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
@@ -1474,6 +1476,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
+	#passiveCutoff = 0;
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
@@ -2809,9 +2813,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#leftoverProcesses = new LeftoverProcessTracker({
 			agent: this.agent,
 			sessionManager: this.sessionManager,
-			settings: this.settings,
 			agentKind: () => this.#agentKind,
 			asyncJobManager: () => this.#asyncJobManager,
+			ownerId: () => this.#agentId,
 			toolSession: () => this.#evalToolSession,
 		});
 		this.#autoParallel = new AutoParallelCoordinator({
@@ -3117,10 +3121,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and a job's before its result, when both inject at one boundary.
 		// A service belongs to a session id, as its completion does: its matches
 		// are dropped while another session holds the transcript.
+		const staleNotify = (entry: AsyncNotifyEntry & { generation?: number }): boolean => {
+			if (this.#isDisposed) return true;
+			if (entry.generation === undefined) {
+				return (
+					entry.owner !== undefined && !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId())
+				);
+			}
+			const manager = this.#asyncJobManager;
+			const job = manager?.getJob(entry.id);
+			return !manager || !job || job.generation !== entry.generation || this.#staleJobDelivery(manager, job);
+		};
 		this.yieldQueue.register<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
-			isStale: entry =>
-				this.#isDisposed ||
-				(entry.owner !== undefined && !isLaunchCompletionOwner(entry.owner, this.sessionManager.getSessionId())),
+			isStale: staleNotify,
+			build: buildAsyncNotifyBatchMessage,
+		});
+		// Observe-only work does not hold a run. In external hosts it can only ride a live step.
+		this.yieldQueue.register<AsyncNotifyEntry>("passive-job-notify", {
+			skipIdleFlush: this.backgroundLifecycle === "externalHost",
+			isStale: staleNotify,
 			build: buildAsyncNotifyBatchMessage,
 		});
 		this.yieldQueue.register<LaunchCompletionEntry>(LAUNCH_COMPLETION_MESSAGE_TYPE, {
@@ -3143,12 +3162,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasBackgroundCompletions = () =>
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE);
+			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
+			this.yieldQueue.hasDeliverable("passive-job-result") ||
+			this.yieldQueue.hasDeliverable("passive-job-notify");
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
 		this.agent.setAsideMessageProvider(boundary => {
+			// A passive result not yet presented when the final answer is ready belongs
+			// to explicit wait/proc inspection, not another model call at the stop boundary.
+			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
+				this.#closePassiveDeliveries();
+			}
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
@@ -3350,14 +3376,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const manager = this.#asyncJobManager;
 			// A delivery that resolves without starting a turn (stale, suppressed, folded) may leave
 			// the paused run with nothing to wait on.
-			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
-				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
-					this.#scheduleRunCheck(),
-				),
+			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
+				this.#agentId,
+				(jobId, text, job) =>
+					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
+						this.#scheduleRunCheck(),
+					),
+				batch => this.#receiveJobNotify(batch),
 			);
-			this.yieldQueue.register<AsyncResultEntry>("async-result", {
-				isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId),
-				build: buildAsyncResultBatchMessage,
+			const dispatch = {
+				isStale: (entry: AsyncResultEntry) =>
+					entry.epoch !== this.#asyncDeliveryEpoch ||
+					manager.isDeliverySuppressed(entry.jobId) ||
+					manager.isJobResultConsumed(entry.jobId) ||
+					this.#staleJobDelivery(manager, entry.job),
+				build: (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager),
+			};
+			this.yieldQueue.register("async-result", dispatch);
+			this.yieldQueue.register("passive-job-result", {
+				...dispatch,
+				skipIdleFlush: this.backgroundLifecycle === "externalHost",
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
@@ -3972,6 +4010,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#modelRegistry;
 	}
 
+	/** Host policy inherited by forks and restored tasks. A bare/read-only session is external. */
+	get backgroundLifecycle(): NonNullable<ToolSession["backgroundLifecycle"]> {
+		return this.#evalToolSession?.backgroundLifecycle ?? "externalHost";
+	}
+
+	get timedPromotion(): boolean {
+		return this.#evalToolSession?.timedPromotion !== false;
+	}
+
+	/** Only a committed change of session identity retires its leftovers; scan while its shells still hold them. */
+	async #finishBashTransition(transition: BashSessionTransition, committed: boolean): Promise<void> {
+		if (committed && transition.oldSessionId !== this.sessionManager.getSessionId()) {
+			await this.#leftoverProcesses.reap(transition.oldSessionId);
+		}
+		this.#bash.finishSessionTransition(transition, committed);
+	}
+
 	get asyncJobManager(): AsyncJobManagerApi | undefined {
 		return this.#asyncJobManager;
 	}
@@ -4279,16 +4334,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	handOffBashJobs(ownerId: string): HandedOffJob[] {
 		const manager = this.#asyncJobManager;
 		if (!manager || !this.#agentId) return [];
-		const bash = manager.getRunningJobs({ ownerId: this.#agentId }).filter(job => job.type === "bash");
-		if (bash.length === 0) return [];
-		const moved = new Set(
-			manager.transferJobs(
-				bash.map(job => job.id),
-				ownerId,
-			),
-		);
-		const jobs = bash.filter(job => moved.has(job.id)).map(job => ({ id: job.id, label: job.label }));
-		this.#notifyWakeState();
+		const jobs = manager.transferJobs(this.#agentId, ownerId);
+		if (jobs.length) this.#notifyWakeState();
 		return jobs;
 	}
 
@@ -4313,12 +4360,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#cancelOwnAsyncJobs(reason?: unknown): void {
 		if (this.#runActive) this.#closeRun();
+		this.#asyncJobManager?.tailCursors.forgetReader(this.#agentId ?? "");
 		if (!this.#agentId) return;
 		releaseCompletionHandles(this.#agentId);
 		releaseJudgmentBatches(this.#agentId);
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		const manager = this.#asyncJobManager;
-		manager?.cancelAll({ ownerId: this.#agentId }, reason);
+		manager?.closeOwnerJobs(this.#agentId, this.backgroundLifecycle, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });
 		// Invalidate this owner's in-flight/drained deliveries and open notify
 		// channels against the new generation, then drop any follow-up already
@@ -4327,6 +4375,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#asyncDeliveryEpoch += 1;
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
+		this.yieldQueue.clear("passive-job-result");
+		this.yieldQueue.clear("passive-job-notify");
 	}
 
 	/**
@@ -4358,9 +4408,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (manager) {
 			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
+				if (job.holdsRun !== false && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
-			for (const jobId of manager.getDeliveryState(ownerFilter).pendingJobIds) jobs.add(jobId);
+			for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
 		}
 		const agents: string[] = [];
 		const registry = this.#agentRegistry;
@@ -4593,6 +4643,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * This keeps the job body recoverable through `proc://` while injection is pending.
 	 * A `/tan` job's completion takes {@link #deliverTanResult} instead.
 	 */
+	#staleJobDelivery(manager: AsyncJobManagerApi, job?: AsyncJob): boolean {
+		if (!job) return false;
+		const current = manager.getJob(job.id);
+		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
+		return (
+			job.holdsRun === false &&
+			this.backgroundLifecycle === "externalHost" &&
+			(!this.#runActive || job.generation <= this.#passiveCutoff)
+		);
+	}
+
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
@@ -4600,7 +4661,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job?: AsyncJob,
 	): Promise<void> {
 		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
 			await this.#deliverTanResult(jobId, job, tanRequest);
@@ -4613,16 +4675,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const epoch = this.#asyncDeliveryEpoch;
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
+			throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
-			jobId,
-			result: formatted,
-			job,
-			durationMs,
-			epoch,
-		});
+		const passive = job?.holdsRun === false;
+		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
+			passive ? "passive-job-result" : "async-result",
+			{
+				jobId,
+				result: formatted,
+				job,
+				durationMs,
+				epoch,
+			},
+		);
+		if (!passive) return delivery;
+		try {
+			await delivery;
+		} catch (error) {
+			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
+			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+			throw error;
+		}
 	}
 
 	/**
@@ -7043,9 +7118,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !last.content.some(content => content.type === "toolCall");
 	}
 
+	#closePassiveDeliveries(): void {
+		this.#passiveCutoff = this.#asyncJobManager?.latestGeneration ?? 0;
+		this.yieldQueue.clear("passive-job-result");
+		this.yieldQueue.clear("passive-job-notify");
+	}
+
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
+		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
@@ -8051,13 +8133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Session dispose: Sharpshooter release failed", { error: String(error) });
 		}
 		const advisorRecorderClosed = this.#advisors.recorderClosed();
-		// The `&` processes the session's bash calls left behind, while its shells still hold
-		// them: `releaseShellSessions` below hands those shells off.
-		try {
-			await this.#leftoverProcesses.reap();
-		} catch (error) {
-			logger.warn("Session dispose: leftover process reaping failed", { error: String(error) });
-		}
+		await this.#leftoverProcesses.reap();
 		releaseShellSessions(this.sessionManager.getSessionId());
 		const results = await Promise.allSettled([
 			this.#disposeOwnedAsyncJobs(),
@@ -12243,18 +12319,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * started. Each batch sent through it queues as an `async-notify` notice and
 	 * is delivered like the job's result: it starts a turn when the session is
 	 * idle, injects between requests otherwise, and ends a blocked `wait`. The
-	 * channel belongs to the transcript the job started in: once a session
-	 * transition replaces it, the session is disposed, or the job was handed to
-	 * another agent ({@link handOffBashJobs}), batches are dropped.
+	 * manager routes managed channels to the current owner, including after handoff.
+	 * An unmanaged channel belongs only to the transcript that opened it.
 	 */
 	openAsyncNotify(job: AsyncNotifySource): (batch: NotifyBatch) => void {
+		const manager = this.#asyncJobManager;
+		const row = manager?.getJob(job.id);
+		if (manager && row?.ownerId) {
+			const { id, command, pattern } = job;
+			const generation = row.generation;
+			return batch => manager.notifyJob({ ...batch, id, generation, command, pattern });
+		}
 		const epoch = this.#asyncDeliveryEpoch;
 		return batch => {
 			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch) return;
-			const current = this.#asyncJobManager?.getJob(job.id);
-			if (current && current.ownerId !== this.#agentId) return;
 			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch });
 		};
+	}
+
+	#receiveJobNotify(batch: JobNotify): void {
+		const manager = this.#asyncJobManager;
+		const row = manager?.getJob(batch.id);
+		if (
+			this.#isDisposed ||
+			!manager ||
+			!row ||
+			row.generation !== batch.generation ||
+			row.ownerId !== this.#agentId ||
+			this.#staleJobDelivery(manager, row)
+		)
+			return;
+		this.yieldQueue.enqueue<AsyncNotifyEntry>(
+			row.holdsRun === false ? "passive-job-notify" : ASYNC_NOTIFY_MESSAGE_TYPE,
+			{
+				...batch,
+				type: "bash",
+				running: () => manager.getJob(batch.id)?.status === "running",
+			},
+		);
 	}
 
 	/**
@@ -14202,7 +14304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
+				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
 			// The new session is committed: the outgoing session's UI goes now, so a later step that
 			// throws cannot leave it on the new session, and before the hooks below register the new one's.
@@ -14388,7 +14490,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			this.#bash.markSessionTransition(bashTransition);
-			this.#bash.finishSessionTransition(bashTransition, true);
+			await this.#finishBashTransition(bashTransition, true);
 			// The fork clones the transcript and keeps this recovery state running
 			// under a fresh id, so the work already produced is still this session's.
 			this.#recovery.reanchorServedAttribution(previousSessionId);
@@ -16399,7 +16501,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const costs = await loadAdvisorTranscriptCosts(this.sessionFile, { providersBySlug });
 				this.#advisors.restoreCost(costs, providersBySlug);
 			}
-			this.#bash.finishSessionTransition(bashTransition, true);
 			// Keep the old reservations during rollback; the target is committed now,
 			// so the snapshotted old queues can no longer be restored.
 			this.#releaseTtsrReservations(previousSteeringMessages);
@@ -16422,6 +16523,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
+			await this.#finishBashTransition(bashTransition, true);
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -16690,7 +16792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
+				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
@@ -16818,7 +16920,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
 			} finally {
-				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
+				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
 
 			this.#prunedTerminalFailure = undefined;

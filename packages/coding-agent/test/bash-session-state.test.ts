@@ -57,26 +57,29 @@ function bashTool(settings: Record<string, unknown> = {}, overrides: Partial<Too
 	return new BashTool(session);
 }
 
-async function run(tool: BashTool, command: string) {
-	const result = await tool.execute("bash-session-state", { command });
+async function run(tool: BashTool, command: string, timeout?: number) {
+	const result = await tool.execute("bash-session-state", { command, timeout });
 	const text = result.content.find(block => block.type === "text")?.text ?? "";
-	return { text, async: result.details?.async };
+	return { text, async: result.details?.async, jobs: result.details?.backgroundJobs };
 }
 
-it.each([
-	{ managed: false, settings: { "bash.autoBackground.enabled": false } },
-	{ managed: true, settings: { "bash.autoBackground.enabled": true } },
-])("does not stream or return a run trace when visualization is disabled (managed: $managed)", async ({ settings }) => {
-	const tool = bashTool({ ...settings, "display.shellVisualization": false });
-	const traces: unknown[] = [];
-	const result = await tool.execute("trace-disabled", { command: "printf 'plain output\\n'" }, undefined, update =>
-		traces.push(update.details?.trace),
-	);
-	expect(traces.length).toBeGreaterThan(0);
-	expect(traces.filter(Boolean)).toEqual([]);
-	expect(result.details?.trace).toBeUndefined();
-	expect(result.content.find(block => block.type === "text")?.text).toContain("plain output");
-});
+it.each([false, true])(
+	"does not stream or return a run trace when visualization is disabled (managed: %s)",
+	async managed => {
+		const tool = bashTool(
+			{ "display.shellVisualization": false },
+			{ asyncJobManager: managed ? manager : undefined },
+		);
+		const traces: unknown[] = [];
+		const result = await tool.execute("trace-disabled", { command: "printf 'plain output\\n'" }, undefined, update =>
+			traces.push(update.details?.trace),
+		);
+		expect(traces.length).toBeGreaterThan(0);
+		expect(traces.filter(Boolean)).toEqual([]);
+		expect(result.details?.trace).toBeUndefined();
+		expect(result.content.find(block => block.type === "text")?.text).toContain("plain output");
+	},
+);
 
 posixIt("keeps variables and functions set by one call for the next call", async () => {
 	const tool = bashTool();
@@ -96,11 +99,10 @@ posixIt(
 	async () => {
 		// Only the held call backgrounds after a short wait; the rest run under the default threshold, far
 		// beyond the test's own budget, so load never backgrounds them.
-		const backgrounding = bashTool({ "bash.autoBackground.thresholdMs": 100 });
 		const tool = bashTool();
 		await run(tool, "PI_STATE_VAR=kept; PI_BOTH_VAR=before");
 		const held = heldCommand("PI_BOTH_VAR=owner; ");
-		expect((await run(backgrounding, held.command)).async?.state).toBe("running");
+		expect((await run(tool, held.command, 1.25)).async?.state).toBe("running");
 
 		const overlapping = await run(
 			tool,
@@ -121,21 +123,21 @@ posixIt(
 );
 
 posixIt(
-	"keeps background jobs an overlapping call starts alive and says they stay in its copy",
+	"keeps an overlapping call’s background job alive and independently addressable",
 	async () => {
 		const held = heldCommand();
-		expect((await run(bashTool({ "bash.autoBackground.thresholdMs": 100 }), held.command)).async?.state).toBe(
-			"running",
-		);
+		expect((await run(bashTool(), held.command, 1.25)).async?.state).toBe("running");
 
 		const overlapping = await run(bashTool(), "/bin/sleep 30 & printf %s $!");
-		expect(overlapping.text).toContain("[jobs invisible to later calls]");
+		const job = overlapping.jobs?.[0];
+		if (!job) throw new Error("expected a job from the fork");
+		expect(overlapping.text).toContain(`proc://${job.id}`);
 		const pid = Number.parseInt(overlapping.text, 10);
 		try {
 			Bun.gc(true);
 			expect(() => process.kill(pid, 0)).not.toThrow();
 		} finally {
-			process.kill(pid, "SIGKILL");
+			manager.cancel(job.id);
 			await held.release();
 		}
 		await manager.waitForAll();

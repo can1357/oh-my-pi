@@ -431,6 +431,7 @@ impl Tracked {
 
 #[cfg(unix)]
 impl ExtProc for Tracked {
+	fn take_custody(&mut self) { self.child.take_custody(); }
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
@@ -694,7 +695,7 @@ impl Child {
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
 		self.status = None;
-		let lineage = Lineage { label: self.label, detached };
+		let lineage = Lineage { label: self.label, detached, unit: None };
 		// `nohup` (the detached tool) execs its operand: its subshell stands
 		// for the command, so `$!` of `nohup cmd &` is the program's pid.
 		self.run = Some(if detached {
