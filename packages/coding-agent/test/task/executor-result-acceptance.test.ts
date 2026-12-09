@@ -682,14 +682,23 @@ describe("runSubprocess result acceptance", () => {
 	});
 
 	it.each(["Parent", "OtherAgent"])(
-		"settles a structured agent's prose answer to a wake from %s as completed and keeps its accepted result",
+		"settles a structured agent's prose answer to a wake from %s as completed, delivers it, and keeps its accepted result",
 		async waker => {
 			const jobs = manager();
 			const eventBus = new EventBus();
 			using observed = statusObserver(eventBus);
 			const harness = createHarness({ asyncJobManager: jobs });
+			AgentRegistry.global().register({
+				id: "OtherAgent",
+				displayName: "OtherAgent",
+				kind: "sub",
+				session: createHarness().session,
+				status: "running",
+			});
 			const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA, eventBus });
 			await writeAccepted(artifactsDir);
+			const relay =
+				waker === "OtherAgent" ? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000) : undefined;
 
 			const finish = observer([ircRecord(waker, "which finding matters most?")]);
 			// A conversational answer: nothing asked this undriven turn for a new structured result.
@@ -701,9 +710,12 @@ describe("runSubprocess result acceptance", () => {
 			await expectAcceptedKept(artifactsDir);
 			const owned = jobs.getAllJobs({ ownerId: "Parent" });
 			if (waker === "Parent") {
+				// The parent's wake job carries the answer.
 				expect(owned).toMatchObject([{ status: "completed", resultText: "finding 2 matters most" }]);
 			} else {
+				// A peer has no job: the wake relay delivers the answer to it.
 				expect(owned).toEqual([]);
+				expect((await relay)?.body).toBe("finding 2 matters most");
 			}
 		},
 	);
