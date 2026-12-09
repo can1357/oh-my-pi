@@ -1658,6 +1658,14 @@ export class SessionAdvisors {
 				if (signal?.aborted) return;
 				advisorLoopGuard.recordTurn(messages, context);
 				if (!signal || !context?.willContinue || advisorReviewStopped) return;
+				// A long review reaches no new review, where the advisor's primary is otherwise restored
+				// once its cooldown ends, so check where a tool batch leads into a new turn, before the
+				// history is fitted below. Not when the next request continues this turn (after a
+				// `pause_turn` reply, a cut-off reply), and a review still recovering on the fallback
+				// finishes there, as the session skips an open retry.
+				if (!context.continuesTurn && !advisorRef.retryFallbackPendingSuccess) {
+					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal);
+				}
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
 				// One compaction attempt per review: afterwards only earlier reviews'
