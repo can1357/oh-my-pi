@@ -1,7 +1,7 @@
 import * as path from "node:path";
-import { dereferenceJsonSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
-import { buildOutputValidator, hasUnresolvedRefs } from "../tools/output-schema-validator";
+import { buildOutputValidator } from "../tools/output-schema-validator";
+import { assertYieldEnforcesSchema } from "../tools/yield";
 import { CliUsageError } from "./usage-error";
 
 /**
@@ -32,11 +32,13 @@ export async function resolveOutputSchema(value: string, baseDir: string): Promi
 	const { validator, jsonSchema, error } = buildOutputValidator(schema);
 	if (error) throw new CliUsageError(`--output-schema: invalid output schema: ${error}`);
 	if (!validator) throw new CliUsageError("--output-schema: the schema does not constrain the result.");
-	// The yield tool drops a schema it cannot dereference to an unconstrained object; refuse it here instead.
-	if (hasUnresolvedRefs(dereferenceJsonSchema(jsonSchema))) {
-		throw new CliUsageError(
-			"--output-schema: the schema contains a $ref that cannot be resolved, so the yield tool could not enforce it.",
-		);
+	// The yield tool loosens a schema it cannot build parameters for to an unconstrained object; refuse it here instead.
+	if (jsonSchema !== undefined) {
+		try {
+			assertYieldEnforcesSchema(jsonSchema);
+		} catch (cause) {
+			throw new CliUsageError(`--output-schema: the yield tool cannot enforce this schema: ${errorMessage(cause)}`);
+		}
 	}
 	return schema;
 }

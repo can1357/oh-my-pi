@@ -322,6 +322,42 @@ const MAX_SCHEMA_RETRIES = 3;
  */
 const MAX_EMPTY_RESULT_RETRIES = 3;
 
+/** The schema the yield tool's `data` parameter is built from, and whether strict providers can enforce it as is. */
+function sanitizeYieldSchema(normalizedSchema: Record<string, unknown>): {
+	schema: Record<string, unknown>;
+	strict: boolean;
+} {
+	const probe = tryEnforceStrictSchema(normalizedSchema);
+	return probe.strict
+		? { schema: sanitizeSchemaForStrictMode(normalizedSchema), strict: true }
+		: { schema: normalizedSchema, strict: false };
+}
+
+function finishYieldParameters(dataSchema: Record<string, unknown>): Record<string, unknown> {
+	const parameters = buildYieldParameters(dataSchema);
+	JSON.stringify(parameters);
+	if (!isValidJsonSchema(parameters)) throw new Error("yield parameters schema is invalid");
+	return parameters;
+}
+
+/** Build the yield tool's parameters for a sanitized output schema; throws when the tool could not enforce it. */
+function buildYieldDataParameters(
+	sanitizedSchema: Record<string, unknown>,
+	description: string,
+): Record<string, unknown> {
+	const resolved = dereferenceJsonSchema({ ...sanitizedSchema, description }) as Record<string, unknown>;
+	if (hasUnresolvedRefs(resolved)) throw new Error("schema contains unresolved $ref after dereferencing");
+	return finishYieldParameters(withSectionVariants(resolved));
+}
+
+/**
+ * Throw when the yield tool would loosen `jsonSchema` to an unconstrained object (unresolved `$ref`, invalid
+ * section variants or parameters). The same build the {@link YieldTool} constructor runs.
+ */
+export function assertYieldEnforcesSchema(jsonSchema: Record<string, unknown>): void {
+	buildYieldDataParameters(sanitizeYieldSchema(jsonSchema).schema, "Structured output");
+}
+
 export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly name = "yield";
 	readonly approval = "read" as const;
@@ -392,41 +428,26 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				: `Structured output matching the schema:\n${schemaHint}`;
 			let sanitizedSchema: Record<string, unknown> | undefined;
 			if (!schemaError && normalizedSchema !== undefined) {
-				const strictProbe = tryEnforceStrictSchema(normalizedSchema);
-				if (strictProbe.strict) {
-					if (validator) {
-						normalizeData = value => validator.normalize(value);
-						normalizeSection = (label, value) => validator.normalizeSection(label, value);
-					}
-					sanitizedSchema = sanitizeSchemaForStrictMode(normalizedSchema);
-				} else {
-					sanitizedSchema = normalizedSchema;
-					this.#schemaStrict = false;
+				const sanitized = sanitizeYieldSchema(normalizedSchema);
+				if (sanitized.strict && validator) {
+					normalizeData = value => validator.normalize(value);
+					normalizeSection = (label, value) => validator.normalizeSection(label, value);
 				}
+				if (!sanitized.strict) this.#schemaStrict = false;
+				sanitizedSchema = sanitized.schema;
 			} else if (!schemaError && normalized === true) {
 				sanitizedSchema = {};
 				this.#schemaStrict = false;
 			}
 
-			let dataSchema: Record<string, unknown>;
 			if (sanitizedSchema !== undefined) {
-				const resolved = dereferenceJsonSchema({
-					...sanitizedSchema,
-					description: schemaDescription,
-				}) as Record<string, unknown>;
-				if (hasUnresolvedRefs(resolved)) {
-					throw new Error("schema contains unresolved $ref after dereferencing");
-				}
-				dataSchema = withSectionVariants(resolved);
+				parameters = buildYieldDataParameters(sanitizedSchema, schemaDescription);
 			} else {
 				this.#schemaStrict = false;
-				dataSchema = looseRecordSchema(
-					schemaError ? schemaDescription : "Structured JSON output (no schema specified)",
+				parameters = finishYieldParameters(
+					looseRecordSchema(schemaError ? schemaDescription : "Structured JSON output (no schema specified)"),
 				);
 			}
-			parameters = buildYieldParameters(dataSchema);
-			JSON.stringify(parameters);
-			if (!isValidJsonSchema(parameters)) throw new Error("yield parameters schema is invalid");
 		} catch (err) {
 			const errorMsg = err instanceof Error ? err.message : String(err);
 			parameters = buildYieldParameters(

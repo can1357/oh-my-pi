@@ -31,6 +31,16 @@ describe("--output-schema value resolution", () => {
 		expect(await resolveOutputSchema(file, tempDir.path())).toEqual(SCHEMA);
 	});
 
+	it("accepts a $ref with sibling keys that the yield tool inlines", async () => {
+		const schema = {
+			type: "object",
+			$defs: { name: { type: "string" } },
+			properties: { a: { $ref: "#/$defs/name", description: "the name" } },
+			required: ["a"],
+		};
+		expect(await resolveOutputSchema(JSON.stringify(schema), tempDir.path())).toEqual(schema);
+	});
+
 	it("reads a relative schema path from the given launch directory, not the process directory", async () => {
 		await Bun.write(tempDir.join("relative-schema.json"), JSON.stringify(SCHEMA));
 		expect(await resolveOutputSchema("relative-schema.json", tempDir.path())).toEqual(SCHEMA);
@@ -48,7 +58,7 @@ describe("--output-schema value resolution", () => {
 		[
 			"a schema with a $ref the yield tool cannot resolve",
 			() => '{"type":"object","properties":{"a":{"$ref":"#/$defs/missing"}}}',
-			"$ref that cannot be resolved",
+			"cannot enforce this schema",
 		],
 	])("reports %s as a usage error", async (_name, value, message) => {
 		let input = value();
