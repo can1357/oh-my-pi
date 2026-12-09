@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The welcome screen, resume picker and file and memory session lists now show the identity and title a session opens with, and omit files with a missing or rejected header, including zero-byte files the title index still names.
+- The welcome screen, resume picker and file and memory session lists now use the loaded identity and current title, retain compaction recaps for never-titled sessions, and omit files with a missing or rejected header, including zero-byte files the title index still names.
 
 ## [19.4.9] - 2026-12-08
 

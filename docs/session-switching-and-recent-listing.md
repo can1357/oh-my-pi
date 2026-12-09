@@ -64,6 +64,7 @@ For recent summaries (`RecentSessionInfo`):
 For `SessionInfo` list entries:
 
 - on file and memory storage, `title` is the adopted physical slot or header title; an empty or blank slot clears the display title and does not reveal a stale header title or compaction `shortSummary`
+- without an adopted title slot or header title, file and memory storage retain the compaction `shortSummary` fallback
 - other storage backends retain their existing title fallback behavior
 - `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
 - the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope

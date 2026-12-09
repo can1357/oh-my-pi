@@ -189,10 +189,22 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
+/** The first record and physical title slot adopted by the same load parse. */
+interface SessionFirstRecord {
+	entry: FileEntry | undefined;
+	titleSlot: SessionTitleUpdate | undefined;
+}
+
+/** The valid header and physical title slot adopted by normal loading. */
+export interface SessionHeaderAdoption {
+	header: SessionHeader | undefined;
+	titleSlot: SessionTitleUpdate | undefined;
+}
+
 /**
- * The header normal loading adopts, reusing a prefix decoded like the storage's whole read. For a streamed file,
- * a remaining BOM proves that the display decoder removed another; restore it before parsing bytes. Zero and one
- * original BOM are adoption-equivalent for an ordinary first record; a blank physical first line uses the real
+ * The header and title slot normal loading adopts, reusing a prefix decoded like the storage's whole read. For
+ * a streamed file, a remaining BOM proves that the display decoder removed another; restore it before parsing bytes.
+ * Zero and one original BOM are adoption-equivalent for an ordinary first record; a blank physical first line uses the real
  * stream instead. A prefix is complete input only at the transcript end; recovery and unfinished records also
  * go through the normal loader.
  */
@@ -202,44 +214,47 @@ export async function adoptedSessionHeader(
 	size: number,
 	head: string,
 	headBytes: number,
-): Promise<SessionHeader | undefined> {
+): Promise<SessionHeaderAdoption> {
 	const streamed = shouldStreamEntries(storage, size);
 	const text = streamed && head.startsWith("\uFEFF") ? `\uFEFF${head}` : head;
 	if (!streamed && size <= headBytes) {
-		const [entry] = parseSessionContent(text).entries;
-		return isValidSessionHeader(entry) ? entry : undefined;
+		const { entries, titleSlot } = parseSessionContent(text);
+		const [entry] = entries;
+		return { header: isValidSessionHeader(entry) ? entry : undefined, titleSlot };
 	}
-	let first = firstLoadedRecord(text, streamed);
+	let { entry: first, titleSlot } = firstLoadedRecord(text, streamed);
 	if (first === undefined && streamed) {
-		await visitEntriesFromFileStream(filePath, entry => {
+		titleSlot = await visitEntriesFromFileStream(filePath, entry => {
 			first = entry;
 			return false;
 		});
 	} else if (first === undefined) {
-		first = (await loadWithKnownSize(filePath, storage, size)).loaded.entries[0];
+		const { loaded } = await loadWithKnownSize(filePath, storage, size);
+		first = loaded.entries[0];
+		titleSlot = loaded.titleSlot;
 	}
-	return isValidSessionHeader(first) ? first : undefined;
+	return { header: isValidSessionHeader(first) ? first : undefined, titleSlot };
 }
 
 /**
- * Fast path through the load's own JSONL primitive, without finishing or recovering a cut prefix.
- * Streamed loads peel a trimmed, decoded physical first line, then parse bytes; whole loads use
+ * Fast path through the load's own JSONL primitive, retaining its title slot without finishing or recovering a cut
+ * prefix. Streamed loads peel a trimmed, decoded physical first line, then parse bytes; whole loads use
  * splitTitleSlot and parse text. In particular, BOMs on either side of a slot are not interchangeable.
  */
-function firstLoadedRecord(head: string, streamed: boolean): FileEntry | undefined {
+function firstLoadedRecord(head: string, streamed: boolean): SessionFirstRecord {
 	let first: FileEntry | undefined;
 	let slot: SessionTitleUpdate | undefined;
 	if (streamed) {
 		const bytes = Buffer.from(head, "utf8");
 		const newline = bytes.indexOf(0x0a);
-		if (newline === -1) return undefined;
+		if (newline === -1) return { entry: undefined, titleSlot: undefined };
 		const firstLine = new TextDecoder().decode(bytes.subarray(0, newline)).trim();
 		// The display head cannot tell whether the file had a BOM before a blank first line.
-		if (!firstLine) return undefined;
+		if (!firstLine) return { entry: undefined, titleSlot: undefined };
 		slot = titleUpdateFromSlot(parseTitleSlotLine(firstLine));
 		const body = slot ? bytes.subarray(newline + 1) : bytes;
 		const end = body.lastIndexOf(0x0a);
-		if (end === -1) return undefined;
+		if (end === -1) return { entry: undefined, titleSlot: slot };
 		first = Bun.JSONL.parseChunk(body.subarray(0, end + 1)).values[0] as FileEntry | undefined;
 	} else {
 		const split = splitTitleSlot(head);
@@ -247,7 +262,7 @@ function firstLoadedRecord(head: string, streamed: boolean): FileEntry | undefin
 		first = Bun.JSONL.parseChunk(split.body).values[0] as FileEntry | undefined;
 	}
 	applyTitleSlot(first, slot);
-	return first;
+	return { entry: first, titleSlot: slot };
 }
 
 /** Read the session id from the header without parsing the rest of the transcript. */

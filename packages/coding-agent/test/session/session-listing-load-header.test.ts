@@ -197,6 +197,32 @@ for (const kind of ["file", "memory"] as const) {
 			expect(await picker.complete).toEqual([]);
 			expect(await getRecentSessions(sessionDir, 4, storage)).toEqual([]);
 		});
+		for (const [name, slotTitle, expectedTitle] of [
+			["never titled", undefined, "not the adopted title"],
+			["cleared slot", "", undefined],
+			["whitespace slot", " \t ", undefined],
+		] as const) {
+			it(`${name}: listings and welcome use a compaction recap only without an adopted title slot`, async () => {
+				const storage = kind === "file" ? new FileSessionStorage() : new MemorySessionStorage();
+				const fixture = { id: Bun.randomUUIDv7(), otherId: Bun.randomUUIDv7(), cwd: dirs.cwd };
+				const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
+				const file = path.join(sessionDir, `2024-01-01T00-00-00-000Z_${fixture.id}.jsonl`);
+				const titleSlot = slotTitle === undefined ? "" : slot(slotTitle);
+				await storage.writeText(file, titleSlot + header(fixture, { title: undefined }) + prompt + compaction);
+				await storage.drain();
+
+				const expected = [{ path: file, id: fixture.id, title: expectedTitle }];
+				const rows = await listSessions(sessionDir, storage);
+				expect(rows.map(row => ({ path: row.path, id: row.id, title: row.title }))).toEqual(expected);
+				const picker = await listSessionsForPicker(sessionDir, storage, new Set());
+				for (const sessions of [picker.sessions, await picker.complete]) {
+					expect(sessions.map(row => ({ path: row.path, id: row.id, title: row.title }))).toEqual(expected);
+				}
+				expect(
+					(await getRecentSessions(sessionDir, 4, storage)).map(row => ({ path: row.path, name: row.name })),
+				).toEqual([{ path: file, name: expectedTitle ?? "boundary prompt" }]);
+			}, 60_000);
+		}
 		for (const large of [false, true]) {
 			for (const testCase of cases) {
 				it(`${large ? "large" : "small"} ${testCase.name}: list, picker and welcome agree with a real open`, async () => {

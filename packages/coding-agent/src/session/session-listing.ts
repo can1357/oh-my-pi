@@ -534,6 +534,8 @@ interface SessionListHeader {
 	id: string;
 	cwd?: string;
 	title?: string;
+	/** Only load-adopted slots suppress the recap fallback; other backends keep their existing defaults. */
+	hasTitleSlot?: boolean;
 	origin?: SessionOrigin;
 	parentSession?: string;
 	forkTrigger?: SessionForkTrigger;
@@ -550,6 +552,7 @@ function normalizeTitleOverride(title: string | undefined): string | null | unde
 function sessionListHeaderFromRecord(
 	record: Record<string, unknown> | SessionHeader | undefined,
 	titleOverride?: string | null,
+	hasTitleSlot?: boolean,
 ): SessionListHeader | undefined {
 	if (record?.type !== "session" || typeof record.id !== "string") return undefined;
 	return {
@@ -561,6 +564,7 @@ function sessionListHeaderFromRecord(
 			titleOverride === null
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
+		hasTitleSlot,
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
 		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
@@ -620,9 +624,9 @@ async function listedHeader(
 	size: number,
 	head: string,
 ): Promise<SessionListHeader | undefined> {
-	const header = await adoptedSessionHeader(file, storage, size, head, SESSION_LIST_PREFIX_BYTES);
+	const { header, titleSlot } = await adoptedSessionHeader(file, storage, size, head, SESSION_LIST_PREFIX_BYTES);
 	const title = typeof header?.title === "string" ? normalizeTitleOverride(header.title) : undefined;
-	return sessionListHeaderFromRecord(header, title ?? null);
+	return sessionListHeaderFromRecord(header, title ?? null, titleSlot !== undefined);
 }
 
 /** Validate an indexed candidate without reading its tail or any other transcript. */
@@ -816,7 +820,7 @@ async function scanSessionFile(
 			id: header.id,
 			cwd: header.cwd ?? "",
 			origin: header.origin,
-			title: adopted ? header.title : (header.title ?? shortSummary),
+			title: header.hasTitleSlot ? header.title : (header.title ?? shortSummary),
 			parentSessionPath: header.parentSession,
 			forkTrigger: header.forkTrigger,
 			branchOf: header.branchOf,
