@@ -58,6 +58,9 @@ export function backgroundSpec(run: BackgroundRun): WorkingSpec {
 export class StatusHudModel {
 	readonly row = signal<StatusRow | undefined>(undefined);
 	readonly background = new BackgroundCompactionModel();
+	/** Terminal only: transient dock status notice (e.g. copy/open feedback while scrolled up in fullscreen). */
+	readonly notice = signal<string | undefined>(undefined);
+	#noticeTimer: Timer | undefined;
 	/** Terminal only: the idle stand-in for the working row's trailer, already styled (`⚡ 41.2 tok/s`). */
 	readonly idleTrailer = signal<string | undefined>(undefined);
 	/** Native, on a tray host while the main agent is idle: the tray's caption (`2 agents in the background`). */
@@ -81,9 +84,28 @@ export class StatusHudModel {
 		return run ? { kind: "working", spec: backgroundSpec(run) } : undefined;
 	});
 
+	/** Show a transient dock notice (auto-clears after `ttlMs`). */
+	showNotice(message: string, ttlMs = 2500): void {
+		clearTimeout(this.#noticeTimer);
+		this.notice.set(message);
+		this.#noticeTimer = setTimeout(() => {
+			this.#noticeTimer = undefined;
+			this.notice.set(undefined);
+		}, ttlMs);
+		this.#noticeTimer.unref?.();
+	}
+
+	/** Clear any active transient dock notice immediately. */
+	clearNotice(): void {
+		clearTimeout(this.#noticeTimer);
+		this.#noticeTimer = undefined;
+		if (this.notice.peek() !== undefined) this.notice.set(undefined);
+	}
+
 	/** Whether the text terminal's status row draws anything (the editor gap closes under it). */
 	readonly occupied: Accessor<boolean> = () =>
 		this.current() !== undefined ||
+		this.notice() !== undefined ||
 		this.idleTrailer() !== undefined ||
 		(this.todo?.compact() === true && this.todo.window() !== undefined);
 }

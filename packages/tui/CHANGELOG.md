@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added fullscreen transcript mouse navigation: a floating `Jump to bottom` pill with live unread counts, `Ctrl/Alt+Click` OSC 8/URL/local path links, block and Markdown fenced code-block `[Copy]`/`[View]` quick actions, and middle-click PRIMARY selection paste into editable dock fields and fullscreen search ([#22332](https://github.com/can1357/oh-my-pi/pull/22332) by [@ltlly](https://github.com/ltlly))
+
 ### Changed
 
 - JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview

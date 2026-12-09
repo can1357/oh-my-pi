@@ -185,7 +185,7 @@ import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
 import { vocalizer } from "../tts/vocalizer";
 
 import type { StartupChangelogSelection } from "../utils/changelog";
-import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
+import { copyToClipboard, isClipboardTerminalLocal, readTextFromClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -462,6 +462,7 @@ import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
 import { deferredMaxRows, subagentEntries, Tape, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
+import { BlockViewer } from "../ui/overlays/panels/block-viewer";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
 import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
@@ -488,10 +489,22 @@ import { StartupChangelog } from "../ui/transcript/messages/changelog";
 import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
 import { openPath } from "../utils/open";
+import type { TranscriptLinkHit } from "@oh-my-pi/pi-tui/term/transcript-links";
+import type {
+	TranscriptBlockAction,
+	TranscriptBlockActionId,
+	TranscriptBlockActionTarget,
+} from "@oh-my-pi/pi-tui/term/transcript-pointer";
 import { AppFrame } from "./interactive/frame";
 import { SessionStatusLine } from "./interactive/status-line";
 import type { MessageFaceEnv } from "./interactive/messages";
 import { type DisplayFlags, TranscriptPresenter } from "./interactive/transcript";
+import {
+	extractTranscriptBlockContent,
+	hasTranscriptBlockContent,
+	resolveAndOpenTranscriptLink,
+	type TranscriptBlockContent,
+} from "./interactive/transcript-nav";
 import { TranscriptReplica } from "./interactive/transcript-replica";
 import { WorkingRows } from "./interactive/working";
 import { resolveComposerHint } from "./view-model/prompt/composer-hints";
@@ -502,6 +515,11 @@ import { composerBorderColor } from "./interactive/border-color";
 import { sharedStartupCache } from "./interactive/startup-cache";
 import { statusLineHost } from "./status-line-host";
 import { statusModel } from "../ui/status/facts";
+
+const TRANSCRIPT_BLOCK_ACTIONS: readonly TranscriptBlockAction[] = [
+	{ id: "copy", label: "Copy" },
+	{ id: "view", label: "View" },
+];
 
 /** Settings with live UI side effects; one coalesced listener applies them so a bulk reload rebuilds once. */
 const cfgLiveUiSettings = combine({
@@ -2100,6 +2118,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
+		this.shell.transcript.onOpenLink = link => this.#onTranscriptOpenLink(link);
+		this.shell.transcript.blockActions = (block, target) => this.#transcriptBlockActions(block, target);
+		this.shell.transcript.onBlockAction = (block, action, target) =>
+			this.#onTranscriptBlockAction(block, action, target);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
 			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));
@@ -2343,6 +2365,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			beginDispose: () => {
 				this.#closeAttempt?.abort();
 				this.session.beginDispose();
+				this.#frame.hud.status.clearNotice();
 				this.statusLine.dispose();
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
@@ -3773,10 +3796,106 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
+	#blockViewer: OverlayHandle | undefined;
+
 	#onTranscriptSelect(href: string): void {
 		const colon = href.indexOf(":");
 		if (colon <= 0 || !this.#linkSchemes.includes(href.slice(0, colon).toLowerCase())) return;
 		this.#activateLink(href, this.viewSession.extensionRunner);
+	}
+
+	#onTranscriptOpenLink(link: TranscriptLinkHit): boolean {
+		const result = resolveAndOpenTranscriptLink(link, {
+			cwd: this.viewSession.sessionManager.getCwd(),
+			extensionSchemes: this.#linkSchemes,
+			onExtensionLink: href => {
+				this.#activateLink(href, this.viewSession.extensionRunner);
+			},
+			open: openPath,
+		});
+		const targetLower = result.target?.toLowerCase();
+		const isExtension =
+			result.extension === true ||
+			(targetLower !== undefined &&
+				this.#linkSchemes.some(scheme => targetLower.startsWith(`${scheme.toLowerCase()}:`)));
+		if (result.opened && result.label && !isExtension) {
+			this.#showFullscreenStatus(`Opening ${result.label}`);
+		}
+		return result.opened;
+	}
+
+	#showFullscreenStatus(message: string): void {
+		if (this.shell.host?.scrolledBack === true) {
+			this.#frame.hud.status.showNotice(message);
+			return;
+		}
+		this.showStatus(message);
+	}
+
+	#transcriptBlockActions(
+		block: TranscriptBlock,
+		target?: TranscriptBlockActionTarget,
+	): readonly TranscriptBlockAction[] | undefined {
+		return hasTranscriptBlockContent(this.#presenter.transcriptEntry(block), target)
+			? TRANSCRIPT_BLOCK_ACTIONS
+			: undefined;
+	}
+
+	#onTranscriptBlockAction(
+		block: TranscriptBlock,
+		action: TranscriptBlockActionId,
+		target?: TranscriptBlockActionTarget,
+	): void {
+		const content = extractTranscriptBlockContent(this.#presenter.transcriptEntry(block), target);
+		if (!content) return;
+		if (action === "copy") {
+			void this.#copyFullscreenBlock(content.content, `Copied ${content.copyLabel} to clipboard`);
+			return;
+		}
+		this.#openBlockViewer(content);
+	}
+
+	async #copyFullscreenBlock(text: string, status: string): Promise<void> {
+		try {
+			await copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true });
+			this.#showFullscreenStatus(status);
+		} catch (error) {
+			this.showWarning(`Failed to copy: ${errorMessage(error)}`);
+		}
+	}
+
+	#openBlockViewer(content: TranscriptBlockContent): void {
+		this.#blockViewer?.close();
+		const handle = this.shell.overlays.show(
+			() =>
+				jsx("overlay", {
+					role: "omp.sheet.bare",
+					size: "full",
+					modal: true,
+					children: jsx(BlockViewer, {
+						title: content.title,
+						content: content.content,
+						format: content.format,
+						...(content.language ? { language: content.language } : {}),
+						onCopy: () => {
+							void copyToClipboard(content.content, {
+								terminalOnly: !isClipboardTerminalLocal(),
+								passthrough: true,
+							});
+						},
+						onClose: () => handle.close(),
+					}),
+				}),
+			{
+				focus: root => root.children()[0] ?? root,
+				blockUnderlyingFocus: true,
+				mouse: "any",
+				onClose: () => {
+					if (this.#blockViewer === handle) this.#blockViewer = undefined;
+				},
+			},
+		);
+		this.#blockViewer = handle;
 	}
 
 	/** Link-hint mode: the link browser tags every extension link of the viewed transcript. */
@@ -6395,6 +6514,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#agentRegistrySubscriptionTarget = undefined;
 		this.#eventController.dispose();
 		this.#fireworks?.close();
+		this.#frame.hud.status.clearNotice();
 		this.statusLine.dispose();
 		this.unsubscribe?.();
 		this.#cleanupUnsubscribe?.();
@@ -6960,10 +7080,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	async #copyToClipboardWithStatus(text: string): Promise<void> {
+	async #copyToClipboardWithStatus(text: string, status = "Copied to clipboard"): Promise<void> {
 		try {
 			await copyToClipboard(text);
-			this.showStatus("Copied to clipboard");
+			this.showStatus(status);
 		} catch (error) {
 			this.showWarning(`Failed to copy: ${errorMessage(error)}`);
 		}

@@ -51,7 +51,7 @@ function ensureTerminalStylesLoaded(): void {
 	require("../styles");
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
+import { copyToClipboard, isClipboardTerminalLocal, readTextFromClipboard } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays } from "./overlays";
 import { Transcript } from "./transcript";
@@ -60,6 +60,7 @@ import { Transcript } from "./transcript";
 export interface ShellStartOptions extends Pick<
 	HostOptions,
 	| "screen"
+	| "readPrimarySelection"
 	| "copyOnSelect"
 	| "wheelLines"
 	| "scrollbar"
@@ -237,6 +238,16 @@ export class Shell {
 			copySelection: text =>
 				void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true }),
 			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
+			openLink: link => this.transcript.onOpenLink?.(link),
+			blockActions: (node, target) => {
+				const block = this.transcript.blockOf(node);
+				return block ? this.transcript.blockActions?.(block, target) : undefined;
+			},
+			onBlockAction: (node, action, target) => {
+				const block = this.transcript.blockOf(node);
+				if (block) this.transcript.onBlockAction?.(block, action, target);
+			},
+			readPrimarySelection: options.readPrimarySelection ?? (() => readTextFromClipboard({ selection: "primary" })),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),

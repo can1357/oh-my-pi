@@ -1,13 +1,33 @@
 /** Mouse gestures owned by the fullscreen transcript, never by the inline or native renderers. */
 import type { MouseEvent } from "../driver/contract";
+import { holdsImage } from "../driver/images/anchor";
 import { withImageGutter } from "../driver/images/viewport";
 import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
+import { sliceCells, visibleWidth } from "../text/width";
 import type { Theme } from "../theme/contract";
 import type { SelectionMotion } from "./backend";
-import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
+import { isTranscriptImage, plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
+import { extractTranscriptLink, type TranscriptLinkHit } from "./transcript-links";
 import { TranscriptWheel } from "./transcript-wheel";
+
+export type TranscriptBlockActionId = "copy" | "view";
+
+export interface TranscriptBlockAction {
+	readonly id: TranscriptBlockActionId;
+	readonly label: string;
+}
+
+export interface TranscriptBlockActionTarget {
+	readonly kind: "block" | "code";
+	/** Clean code body without opening/closing fence markers when `kind === "code"`. */
+	readonly code?: string;
+	/** Normalized language tag from the fence info string when `kind === "code"`. */
+	readonly language?: string;
+}
+
+const WHOLE_BLOCK_TARGET: TranscriptBlockActionTarget = { kind: "block" };
 
 interface PointerWindow {
 	readonly doc: TranscriptDocument;
@@ -17,6 +37,10 @@ interface PointerWindow {
 	/** Actual visible document rows, excluding padding, indicator and dock. */
 	readonly content: number;
 	readonly scrollbar: boolean;
+	/** New rows appended while paused above the tail. */
+	readonly unread?: number;
+	/** Show the floating bottom-right jump-to-bottom pill on the last visible row. */
+	readonly jumpButton?: boolean;
 }
 
 interface PointerHost {
@@ -28,6 +52,9 @@ interface PointerHost {
 	wheelLines(): number;
 	copyOnSelect(): boolean;
 	copy?: (text: string) => void;
+	openLink?: (link: TranscriptLinkHit) => boolean | void;
+	blockActions?: (node: UiNode, target?: TranscriptBlockActionTarget) => readonly TranscriptBlockAction[] | undefined;
+	onBlockAction?: (node: UiNode, action: TranscriptBlockActionId, target?: TranscriptBlockActionTarget) => void;
 }
 
 /** A span on a painted block row, independent of the window and of any nodes inserted above it. */
@@ -125,6 +152,57 @@ function thumb(view: PointerWindow): { start: number; size: number; travel: numb
 
 const inverse = (text: string): string => `\x1b[7m${text}\x1b[27m`;
 
+interface PillRect {
+	readonly row: number;
+	readonly start: number;
+	readonly end: number;
+}
+
+interface ActionRect extends PillRect {
+	readonly node: UiNode;
+	readonly id: TranscriptBlockActionId;
+	readonly target: TranscriptBlockActionTarget;
+}
+
+interface ActiveTarget {
+	readonly node: UiNode;
+	/** 0-based index into `doc.codeBlocks(node)` when targeting a fenced code block; undefined for the whole block. */
+	readonly codeIndex?: number;
+}
+
+function sameTarget(a: ActiveTarget | undefined, b: ActiveTarget | undefined): boolean {
+	return a?.node === b?.node && a?.codeIndex === b?.codeIndex;
+}
+
+function jumpLabel(width: number, unread: number): string | undefined {
+	const candidates =
+		unread > 0
+			? [
+					{ minWidth: 38, text: ` ↓ Jump to bottom · +${unread} new ` },
+					{ minWidth: 24, text: ` ↓ Bottom · +${unread} ` },
+					{ minWidth: 10, text: ` ↓ +${unread} ` },
+					{ minWidth: 5, text: " ↓ " },
+				]
+			: [
+					{ minWidth: 28, text: " ↓ Jump to bottom " },
+					{ minWidth: 16, text: " ↓ Bottom " },
+					{ minWidth: 5, text: " ↓ " },
+				];
+	for (const candidate of candidates) {
+		if (width >= candidate.minWidth && visibleWidth(candidate.text) <= width) return candidate.text;
+	}
+	return width >= 3 ? " ↓ " : undefined;
+}
+
+/** Composite a styled right-aligned pill onto `base` inside `width`, closing any cut ANSI/OSC 8 state. */
+function overlayRight(base: string, width: number, pill: string, pillWidth: number): string {
+	const left = width - pillWidth;
+	if (left < 0) return base;
+	const prefix = left === 0 ? { text: "", width: 0 } : sliceCells(base, 0, left, true);
+	const closeLink = prefix.text.includes("\x1b]8;") ? "\x1b]8;;\x1b\\" : "";
+	return `${prefix.text}${closeLink}\x1b[0m${" ".repeat(Math.max(0, left - prefix.width))}${pill}\x1b[0m`;
+}
+
 export class TranscriptPointer {
 	readonly #wheel = new TranscriptWheel();
 	#view?: PointerWindow;
@@ -139,6 +217,14 @@ export class TranscriptPointer {
 	#preferredColumn: number | undefined;
 	#edge?: Pointer;
 	#timer?: Timer;
+	#jumpRect?: PillRect;
+	#hoverJump = false;
+	#selectedTarget?: ActiveTarget;
+	#hoveredTarget?: ActiveTarget;
+	#hoverAction?: TranscriptBlockActionId;
+	#actionRects: ActionRect[] = [];
+	#actionBarRect?: PillRect;
+	#actionTarget?: ActiveTarget;
 
 	constructor(readonly host: PointerHost) {}
 
@@ -164,6 +250,29 @@ export class TranscriptPointer {
 				);
 			}
 		}
+		this.#jumpRect = undefined;
+		const dragging = this.#press !== undefined && this.#active;
+		if (view.jumpButton && view.rows > 1 && !dragging) {
+			const y = view.rows - 1;
+			const label = jumpLabel(view.width, view.unread ?? 0);
+			if (label && coveredCells(rows, y) === 0 && !isTranscriptImage(rows[y]!) && !holdsImage(rows[y]!)) {
+				const pillWidth = visibleWidth(label);
+				const docRow = view.top + y;
+				const selectionCoversPill =
+					bounds !== undefined &&
+					docRow >= bounds.first &&
+					docRow <= bounds.last &&
+					(docRow < bounds.last ? view.width : bounds.end) > view.width - pillWidth;
+				if (pillWidth <= view.width && !selectionCoversPill) {
+					const styled = this.#hoverJump
+						? theme.bg("selectedBg", inverse(theme.fg("accent", label)))
+						: theme.bg("selectedBg", theme.fg("accent", label));
+					rows[y] = overlayRight(rows[y]!, view.width, styled, pillWidth);
+					this.#jumpRect = { row: y, start: view.width - pillWidth, end: view.width };
+				}
+			}
+		}
+		this.#paintBlockActions(view, rows, theme);
 		if (!view.scrollbar) return;
 		const { start, size } = thumb(view);
 		const track = theme.fg("dim", "│");
@@ -175,18 +284,152 @@ export class TranscriptPointer {
 		}
 	}
 
+	#resolveActiveTarget(
+		doc: TranscriptDocument,
+		active: ActiveTarget | undefined,
+	):
+		| {
+				readonly startDocRow: number;
+				readonly endDocRow: number;
+				readonly actionTarget: TranscriptBlockActionTarget;
+		  }
+		| undefined {
+		if (!active) return undefined;
+		const entry = doc.entry(active.node);
+		if (!entry) return undefined;
+		if (active.codeIndex !== undefined) {
+			const cb = doc.codeBlocks?.(active.node)?.[active.codeIndex];
+			if (!cb) return undefined;
+			const base = entry.top + entry.lead;
+			return {
+				startDocRow: base + cb.startRow,
+				endDocRow: base + cb.endRow,
+				actionTarget: {
+					kind: "code",
+					code: cb.code,
+					...(cb.language !== undefined ? { language: cb.language } : {}),
+				},
+			};
+		}
+		return {
+			startDocRow: entry.top + entry.lead,
+			endDocRow: entry.top + entry.size - 1,
+			actionTarget: WHOLE_BLOCK_TARGET,
+		};
+	}
+
+	#targetAt(view: PointerWindow, row: number): ActiveTarget | undefined {
+		if (!this.host.blockActions || row < 0 || row >= view.content) return undefined;
+		const docRow = view.top + row;
+		const entry = view.doc.at(docRow);
+		if (!entry) return undefined;
+		const codeHit = view.doc.codeBlockAt(docRow);
+		if (codeHit) {
+			const codeTarget: TranscriptBlockActionTarget = {
+				kind: "code",
+				code: codeHit.block.code,
+				...(codeHit.block.language !== undefined ? { language: codeHit.block.language } : {}),
+			};
+			if (this.host.blockActions(entry.node, codeTarget)?.length) {
+				return { node: entry.node, codeIndex: codeHit.index };
+			}
+		}
+		if (this.host.blockActions(entry.node, WHOLE_BLOCK_TARGET)?.length) {
+			return { node: entry.node };
+		}
+		return undefined;
+	}
+
+	#clearActionRects(): void {
+		this.#actionRects = [];
+		this.#actionBarRect = undefined;
+		this.#actionTarget = undefined;
+	}
+
+	#clearActions(selected?: ActiveTarget): void {
+		this.#selectedTarget = selected;
+		this.#hoveredTarget = undefined;
+		this.#hoverAction = undefined;
+		this.#clearActionRects();
+	}
+
+	#paintBlockActions(view: PointerWindow, rows: string[], theme: Theme): void {
+		this.#clearActionRects();
+		if (!this.host.blockActions || this.#active) return;
+		if (this.#selectedTarget && !this.#resolveActiveTarget(view.doc, this.#selectedTarget)) {
+			this.#selectedTarget = undefined;
+		}
+		if (this.#hoveredTarget && !this.#resolveActiveTarget(view.doc, this.#hoveredTarget)) {
+			this.#hoveredTarget = undefined;
+		}
+		const active = this.#hoveredTarget ?? this.#selectedTarget;
+		if (!active) return;
+		const resolved = this.#resolveActiveTarget(view.doc, active);
+		if (!resolved) return;
+		const firstDocRow = Math.max(view.top, resolved.startDocRow);
+		const lastDocRow = Math.min(view.top + view.content - 1, resolved.endDocRow);
+		if (firstDocRow > lastDocRow) return;
+		const y = firstDocRow - view.top;
+		if (this.#jumpRect?.row === y || coveredCells(rows, y) > 0 || isTranscriptImage(rows[y]!) || holdsImage(rows[y]!))
+			return;
+		const actions = this.host.blockActions(active.node, resolved.actionTarget);
+		if (!actions?.length) return;
+		const segments = actions.map(action => {
+			const raw = `[${action.label}]`;
+			return { action, raw, width: visibleWidth(raw) };
+		});
+		const totalWidth = segments.reduce((sum, item) => sum + item.width, 0) + Math.max(0, segments.length - 1) + 2;
+		if (totalWidth > view.width - 2) return;
+		const left = view.width - totalWidth;
+		let col = left + 1;
+		const rendered: string[] = [];
+		for (const item of segments) {
+			const hovered = this.#hoverAction === item.action.id;
+			rendered.push(hovered ? theme.fg("accent", item.raw) : theme.fg("muted", item.raw));
+			this.#actionRects.push({
+				row: y,
+				start: col,
+				end: col + item.width,
+				node: active.node,
+				id: item.action.id,
+				target: resolved.actionTarget,
+			});
+			col += item.width + 1;
+		}
+		this.#actionBarRect = { row: y, start: left, end: view.width };
+		this.#actionTarget = active;
+		const bar = theme.bg("selectedBg", ` ${rendered.join(" ")} `);
+		rows[y] = overlayRight(rows[y]!, view.width, bar, totalWidth);
+	}
+
 	reset(): void {
 		this.#stopEdge();
 		this.#wheel.reset();
 		this.#origin = this.#focus = this.#press = this.#grab = this.#lastClick = undefined;
 		this.#active = false;
 		this.#preferredColumn = undefined;
+		this.#clearActions();
+		this.#hoverJump = false;
+		this.#jumpRect = undefined;
 	}
 
 	/** Losing focus or mouse reporting cannot leave a drag waiting for a release that will never come. */
 	blur(): boolean {
-		const changed = (!!this.#press && this.#active) || this.#grab !== undefined;
+		const changed =
+			(!!this.#press && this.#active) ||
+			this.#grab !== undefined ||
+			this.#hoverJump ||
+			this.#hoverAction !== undefined ||
+			this.#hoveredTarget !== undefined;
 		if (this.#press || this.#grab !== undefined) this.reset();
+		else {
+			this.#hoverJump = false;
+			this.#hoverAction = undefined;
+			this.#hoveredTarget = undefined;
+			if (!this.#selectedTarget || !sameTarget(this.#actionTarget, this.#selectedTarget)) {
+				this.#clearActionRects();
+			}
+		}
 		this.#lastClick = undefined;
 		this.#wheel.reset();
 		return changed;
@@ -234,13 +477,16 @@ export class TranscriptPointer {
 
 	/** Keyboard selection moves the active end, never the fixed anchor (even after crossing it). */
 	adjust(motion: SelectionMotion): boolean {
-		if (!this.#active || !this.host.available()) return false;
+		if (!this.host.available()) return false;
 		const doc = this.host.document();
-		if (!this.#bounds(doc)) return false;
 		if (motion === "clear") {
-			this.reset();
+			const hadSelection = this.#active && Boolean(this.#bounds(doc));
+			const hadPinned = this.clearPinnedBlock();
+			if (!hadSelection && !hadPinned) return false;
+			if (hadSelection) this.reset();
 			return true;
 		}
+		if (!this.#active || !this.#bounds(doc)) return false;
 		this.#stopEdge();
 		this.#press = this.#lastClick = undefined;
 		const view = this.#view!;
@@ -355,26 +601,67 @@ export class TranscriptPointer {
 		this.#extend(pointer);
 		if (mouse.action === "release") {
 			this.#stopEdge();
+			const press = this.#press;
 			this.#press = undefined;
+			const wasActive = this.#active;
+			if (wasActive) this.#clearActions();
 			if (this.host.copyOnSelect()) this.copy();
+			if (!wasActive && press && press.row === row && press.col === mouse.col && this.#lastClick?.count === 1) {
+				this.#handleStationaryClick(row, mouse.col);
+			}
 		} else {
+			if (this.#active) this.#clearActions();
 			this.#lastClick = undefined;
 			this.#autoScroll(pointer);
 		}
 		return true;
 	}
 
-	/** A report not consumed by a widget or layer. Only unmodified left presses start a drag. */
-	input(mouse: MouseEvent, row: number): void {
+	#handleStationaryClick(row: number, col: number): void {
 		const view = this.#view;
-		if (!view || mouse.action !== "press") return;
-		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
-			const direction = mouse.button === "wheel-up" ? -1 : 1;
-			const lines = this.#wheel.lines(direction, this.host.now(), this.host.wheelLines());
-			this.host.scroll(direction * lines * (mouse.mods.includes("alt") ? 5 : 1));
-			return;
+		if (!view || row < 0 || row >= view.content || col < 0 || col >= view.width) return;
+		const docRow = view.top + row;
+		const entry = view.doc.at(docRow);
+		if (!entry) return;
+		if (this.host.blockActions) {
+			const clicked = this.#targetAt(view, row);
+			const next = clicked ? (sameTarget(this.#selectedTarget, clicked) ? undefined : clicked) : undefined;
+			if (!sameTarget(next, this.#selectedTarget) || !sameTarget(next, this.#hoveredTarget)) {
+				this.#clearActions(next);
+			}
 		}
-		if (mouse.button !== "left" || mouse.mods.length) return;
+	}
+
+	/** Whether `(row, col)` sits over a floating transcript control (scrollbar, jump pill, indicator, or action bar). */
+	overChrome(row: number, col: number): boolean {
+		const view = this.#view;
+		if (!view) return false;
+		if (view.scrollbar && col === view.width && row >= 0 && row < view.rows) return true;
+		if (this.#jumpRect && row === this.#jumpRect.row && col >= this.#jumpRect.start && col < this.#jumpRect.end)
+			return true;
+		if (
+			!view.scrollbar &&
+			view.rows > 1 &&
+			view.top + view.rows < view.doc.rows &&
+			row === view.rows - 1 &&
+			col >= 0 &&
+			col < view.width
+		)
+			return true;
+		if (
+			this.#actionBarRect &&
+			row === this.#actionBarRect.row &&
+			col >= this.#actionBarRect.start &&
+			col < this.#actionBarRect.end
+		)
+			return true;
+		return this.#actionRects.some(r => r.row === row && col >= r.start && col < r.end);
+	}
+
+	#handleChromePress(mouse: MouseEvent, row: number): boolean {
+		const view = this.#view;
+		if (!view || !this.overChrome(row, mouse.col)) return false;
+		if (mouse.button !== "left" || mouse.mods.length > 0) return true;
 		if (view.scrollbar && mouse.col === view.width && row >= 0 && row < view.rows) {
 			this.reset();
 			const { start, size } = thumb(view);
@@ -382,14 +669,143 @@ export class TranscriptPointer {
 			this.#grab = grabbed ? row - start : Math.floor(size / 2);
 			this.#thumbRow = row;
 			if (!grabbed) this.#scrollThumb(row);
-			return;
+			return true;
+		}
+		if (
+			this.#jumpRect &&
+			row === this.#jumpRect.row &&
+			mouse.col >= this.#jumpRect.start &&
+			mouse.col < this.#jumpRect.end
+		) {
+			this.reset();
+			this.host.scrollTo(view.doc.rows - view.rows);
+			return true;
 		}
 		// The indicator is an explicit jump to the live tail, not selectable transcript text.
 		if (!view.scrollbar && view.rows > 1 && view.top + view.rows < view.doc.rows && row === view.rows - 1) {
 			this.reset();
 			this.host.scrollTo(view.doc.rows - view.rows);
+			return true;
+		}
+		const actionHit = this.#actionRects.find(r => r.row === row && mouse.col >= r.start && mouse.col < r.end);
+		if (actionHit) {
+			this.reset();
+			this.host.onBlockAction?.(actionHit.node, actionHit.id, actionHit.target);
+		}
+		return true;
+	}
+
+	/** Handle pointer events landing on floating transcript controls before underlying `main` hits. */
+	interceptChrome(mouse: MouseEvent, row: number): boolean {
+		if (!this.overChrome(row, mouse.col)) return false;
+		if (mouse.action === "move" && mouse.button === "none") {
+			this.hover(row, mouse.col);
+			return true;
+		}
+		if (mouse.action !== "press") return true;
+		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+			const direction = mouse.button === "wheel-up" ? -1 : 1;
+			const lines = this.#wheel.lines(direction, this.host.now(), this.host.wheelLines());
+			this.host.scroll(direction * lines * (mouse.mods.includes("alt") ? 5 : 1));
+			return true;
+		}
+		return this.#handleChromePress(mouse, row);
+	}
+
+	/** Update hover highlights for floating jump-to-bottom and block action pills when motion reports arrive. */
+	hover(row: number, col: number): boolean {
+		const view = this.#view;
+		if (!view) return false;
+		const nextJump =
+			this.#jumpRect !== undefined &&
+			row === this.#jumpRect.row &&
+			col >= this.#jumpRect.start &&
+			col < this.#jumpRect.end;
+		const overActionBar =
+			this.#actionBarRect !== undefined &&
+			row === this.#actionBarRect.row &&
+			col >= this.#actionBarRect.start &&
+			col < this.#actionBarRect.end;
+		const actionHit = this.#actionRects.find(r => r.row === row && col >= r.start && col < r.end);
+		const nextAction = actionHit?.id;
+		let nextTarget: ActiveTarget | undefined;
+		if (overActionBar) {
+			nextTarget = this.#hoveredTarget ?? this.#actionTarget;
+		} else if (
+			this.host.blockActions &&
+			!this.#active &&
+			row >= 0 &&
+			row < view.content &&
+			col >= 0 &&
+			col < view.width
+		) {
+			nextTarget = this.#targetAt(view, row);
+		}
+		if (
+			nextJump === this.#hoverJump &&
+			nextAction === this.#hoverAction &&
+			sameTarget(nextTarget, this.#hoveredTarget)
+		)
+			return false;
+		this.#hoverJump = nextJump;
+		this.#hoverAction = nextAction;
+		this.#hoveredTarget = nextTarget;
+		return true;
+	}
+
+	/** Clear an explicitly pinned block selection (used by Escape so pure hover never consumes the key). */
+	clearPinnedBlock(): boolean {
+		if (!this.#selectedTarget) return false;
+		this.#clearActions();
+		this.#lastClick = undefined;
+		return true;
+	}
+
+	/** Clear any pinned block selection or hover state (for example when clicking outside the transcript). */
+	clearBlockSelection(): boolean {
+		const hadRects = this.#actionRects.length > 0 || this.#actionBarRect !== undefined;
+		if (!this.#selectedTarget && !this.#hoveredTarget && !this.#hoverJump && !this.#hoverAction && !hadRects)
+			return false;
+		this.#clearActions();
+		this.#hoverJump = false;
+		this.#lastClick = undefined;
+		return true;
+	}
+
+	/** A report not consumed by a widget or layer. Handles wheel, floating actions, links, and selection drags. */
+	input(mouse: MouseEvent, row: number): void {
+		const view = this.#view;
+		if (!view) return;
+		if (mouse.action === "move" && mouse.button === "none") {
+			this.hover(row, mouse.col);
 			return;
 		}
+		if (mouse.action !== "press") return;
+		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+			const direction = mouse.button === "wheel-up" ? -1 : 1;
+			const lines = this.#wheel.lines(direction, this.host.now(), this.host.wheelLines());
+			this.host.scroll(direction * lines * (mouse.mods.includes("alt") ? 5 : 1));
+			return;
+		}
+		if (this.#handleChromePress(mouse, row)) return;
+		if (
+			mouse.button === "left" &&
+			(mouse.mods.includes("ctrl") || mouse.mods.includes("alt")) &&
+			!mouse.mods.includes("shift")
+		) {
+			if (this.host.openLink && row >= 0 && row < view.content && mouse.col >= 0 && mouse.col < view.width) {
+				const docRow = view.top + row;
+				const entry = view.doc.at(docRow);
+				if (entry) {
+					const link = extractTranscriptLink(view.doc.line(docRow), mouse.col);
+					if (link) {
+						this.host.openLink({ ...link, node: entry.node, row: docRow });
+					}
+				}
+			}
+			return;
+		}
+		if (mouse.button !== "left" || mouse.mods.length) return;
 		if (row < 0 || row >= view.content || mouse.col < 0 || mouse.col >= view.width) {
 			this.reset();
 			return;
@@ -407,5 +823,6 @@ export class TranscriptPointer {
 		this.#origin = this.#focus = this.#unit === "word" ? word : spanAt(view, pointer, this.#unit);
 		this.#press = pointer;
 		this.#active = count > 1;
+		if (count > 1) this.#clearActions();
 	}
 }

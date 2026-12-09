@@ -37,6 +37,10 @@ export interface TestTerminalOptions {
 	readonly intercept?: TermBackendOptions["intercept"];
 	readonly textSizing?: TermBackendOptions["textSizing"];
 	readonly screen?: TermBackendOptions["screen"];
+	readonly openLink?: TermBackendOptions["openLink"];
+	readonly blockActions?: TermBackendOptions["blockActions"];
+	readonly onBlockAction?: TermBackendOptions["onBlockAction"];
+	readonly readPrimarySelection?: TermBackendOptions["readPrimarySelection"];
 	readonly copySelection?: TermBackendOptions["copySelection"];
 	readonly copyOnSelect?: TermBackendOptions["copyOnSelect"];
 	readonly wheelLines?: TermBackendOptions["wheelLines"];
@@ -185,6 +189,10 @@ export function createTestTerminal(template: () => SurfaceTemplate, options: Tes
 		...(options.intercept ? { intercept: options.intercept } : {}),
 		...(options.textSizing ? { textSizing: options.textSizing } : {}),
 		...(options.screen ? { screen: options.screen } : {}),
+		...(options.openLink ? { openLink: options.openLink } : {}),
+		...(options.blockActions ? { blockActions: options.blockActions } : {}),
+		...(options.onBlockAction ? { onBlockAction: options.onBlockAction } : {}),
+		...(options.readPrimarySelection ? { readPrimarySelection: options.readPrimarySelection } : {}),
 		...(options.copySelection ? { copySelection: options.copySelection } : {}),
 		...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 		...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),

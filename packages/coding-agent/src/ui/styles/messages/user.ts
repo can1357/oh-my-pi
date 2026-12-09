@@ -18,7 +18,12 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
+import {
+	type MarkdownCodeBlock,
+	type MarkdownFrame,
+	renderMarkdownFrame,
+	shiftMarkdownCodeBlocks,
+} from "@oh-my-pi/pi-tui/text/markdown/index";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -71,6 +76,30 @@ export function paintRichTextChips(
 	return out + (paintProse && after ? paintProse(after, at) : after);
 }
 
+function bubbleMarkdownFrame(
+	theme: Theme,
+	text: string,
+	width: number,
+	options: {
+		chips?: readonly RichTextTermChip[];
+		paintProse?: (prose: string, from: number) => string;
+		synthetic?: boolean;
+		padding?: number;
+		/** The terminal draws OSC 8 links: chips link to their files. */
+		hyperlinks?: boolean;
+	},
+): MarkdownFrame {
+	const padding = options.padding ?? 0;
+	const source = paintRichTextChips(theme, text, options.chips ?? [], options.hyperlinks === true, options.paintProse);
+	return renderMarkdownFrame(source, width, {
+		// A terminal-default text color reads as the theme's contrast fallback on the fill.
+		theme: withResolvedColor(theme, "userMessageText"),
+		paddingX: padding,
+		paddingY: padding,
+		textStyle: options.synthetic ? "dim" : "userMessageText",
+	});
+}
+
 /** Prompt Markdown as a user bubble draws it (unfilled): bubble prose color, chips in their colors. */
 export function bubbleMarkdown(
 	theme: Theme,
@@ -85,30 +114,33 @@ export function bubbleMarkdown(
 		hyperlinks?: boolean;
 	},
 ): readonly string[] {
-	const padding = options.padding ?? 0;
-	const source = paintRichTextChips(theme, text, options.chips ?? [], options.hyperlinks === true, options.paintProse);
-	return renderMarkdownFrame(source, width, {
-		// A terminal-default text color reads as the theme's contrast fallback on the fill.
-		theme: withResolvedColor(theme, "userMessageText"),
-		paddingX: padding,
-		paddingY: padding,
-		textStyle: options.synthetic ? "dim" : "userMessageText",
-	}).rows;
+	return bubbleMarkdownFrame(theme, text, width, options).rows;
 }
 
-/** The bubble's rows: Markdown with its padding, filled (chips linked on a terminal that draws links). */
-export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): string[] {
+function bubbleBlock(
+	cx: PaintContext,
+	prompt: UiNode,
+	width: number,
+): { readonly rows: string[]; readonly codeBlocks?: readonly MarkdownCodeBlock[] } {
 	const theme = cx.theme;
 	const term = termOf<PromptTerm>(prompt);
 	const text = propsOf<{ text: string }>(prompt).text ?? "";
-	const rows = bubbleMarkdown(theme, text, width, {
+	const frame = bubbleMarkdownFrame(theme, text, width, {
 		paintProse: glowKeywords(cx, text, term.keywords ?? [], term.chips ?? []),
 		chips: term.chips,
 		synthetic: term.synthetic,
 		padding: 1,
 		hyperlinks: cx.hyperlinks,
 	});
-	return rows.map(row => fillRow(theme, BG, row, width));
+	return {
+		rows: frame.rows.map(row => fillRow(theme, BG, row, width)),
+		...(frame.codeBlocks ? { codeBlocks: frame.codeBlocks } : {}),
+	};
+}
+
+/** The bubble's rows: Markdown with its padding, filled (chips linked on a terminal that draws links). */
+export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): string[] {
+	return bubbleBlock(cx, prompt, width).rows;
 }
 
 /**
@@ -156,7 +188,8 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const prompt = node.children().find(child => child.kind === "md");
 	if (!prompt) return EMPTY_BLOCK;
-	const rows = bubbleRows(cx, prompt, cx.width);
+	const bubble = bubbleBlock(cx, prompt, cx.width);
+	const rows = bubble.rows;
 	if (rows.length === 0) return EMPTY_BLOCK;
 	if (cx.height === 1) return { rows: [rows[firstContentRow(rows)]!] };
 	const term = termOf<UserTerm>(node);
@@ -174,6 +207,7 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 	return term.zones
 		? {
 				rows,
+				...(bubble.codeBlocks ? { codeBlocks: bubble.codeBlocks } : {}),
 				historyMark: {
 					key: term.zoneKey ?? node,
 					row: firstContentRow(rows),
@@ -181,7 +215,7 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 					after: ZONE_CLOSE,
 				},
 			}
-		: { rows };
+		: { rows, ...(bubble.codeBlocks ? { codeBlocks: bubble.codeBlocks } : {}) };
 }
 
 /**
@@ -195,8 +229,13 @@ function paintSynthetic(node: UiNode, cx: PaintContext): Block {
 	const summary = `${styledText(theme, props.head)}${theme.symbols.symbol("sep.dot")}${expandKeyLabel(theme)}`;
 	const rows = [` ${theme.fg("dim", truncate(stripEscapes(summary), Math.max(10, cx.width - 1)))}`];
 	const prompt = node.children().find(child => child.kind === "md");
-	if (prompt && !props.collapsed) rows.push(...bubbleRows(cx, prompt, cx.width));
-	return { rows };
+	let codeBlocks: readonly MarkdownCodeBlock[] | undefined;
+	if (prompt && !props.collapsed) {
+		const bubble = bubbleBlock(cx, prompt, cx.width);
+		codeBlocks = shiftMarkdownCodeBlocks(bubble.codeBlocks, rows.length);
+		rows.push(...bubble.rows);
+	}
+	return { rows, ...(codeBlocks ? { codeBlocks } : {}) };
 }
 
 defineRolePainter("card", "omp.user", paintUser);

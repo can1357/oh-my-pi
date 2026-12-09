@@ -18,7 +18,7 @@ import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
+import { pieces, replaceTabs, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	lexInline,
@@ -98,17 +98,59 @@ export interface MarkdownOptions {
 	readonly codeFrame?: boolean;
 }
 
+/** A Markdown fenced code block's rendered row span and clean source inside a {@link MarkdownFrame}. */
+export interface MarkdownCodeBlock {
+	/** Inclusive first painted row (0-based within the frame's `rows`). */
+	readonly startRow: number;
+	/** Inclusive last painted row (0-based within the frame's `rows`). */
+	readonly endRow: number;
+	/** Clean code body without opening/closing fence markers, preserving original hard newlines. */
+	readonly code: string;
+	/** Normalized language tag from the fence info string, if any (e.g. `"typescript"`). */
+	readonly language?: string;
+}
+
+/** Shift every code block span's row bounds by `offset`. */
+export function shiftMarkdownCodeBlocks(
+	blocks: readonly MarkdownCodeBlock[] | undefined,
+	offset: number,
+): readonly MarkdownCodeBlock[] | undefined {
+	if (!blocks?.length || offset === 0) return blocks;
+	return blocks.map(block => ({
+		...block,
+		startRow: block.startRow + offset,
+		endRow: block.endRow + offset,
+	}));
+}
+
+/** Identity tag attaching a fenced code block's source metadata to its painted rows. */
+interface CodeBlockTag {
+	readonly code: string;
+	readonly language?: string;
+}
+
 /** A code row drawn at column 0 of the full width, outside every container. */
 interface LiteralRow {
 	readonly literal: string;
+	readonly codeBlock?: CodeBlockTag;
 }
 
-/** A content row: styled text placed by its containers, or a literal code row. */
-type Row = string | LiteralRow;
+/** An indented or container-prefixed row belonging to a fenced code block. */
+interface CodeRow {
+	readonly text: string;
+	readonly codeBlock: CodeBlockTag;
+}
+
+/** A content row: styled text placed by its containers, a literal code row, or a tagged code row. */
+type Row = string | LiteralRow | CodeRow;
 
 /** `rows` with `first` before the first text row and `rest` before the others; literal rows pass through. */
 function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
-	return rows.map((row, i) => (typeof row === "string" ? (i === 0 ? first : rest) + row : row));
+	return rows.map((row, i) => {
+		if (typeof row === "string") return (i === 0 ? first : rest) + row;
+		if ("literal" in row) return row;
+		return { text: (i === 0 ? first : rest) + row.text, codeBlock: row.codeBlock };
+	});
 }
 
 /** Widest a horizontal rule draws. */
@@ -230,7 +272,13 @@ function renderHtmlBlock(r: Renderer, raw: string, width: number, ctx: InlineCon
 	const blank = /\n[ \t]*\n/.exec(raw);
 	if (blank) {
 		const head = renderHtmlBlock(r, raw.slice(0, blank.index), width, ctx);
-		const rest = renderBlocks(r, lexMarkdown(raw.slice(blank.index + blank[0].length)), width, ctx, false);
+		const rest = renderBlocks(
+			r,
+			lexMarkdown(raw.slice(blank.index + blank[0].length), { preserveTabs: true }),
+			width,
+			ctx,
+			false,
+		);
 		return head.length > 0 && rest.length > 0 ? [...head, "", ...rest] : [...head, ...rest];
 	}
 	for (const match of raw.matchAll(HTML_TAG)) {
@@ -309,7 +357,13 @@ function sizedHeading(r: Renderer, token: Tokens.Heading, width: number): string
 }
 
 /** Padded rows of top-level `token`: a sized H1 over its reserved rows, or the block as `renderBlock` draws it. */
-function renderTopBlock(r: Renderer, token: Token, contentWidth: number, width: number, paddingX: number): string[] {
+function renderTopBlock(
+	r: Renderer,
+	token: Token,
+	contentWidth: number,
+	width: number,
+	paddingX: number,
+): RenderedRows {
 	const sized = token.type === "heading" ? sizedHeading(r, token as Tokens.Heading, contentWidth) : undefined;
 	if (sized === undefined) return padRows(renderBlock(r, token, contentWidth, r.prose), width, paddingX);
 	const rows = [sized];
@@ -363,19 +417,31 @@ function frameBar(theme: Theme, width: number, lang?: string): string {
 function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const { styles, options } = r;
 	const lang = fenceLanguage(token);
+	const rawCode = token.text;
+	const code = replaceTabs(rawCode);
+	const tag: CodeBlockTag | undefined =
+		token.codeBlockStyle !== "indented" && rawCode.trim().length > 0
+			? { code: rawCode, ...(lang !== undefined ? { language: lang } : {}) }
+			: undefined;
 	if (lang === "mermaid" && options.mermaid !== false) {
-		const art = mermaidRows(token.text, width, options.theme);
-		if (art) return art.map(row => (visibleWidth(row) > width ? truncate(row, width, "") : row));
+		const art = mermaidRows(code, width, options.theme);
+		if (art) {
+			return art.map(row => {
+				const text = visibleWidth(row) > width ? truncate(row, width, "") : row;
+				return tag ? { text, codeBlock: tag } : text;
+			});
+		}
 	}
-	const code = token.text;
 	const lines =
 		lang !== undefined && supportsLanguage(lang) ? highlightCode(code, lang, options.theme) : code.split("\n");
 	const indent = options.codeIndent ?? 2;
+	const wrapCodeRow = (text: string): Row => (tag ? { text, codeBlock: tag } : text);
+	const wrapLiteralRow = (literal: string): LiteralRow => (tag ? { literal, codeBlock: tag } : { literal });
 	// A literal body takes its fence rows to column 0 with it, so the block stays aligned.
 	const border = (text: string): Row[] =>
 		indent > 0
-			? wrap(styles.codeBorder(text), width)
-			: wrap(styles.codeBorder(text), r.fullWidth).map(literal => ({ literal }));
+			? wrap(styles.codeBorder(text), width).map(wrapCodeRow)
+			: wrap(styles.codeBorder(text), r.fullWidth).map(wrapLiteralRow);
 	// A frame's hairlines span what the fence rows would (the container's width, or the full row for a literal body),
 	// capped like a thematic break so wide terminals do not get a full-width row that reflows in history on resize.
 	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
@@ -387,9 +453,10 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
 		const line = mayHaveUrl ? linkUrls(lines[i]!) : lines[i]!;
-		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
-		else if (line === "") out.push({ literal: "" });
-		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
+		if (indent > 0) {
+			for (const wrapped of wrap(spaces(indent) + line, width)) out.push(wrapCodeRow(wrapped));
+		} else if (line === "") out.push(wrapLiteralRow(""));
+		else for (const literal of wrap(line, r.fullWidth)) out.push(wrapLiteralRow(literal));
 	}
 	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
 	return out;
@@ -488,7 +555,11 @@ function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): Row[
 	const borderWidth = visibleWidth(border);
 	const ctx: InlineContext = { text: text => text, restore: stylePrefix(styles.quote) };
 	const inner = renderBlocks(r, token.tokens, Math.max(1, width - borderWidth), ctx, false);
-	return inner.map(row => (typeof row === "string" ? border + styles.quote(row) : row));
+	return inner.map(row => {
+		if (typeof row === "string") return border + styles.quote(row);
+		if ("literal" in row) return row;
+		return { text: border + styles.quote(row.text), codeBlock: row.codeBlock };
+	});
 }
 
 function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
@@ -596,18 +667,24 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	};
 }
 
+interface RenderedRows {
+	readonly rows: readonly string[];
+	readonly codeBlocks?: readonly MarkdownCodeBlock[];
+}
+
 /**
  * Padded rows of top-level blocks of a streaming document, by the block's
  * source under a {@link blockKey}: a block renders the same wherever it sits
  * (the table still being written aside), so each frame of a growing answer
  * only renders the blocks that changed. Bounded by count and total size.
  */
-const blockRows = new LRUCache<string, readonly string[]>({
+const blockRows = new LRUCache<string, RenderedRows>({
 	max: 2048,
 	maxSize: 8 * 1024 * 1024,
-	sizeCalculation: (rows, key) => {
+	sizeCalculation: (entry, key) => {
 		let size = key.length;
-		for (const row of rows) size += row.length;
+		for (const row of entry.rows) size += row.length;
+		for (const block of entry.codeBlocks ?? []) size += block.code.length + 16;
 		return Math.max(1, size);
 	},
 });
@@ -627,7 +704,7 @@ function renderPart(
 	key: string | undefined | readonly (string | undefined)[],
 	open: boolean,
 	stable?: { rows: number },
-): string[] {
+): RenderedRows {
 	const r = createRenderer(tokens, width, options);
 	const paddingX = options.paddingX ?? 0;
 	const contentWidth = Math.max(1, inner);
@@ -635,6 +712,7 @@ function renderPart(
 	let uncachedAt = r.growing || open ? tokens.length - 1 : -1;
 	while (uncachedAt >= 0 && isBlank(tokens[uncachedAt]!)) uncachedAt--;
 	const out: string[] = [];
+	let codeBlocks: MarkdownCodeBlock[] | undefined;
 	let blank: string | undefined;
 	let previous: Token | undefined;
 	for (let i = 0; i < tokens.length; i++) {
@@ -644,10 +722,10 @@ function renderPart(
 			continue;
 		}
 		// A reference definition draws nothing but still ends the block before it with a blank row.
-		let rows: readonly string[];
-		if (token.type === "def") rows = [];
+		let rendered: RenderedRows;
+		if (token.type === "def") rendered = { rows: [] };
 		else if ((typeof key === "object" ? key[i] : key) === undefined || i === uncachedAt) {
-			rows = renderTopBlock(r, token, contentWidth, width, paddingX);
+			rendered = renderTopBlock(r, token, contentWidth, width, paddingX);
 		} else {
 			const blockKey = `${typeof key === "object" ? key[i] : key}\0${token.raw}`;
 			let cached = blockRows.get(blockKey);
@@ -655,17 +733,28 @@ function renderPart(
 				cached = renderTopBlock(r, token, contentWidth, width, paddingX);
 				blockRows.set(blockKey, cached);
 			}
-			rows = cached;
+			rendered = cached;
 		}
-		if (rows.length === 0 && token.type !== "def") continue;
+		if (rendered.rows.length === 0 && token.type !== "def") continue;
 		// A list that interrupts a paragraph (no blank source line between them) follows it directly.
 		const interrupts = previous?.type === "paragraph" && token.type === "list";
-		if (out.length > 0 && !interrupts) out.push((blank ??= padRows([""], width, paddingX)[0]!));
-		for (const row of rows) out.push(row);
+		if (out.length > 0 && !interrupts) out.push((blank ??= padRows([""], width, paddingX).rows[0]!));
+		const baseRow = out.length;
+		for (const row of rendered.rows) out.push(row);
+		if (rendered.codeBlocks?.length) {
+			codeBlocks ??= [];
+			for (const block of rendered.codeBlocks) {
+				codeBlocks.push({
+					...block,
+					startRow: baseRow + block.startRow,
+					endRow: baseRow + block.endRow,
+				});
+			}
+		}
 		previous = token;
 	}
 	if (stable) stable.rows = r.fence?.head ?? 0;
-	return out;
+	return codeBlocks ? { rows: out, codeBlocks } : { rows: out };
 }
 
 function growingTable(tokens: readonly Token[]): Renderer["growing"] {
@@ -676,21 +765,128 @@ function growingTable(tokens: readonly Token[]): Renderer["growing"] {
 	return cell >= 0 ? { table, cell } : undefined;
 }
 
-/** Expand tabs and unify OSC 8 terminators, as the lexer must see the source; close open spans while streaming. */
+const FENCE_QUOTE_PREFIX = /^((?: {0,3}>[ ]?)*)/;
+const FENCE_OPEN_AFTER_QUOTE = /^( *)(`{3,}|~{3,})([^\n]*)$/;
+const LIST_ITEM_INDENT = /^( *)([-*+]|\d{1,9}[.)])( +)\S/;
+
+/** Expand tabs to 3 spaces outside fenced code block bodies so lexer indentation and prose match TUI width while preserving tabs inside code blocks. */
+function expandTabsOutsideFences(source: string): string {
+	let open: { char: string; length: number; indentCols: number; quoteDepth: number } | undefined;
+	let listColumn = 0;
+	let out = "";
+	let pos = 0;
+	while (pos <= source.length) {
+		const nl = source.indexOf("\n", pos);
+		const end = nl === -1 ? source.length : nl;
+		const line = source.slice(pos, end);
+		if (open === undefined) {
+			const expanded = replaceTabs(line);
+			const quote = FENCE_QUOTE_PREFIX.exec(expanded)![0];
+			const quoteDepth = quote.length === 0 ? 0 : (quote.match(/>/g)?.length ?? 0);
+			const afterQuote = expanded.slice(quote.length);
+			const fence = FENCE_OPEN_AFTER_QUOTE.exec(afterQuote);
+			if (fence) {
+				const indentCols = fence[1]!.length;
+				const marker = fence[2]!;
+				const info = fence[3]!;
+				if (!(marker[0] === "`" && info.includes("`")) && indentCols <= (quoteDepth === 0 ? listColumn + 3 : 3)) {
+					open = { char: marker[0]!, length: marker.length, indentCols, quoteDepth };
+				}
+			}
+			if (open === undefined && quoteDepth === 0 && afterQuote.trim() !== "") {
+				const item = LIST_ITEM_INDENT.exec(afterQuote);
+				if (item) {
+					listColumn = item[1]!.length + item[2]!.length + 1;
+				} else {
+					const leading = /^ */.exec(afterQuote)![0].length;
+					if (leading < listColumn) listColumn = 0;
+				}
+			}
+			out += expanded;
+		} else {
+			let qLen = 0;
+			if (open.quoteDepth > 0) {
+				const qMatch = /^((?: {0,3}>[ \t]?)*)/.exec(line);
+				if (qMatch) qLen = qMatch[0].length;
+			}
+			let prefix = line.slice(0, qLen);
+			let rest = line.slice(qLen);
+			if (open.indentCols > 0) {
+				let cols = 0;
+				let i = 0;
+				let expandedIndent = "";
+				while (i < rest.length && cols < open.indentCols) {
+					if (rest[i] === "\t") {
+						expandedIndent += "   ";
+						cols += 3;
+					} else if (rest[i] === " ") {
+						expandedIndent += " ";
+						cols++;
+					} else {
+						break;
+					}
+					i++;
+				}
+				prefix += expandedIndent;
+				rest = rest.slice(i);
+			}
+			const closeMatch = /^( {0,3})(`{3,}|~{3,})[ \t]*$/.exec(rest);
+			if (closeMatch && closeMatch[2]![0] === open.char && closeMatch[2]!.length >= open.length) {
+				open = undefined;
+				out += prefix + replaceTabs(rest);
+			} else {
+				out += prefix + rest;
+			}
+		}
+		if (nl === -1) break;
+		out += "\n";
+		pos = nl + 1;
+	}
+	return out;
+}
+
+/** Expand tabs outside fenced code blocks and unify OSC 8 terminators; close open spans while streaming. */
 function normalizeSource(source: string, stream: boolean): string {
-	const tabbed = source.includes("\t") ? source.replaceAll("\t", "   ") : source;
+	const lf = source.includes("\r") ? source.replace(/\r\n|\r/g, "\n") : source;
+	const tabbed = lf.includes("\t") ? expandTabsOutsideFences(lf) : lf;
 	const unified = tabbed.includes("\x1b") ? tabbed.replace(/(\x1b\]8;[^\x07\x1b]*)\x1b\\/g, "$1\x07") : tabbed;
 	return stream ? speculativeStreamingSource(unified) : unified;
 }
 
 /** Content rows padded to the full width: `paddingX` blank cells on the left (none for literal rows), spaces to the right edge. */
-function padRows(rows: readonly Row[], width: number, paddingX: number): string[] {
+function padRows(rows: readonly Row[], width: number, paddingX: number): RenderedRows {
 	const left = spaces(paddingX);
-	return rows.map(row => {
-		const line = typeof row === "string" ? left + row : row.literal;
+	const out: string[] = [];
+	let codeBlocks: MarkdownCodeBlock[] | undefined;
+	let activeTag: CodeBlockTag | undefined;
+	let activeStart = -1;
+	const flushTag = (endRow: number): void => {
+		if (!activeTag) return;
+		(codeBlocks ??= []).push({
+			startRow: activeStart,
+			endRow,
+			code: activeTag.code,
+			...(activeTag.language !== undefined ? { language: activeTag.language } : {}),
+		});
+		activeTag = undefined;
+		activeStart = -1;
+	};
+	for (let i = 0; i < rows.length; i++) {
+		const row = rows[i]!;
+		const line = typeof row === "string" ? left + row : "literal" in row ? row.literal : left + row.text;
+		const tag = typeof row === "string" ? undefined : row.codeBlock;
+		if (tag !== activeTag) {
+			flushTag(i - 1);
+			if (tag) {
+				activeTag = tag;
+				activeStart = i;
+			}
+		}
 		const free = width - visibleWidth(line);
-		return free >= 0 ? line + spaces(free) : truncate(line, width, "");
-	});
+		out.push(free >= 0 ? line + spaces(free) : truncate(line, width, ""));
+	}
+	flushTag(rows.length - 1);
+	return codeBlocks ? { rows: out, codeBlocks } : { rows: out };
 }
 
 /** Rows of a document still arriving, and how many of them later text can no longer change. */
@@ -698,6 +894,8 @@ export interface MarkdownFrame {
 	readonly rows: readonly string[];
 	/** Leading rows that stay as they are however the source grows (append-only output may retire them). */
 	readonly stable: number;
+	/** Rendered row spans and clean source of fenced code blocks within `rows`. */
+	readonly codeBlocks?: readonly MarkdownCodeBlock[];
 }
 
 /** Blocks that end on their own line: what follows them directly cannot pull them into another block. */
@@ -769,7 +967,7 @@ function isClosedFence(token: Token): boolean {
 }
 
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
-const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
+const settledHeads = new LRUCache<string, RenderedRows>({ max: 64 });
 
 /**
  * A cache key for blocks rendered under `options` at `width` with the
@@ -837,7 +1035,7 @@ function lexStream(source: string, normalized: string): { tokens: Token[]; links
 	for (let i = 0; i < streamHeads.length; i++) {
 		const head = streamHeads[i]!;
 		if (!source.startsWith(head.source) || !normalized.startsWith(head.prefix)) continue;
-		const tail = lexMarkdown(normalized.slice(head.prefix.length));
+		const tail = lexMarkdown(normalized.slice(head.prefix.length), { preserveTabs: true });
 		if (linksKey(tail) !== "") {
 			// A definition resolves links document-wide from now on: this stream lexes whole.
 			streamHeads.splice(i, 1);
@@ -849,7 +1047,7 @@ function lexStream(source: string, normalized: string): { tokens: Token[]; links
 		}
 		return { tokens: head.tokens.concat(tail), links: "", head };
 	}
-	const tokens = lexMarkdown(normalized);
+	const tokens = lexMarkdown(normalized, { preserveTabs: true });
 	return { tokens, links: linksKey(tokens) };
 }
 
@@ -901,7 +1099,7 @@ function renderPriorDefinitions(
 	options: MarkdownOptions,
 	open: boolean,
 	stable?: { rows: number },
-): string[] {
+): RenderedRows {
 	const lexed = lexWithPriorDefinitions(blocks, from);
 	const keys = new Map<string, string | undefined>();
 	const blockKeys = lexed.keys.map(links => {
@@ -950,10 +1148,15 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const inner = Math.max(1, width - 2 * (options.paddingX ?? 0));
 	const paddingY = options.paddingY ?? 0;
 	if (!stream) {
-		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
+		const tokens = lexMarkdown(repairOrphanClosingFence(normalized), { preserveTabs: true });
 		const key = blockKey(width, options, linksKey(tokens));
-		const rows = renderPart(tokens, inner, width, options, key, false);
-		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
+		const rendered = renderPart(tokens, inner, width, options, key, false);
+		const codeBlocks = shiftMarkdownCodeBlocks(rendered.codeBlocks, paddingY);
+		return {
+			rows: paddingY > 0 ? padVertically(rendered.rows, width, paddingY, []) : rendered.rows,
+			stable: 0,
+			...(codeBlocks?.length ? { codeBlocks } : {}),
+		};
 	}
 	const lexed = lexStream(source, normalized);
 	const tokens = lexed.tokens;
@@ -965,18 +1168,20 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const defined = lexed.links !== "";
 	if (settled === 0) {
 		const fence = { rows: 0 };
-		const rows = defined
+		const rendered = defined
 			? renderPriorDefinitions(tokens, 0, inner, width, options, true, fence)
 			: renderPart(tokens, inner, width, options, key, true, fence);
+		const codeBlocks = shiftMarkdownCodeBlocks(rendered.codeBlocks, paddingY);
 		return {
-			rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows,
+			rows: paddingY > 0 ? padVertically(rendered.rows, width, paddingY, []) : rendered.rows,
 			stable: fence.rows > 0 ? paddingY + fence.rows : 0,
+			...(codeBlocks?.length ? { codeBlocks } : {}),
 		};
 	}
 	// Rows of a settled head are a function of its source alone (each block resolves reference links
 	// against the definitions before it), so they never change as the document grows: the terminal may
 	// already hold them in history. Drawn once per prefix, options and width.
-	let headRows: readonly string[] | undefined;
+	let headRendered: RenderedRows | undefined;
 	const headKey = blockKey(width, options, "");
 	let settledKey: string | undefined;
 	if (headKey !== undefined) {
@@ -986,28 +1191,35 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 			for (let i = 0; i < settled; i++) prefix += tokens[i]!.raw;
 		}
 		settledKey = `${headKey}|${Bun.hash(prefix).toString(36)}|${prefix.length}`;
-		headRows = settledHeads.get(settledKey);
+		headRendered = settledHeads.get(settledKey);
 	}
-	if (!headRows) {
-		headRows =
+	if (!headRendered) {
+		headRendered =
 			lexed.links === ""
 				? renderPart(tokens.slice(0, settled), inner, width, options, key, false)
 				: renderPriorDefinitions(tokens.slice(0, settled), 0, inner, width, options, false);
-		if (settledKey !== undefined) settledHeads.set(settledKey, headRows);
+		if (settledKey !== undefined) settledHeads.set(settledKey, headRendered);
 	}
 	const fence = { rows: 0 };
-	const tailRows = defined
+	const tailRendered = defined
 		? renderPriorDefinitions(tokens, settled, inner, width, options, true, fence)
 		: renderPart(tokens.slice(settled), inner, width, options, key, true, fence);
-	const separator = headRows.length > 0 && tailRows.length > 0;
+	const separator = headRendered.rows.length > 0 && tailRendered.rows.length > 0;
 	const rows: string[] = [];
 	for (let i = 0; i < paddingY; i++) rows.push(spaces(width));
-	for (const row of headRows) rows.push(row);
+	for (const row of headRendered.rows) rows.push(row);
 	const stable = rows.length + (separator ? 1 : 0) + fence.rows;
 	if (separator) rows.push(spaces(width));
-	for (const row of tailRows) rows.push(row);
+	const tailOffset = rows.length;
+	for (const row of tailRendered.rows) rows.push(row);
 	for (let i = 0; i < paddingY; i++) rows.push(spaces(width));
-	return { rows, stable };
+	const mergedBlocks: MarkdownCodeBlock[] = [];
+	const headBlocks = shiftMarkdownCodeBlocks(headRendered.codeBlocks, paddingY);
+	if (headBlocks) mergedBlocks.push(...headBlocks);
+	const tailBlocks = shiftMarkdownCodeBlocks(tailRendered.codeBlocks, tailOffset);
+	if (tailBlocks) mergedBlocks.push(...tailBlocks);
+	const codeBlocks = mergedBlocks.length > 0 ? mergedBlocks : undefined;
+	return { rows, stable, ...(codeBlocks?.length ? { codeBlocks } : {}) };
 }
 
 /** `rows` between `count` blank rows above and below. */
