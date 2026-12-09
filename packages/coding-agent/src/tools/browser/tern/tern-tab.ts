@@ -1375,19 +1375,21 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Poll `check` until it yields a value (not `undefined`), backing off
-	 * 25→100 ms; `pull` also refreshes Tern events before each check, and
+	 * 25→100 ms. `pull` also refreshes browser events before each check;
+	 * `"wait"` wakes early on hosts with a blocking events call.
 	 * `timeoutNote` says what the poll last saw in its timeout error.
 	 */
 	async #poll<T>(
 		label: string,
 		timeoutMs: number,
 		check: () => T | undefined | Promise<T | undefined>,
-		opts: { pull: boolean; timeoutNote?: () => string } = { pull: false },
+		opts: { pull: boolean | "wait"; timeoutNote?: () => string } = { pull: false },
 	): Promise<T> {
 		const deadline = Date.now() + timeoutMs;
+		const waitForEvents = opts.pull === "wait" && this.#client.waitsForEvents;
 		let delay = 25;
+		if (opts.pull) await this.#pull();
 		for (;;) {
-			if (opts.pull) await this.#pull();
 			const value = await check();
 			if (value !== undefined) return value;
 			const left = deadline - Date.now();
@@ -1395,7 +1397,26 @@ export class TernTab implements InProcessRunTab {
 				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
 				throw new ToolError(`${label} timed out after ${timeoutMs}ms${note}`);
 			}
-			await untilAborted(this.#signal, () => Bun.sleep(Math.min(delay, left)));
+			const interval = Math.min(delay, left);
+			if (waitForEvents) {
+				try {
+					// Bypass #op's timeout diagnostics: silence is normal here, and a quiet page still needs
+					// periodic checks for readyState, network idle and navigations without their own events.
+					this.#ingestEvents(
+						await this.#client.request(
+							{ op: "events", block: this.block, after: this.#cursor, wait: true },
+							{ timeoutMs: interval, signal: this.#signal },
+						),
+					);
+				} catch (error) {
+					if (!(error instanceof TernError && error.kind === "timeout")) throw error;
+					// Catch any event that arrived just as the waiting request expired.
+					await this.#pull();
+				}
+			} else {
+				await untilAborted(this.#signal, () => Bun.sleep(interval));
+				if (opts.pull) await this.#pull();
+			}
 			delay = Math.min(100, Math.round(delay * 1.5));
 		}
 	}
@@ -1424,7 +1445,7 @@ export class TernTab implements InProcessRunTab {
 			`The ${this.product} page's initial about:blank load`,
 			timeoutMs,
 			() => (this.#events.some(event => event.type === "loaded" || event.type === "failed") ? true : undefined),
-			{ pull: true },
+			{ pull: "wait" },
 		);
 		await this.#op("dialogs", { policy: opts.dialogs ?? "default" });
 		await this.#applySettings(opts);
@@ -1644,7 +1665,7 @@ export class TernTab implements InProcessRunTab {
 				return Date.now() - idleSince >= NAVIGATION_IDLE_MS ? true : undefined;
 			},
 			{
-				pull: true,
+				pull: "wait",
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
@@ -3349,32 +3370,18 @@ export class TernTab implements InProcessRunTab {
 	/** Readable text/markdown of the page. */
 	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
 		const { format, opts } = extractArgs(formatArg, optsArg);
-		const contentType = await this.#eval("function () { return document.contentType; }", [], "isolated", null).catch(
-			() => "",
-		);
-		if (contentType === "application/pdf" || contentType === "text/pdf") {
-			const base64 =
-				(await this.#loadedPdfBytes()) ??
-				(await this.#eval(
-					`async function () {
-						const response = await fetch(location.href);
-						if (!response.ok) return null;
-						return (${PDF_BYTES_TO_BASE64})(new Uint8Array(await response.arrayBuffer()));
-					}`,
-					[],
-					"page",
-					null,
-				));
-			if (typeof base64 !== "string" || !base64)
-				throw new ToolError(`tab.extract(${JSON.stringify(format)}) could not read the PDF at ${this.#url}`);
-			const { markdown } = await new PdfConverter().convert(Buffer.from(base64, "base64"), {});
-			if (!markdown.trim())
-				throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no text in the PDF at ${this.#url}`);
-			return markdown;
-		}
-		return await this.#quickRead("tab.extract()", async () => {
-			const html = await this.pageContent();
-			const readable = await extractReadableFromHtml(html, this.#url, format, opts);
+		const content = await this.#quickRead("tab.extract()", async () => {
+			const html = await this.#eval(
+				`function () {
+					const type = document.contentType;
+					return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
+				}`,
+				[],
+				"isolated",
+				null,
+			);
+			if (html === null) return null;
+			const readable = await extractReadableFromHtml(typeof html === "string" ? html : "", this.#url, format, opts);
 			if (!readable)
 				throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no readable content on ${this.#url}`);
 			const content = format === "markdown" ? readable.markdown : readable.text;
@@ -3385,6 +3392,26 @@ export class TernTab implements InProcessRunTab {
 			}
 			return content;
 		});
+		if (content !== null) return content;
+
+		const base64 =
+			(await this.#loadedPdfBytes()) ??
+			(await this.#eval(
+				`async function () {
+					const response = await fetch(location.href);
+					if (!response.ok) return null;
+					return (${PDF_BYTES_TO_BASE64})(new Uint8Array(await response.arrayBuffer()));
+				}`,
+				[],
+				"page",
+				null,
+			));
+		if (typeof base64 !== "string" || !base64)
+			throw new ToolError(`tab.extract(${JSON.stringify(format)}) could not read the PDF at ${this.#url}`);
+		const { markdown } = await new PdfConverter().convert(Buffer.from(base64, "base64"), {});
+		if (!markdown.trim())
+			throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no text in the PDF at ${this.#url}`);
+		return markdown;
 	}
 
 	/** The document's outer HTML. */
