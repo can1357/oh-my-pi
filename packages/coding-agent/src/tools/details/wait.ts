@@ -1,3 +1,4 @@
+import type { AsyncJobType } from "../../async/job-manager";
 import { type OutputMeta } from "../output-meta-format";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
@@ -18,7 +19,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: "bash" | "task" | "eval" | "extension";
+	type: AsyncJobType;
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** The shell step executing when sampled, or the final step of a settled command. */
