@@ -47,6 +47,10 @@ const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
 function previousActivation(entries: readonly SessionEntry[]): { start: number; reactivated: Set<string> } | undefined {
 	const reactivated = new Set<string>();
+	let activations = 0;
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) activations++;
+	}
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "custom") continue;
@@ -66,6 +70,11 @@ function previousActivation(entries: readonly SessionEntry[]): { start: number; 
 					return { start, reactivated };
 				}
 			}
+			// An old-format activation with nothing after it, when an earlier activation
+			// exists, is the fresh boundary this process wrote at startup (entry points
+			// other than interactive `--restore` still do): the recovery boundary is the
+			// activation before it, whose revival markers are collected from here on.
+			if (index === entries.length - 1 && activations > 1) continue;
 			const start = Date.parse(entry.timestamp);
 			return Number.isFinite(start) ? { start, reactivated } : undefined;
 		}
