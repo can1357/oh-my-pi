@@ -110,9 +110,12 @@ export interface AgentRef {
 	[kTranscriptStorage]?: SessionStorage;
 }
 
-/** The custom backend owning this ref's transcript, retained after its session detaches. */
+/**
+ * The custom backend owning this ref's transcript, retained after its session detaches. A ref without a
+ * transcript file has none: an unsaved session's in-memory store holds nothing another reader could open.
+ */
 export function agentTranscriptStorage(ref: AgentRef): SessionStorage | undefined {
-	return ref[kTranscriptStorage];
+	return ref.sessionFile ? ref[kTranscriptStorage] : undefined;
 }
 
 function localTranscriptStorage(session: AgentSessionHandle | null): SessionStorage | undefined {

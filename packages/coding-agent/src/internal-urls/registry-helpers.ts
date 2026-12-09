@@ -168,6 +168,17 @@ export async function transcriptFiles(
 	return files;
 }
 
+/**
+ * Custom backend of the caller's saved transcript tree. An unsaved caller has no tree, so it reads like a
+ * disk-backed one; its in-memory store holds no child transcripts.
+ */
+export function callerTranscriptStorage(
+	context: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "session"> | undefined,
+): SessionStorage | undefined {
+	if (!context?.sessionFile) return undefined;
+	return customSessionStorage(context.sessionStorage ?? context.session?.sessionManager?.getStorage?.());
+}
+
 /** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree. */
 export function isTranscriptRefInScope(
 	ref: AgentRef,
@@ -199,7 +210,7 @@ export async function hasResolvableTranscript(
 	context?: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "agentRegistry">,
 ): Promise<boolean> {
 	try {
-		const storage = customSessionStorage(context?.sessionStorage);
+		const storage = callerTranscriptStorage(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const root =
 			storage && context?.sessionFile

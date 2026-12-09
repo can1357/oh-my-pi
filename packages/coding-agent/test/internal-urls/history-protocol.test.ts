@@ -18,6 +18,7 @@ import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -200,6 +201,28 @@ describe("history:// protocol", () => {
 		expect(await hasResolvableTranscript("DiskOnly", fromLeft)).toBe(false);
 		await expect(router.resolve("history://RightOnly", fromLeft)).rejects.toThrow("Unknown agent");
 		await expect(router.resolve("history://DiskOnly", fromLeft)).rejects.toThrow("Unknown agent");
+	});
+
+	it("serves a live subagent of an unsaved session to disk-backed and unsaved callers", async () => {
+		using tmp = TempDir.createSync("history-unsaved-");
+		// An unsaved session keeps its transcript in a MemorySessionStorage that holds no child transcripts.
+		AgentRegistry.global().register({
+			id: "Scratch",
+			displayName: "task",
+			kind: "sub",
+			session: {
+				messages: [userMessage("unsaved worker")],
+				sessionManager: SessionManager.inMemory(tmp.path()),
+			} as unknown as AgentSession,
+			status: "idle",
+		});
+		const router = InternalUrlRouter.instance();
+		const diskCaller = { sessionFile: tmp.join("root.jsonl") };
+		const unsavedCaller = { sessionStorage: SessionManager.inMemory(tmp.path()).getStorage() };
+		for (const context of [diskCaller, unsavedCaller]) {
+			expect((await router.resolve("history://Scratch", context)).content).toContain("unsaved worker");
+			expect(await hasResolvableTranscript("Scratch", context)).toBe(true);
+		}
 	});
 
 	it("reads the caller's custom transcript even when a foreign live agent still owns the same id", async () => {

@@ -187,8 +187,8 @@ export function createPersistedSubagentReviverFactory(
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
 		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
-		const transcriptStorage = agentTranscriptStorage(ref);
-		if (transcriptStorage && transcriptStorage !== customSessionStorage(sessionStorage)) return undefined;
+		// Revive only through the backend holding the transcript; the same path in another one is a different file.
+		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
