@@ -485,6 +485,41 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(dispatched[0]?.prompt).not.toContain(draft);
 		});
 
+		it.each(["guest", "extension"] as const)("keeps the %s approval when both surfaces answer", async winner => {
+			const guestPlan = "# Guest revision\n\nKeep the service running.\n\n";
+			const extensionPlan = "# Extension revision\n\nRetire the service.\n\n";
+			await planReady(guestPlan);
+			contextUsage(undefined);
+			const recorder = planReviewRecorder("external");
+			await loadExtensions(recorder.extension);
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			const { request } = await writer.expect("ui-request");
+			if (request.kind !== "select") throw new Error("expected plan choices");
+			const reviewId = mode.getPendingPlanReview()!.reviewId;
+			const keep = request.options
+				.map(option => (typeof option === "string" ? option : option.label))
+				.find(label => label.includes("keep context"));
+			if (!keep) throw new Error("Keep Context missing");
+			const answerExtension = () => mode.resolvePlanReview(reviewId, "keep", { planContent: extensionPlan });
+			if (winner === "extension") expect(answerExtension()).toBe(true);
+			writer.send({ t: "ui-response", reqId: request.reqId, value: keep });
+			await settled;
+			expect(answerExtension()).toBe(false);
+			expect(await recorder.resolved).toMatchObject({
+				reviewId,
+				choice: "keep",
+				by: winner === "guest" ? "local" : "extension",
+			});
+			const approved = winner === "guest" ? guestPlan : extensionPlan;
+			expect(prompt.mock.calls.filter(isPlanApprovedCall).map(([text]) => text)).toEqual([
+				expect.stringContaining(`<plan path="${PLAN}">\n${approved}\n</plan>`),
+			]);
+			expect(await Bun.file(localPath(PLAN)).text()).toBe(approved);
+		});
+
 		it("keeps an oversized review local for both connected and joining writers", async () => {
 			// Fits in UTF-16 code units but not the relay's UTF-8 byte budget.
 			const plan = `# Rollout\n\n${"界".repeat(Math.ceil(MAX_REPLICATED_PAYLOAD_BYTES / 3))}\nFinal step.`;
