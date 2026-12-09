@@ -178,7 +178,7 @@ function articleCoverage(pageText: string, articleText: string): number {
 	return matched / total;
 }
 
-/** Inline code spans shorter than this do not by themselves decide between the article and page. */
+/** Preserve long code spans individually, and never let an article lose all code. */
 const SIGNIFICANT_CODE_CHARS = 200;
 const MATH_CLASS = /(?:^|\s)(?:katex(?:-display)?|mathjax(?:_(?:display|chtml|svg|mathml))?)(?:\s|$)/i;
 
@@ -215,7 +215,8 @@ function isDataTable(table: DomNs.Element): boolean {
  * must not be hidden by keeping a different block of similar length. Canonicalizing
  * math whitespace tolerates changes to its wrappers; code keeps its line breaks.
  */
-function visitStructures(root: DomNs.Element | null, record: (key: string) => void): void {
+function visitStructures(root: DomNs.Element | null, record: (key: string) => void): boolean {
+	let hasCode = false;
 	function visit(node: DomNs.Element): void {
 		if (isHidden(node)) return;
 		const tag = node.tagName.toUpperCase();
@@ -231,6 +232,10 @@ function visitStructures(root: DomNs.Element | null, record: (key: string) => vo
 		if (SKIP_TAGS.has(tag)) return;
 		if (tag === "PRE" || tag === "CODE") {
 			const code = blockText(node).trim();
+			// A bare URL is often shown in monospace in reference/copy controls.
+			// It is not a source example that should force the whole page.
+			if (tag === "CODE" && /^https?:\/\/\S+$/i.test(code)) return;
+			hasCode ||= code.length > 0;
 			if (code.length >= (tag === "PRE" ? 1 : SIGNIFICANT_CODE_CHARS)) record(`${tag}:${code}`);
 			return; // A code element inside pre is not a second block.
 		}
@@ -247,6 +252,7 @@ function visitStructures(root: DomNs.Element | null, record: (key: string) => vo
 		for (let child = node.firstElementChild; child; child = child.nextElementSibling) visit(child);
 	}
 	if (root) visit(root);
+	return hasCode;
 }
 
 /**
@@ -277,19 +283,21 @@ export async function extractReadableFromHtml(
 		const title = document.title;
 		// Readability consumes the parsed document, so record the original structures first.
 		const structures = new Map<string, number>();
-		visitStructures(document.documentElement, key => structures.set(key, (structures.get(key) ?? 0) + 1));
+		const pageHasCode = visitStructures(document.documentElement, key =>
+			structures.set(key, (structures.get(key) ?? 0) + 1),
+		);
 		const article = new Readability(document, {
 			serializer: node => (node instanceof Element ? node : null),
 		}).parse();
 		const content = article?.content;
-		if (content && structures.size > 0) {
-			visitStructures(content, key => {
+		const articleHasCode =
+			(pageHasCode || structures.size > 0) &&
+			visitStructures(content ?? null, key => {
 				const count = structures.get(key);
 				if (count === 1) structures.delete(key);
 				else if (count) structures.set(key, count - 1);
 			});
-		}
-		if (article && content && structures.size === 0) {
+		if (article && content && structures.size === 0 && (!pageHasCode || articleHasCode)) {
 			const fragment = content.innerHTML;
 			const articleMarkdown = await renderHtml(fragment, renderOptions);
 			const articleText = markdownToPlainText(articleMarkdown);
