@@ -6,8 +6,6 @@
 
 use std::path::PathBuf;
 
-use crate::engine::Location;
-
 /// Failure raised while parsing, locating, staging, or writing an edit.
 #[derive(Debug, thiserror::Error)]
 pub enum EditError {
@@ -46,30 +44,10 @@ pub enum EditError {
 	Writer(String),
 	/// A check refused a payload that parsed; `reason` names the check.
 	#[error("{message}")]
-	Rejected {
-		reason:  Rejection,
-		message: String,
-		/// A shorter wording of `message` for a reply that joins other files'
-		/// replies. `None` wherever `message` is the only wording.
-		compact: Option<Box<CompactReply>>,
-	},
+	Rejected { reason: Rejection, message: String },
 	/// One file's failure in a multi-file call, which writes nothing.
 	#[error("[{path}]: {source}\nNo files were modified — sections apply atomically.")]
 	InFile { path: String, source: Box<Self> },
-}
-
-/// A tag reply's shorter wording, for a reply that joins other files' replies.
-#[derive(Debug)]
-pub struct CompactReply {
-	/// The rows the edit changes, without the rows around them.
-	pub message:          String,
-	/// The file the reply answers and the tag it hands back.
-	pub path:             Location,
-	pub tag:              String,
-	/// The rows around the edited ones that the reply's full wording prints.
-	/// They count as seen only once that is the wording shown, so the reply
-	/// carries them until its wording is final.
-	pub surrounding_rows: Vec<u32>,
 }
 
 /// Which check refused an edit whose payload parsed.
@@ -160,16 +138,7 @@ impl EditError {
 
 	/// Refusal by a named check, carrying a preformatted message.
 	pub fn rejected(reason: Rejection, message: impl Into<String>) -> Self {
-		Self::Rejected { reason, message: message.into(), compact: None }
-	}
-
-	/// This refusal carrying a shorter wording for a reply that joins other
-	/// files' replies.
-	pub fn with_compact(mut self, compact: Option<CompactReply>) -> Self {
-		if let Self::Rejected { compact: slot, .. } = &mut self {
-			*slot = compact.map(Box::new);
-		}
-		self
+		Self::Rejected { reason, message: message.into() }
 	}
 
 	/// Whether this rejects an undecodable target.
