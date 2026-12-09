@@ -678,6 +678,8 @@ export class SessionAdvisors {
 	 * completed work.
 	 */
 	#advisorTerminalBoundaryOpen = false;
+	/** Named advisors the primary is parked on at a turn boundary; undefined when it is not parked. */
+	#catchupAdvisors: readonly string[] | undefined;
 	/**
 	 * Notes routed while {@link #advisorTerminalBoundaryOpen} is set. Everything
 	 * raised during a terminal-boundary window — deferred flush plus reviews
@@ -795,16 +797,30 @@ export class SessionAdvisors {
 			// turn reviewer never parks the primary.
 			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
 			const waits: Promise<boolean>[] = [];
+			const waitedOn: string[] = [];
 			for (const scheduled of scheduledAdvisors) {
 				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
 				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
+				if (!scheduled.runtime.parksCatchup(threshold, signal)) continue;
+				// The roster-less default advisor has no name of its own to show.
+				if (scheduled.slug) waitedOn.push(scheduled.name);
 				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
 			}
+			if (waits.length === 0) return;
+			// The primary is parked on its reviewers: surfaces name that wait instead of the last work.
+			this.#catchupAdvisors = waitedOn;
+			await this.#host.emitSessionEvent({ type: "advisor_catchup_start", advisors: waitedOn });
 			await Promise.all(waits);
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
+			if (this.#catchupAdvisors) {
+				this.#catchupAdvisors = undefined;
+				await this.#host
+					.emitSessionEvent({ type: "advisor_catchup_end" })
+					.catch(err => logger.debug("advisor catch-up end notification failed", { err: String(err) }));
+			}
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
@@ -1022,6 +1038,11 @@ export class SessionAdvisors {
 	/** Latest aggregate recorder-close barrier. */
 	recorderClosed(): Promise<void> {
 		return this.#advisorRecorderClosed;
+	}
+
+	/** Named advisors the primary is parked on, between `advisor_catchup_start` and its end; else undefined. */
+	get catchupAdvisors(): readonly string[] | undefined {
+		return this.#catchupAdvisors;
 	}
 
 	/** Whether a user interrupt currently suppresses advisor-driven auto-resume. */
