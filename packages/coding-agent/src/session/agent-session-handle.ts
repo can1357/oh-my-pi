@@ -286,6 +286,8 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	/** Child checkout used by this session's internal URLs. */
+	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */
 	readonly agent: AgentViewLoop;
 	/** Agent loop state (same object as `agent.state`). */

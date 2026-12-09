@@ -51,6 +51,7 @@ export function sessionResolveContext(
 ): ResolveContext {
 	return {
 		cwd: session.cwd,
+		activeRepoRoot: session.getActiveRepoRoot?.(),
 		settings: session.settings,
 		signal: options.signal,
 		elicit: options.elicit,

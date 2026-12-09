@@ -9,7 +9,6 @@ import type {
 
 import { formatBytes, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import githubDescription from "../prompts/tools/github.md" with { type: "text" };
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { github } from "../utils/github";
 import type { ToolSession } from ".";
 import {
@@ -217,9 +216,7 @@ async function executeFileRead(
 	params: GithubInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
-	const explicitRepo = normalizeOptionalString(params.repo);
-	const cwd = explicitRepo ? session.cwd : await resolveActiveRepoCwd(session.cwd, session.settings);
-	const repo = await resolveGitHubRepo(cwd, explicitRepo, undefined, signal);
+	const repo = await resolveGitHubRepo(session.cwd, normalizeOptionalString(params.repo), undefined, signal);
 	const parsedPath = parseFileReadPath(params.path);
 	if (parsedPath.filePath.startsWith("/")) throw new ToolError("path must be repository-relative");
 	let filePath = parsedPath.filePath.replace(/\/+$/, "");
@@ -240,7 +237,7 @@ async function executeFileRead(
 			"Accept-Encoding: identity",
 		];
 		if (branch) args.push("-f", `ref=${branch}`);
-		return github.json(cwd, args, signal, { repoProvided: true, trimOutput: false });
+		return github.json(session.cwd, args, signal, { repoProvided: true, trimOutput: false });
 	};
 	let response: GitHubContentsEntry | GitHubContentsEntry[];
 	try {

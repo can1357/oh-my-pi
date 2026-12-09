@@ -35,7 +35,7 @@ import {
 } from "../tools/gh";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
 import { github } from "../utils/github";
-import { renderDiffFamilyResource, resolveForgeCwd, splitInternalUrlSegments } from "./forge-diff";
+import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 type Scheme = "issue" | "pr";
@@ -308,7 +308,7 @@ async function fetchAndRenderList(
 	url: InternalUrl,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const cwd = await resolveForgeCwd(context, options.repo);
+	const cwd = resolveCwd(context, options.repo);
 	const repo = await resolveListRepo(scheme, options.repo, cwd, context?.signal);
 	const fields =
 		scheme === "issue"
@@ -426,7 +426,7 @@ async function fetchAndRenderPrDiff(
 	parsed: ParsedPrDiff,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const cwd = await resolveForgeCwd(context, parsed.repo);
+	const cwd = resolveCwd(context, parsed.repo);
 	let repo = parsed.repo;
 	if (!repo) {
 		try {
@@ -492,7 +492,7 @@ export class IssueProtocolHandler implements ProtocolHandler {
 		}
 		try {
 			const lookup = await getOrFetchIssue({
-				cwd: await resolveForgeCwd(context, parsed.repo),
+				cwd: resolveCwd(context, parsed.repo),
 				repo: parsed.repo,
 				issue: String(parsed.number),
 				includeComments: parsed.comments,
@@ -542,7 +542,7 @@ export class PrProtocolHandler implements ProtocolHandler {
 				throw new Error(`pr:// diff resolution failed: ${message}`);
 			}
 		}
-		const cwd = await resolveForgeCwd(context, parsed.repo);
+		const cwd = resolveCwd(context, parsed.repo);
 		let repo = parsed.repo;
 		if (!repo) {
 			try {

@@ -500,6 +500,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.systemPrompt;
 	}
 
+	get activeRepoRoot(): string | undefined {
+		return this.#view.activeRepoRoot;
+	}
+
 	get skills(): readonly Skill[] {
 		return this.#view.skills;
 	}

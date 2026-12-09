@@ -23,7 +23,7 @@ export interface InternalUrlContext {
 }
 
 /** Caller binding shared by tool execution and prompt completion. */
-export type InternalUrlCallerContext = Pick<ResolveContext, "cwd" | "sessionFile" | "sessionId" | "settings">;
+export type InternalUrlCallerContext = Pick<ResolveContext, "cwd" | "sessionFile" | "sessionId" | "activeRepoRoot">;
 
 /** Decode a completion `value` for fuzzy matching (the inserted value may be
  * percent-encoded, e.g. an ssh host `alice%40prod`); identity for plain values. */

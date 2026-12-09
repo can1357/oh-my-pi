@@ -1,6 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "../config/settings";
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { type GhCommandOptions, github } from "../utils/github";
 import type { ToolSession } from ".";
 import type { GhToolDetails } from "./details/github";
@@ -430,8 +429,7 @@ export async function executeRepoView(
 	}
 	args.push("--json", GH_REPO_FIELDS.join(","));
 
-	const cwd = repo ? session.cwd : await resolveActiveRepoCwd(session.cwd, session.settings);
-	const data = await github.json<GhRepoViewData>(cwd, args, signal, {
+	const data = await github.json<GhRepoViewData>(session.cwd, args, signal, {
 		repoProvided: Boolean(repo),
 	});
 	return buildTextResult(formatRepoView(data, { repo, branch }), data.url);

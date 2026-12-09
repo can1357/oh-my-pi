@@ -22,7 +22,6 @@ import {
 	parseGitlabMrUrl,
 	resolveGitlabMrIid,
 	resolveGitlabProject,
-	resolveGitlabReadProject,
 	requireSingleMrIdentifier,
 	type GitlabProjectRef,
 } from "./gl-common";
@@ -250,13 +249,8 @@ export async function executeMrDiscussions(
 ): Promise<AgentToolResult<GlToolDetails>> {
 	const mrStr = requireSingleMrIdentifier(params.mr, "mr_discussions");
 	const urlParsed = parseGitlabMrUrl(mrStr);
-	const { cwd, ref } = await resolveGitlabReadProject(
-		session,
-		normalizeOptionalString(params.repo),
-		urlParsed.project,
-		signal,
-	);
-	const iid = await resolveGitlabMrIid(cwd, ref, mrStr, signal);
+	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), urlParsed.project, signal);
+	const iid = await resolveGitlabMrIid(session.cwd, ref, mrStr, signal);
 
 	if (params.state !== undefined && !ALLOWED_DISCUSSION_STATES.has(params.state)) {
 		throw new ToolError(`Invalid discussion state '${params.state}'. Expected unresolved, resolved, or all.`);
@@ -266,7 +260,7 @@ export async function executeMrDiscussions(
 	}
 
 	const discussions = await glabApiPaginated<GlDiscussionApi>(
-		cwd,
+		session.cwd,
 		ref.host,
 		`projects/${encodeProjectPath(ref.path)}/merge_requests/${iid}/discussions`,
 		{},

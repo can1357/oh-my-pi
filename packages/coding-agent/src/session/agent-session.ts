@@ -9468,6 +9468,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.getSessionFile();
 	}
 
+	get activeRepoRoot(): string | undefined {
+		return this.#evalToolSession?.getActiveRepoRoot?.();
+	}
+
 	/** Current session ID */
 	get sessionId(): string {
 		return this.#activeProviderSessionId();
