@@ -1,31 +1,42 @@
-import { isEnoent } from "@oh-my-pi/pi-utils";
-import { buildOutputValidator } from "../tools/output-schema-validator";
+import * as path from "node:path";
+import { dereferenceJsonSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
+import { buildOutputValidator, hasUnresolvedRefs } from "../tools/output-schema-validator";
 import { CliUsageError } from "./usage-error";
 
 /**
  * Resolve the `--output-schema` value to a schema declaration (JTD or JSON Schema). A trimmed value
- * starting with `{` is inline JSON; anything else is a file path. The schema must be usable and
- * constrain the result: a headless run has no one to repair a schema the yield tool cannot enforce.
+ * starting with `{` is inline JSON; anything else is a file path, relative to `baseDir` (the launch
+ * directory, read before `--cwd` or the startup chdir moves the process). The schema must be usable,
+ * constrain the result, and be enforceable by the yield tool: a headless run has no one to repair a
+ * schema the tool would silently relax.
  */
-export async function resolveOutputSchema(value: string): Promise<unknown> {
+export async function resolveOutputSchema(value: string, baseDir: string): Promise<unknown> {
 	const trimmed = value.trim();
 	let text = trimmed;
 	if (!trimmed.startsWith("{")) {
+		const file = path.resolve(baseDir, trimmed);
 		try {
-			text = await Bun.file(trimmed).text();
+			text = await Bun.file(file).text();
 		} catch (error) {
-			if (isEnoent(error)) throw new CliUsageError(`--output-schema: cannot read ${trimmed}: file not found`);
-			throw new CliUsageError(`--output-schema: cannot read ${trimmed}: ${(error as Error).message}`);
+			if (isEnoent(error)) throw new CliUsageError(`--output-schema: cannot read ${file}: file not found`);
+			throw new CliUsageError(`--output-schema: cannot read ${file}: ${errorMessage(error)}`);
 		}
 	}
 	let schema: unknown;
 	try {
 		schema = JSON.parse(text);
 	} catch (error) {
-		throw new CliUsageError(`--output-schema: invalid JSON: ${(error as Error).message}`);
+		throw new CliUsageError(`--output-schema: invalid JSON: ${errorMessage(error)}`);
 	}
-	const { validator, error } = buildOutputValidator(schema);
+	const { validator, jsonSchema, error } = buildOutputValidator(schema);
 	if (error) throw new CliUsageError(`--output-schema: invalid output schema: ${error}`);
 	if (!validator) throw new CliUsageError("--output-schema: the schema does not constrain the result.");
+	// The yield tool drops a schema it cannot dereference to an unconstrained object; refuse it here instead.
+	if (hasUnresolvedRefs(dereferenceJsonSchema(jsonSchema))) {
+		throw new CliUsageError(
+			"--output-schema: the schema contains a $ref that cannot be resolved, so the yield tool could not enforce it.",
+		);
+	}
 	return schema;
 }

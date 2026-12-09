@@ -1638,7 +1638,7 @@ interface SubagentRunMonitor {
  * ({@link ASYNC_RESULT_MESSAGE_TYPE}): the transcript-ordered signal that a
  * background job outcome landed after whatever the model said before it.
  */
-function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
+export function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
 }
 
