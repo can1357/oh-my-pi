@@ -279,10 +279,17 @@ describe("ComposerPredictionController", () => {
 		const { controller, turns } = harness({ predictionTimeoutMs: 1_000 });
 		controller.request();
 		const signal = turns[0]!.options.signal!;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		signal.addEventListener("abort", () => resolve(), { once: true });
-		await promise;
+		const { promise, resolve } = Promise.withResolvers<"aborted" | "built-in deadline">();
+		signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+		// Real clock on purpose: `AbortSignal.timeout` is a platform timer `vi.useFakeTimers()`
+		// cannot advance. The built-in deadline is 15 s, so an ignored setting must fail by
+		// assertion at ~1.5 s, not burn into bun's 5 s test timeout with no assertion reached.
+		const timer = setTimeout(() => resolve("built-in deadline"), 1_500);
 
+		await Bun.sleep(50);
+		expect(signal.aborted).toBe(false);
+		expect(await promise).toBe("aborted");
+		clearTimeout(timer);
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
