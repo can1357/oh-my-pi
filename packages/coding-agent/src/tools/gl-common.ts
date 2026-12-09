@@ -5,6 +5,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
 import { logger } from "@oh-my-pi/pi-utils";
+import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { GITLAB_HOST_PATTERN, gitlab, gitlabHostFromEnv, isGitlabHostSegment } from "../utils/gitlab";
 import {
 	appendArtifactReference,
@@ -20,6 +21,7 @@ import {
 import type { GlMrApi, GlUserApi } from "./gl-types";
 import { ToolAbortError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+import type { ToolSession } from ".";
 
 export interface GitlabProjectRef {
 	host: string;
@@ -193,6 +195,17 @@ export async function resolveGitlabProject(
 	}
 	await assertGitlabHostTrustedForEnvToken(ref.host, cwd, signal);
 	return ref;
+}
+
+/** Resolve an implicit read target and keep any checkout-based ref lookup in that same checkout. */
+export async function resolveGitlabReadProject(
+	session: Pick<ToolSession, "cwd" | "settings">,
+	explicitRepo: string | undefined,
+	urlProject: string | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ cwd: string; ref: GitlabProjectRef }> {
+	const cwd = explicitRepo || urlProject ? session.cwd : await resolveActiveRepoCwd(session.cwd, session.settings);
+	return { cwd, ref: await resolveGitlabProject(cwd, explicitRepo, urlProject, signal) };
 }
 
 function parseGitlabResourceUrl(

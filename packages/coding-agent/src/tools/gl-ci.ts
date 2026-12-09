@@ -44,6 +44,7 @@ import {
 	requireConsistentUrlProject,
 	resolveGitlabMrIid,
 	resolveGitlabProject,
+	resolveGitlabReadProject,
 	requireSingleMrIdentifier,
 	type GitlabProjectRef,
 } from "./gl-common";
@@ -198,33 +199,35 @@ async function resolveCiProject(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 	withJob: boolean,
-): Promise<GitlabProjectRef> {
+): Promise<{ cwd: string; ref: GitlabProjectRef }> {
 	const jobUrl = withJob ? parseGitlabJobUrl(normalizeOptionalString(params.job)) : undefined;
 	const pipelineUrl = parseGitlabPipelineUrl(normalizeOptionalString(params.pipeline));
 	const mrUrl = parseGitlabMrUrl(requireSingleMrIdentifier(params.mr, MR_SCOPE));
 	const urlProject = requireConsistentUrlProject([jobUrl?.project, pipelineUrl.project, mrUrl.project]);
-	return resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), urlProject, signal);
+	const repo = normalizeOptionalString(params.repo);
+	if (params.op !== "job_retry") return resolveGitlabReadProject(session, repo, urlProject, signal);
+	return { cwd: session.cwd, ref: await resolveGitlabProject(session.cwd, repo, urlProject, signal) };
 }
 
 async function resolveCiJob(
 	session: ToolSession,
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
-): Promise<{ ref: GitlabProjectRef; jobId: number; pipelineId?: number; jobPath: string }> {
-	const ref = await resolveCiProject(session, params, signal, true);
+): Promise<{ cwd: string; ref: GitlabProjectRef; jobId: number; pipelineId?: number; jobPath: string }> {
+	const { cwd, ref } = await resolveCiProject(session, params, signal, true);
 	const jobInput = requireNonEmpty(normalizeOptionalString(params.job), "job");
 	const directId = parseCiId(jobInput, parseGitlabJobUrl(jobInput).jobId, "job", "job ID, URL, or job name");
 	if (directId !== undefined) {
-		return { ref, jobId: directId, jobPath: `projects/${encodeProjectPath(ref.path)}/jobs/${directId}` };
+		return { cwd, ref, jobId: directId, jobPath: `projects/${encodeProjectPath(ref.path)}/jobs/${directId}` };
 	}
 
-	const target = await resolvePipelineTarget(session.cwd, ref, params, signal);
+	const target = await resolvePipelineTarget(cwd, ref, params, signal);
 	if (!target) {
 		throw new ToolError(`Could not find a pipeline in ${ref.full} to look up job '${jobInput}'.`);
 	}
 	const { projectApiId, pipelineId } = target;
 	const jobsPath = `projects/${projectApiId}/pipelines/${pipelineId}/jobs`;
-	const jobs = await glabApiPaginated<GlJobApi>(session.cwd, ref.host, jobsPath, {}, 10, signal);
+	const jobs = await glabApiPaginated<GlJobApi>(cwd, ref.host, jobsPath, {}, 10, signal);
 	const match = jobs
 		.filter(job => job.name === jobInput && job.id !== undefined)
 		.sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
@@ -234,7 +237,7 @@ async function resolveCiJob(
 			`Job '${jobInput}' not found in pipeline #${pipelineId}. Available jobs: ${available.join(", ") || "(none)"}.`,
 		);
 	}
-	return { ref, jobId: match.id, pipelineId, jobPath: `projects/${projectApiId}/jobs/${match.id}` };
+	return { cwd, ref, jobId: match.id, pipelineId, jobPath: `projects/${projectApiId}/jobs/${match.id}` };
 }
 
 export async function executePipelineList(
@@ -244,7 +247,12 @@ export async function executePipelineList(
 ): Promise<AgentToolResult<GlToolDetails>> {
 	const mrStr = requireSingleMrIdentifier(params.mr, MR_SCOPE);
 	const mrUrl = parseGitlabMrUrl(mrStr);
-	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), mrUrl.project, signal);
+	const { cwd, ref } = await resolveGitlabReadProject(
+		session,
+		normalizeOptionalString(params.repo),
+		mrUrl.project,
+		signal,
+	);
 	const project = `projects/${encodeProjectPath(ref.path)}`;
 	const limit = resolveSearchLimit(params.limit);
 
@@ -252,7 +260,7 @@ export async function executePipelineList(
 	let query: Record<string, GlApiQueryValue>;
 	let scopeNote: string | undefined;
 	if (mrStr) {
-		const iid = await resolveGitlabMrIid(session.cwd, ref, mrStr, signal);
+		const iid = await resolveGitlabMrIid(cwd, ref, mrStr, signal);
 		scopeNote = `MR !${iid}`;
 		endpoint = `${project}/merge_requests/${iid}/pipelines`;
 		query = { per_page: limit };
@@ -270,7 +278,7 @@ export async function executePipelineList(
 			updated_before: until ? toGitlabIsoDateBound(until, "end") : undefined,
 		};
 	}
-	const pipelines = await glabApiJson<GlPipelineSummaryApi[]>(session.cwd, ref.host, endpoint, { query }, signal);
+	const pipelines = await glabApiJson<GlPipelineSummaryApi[]>(cwd, ref.host, endpoint, { query }, signal);
 
 	const lines = [`# GitLab Pipelines in ${ref.full}`, ""];
 	pushLine(lines, "Scope", scopeNote);
@@ -362,10 +370,10 @@ export async function executePipelineView(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const ref = await resolveCiProject(session, params, signal, false);
-	const target = await resolvePipelineTarget(session.cwd, ref, params, signal);
+	const { cwd, ref } = await resolveCiProject(session, params, signal, false);
+	const target = await resolvePipelineTarget(cwd, ref, params, signal);
 	if (!target) throw new ToolError(`No pipeline found in ${ref.full} for the requested target.`);
-	const snapshot = await fetchPipeline(session.cwd, ref.host, target, signal);
+	const snapshot = await fetchPipeline(cwd, ref.host, target, signal);
 	const { pipeline } = snapshot;
 	const text = formatPipelineReport(ref.full, snapshot, target.pipelineId, true).join("\n").trim();
 	const details = summaryDetails(ref.full, pipeline, pipeline.id ?? target.pipelineId);
@@ -529,7 +537,7 @@ export async function executePipelineWatch(
 	signal: AbortSignal | undefined,
 	onUpdate: AgentToolUpdateCallback<GlToolDetails> | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const projectRef = await resolveCiProject(session, params, signal, false);
+	const { cwd, ref: projectRef } = await resolveCiProject(session, params, signal, false);
 	const repo = projectRef.full;
 	const paramsRef = normalizeOptionalString(params.ref);
 	const tail = resolveTailLimit(params.tail);
@@ -563,7 +571,7 @@ export async function executePipelineWatch(
 			return undefined;
 		}
 	};
-	const resolveTarget = () => resolvePipelineTarget(session.cwd, projectRef, params, signal);
+	const resolveTarget = () => resolvePipelineTarget(cwd, projectRef, params, signal);
 	let polled = await poll(resolveTarget);
 	while (!polled) polled = await poll(resolveTarget);
 	let target = polled.value;
@@ -585,7 +593,7 @@ export async function executePipelineWatch(
 	}
 
 	const { pipelineId, projectApiId } = target;
-	const fetchSnapshot = () => fetchPipeline(session.cwd, projectRef.host, { pipelineId, projectApiId }, signal);
+	const fetchSnapshot = () => fetchPipeline(cwd, projectRef.host, { pipelineId, projectApiId }, signal);
 	const assess = (snapshot: PipelineSnapshot) => {
 		const failedJobs = snapshot.jobs.filter(isRealFailure);
 		const failedBridges = snapshot.bridges.filter(isRealFailure);
@@ -640,7 +648,7 @@ export async function executePipelineWatch(
 		}
 		const { failedJobs, failedBridges } = state;
 		const failedTraces = await fetchFailedJobTraces(failedJobs, failedBridges, tail, jobId =>
-			fetchTrace(session.cwd, projectRef.host, `projects/${projectApiId}/jobs/${jobId}`, signal),
+			fetchTrace(cwd, projectRef.host, `projects/${projectApiId}/jobs/${jobId}`, signal),
 		);
 		const failedLogs: GlPipelineWatchFailedLogDetails[] = failedTraces.map(({ job, ...entry }) => ({
 			pipelineId,
@@ -681,10 +689,10 @@ export async function executeJobLog(
 		throw new ToolError("tail must be a positive number (>= 1)");
 	}
 	const tail = Math.min(Math.max(1, Math.floor(params.tail ?? JOB_LOG_TAIL_DEFAULT)), JOB_LOG_TAIL_MAX);
-	const { ref, jobPath, ...resolved } = await resolveCiJob(session, params, signal);
+	const { cwd, ref, jobPath, ...resolved } = await resolveCiJob(session, params, signal);
 	const [job, captured] = await Promise.all([
-		glabApiJson<GlJobApi>(session.cwd, ref.host, jobPath, undefined, signal),
-		fetchTrace(session.cwd, ref.host, jobPath, signal),
+		glabApiJson<GlJobApi>(cwd, ref.host, jobPath, undefined, signal),
+		fetchTrace(cwd, ref.host, jobPath, signal),
 	]);
 
 	const normalizedTrace = captured.text.endsWith("\n") ? captured.text.slice(0, -1) : captured.text;
@@ -727,9 +735,9 @@ export async function executeJobRetry(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const { ref, jobId, jobPath, ...resolved } = await resolveCiJob(session, params, signal);
-	const retried = await glabApiJson<GlJobApi>(session.cwd, ref.host, `${jobPath}/retry`, { method: "POST" }, signal);
-	const pipelineId = retried.pipeline?.id ?? resolved.pipelineId;
+	const { cwd, ref, jobId, jobPath, pipelineId: previousPipelineId } = await resolveCiJob(session, params, signal);
+	const retried = await glabApiJson<GlJobApi>(cwd, ref.host, `${jobPath}/retry`, { method: "POST" }, signal);
+	const pipelineId = retried.pipeline?.id ?? previousPipelineId;
 
 	const lines = [`# Retried Job #${jobId}`, ""];
 	pushLine(lines, "New job ID", retried.id);
