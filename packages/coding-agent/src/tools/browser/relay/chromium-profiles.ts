@@ -7,12 +7,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { chromiumExit, chromiumProcesses } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { RelayBrowserId, RelayBrowserPreference } from "../settings";
 
 /** A supported Chromium browser; directories are `/`-separated and relative to each platform's base. */
 interface BrowserDefinition {
+	/** The `browser.relayBrowser` value that selects it. */
+	id: RelayBrowserId;
 	name: string;
 	darwin: string;
+	/** Linux user data directory under `$XDG_CONFIG_HOME`, and the launcher on `PATH` unless {@link linuxCommand} names it. */
 	linux: string;
+	/** Linux launcher on `PATH` when it differs from {@link linux}. */
+	linuxCommand?: string;
 	/**
 	 * Windows install directory under Program Files, or `%LOCALAPPDATA%` for per-user installs; its user data is
 	 * `<win>/User Data` under `%LOCALAPPDATA%`.
@@ -33,8 +39,15 @@ interface BrowserDefinition {
 	keychain: string;
 }
 
-function googleChrome(channel: string, linux: string, bundle: string, winDir = `Chrome${channel}`): BrowserDefinition {
+function googleChrome(
+	id: RelayBrowserId,
+	channel: string,
+	linux: string,
+	bundle: string,
+	winDir = `Chrome${channel}`,
+): BrowserDefinition {
 	return {
+		id,
 		name: `Google Chrome${channel}`,
 		darwin: `Google/Chrome${channel}`,
 		linux,
@@ -48,11 +61,12 @@ function googleChrome(channel: string, linux: string, bundle: string, winDir = `
 }
 
 const BROWSERS: readonly BrowserDefinition[] = [
-	googleChrome("", "google-chrome", ""),
-	googleChrome(" Beta", "google-chrome-beta", ".beta"),
-	googleChrome(" Dev", "google-chrome-unstable", ".dev"),
-	googleChrome(" Canary", "google-chrome-canary", ".canary", "Chrome SxS"),
+	googleChrome("chrome", "", "google-chrome", ""),
+	googleChrome("chrome-beta", " Beta", "google-chrome-beta", ".beta"),
+	googleChrome("chrome-dev", " Dev", "google-chrome-unstable", ".dev"),
+	googleChrome("chrome-canary", " Canary", "google-chrome-canary", ".canary", "Chrome SxS"),
 	{
+		id: "chromium",
 		name: "Chromium",
 		darwin: "Chromium",
 		linux: "chromium",
@@ -64,6 +78,7 @@ const BROWSERS: readonly BrowserDefinition[] = [
 		keychain: "Chromium Safe Storage",
 	},
 	{
+		id: "brave",
 		name: "Brave",
 		darwin: "BraveSoftware/Brave-Browser",
 		linux: "BraveSoftware/Brave-Browser",
@@ -73,6 +88,19 @@ const BROWSERS: readonly BrowserDefinition[] = [
 		app: "Brave Browser.app",
 		bundleId: "com.brave.Browser",
 		keychain: "Brave Safe Storage",
+	},
+	{
+		id: "helium",
+		name: "Helium",
+		darwin: "net.imput.helium",
+		linux: "net.imput.helium",
+		linuxCommand: "helium",
+		win: "imput/Helium",
+		winExe: "chrome.exe",
+		linuxExe: "helium",
+		app: "Helium.app",
+		bundleId: "net.imput.helium",
+		keychain: "Helium Storage Key",
 	},
 ];
 
@@ -231,6 +259,8 @@ function listDir(dir: string): Promise<string[]> {
 
 /** An installed Chromium browser with the paths needed to stop, restart and seed-extract it. */
 export interface ChromiumBrowser {
+	/** The `browser.relayBrowser` value that selects it. */
+	id: RelayBrowserId;
 	name: string;
 	/** Profile root holding `Local State`. */
 	dir: string;
@@ -255,7 +285,7 @@ async function browserExecutable(
 	platform: NodeJS.Platform,
 	userDataDir: string,
 ): Promise<string | undefined> {
-	if (platform === "linux") return Bun.which(browser.linux) ?? undefined;
+	if (platform === "linux") return Bun.which(browser.linuxCommand ?? browser.linux) ?? undefined;
 	let candidates: string[] = [];
 	if (platform === "darwin") {
 		const relative = path.join(browser.app, "Contents", "MacOS", browser.app.replace(/\.app$/, ""));
@@ -283,6 +313,7 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 		const executable = await browserExecutable(definition, platform, dir);
 		if (!executable || !(await Bun.file(path.join(dir, "Local State")).exists())) continue;
 		installed.push({
+			id: definition.id,
 			name: definition.name,
 			dir,
 			executable,
@@ -296,10 +327,23 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 	return installed;
 }
 
-/** Google Chrome when installed, else the first supported browser: the one `omp browser-relay` installs into and restarts. */
-export async function defaultChromiumBrowser(): Promise<ChromiumBrowser | undefined> {
-	const browsers = await installedChromiumBrowsers();
-	return browsers.find(browser => browser.name === "Google Chrome") ?? browsers[0];
+/**
+ * The browser `omp browser-relay` installs into and restarts: the one `preference` names, or for `auto` Google Chrome
+ * when installed, else the first supported browser. Undefined when that browser is not installed; a named browser
+ * never falls back to another.
+ */
+export async function relayChromiumBrowser(
+	preference: RelayBrowserPreference,
+	options: ChromiumLocations = {},
+): Promise<ChromiumBrowser | undefined> {
+	const browsers = await installedChromiumBrowsers(options);
+	if (preference !== "auto") return browsers.find(browser => browser.id === preference);
+	return browsers.find(browser => browser.id === "chrome") ?? browsers[0];
+}
+
+/** Display name of the browser `id` selects, for reporting that it is not installed. */
+export function relayBrowserName(id: RelayBrowserId): string {
+	return BROWSERS.find(definition => definition.id === id)?.name ?? id;
 }
 
 /** The profile Chrome itself used last, falling back to `Default`. */
