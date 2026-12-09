@@ -299,10 +299,18 @@ fn select_unicode_subtable(table: cmap::Table<'_>) -> Option<cmap::Subtable<'_>>
 					cmap::Format::UnicodeVariationSequences(_) | cmap::Format::MixedCoverage
 				)
 		})
-		.min_by_key(|s| match (s.platform_id, s.encoding_id) {
-			(PlatformId::Unicode, 4) | (PlatformId::Windows, 10) => 0u8,
-			(PlatformId::Unicode, 3) | (PlatformId::Windows, 1) => 1u8,
-			_ => 2u8,
+		.min_by_key(|s| {
+			let tier = match (s.platform_id, s.encoding_id) {
+				(PlatformId::Unicode, 4) | (PlatformId::Windows, 10) => 0u8,
+				(PlatformId::Unicode, 3) | (PlatformId::Windows, 1) => 1u8,
+				_ => 2u8,
+			};
+			let format_rank = match s.format {
+				cmap::Format::SegmentedCoverage(_) => 0u8,
+				cmap::Format::SegmentMappingToDeltaValues(_) => 1u8,
+				_ => 2u8,
+			};
+			(tier, format_rank)
 		})
 }
 
@@ -901,6 +909,30 @@ fn render_snapcompact_png_sync(
 		.ok_or_else(|| {
 			Error::from_reason(format!("Unknown snapcompact font ID {}", options.font_id))
 		})?;
+	let params = RenderParams {
+		size,
+		grid: &grid,
+		doc,
+		black_ink,
+		wide_cells: options.wide_cells.unwrap_or(true),
+	};
+	render_png_with_face(&text, &params, font, subtable)
+}
+
+struct RenderParams<'a> {
+	size:       usize,
+	grid:       &'a Grid,
+	doc:        bool,
+	black_ink:  bool,
+	wide_cells: bool,
+}
+
+fn render_png_with_face(
+	text: &str,
+	params: &RenderParams<'_>,
+	font: &Font,
+	subtable: cmap::Subtable<'_>,
+) -> Result<Latin1String> {
 	let mut glyphs = HashMap::new();
 	for ch in text.chars().filter(|&ch| needs_glyph(ch)) {
 		if let Entry::Vacant(entry) = glyphs.entry(ch) {
@@ -910,13 +942,12 @@ fn render_snapcompact_png_sync(
 	}
 
 	// Preserve the short-frame floor for vision processors that reject them.
-	let wide_cells = options.wide_cells.unwrap_or(true);
-	let layout = Layout::new(&text, &grid, doc, wide_cells, black_ink);
-	let content_height = layout.clone().used_rows() * grid.repeat * grid.cell_h;
+	let layout = Layout::new(text, params.grid, params.doc, params.wide_cells, params.black_ink);
+	let content_height = layout.clone().used_rows() * params.grid.repeat * params.grid.cell_h;
 	let height = content_height.max(64);
-	let pixels = render_indexed(layout, size, height, content_height, font, subtable, glyphs);
+	let pixels = render_indexed(layout, params.size, height, content_height, font, subtable, glyphs);
 	Ok(STANDARD
-		.encode(encode_indexed_png(pixels, size, height)?)
+		.encode(encode_indexed_png(pixels, params.size, height)?)
 		.into())
 }
 
@@ -1138,32 +1169,183 @@ mod tests {
 				.expect("BMP fallback over unsupported format 8");
 		assert_eq!(unicode_glyph_index(fmt8_subtable, '·'), Some(43));
 		assert_eq!(unicode_glyph_index(fmt8_subtable, '»'), Some(42));
+
+		// OpenType prefers Format 12 over Format 10 within the full-repertoire
+		// tier even when (0,4) Format 10 appears before (3,10) Format 12.
+		let mut fmt10 = Vec::new();
+		fmt10.extend_from_slice(&10u16.to_be_bytes());
+		fmt10.extend_from_slice(&0u16.to_be_bytes());
+		fmt10.extend_from_slice(&24u32.to_be_bytes()); // length
+		fmt10.extend_from_slice(&0u32.to_be_bytes()); // language
+		fmt10.extend_from_slice(&0x00b7u32.to_be_bytes()); // startCharCode
+		fmt10.extend_from_slice(&2u32.to_be_bytes()); // numChars
+		fmt10.extend_from_slice(&70u16.to_be_bytes());
+		fmt10.extend_from_slice(&71u16.to_be_bytes());
+		let fmt10_vs_12 = build_cmap(&[
+			(0, 4, fmt10),
+			(3, 10, fmt12_subtable(&[(0x00b7, 0x00b7, 83), (0x00bb, 0x00bb, 82)])),
+		]);
+		let chosen = select_unicode_subtable(cmap::Table::parse(&fmt10_vs_12).expect("valid cmap"))
+			.expect("format 12 wins over format 10");
+		assert_eq!(unicode_glyph_index(chosen, '·'), Some(83));
+		assert_eq!(unicode_glyph_index(chosen, '»'), Some(82));
+	}
+
+	/// Build a minimal valid 3-glyph TrueType font (`.notdef`, small dot glyph
+	/// 1, large box glyph 2) with the caller's `cmap` table, independent of host
+	/// fonts.
+	fn build_test_ttf(cmap_table: Vec<u8>) -> Vec<u8> {
+		fn simple_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+			let mut g = Vec::new();
+			g.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+			g.extend_from_slice(&x0.to_be_bytes());
+			g.extend_from_slice(&y0.to_be_bytes());
+			g.extend_from_slice(&x1.to_be_bytes());
+			g.extend_from_slice(&y1.to_be_bytes());
+			g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+			g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+			g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // 4 on-curve 16-bit deltas
+			// Clockwise rectangle: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
+			for dx in [x0, 0, x1 - x0, 0] {
+				g.extend_from_slice(&dx.to_be_bytes());
+			}
+			for dy in [y0, y1 - y0, 0, y0 - y1] {
+				g.extend_from_slice(&dy.to_be_bytes());
+			}
+			while g.len() % 4 != 0 {
+				g.push(0);
+			}
+			g
+		}
+
+		let g0 = simple_rect_glyph(100, 0, 500, 700);
+		let g1 = simple_rect_glyph(250, 300, 350, 400); // small middle dot
+		let g2 = simple_rect_glyph(20, 0, 580, 780); // large box (summation stand-in)
+		let mut glyf = Vec::new();
+		let mut loca = Vec::new();
+		for glyph in [&g0, &g1, &g2] {
+			loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+			glyf.extend_from_slice(glyph);
+		}
+		loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+		let mut head = vec![0u8; 54];
+		head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		head[12..16].copy_from_slice(&0x5f0f_3cf5u32.to_be_bytes()); // magic
+		head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+		head[36..38].copy_from_slice(&20i16.to_be_bytes());
+		head[38..40].copy_from_slice(&0i16.to_be_bytes());
+		head[40..42].copy_from_slice(&580i16.to_be_bytes());
+		head[42..44].copy_from_slice(&780i16.to_be_bytes());
+		// indexToLocFormat at bytes 50..52 = 0 (short loca)
+
+		let mut hhea = vec![0u8; 36];
+		hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+		hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+		hhea[34..36].copy_from_slice(&3u16.to_be_bytes()); // numberOfHMetrics
+
+		let mut maxp = vec![0u8; 32];
+		maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		maxp[4..6].copy_from_slice(&3u16.to_be_bytes()); // numGlyphs
+		maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+		maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+		let mut hmtx = Vec::new();
+		for _ in 0..3 {
+			hmtx.extend_from_slice(&600u16.to_be_bytes());
+			hmtx.extend_from_slice(&0i16.to_be_bytes());
+		}
+
+		// Table tags sorted ASCII order as required by OpenType.
+		let tables: [(&[u8; 4], Vec<u8>); 7] = [
+			(b"cmap", cmap_table),
+			(b"glyf", glyf),
+			(b"head", head),
+			(b"hhea", hhea),
+			(b"hmtx", hmtx),
+			(b"loca", loca),
+			(b"maxp", maxp),
+		];
+		let num_tables = tables.len() as u16;
+		let mut ttf = Vec::new();
+		ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+		ttf.extend_from_slice(&num_tables.to_be_bytes());
+		ttf.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+		ttf.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+		ttf.extend_from_slice(&48u16.to_be_bytes()); // rangeShift
+		let mut offset = 12u32 + u32::from(num_tables) * 16;
+		for (tag, data) in &tables {
+			ttf.extend_from_slice(*tag);
+			ttf.extend_from_slice(&0u32.to_be_bytes()); // checksum
+			ttf.extend_from_slice(&offset.to_be_bytes());
+			ttf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+			offset += ((data.len() as u32) + 3) & !3;
+		}
+		for (_, data) in tables {
+			ttf.extend_from_slice(&data);
+			while ttf.len() % 4 != 0 {
+				ttf.push(0);
+			}
+		}
+		ttf
 	}
 
 	#[test]
 	fn glyph_metrics_rejects_out_of_range_cmap_ids_without_panicking() {
-		let Some(id) = resolve_font("A") else { return };
-		let font = &SYSTEM_FONTS.faces[id as usize]
-			.outlines
-			.get()
-			.and_then(Option::as_ref)
-			.expect("resolved face has outlines")
-			.font;
+		let valid_cmap = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[1]))]);
+		let font = Font::from_bytes(build_test_ttf(valid_cmap), FontSettings::default())
+			.expect("valid synthetic TTF");
 		let oob_gid = font.glyph_count();
-		let buf = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[oob_gid]))]);
-		let subtable = select_unicode_subtable(cmap::Table::parse(&buf).expect("valid cmap"))
+		let oob_cmap = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[oob_gid]))]);
+		let subtable = select_unicode_subtable(cmap::Table::parse(&oob_cmap).expect("valid cmap"))
 			.expect("unicode subtable");
-		assert!(glyph_metrics(font, subtable, 'A').is_none());
+		assert!(glyph_metrics(&font, subtable, 'A').is_none());
 	}
 
 	#[test]
-	fn middle_dot_renders_distinct_from_summation() {
-		// On macOS Menlo, Mac Roman 0xB7 is U+2211 '∑'; fontdue's cmap merge
-		// mapped '·' (U+00B7) to the same glyph ID as '∑', producing identical
-		// PNGs.
-		let Some(id) = resolve_font("·∑") else {
-			return;
+	fn middle_dot_renders_unicode_outline_despite_mac_roman_collision() {
+		// Unicode maps 'M' -> 2, '·' (U+00B7) -> 1 (small dot), '∑' (U+2211) -> 2
+		// (large box). Trailing Mac Roman aliases 0xB7 to glyph 2 (the Menlo
+		// collision).
+		let unicode_only = build_cmap(&[(
+			0,
+			4,
+			fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1), (0x2211, 0x2211, 2)]),
+		)]);
+		let with_mac_roman = build_cmap(&[
+			(0, 4, fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1), (0x2211, 0x2211, 2)])),
+			(1, 0, fmt6_subtable(0x00b7, &[2])),
+		]);
+		let font_clean =
+			Font::from_bytes(build_test_ttf(unicode_only.clone()), FontSettings::default())
+				.expect("valid Unicode-only TTF");
+		let font_menlo =
+			Font::from_bytes(build_test_ttf(with_mac_roman.clone()), FontSettings::default())
+				.expect("valid Mac Roman colliding TTF");
+		// Confirm fontdue's merged cmap actually exhibits the Mac Roman overwrite
+		// on this fixture.
+		assert_eq!(font_menlo.lookup_glyph_index('·'), 2);
+
+		let grid = Grid { cols: 8, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
+		let params = RenderParams {
+			size:       64,
+			grid:       &grid,
+			doc:        false,
+			black_ink:  true,
+			wide_cells: true,
 		};
-		assert_ne!(render("·", options(64, id)), render("∑", options(64, id)));
+		let sub_clean =
+			select_unicode_subtable(cmap::Table::parse(&unicode_only).expect("cmap")).expect("sub");
+		let sub_menlo =
+			select_unicode_subtable(cmap::Table::parse(&with_mac_roman).expect("cmap")).expect("sub");
+		let dot_clean =
+			render_png_with_face("·", &params, &font_clean, sub_clean).expect("render clean dot");
+		let dot_menlo =
+			render_png_with_face("·", &params, &font_menlo, sub_menlo).expect("render menlo dot");
+		let sum_menlo =
+			render_png_with_face("∑", &params, &font_menlo, sub_menlo).expect("render menlo sum");
+		assert_eq!(&*dot_menlo, &*dot_clean);
+		assert_ne!(&*dot_menlo, &*sum_menlo);
 	}
 }
