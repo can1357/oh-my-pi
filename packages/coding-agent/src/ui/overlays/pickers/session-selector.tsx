@@ -490,6 +490,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!searcher || !q || confirmDelete() || rename()) return;
 		cancelSettle();
 		abortSemantic();
+		const sessions = all();
+		if (sessions.length === 0) {
+			batch(() => {
+				semantic.set(new Map());
+				semanticRunning.set(false);
+				errorOpen.set(false);
+				message.set(undefined);
+			});
+			return;
+		}
 		const controller = new AbortController();
 		semanticAbort = controller;
 		const runScope = scope();
@@ -501,7 +511,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		try {
 			const outcome = await searcher({
 				query: q,
-				sessions: all(),
+				sessions,
 				scope: runScope,
 				signal: controller.signal,
 				onProgress: status => {

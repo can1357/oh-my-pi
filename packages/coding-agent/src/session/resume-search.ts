@@ -702,13 +702,14 @@ async function scoreStage1Smol(
 	combined: AbortSignal,
 	deadline: AbortSignal,
 ): Promise<Stage1Result> {
-	const candById = new Map(candidates.map(c => [c.cardId, c]));
+	const cappedCandidates = candidates.slice(0, STAGE1_SMOL_CAP);
+	const candById = new Map(cappedCandidates.map(c => [c.cardId, c]));
 	const rendered = prompt.render(rerankPromptTemplate, {
 		mode: "cards",
 		query,
 		today,
 		maxResults: STAGE2_SURVIVORS_SMOL,
-		candidates: candidates.map(c => ({ id: c.cardId, text: c.cardText })),
+		candidates: cappedCandidates.map(c => ({ id: c.cardId, text: c.cardText })),
 	});
 	try {
 		const reply = await smolRunner(rendered, combined, RERANK_MAX_TOKENS);
@@ -747,6 +748,7 @@ async function scoreStage1Smol(
 				},
 			};
 		}
+		const detail = truncate(sanitizeLine(error instanceof Error ? error.message : String(error)), 180);
 		return {
 			ok: false,
 			result: {
@@ -754,7 +756,7 @@ async function scoreStage1Smol(
 				backend: "unavailable",
 				expandedKeywords,
 				timedOut: false,
-				notice: `Semantic session search failed: ${error instanceof Error ? error.message : String(error)}`,
+				notice: detail ? `Semantic session search failed: ${detail}` : "Semantic session search failed.",
 			},
 		};
 	}
@@ -854,6 +856,7 @@ async function scoreStage1Cards(
 			};
 		}
 		if (!smolRunner) {
+			const detail = firstStage1Error ? truncate(sanitizeLine(firstStage1Error), 180) : "";
 			return {
 				ok: false,
 				result: {
@@ -861,9 +864,7 @@ async function scoreStage1Cards(
 					backend: "unavailable",
 					expandedKeywords,
 					timedOut: false,
-					notice: firstStage1Error
-						? `Semantic session search failed: ${firstStage1Error}`
-						: "Semantic session search failed.",
+					notice: detail ? `Semantic session search failed: ${detail}` : "Semantic session search failed.",
 				},
 			};
 		}
@@ -1062,7 +1063,8 @@ async function verifyStage2Smol(
 		const entries: Array<{ hit: ResumeSearchHit; modifiedMs: number }> = [];
 		for (const survivor of survivors) {
 			const s2 = stage2ById.get(survivor.candidate.cardId);
-			const finalScore = s2 ? CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * s2.score : survivor.cardScore;
+			if (!s2) continue;
+			const finalScore = CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * s2.score;
 			if (finalScore < threshold) continue;
 			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
 			const excerpt =
@@ -1075,7 +1077,7 @@ async function verifyStage2Smol(
 					id: survivor.candidate.session.id,
 					score: finalScore,
 					excerpt,
-					reason: s2?.reason ?? survivor.reason,
+					reason: s2.reason ?? survivor.reason,
 					backend: "smol",
 				},
 				modifiedMs: survivor.candidate.session.modified.getTime(),
