@@ -271,14 +271,15 @@ JSON shaped by your schema. The model must finish with the `yield` tool, and its
 `data` is checked against the schema (JTD or JSON Schema). A schema the `yield`
 tool cannot enforce, such as one with an unresolvable `$ref`, is a usage error.
 A value that starts with `{` is read as inline JSON; any other value is a path
-to a schema file. The flag works
-with `-p`, piped stdin, and `--mode text` or `--mode json`; interactive, `rpc`,
-`rpc-ui`, and `acp` launches are refused with a usage error. `--no-tools` still
-applies: the run keeps the tools named in `--tools` (none without it) plus
-`yield`; `--extension` stays rejected with it. While the `yield` tool is
-required the `todo` tool is not offered, unless prewalk is armed (`--prewalk`,
-`prewalk.enabled`): prewalk claims `todo` for its plan. A relative schema path is read from the
-directory you launched omp in, even with `--cwd`.
+to a schema file. The flag works with `-p`, piped stdin, and `--mode text` or
+`--mode json`; interactive, `rpc`, `rpc-ui`, and `acp` launches are refused with
+a usage error. `--no-tools` still applies: the run keeps the tools named in
+`--tools` (none without it) plus `yield`; `--extension` stays rejected with it.
+While the `yield` tool is required, `todo` is not offered unless prewalk claims
+it: an explicit `--prewalk` or `prewalk.enabled` on a new session, or
+`prewalk.auto` once its first plan nudge fires mid-run. With `--tools` or
+`--no-tools`, `todo` is offered only if you name it. A relative schema path is
+read from the directory you launched omp in, even with `--cwd`.
 
 ```sh
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
@@ -296,17 +297,17 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
   stderr; `strict` mode fails the run. Under `permissive`, the printed JSON can
   therefore still violate the schema.
 - Each prompt of the run (the piped or `@file` message and every positional
-  message) starts fresh: only the last prompt's result is printed. A background
-  job result that arrives after a `yield` replaces it, and the model must yield
-  again.
+  message) starts fresh: only the last prompt's result is printed. The result of a
+  job that holds the run, arriving after a `yield`, replaces it, and the model
+  must yield again; a `cmd &` job's result does not.
 - A model that stops without calling `yield` gets up to three reminders; the
   last one forces the tool where the provider supports it, and a section
   submitted then ends the run. A reminder starts only once the run has ended:
-  with `async.printWake` on (the default) omp waits for jobs that hold the run
-  (ordinary backgrounded calls and subagents; `cmd &`/`nohup` jobs never do) first; with it off, a run still waiting on jobs gets no
-  reminder. A provider error, the
-  `--max-cost` cap, `--max-time`, or a signal ends the run without further
-  reminders.
+  with `async.printWake` on (the default) omp first waits for jobs that hold the
+  run (ordinary backgrounded calls and subagents; `cmd &`/`nohup` jobs never
+  do); with it off, a run still waiting on jobs gets no reminder. A provider
+  error, the `--max-cost` cap, `--max-time`, or a signal ends the run without
+  further reminders.
 - The schema and the `--output-schema-mode` are also the defaults of the
   `task` subagents the run starts.
 
