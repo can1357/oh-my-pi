@@ -5,6 +5,7 @@ import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -33,8 +34,10 @@ import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
 import { initTheme } from "../src/ui/theme/service";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./helpers/mode-terminal";
+import { joinWelcomed, runDeferred, startHost } from "./helpers/tcodingagen21";
 
 const PLAN = "local://PLAN.md";
 const SONNET = "anthropic/claude-sonnet-4-5";
@@ -373,6 +376,115 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[0]?.[0]).toContain("First plan");
 		expect(review.mock.calls[1]?.[0]).toContain("Second plan");
 		expect(review.mock.calls[1]?.[0]).not.toContain("First plan");
+	});
+
+	describe("collab plan review", () => {
+		beforeEach(() => {
+			installInMemoryRelay();
+			const publish = registry.publishCollabHost;
+			vi.spyOn(registry, "publishCollabHost").mockImplementation((source, options) =>
+				publish(source, { ...options, dir: tempDir.path() }),
+			);
+		});
+
+		afterEach(async () => {
+			await runDeferred();
+			uninstallInMemoryRelay();
+		});
+
+		it("offers the plan only to writers and executes their enabled pick once", async () => {
+			const plan = "# Retire a worker\n\nDrain it before shutdown.";
+			await planReady(plan);
+			contextUsage(9600, 10_000);
+			const clear = stubClear();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(true);
+			const reader = await joinWelcomed(host.viewLink);
+			reader.barrier();
+			await reader.expect("error"); // No pending review in the reader's welcome.
+			const writer = await joinWelcomed(host.link);
+			const { request } = await writer.expect("ui-request");
+			if (request.kind !== "select") throw new Error("expected plan choices");
+			expect(request.approval).toBe(true);
+			expect(request.title).toContain("Drain it before shutdown.");
+			const labels = request.options.map(option => (typeof option === "string" ? option : option.label));
+			expect(labels).toContain("Approve and execute");
+			expect(labels).not.toContain("Approve and keep context");
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Approve and execute" });
+			await settled;
+			pressKey(mode.shell, "enter");
+			expect(clear).toHaveBeenCalledTimes(1);
+			expect(prompt.mock.calls.filter(isPlanApprovedCall)).toHaveLength(1);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(host.inputRequired).toBe(false);
+		});
+
+		it("withdraws a locally dismissed review and ignores its late guest approval", async () => {
+			await planReady();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(true);
+			const { request } = await writer.expect("ui-request");
+			pressKey(mode.shell, "escape");
+			await settled;
+			expect((await writer.expect("ui-request-end")).reqId).toBe(request.reqId);
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Approve and execute" });
+			await writer.expect("ui-request-end");
+			expect(mode.planModeEnabled).toBe(true);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(host.inputRequired).toBe(false);
+		});
+
+		it("replaces a review after an edit and rejects approvals of the earlier text", async () => {
+			await planReady("# First revision\n\nDo the thing.");
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const review = catchReview();
+			const { settled } = await openReview();
+			const first = (await writer.expect("ui-request")).request;
+			pressKey(mode.shell, "down");
+			review.current!.setPlanContent("# Second revision\n\nDo not do the thing.");
+			expect((await writer.expect("ui-request-end")).reqId).toBe(first.reqId);
+			const second = (await writer.expect("ui-request")).request;
+			expect(second.title).toContain("Second revision");
+			expect(second.reqId).not.toBe(first.reqId);
+			writer.send({ t: "ui-response", reqId: first.reqId, value: "Approve and execute" });
+			expect((await writer.expect("ui-request-end")).reqId).toBe(first.reqId);
+			expect(host.inputRequired).toBe(true);
+			writer.send({ t: "ui-response", reqId: second.reqId });
+			await settled;
+			expect(mode.planModeEnabled).toBe(true);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.shell.overlays.open()).toBe(false);
+		});
+
+		it("saves from a writer without resolving the plan or opening a local path picker", async () => {
+			const plan = "# Rollout\n\nUse two stages.";
+			await planReady(plan);
+			const saved = Promise.withResolvers<void>();
+			vi.spyOn(mode, "showStatus").mockImplementation(message => {
+				if (message.startsWith("Saved plan to")) saved.resolve();
+			});
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			const { request } = await writer.expect("ui-request");
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Save" });
+			const next = (await writer.until("ui-request")).request;
+			const file = Bun.file(path.join(tempDir.path(), planSaveFileName("Plan")));
+			await saved.promise;
+			expect(await file.text()).toBe(plan);
+			expect(host.inputRequired).toBe(true);
+			writer.send({ t: "ui-response", reqId: next.reqId });
+			await settled;
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.planModeEnabled).toBe(true);
+		});
 	});
 
 	it("keeps the review open when a remote answer is stale, disabled, incomplete, or names no selectable tier", async () => {
