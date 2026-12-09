@@ -1166,6 +1166,14 @@ export function getTranscriptIndexDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "transcripts.db", "data");
 }
 
+/**
+ * Get the CPU sampling directory (~/.omp/agent/perf; XDG default: $XDG_STATE_HOME/omp/perf): the
+ * per-process sampling WALs `dev.perfSampling` writes and the `perf.db` the daemon drains them into.
+ */
+export function getPerfDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "perf", "state");
+}
+
 /** Get the path to models.db (model cache database). */
 export function getModelDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "models.db", "data");

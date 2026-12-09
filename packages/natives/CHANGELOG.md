@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces the `file` field. It identifies the stream as the job’s own output (`output`), a pipeline (`pipe`), or a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can now track and cancel background jobs individually, read their output by absolute line number, and subscribe to output and exit events without keeping the host process alive.
+- The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
+
+### Changed
+
+- The first Gemma 4 token count (`Encoding.Gemma4`) in each process now takes about half as long and increases peak memory usage by less than half as much ([#22322](https://github.com/can1357/oh-my-pi/pull/22322) by [@yaacovcorcos](https://github.com/yaacovcorcos)).
+
+### Fixed
+
+- `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
+- The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

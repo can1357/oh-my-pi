@@ -1,22 +1,18 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
-import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
 import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
-import { SpotlightClient } from "./client";
+import { createSpotlightClient, spotlightAllowed } from "./access";
+import type { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
-	cfgSpotlightModel,
 	cfgSpotlightThinking,
-	cfgSpotlightTimeoutMs,
-	cfgSpotlightUrl,
 } from "./settings";
 import { newShapeState, type ShapeState } from "./shape";
 import { ArtifactShapeSink, readArtifactText } from "./sink";
@@ -210,7 +206,7 @@ export function startSpotlightExperiment(
 	getSessionProvider?: () => string | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = spotlightClient(settings, getSessionProvider);
+	const client = createSpotlightClient(settings, { sessionProvider: getSessionProvider });
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
 		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
@@ -226,22 +222,10 @@ export function startSpotlightExperiment(
  * undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!cfgSpotlightExperimentEnabled.get(settings) || cfgNoSpotlight.get(settings) || cfgOffline.get(settings)) {
+	if (!cfgSpotlightExperimentEnabled.get(settings) || !spotlightAllowed(settings)) {
 		return undefined;
 	}
-	return { client: spotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
-}
-
-function spotlightClient(settings: Settings, getSessionProvider?: () => string | undefined): SpotlightClient {
-	const url = cfgSpotlightUrl.get(settings);
-	return new SpotlightClient({
-		url,
-		model: cfgSpotlightModel.get(settings),
-		timeoutMs: cfgSpotlightTimeoutMs.get(settings),
-		allowRequest: () =>
-			(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-			(url === DEFAULT_SPOTLIGHT_URL && getSessionProvider?.() === "stencil"),
-	});
+	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

@@ -11,12 +11,14 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import { formatChangesOmitted } from "../../../tools/details/bash";
 import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, shortenPath } from "../../../utils/render-utils";
@@ -26,8 +28,7 @@ import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage,
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
-import { bracketed, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
+import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Status lines a collapsed cell shows. */
@@ -284,9 +285,9 @@ function cellOutputRows(
 			}
 			const view = part.view;
 			if (view.kind === "json") {
-				const tree = jsonTreeRows(theme, view.value, expanded ? EXPANDED_TREE : COLLAPSED_TREE);
+				const tree = jsonRows(theme, view.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
 				lines.push(...tree.rows);
-				if (tree.truncated) lines.push(theme.fg("dim", "…"));
+				if (tree.cut) lines.push(theme.fg("dim", "…"));
 			} else if (view.kind === "markdown") lines.push(...renderMarkdown(view.text, inner, { theme }));
 		}
 	} else for (const line of output.split("\n")) lines.push(style(line));
@@ -402,11 +403,12 @@ function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 		.map(link => truncate(cx.theme.fg("toolOutput", link.text), cx.width));
 }
 
-/** Call-level notes: timeout, notice, background job, truncation warning. */
+/** Call-level notes: timeout, notice, files changed without a card, background job, truncation warning. */
 function callNotes(theme: Theme, term: EvalTerm): string[] {
 	const notes: string[] = [];
 	if (typeof term.timeout === "number") notes.push(theme.fg("dim", bracketed(theme, `Timeout: ${term.timeout}s`)));
 	if (term.notice) notes.push(theme.fg("dim", bracketed(theme, term.notice)));
+	if (term.changesOmitted) notes.push(theme.fg("dim", formatChangesOmitted(term.changesOmitted)));
 	if (term.jobId) notes.push(theme.fg("dim", bracketed(theme, `Backgrounded: ${term.jobId}`)));
 	const meta = term.meta;
 	if (meta?.truncation || meta?.artifactError) {

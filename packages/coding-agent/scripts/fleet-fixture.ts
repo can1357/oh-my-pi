@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { createSurface, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
-import type { TspFrame, TspTapeCommand } from "@oh-my-pi/pi-wire";
+import type { TspFrame, TspTapeCommand, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import type { AsyncJob } from "../src/async/job-manager";
 import { fleetMarks } from "../src/modes/fleet-threads";
@@ -23,9 +23,18 @@ import { TrayFeed, type TrayHost, type TrayInput, trayAgentDetail } from "../src
 import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
-import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
-import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
+import {
+	isActive,
+	JobLines,
+	JobLinesModel,
+	jobLines,
+	StatusHud,
+	StatusHudModel,
+	Tape,
+	Tray,
+	TrayModel,
+} from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
@@ -259,7 +268,6 @@ interface Job {
 	readonly start: number;
 	readonly end?: { readonly at: number; readonly error: string };
 	readonly output: string;
-	readonly widget?: JobWidgetView;
 }
 
 const JOBS: readonly Job[] = [
@@ -277,13 +285,6 @@ const JOBS: readonly Job[] = [
 		command: "cargo bench -p stencil-verb --bench verb",
 		start: 7.7,
 		output: "pass 2: 1,092 req/s · p99 191 ms\npass 3: 1,104 req/s · p99 187 ms",
-		widget: {
-			title: "verb-bench",
-			headline: { text: "1.10k req/s" },
-			blocks: [{ kind: "stat", items: [{ label: "p99", text: "187 ms" }] }],
-			state: "live",
-			updatedAt: NOW,
-		},
 	},
 	{
 		id: "bg_7",
@@ -396,6 +397,7 @@ function jobAt(job: Job, now: number): AsyncJob {
 	const ended = job.end && at(job.end.at) <= now ? job.end : undefined;
 	return {
 		id: job.id,
+		generation: 1,
 		type: "bash",
 		status: ended ? "failed" : "running",
 		startTime: at(job.start),
@@ -414,6 +416,7 @@ function agentJobAt(agent: Agent, now: number): AsyncJob {
 	const ended = agent.end && at(agent.end.at) <= now ? agent.end : undefined;
 	return {
 		id: agent.id,
+		generation: 1,
 		type: "task",
 		status: ended ? ended.status : "running",
 		startTime: at(agent.start),
@@ -440,7 +443,6 @@ function inputAt(now: number): TrayInput {
 		},
 		jobs,
 		consumed: () => false,
-		widget: job => JOBS.find(candidate => candidate.id === job.id)?.widget,
 		showAgents: true,
 		canOpen: () => true,
 		reviving: () => false,
@@ -490,15 +492,11 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
  * threads of the agents in `open` (their closer-look tail and their output).
  */
 function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
-	const known = new Map(
-		model.items
-			.peek()
-			.filter(item => item.item !== "done")
-			.map(item => [
-				item.ref,
-				{ kind: item.item === "job" ? ("job" as const) : ("agent" as const), status: item.status },
-			]),
-	);
+	const known = new Map<string, { kind: "agent" | "job"; status: TspTrayStatus }>();
+	for (const item of model.items.peek()) {
+		if (item.item === "agent") known.set(item.ref, { kind: "agent", status: item.status });
+	}
+	for (const job of model.jobs.peek()) known.set(job.ref, { kind: "job", status: job.status });
 	return {
 		status: id => known.get(id)?.status,
 		marks: (text, taken) => fleetMarks(text, known, taken),
@@ -576,6 +574,33 @@ function assistant(model: TrayModel, text: string): JSXNode {
 	});
 }
 
+/**
+ * The activity line while main waits on its jobs, and under it the job lines: the scenario's
+ * running jobs and one more, so two lines show and the third is counted. `idle` ends the turn: the
+ * working row leaves and the lines stand alone.
+ */
+function waitingDock(): { readonly dock: () => JSXNode; readonly idle: () => void } {
+	const status = new StatusHudModel();
+	status.row.set({
+		kind: "working",
+		spec: { label: "Wait for the build and the lint", startedAt: NOW - 38_000, interruptKey: "escape" },
+	});
+	const running = JOBS.filter(job => !job.end).map(job => jobAt(job, NOW));
+	const lint: AsyncJob = {
+		...jobAt({ id: "bg_9", label: "Lint the stylesheets", command: "just lint", start: 9.6, output: "" }, NOW),
+		queued: true,
+	};
+	const jobs = new JobLinesModel(() => (status.current()?.kind === "working" ? "working" : "none"));
+	jobs.lines.set(jobLines([...running, lint], () => undefined));
+	return {
+		dock: () => [
+			jsx(StatusHud, { key: "status", model: status, now: () => NOW }),
+			jsx(JobLines, { key: "jobs", model: jobs, now: () => NOW }),
+		],
+		idle: () => status.row.set(undefined),
+	};
+}
+
 /** One logged message, as Tern's fixtures record them. */
 interface Line {
 	readonly t: number;
@@ -640,9 +665,21 @@ async function record(fixture: Fixture, steps: readonly (() => void)[] = []): Pr
 	return lines;
 }
 
-/** The theme message omp's sessions open with (Tern colors the document by it). */
-function themeLine(): Line | undefined {
-	const source = "/work/stencil/crates/tern/goldens/fixtures/omp-tray.jsonl";
+/** `lines` and one more frame: the keyboard in the tray (⌘.), its first card ringed. */
+function focusTray(lines: readonly Line[]): Line[] {
+	const last = lines.findLast(line => line.verb === "f")?.body as TspFrame | undefined;
+	if (!last) throw new Error("no frame to focus the tray after");
+	const s = last.s + 1;
+	return [
+		...lines,
+		{ t: NOW, dir: "out", verb: "f", body: { sf: last.sf, s, ops: [["set", "dock/0", { focus: 1 }]] } },
+		{ t: NOW, dir: "in", verb: "e", params: {}, body: { ev: "ack", sf: last.sf, s } },
+	];
+}
+
+/** The theme message omp's sessions open with (Tern colors the document by it), from `omp-tray.jsonl` in `dir`. */
+function themeLine(dir: string): Line | undefined {
+	const source = path.join(dir, "omp-tray.jsonl");
 	if (!fs.existsSync(source)) return undefined;
 	for (const raw of fs.readFileSync(source, "utf8").split("\n")) {
 		if (!raw.trim()) continue;
@@ -653,7 +690,7 @@ function themeLine(): Line | undefined {
 }
 
 function write(dir: string, name: string, lines: readonly Line[]): string {
-	const theme = themeLine();
+	const theme = themeLine(dir);
 	const out = theme
 		? [lines[0]!, { ...theme, body: { ...(theme.body as object), sf: "s:1" } }, ...lines.slice(1)]
 		: lines;
@@ -666,11 +703,15 @@ async function main(): Promise<void> {
 	const dir = process.argv[2] ?? "/tmp/fleet/fixtures";
 	fs.mkdirSync(dir, { recursive: true });
 	const written: string[] = [];
-	written.push(write(dir, "fleet-glance", await record(scenario())));
+	written.push(write(dir, "fleet-glance", focusTray(await record(scenario()))));
 	const tape = scenario();
 	written.push(write(dir, "fleet-tape", await record(tape, [() => tape.feed.act("fleet.tape", "on")])));
 	written.push(
-		write(dir, "fleet-thread", await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"]))))),
+		write(
+			dir,
+			"fleet-thread-omp",
+			await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"])))),
+		),
 	);
 	written.push(write(dir, "fleet-mention", await record(scenario(model => assistant(model, MENTION)))));
 	written.push(
@@ -764,6 +805,8 @@ async function main(): Promise<void> {
 			),
 		),
 	);
+	const waiting = waitingDock();
+	written.push(write(dir, "fleet-jobs", await record(scenario(undefined, waiting.dock), [waiting.idle])));
 	for (const file of written) console.log(file);
 }
 

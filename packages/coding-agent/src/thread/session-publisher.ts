@@ -20,6 +20,10 @@
  *   published one, `replace` when the list was rebuilt: compaction, branch
  *   switch, `replaceMessages`);
  * - every run-state transition, unconditionally (registry status sync);
+ * - every provider request's facts, unconditionally: its begin and milestones
+ *   at once, its counters once a second while live, so main's debug tools
+ *   (`/debug request`, report bundles, `omp debug`) see every agent's request
+ *   without focusing it;
  * - while main watches it (`watch(true)`): the full event stream, plus the
  *   view state and the entry list (a full `view` snapshot when the watch
  *   starts, then `entries` deltas and `viewPatch` diffs in the same flush as
@@ -62,6 +66,8 @@ import {
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
+import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
+import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, type RpcServe } from "./rpc";
@@ -81,6 +87,9 @@ import {
 	toWireData,
 	type WireStreamUpdate,
 } from "./session-mirror";
+
+/** Cadence of the mirrored request's counters; milestones push immediately. */
+const REQUEST_TICK_MS = 1_000;
 
 /** Full state of a local session, as published to main (see {@link PublishedSessionState}). */
 export function captureSessionState(session: AgentSession): PublishedSessionState {
@@ -209,6 +218,11 @@ export class SessionPublisher {
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
+	readonly #unsubscribeRequests: () => void;
+	/** The request whose facts main mirrors; undefined when no request is live. */
+	#requestTrace: RequestTrace | undefined;
+	#requestUnsubscribe: (() => void) | undefined;
+	#requestTimer: Timer | undefined;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -242,6 +256,7 @@ export class SessionPublisher {
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
 		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
+		this.#unsubscribeRequests = session.requests.subscribe(trace => this.#onRequestBegin(trace));
 		session.addDisposer(() => this.close());
 	}
 
@@ -281,6 +296,72 @@ export class SessionPublisher {
 		this.#streamBase = undefined;
 	}
 
+	/**
+	 * Forward a capture of the session's raw SSE records to `sink` until the
+	 * returned callable stops it. Records are batched per microtask, so a burst
+	 * of provider frames costs one message.
+	 */
+	watchRawSse(sink: (delta: RawSseDebugDelta) => void): () => void {
+		const buffer = this.session.rawSseDebugBuffer;
+		let sent = 0;
+		let scheduled = false;
+		const flush = (): void => {
+			scheduled = false;
+			const delta = buffer.since(sent);
+			const last = delta.records.at(-1);
+			if (last) sent = last.sequence;
+			sink(delta);
+		};
+		const unsubscribe = buffer.subscribe(() => {
+			if (scheduled) return;
+			scheduled = true;
+			queueMicrotask(flush);
+		});
+		flush();
+		return () => unsubscribe();
+	}
+
+	/** The session's captured raw SSE stream as text (report bundles). */
+	rawSseText(): string {
+		return this.session.rawSseDebugBuffer.toRawText();
+	}
+
+	/** Mirror the begun request's facts to main until it ends. */
+	#onRequestBegin(trace: RequestTrace): void {
+		this.#stopFollowingRequest();
+		this.#requestTrace = trace;
+		if (trace.endedAt === undefined) {
+			this.#requestUnsubscribe = trace.subscribe(() => this.#publishRequest(trace));
+			this.#requestTimer = setInterval(() => this.#publishRequest(trace), REQUEST_TICK_MS);
+			this.#requestTimer.unref?.();
+		}
+		this.#publishRequest(trace);
+	}
+
+	#publishRequest(trace: RequestTrace): void {
+		if (this.#closed) return;
+		const state: RequestTraceState = trace.capture();
+		try {
+			this.#bridge.remote.notify("request", this.#key, state);
+		} catch (error) {
+			logger.warn("SessionPublisher failed to forward a request trace", {
+				key: this.#key,
+				error: String(error),
+			});
+		}
+		if (state.endedAt !== undefined && this.#requestTrace === trace) this.#stopFollowingRequest();
+	}
+
+	#stopFollowingRequest(): void {
+		this.#requestUnsubscribe?.();
+		this.#requestUnsubscribe = undefined;
+		if (this.#requestTimer !== undefined) {
+			clearInterval(this.#requestTimer);
+			this.#requestTimer = undefined;
+		}
+		this.#requestTrace = undefined;
+	}
+
 	/** Post `closed` and stop observing the session. Idempotent. */
 	close(): void {
 		if (this.#closed) return;
@@ -291,6 +372,8 @@ export class SessionPublisher {
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
 		this.#unsubscribeSpeculationState();
+		this.#stopFollowingRequest();
+		this.#unsubscribeRequests();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -525,6 +608,7 @@ export class SessionPublisher {
 			pendingToolResults: toWireData([...session.agent.getPendingToolResults()]),
 			runToolCallIds: [...session.runToolCallIds],
 			systemPrompt: previous && reuse("systemPrompt") ? previous.systemPrompt : [...sources.systemPrompt],
+			activeRepoRoot: session.activeRepoRoot,
 			skills: previous && reuse("skills") ? previous.skills : toWireData([...session.skills]),
 			rules: previous && reuse("rules") ? previous.rules : sources.rules && toWireData(sources.rules),
 			// Mid-run its transcript fallback rebuilds the display context on every flush; main reads it only idle.
@@ -658,6 +742,11 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
+	restartRequest: publisher => {
+		publisher.session.requests.live?.restart();
+	},
+	watchRawSse: (publisher, sink) => publisher.watchRawSse(sink),
+	rawSseText: publisher => publisher.rawSseText(),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

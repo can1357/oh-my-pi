@@ -1,4 +1,11 @@
-/** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
+/**
+ * Handoff document compaction driver (`handoff`).
+ *
+ * Reads the active model's cached conversation prefix (`requiresWarmPrefix: true`)
+ * via a cache-friendly oneshot LLM call so idle compaction fires on the idle
+ * timer before prompt-cache expiry. Committing the resulting document as a
+ * compaction entry is owned by `SessionMaintenance`.
+ */
 
 import * as path from "node:path";
 import {
@@ -15,14 +22,13 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
-import type { ModelRegistry } from "../config/model-registry";
-import type { Settings } from "../config/settings";
-import { obfuscateProviderContext } from "../secrets/message-transform";
-import type { SecretObfuscator } from "../secrets/obfuscator";
-import { journalCompletion } from "./model-usage-journal";
-import type { SessionManager } from "./session-manager";
-
-import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "./context-settings";
+import type { ModelRegistry } from "../../config/model-registry";
+import type { Settings } from "../../config/settings";
+import { obfuscateProviderContext } from "../../secrets/message-transform";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
+import { journalCompletion } from "../model-usage-journal";
+import type { SessionManager } from "../session-manager";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -75,6 +81,7 @@ export class SessionHandoff {
 	constructor(host: SessionHandoffHost) {
 		this.#host = host;
 	}
+
 	/**
 	 * Generate a handoff document with a oneshot LLM call.
 	 *
@@ -91,25 +98,11 @@ export class SessionHandoff {
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
-		// Every request step observes the deadline; cancellation checks keep reading
-		// `cancelSignal` so only the caller's abort reports as a cancel.
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
-			// Build the handoff request through the SAME pipeline a live turn uses
-			// (`runEphemeralTurn` / `/btw` share it) so the oneshot reads the
-			// provider prompt cache the main turn populated instead of cold-missing
-			// the whole prefix: identical system prompt, normalized tools, and
-			// transform-/obfuscation-matched message history via
-			// `convertMessagesToLlm` + `buildSideRequestContext`, plus the live turn's
-			// effective provider cache key with a unique side `sessionId` so
-			// OpenAI/Codex append-only state never mixes with the live turn.
 			const cacheSessionId = this.#host.sessionId();
-			// The loop sends an explicit or model-gated Task key, falling back to
-			// the provider session id; providers route on `promptCacheKey ?? sessionId`.
-			// Both can diverge from this.#host.sessionId() (tan/subagent/shared sessions), so
-			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
 			const handoffSnapshot: AgentMessage[] = [
@@ -121,7 +114,6 @@ export class SessionHandoff {
 					timestamp: Date.now(),
 				},
 			];
-			// Every handoff document is committed as a compaction entry.
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -129,9 +121,6 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
 			const handoffContext = await this.#host.agent.buildSideRequestContext(
 				handoffLlmMessages,
 				this.#host.baseSystemPrompt(),
@@ -159,22 +148,16 @@ export class SessionHandoff {
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 						const message = await stream.result();
-						// One call per provider attempt, so a retried or failed one is billed too.
 						journal?.(message);
 						onAttempt?.(message);
 						return message;
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
 					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
 
 			throwIfHandoffAborted(cancelSignal);
-			// An aborted stream returns its partial text; never validate or commit it.
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			const failure = !handoffText?.trim()
 				? "no content"
@@ -186,8 +169,6 @@ export class SessionHandoff {
 					providerSessionId: cacheSessionId,
 					autoTriggered: autoTriggered ?? false,
 				});
-				// Auto-handoff is best-effort: maintenance can try the next method
-				// without committing a document that replaces the user's goal.
 				if (autoTriggered) {
 					return undefined;
 				}

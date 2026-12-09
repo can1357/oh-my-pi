@@ -1062,6 +1062,30 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(enabled.getActiveToolNames()).not.toContain("tts");
 	});
 
+	it("adds todo for a prewalk's plan nudge while todo.enabled is off, and /new drops it", async () => {
+		grantAuth("openai");
+		const session = await open({ settings: Settings.isolated({ "todo.enabled": false }) });
+		expect(session.getAllToolNames()).not.toContain("todo");
+		const mock = createMockModel({
+			responses: [{ content: ["looked around"] }, { content: ["planned"] }, { content: ["continuing"] }],
+		});
+		const requestTools: string[][] = [];
+		session.agent.streamFn = (model, context, options) => {
+			requestTools.push((context.tools ?? []).map(tool => tool.name));
+			return mock.stream(model, context, options);
+		};
+		expect(session.armPrewalk(getBundledModel("openai", "gpt-5"))).toBe(true);
+
+		await session.prompt("trace the sync engine, then fix the stale cursor");
+
+		// The task's own request goes out as configured; the plan nudge's request offers the todo list it asks for.
+		expect(requestTools).toHaveLength(3);
+		expect(requestTools[0]).not.toContain("todo");
+		expect(requestTools[1]).toContain("todo");
+		expect(await session.newSession()).toBe(true);
+		expect(session.getAllToolNames()).not.toContain("todo");
+	});
+
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {
 		const configuredSettings = () =>
 			Settings.isolated({

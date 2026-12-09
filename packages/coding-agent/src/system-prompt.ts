@@ -47,8 +47,6 @@ import { expandTilde } from "./tools/path-utils";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 import { combine } from "./config/registry";
-import { cfgBashAutoBackgroundEnabled } from "./exec/settings";
-import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgTtsrBuiltinRules, cfgTtsrDisabledRules, cfgTtsrEnabled } from "./export/ttsr-settings";
 import {
 	cfgTuiAutoGraph,
@@ -69,7 +67,6 @@ import {
 import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import {
-	cfgAsyncEnabled,
 	cfgOutEnabled,
 	cfgToolsIntentTracing,
 	cfgToolsCommandDocs,
@@ -102,9 +99,6 @@ export const cfgSystemPromptInputs = combine({
 	reactions: cfgTuiReactions,
 	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
 	// the prompt builder (eager/batch delegation).
-	asyncEnabled: cfgAsyncEnabled,
-	bashAutoBackground: cfgBashAutoBackgroundEnabled,
-	evalAutoBackground: cfgEvalAutoBackgroundEnabled,
 	// Browser endpoint changes can enable pre-call platform safety guidance.
 	browserCdpUrl: cfgBrowserCdpUrl,
 	browserRelayUrl: cfgBrowserRelayUrl,

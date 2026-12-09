@@ -37,6 +37,8 @@ interface AsyncQuiescenceHarness {
 }
 
 interface AsyncSessionOptions {
+	/** Observable work may remain after the session's wake barrier closes. */
+	observeOnly?: boolean;
 	abort?: () => Promise<void>;
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
@@ -60,7 +62,7 @@ function createAsyncSession(
 	const prompts: string[] = [];
 	let abortCount = 0;
 	let runEndWaitCount = 0;
-	let pendingAsync = true;
+	let pendingAsync = options.observeOnly !== true;
 	let runningJobs: Array<{ id: string; label?: string }> = options.childAgent
 		? []
 		: [{ id: "job-1", label: "background build" }];
@@ -269,6 +271,34 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(formatTaskResultSummary(result, { totalDurationMs: 0 })).toMatch(
 			/<handed-off-jobs>[\s\S]*job-1[\s\S]*<\/handed-off-jobs>/,
 		);
+	});
+
+	it("transfers the only observe-only job even after the session run ended", async () => {
+		const harness = createAsyncSession(({ harness: h }) => h.emitTerminalYield({ report: "started" }), {
+			observeOnly: true,
+		});
+		const result = await runChild(harness, "passive-handoff", { parentAgentId: "Main" });
+		expect(result.exitCode).toBe(0);
+		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
+		expect(harness.runEndWaits()).toBe(0);
+	});
+
+	it("denies a block-mode yield with a nonholding job until the worker cancels it", async () => {
+		const harness = createAsyncSession(
+			({ harness: h, promptIndex }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "started" });
+				else h.cancelJob();
+			},
+			{ observeOnly: true },
+		);
+		const result = await runChild(harness, "passive-block", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.prompts[1]).toContain("job-1");
+		expect(result.exitCode).toBe(0);
+		expect(result.handedOffJobs).toBeUndefined();
 	});
 
 	it("hands jobs off when a message-result run ends its turn", async () => {

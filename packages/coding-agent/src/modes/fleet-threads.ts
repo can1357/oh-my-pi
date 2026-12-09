@@ -5,10 +5,10 @@
  *   `fleet.open` when its item has no chat to open) unfolds an agent at the row of the task
  *   card that spawned it (`open`, `reveal` and the thread children), or a background job's own
  *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
- *   back to its peek.
- * - **States.** What the tray knows of every agent and job it showed, remembered once its card
- *   goes: prose mentions become chips ({@link FleetThreads.marks}), the
- *   composer's address shows the addressee's state.
+ *   back to an agent's peek or a job's sheet.
+ * - **States.** What the tray feed knows of every agent it showed and every background job it
+ *   followed, remembered once the feed lets go of it: prose mentions become chips
+ *   ({@link FleetThreads.marks}), the composer's address shows the addressee's state.
  * - **Receipts.** A background job of the main agent (a background subagent's, or a command's)
  *   that settles leaves an `omp.fleet.receipt` row, drawn at once and recorded in the session
  *   as a display-only message (never in the model's context).
@@ -22,7 +22,7 @@ import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
-import { isActive, type TrayAgentItem, type TrayItem, trayDoingText } from "../ui/dock/tray";
+import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
 import {
 	type AgentThread,
@@ -57,6 +57,8 @@ export interface FleetRow {
 export interface FleetThreadsHost {
 	/** The tray's cards (reactive). */
 	readonly items: Accessor<readonly TrayItem[]>;
+	/** The session's background jobs the tray feed follows (reactive): they have no card. */
+	readonly fleetJobs: Accessor<readonly TrayJob[]>;
 	/** The subagents' observer sessions. */
 	readonly observers: {
 		getSession(id: string): ObservableSession | undefined;
@@ -195,7 +197,7 @@ export class FleetThreads implements FleetView {
 	readonly #tick = signal(0);
 	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
 	readonly #jobsTick = signal(0);
-	/** Every item the tray showed, as last seen. */
+	/** Every agent the tray showed and every job its feed followed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	/**
 	 * The {@link #known} items whose mention a click still opens ({@link FleetThreadsHost.openableMentions}):
@@ -222,7 +224,8 @@ export class FleetThreads implements FleetView {
 			this.#disposers.push(dispose);
 			effect(() => {
 				const items = this.#items();
-				untrack(() => this.#remember(items));
+				const jobs = host.fleetJobs();
+				untrack(() => this.#remember(items, jobs));
 			});
 			// A click's route follows the tray's cards, the shown transcript's cards and which jobs exist.
 			effect(() => {
@@ -367,15 +370,16 @@ export class FleetThreads implements FleetView {
 
 	// ─── Internals ──────────────────────────────────────────────────────────
 
-	/** Fold the tray's cards into what is known: a card that goes keeps its last state. */
-	#remember(items: readonly TrayItem[]): void {
+	/** Fold the tray's cards and the jobs its feed follows into what is known: one that goes keeps its last state. */
+	#remember(items: readonly TrayItem[], jobs: readonly TrayJob[]): void {
 		const next = new Map<string, Known>();
 		for (const item of items) {
 			if (item.item === "done") {
 				for (const entry of item.entries) next.set(entry.id, { kind: "agent", status: entry.status });
-			} else next.set(item.ref, { kind: item.item, status: item.status });
+			} else next.set(item.ref, { kind: "agent", status: item.status });
 		}
-		// A card that went while under way (its result reached the parent) ended as its run says.
+		for (const job of jobs) next.set(job.ref, { kind: "job", status: job.status });
+		// One that went while under way (its result reached the parent) ended as its run says.
 		for (const [ref, known] of this.#known.peek()) {
 			if (next.has(ref)) continue;
 			next.set(ref, isActive(known.status) ? { kind: known.kind, status: this.#ended(ref, known) } : known);

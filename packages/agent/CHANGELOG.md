@@ -4,7 +4,12 @@
 
 ### Added
 
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
 - `onTurnEnd` hooks receive `continuesTurn`, true when the next request is the rest of the same turn (after a `pause_turn` reply, also one whose tool calls ran; the continuation of a tool call cut at the output limit; a soft tool requirement's forced call; or the nudge after a leaked tool call) ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
 
 ## [19.4.9] - 2026-12-08
 

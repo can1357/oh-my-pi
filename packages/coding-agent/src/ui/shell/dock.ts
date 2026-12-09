@@ -31,6 +31,8 @@ export type DockSlot =
 	| "ask"
 	/** Working loader / transient status row. */
 	| "status"
+	/** The main session's background jobs, one live line each, under the working row. */
+	| "jobs"
 	| "attachments"
 	| "editorGap"
 	| "widgetsAbove"
@@ -60,6 +62,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"progress",
 	"ask",
 	"status",
+	"jobs",
 	"attachments",
 	"editorGap",
 	"widgetsAbove",
@@ -79,6 +82,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"progress",
 	"widgetsAbove",
 	"status",
+	"jobs",
 	"tray",
 	"pendingMessages",
 	"composer",

@@ -79,6 +79,7 @@ function makeHarness(
 			handleEvent: async (event: unknown) => log.handled.push(event),
 			resetTranscriptAnchors: () => counts.resetAnchors++,
 			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
@@ -92,7 +93,7 @@ function makeHarness(
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
 			refresh() {},
 		},
-		hud: { status: { background: { inView: { set() {} } } } },
+		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
 		clearWorking: () => false,
 		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {

@@ -98,7 +98,7 @@ function compactGlyph(node: UiNode, props: ToolProps, cx: PaintContext, allocate
 }
 
 function oneLine(text: string): string {
-	return text.replace(/[\r\n\t]+/g, " ").replace(/\x1b\[[0-9;]*m/g, "");
+	return Bun.stripANSI(text).replace(/[\r\n\t]+/g, " ");
 }
 
 /** The block at a fixed number of rows (the transcript's viewport allocation). */
