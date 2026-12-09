@@ -8,6 +8,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { searchResumeSessions } from "@oh-my-pi/pi-coding-agent/session/resume-search";
+import type { ModelUsageLedger } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { closeSessionIndex, recordSessionRecap } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { closeTranscriptIndex, syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { getConfigRootDir, getSessionsDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -67,7 +68,7 @@ function writeSessionFile(
 				type: "message",
 				id: `m-${idx}`,
 				parentId: idx === 0 ? null : `m-${idx - 1}`,
-				timestamp: `2026-11-01T00:0${idx}:00.000Z`,
+				timestamp: new Date(1_793_491_200_000 + idx * 1000).toISOString(),
 				message: { role: m.role, content: m.text, timestamp: 1_793_491_200_000 + idx * 1000 },
 			}),
 		)
@@ -441,5 +442,164 @@ describe("searchResumeSessions", () => {
 
 		expect(result.backend).toBe("smol");
 		expect(result.hits.map(hit => hit.id)).toEqual(["s-verified"]);
+	});
+
+	it("preserves mid-transcript matches on a 50-message session through Stage 2 verification", async () => {
+		const midPath = path.join(bucket, "2026-11-03T00-00-00-000Z_s-mid50.jsonl");
+		const messages = Array.from({ length: 50 }, (_, idx) => ({
+			role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+			text: idx === 25 ? "Investigated zephyrus-token-42 failure in worker pool." : `Routine step ${idx} completed.`,
+		}));
+		writeSessionFile(midPath, "s-mid50", "/repo", messages);
+		expect((await syncTranscriptIndex()).outcome).toBe("synced");
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("s-mid50", midPath, {
+				title: "Worker pool session",
+				firstMessage: "Routine step 0 completed.",
+				modified: new Date("2026-11-03T00:00:00.000Z"),
+			}),
+		];
+
+		const stage2Passages: string[] = [];
+		const judge = new FakeJudge((request, key) => {
+			const state = request.state as {
+				sessions?: Record<string, string>;
+				passages?: Record<string, { session: string; text: string }>;
+			};
+			if (state.sessions) {
+				expect(state.sessions[key]).toContain("excerpts:");
+				return 0.85;
+			}
+			const passageText = state.passages?.[key]?.text ?? "";
+			stage2Passages.push(passageText);
+			return passageText.includes("zephyrus-token-42") ? 0.95 : 0.1;
+		});
+
+		const result = await searchResumeSessions({
+			query: "zephyrus-token-42",
+			sessions,
+			cwd: "/repo",
+			settings,
+			registry,
+			judge,
+		});
+
+		expect(stage2Passages.some(p => p.includes("zephyrus-token-42"))).toBe(true);
+		expect(result.hits).toHaveLength(1);
+		expect(result.hits[0]?.id).toBe("s-mid50");
+		expect(result.hits[0]?.excerpt).toContain("zephyrus-token-42");
+	});
+
+	it("includes sibling worktree sessions during folder-scoped search", async () => {
+		const wtBucket = path.join(getSessionsDir(), "--repo-wt-b--");
+		fs.mkdirSync(wtBucket, { recursive: true });
+		const wtBPath = path.join(wtBucket, "2026-11-04T00-00-00-000Z_s-wt-b.jsonl");
+		writeSessionFile(wtBPath, "s-wt-b", "/repo/wt-b", [
+			{ role: "user", text: "Fix worktree-sibling-needle routing bug" },
+			{ role: "assistant", text: "Patched worktree-sibling-needle router." },
+		]);
+		expect((await syncTranscriptIndex()).outcome).toBe("synced");
+		recordSessionRecap("s-wt-b", "/repo/wt-b", "Resolved worktree-sibling-needle routing bug in sibling worktree.");
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("s-wt-b", wtBPath, {
+				cwd: "/repo/wt-b",
+				title: "Sibling worktree fix",
+				firstMessage: "Fix worktree-sibling-needle routing bug",
+				modified: new Date("2026-11-04T00:00:00.000Z"),
+			}),
+		];
+
+		const seenCards: string[] = [];
+		const judge = new FakeJudge((request, key) => {
+			const state = request.state as {
+				sessions?: Record<string, string>;
+				passages?: Record<string, { session: string; text: string }>;
+			};
+			if (state.sessions) {
+				seenCards.push(state.sessions[key] ?? "");
+				return 0.9;
+			}
+			return state.passages?.[key]?.text.includes("worktree-sibling-needle") ? 0.95 : 0.1;
+		});
+
+		const result = await searchResumeSessions({
+			query: "worktree-sibling-needle",
+			sessions,
+			cwd: "/repo/wt-a",
+			settings,
+			registry,
+			judge,
+		});
+
+		expect(seenCards[0]).toContain("recap: Resolved worktree-sibling-needle");
+		expect(seenCards[0]).toContain("excerpts:");
+		expect(result.hits.map(hit => hit.id)).toEqual(["s-wt-b"]);
+	});
+
+	it("journals smol completions with usageOnly so prompt and reply text are not persisted", async () => {
+		const sse = [
+			`data: ${JSON.stringify({ id: "1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: '["needle"]' }, finish_reason: null }] })}\n\n`,
+			`data: ${JSON.stringify({ id: "1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } })}\n\n`,
+			"data: [DONE]\n\n",
+		].join("");
+		await using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				new Response(sse, {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		});
+
+		registry.registerProvider("test-smol", {
+			api: "openai-completions",
+			baseUrl: `${server.url.origin}/v1`,
+			apiKey: "test-key",
+			models: [
+				{
+					id: "smol-test",
+					name: "Smol Test",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 8192,
+					maxTokens: 1024,
+				},
+			],
+		});
+		settings.setModelRole("smol", "test-smol/smol-test");
+
+		const journaled: Parameters<ModelUsageLedger["appendModelUsage"]>[0][] = [];
+		const usageLedger: ModelUsageLedger = {
+			getSessionId: () => "caller-session",
+			getLeafId: () => "caller-leaf",
+			appendModelUsage: entry => {
+				journaled.push(entry);
+				return "usage-entry-1";
+			},
+		};
+
+		const sessionPath = path.join(root, "s-usage.jsonl");
+		writeSessionFile(sessionPath, "s-usage", "/repo", [{ role: "user", text: "needle session" }]);
+
+		await searchResumeSessions({
+			query: "needle",
+			sessions: [makeEntry("s-usage", sessionPath, { title: "needle", firstMessage: "needle session" })],
+			cwd: "/repo",
+			settings,
+			registry,
+			usageLedger,
+			judge: new FakeJudge(() => 0.9),
+		});
+
+		expect(journaled.length).toBeGreaterThan(0);
+		for (const entry of journaled) {
+			if (entry.purpose === "resume-search:smol") {
+				expect(entry.role).toBe("smol");
+				expect(entry.completion).toBeUndefined();
+			}
+		}
 	});
 });

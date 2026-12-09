@@ -228,4 +228,105 @@ describe("SessionSelector semantic search", () => {
 		expect(layer.text(120)).not.toContain("unavailable");
 		expect(layer.text(120)).not.toContain("Error:");
 	});
+
+	it("waits for pending completeSessions before running autoSemanticSearch so newly arrived sessions are ranked", async () => {
+		const initial = [makeSession("prelim", { title: "Prelim", firstMessage: "Prelim", allMessagesText: "Prelim" })];
+		const completed = [
+			...initial,
+			makeSession("late", {
+				title: "OAuth recovery",
+				firstMessage: "OAuth recovery",
+				allMessagesText: "OAuth recovery",
+			}),
+		];
+		const deferred = Promise.withResolvers<readonly SessionInfo[]>();
+		let seenIds: string[] = [];
+
+		const layer = mountLayer(() =>
+			SessionSelector({
+				sessions: initial,
+				completeSessions: deferred.promise,
+				onSelect: () => {},
+				onCancel: () => {},
+				initialQuery: "oauth",
+				autoSemanticSearch: true,
+				semanticSearch: async ({ sessions }) => {
+					seenIds = sessions.map(s => s.id);
+					return {
+						backend: "judge",
+						hits: [{ path: "/sessions/late.jsonl", score: 0.95, reason: "Matched completed row" }],
+					};
+				},
+			}),
+		);
+		open.push(layer);
+
+		await Bun.sleep(10);
+		expect(seenIds).toEqual([]);
+		expect(layer.text(120)).toContain("Loading sessions…");
+
+		deferred.resolve(completed);
+		await Bun.sleep(15);
+		expect(seenIds).toEqual(["prelim", "late"]);
+		expect(pickerOrder(layer)).toEqual(["late"]);
+		expect(layer.text(120)).toContain("95%");
+	});
+
+	it("restarts lexical settling so historyMatcher runs when autoSemanticSearch is unavailable or rejects", async () => {
+		const sessions = [
+			makeSession("s1", { title: "First", firstMessage: "First", allMessagesText: "First" }),
+			makeSession("s2", { title: "Second", firstMessage: "Second", allMessagesText: "Second" }),
+		];
+		let historyCalls = 0;
+		const layer = mountLayer(() =>
+			SessionSelector({
+				sessions,
+				onSelect: () => {},
+				onCancel: () => {},
+				initialQuery: "oauth",
+				autoSemanticSearch: true,
+				historyMatcher: () => {
+					historyCalls++;
+					return new Map([["s2", "Found oauth in prompt history"]]);
+				},
+				semanticSearch: async () => ({
+					backend: "unavailable",
+					hits: [],
+					notice: "Semantic search is unavailable",
+				}),
+			}),
+		);
+		open.push(layer);
+
+		await Bun.sleep(180);
+		expect(historyCalls).toBe(1);
+		expect(pickerOrder(layer)).toEqual(["s2"]);
+		expect(layer.text(120)).toContain("Error: Semantic search is unavailable");
+		expect(layer.text(120)).toContain("Found oauth in prompt history");
+
+		let rejectHistoryCalls = 0;
+		const layer2 = mountLayer(() =>
+			SessionSelector({
+				sessions,
+				onSelect: () => {},
+				onCancel: () => {},
+				initialQuery: "oauth",
+				autoSemanticSearch: true,
+				historyMatcher: () => {
+					rejectHistoryCalls++;
+					return new Map([["s1", "Recovered oauth via history fallback"]]);
+				},
+				semanticSearch: async () => {
+					throw new Error("Network failure");
+				},
+			}),
+		);
+		open.push(layer2);
+
+		await Bun.sleep(180);
+		expect(rejectHistoryCalls).toBe(1);
+		expect(pickerOrder(layer2)).toEqual(["s1"]);
+		expect(layer2.text(120)).toContain("Error: Network failure");
+		expect(layer2.text(120)).toContain("Recovered oauth via history fallback");
+	});
 });
