@@ -31,6 +31,7 @@ const COMMAND_TIMEOUT_MS = 30_000;
 const CAPTURE_PREFIX = "omp-agy-usage-";
 const KNOWN_COUNTERS = ["gemini", "argon", "claude-gpt"] as const;
 
+/** Single parsed quota bucket row from `agy usage --json` (or its tab-table fallback). */
 export interface AgyUsageRow {
 	group: string;
 	bucketId?: string;
@@ -193,8 +194,27 @@ function counterKey(row: AgyUsageRow): string {
 
 function detectAgyAuthFailure(output: string): 401 | 403 | undefined {
 	if (/\bUNAUTHENTICATED\b|\bcode\s+401\b|\bHTTP\s+401\b/i.test(output)) return 401;
-	if (/\bPERMISSION_DENIED\b|\bcode\s+403\b|\bHTTP\s+403\b/i.test(output)) return 403;
+	if (/\bcode\s+403\b|\bHTTP\s+403\b/i.test(output)) return 403;
 	return undefined;
+}
+
+/** Extract structured error text from a non-SUCCESS `agy usage --json` envelope. */
+function extractAgyErrorText(stdout: string): string {
+	const trimmed = stdout.trim();
+	if (!trimmed) return "";
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(trimmed);
+	} catch {
+		return "";
+	}
+	if (!isRecord(parsed)) return "";
+	if (typeof parsed.status === "string" && parsed.status.toUpperCase() === "SUCCESS") return "";
+	const parts: string[] = [];
+	if (typeof parsed.error === "string") parts.push(parsed.error);
+	if (typeof parsed.message === "string") parts.push(parsed.message);
+	if (typeof parsed.response === "string") parts.push(parsed.response);
+	return parts.join("\n");
 }
 
 function buildReport(params: UsageFetchParams, rows: AgyUsageRow[]): UsageReport {
@@ -278,6 +298,7 @@ function scopeAntigravityCliLimits(report: UsageReport, context?: CredentialRank
 	return [];
 }
 
+/** Per-bucket quota ranking and block-healing strategy for `antigravity-cli` credentials. */
 export const antigravityCliRankingStrategy: CredentialRankingStrategy = {
 	findWindowLimits(report, context) {
 		const limits = modelCounterKey(context) ? scopeAntigravityCliLimits(report, context) : report.limits;
@@ -310,17 +331,20 @@ export const antigravityCliRankingStrategy: CredentialRankingStrategy = {
 	windowDefaults: { primaryMs: 5 * HOUR_MS, secondaryMs: WEEK_MS },
 };
 
+function isProbeableCredential(credential: UsageFetchParams["credential"]): boolean {
+	return (
+		credential.type === "oauth" &&
+		Boolean(credential.accessToken) &&
+		Boolean(credential.refreshToken) &&
+		credential.expiresAt !== undefined &&
+		Boolean(credential.email || credential.accountId)
+	);
+}
+
 /** Probe quota through `agy usage --json`; the temporary home directory is removed afterwards. */
 export async function fetchAgyUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
 	const credential = params.credential;
-	if (
-		credential.type !== "oauth" ||
-		!credential.accessToken ||
-		!credential.refreshToken ||
-		credential.expiresAt === undefined ||
-		credential.expiresAt <= Date.now() ||
-		(!credential.email && !credential.accountId)
-	) {
+	if (!isProbeableCredential(credential) || (credential.expiresAt ?? 0) <= Date.now()) {
 		return null;
 	}
 	let homeDir: string | undefined;
@@ -336,6 +360,7 @@ export async function fetchAgyUsage(params: UsageFetchParams, ctx: UsageFetchCon
 		});
 		homeDir = await fs.mkdtemp(path.join(os.tmpdir(), CAPTURE_PREFIX));
 		await fs.chmod(homeDir, 0o700);
+		// `agy usage` does not accept `--gemini-dir` (only `--json` / `--output-format`), so stage into `$HOME/.gemini`.
 		await stageAgyCredentials(apiKey, path.join(homeDir, ".gemini"));
 		const result = await ptree.exec([binary, "usage", "--json"], {
 			cwd: homeDir,
@@ -365,7 +390,7 @@ export async function fetchAgyUsage(params: UsageFetchParams, ctx: UsageFetchCon
 		}
 		const rows = parseAgyUsage(result.stdout);
 		if (rows.length === 0) {
-			const authStatus = detectAgyAuthFailure(`${result.stderr}\n${result.stdout}`);
+			const authStatus = detectAgyAuthFailure(`${result.stderr}\n${extractAgyErrorText(result.stdout)}`);
 			if (authStatus !== undefined) {
 				throw new ProviderHttpError(`Antigravity CLI usage probe returned ${authStatus}`, authStatus);
 			}
@@ -384,16 +409,11 @@ export async function fetchAgyUsage(params: UsageFetchParams, ctx: UsageFetchCon
 	}
 }
 
+/** Usage provider that queries Antigravity CLI account quota via `agy usage --json`. */
 export const antigravityCliUsageProvider: UsageProvider = {
 	id: PROVIDER,
 	cacheVersion: 1,
 	validatesCredentials: true,
 	fetchUsage: fetchAgyUsage,
-	supports: params =>
-		params.provider === PROVIDER &&
-		params.credential.type === "oauth" &&
-		!!params.credential.accessToken &&
-		!!params.credential.refreshToken &&
-		params.credential.expiresAt !== undefined &&
-		Boolean(params.credential.email || params.credential.accountId),
+	supports: params => params.provider === PROVIDER && isProbeableCredential(params.credential),
 };

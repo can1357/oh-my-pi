@@ -26,9 +26,21 @@ export function agyGeminiDir(): string {
 	return path.join(getAntigravityCliDir(), "gemini");
 }
 
+function resolveAgyOverride(): string | undefined {
+	const override = $env.PI_AGY_PATH;
+	return override ? path.resolve(override) : undefined;
+}
+
+async function installedAgyBinary(directory: string): Promise<{ binary: string; record: InstallRecord } | undefined> {
+	const record = await readRecord(directory);
+	if (!record) return undefined;
+	const binary = releasePath(directory, record.version);
+	return (await Bun.file(binary).exists()) ? { binary, record } : undefined;
+}
+
 /** Resolves an existing override or installs agy; subsequent calls check for updates at most daily. */
 export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<string> {
-	const override = $env.PI_AGY_PATH;
+	const override = resolveAgyOverride();
 	if (override) return override;
 	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl);
 }
@@ -39,26 +51,22 @@ export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<st
  * runtime nor pass staged OAuth credentials to an unverified binary.
  */
 export async function findInstalledAgyBinary(): Promise<string | undefined> {
-	const override = $env.PI_AGY_PATH;
-	if (override) return path.resolve(override);
-	const directory = path.join(getAntigravityCliDir(), "bin");
-	const record = await readRecord(directory).catch(() => undefined);
-	if (!record) return undefined;
-	const binary = releasePath(directory, record.version);
-	return (await Bun.file(binary).exists()) ? binary : undefined;
+	const override = resolveAgyOverride();
+	if (override) return override;
+	const installed = await installedAgyBinary(path.join(getAntigravityCliDir(), "bin")).catch(() => undefined);
+	return installed?.binary;
 }
 
 /** Installs a verified release into `directory`; versioned paths keep running processes valid during updates. */
 export async function ensureAgyInstalled(directory: string, fetchImpl: FetchImpl = fetch): Promise<string> {
-	const record = await readRecord(directory);
-	const installed = record ? releasePath(directory, record.version) : undefined;
-	if (installed && (await Bun.file(installed).exists())) {
-		if (Date.now() - record!.checkedAt >= UPDATE_INTERVAL_MS && !operations.has(directory)) {
+	const installed = await installedAgyBinary(directory);
+	if (installed) {
+		if (Date.now() - installed.record.checkedAt >= UPDATE_INTERVAL_MS && !operations.has(directory)) {
 			void updateAgyBinary(directory, fetchImpl).catch(error => {
 				logger.warn("Antigravity CLI update failed; retaining installed version", { error: String(error) });
 			});
 		}
-		return installed;
+		return installed.binary;
 	}
 	return updateAgyBinary(directory, fetchImpl);
 }
