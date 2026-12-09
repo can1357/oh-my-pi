@@ -6,7 +6,7 @@ import * as AIError from "../../error";
 import { agyGeminiDir, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
 import {
 	AGY_OAUTH_CLIENT_ID,
-	agyCredentialEnv,
+	agySubprocessEnv,
 	exportAgyCredentials,
 	refreshAgyCredentials,
 } from "../../providers/antigravity-cli/credentials";
@@ -183,8 +183,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 				stdout: "pipe",
 				stderr: "pipe",
 				windowsHide: true,
-				// agy only disables auto-update for the exact lowercase literal "true" ("1" is ignored).
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+				env: { ...Bun.env, ...agySubprocessEnv() },
 			},
 		);
 		child = process;

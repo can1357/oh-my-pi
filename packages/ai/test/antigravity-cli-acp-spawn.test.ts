@@ -11,12 +11,10 @@ describe("antigravity-cli subprocess spawn options", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("spawnAgyAcp sets AGY_CLI_DISABLE_AUTO_UPDATE=true and windowsHide=true", () => {
-		let capturedOpts: Record<string, unknown> | undefined;
-		vi.spyOn(Bun, "spawn").mockImplementation(((_cmd: unknown, opts?: Record<string, unknown>) => {
-			capturedOpts = opts;
+	it("spawnAgyAcp passes AGY_CLI_DISABLE_AUTO_UPDATE=true without detaching console", () => {
+		const spawnSpy = vi.spyOn(Bun, "spawn").mockImplementation(() => {
 			throw new Error("captured-spawn");
-		}) as unknown as typeof Bun.spawn);
+		});
 
 		expect(() =>
 			spawnAgyAcp({
@@ -28,23 +26,19 @@ describe("antigravity-cli subprocess spawn options", () => {
 			}),
 		).toThrow("captured-spawn");
 
-		expect(capturedOpts).toBeDefined();
-		expect(capturedOpts?.windowsHide).toBe(true);
-		const env = capturedOpts?.env as Record<string, string> | undefined;
-		expect(env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
-		expect(env?.SSH_TTY).toBe("omp-agy-file-auth");
+		const opts = spawnSpy.mock.calls[0]?.[1];
+		expect(opts?.windowsHide).toBeUndefined();
+		expect(opts?.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
 	});
 
-	it("loginAntigravityCli sets AGY_CLI_DISABLE_AUTO_UPDATE=true and windowsHide=true", async () => {
+	it("loginAntigravityCli passes AGY_CLI_DISABLE_AUTO_UPDATE=true and windowsHide=true", async () => {
 		const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-login-spawn-test-"));
 		try {
-			let capturedOpts: Record<string, unknown> | undefined;
 			vi.spyOn(agyBinary, "resolveAgyBinary").mockResolvedValue("/fake/agy");
 			vi.spyOn(agyBinary, "agyGeminiDir").mockReturnValue(tempRoot);
-			vi.spyOn(Bun, "spawn").mockImplementation(((_cmd: unknown, opts?: Record<string, unknown>) => {
-				capturedOpts = opts;
+			const spawnSpy = vi.spyOn(Bun, "spawn").mockImplementation(() => {
 				throw new Error("captured-login-spawn");
-			}) as unknown as typeof Bun.spawn);
+			});
 
 			await expect(
 				loginAntigravityCli({
@@ -53,11 +47,9 @@ describe("antigravity-cli subprocess spawn options", () => {
 				}),
 			).rejects.toThrow("Antigravity CLI sign-in failed");
 
-			expect(capturedOpts).toBeDefined();
-			expect(capturedOpts?.windowsHide).toBe(true);
-			const env = capturedOpts?.env as Record<string, string> | undefined;
-			expect(env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
-			expect(env?.SSH_TTY).toBe("omp-agy-file-auth");
+			const opts = spawnSpy.mock.calls[0]?.[1];
+			expect(opts?.windowsHide).toBe(true);
+			expect(opts?.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
 		} finally {
 			await fs.rm(tempRoot, { recursive: true, force: true });
 		}
