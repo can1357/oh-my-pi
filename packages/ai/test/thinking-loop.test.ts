@@ -532,6 +532,18 @@ describe("thinking-loop guard (stream wrapper)", () => {
 		["continues past a Gemini loop", gemini, looping, "loop"],
 		["continues past a Grok 4.6 loop", { provider: "xai", id: "grok-4-6" }, looping, "loop"],
 		[
+			"continues past a Muse Ember 1.1 visible-text loop",
+			{ provider: "opencode-go", id: "muse-ember-1.1-free" },
+			[nearDuplicateLoop(12)],
+			"loop",
+		],
+		[
+			"lets a healthy Muse Ember 1.1 turn answer",
+			{ provider: "opencode-go", id: "muse-ember-1.1-free" },
+			[DISTINCT_REASONING],
+			"text",
+		],
+		[
 			"continues past the observed long-cycle Kiro text runaway",
 			{ provider: "kiro", id: "gpt-5-6-sol" },
 			[KIRO_RUNAWAY],
@@ -966,6 +978,12 @@ describe("loopGuardLevel", () => {
 		// Third-party MiniMax gateways keep exact-cycle detection until verified there.
 		["commandcode", "minimax/minimax-m4", "exact"],
 		["openrouter", "minimax/minimax-m4", "exact"],
+		["opencode-go", "muse-ember-1.1-free", "semantic"],
+		["meta", "muse-ember-1.1", "semantic"],
+		["openrouter", "meta/muse-ember-1.1", "semantic"],
+		["meta", "muse-ember-1.0", "exact"],
+		["meta", "muse-spark-1.3", "exact"],
+		["opencode-go", "subq-savant-1.4-free", "exact"],
 		["deepseek", "opaque-model", "exact"],
 		["openai", "gpt-4o", "exact"],
 		// Claude's summarized thinking repeats one status line verbatim, so the guard is off on every host.
