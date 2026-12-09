@@ -93,6 +93,10 @@ test.each([
 	"getUserId_fromSessionToken",
 	"XMLHttpRequest_polyfill_test",
 	"fooBar_bazQux_isOkToRun",
+	"__builtin_ia32_pmovmskb128",
+	"EVP_sha256_digest_init",
+	"XMLHttpRequest2_onload",
+	"std::collections::HashMap",
 	"Screenshot_2026-12-03_11-49-51.png",
 	"report-Q4_FINAL_v3.docx",
 	"PrayStation_POEM_6_DOME_1080p.mp4",
@@ -113,12 +117,21 @@ test.each([
 	"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 	"blob:sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 	"db-prod-01.internal.example.com:5432",
+	"db-prod-01.internal.example.com.:5432",
 	"1.2.3-rc.1+build.202312061430",
-	"sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULxSpIdNs6c5H0NE8XYXysP",
+	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg==",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
 	"为什么我的Docker容器启动之后马上就退出了",
 ])("ignores non-secret input %s", text => {
 	expect(detectPastedSecrets(text)).toEqual([]);
+});
+
+test.each([
+	"token:0123456789abcdef0123456789abcdef",
+	"sha256:0123456789abcdef0123456789abcdef",
+	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg=",
+])("keeps unrelated labels and malformed digests protected: %s", value => {
+	expect(detectPastedSecrets(value)).toEqual([expect.objectContaining({ kind: "high-entropy", value })]);
 });
 
 test("exempts a labelled digest only as a standalone token, not as an assignment value", () => {

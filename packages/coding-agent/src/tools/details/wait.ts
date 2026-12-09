@@ -18,7 +18,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: "bash" | "task" | "eval";
+	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
@@ -54,6 +54,11 @@ export interface JobSnapshot {
 	contextTokens?: number;
 	/** Running task only: the model's context window; see `AgentProgress.contextWindow`. */
 	contextWindow?: number;
+	/**
+	 * Running task only: the automatic retry the agent is waiting on, with the
+	 * wait left when the snapshot was taken; see `AgentProgress.retryState`.
+	 */
+	retry?: { attempt: number; maxAttempts: number; remainingMs: number };
 	/** The job's live widget, while one is being drawn; frozen at its last state once the job settles. */
 	widget?: JobWidgetView;
 	resultText?: string;

@@ -23,6 +23,7 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { TokenRateReading } from "../utils/token-rate";
+import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
@@ -200,6 +201,11 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
+	/**
+	 * history.db holding the session's idle recap journal; undefined: the process agent dir's. Absent on a
+	 * session homed on a subagent worker, which the task executor creates under the process agent dir.
+	 */
+	getRecapJournalPath?(): string | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
 	/** Flush pending writes to disk. */
@@ -295,6 +301,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
 	readonly tokenRate: TokenRateReading;
+	/** The main loop's request in flight; undefined for a session homed on another thread (no trace crosses threads). */
+	readonly requests: RequestMonitor | undefined;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */
@@ -309,10 +317,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isCompacting: boolean;
 	/** Speculative compaction state. */
 	readonly compactionSpeculation: "idle" | "running" | "armed";
+	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
+	subscribeSpeculationState?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	readonly isRetryRequestInFlight: boolean;
 	/** Current retry attempt (0 when not retrying). */
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */

@@ -114,7 +114,7 @@ describe("runSubprocess incremental yield loops", () => {
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		AsyncJobManager.resetForTests();
-		tempDir = TempDir.createSync("@pi-yield-loop-");
+		tempDir = TempDir.createSync("pi-yield-loop-");
 		// Drop recovery backs off on timers; `drive` advances the fake clock.
 		vi.useFakeTimers();
 	});

@@ -22,7 +22,7 @@ const codeFile = Array.from({ length: 40 }, (_, i) => {
 	return `export function step${i}(value: number): number {\n${body}\n\treturn v5 * 2;\n}`;
 }).join("\n\n");
 
-const tmp = TempDir.createSync("@read-supersede-prune-");
+const tmp = TempDir.createSync("read-supersede-prune-");
 const cwd = tmp.path();
 let reader: ReadTool;
 

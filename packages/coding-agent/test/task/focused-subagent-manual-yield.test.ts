@@ -16,7 +16,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const AGENT_ID = "FocusedYield";
 const PARENT_ID = "Main";
 const MOCK_API_SOURCE = "test/focused-subagent-manual-yield";
-const workspace = useMockWorkspace("@omp-focused-yield-", MOCK_API_SOURCE, { irc: true, jobs: true });
+const workspace = useMockWorkspace("omp-focused-yield-", MOCK_API_SOURCE, { irc: true, jobs: true });
 
 /** Result each typed prompt asks for; the spawn task and any non-user turn yield `initial result`. */
 const PROMPT_RESULTS: Record<string, string> = { "go on": "manual result", "finish up": "final result" };

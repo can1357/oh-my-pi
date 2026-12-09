@@ -1362,6 +1362,41 @@ export const cfgBareSlashCommands = register({
 	},
 });
 
+/** Submitted texts that can act as the continue shortcut. */
+const CONTINUE_SHORTCUTS: readonly string[] = [".", "c"];
+
+export const cfgContinueShortcuts = register({
+	id: "input.continueShortcuts",
+	type: "array",
+	default: CONTINUE_SHORTCUTS,
+	items: { values: CONTINUE_SHORTCUTS, label: "continue shortcut" },
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Continue Shortcuts",
+		description:
+			"Submitting exactly one of these resumes the agent without sending a message, interrupting a running turn; unselected ones are sent as normal messages",
+		options: [
+			{ value: ".", label: "." },
+			{
+				value: "c",
+				label: "c",
+				description: "Sent as a normal reply while a /guided-goal interview asks questions",
+			},
+		],
+	},
+});
+
+/**
+ * Whether submitting exactly `text` is a configured continue shortcut. While the agent is
+ * `answering` questions (a /guided-goal interview) a letter or digit is a plausible reply,
+ * so only punctuation shortcuts apply.
+ */
+export function isContinueShortcut(settings: Settings, text: string, answering: boolean): boolean {
+	if (answering && /[\p{L}\p{N}]/u.test(text)) return false;
+	return cfgContinueShortcuts.get(settings).includes(text);
+}
+
 export const cfgTreeFilterMode = register({
 	id: "treeFilterMode",
 	type: "enum",

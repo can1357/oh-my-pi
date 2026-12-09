@@ -127,6 +127,15 @@ describe("eval judge() bridge", () => {
 		expect(spy.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true, temperature: 0 });
 	});
 
+	it("returns the answer for an own __proto__ question id", async () => {
+		const questions = JSON.parse('{"__proto__":{"type":"bool","instructions":"Does the request mention tests?"}}');
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("__proto__: yes"));
+		const result = await runEvalJudgment({ state: "add tests", questions }, { session: makeSession() });
+
+		expect(Object.keys(result.answers)).toEqual(["__proto__"]);
+		expect(Object.getOwnPropertyDescriptor(result.answers, "__proto__")?.value).toEqual({ type: "bool", bool: 1 });
+	});
+
 	it("rejects when the chat model answers off-format", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("I cannot decide."));
 		await expect(runEvalJudgment({ state: "x", questions: TESTS }, { session: makeSession() })).rejects.toThrow(
@@ -210,7 +219,7 @@ describe("eval judge() bridge", () => {
 	});
 
 	it("passes local and embedded images to vision chat as real image blocks", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-image-");
 		await Bun.write(tempDir.join("local.png"), Buffer.from(IMAGE_ONE.data, "base64"));
 		const embeddedImage: ImageContent = { ...IMAGE_TWO, detail: "original" };
 		const { prompts } = captureCompletions("tests: yes");
@@ -240,7 +249,7 @@ describe("eval judge() bridge", () => {
 			error: "invalid judgment image source",
 		},
 	])("rejects without network calls when $name", async ({ vision, images, error }) => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-bad-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-bad-image-");
 		await Bun.write(tempDir.join("broken.png"), "not an image");
 		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("tests: yes"));
 		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));

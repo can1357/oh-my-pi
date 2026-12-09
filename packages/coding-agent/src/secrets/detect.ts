@@ -1,3 +1,5 @@
+import { parseBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
+import { SEMVER_RE } from "../utils/semver";
 import { normalizeSecretId } from "./id";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 
@@ -27,26 +29,23 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
+/** Content digest labels must identify the algorithm and its exact hex length. */
+const LABELLED_DIGEST_RE =
+	/^(?:md5:[a-f0-9]{32}|sha1:[a-f0-9]{40}|sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128})$/i;
+/** A DNS name with a port, including an optional root dot. */
+const HOST_PORT_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.?:\d{1,5}$/i;
+/** SRI hashes have algorithm-specific encoded lengths and padding. */
+const INTEGRITY_RE =
+	/^(?:sha1-[A-Za-z0-9+/]{27}=?|sha256-[A-Za-z0-9+/]{43}=?|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}(?:==)?)$/;
 /**
- * A labelled content digest: the bare hex is exempt already (`isHexDigest`), and omp prints the labelled refs itself
- * (`Verified sha256:<hex>`, session entries' `blob:sha256:<hash>`). A digest of public bytes stays public.
+ * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
+ * mixed-case word of 4+ letters, each optionally ending in a number; a number; or a tag like 1080p.
+ * Short mixed-case groups and digits between letters stay suspicious: grouped recovery codes and generated keys use that shape.
  */
-const LABELLED_DIGEST_RE = /^(?:[a-z][a-z0-9-]{0,15}:)+([a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128})$/i;
-/** A DNS name with a port (`db-prod-01.internal.example.com:5432`) addresses a service, not a credential. */
-const HOST_PORT_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]:\d{1,5}$/i;
-/** A subresource-integrity hash (`sha512-<base64>`, as `bun.lock` records it) is a digest whether or not its base64 holds a slash. */
-const INTEGRITY_RE = /^sha(?:1|256|384|512)-[A-Za-z0-9+/]{27,}={0,2}$/;
-/** A published version string (`1.2.3-rc.1+build.202312061430`). */
-const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9a-z.-]+)*$/i;
-/**
- * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
- * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
- * mixed-case or letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
- */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,}|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
+const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}[a-zA-Z])$/;
 // A readable name has at least one part with lowercase words in it.
 const NAME_WORD_RE = /[a-z]{3}/;
-const NAME_SEPARATOR_RE = /[-_.]+/;
+const NAME_SEPARATOR_RE = /[-_.]+|::/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
@@ -119,8 +118,9 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
 		LABELLED_DIGEST_RE.test(value) ||
+		parseBlobRef(value) !== null ||
 		HOST_PORT_RE.test(value) ||
-		VERSION_RE.test(value) ||
+		SEMVER_RE.test(value) ||
 		INTEGRITY_RE.test(value) ||
 		// An `@` file mention is as readable as the name it mentions.
 		isReadableName(value.startsWith("@") ? value.slice(1) : value)
