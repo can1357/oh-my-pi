@@ -397,7 +397,7 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 			if (off && at === -1) disabled.push(id);
 			else if (!off && at !== -1) disabled.splice(at, 1);
 		},
-		getDisabledExtensionsOwner: () => undefined,
+		getToggleBlocks: () => ({ ids: new Map() }),
 		getProviders: () => provs,
 		loadExtensions: async ids =>
 			all().map(ext =>

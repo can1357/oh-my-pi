@@ -13,7 +13,7 @@ import { toolFileHeaderDescription } from "./inspector-runtime";
 import { applyMcpToggleRuntime } from "./mcp-runtime";
 import { loadAllExtensions, toggleProvider } from "./state-manager";
 
-import { cfgDisabledExtensions } from "../../../extensibility/settings";
+import { cfgDisabledExtensionList, cfgDisabledExtensions, cfgEnabledExtensions } from "../../../extensibility/settings";
 import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../../mcp/settings";
 
 /** Bind the dashboard's display-only contract to the live application. */
@@ -30,10 +30,30 @@ export function createExtensionDashboardRuntime(options: {
 	const { cwd, settings, extensionRoots, mcpManager, eventBus, onMcpToolsChanged, browserMcpFilterEnabled } = options;
 	return {
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
-		setExtensionDisabled: (id, disabled) => cfgDisabledExtensions.setMember(settings, id, { member: disabled }),
-		getDisabledExtensionsOwner() {
-			const provenance = cfgDisabledExtensions.provenance(settings);
-			return provenance === "global" || provenance === "default" ? undefined : PROVENANCE_LABELS[provenance];
+		setExtensionDisabled: (id, disabled) => cfgDisabledExtensionList.setMember(settings, id, { member: disabled }),
+		getToggleBlocks() {
+			const owner = cfgDisabledExtensionList.provenance(settings);
+			const list = cfgDisabledExtensionList.get(settings);
+			// A session override, or an empty project / `--config` list, replaces the global list outright.
+			if (owner === "runtime" || ((owner === "project" || owner === "overlay") && list.length === 0))
+				return { all: `Set by ${PROVENANCE_LABELS[owner]}`, ids: new Map() };
+			const ids = new Map<string, string>();
+			const enabled = cfgEnabledExtensions.get(settings);
+			if (enabled.length > 0) {
+				const reason = `Enabled by ${PROVENANCE_LABELS[cfgEnabledExtensions.provenance(settings)]}`;
+				for (const id of enabled) ids.set(id, reason);
+			}
+			// Higher layers append after the global entries: copies beyond the global count are theirs.
+			const remaining = new Map<string, number>();
+			const global = settings.getGlobalSettings()[cfgDisabledExtensionList.id];
+			if (Array.isArray(global)) for (const id of global) remaining.set(id, (remaining.get(id) ?? 0) + 1);
+			const disabledBy = `Disabled by ${PROVENANCE_LABELS[owner]}`;
+			for (const id of list) {
+				const left = remaining.get(id) ?? 0;
+				if (left > 0) remaining.set(id, left - 1);
+				else if (!ids.has(id)) ids.set(id, disabledBy);
+			}
+			return { ids };
 		},
 		getProviders: getAllProvidersInfo,
 		loadExtensions: disabledIds =>
