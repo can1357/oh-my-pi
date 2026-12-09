@@ -1,16 +1,14 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { Api } from "../types";
 import type { AbortSourceTracker } from "../utils/abort";
-import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
-import { AbortError, callerAbortReason, isBareAbortReason } from "./abort";
-import { classify, classifyMessage, create, Flag, is, status } from "./flags";
 import {
 	type CapturedHttpErrorResponse,
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
+import { AbortError, callerAbortReason, isBareAbortReason } from "./abort";
+import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -126,6 +124,10 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = aborted ? (callerReason ?? "Request was aborted") : safeErrorText(error);
 	}
+	const errorStatus =
+		aborted && isCallerCancellationError(error, callerError, callerReason, bareAbort) ? undefined : safeStatus(error);
+	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
+
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
 	const withoutDump = stripRawHttpRequestDiagnostics(message);
 	const cause = stripRetryAfterHint(withoutDump);
@@ -137,10 +139,6 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
 	}
-
-	const errorStatus =
-		aborted && isCallerCancellationError(error, callerError, callerReason, bareAbort) ? undefined : safeStatus(error);
-	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	let id: number;
 	if (aborted) {

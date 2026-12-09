@@ -104,6 +104,13 @@ export type AsyncJobSnapshotItem = Pick<
 	completionPercent?: number;
 };
 
+/** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
+export interface HandedOffJob {
+	id: string;
+	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
+	label: string;
+}
+
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
 	/** Full command line of a job that runs a process. */
@@ -480,6 +487,11 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (the TUI, RPC and ACP clients), so a
+	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
+	 */
+	showsTitle?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */
@@ -665,6 +677,8 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Calls whose provider reported no token counts (`Usage.tokensMissing`): `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
 	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
 	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */

@@ -4,24 +4,79 @@
 
 ### Added
 
-- Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+- Added usage probing for lent logins on this machine, never through the auth broker, shown in usage reports beside the broker's accounts
+- Image models honor `compat.extraBody` from `models.yml`, so provider-specific request fields such as SenseNova's `watermark: false` reach image generation and edit requests ([#22140](https://github.com/can1357/oh-my-pi/pull/22140) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google
+- Added image generation and editing through an Antigravity CLI login, using agy's built-in image tool
+- Added plan-off handling for Google AI Ultra: a grant without the plan scope stays signed in shown as off, and the next sign-in forces Google's consent screen
+- Added upgrade guidance when Google refuses an account without an eligible Google AI Ultra plan instead of treating the credential as dead
+- Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of the monthly allowance is left and when it resets
+- Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
+- Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
+
+### Changed
+
+- Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
 
 ### Fixed
 
-- Fixed `antigravity-cli` tearing down its live conversation and replaying full history whenever provider image-budget clamping omits an older image `agy` already received ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf))
-- Switching from Cursor (`cursor-agent`) back to a Claude target no longer replays Cursor's unsigned Claude thinking as an invalid `signature: ""` block or demoted assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
-- Idle `agy acp` subprocesses no longer accumulate in `providerSessionState` until multi-GB RAM exhaustion: an idle, turn-free Antigravity CLI host stops its ACP process after 10 minutes and reloads the on-disk conversation on the next turn; account rotation evicts the previous account's host for the same session, and abandoned tool boundaries are force-retired after 30 minutes ([#21757](https://github.com/can1357/oh-my-pi/issues/21757)) ([#21784](https://github.com/can1357/oh-my-pi/pull/21784) by [@koeria](https://github.com/koeria))
-- Judgment question ids named `__proto__` are kept in judgment requests and answers instead of being dropped ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
-- Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Claude usage polling probes each account once per cycle whichever API URL form a caller passes, and a 429 holds every account on the endpoint (across sessions) for the server's `Retry-After` instead of letting each account collect its own ([#16950](https://github.com/can1357/oh-my-pi/issues/16950))
-- Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
-- API-key sessions on a usage-ranked provider now stay on their key until it hits a usage limit or an auth failure, instead of switching when usage reports change; a new subagent starts on its parent's key (Anthropic also re-ranks after an hour idle) ([#12034](https://github.com/can1357/oh-my-pi/issues/12034), [#19974](https://github.com/can1357/oh-my-pi/pull/19974) by [@JamieJ5926](https://github.com/JamieJ5926))
-- GitHub Copilot's Gemini models now retain their reasoning state across tool calls. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))
-- A Responses turn no longer fails with "encrypted reasoning was created for a different account or provider" from a gateway in front of Bedrock. omp now retries it once without the earlier encrypted reasoning, as it does for the other refused-reasoning errors ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
-- `auth.accountPolicies[].reservePct` now protects Anthropic Enterprise and Team usage-billed seats, whose only quota is Extra Usage: sessions move to a sibling account inside the reserve, and an account with exhausted Extra Usage is skipped before Anthropic refuses the request ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
-- Amazon Ergo on Bedrock now shows its reasoning summary as thinking, and keeps its encrypted reasoning for later turns instead of dropping it ([#21439](https://github.com/can1357/oh-my-pi/pull/21439) by [@Giardi77](https://github.com/Giardi77)).
-- With an auth broker, a failed OAuth refresh no longer disables an account another session has rotated, even when this client has not received the rotation yet; brokers older than this release still disable it in that case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
+- Kiro responses record the credits they billed, and mark token counts unknown instead of 0 when the runtime reports none ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))
+- Fixed Antigravity CLI turns recording $0 cost instead of the equivalent pay-as-you-go cost at the model's list prices ([#22222](https://github.com/can1357/oh-my-pi/issues/22222)).
+- Fixed `omp -p` with an Anthropic model exiting 1 with an uncaught `TimeoutError` about 10 seconds after start, and the Anthropic connection prewarm not leaving a reusable connection behind ([#22218](https://github.com/can1357/oh-my-pi/issues/22218))
+- Behind an auth broker, extension providers show their own quota in usage reports while a retry-after block is active, instead of a bare "Usage limit · exhausted" row ([#22144](https://github.com/can1357/oh-my-pi/pull/22144) by [@1zun4](https://github.com/1zun4))
+- Fixed Cursor sessions exposing unfiltered IDE tools in direct mode, burning turns on `GetDynamicTools` for `pi-agent` tools, replaying bare tool names for `pi-agent` calls in rebuilt history, and reusing stale pre-compaction relay or conversation state ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
+- Built-in provider streams now report the cancellation reason a caller supplied (such as "Interrupted by user") instead of a generic abort message; a bare cancellation still reports `Request was aborted` ([#20644](https://github.com/can1357/oh-my-pi/pull/20644) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Added `onProviderRetry` and `stallSignal` to `StreamOptions`. The callback reports the attempt, HTTP status, reason, and backoff before each provider retry; aborting the signal marks an in-flight request as stalled so it can be retried.
+
+### Changed
+
+- Tool-call errors for missing or unknown arguments now list the expected parameters and identify which are required ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens)).
+
+### Fixed
+
+- Switching to Claude no longer replays another model’s reasoning as assistant text, preventing reasoning-extraction refusals. To preserve structured reasoning notes in the original turns’ tool results, enable `StreamOptions.relocateDemotedReasoning`.
+- Antigravity CLI now keeps the conversation active across batches of tool calls and `/shake` history elisions. If a history replay is too large, it reports an error instead of silently dropping the latest prompt ([#22176](https://github.com/can1357/oh-my-pi/issues/22176), [#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
+- Fixed concurrent sessions signing out locally stored OAuth accounts when an auth broker is configured and another session has already used the refresh token.
+- Fixed GLM-style tool calls merging a later argument into the previous one when the model omits the argument’s opening tag ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens)).
+- Fixed OpenRouter Gemini models losing surrounding text from tool results.
+- Google, OpenAI, and Anthropic HTTP errors no longer include HTML error-page boilerplate. Google streams now retry transient Cloudflare 520–524 errors, connection resets, and Gemini malformed-response errors that occur before any output ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- Antigravity CLI models now receive full tool results even when the output exceeds the roughly 10 KB MCP limit, avoiding repeated reads caused by truncated previews ([#22175](https://github.com/can1357/oh-my-pi/issues/22175)).
+- Antigravity CLI keeps its live conversation when the model plans several tool calls in one response, running them as consecutive steps instead of replaying the whole history into a new conversation ([#22176](https://github.com/can1357/oh-my-pi/issues/22176))
+- Fixed concurrent omp sessions signing out locally stored OAuth accounts when an auth broker is configured and one session has already spent the refresh token.
+- Antigravity CLI keeps the live conversation across `/shake` elisions and rejects an oversized history replay instead of silently losing the latest prompt ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
+- Anthropic OAuth tokens that reject Claude Code `anthropic-beta` values (e.g. WIF workspace tokens refusing `tool-provenance-2026-10-26`) no longer fail every turn with HTTP 400: the refused betas are dropped on retry and for the rest of the session ([#22197](https://github.com/can1357/oh-my-pi/issues/22197))
+- Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
+- Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
+- Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Antigravity CLI models now see the full result of tools whose output exceeds agy's ~10 KB MCP limit instead of a truncated preview pointing at a file they cannot open, which made them re-run the same `read` ([#22175](https://github.com/can1357/oh-my-pi/issues/22175))
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Native judgments expose `gatewayRoute`, the provider and model that Bifrost reports actually serving the request ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Antigravity CLI preserves live conversations when older images are omitted to fit the provider’s image budget and reclaims idle processes to prevent runaway memory usage. Idle conversations resume on the next turn ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf), [#21757](https://github.com/can1357/oh-my-pi/issues/21757), [#21784](https://github.com/can1357/oh-my-pi/pull/21784) by [@koeria](https://github.com/koeria)).
+- Switching from Cursor Agent to Claude no longer sends unsigned reasoning blocks or exposes them as assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70)).
+- Judgment requests and answers now preserve question IDs such as `__proto__` ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Codex and OpenAI Responses now report cache-write token counts correctly when providers report them only by cache lifetime ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria)).
+- OpenAI-compatible Chat Completions now show tool arguments as they stream, so tool cards update immediately and subagents can start sooner ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Claude usage polling checks each account once per cycle regardless of API URL format. When the endpoint returns a rate limit, all accounts and sessions using it honor the server’s `Retry-After` delay ([#16950](https://github.com/can1357/oh-my-pi/issues/16950)).
+- Kiro GPT models now accept requests with reasoning effort without returning a schema validation error ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
+- Sessions on usage-ranked providers keep their API key until it hits a usage limit or fails authentication, and subagents start with their parent’s key. Anthropic also re-ranks keys after an hour of inactivity ([#12034](https://github.com/can1357/oh-my-pi/issues/12034), [#19974](https://github.com/can1357/oh-my-pi/pull/19974) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- GitHub Copilot’s Gemini models now retain reasoning context across tool calls ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
+- Responses requests through Bedrock gateways now recover when the gateway rejects encrypted reasoning from a different account or provider ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
+- `auth.accountPolicies[].reservePct` now applies to Extra Usage on usage-billed Anthropic Enterprise and Team seats. Sessions switch to another account when the reserve is reached and skip accounts with no Extra Usage remaining ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
+- Amazon Ergo on Bedrock now displays reasoning summaries as thinking and preserves reasoning context for later turns ([#21439](https://github.com/can1357/oh-my-pi/pull/21439) by [@Giardi77](https://github.com/Giardi77)).
+- With an updated auth broker, a failed OAuth refresh no longer disables an account whose credentials another session has already rotated. Older brokers still exhibit the previous behavior ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -146,7 +201,6 @@
 - Devin sessions now switch to another stored login when the current one's weekly quota is spent and it has no on-demand balance, instead of failing every request on it ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz))
 - The thinking-loop guard no longer aborts healthy reasoning written in Chinese, Japanese, Thai, or other unspaced scripts when the same English tool or metric names recur, and now also catches loops in that text ([#20096](https://github.com/can1357/oh-my-pi/issues/20096))
 - Pi-native stream requests now use a configured `Authorization` header regardless of its casing and fall back to the API key when the header is empty or absent ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy))
-- Built-in provider streams now report the cancellation reason a caller supplied (such as "Interrupted by user") instead of a generic abort message; a bare cancellation still reports `Request was aborted` ([#20644](https://github.com/can1357/oh-my-pi/pull/20644) by [@eggpeat](https://github.com/eggpeat))
 - Compaction and other one-shot requests now retry transient network failures such as `ETIMEDOUT` instead of stopping ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
 - A Devin per-model rate limit now blocks only that model until its stated reset, instead of marking every Devin model as out of usage while the account still has quota ([#21057](https://github.com/can1357/oh-my-pi/pull/21057) by [@Xytronix](https://github.com/Xytronix)).
 - Devin sessions now switch to another stored login when the current one has used up its weekly quota and has no on-demand balance ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).

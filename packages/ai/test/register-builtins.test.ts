@@ -79,11 +79,9 @@ function stalledProvider(progress = true) {
 	};
 }
 
-const baseContext: Context = { messages: [] };
-
 async function resultAfterCallerAbort(reason: unknown): Promise<AssistantMessage> {
 	const abortController = new AbortController();
-	const partialMessage = createAssistantMessage("stop");
+	const partialMessage = message("stop");
 	let providerSignal: AbortSignal | undefined;
 	const source = {
 		async *[Symbol.asyncIterator]() {
@@ -205,51 +203,29 @@ describe("register-builtins lazy streams", () => {
 					return source;
 				},
 			});
-
-			// reasoning:true would floor the watchdog at 600s for this id — the
-			// explicit 0 override must disable it entirely through the lazy
-			// wrapper, not fall back to any default (e.g. via a `||` regression).
-			const model = createModel({ reasoning: true, compat: { streamIdleTimeoutMs: 0 } });
-			expect(model.compat.streamIdleTimeoutMs).toBe(0);
-			let settled = false;
-			// First-event watchdog stays out of this case's scope (mirrors the
-			// direct-Anthropic 0-disable test): fake-timer advancement could
-			// otherwise outrun the microtask that consumes the first event.
-			const resultPromise = streamBedrock(model, baseContext, {
-				signal: abortController.signal,
-				streamFirstEventTimeoutMs: 0,
-			}).result();
-			void resultPromise.then(
-				() => {
-					settled = true;
-				},
-				() => {
-					settled = true;
-				},
-			);
-
-			await drainMicrotasksUntil(
-				() => steadyState,
-				"Bedrock mock stream did not reach steady-state idle for the compat-disabled watchdog test",
-			);
-			// Well past the generic 300s idle budget: the disabled watchdog must
-			// not classify the post-first-event silence as a stall.
-			vi.advanceTimersByTime(400_000);
-			await drainMicrotasksUntil(
-				() => vi.getTimerCount() === 0,
-				"lazy watchdog timer did not drain after advancing past the idle budget",
-			);
-			expect(settled).toBe(false);
-			expect(providerSignal?.aborted).toBe(false);
-
-			abortController.abort();
-			const result = await resultPromise;
-			expect(result.stopReason).toBe("aborted");
-			expect(result.errorMessage).toBe("Request was aborted");
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+			const advance = async (ms: number) => {
+				vi.advanceTimersByTime(ms);
+				for (let i = 0; i < 50; i++) await Promise.resolve();
+			};
+			const result = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: idleMs }).result();
+			await advance(0);
+			await advance(idleMs - 100);
+			work.resolve();
+			await advance(0);
+			await advance(idleMs - 1);
+			expect(signal?.aborted).toBe(false);
+			if (replies) {
+				source.push({ type: "done", reason: "stop", message: message() });
+				const settled = await result;
+				expect(settled.stopReason).toBe("stop");
+				expect(settled.errorMessage).toBeUndefined();
+			} else {
+				await advance(2);
+				expect(signal?.aborted).toBe(true);
+				expect(await result).toMatchObject({ stopReason: "error", errorMessage: stallMessage });
+			}
+		},
+	);
 
 	it("forwards a caller's abort label instead of replacing it with generic text", async () => {
 		const result = await resultAfterCallerAbort("Interrupted by user");
@@ -285,12 +261,16 @@ describe("register-builtins lazy streams", () => {
 	});
 
 	it("preserves an already-settled terminal HTTP result during an iterator abort race without waiting on a pending provider", async () => {
-		const partialMessage = createAssistantMessage("stop");
+		const partialMessage = message("stop");
 
 		// 1. Abort while iterator.next() is pending and source.result() already published a 404 AssistantMessage.
 		const abortFulfilled = new AbortController();
-		const terminalMessage = createAssistantMessage("error", "404 Not Found");
-		terminalMessage.errorStatus = 404;
+		const terminalMessage: AssistantMessage = {
+			...message("404 Not Found"),
+			stopReason: "error",
+			errorMessage: "404 Not Found",
+			errorStatus: 404,
+		};
 		const fulfilledSource = {
 			async *[Symbol.asyncIterator]() {
 				yield { type: "start", partial: partialMessage } as const;
@@ -408,7 +388,7 @@ describe("register-builtins lazy streams", () => {
 
 	it("preserves caller aborts while forwarding lazy provider streams", async () => {
 		const abortController = new AbortController();
-		const partialMessage = createAssistantMessage("stop");
+		const partialMessage = message("stop");
 		let providerSignal: AbortSignal | undefined;
 		const source = {
 			async *[Symbol.asyncIterator]() {
@@ -450,27 +430,56 @@ describe("register-builtins lazy streams", () => {
 		expect(result.errorMessage).toBe("Request was aborted");
 		expect(result.errorId).toBe(AIError.create(AIError.Flag.Abort));
 	});
-			const advance = async (ms: number) => {
-				vi.advanceTimersByTime(ms);
-				for (let i = 0; i < 50; i++) await Promise.resolve();
-			};
-			const result = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: idleMs }).result();
-			await advance(0);
-			await advance(idleMs - 100);
-			work.resolve();
-			await advance(0);
-			await advance(idleMs - 1);
-			expect(signal?.aborted).toBe(false);
-			if (replies) {
-				source.push({ type: "done", reason: "stop", message: message() });
-				const settled = await result;
-				expect(settled.stopReason).toBe("stop");
-				expect(settled.errorMessage).toBeUndefined();
-			} else {
-				await advance(2);
-				expect(signal?.aborted).toBe(true);
-				expect(await result).toMatchObject({ stopReason: "error", errorMessage: stallMessage });
-			}
-		},
-	);
+
+	describe("stallSignal", () => {
+		function hungProvider() {
+			const parked = Promise.withResolvers<void>();
+			setBedrockProviderModule({
+				streamBedrock: () =>
+					({
+						async *[Symbol.asyncIterator]() {
+							yield { type: "start", partial: message() } as const;
+							parked.resolve();
+							// Ignores its abort signal entirely: only the forwarder's race can end the stream.
+							await new Promise<never>(() => {});
+						},
+					}) as unknown as AssistantMessageEventStream,
+			});
+			return parked.promise;
+		}
+
+		it("fails a hung request as a retriable stall", async () => {
+			const parked = hungProvider();
+			const stall = new AbortController();
+			const result = streamBedrock(createModel(), baseContext, {
+				stallSignal: stall.signal,
+				streamIdleTimeoutMs: 0,
+				streamFirstEventTimeoutMs: 0,
+			}).result();
+			await parked;
+			stall.abort();
+			const final = await result;
+			expect(final).toMatchObject({
+				stopReason: "error",
+				errorMessage: "Provider stream stalled while waiting for the next event",
+			});
+			expect(final.errorId).toBeDefined();
+			expect(AIError.retriable(final.errorId)).toBe(true);
+		});
+
+		it("still reports a caller abort as aborted", async () => {
+			const parked = hungProvider();
+			const controller = new AbortController();
+			const stall = new AbortController();
+			const result = streamBedrock(createModel(), baseContext, {
+				signal: controller.signal,
+				stallSignal: stall.signal,
+				streamIdleTimeoutMs: 0,
+				streamFirstEventTimeoutMs: 0,
+			}).result();
+			await parked;
+			controller.abort();
+			expect(await result).toMatchObject({ stopReason: "aborted", errorMessage: "Request was aborted" });
+		});
+	});
 });

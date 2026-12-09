@@ -352,6 +352,19 @@ export const cfgThinkingProgressUpdates = register({
 	},
 });
 
+export const cfgRelocateForeignReasoning = register({
+	id: "relocateForeignReasoning",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Carry Foreign Reasoning to Claude",
+		description:
+			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -536,19 +549,6 @@ export const cfgIncludeWorkspaceTree = register({
 		label: "Include Workspace Tree",
 		description:
 			"Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified.",
-	},
-});
-
-/** Whether the system prompt carries a critical rule making `edit` mandatory for file edits; off omits edit guidance. */
-export const cfgEncourageEdits = register({
-	id: "encourageEdits",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "model",
-		group: "Prompt",
-		label: "Encourage Edits",
-		description: "Require the edit tool for file edits and forbid sed/perl/python edits",
 	},
 });
 

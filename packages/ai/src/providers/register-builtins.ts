@@ -142,6 +142,12 @@ function forwardStream<TApi extends Api>(
 ): void {
 	(async () => {
 		let abortedByWatchdog = false;
+		// A caller-declared stall fails the request like an idle timeout: abort the
+		// provider locally and stop awaiting it (the iterator races `requestSignal`).
+		const stallSignal = options.stallSignal;
+		const onStall = () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR));
+		if (stallSignal?.aborted) onStall();
+		else stallSignal?.addEventListener("abort", onStall, { once: true });
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
 			// Per-model catalog compat can widen the fallback watchdog for hosts
@@ -180,9 +186,12 @@ function forwardStream<TApi extends Api>(
 				onFirstItemTimeout: () =>
 					abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_FIRST_EVENT_TIMEOUT_ERROR)),
 				onAbort: () => {
-					abortedByWatchdog = true;
+					// A caller cancel stops the wrapper before the provider's own error settles:
+					// read what the provider already published. A local stall or watchdog abort
+					// throws its own timeout error here, which stays the surfaced error.
+					abortedByWatchdog = abortTracker.wasCallerAbort();
 				},
-				abortSignal: abortTracker.callerSignal,
+				abortSignal: abortTracker.requestSignal,
 				// The synthetic `start` event is yielded immediately by every provider before
 				// the upstream model has emitted any tokens. Treating it as the first "real"
 				// item would flip the watchdog from `firstItemTimeoutMs` to the much shorter
@@ -205,6 +214,8 @@ function forwardStream<TApi extends Api>(
 			const message = await createProviderStreamError(model, providerError, abortTracker);
 			target.push({ type: "error", reason: message.stopReason, error: message });
 			target.end(message);
+		} finally {
+			stallSignal?.removeEventListener("abort", onStall);
 		}
 	})();
 }

@@ -53,7 +53,7 @@ describe("a bash call's shell presentation", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-tool-shell-trace-");
+		tempDir = TempDir.createSync("pi-tool-shell-trace-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	});
 

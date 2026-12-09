@@ -60,7 +60,7 @@ describe("extension transcript presenters", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-transcript-presenter-");
+		tempDir = TempDir.createSync("pi-transcript-presenter-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		// Leaving a collab guest restores the local session's model, which needs auth for its provider.

@@ -223,6 +223,13 @@ class RemoteCredentials
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {
 		return remoteUnsubscribe(this.#remote.callSync("credentials.onDisabled", listener));
 	}
+	/** A source polls on its own timers; only main's `AuthStorage`, which workers resolve keys through, holds one. */
+	setSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} must be registered on the main thread, not a subagent worker`);
+	}
+	removeSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} lives on the main thread, not a subagent worker`);
+	}
 }
 
 /** Keys namespace of a worker `AuthStorage`; `source` and `keyless` read {@link RemoteAuthAvailability}. */

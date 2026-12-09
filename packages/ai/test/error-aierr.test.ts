@@ -85,8 +85,6 @@ describe("AIError.finalize", () => {
 		const controller = new AbortController();
 		controller.abort();
 		const result = await AIError.finalize(new Error("fetch failed"), { signal: controller.signal });
-	it("reports aborted when the caller signal is aborted", async () => {
-		const result = await AIError.finalize(new Error("cancelled"), { signal: AbortSignal.abort() });
 		expect(result.stopReason).toBe("aborted");
 		expect(result.message).toBe("Request was aborted");
 		expect(result.id).toBe(AIError.create(AIError.Flag.Abort));

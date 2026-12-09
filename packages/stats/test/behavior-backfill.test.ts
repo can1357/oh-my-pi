@@ -8,7 +8,7 @@ import { getFrustrationDashboardStats } from "@oh-my-pi/omp-stats/frustration";
 import { getAgentDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-behavior-backfill-");
+installStatsTestIsolation("pi-stats-behavior-backfill-");
 
 /** A yelled user prompt and its reply; `agentSteer` adds an agent-attributed steer with the same prose. */
 async function writeSessionFile(agentSteer = false): Promise<string> {

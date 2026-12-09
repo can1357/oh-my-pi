@@ -1387,13 +1387,31 @@ describe("openai-codex streaming", () => {
 	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
-			if (request.signal?.aborted) throw request.signal.reason;
-			if (index < stalls) return createStalledErrorResponse(200, request.signal);
-			return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (!request.signal) throw new Error("expected Codex request signal");
+			const signal = request.signal;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						start(controller) {
+							signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+						},
+						pull() {
+							// Let the pending read return to the iterator so it can arm the
+							// SSE first-event watchdog before advancing the clock.
+							queueMicrotask(() => vi.advanceTimersByTime(10));
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
 		});
 	}
 
 	it("recovers an empty SSE watchdog timeout without inheriting the aborted transport", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(1);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1407,6 +1425,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1422,6 +1441,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
+		vi.useFakeTimers();
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {

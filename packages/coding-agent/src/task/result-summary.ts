@@ -91,6 +91,7 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			handedOffJobs: result.handedOffJobs?.map(job => ({ id: job.id, label: escapeHarnessTags(job.label) })),
 		});
 	if (result.outputPath === undefined) return render(false);
 	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);

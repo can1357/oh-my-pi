@@ -78,7 +78,7 @@ async function writer(sock: string) {
 }
 
 it("routes same-step owners independently and rejects deliveries after revoke, disconnect and restart", async () => {
-	using temp = TempDir.createSync("@omp-touch-");
+	using temp = TempDir.createSync("omp-touch-");
 	const sock = ipcEndpoint(temp.path(), "touch");
 	const token = crypto.randomUUID();
 	const file = Buffer.from(temp.join("same.txt"));
@@ -160,7 +160,7 @@ it("routes same-step owners independently and rejects deliveries after revoke, d
 });
 
 it("snapshots while the host JS thread is blocked and pins the daemon only while a route is held", async () => {
-	using temp = TempDir.createSync("@omp-touch-git-");
+	using temp = TempDir.createSync("omp-touch-git-");
 	const { cwd } = await initWorktreeFixture(temp, [], {
 		files: { ".gitignore": "outputs/\n*.scratch\n", "lesson.txt": "before\n" },
 	});
