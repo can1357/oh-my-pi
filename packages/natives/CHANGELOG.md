@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed snapcompact frames drawing wrong glyphs for Latin-1 characters (`»`, `·`, `é`, `ü`, and other `U+0080`–`U+00FF` code points) on macOS Menlo and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes
@@ -11,10 +15,6 @@
 ### Fixed
 
 - Canary builds now clean up native addon caches left by older releases, as release builds do
-
-### Fixed
-
-- Fixed snapcompact frames drawing wrong glyphs for Latin-1 characters (`»`, `·`, `é`, `ü`, and other `U+0080`–`U+00FF` code points) on macOS Menlo and similar fonts.
 
 ## [19.4.10] - 2026-12-09
 
