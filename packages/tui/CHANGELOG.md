@@ -8,6 +8,7 @@
 - Added `holdFirstFrame` to `startHost` and `Host.releaseFirstFrame()`: a native surface opens at once but sends its document only once the app releases it (at most 10 s later), so Tern keeps showing what it shows until the document is whole.
 
 ## [19.8.5] - 2026-12-20
+- Added pointer-aware terminal painting (`PaintContext.pointer`), segment hover/click routing in status bars, non-modal overlay click-through shielding, and no-op pointer motion render throttling ([#22334](https://github.com/can1357/oh-my-pi/pull/22334) by [@ltlly](https://github.com/ltlly))
 
 ### Changed
 

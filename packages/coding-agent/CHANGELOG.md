@@ -12,6 +12,21 @@
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
 - Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- Added fullscreen terminal mouse hover and click interactions for status bar segments (model, thinking level, context usage, CWD copy, subagents, background jobs), the running `[stop]` control, TODO HUD, queued messages, `/btw` inline overlay, and composer focus recovery ([#22334](https://github.com/can1357/oh-my-pi/pull/22334) by [@ltlly](https://github.com/ltlly))
+- Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
+- Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
+- Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
+- `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
+- `tab.goto` resolves a relative address against the page currently shown
+- Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
+- Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
+- `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
+- `omp collab list --json` reports `inputKind` (`approval`, `ask` or `dialog`) while a host waits for input ([#22028](https://github.com/can1357/oh-my-pi/pull/22028) by [@alphastorm](https://github.com/alphastorm))
+- `generate_image` works with an Antigravity CLI login, after the API-key image providers
+- ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
+- Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
+- Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
+- Added `omp mv --virtual`: relocates a project's OMP sessions, prompt history, and recaps for a directory you already moved, without touching the directory; sessions join any the destination already has
 
 ### Changed
 
