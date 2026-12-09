@@ -111,6 +111,26 @@ describe("RequestMonitor.finish", () => {
 
 		expect(message.longestSilenceMs).toBe(90_000);
 	});
+
+	it("counts a stream that answered and then sent nothing from its headers, but not a slow first event", () => {
+		const hung = begin();
+		hung.at(1_000);
+		void hung.hooks.onResponse?.({ status: 200, headers: {} });
+		hung.at(601_000);
+		const stalled = reply();
+		hung.monitor.finish(stalled);
+		expect(stalled.longestSilenceMs).toBe(600_000);
+
+		const slow = begin();
+		slow.at(1_000);
+		void slow.hooks.onResponse?.({ status: 200, headers: {} });
+		slow.at(70_000);
+		slow.hooks.onSseEvent?.(frame("message_start"));
+		slow.at(72_000);
+		const answered = reply();
+		slow.monitor.finish(answered);
+		expect(answered.longestSilenceMs).toBeUndefined();
+	});
 });
 
 describe("RequestMonitor.mirror", () => {

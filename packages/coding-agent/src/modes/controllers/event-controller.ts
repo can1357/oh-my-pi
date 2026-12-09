@@ -1452,6 +1452,18 @@ export class EventController {
 		this.#dropPendingReply();
 	}
 
+	/**
+	 * After a rebuild of `session`'s transcript that restored no streaming reply,
+	 * mount the reply view of its request in flight. Providers hold the reply's
+	 * `message_start` until its first content, so a request that is waiting or
+	 * stalled has no message to restore, only its trace.
+	 */
+	restorePendingReply(session: AgentViewSession): void {
+		const live = session.requests.live;
+		if (!live || live.endedAt !== undefined || this.ctx.viewSession !== session) return;
+		this.#presentPendingReply(live);
+	}
+
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
 	#repositionPendingReply(): void {
 		const trace = this.#pendingReply?.request.peek();

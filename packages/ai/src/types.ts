@@ -1614,8 +1614,8 @@ export interface AssistantMessage {
 	providerRetries?: ProviderRetry[];
 	/**
 	 * Longest silence of the stream (ms): the widest gap between data frames after the
-	 * first, or from the last one to the end. Stamped by the session at message_end,
-	 * only when it reached the session's notice threshold.
+	 * first, or from the last one (the response headers, when no frame came) to the end.
+	 * Stamped by the session at message_end, only when it reached the session's notice threshold.
 	 */
 	longestSilenceMs?: number;
 }
