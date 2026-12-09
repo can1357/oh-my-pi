@@ -355,8 +355,6 @@ export type CollabUiRequestDraft =
 			checkedIndices?: number[];
 			markableCount?: number;
 			helpText?: string;
-			/** Part of an ask or form dialog rather than an ordinary extension selector. */
-			ask?: boolean;
 			/** The select asks for a permission (a tool approval, a settings change), not an answer. */
 			approval?: boolean;
 	  }
@@ -364,8 +362,6 @@ export type CollabUiRequestDraft =
 			kind: "editor";
 			title: string;
 			prefill?: string;
-			/** A text answer in an ask or form dialog. */
-			ask?: boolean;
 	  };
 
 export type CollabUiRequest = CollabUiRequestDraft & { reqId: number };
