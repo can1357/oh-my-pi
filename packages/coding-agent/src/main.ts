@@ -28,6 +28,7 @@ import {
 	reportInvalidFlagValues,
 	reportUnrecognizedFlags,
 	validateGoalLaunch,
+	validateOutputSchemaLaunch,
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
@@ -155,6 +156,7 @@ import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
+import { resolveOutputSchema } from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -1495,6 +1497,8 @@ export async function buildSessionOptions(
 	activeSettings: Settings,
 	warn: (warning: string) => void = writeStartupWarning,
 	hydrateModelCaches: HydrateStartupModelCaches = modelRegistry.createStartupModelCacheHydrator(),
+	/** The `--output-schema` value, resolved by the caller before session resolution. */
+	outputSchema?: unknown,
 ): Promise<CreateAgentSessionOptions> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
@@ -1722,6 +1726,12 @@ export async function buildSessionOptions(
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
+	if (outputSchema !== undefined) {
+		// The run ends on a schema-validated `yield`; `--no-tools` then leaves exactly that tool.
+		options.outputSchema = outputSchema;
+		options.outputSchemaMode = parsed.outputSchemaMode;
+		options.requireYieldTool = true;
+	}
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];
@@ -1851,6 +1861,10 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
+		validateOutputSchemaLaunch(parsedArgs, isInteractive, isProtocolMode);
+		// Also before session resolution: a bad schema must not leave a forked/imported transcript behind.
+		const resolvedOutputSchema =
+			parsedArgs.outputSchema === undefined ? undefined : await resolveOutputSchema(parsedArgs.outputSchema);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -2186,6 +2200,7 @@ export async function runRootCommand(
 				settingsInstance,
 				startupWarning,
 				hydrateLaunchModelCaches,
+				resolvedOutputSchema,
 			);
 			return Object.assign(options, {
 				authStorage,
@@ -2705,6 +2720,8 @@ export async function runRootCommand(
 				planYolo: parsedArgs.planYolo,
 				mcpManager,
 				deadline: sessionOptions.deadline,
+				outputSchema: sessionOptions.outputSchema,
+				outputSchemaMode: sessionOptions.outputSchemaMode,
 			});
 			if ($env.PI_TIMING) logger.printTimings("print batch complete, including prompts");
 			await disposeSessionQuietly(session);
