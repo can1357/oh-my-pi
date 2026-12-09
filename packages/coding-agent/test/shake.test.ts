@@ -13,8 +13,11 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { type AgyConnection, AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -37,6 +40,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/shake-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 
 const usage: Usage = {
 	input: 16,
@@ -128,7 +132,7 @@ describe("AgentSession shake", () => {
 	let events: AgentSessionEvent[];
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-shake-");
+		tempDir = TempDir.createSync("pi-shake-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
@@ -668,13 +672,78 @@ describe("AgentSession shake", () => {
 			expect(summary).not.toContain("Dropped");
 		});
 
+		it("keeps live Antigravity thinking and sends only the next user message after block elisions", async () => {
+			const model = bundled("antigravity-cli", "gemini-4-neon");
+			session.agent.setModel(model);
+			const conversationId = crypto.randomUUID();
+			const prompts: ContentBlock[][] = [];
+			const stopped = Promise.withResolvers<number>();
+			const host = new AgyHost(tempDir.path(), {
+				startTransport: async options => {
+					const connection: AgyConnection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: conversationId }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async ({ prompt, sessionId }) => {
+							prompts.push(prompt);
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "reasoning" } },
+							});
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					};
+					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
+				},
+			});
+			session.agent.providerSessionState?.set(`antigravity-acp:test:${session.sessionId}`, host);
+			const step = async () => {
+				const writer = new StepWriter(model, new AssistantMessageEventStream());
+				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
+				await host.step(model, { messages }, {}, writer);
+				return writer.output;
+			};
+			try {
+				sessionManager.appendMessage(userText("start\n```ts\nconst old = true;\n```"));
+				sessionManager.appendCustomMessageEntry("notice", "<notice>\nold instructions\n</notice>", false);
+				const answer = await step();
+				sessionManager.appendMessage(answer);
+				syncAgent();
+
+				const elision = await session.shake("elide", {
+					config: { ...RESCUE_SHAKE_CONFIG, fenceMinTokens: 1 },
+				});
+				expect(elision.blocksDropped).toBe(2);
+				expect(await session.shake("thinking")).toMatchObject({
+					thinkingBlocksDropped: 0,
+					thinkingBlocksKept: 1,
+					tokensFreed: 0,
+				});
+				sessionManager.appendMessage(userText("latest request"));
+				await step();
+				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
+				host.close();
+				expect(await session.shake("thinking")).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 0 });
+			} finally {
+				host.close();
+			}
+		});
+
 		// GitHub Copilot binds native items to one connection (an answer item with an id is bound), so the
 		// session starts cold and the turn is rebuilt from `content`: its thinking leaves the wire form.
 		it.each([
 			{ name: "answer-only", items: [answerItem("answer", "msg_x")] },
 			{ name: "encrypted-reasoning", items: [encryptedReasoning("rs_cold"), answerItem("answer")] },
 		])("drops thinking of an $name turn a cold session rebuilds from content", async ({ items }) => {
-			const model = bundled("github-copilot", "gpt-5.4");
+			const model = bundled("github-copilot", "gpt-5.2");
 			session.agent.setModel(model);
 			const rebuilt = nativeTurn(model, "reasoning rebuilt from content ".repeat(1_000), "answer", items);
 			sessionManager.appendMessage(rebuilt);

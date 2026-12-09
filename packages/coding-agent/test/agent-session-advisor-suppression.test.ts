@@ -6,7 +6,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -37,6 +37,8 @@ interface SessionOptions {
 	advisor?: MockModelOptions;
 	tools?: AgentTool[];
 	advisorTools?: AgentTool[];
+	/** Hands the advisor's tools their loop call context. */
+	advisorToolContext?: boolean;
 	settings?: Record<string, unknown>;
 	extensionRunner?: AdvisorTestExtensionRunner;
 }
@@ -107,7 +109,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	const authStorages: AuthStorage[] = [];
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-suppress-");
+		tempDir = TempDir.createSync("pi-advisor-suppress-");
 	});
 
 	afterEach(async () => {
@@ -142,6 +144,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			advisorStreamFn: advisorMock?.stream,
 			advisorTools: opts.advisorTools ? fixedAdvisorTools(...opts.advisorTools) : undefined,
+			advisorGetToolContext: opts.advisorToolContext ? toolCall => ({ toolCall }) as AgentToolContext : undefined,
 			extensionRunner: opts.extensionRunner as never,
 		});
 		// Stands in for a background job result delivered by the yield queue's idle flush.
@@ -428,15 +431,15 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	it("releases a strict final-review wait on user stop and preserves its blocker without restarting the run", async () => {
 		const reviewParked = Promise.withResolvers<void>();
 		const releaseReview = Promise.withResolvers<void>();
-		// The advise-only turn would end the review, so an `exclusive` sibling tool holds it
-		// open after the blocker is already buffered at the open boundary.
+		// The advise-only turn would end the review, so a sibling tool that waits for the advise
+		// call holds it open after the blocker is already buffered at the open boundary.
 		const parkTool: AgentTool = {
 			name: "read",
 			label: "Read",
 			description: "Parks until released",
 			parameters: type({ "path?": "string" }),
-			concurrency: "exclusive",
-			execute: async () => {
+			execute: async (_id, _params, _signal, _onUpdate, context) => {
+				await context!.toolCall!.earlierSettled!(() => true);
 				reviewParked.resolve();
 				await releaseReview.promise;
 				return { content: [{ type: "text" as const, text: "audit.sql" }] };
@@ -461,6 +464,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				],
 			},
 			advisorTools: [parkTool],
+			advisorToolContext: true,
 			settings: { "advisor.syncBacklog": "strict" },
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);

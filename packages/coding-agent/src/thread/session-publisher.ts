@@ -54,8 +54,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
-import { deobfuscateAssistantContent } from "../secrets/message-transform";
-import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
@@ -178,32 +176,6 @@ function settingsSource(settings: Settings): SessionSettingsSource {
 	return { base: current ?? null, layers };
 }
 
-/** `entry` as the transcript shows it: model-authored text with secret placeholders restored. */
-function displayEntry(entry: SessionEntry, obfuscator: SecretObfuscator): SessionEntry {
-	if (entry.type === "message" && entry.message.role === "assistant") {
-		const content = deobfuscateAssistantContent(obfuscator, entry.message.content);
-		return content === entry.message.content ? entry : { ...entry, message: { ...entry.message, content } };
-	}
-	if (entry.type === "compaction") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		const shortSummary = entry.shortSummary === undefined ? undefined : obfuscator.deobfuscate(entry.shortSummary);
-		return summary === entry.summary && shortSummary === entry.shortSummary
-			? entry
-			: { ...entry, summary, shortSummary };
-	}
-	if (entry.type === "branch_summary") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		return summary === entry.summary ? entry : { ...entry, summary };
-	}
-	return entry;
-}
-
-/** Wire copies of `entries` in display form. */
-function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | undefined): SessionEntry[] {
-	if (!obfuscator?.hasSecrets()) return toWireData(entries);
-	return toWireData(entries.map(entry => displayEntry(entry, obfuscator)));
-}
-
 /** Publishes one worker-homed session to main; see the module doc. */
 export class SessionPublisher {
 	readonly session: AgentSession;
@@ -236,6 +208,7 @@ export class SessionPublisher {
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
+	readonly #unsubscribeSpeculationState: () => void;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -268,6 +241,7 @@ export class SessionPublisher {
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
+		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -316,6 +290,7 @@ export class SessionPublisher {
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
+		this.#unsubscribeSpeculationState();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -472,14 +447,13 @@ export class SessionPublisher {
 			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
 		if (extends_ && current.length === published.length) return undefined;
 		this.#entriesRevision = revision;
-		const obfuscator = this.session.obfuscator;
 		if (extends_) {
 			const added = current.slice(published.length);
 			for (const entry of added) published.push(entry);
-			return { kind: "append", entries: displayEntries(added, obfuscator) };
+			return { kind: "append", entries: toWireData(added) };
 		}
 		this.#entries = [...current];
-		return { kind: "replace", entries: displayEntries(this.#entries, obfuscator) };
+		return { kind: "replace", entries: toWireData(this.#entries) };
 	}
 
 	#publishView(): void {
@@ -561,6 +535,7 @@ export class SessionPublisher {
 			contextUsageRevision: session.contextUsageRevision,
 			contextUsage: toWireData(session.getContextUsage()),
 			isRetrying: session.isRetrying,
+			isRetryRequestInFlight: session.isRetryRequestInFlight,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
 			hasInterruptibleInput: session.hasInterruptibleInput,

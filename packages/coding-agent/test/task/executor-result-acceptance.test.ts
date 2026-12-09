@@ -48,10 +48,17 @@ interface SessionHarness {
 	promptEntered: Promise<void>;
 	emitTerminalYield(data: unknown): void;
 	emitAssistantText(text: string): void;
-	emitAssistantContent(content: AssistantMessage["content"]): void;
+	emitAssistantContent(content: AssistantMessage["content"], stopReason?: AssistantMessage["stopReason"]): void;
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
 	emitToolResult(toolName: string, text: string): void;
+	emitReadResult(): void;
+	/** The session restarting an ended run with a todo reminder. */
+	emitTodoReminder(): void;
+	/** The session starting a loop on a new prompt; a synthetic prompt is a developer message. */
+	emitPrompt(text: string, role?: "user" | "developer"): void;
+	/** Developer context the agent loop injects mid-turn, such as a tool-call correction. */
+	emitLoopContext(text: string): void;
 	wakeObserver(): WakeObserver | undefined;
 }
 
@@ -72,8 +79,11 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			toolName,
 			result: { content: [{ type: "text", text }], details },
 		});
-	const emitAssistantContent = (content: AssistantMessage["content"]) => {
-		const message = { role: "assistant", content, stopReason: "stop", timestamp: Date.now() } as AssistantMessage;
+	const emitAssistantContent = (
+		content: AssistantMessage["content"],
+		stopReason: AssistantMessage["stopReason"] = "stop",
+	) => {
+		const message = { role: "assistant", content, stopReason, timestamp: Date.now() } as AssistantMessage;
 		messages.push(message);
 		fake.say(message);
 	};
@@ -85,6 +95,42 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
+		emitReadResult: () => {
+			emitAssistantContent(
+				[
+					{ type: "text", text: "Checking." },
+					{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } },
+				],
+				"toolUse",
+			);
+			fake.emit({
+				type: "message_end",
+				message: {
+					role: "toolResult",
+					toolCallId: "read-1",
+					toolName: "read",
+					content: [{ type: "text", text: "file contents" }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			});
+		},
+		emitTodoReminder: () => {
+			fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 });
+			fake.emit({ type: "agent_start" });
+		},
+		emitPrompt: (text, role = "user") => {
+			fake.emit({ type: "agent_start" });
+			fake.emit({
+				type: "message_end",
+				message: { role, content: [{ type: "text", text }], timestamp: Date.now() },
+			});
+		},
+		emitLoopContext: text =>
+			fake.emit({
+				type: "message_end",
+				message: { role: "developer", content: [{ type: "text", text }], timestamp: Date.now() },
+			}),
 		wakeObserver: () => wakeObserver,
 	};
 	const fake = fakeSession({
@@ -187,7 +233,7 @@ describe("runSubprocess result acceptance", () => {
 
 	beforeEach(() => {
 		resetGlobals();
-		tempDir = TempDir.createSync("@omp-agent-result-");
+		tempDir = TempDir.createSync("omp-agent-result-");
 		artifactsDir = tempDir.path();
 	});
 
@@ -219,6 +265,30 @@ describe("runSubprocess result acceptance", () => {
 		// Launch milestone is the registration timestamp the acceptance must not move.
 		expect(settled?.createdAt).toBe(ref!.createdAt);
 	});
+
+	it.each(["no assistant message", "a reasoning-only stop"])(
+		"fails a first run that ends after a tool result with %s",
+		async ending => {
+			const harness = createHarness();
+			vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+				harness.emitReadResult();
+				if (ending === "a reasoning-only stop") {
+					harness.emitAssistantContent([{ type: "thinking", thinking: "I read the file." }]);
+				}
+				harness.emitAgentEnd();
+				return true;
+			});
+			mockCreateAgentSession(() => {
+				registerRunning(harness.session);
+				return harness.session;
+			});
+
+			expect(await runOnce()).toMatchObject({
+				exitCode: 1,
+				error: expect.stringContaining("ended after a tool result without answering"),
+			});
+		},
+	);
 
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
 		const harness = createHarness({ hangPrompt: true });
@@ -527,6 +597,45 @@ describe("runSubprocess result acceptance", () => {
 		},
 	);
 
+	it.each(["Parent", "OtherAgent"])(
+		"delivers an unanswered tool result as a failure to the parent (waker: %s)",
+		async waker => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			const harness = createHarness({ asyncJobManager: jobs });
+			const finish = idleChild(harness)([ircRecord(waker, "check the file")]);
+			harness.emitReadResult();
+			if (waker === "Parent") harness.emitAssistantContent([]);
+			harness.emitAgentEnd();
+			await finish?.(undefined);
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+
+			expect(jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status)).toEqual(["failed"]);
+			expect(delivered).toEqual([expect.stringContaining("ended after a tool result without answering")]);
+			expect(delivered[0]).toContain(`history://${AGENT_ID}`);
+		},
+	);
+
+	it("relays the failure to the parent when there is no job manager", async () => {
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const harness = createHarness();
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		expect((await notice)?.body).toContain("ended after a tool result without answering");
+	});
+
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
@@ -534,6 +643,7 @@ describe("runSubprocess result acceptance", () => {
 
 		const finish = observer([ircRecord("Parent", "fix the mask path too")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitReadResult();
 		// A conversational answer: the turn ends without a yield.
 		harness.emitAssistantText("mask path fixed too");
 		await finish?.(undefined);
@@ -610,6 +720,141 @@ describe("runSubprocess result acceptance", () => {
 			harness.emitAssistantText("Answer.");
 		});
 		expect(body).toBe("Answer.");
+	});
+
+	it("keeps the report a woken agent ended on when its todo-reminder reply only marks todos done", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "text", text: "Marking it done." },
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Todo marked done; the answer above stands.");
+		});
+		expect(body).toBe("Line 42 is fine.\n\nTodo marked done; the answer above stands.");
+	});
+
+	// Regression: a reminder reply's failed, empty or commentary-only first message ended the reply,
+	// so the `todo` call that followed counted as new work and the closing line replaced the report.
+	// The loop corrects a DSML tool call the model wrote as text and re-samples past its commentary.
+	it.each([
+		["a failed attempt", [], "error", undefined],
+		["an empty stop", [], "stop", undefined],
+		[
+			"commentary the loop re-samples after a correction",
+			[{ type: "text", text: "Marking it done." }],
+			"stop",
+			"The todo call was malformed; call todo again.",
+		],
+	] as const)(
+		"keeps a woken agent's report when its todo-reminder reply continues after %s",
+		async (_label, content, stop, correction) => {
+			const body = await peerWakeRelay(harness => {
+				harness.emitAssistantText("Line 42 is fine.");
+				harness.emitTodoReminder();
+				harness.emitAssistantContent([...content], stop);
+				if (correction) harness.emitLoopContext(correction);
+				harness.emitAssistantContent([
+					{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+				]);
+				harness.emitAssistantText("Todo marked done.");
+			});
+			expect(body).toBe("Line 42 is fine.\n\nTodo marked done.");
+		},
+	);
+
+	it("keeps each closing line when a second todo reminder follows a todo-only reply", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked line 42 done.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-2", name: "todo", arguments: { op: "done", task: "Check line 43" } },
+			]);
+			harness.emitAssistantText("Marked line 43 done.");
+		});
+		expect(body).toBe("Line 42 is fine.\n\nMarked line 42 done.\n\nMarked line 43 done.");
+	});
+
+	it("relays a todo-reminder reply alone when it restates the report it follows", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked done. Line 42 is fine.");
+		});
+		expect(body).toBe("Marked done. Line 42 is fine.");
+	});
+
+	// Regression: an aborted reminder reply stayed open, so the next prompt's `todo` call read as
+	// reconciling the list and its report was appended to the previous one.
+	it("relays the next prompt's own report after a todo-reminder reply is aborted", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([{ type: "text", text: "Mark" }], "aborted");
+			harness.emitPrompt("Now check line 43.");
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-2", name: "todo", arguments: { op: "init", items: ["Check line 43"] } },
+			]);
+			harness.emitAssistantText("Line 43 overflows on empty input.");
+		});
+		expect(body).toBe("Line 43 overflows on empty input.");
+	});
+
+	// Regression: a synthetic prompt (the forced wrap-up after a soft budget stop) is a developer
+	// message, so it left the reminder reply open and the wrap-up was appended to the old report.
+	it("relays a synthetic wrap-up prompt's own report after a todo-reminder reply", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked done.");
+			harness.emitPrompt("Wrap up now.", "developer");
+			harness.emitAssistantText("Line 42 is fine; nothing else changed.");
+		});
+		expect(body).toBe("Line 42 is fine; nothing else changed.");
+	});
+
+	// Regression: a failed reminder-reply message was skipped whole, so a Cursor-resolved call it had
+	// already run kept the reply open and the continuation's report was appended to the stale one.
+	it("relays only the continuation's report after a failed todo-reminder reply ran a Cursor-resolved call", async () => {
+		const body = await peerWakeRelay(harness => {
+			const resolvedCall: ToolCall & CursorExecResolvedCarrier = {
+				type: "toolCall",
+				id: "exec-1",
+				name: "edit",
+				arguments: { path: "src/a.ts" },
+			};
+			resolvedCall[kCursorExecResolved] = true;
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([resolvedCall], "error");
+			harness.emitAssistantText("Line 42 now handles empty input.");
+		});
+		expect(body).toBe("Line 42 now handles empty input.");
+	});
+
+	it("relays a todo-reminder reply's new report once the reply does more work", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+				{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } },
+			]);
+			harness.emitAssistantText("Line 42 overflows on empty input.");
+		});
+		expect(body).toBe("Line 42 overflows on empty input.");
 	});
 
 	it("does not relay narration that preceded a woken agent's last Cursor-resolved call", async () => {

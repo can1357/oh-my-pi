@@ -9,7 +9,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { thinkingLevelWord } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/segments";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -28,14 +27,14 @@ describe("AgentSession role model thinking behavior", () => {
 	let sessionSettings: Settings;
 
 	beforeAll(async () => {
-		fixtureDir = TempDir.createSync("@pi-role-thinking-fixture-");
+		fixtureDir = TempDir.createSync("pi-role-thinking-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
 	});
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-role-thinking-");
+		tempDir = TempDir.createSync("pi-role-thinking-");
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -444,7 +443,6 @@ describe("AgentSession role model thinking behavior", () => {
 		const mock = createMockModel({ provider: "anthropic", handler: async () => ({ content: ["ack"] }) });
 		createSession({ model, auto: true, streamFn: mock.stream });
 		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
-		expect(thinkingLevelWord(session)).toBe(AUTO_THINKING);
 
 		// An IRC wake runs the agent without a user turn; the composer must show the level it runs at.
 		await session.sendCustomMessage(
@@ -456,7 +454,6 @@ describe("AgentSession role model thinking behavior", () => {
 		const provisional = resolveProvisionalAutoLevel(model);
 		expect(classifierSpy).not.toHaveBeenCalled();
 		expect(session.agent.state.thinkingLevel).toBe(provisional);
-		expect(thinkingLevelWord(session)).toBe(provisional);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 

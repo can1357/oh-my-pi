@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -12,6 +12,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
@@ -25,7 +26,7 @@ interface CapturedJobRunContext {
 	signal: AbortSignal;
 	reportProgress: (text: string, details?: Record<string, unknown>) => Promise<void>;
 }
-type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<string>;
+type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<AsyncJobRunResult>;
 
 interface TanSessionEvent {
 	type: string;
@@ -50,7 +51,10 @@ interface CloneOptions {
 	prompt?: (clone: CloneHandle) => Promise<void>;
 	abort?: () => void;
 	sessionManager?: { appendSessionInit: (init: unknown) => void };
+	/** The reply the clone's prompt ends on, after {@link CloneOptions.prompt}. */
 	lastAssistantText?: string;
+	/** How that reply stopped; defaults to a normal stop. */
+	lastStopReason?: "stop" | "error";
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
 	mountedToolNames?: string[];
@@ -80,11 +84,19 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		}),
 		isAdvisorActive: vi.fn(() => false),
 		getToolByName: vi.fn(() => undefined),
-		prompt: vi.fn(async (_text?: string, _options?: unknown) => overrides.prompt?.(handle)),
+		prompt: vi.fn(async (_text?: string, _options?: unknown) => {
+			await overrides.prompt?.(handle);
+			handle.emit({ type: "message_end", message: assistantMessage(overrides.lastAssistantText ?? "done") });
+		}),
 		waitForIdle: vi.fn(async () => {}),
 		isRunActive: false,
 		waitForRunEnd: vi.fn(async () => {}),
-		getLastAssistantMessage: vi.fn(() => assistantMessage(overrides.lastAssistantText ?? "done", { timestamp: 0 })),
+		getLastAssistantMessage: vi.fn(() =>
+			assistantMessage(overrides.lastAssistantText ?? "done", {
+				timestamp: 0,
+				stopReason: overrides.lastStopReason ?? "stop",
+			}),
+		),
 		abort: vi.fn(overrides.abort ?? (() => {})),
 		dispose: vi.fn(async () => {}),
 	};
@@ -99,6 +111,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		clone,
 		appendMessage,
 		messages,
+		emit: handle.emit,
 		get subscribed() {
 			return listeners.size > 0;
 		},
@@ -121,7 +134,7 @@ interface ContextOptions {
 }
 
 function createContext(overrides: ContextOptions = {}) {
-	const tempDir = TempDir.createSync("@omp-tan-controller-");
+	const tempDir = TempDir.createSync("omp-tan-controller-");
 	harnessTempDirs.push(tempDir);
 	const parentFile = path.join(tempDir.path(), "parent.jsonl");
 	// The clone nests inside the parent's artifact directory, like a subagent.
@@ -263,6 +276,7 @@ describe("TanCommandController", () => {
 			harness.parentArtifactsDir,
 			undefined,
 			{
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile,
@@ -331,6 +345,19 @@ describe("TanCommandController", () => {
 		expect(harness.agentId).toBe("SwiftFalcon-2");
 	});
 
+	it("never names the clone after the local:// root, so a failed start keeps the root's files", async () => {
+		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("local");
+		const harness = createContext();
+		const planPath = path.join(harness.parentArtifactsDir, "local", "PLAN.md");
+		await Bun.write(planPath, "the plan");
+		harness.fork.mockRejectedValue(new Error("fork failed"));
+		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBe(false);
+		expect(harness.ctx.showError).toHaveBeenCalledWith("fork failed");
+		expect(await Bun.file(planPath).exists()).toBe(true);
+		expect(await Bun.file(planPath).text()).toBe("the plan");
+		expect(harness.fork.mock.calls[0]?.[4]?.sessionFile).toBe(path.join(harness.parentArtifactsDir, "local-2.jsonl"));
+	});
+
 	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
 		const tan = await dispatch("read local://paste-1.md");
 		tan.harness.getArtifactsDir.mockReturnValue(path.join(tan.harness.tempDir.path(), "other-session"));
@@ -345,7 +372,9 @@ describe("TanCommandController", () => {
 
 	describe("while its run awaits descendant work", () => {
 		async function awaitingRun(work: string, signal?: AbortSignal) {
-			const tan = await dispatch(work);
+			const tan = await dispatch(work, {
+				clone: { lastAssistantText: "preliminary answer; descendant work is pending" },
+			});
 			const waiting = Promise.withResolvers<void>();
 			const runEnded = Promise.withResolvers<void>();
 			tan.clone.isRunActive = true;
@@ -358,17 +387,16 @@ describe("TanCommandController", () => {
 
 		it("keeps the tangent alive until its run ends with the final answer", async () => {
 			const tan = await awaitingRun("integrate descendant results");
-			let answer = "preliminary answer; descendant work is pending";
-			tan.clone.getLastAssistantMessage.mockImplementation(() => assistantMessage(answer));
 			try {
 				// Racing the wait against completion makes a premature return fail immediately.
 				expect(
 					await Promise.race([tan.waiting.promise.then(() => "waiting"), tan.result.then(() => "returned")]),
 				).toBe("waiting");
 				expect(tan.clone.dispose).not.toHaveBeenCalled();
-				answer = "final answer incorporating the descendant results";
+				const answer = "final answer incorporating the descendant results";
+				tan.stub.emit({ type: "message_end", message: assistantMessage(answer) });
 				tan.runEnded.resolve();
-				expect(await tan.result).toBe(answer);
+				expect((await tan.result).text).toBe(answer);
 				expect(tan.clone.dispose).toHaveBeenCalledTimes(1);
 			} finally {
 				tan.runEnded.resolve();
@@ -442,7 +470,7 @@ describe("TanCommandController", () => {
 		const result = tan.run(abort.signal);
 		await promptStarted.promise;
 		abort.abort();
-		expect(await result).toBe("finished");
+		expect(await result).toEqual({ text: "finished", agentOutputPublished: false });
 		expect(tan.clone.abort).toHaveBeenCalled();
 		expect(tan.clone.dispose).toHaveBeenCalled();
 		expect(tan.created()).toEqual(
@@ -477,7 +505,7 @@ describe("TanCommandController", () => {
 		const unregister = vi.spyOn(registry, "unregister");
 		const tan = await dispatch("park me", { clone: { sessionManager: { appendSessionInit } } });
 
-		expect(await tan.run()).toBe("done");
+		expect((await tan.run()).text).toBe("done");
 		expect(appendSessionInit).toHaveBeenCalledWith({
 			systemPrompt: ["system prompt"],
 			task: "park me",
@@ -516,8 +544,57 @@ describe("TanCommandController", () => {
 		} finally {
 			release.resolve();
 		}
-		expect(await result).toBe("done");
+		expect((await result).text).toBe("done");
 		expect(observers.getSession(tan.harness.agentId!)?.status).toBe("completed");
+	});
+
+	// Regression: a finished tan never wrote `<id>.md`, so `agent://<id>` showed its progress
+	// and claimed it had no final output yet.
+	it("publishes its final report as the output agent:// serves", async () => {
+		const report = "Findings: the delivery queue drops results on retry.";
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: report } });
+
+		expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).text()).toBe(report);
+	});
+
+	// Regression: id allocation skips `.json` files, so an orphan `<id>.json` paired with the
+	// published `<id>.md` and `agent://<id>/<field>` answered with another agent's data.
+	it("drops a stale structured sidecar when it publishes its report", async () => {
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: "the report" } });
+		const sidecar = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.json`);
+		await Bun.write(sidecar, '{"verdict":"from another agent"}');
+
+		expect((await tan.run()).agentOutputPublished).toBe(true);
+		expect(await Bun.file(sidecar).exists()).toBe(false);
+	});
+
+	it("publishes nothing when its run ends on a provider error", async () => {
+		const tan = await dispatch("review the delivery queue", {
+			clone: { lastAssistantText: "the report", lastStopReason: "error" },
+		});
+
+		expect((await tan.run()).agentOutputPublished).toBe(false);
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).exists()).toBe(false);
+	});
+
+	// Regression: a cancel landing while the report was written left `<id>.md` behind, so
+	// `agent://<id>` served the output of a tan that ended aborted.
+	it("publishes nothing when it is cancelled while writing its report", async () => {
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: "the report" } });
+		const abort = new AbortController();
+		const write = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await write(file, content);
+			abort.abort();
+			return bytes;
+		});
+
+		expect(await tan.run(abort.signal)).toEqual({ text: "the report", agentOutputPublished: false });
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).exists()).toBe(false);
 	});
 
 	it("copies and persists the full enabled tool set and its mounted tool commands", async () => {

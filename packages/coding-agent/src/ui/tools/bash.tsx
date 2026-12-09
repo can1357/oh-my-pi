@@ -70,6 +70,8 @@ export interface BashRenderContext {
 	readonly timeout?: number;
 	/** Host lookup of mounted tools behind the run's tool commands. */
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
+	/** True when the card is sealed or settled historical replay; false when parked live. */
+	readonly frozen?: boolean;
 }
 
 /** Characters that make a command line more than one simple command (outside single quotes). */
@@ -144,9 +146,6 @@ export interface ShellConfig<TArgs> {
 	/** Draw the status line in the frame's top edge. */
 	readonly header: boolean;
 }
-
-/** Key prefix of the cards of the files a run changed (`details.changes`), which the terminal look draws under the output. */
-export const BASH_CHANGE_KEY = "change-";
 
 /** Collapsed output rows of a shell result. */
 const DEFAULT_PREVIEW_LINES = 10;
@@ -265,9 +264,12 @@ function runState(
 	isError: boolean,
 	isPartial: boolean,
 	cancelled: boolean,
+	frozen: boolean,
 ): RunState {
 	if (cancelled) return "cancelled";
-	if (details?.async?.state === "running") return "background";
+	if (details?.async?.state === "running" && (!frozen || (!isError && details.exitCode === undefined))) {
+		return "background";
+	}
 	if (isPartial) return "running";
 	if (details?.timedOut === true) return "timed-out";
 	if (isError || (details?.exitCode !== undefined && details.exitCode !== 0)) return "failed";
@@ -355,9 +357,9 @@ function footerStats(
 }
 
 /** The run box's quiet foot facts. */
-function footFacts(details: BashDetails | undefined, artifactId: string | undefined): string[] {
+function footFacts(details: BashDetails | undefined, artifactId: string | undefined, live: boolean): string[] {
 	const facts: string[] = [];
-	if (details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
+	if (live && details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
 	const service = details?.service;
 	if (service) {
 		facts.push(`Service ${service.name}`, service.state);
@@ -492,7 +494,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const details = result.details;
 			const context = state.renderContext as BashRenderContext | undefined;
 			const isError = result.isError === true;
-			const isPartial = state.isPartial;
+			const live = state.isPartial && !state.cancelled;
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
 			const output = stripped.text.trimEnd();
@@ -507,8 +509,10 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const ranIn = shell?.shellRanIn;
 			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
 			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
-			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
-			const elapsedMs = isPartial
+			const frozen =
+				state.cancelled === true || context?.frozen === true || (context?.frozen !== false && !state.isPartial);
+			const runStateValue = runState(details, isError, live, state.cancelled === true, frozen);
+			const elapsedMs = live
 				? state.elapsedMs
 				: runStateValue === "background"
 					? undefined
@@ -518,7 +522,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
 			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
 			const commandNodes = dispatches.map((dispatch, index) => {
-				const running = isPartial && index === dispatches.length - 1;
+				const running = live && index === dispatches.length - 1;
 				const nested: ToolViewState = {
 					expanded,
 					isPartial: running,
@@ -534,14 +538,6 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					/>
 				);
 			});
-			// The files the run changed, each as the edit or write tool's own card, under the output.
-			const changeNodes = (details?.changes ?? []).map((dispatch, index) => (
-				<ToolCommandNode
-					nodeKey={`${BASH_CHANGE_KEY}${index}`}
-					input={{ dispatch, resolveMounted: context?.resolveToolCommandMounted }}
-					state={{ expanded, isPartial: false, argsComplete: true, executionStarted: true }}
-				/>
-			));
 			const body: JSXNode = (
 				<RunBox nodeKey="run" tone={RUN_BOX_TONE[runStateValue]}>
 					{presentation ? (
@@ -558,12 +554,11 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					{!sole && output.trim().length > 0 && (
 						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
 					)}
-					{changeNodes}
 					<RunFoot
 						state={runStateValue}
 						exitCode={details?.exitCode}
 						elapsedMs={elapsedMs}
-						facts={footFacts(details, stripped.artifactId)}
+						facts={footFacts(details, stripped.artifactId, live)}
 						meta={meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined}
 					/>
 				</RunBox>
@@ -573,7 +568,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
 			).join(". ");
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
+				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !live),
 				body,
 				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
@@ -585,9 +580,17 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					header: config.header,
 					...(callIntent(args) ? { intent: callIntent(args) } : {}),
 					result: true,
-					outcome: isPartial ? "running" : isError ? (timedOut ? "warning" : "error") : "success",
+					outcome: live
+						? "running"
+						: state.cancelled
+							? "warning"
+							: isError
+								? timedOut
+									? "warning"
+									: "error"
+								: "success",
 					stats: footerStats(details, context?.timeout, stripped.artifactId, isError),
-					liveClock: isPartial && details?.wallTimeMs === undefined,
+					liveClock: live && details?.wallTimeMs === undefined,
 					...(warning ? { warning } : {}),
 					previewLines,
 					...(sole ? { sole } : {}),

@@ -289,13 +289,6 @@ function splitHms(totalSeconds: number): { hours: number; minutes: number; secon
 	return { hours, minutes, seconds };
 }
 
-/** Format seconds as `1h5m42s` (or `m:ss` below an hour) for details blocks. */
-export function formatVideoTimestamp(totalSeconds: number): string {
-	const { hours, minutes, seconds } = splitHms(totalSeconds);
-	if (hours > 0) return `${hours}h${minutes}m${String(seconds).padStart(2, "0")}s`;
-	return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
 function formatDurationLong(totalSeconds: number): string {
 	const { hours, minutes, seconds } = splitHms(totalSeconds);
 	const parts: string[] = [];
@@ -396,7 +389,7 @@ export async function extractVideoFramePng(
 	selector: VideoSelector,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
-	const tmp = await TempDir.create("@omp-video-frame-");
+	const tmp = await TempDir.create("omp-video-frame-");
 	try {
 		const out = tmp.join("frame.png");
 		if (selector.kind === "time") {
@@ -449,7 +442,7 @@ export async function decodeStillImageJpeg(
 			`ffmpeg ${release.major}.${release.minor} cannot decode tiled HEIF images such as camera photos; ffmpeg 8.1 or newer can.`,
 		);
 	}
-	const tmp = await TempDir.create("@omp-still-image-");
+	const tmp = await TempDir.create("omp-still-image-");
 	try {
 		const out = tmp.join("image.jpg");
 		let decodedBytes = 0;
@@ -495,7 +488,7 @@ export async function buildVideoContactSheetPng(
 	const thumbs = CONTACT_SHEET_THUMBS;
 	const cols = CONTACT_SHEET_COLS;
 	const rows = Math.ceil(thumbs / cols);
-	const tmp = await TempDir.create("@omp-video-sheet-");
+	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
 		const duration = meta.durationSec;
 		const times: number[] =
@@ -652,7 +645,7 @@ export async function buildChangedFrameContactSheetPng(
 	signal?: AbortSignal,
 ): Promise<ChangedFrameContactSheet> {
 	const maxTiles = Math.max(2, Math.min(12, Math.floor(options.maxTiles ?? 12)));
-	const tmp = await TempDir.create("@omp-video-change-sheet-");
+	const tmp = await TempDir.create("omp-video-change-sheet-");
 	try {
 		const raw = tmp.join("frames.gray");
 		await runFfmpeg(

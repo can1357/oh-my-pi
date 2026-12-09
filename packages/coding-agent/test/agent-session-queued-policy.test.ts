@@ -17,10 +17,9 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -217,7 +216,7 @@ describe("queued user delivery policy", () => {
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
-		const dir = TempDir.createSync("@pi-queued-memory-");
+		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -306,8 +305,8 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it.each(BACKENDS)("retries failed real %s recall on the next committed turn", async backendId => {
-		const fx = await setupMemory(backendId, attempt => {
+	it("retries failed real mnemopi recall on the next committed turn", async () => {
+		const fx = await setupMemory("mnemopi", attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
 			return "recovered recall";
 		});
@@ -317,6 +316,19 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recovered recall");
 		await session.prompt("already recalled");
 		expect(fx.recalls()).toBe(2);
+	});
+
+	it("does not retry failed real hindsight recall once its turn is delivered (#21424)", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		await session.prompt("lookup recovered");
+		// The first request went out without the recall; inserting it now would rewrite its cached prefix.
+		expect(fx.prompt(1)).not.toContain("recovered recall");
+		expect(fx.prompt(1)).toEqual(fx.prompt(0));
+		expect(fx.recalls()).toBe(1);
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
@@ -865,8 +877,8 @@ describe("queued user delivery policy", () => {
 				steering: [],
 				followUp: [],
 				[queue]: [
-					{ text: "dequeued input", images: [image] },
-					{ text: "queued after", images: [image] },
+					{ text: "dequeued input", images: [image], richText: ["dequeued input"] },
+					{ text: "queued after", images: [image], richText: ["queued after"] },
 				],
 			});
 			expect(agent.hasQueuedMessages()).toBe(false);
@@ -895,7 +907,10 @@ describe("queued user delivery policy", () => {
 		held.remove();
 
 		expect(delivered.filter(message => JSON.stringify(message).includes("dequeued"))).toEqual([]);
-		expect(restored).toEqual({ steering: [{ text: "dequeued steer" }], followUp: [{ text: "dequeued follow-up" }] });
+		expect(restored).toEqual({
+			steering: [{ text: "dequeued steer", images: undefined, richText: ["dequeued steer"] }],
+			followUp: [{ text: "dequeued follow-up", images: undefined, richText: ["dequeued follow-up"] }],
+		});
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 

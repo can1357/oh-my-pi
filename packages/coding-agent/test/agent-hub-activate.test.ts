@@ -26,6 +26,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type HubProps, type MountedHub, mountAgentHub } from "./helpers/agent-hub";
 
@@ -167,6 +168,23 @@ describe("Agent hub Enter activation", () => {
 		hub.dispose();
 	});
 
+	it.each(["running", "idle", "parked", "aborted"] as const)(
+		"Enter opens the transcript of a %s agent an extension runs elsewhere instead of focusing it",
+		status => {
+			const agents = new AgentRegistry();
+			agents.register(subAgent(AGENT_ID, { status, session: null, runsElsewhere: true }));
+			const focusAgent = vi.fn(async (_id: string) => {});
+			const openTranscript = vi.fn();
+			const hub = mount(agents, { focusAgent, openTranscript });
+
+			hub.press("enter");
+
+			expect(openTranscript.mock.calls).toEqual([[AGENT_ID, undefined]]);
+			expect(focusAgent).not.toHaveBeenCalled();
+			hub.dispose();
+		},
+	);
+
 	it("a focus failure keeps the hub open and shows the error as a notice", async () => {
 		const message = 'Agent "X" is aborted and cannot be revived';
 		const agents = new AgentRegistry();
@@ -184,7 +202,7 @@ describe("Agent hub Enter activation", () => {
 	});
 
 	it("lists persisted subagent session files and their nested lineage after restart", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-persisted-");
+		using tempDir = TempDir.createSync("omp-agent-hub-persisted-");
 		const { hub, agents } = await persistedHub(tempDir.path(), {
 			"Worker.jsonl": childJsonl("worker"),
 			"Worker/Child.jsonl": childJsonl("child"),
@@ -202,7 +220,7 @@ describe("Agent hub Enter activation", () => {
 	});
 
 	it("ranks restored subagents by recency rather than readdir order", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-persisted-order-");
+		using tempDir = TempDir.createSync("omp-agent-hub-persisted-order-");
 		// Alphabetical readdir order (Aaa, Bbb, Ccc) is the reverse of recency.
 		const ids = ["Aaa", "Bbb", "Ccc"];
 		const { hub } = await persistedHub(
@@ -216,7 +234,7 @@ describe("Agent hub Enter activation", () => {
 	});
 
 	it("stops persisted discovery when the Hub is disposed", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-disposed-scan-");
+		using tempDir = TempDir.createSync("omp-agent-hub-disposed-scan-");
 		const sessionFile = path.join(tempDir.path(), "main.jsonl");
 		await Bun.write(sessionFile, "");
 		await Bun.write(path.join(tempDir.path(), "main", "Worker.jsonl"), "");
@@ -230,7 +248,7 @@ describe("Agent hub Enter activation", () => {
 	});
 
 	it("restores saved task metadata, timestamps, model role, usage, spend, and tool totals", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-persisted-metadata-");
+		using tempDir = TempDir.createSync("omp-agent-hub-persisted-metadata-");
 		const lastActivity = new Date("2026-07-30T01:15:00.000Z");
 		const task =
 			"Complete the assignment below, thoroughly:\n\n# Target\nInspect dependency boundaries and report unsafe coupling.\n\n# Change\nRead the implementation.";
@@ -300,7 +318,7 @@ describe("Agent hub Enter activation", () => {
 
 	it("yields to a macrotask at the configured streaming threshold", async () => {
 		vi.useFakeTimers();
-		using tempDir = TempDir.createSync("@omp-agent-hub-responsive-");
+		using tempDir = TempDir.createSync("omp-agent-hub-responsive-");
 		const sessionFile = path.join(tempDir.path(), "session.jsonl");
 		const entry = JSON.stringify({
 			type: "message",
@@ -339,7 +357,7 @@ describe("Agent hub Enter activation", () => {
 	});
 
 	it("does not generically revive active or tombstoned Vibe children copied by a post-exit fork", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-vibe-fork-");
+		using tempDir = TempDir.createSync("omp-agent-hub-vibe-fork-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
 		manager.appendModeChange("vibe");
 		const lifecycle = { version: 1, ownerId: "Main", parentSessionId: manager.getSessionId() };
@@ -393,8 +411,8 @@ describe("Agent hub data refresh coalescing", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	function mounted(agents: AgentRegistry): MountedHub {
-		const hub = mount(agents);
+	function mounted(agents: AgentRegistry, props: Partial<HubProps<AgentRecordLike>> = {}): MountedHub {
+		const hub = mount(agents, props);
 		cleanups.push(() => hub.dispose());
 		return hub;
 	}
@@ -402,22 +420,24 @@ describe("Agent hub data refresh coalescing", () => {
 	it("coalesces a synchronous registry burst into one refresh of the rows", async () => {
 		vi.useFakeTimers();
 		const agents = new AgentRegistry();
-		const hub = mounted(agents);
+		const observers = new SessionObserverRegistry();
+		const hub = mounted(agents, { observers });
 		await hub.handle.persistedReady;
-		// A refresh re-reads the registry; painting does not.
-		const refreshes = vi.spyOn(agents, "list");
+		// Each refresh reads the observers' sessions once, and nothing else does. Registry reads do not count
+		// refreshes: the first paint after registrations also reads the records once, to hand out name colours.
+		const refreshes = vi.spyOn(observers, "getSessions");
 
 		for (const id of ["BurstA", "BurstB", "BurstC"]) agents.register(subAgent(id));
 		expect(hub.text()).not.toContain("BurstA");
 		vi.advanceTimersByTime(99);
 		expect(refreshes).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
-		const burstReads = refreshes.mock.calls.length;
-		expect(burstReads).toBeGreaterThan(0);
+		const burstRefreshes = refreshes.mock.calls.length;
+		expect(burstRefreshes).toBeGreaterThan(0);
 		// Three registrations cost what one does: a single refresh.
 		agents.register(subAgent("Single"));
 		vi.advanceTimersByTime(100);
-		expect(refreshes.mock.calls.length).toBe(burstReads * 2);
+		expect(refreshes.mock.calls.length).toBe(burstRefreshes * 2);
 		for (const id of ["BurstA", "BurstB", "BurstC"]) expect(hub.text()).toContain(id);
 	});
 

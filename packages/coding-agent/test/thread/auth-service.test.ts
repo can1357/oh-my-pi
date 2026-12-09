@@ -146,6 +146,29 @@ describe("auth thread service", () => {
 		expect((await probe.generations()).length).toBe(seen);
 	});
 
+	it("lets worker advisors tell a newly unblocked credential from a still-blocked sibling", async () => {
+		const { a, b } = await storeAccounts();
+		const unblock = Date.now() + 60_000;
+		for (const credentialId of [a, b]) {
+			storage.blocks.upsert({
+				credentialId,
+				providerKey: `${PROVIDER}:oauth`,
+				blockScope: "",
+				blockedUntilMs: unblock,
+			});
+		}
+		expect(await probe.credentialBlocks(PROVIDER, "review-model")).toEqual([
+			expect.objectContaining({ credentialId: a, blockedUntilMs: unblock }),
+			expect.objectContaining({ credentialId: b, blockedUntilMs: unblock }),
+		]);
+
+		storage.blocks.delete(a, `${PROVIDER}:oauth`, "");
+		const unblocked = (await probe.credentialBlocks(PROVIDER, "review-model"))
+			.filter(row => row.blockedUntilMs === undefined)
+			.map(row => row.credentialId);
+		expect(unblocked).toEqual([a]);
+	});
+
 	it("answers worker auth availability from one cached batch until main's credentials change", async () => {
 		// Main lists stored providers once per batch.
 		const batches = vi.spyOn(storage.credentials, "all");

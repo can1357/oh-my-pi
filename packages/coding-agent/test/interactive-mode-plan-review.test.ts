@@ -185,7 +185,7 @@ describe("InteractiveMode plan review rendering", () => {
 	beforeAll(async () => {
 		initTheme();
 		resetSettingsForTest();
-		sharedTempDir = TempDir.createSync("@pi-plan-review-shared-");
+		sharedTempDir = TempDir.createSync("pi-plan-review-shared-");
 		await Settings.init({ inMemory: true, cwd: sharedTempDir.path() });
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -205,7 +205,7 @@ describe("InteractiveMode plan review rendering", () => {
 	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-plan-review-");
+		tempDir = TempDir.createSync("pi-plan-review-");
 		const model = modelRegistry.find("anthropic", SONNET_ID);
 		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
 		session = new AgentSession({
@@ -361,7 +361,6 @@ describe("InteractiveMode plan review rendering", () => {
 			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
-		expect(mode.planModePaused).toBe(!confirms);
 	});
 
 	it("forwards each submitted plan to the review overlay", async () => {
@@ -675,7 +674,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await secondApproval;
 	});
 
-	it("pausing plan mode closes an open review so it cannot approve the paused plan", async () => {
+	it("exiting plan mode closes an open review and keeps the unapproved draft", async () => {
 		await enterPlanMode({}, "# Plan\n\nEdit files.");
 		const prompt = stubPrompt();
 		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
@@ -686,12 +685,13 @@ describe("InteractiveMode plan review rendering", () => {
 		term.press("enter");
 		await settled;
 
-		expect(mode.planModePaused).toBe(true);
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nEdit files.");
 		expect(mode.shell.overlays.open()).toBe(false);
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
-	it("a dismissed review cannot inject an approved plan after /plan pauses", async () => {
+	it("a dismissed review cannot inject an approved plan after /plan exits", async () => {
 		mode.stop();
 		await mode.shell.stop();
 		term.dispose();
@@ -731,7 +731,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 		await session.prompt("What does the second step mean?");
 
-		expect(session.sessionManager.buildSessionContext().mode).toBe("plan_paused");
+		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
 		expect(messageCounts).toEqual([1]);
 	});
 
@@ -1383,6 +1383,26 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
 	);
+
+	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
+		await enterPlanMode({ default: SONNET, plan: OPUS });
+		// Two short messages pass the command's gate but fit the kept tail: session.compact() rejects as a no-op.
+		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
+		pick("compact");
+		let executedOn: string | undefined;
+		vi.spyOn(session, "prompt").mockImplementation(async () => {
+			executedOn = session.model?.id;
+			return undefined as never;
+		});
+		const error = vi.spyOn(mode, "showError");
+
+		await approve();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(executedOn).toBe(SONNET_ID);
+		expect(session.model?.id).toBe(SONNET_ID);
+	});
 
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();

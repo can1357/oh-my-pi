@@ -261,21 +261,7 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
-	const plan = facts.plan;
-	if (plan && (plan.enabled || plan.paused)) {
-		if (plan.paused) {
-			return view(
-				input,
-				[span("Plan (paused)", "warning")],
-				[
-					{ icon: "plan", s: "warning" },
-					{ t: "Plan", s: "warning" },
-					{ icon: "pause", s: "warning", space: "before", else: " (paused)" },
-				],
-				"plan",
-				"warning",
-			);
-		}
+	if (facts.plan) {
 		return view(
 			input,
 			[span("Plan", nativeAccent(input, "accent"))],
@@ -374,6 +360,9 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
+	const truncate = opts.truncate === "end" ? "end" : "start";
+	// The head is cut in terminal cells, like every other width-bound label here.
+	const clamp = truncate === "end" ? (text: string, max: number) => truncateToWidth(text, max) : clampStart;
 	const href = pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
@@ -384,23 +373,23 @@ function pathSeg(input: SegInput): SegView {
 			pathSpans(label),
 			[
 				{ icon: "worktree", s },
-				{ t: clampStart(label, max), s, href },
+				{ t: clamp(label, max), s, href },
 			],
 			"worktree",
 		);
-		return { ...out, look: { ...out.look, truncate: "start" } };
+		return { ...out, look: { ...out.look, truncate } };
 	}
 	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
-	const spans = pathSpans(opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text);
+	const spans = pathSpans(opts.maxLength !== undefined ? clamp(shown.text, opts.maxLength) : shown.text);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
 	const pieces: LookPiece[] = [
 		{ icon: shown.scratch && strip ? "scratchFolder" : "folder", s },
-		{ t: clampStart(shown.text, max), s, href },
+		{ t: clamp(shown.text, max), s, href },
 	];
 	if (repo) pieces.push({ t: repo, s });
 	const out = view(input, spans, pieces, shown.scratch && strip ? "scratch-folder" : "folder");
-	return { ...out, look: { ...out.look, truncate: "start" } };
+	return { ...out, look: { ...out.look, truncate } };
 }
 
 function gitSeg(input: SegInput): SegView | null {
@@ -557,7 +546,8 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !resets)) {
+	const limited = quota?.limitedAccounts;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -575,6 +565,14 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
 	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	if (limited) {
+		const spans = [
+			span("limited "),
+			span(`${limited.count}/${limited.total}`, limited.count < limited.total ? "warning" : "error"),
+		];
+		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
+		groups.push(spans);
+	}
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;

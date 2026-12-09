@@ -15,6 +15,7 @@ import {
 	type Message,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -58,6 +59,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -419,7 +421,7 @@ function nextSessionEvent(session: AgentSession, type: AgentSessionEvent["type"]
 
 /** Runs `run` against a throwaway dir and auth DB, isolated from the shared fixture's keys and caches. */
 async function withScratchAuth(run: (dir: TempDir, auth: AuthStorage) => Promise<void>): Promise<void> {
-	using dir = TempDir.createSync("@omp-fallback-scratch-");
+	using dir = TempDir.createSync("omp-fallback-scratch-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		await run(dir, auth);
@@ -468,8 +470,8 @@ function copilotLongContextPair(baseId: string): [Model<Api>, Model<Api>] {
  * an id the online refresh supplies; `publishVariant` stands in for that refresh writing the row.
  */
 async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage) {
-	const cachedPair = copilotLongContextPair("gpt-5.6-terra");
-	const laterPair = copilotLongContextPair("gpt-5.6-sol");
+	const cachedPair = copilotLongContextPair("claude-opus-5.5");
+	const laterPair = copilotLongContextPair("gpt-5.3-codex");
 	auth.keys.setRuntime("github-copilot", "ghp_startup_validation_token");
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
@@ -607,6 +609,54 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
 		]);
+	});
+
+	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
+		const codex = bundled("openai-codex/gpt-6.2-sol");
+		const opus = "anthropic/claude-opus-5-5";
+		const failure = await AIError.finalize(
+			createCodexProviderStreamError({
+				type: "error",
+				error: { code: "usage_limit_reached", message: "The usage limit has been reached" },
+			}),
+			{ api: codex.api, provider: codex.provider, model: codex.id },
+		);
+		const handoff = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => handoff.promise);
+		const jobs = new AsyncJobManager({});
+		const { session, requested, contexts, events } = h.fallback({
+			model: codex,
+			chains: [opus],
+			settings: {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 268_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["handoff"],
+			},
+			agent: { convertToLlm },
+			session: { agentId: "Main", asyncJobManager: jobs },
+			respond: {
+				[sel(codex)]: [
+					{ content: ["Initial answer"], usage: { input: 256_500, output: 100 } },
+					finalizedErrorStream(codex, failure),
+				],
+			},
+		});
+		try {
+			await turn(session, "Start the lead session");
+			expect(session.compactionSpeculation).toBe("running");
+
+			jobs.register("task", "Background analysis", async () => "Background analysis finished", { ownerId: "Main" });
+			await jobs.waitForOwnerJobs("Main");
+			await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([sel(codex), sel(codex), opus]);
+			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain("Background analysis finished");
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		} finally {
+			handoff.resolve("## Goal\nHandle the background result");
+		}
 	});
 
 	const SOFT_TOOL_ABORT =
@@ -1674,9 +1724,9 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an id-prefixed wildcard entry re-prefixing the bare id",
-			model: FLASH,
+			model: "google/gemini-3.5-flash",
 			chains: { "google/*": ["openrouter/google/*"] },
-			to: "openrouter/google/gemini-2.5-flash",
+			to: "openrouter/google/gemini-3.5-flash",
 			role: "google/*",
 		},
 		{
@@ -2525,8 +2575,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
@@ -2774,12 +2823,26 @@ describe("AgentSession retry fallback", () => {
 
 	it("keeps exact @-suffixed model IDs in fallback selectors", async () => {
 		const vertex = "google-vertex/claude-opus-4-8@default";
-		const { session, requested } = h.fallback({ model: MINI, chains: [vertex], respond: { [MINI]: [RATE_LIMITED] } });
+		// Vertex partner rows carry a `{project}`/`{location}` URL template; the registry only offers them
+		// once both are configured.
+		const savedEnv = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"].map(key => [key, process.env[key]] as const);
+		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
+		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
+		try {
+			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"));
+			const { session, requested } = h.fallback({
+				model: MINI,
+				chains: [vertex],
+				respond: { [MINI]: [RATE_LIMITED] },
+			});
 
-		await turn(session);
+			await turn(session);
 
-		expect(requested).toEqual([MINI, vertex]);
-		expect(sel(session.model!)).toBe(vertex);
+			expect(requested).toEqual([MINI, vertex]);
+			expect(sel(session.model!)).toBe(vertex);
+		} finally {
+			for (const [key, value] of savedEnv) restoreEnvValue(key, value);
+		}
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
@@ -2962,6 +3025,51 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(expected.at(-1)!);
 	});
 
+	it("names the fallback skipped for context fit when the provider's wait ends the saga (#21531)", async () => {
+		// The only candidate cannot hold the live prompt, so it is never sent. The saga must say so,
+		// not only report the provider's wait.
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxDelayMs": 100 },
+			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(
+					`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`,
+				),
+			}),
+		]);
+	});
+
+	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+			respond: model =>
+				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).not.toContain(MINI);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
+			}),
+		]);
+	});
+
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
@@ -3052,7 +3160,7 @@ describe("AgentSession retry fallback", () => {
 		withScratchAuth(async (dir, auth) => {
 			const { registry, variantSelector, publishVariant } = await hydrateCopilotCacheWithoutVariant(dir, auth);
 			expect(registry.getProviderDiscoveryState("github-copilot")?.status).toBe("cached");
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeUndefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeUndefined();
 			const unknown = chainWarning("github-copilot/no-such-model");
 			// An embedder managing discovery itself never starts a background refresh, so nothing would lift a deferral.
 			expect(chainSession(h, registry, ["github-copilot/no-such-model"]).configWarnings).toContain(unknown);
@@ -3064,7 +3172,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.configWarnings).not.toContain(unknown);
 			await warningsChanged;
 
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeDefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeDefined();
 			expect(session.configWarnings).not.toContain(chainWarning(variantSelector));
 			expect(session.configWarnings.filter(message => message === unknown)).toHaveLength(1);
 		}));

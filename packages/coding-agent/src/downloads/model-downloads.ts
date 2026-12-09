@@ -127,6 +127,13 @@ export class ModelDownloadActivity {
 		load.tracker?.fail(error.split("\n", 1)[0] || "model load failed");
 	}
 
+	/** End every load still open (e.g. worker shutdown/termination). */
+	failAllOpen(error: string): void {
+		for (const key of this.#loads.keys()) {
+			this.failOpen(key, error);
+		}
+	}
+
 	#report(modelKey: string, load: ModelLoad, update: DownloadProgressUpdate): void {
 		if (load.tracker) load.tracker.update(update);
 		else load.tracker = trackDownload(this.#label(modelKey), update);

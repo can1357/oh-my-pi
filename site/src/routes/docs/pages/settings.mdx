@@ -1,0 +1,254 @@
+---
+group: Customize
+slug: settings
+title: Settings
+lede: Find where a setting lives, change it from the session or the shell, and know which value wins.
+---
+
+omp runs without a config file. Every setting has a built-in default, and you only write down the ones you change.
+
+There are two ways to change a setting: the `/settings` panel inside a session, and the `omp config` command in a shell. Both save to one YAML file, `~/.omp/agent/config.yml`. A project can override it with its own `.omp/config.yml`.
+
+```sh
+omp config set theme.dark catppuccin-macchiato   # change a value
+omp config get theme.dark                        # read the value in effect
+omp config reset theme.dark                      # go back to the default
+```
+
+## Change a setting in a session
+
+Run `/settings`. The panel groups settings into ten tabs: **Appearance**, **Model**, **Interaction**, **Context**, **Memory**, **Files**, **Shell**, **Tools**, **Tasks**, and **Providers**. Start typing to search across all of them by name.
+
+A change applies to the running session right away and is saved to your global config. Each tab shows how many values you have changed, and a changed row shows its default.
+
+The panel does not list every setting. Lists and numbers without preset choices are edited with `omp config` or directly in the YAML file.
+
+## Change a setting from the shell
+
+Run `omp config` in the directory whose project settings you want included.
+
+| Command | What it does |
+|---|---|
+| `omp config list` | Prints every setting with its value in effect and its type or allowed values. |
+| `omp config list --scope global` | Prints only what your global file sets. Use `--scope project` for the project file. |
+| `omp config get <key>` | Prints one value in effect. |
+| `omp config set <key> <value>` | Saves a value to your global config. |
+| `omp config reset <key>` | Removes the key from your global config, so the default or another layer applies. |
+| `omp config path` | Prints the directory that holds `config.yml`. |
+
+Add `--json` to `list`, `get`, `set`, or `reset` for machine-readable output. `omp config` with no action is the same as `omp config list`.
+
+Keys are full dotted paths: `theme.dark`, not `theme`. Values are parsed by the setting's type:
+
+| Type | What to pass |
+|---|---|
+| On/off | `true`, `false`, `yes`, `no`, `on`, `off`, `1`, or `0` |
+| Number | A plain number |
+| Choice | One of the values `omp config list` shows for the key |
+| List | A JSON array, such as `omp config set disabledProviders '["ollama"]'` |
+| Map | A JSON object, such as `omp config set tools.approval '{"bash":"prompt"}'` |
+| Text | The rest of the line |
+
+`set` and `reset` always write the global file. When a project file, an overlay, or an environment variable still supplies the value in effect, `set` tells you which one.
+
+> **Note:** `omp config list` masks saved credentials. `omp config get` prints the one value you asked for unmasked.
+
+## Where settings live
+
+| Scope | Location | Written by |
+|---|---|---|
+| Global | `~/.omp/agent/config.yml` | `/settings`, `omp config set`, `omp config reset`, or your editor |
+| Profile | `~/.omp/profiles/<name>/agent/config.yml` | The same commands, run under `omp --profile <name>` |
+| Project | `.omp/config.yml` in the directory you start omp from | Your editor |
+| One run | Any YAML file passed with `--config <file>` | Never saved |
+| One run | Command-line flags such as `--approval-mode` and `--motion` | Never saved |
+
+The files are plain YAML. A dotted key becomes nested mappings:
+
+```yaml
+# ~/.omp/agent/config.yml
+theme:
+  dark: titanium
+tools:
+  approvalMode: write
+defaultThinkingLevel: medium
+```
+
+A profile is a separate setup with its own settings, sign-ins, and sessions. It replaces the global scope; it does not inherit from it. Put the flag before the command to inspect one: `omp --profile work config list`.
+
+## Which value wins
+
+From lowest to highest priority:
+
+1. Built-in defaults
+2. Global config (or the active profile's)
+3. Project config
+4. `--config` overlay files, in the order given
+5. Environment variables that a setting declares
+6. Command-line flags for this run
+
+Layers merge key by key. Lists are the exception: a list in a higher layer replaces the lower list instead of adding to it.
+
+```yaml
+# ~/.omp/agent/config.yml
+tools:
+  approvalMode: write
+disabledProviders: [anthropic, openai]
+
+# <repo>/.omp/config.yml
+tools:
+  approval:
+    bash: prompt
+disabledProviders: [groq]
+```
+
+Inside the repository, `tools.approvalMode` is still `write`, bash asks first, and only `groq` is disabled. Three rule lists behave differently: project entries in `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` are placed ahead of your global entries instead of replacing them.
+
+## Settings most people change
+
+Defaults below are the built-in values. `omp config get <key>` shows what is in effect for you.
+
+### Models and thinking
+
+| Setting | Default | What it does |
+|---|---|---|
+| `modelRoles` | unset | Maps a role such as `default`, `smol`, or `slow` to a model. See [Models & roles](/docs/roles). |
+| `defaultThinkingLevel` | `high` | How much reasoning thinking-capable models use. |
+| `hideThinkingBlock` | `false` | Hides thinking blocks in replies. |
+| `disabledProviders` | `[]` | Providers to remove from model selection, even when you are signed in. |
+| `advisor.enabled` | `false` | Pairs a second model that reviews each turn. See [Advisor](/docs/advisor). |
+
+### Approvals and safety
+
+| Setting | Default | What it does |
+|---|---|---|
+| `tools.approvalMode` | `yolo` | Which tool calls run without asking: `always-ask`, `always-ask-cached`, `write`, or `yolo`. See [Tool approvals](/docs/approvals). |
+| `tools.approval` | empty | Per-tool overrides, such as `bash: prompt`. |
+| `secrets.enabled` | `false` | Hides configured secrets and credential-shaped text before it reaches a provider. See [Credentials & secrets](/docs/secrets). |
+
+### Input and session behavior
+
+| Setting | Default | What it does |
+|---|---|---|
+| `steeringMode` | `one-at-a-time` | How messages you send during a turn are delivered: `one-at-a-time` or `all`. |
+| `followUpMode` | `one-at-a-time` | How queued follow-ups are delivered after a turn ends. |
+| `interruptMode` | `immediate` | Whether a steering message interrupts running tools (`immediate`) or waits (`wait`). |
+| `doubleEscapeAction` | `rewind` | What pressing Escape twice does: `rewind`, `tree`, or `none`. |
+| `tui.vimMode` | `false` | Vim-style editing in the prompt. |
+| `composer.predictions` | `true` | Suggests your next message as ghost text. |
+| `completion.notify` | `on` | Notifies you when a turn finishes or a plan is ready. |
+| `autoResume` | `false` | Reopens the most recent session in the current directory at startup. |
+| `plan.defaultOnStartup` | `false` | Starts every session in plan mode. |
+| `startup.quiet` | `false` | Skips the welcome screen and startup messages. |
+| `update.auto` | `false` | Installs updates in the background at startup. |
+
+### Appearance
+
+| Setting | Default | What it does |
+|---|---|---|
+| `theme.dark` | `titanium` | Theme used on a dark terminal background. |
+| `theme.light` | `light` | Theme used on a light terminal background. |
+| `symbolPreset` | `unicode` | Icon set: `unicode`, `nerd`, or `ascii`. |
+| `statusLine.preset` | `default` | Status line layout. See [Themes & status line](/docs/themes). |
+| `tui.screen` | `inline` | `inline` draws below your shell prompt; `fullscreen` takes over the terminal. |
+| `display.toolActivity` | `detailed` | How tool calls show in the transcript: `detailed`, `concise`, or `hidden`. |
+| `tui.motion` | `full` | Animation level: `full`, `reduced`, or `none`. |
+| `terminal.showImages` | `true` | Renders images inline in the terminal. |
+
+### Context and memory
+
+| Setting | Default | What it does |
+|---|---|---|
+| `compaction.enabled` | `true` | Compacts the conversation automatically when it gets large. See [Context & compaction](/docs/context). |
+| `compaction.thresholdPercent` | `-1` | Percent of the context window that triggers compaction. `-1` lets omp decide. |
+| `memory.backend` | `off` | Where omp keeps memory across sessions. See [Memory](/docs/memory). |
+| `contextFiles.extra` | `[]` | Extra instruction file names to load, such as `AGENTS.local.md`. See [Context files](/docs/context-files). |
+
+### Tools and agents
+
+| Setting | Default | What it does |
+|---|---|---|
+| `edit.mode` | `hashline` | Which edit tool variant the model gets. |
+| `lsp.enabled` | `true` | Language servers: diagnostics after writes and the `lsp` tool. |
+| `lsp.formatOnWrite` | `false` | Formats files after omp writes them. |
+| `web_search.enabled` | `true` | The web search tool. |
+| `github.enabled` | `false` | The GitHub tool. |
+| `computer.enabled` | `false` | Desktop control. See [Desktop control](/docs/computer). |
+| `task.maxRecursionDepth` | `1` | How many generations of subagents may run. `0` turns subagents off. |
+
+## Find any other setting
+
+The tables above are a small part of the list. To find the rest:
+
+- Search in `/settings`. Each row has a description.
+- Run `omp config list` and filter it: `omp config list | grep -i compaction`.
+- Run `omp config list --json` when you want every key with its type and description.
+
+Feature pages document their own settings next to the behavior they control. Keyboard shortcuts are not settings; see [Keybindings](/docs/keybindings).
+
+## Use different settings in one project
+
+Create `.omp/config.yml` in the directory where you start omp:
+
+```yaml
+# <repo>/.omp/config.yml
+modelRoles:
+  default: anthropic/claude-sonnet-4-5
+
+tools:
+  approvalMode: write
+
+compaction:
+  thresholdPercent: 80
+```
+
+omp reads project settings only from the directory you start it in. It does not search parent directories.
+
+Keep credentials out of a committed project file. Use a sign-in, an environment variable, or an untracked overlay instead.
+
+To vary a list by directory without a project file, give `disabledProviders` or `enabledModels` an entry with a `path`:
+
+```yaml
+# ~/.omp/agent/config.yml
+disabledProviders:
+  - ollama                     # everywhere
+  - path: ~/clients/acme
+    providers: [openai]        # only under this directory
+```
+
+## Try settings for one run
+
+Pass a YAML file with `--config`. It applies to that run and is never saved.
+
+```sh
+omp --config ./ci.yml "diagnose this failure"
+omp --config ./base.yml --config ./experiment.yml
+```
+
+Later files win over earlier ones. An overlay must exist and must be a YAML mapping, or omp stops at startup. Scripts can set `PI_CONFIG_FILES` to a path list instead; those files load before any `--config` file.
+
+## When edits take effect
+
+A running interactive session watches your global file, the project file, and any overlays. Edits made in an editor or by `omp config set` in another terminal reach the session after a short delay. If an edited file is not valid, omp keeps the last good values for that file and logs a warning.
+
+Some work happens only at startup, such as loading extensions. Restart omp when a change to one of those settings appears to do nothing.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A project value does not apply. | Start omp in the directory that contains `.omp/config.yml`. Then run `omp config get <key>` there to see the value in effect. |
+| `omp config set` printed **Project settings override this value here; edit or remove it there for the saved value to apply.** | The project file sets the same key. Edit `.omp/config.yml`. |
+| `omp config set` says an environment variable overrides the value. | Unset the variable it names, or accept that it wins for this shell. |
+| A list from your global config disappeared in a project. | The project list replaced it. Repeat the entries you still want in the project file. |
+| `Unknown setting: <key>` | Run `omp config list` and copy the full dotted key. |
+| A value is rejected. | Use one of the values shown for the key. Lists and maps must be valid JSON on the command line. |
+| omp stops at startup and reports a file ending in `.broken-` and a number. | Your `config.yml` was not valid YAML. omp moved it aside. Fix the copy and move it back to `config.yml`. |
+| `omp config set` changed the wrong setup. | It writes the active profile. Run `omp config path` to see which directory that is. |
+
+## Related
+
+- [Ways to extend omp](/docs/extend): when a setting is not enough and you need instructions, skills, or plugins
+- [Models & roles](/docs/roles): choose the model behind each role
+- [Tool approvals](/docs/approvals): decide what runs without asking
+- [Environment variables](/docs/env): variables that override or relocate settings

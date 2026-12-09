@@ -248,6 +248,8 @@ export interface MCPDiscoverOptions {
 	extensionRoots?: EffectiveExtensionRoots;
 	/** What the session offers natively, for built-in transforms; omitted: none applies. */
 	builtinTransforms?: MCPTransformContext;
+	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
+	allowedServers?: readonly string[];
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -744,6 +746,16 @@ export class MCPManager implements MCPManagerApi {
 		this.#onToolsChanged = handler;
 	}
 
+	/** Nothing is connected, connecting, or loading tools for `name`. */
+	#isServerIdle(name: string): boolean {
+		return !this.#connections.has(name) && !this.#pendingConnections.has(name) && !this.#pendingToolLoads.has(name);
+	}
+
+	/** Settle `name`'s status as `disconnected` unless another connect already owns it. */
+	#emitDisconnectedIfIdle(name: string): void {
+		if (this.#isServerIdle(name)) this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+	}
+
 	/**
 	 * Invoke the owner {@link setOnToolsChanged} handler, coalescing bursts.
 	 * The returned promise settles once the handler has observed a tool set at
@@ -894,6 +906,7 @@ export class MCPManager implements MCPManagerApi {
 				filterBrowser: options?.filterBrowser,
 				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
+				allowedServers: options?.allowedServers,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -980,6 +993,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: options.filterBrowser,
 			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
+			allowedServers: options.allowedServers,
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
@@ -1016,6 +1030,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
 		const browserSources: Record<string, SourceMeta> = {};
@@ -1188,20 +1203,36 @@ export class MCPManager implements MCPManagerApi {
 				if (owned && this.#startupOwned.get(name) === owned) this.#endStartup(name);
 			};
 			let retrying = false;
+			let published = false;
 			const startupUpdate = toolsPromise
 				.then(async ({ connection, serverTools }) => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
 					this.#publishServerTools(name, connection, serverTools);
-					await this.#notifyOwnerToolsChanged();
-
-					notify({ type: "connected", serverName: name });
+					published = true;
+					// The owner session holds the tools before anyone hears `connected`.
+					try {
+						await this.#notifyOwnerToolsChanged();
+					} catch (error) {
+						logger.warn("MCP owner tools-changed notification failed", { path: `mcp:${name}`, error });
+					}
+					try {
+						notify({ type: "connected", serverName: name });
+					} catch (error) {
+						logger.warn("MCP connection status listener failed", { path: `mcp:${name}`, error });
+					}
 					void this.#loadServerResourcesAndPrompts(name, connection);
 				})
 				.catch(error => {
+					if (published) return;
 					// disconnectAll or disconnectServer aborted this connect: torn down, not failed.
-					if (isAbortedHandshake(connectSignal, error) || this.#pendingToolLoads.get(name) !== toolsPromise)
+					if (isAbortedHandshake(connectSignal, error) || this.#pendingToolLoads.get(name) !== toolsPromise) {
+						if (this.#pendingToolLoads.get(name) === toolsPromise) {
+							this.#pendingToolLoads.delete(name);
+						}
+						if (this.#isServerIdle(name)) notify({ type: "disconnected", serverName: name });
 						return;
+					}
 					this.#pendingToolLoads.delete(name);
 					const message = error instanceof Error ? error.message : String(error);
 					notify(createMcpStartupFailure(name, message, sources[name]));
@@ -1212,7 +1243,12 @@ export class MCPManager implements MCPManagerApi {
 						notify({ type: "reconnecting", serverName: name });
 						const stopForwarding = onStatus
 							? this.addConnectionStatusListener(event => {
-									if ((event.type === "connected" || event.type === "failed") && event.serverName === name) {
+									if (
+										(event.type === "connected" ||
+											event.type === "failed" ||
+											event.type === "disconnected") &&
+										event.serverName === name
+									) {
 										onStatus(event);
 									}
 								})
@@ -1609,7 +1645,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Servers the newest config load left unconnected because a built-in
-	 * transform dropped them, by name. `/mcp list` and the extensions dashboard
+	 * transform dropped them or their `platforms` omit this OS, by name. `/mcp list` and the extensions dashboard
 	 * report them; connecting one by name removes it.
 	 */
 	getBuiltinDrops(): ReadonlyMap<string, MCPDroppedServer> {
@@ -1877,6 +1913,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 			activate: name,
 		});
 		const config = loaded.configs[name];
@@ -2012,11 +2049,19 @@ export class MCPManager implements MCPManagerApi {
 		this.#epoch++;
 		this.#connectAbort.abort();
 		this.#connectAbort = new AbortController();
+		const pendingConnections = new Map(this.#pendingConnections);
+		const pendingToolLoads = new Map(this.#pendingToolLoads);
 		const promises = Array.from(this.#connections, ([name, connection]) => this.#discardConnection(name, connection));
 		await Promise.allSettled(promises);
-
-		this.#pendingConnections.clear();
-		this.#pendingToolLoads.clear();
+		for (const [name, promise] of pendingConnections) {
+			if (this.#pendingConnections.get(name) === promise) this.#pendingConnections.delete(name);
+		}
+		for (const [name, promise] of pendingToolLoads) {
+			if (this.#pendingToolLoads.get(name) === promise) this.#pendingToolLoads.delete(name);
+		}
+		for (const name of new Set([...pendingConnections.keys(), ...pendingToolLoads.keys()])) {
+			this.#emitDisconnectedIfIdle(name);
+		}
 		this.#startupUpdates.clear();
 		this.#startupOwned.clear();
 		this.#startupTools.clear();
@@ -2083,25 +2128,57 @@ export class MCPManager implements MCPManagerApi {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
 		const source = this.#sources.get(name) ?? connection?._source;
-		if (!config) return null;
+		if (!config) {
+			this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+			return null;
+		}
+
+		const reconnectEpoch = this.#epoch;
+		const initialConfig = config;
 
 		if (options.authChallenge) {
 			if (!this.#authHandler) {
 				logger.error("MCP auth challenge cannot be handled; no auth handler is configured", {
 					path: `mcp:${name}`,
 				});
+				if (!connection) {
+					this.#emitConnectionStatus({ type: "failed", serverName: name, error: "No auth handler is configured" });
+				}
 				return null;
 			}
+			let refreshedConfig: MCPServerConfig | null | undefined;
+			let authError: unknown;
 			try {
-				const refreshedConfig = await this.#authHandler(name, options.authChallenge);
-				if (!refreshedConfig) return null;
-				config = refreshedConfig;
-				this.#serverConfigs.set(name, config);
-				if (connection) connection.config = config;
+				refreshedConfig = await this.#authHandler(name, options.authChallenge);
 			} catch (error) {
-				logger.error("MCP auth challenge handling failed", { path: `mcp:${name}`, error });
+				authError = error;
+			}
+			// A disconnect or config change during the auth flow owns this server now.
+			if (this.#epoch !== reconnectEpoch || this.#serverConfigs.get(name) !== initialConfig) {
+				this.#emitDisconnectedIfIdle(name);
 				return null;
 			}
+			if (authError !== undefined) {
+				logger.error("MCP auth challenge handling failed", { path: `mcp:${name}`, error: authError });
+				if (!connection) {
+					const error = authError instanceof Error ? authError.message : String(authError);
+					this.#emitConnectionStatus({ type: "failed", serverName: name, error });
+				}
+				return null;
+			}
+			if (!refreshedConfig) {
+				if (!connection) {
+					this.#emitConnectionStatus({
+						type: "failed",
+						serverName: name,
+						error: "Authentication cancelled or failed",
+					});
+				}
+				return null;
+			}
+			config = refreshedConfig;
+			this.#serverConfigs.set(name, config);
+			if (connection) connection.config = config;
 		}
 
 		logger.debug("MCP reconnecting", { path: `mcp:${name}` });
@@ -2109,7 +2186,6 @@ export class MCPManager implements MCPManagerApi {
 		// token may be what the server rejected, so mint fresh values once.
 		invalidateCommandValues(config);
 
-		const reconnectEpoch = this.#epoch;
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		try {
@@ -2130,6 +2206,7 @@ export class MCPManager implements MCPManagerApi {
 					storedEpoch: reconnectEpoch,
 					currentEpoch: this.#epoch,
 				});
+				this.#emitDisconnectedIfIdle(name);
 				return null;
 			}
 			// Stale tools stay registered so they remain selected: a later call

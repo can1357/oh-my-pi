@@ -2132,7 +2132,7 @@ export async function runBenchmark(
 	const startTime = new Date().toISOString();
 	const inProcess = config.inProcess !== false;
 	// In-process sessions take the bench settings as Settings overrides; RPC subprocesses as an overlay file.
-	await using overlay = inProcess ? undefined : await TempDir.create("@omp-edit-bench-");
+	await using overlay = inProcess ? undefined : await TempDir.create("omp-edit-bench-");
 	const configFile = overlay?.join("config.yml");
 	if (configFile) await Bun.write(configFile, benchSettingsYaml());
 	const unpinEnv = pinBenchmarkEnv(config, configFile);

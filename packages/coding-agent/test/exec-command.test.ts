@@ -19,7 +19,7 @@ describe("execCommand", () => {
 	});
 
 	it("reports cancellation when the child traps SIGTERM and exits zero", async () => {
-		using dir = TempDir.createSync("@omp-exec-graceful-");
+		using dir = TempDir.createSync("omp-exec-graceful-");
 		const marker = dir.join("ready");
 		const watcher = fs.watch(dir.path());
 		const ready = Promise.withResolvers<void>();

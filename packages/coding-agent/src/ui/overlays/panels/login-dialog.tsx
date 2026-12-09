@@ -10,7 +10,8 @@
  *
  * {@link LoginDialogState} is what the OAuth flow drives (`showAuth`,
  * `showPrompt`, `showManualInput`, `showWaiting`, `showProgress`); the
- * terminal draws the flow's transcript in a titled box.
+ * terminal draws the flow's transcript in a titled box, the sign-in link
+ * under it unframed so it copies cleanly.
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
@@ -148,7 +149,7 @@ export class LoginDialogState {
 			{ kind: "url", url, ...(label ? { label } : {}) },
 			{
 				kind: "text",
-				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open`,
+				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
 				style: "dim",
 				href: url,
 			},
@@ -190,7 +191,9 @@ export class LoginDialogState {
 			this.pieces.set(pieces.map((piece, i) => (i === mounted ? { kind: "field", field } : piece)));
 			this.steps.set(
 				untrack(this.steps).map(step =>
-					step.kind === "input" && step.field === previous ? { ...step, field } : step,
+					step.kind === "input" && step.field === previous
+						? { kind: "input", message: step.message, field }
+						: step,
 				),
 			);
 		} else {
@@ -213,6 +216,16 @@ export class LoginDialogState {
 			() => {
 				if (this.#reject !== reject) return;
 				this.#resolve = this.#reject = undefined;
+				this.steps.set(
+					untrack(this.steps).map(step =>
+						step.kind === "input" && step.field === field ? { ...step, answer: "" } : step,
+					),
+				);
+				if (untrack(this.field) === field) {
+					this.pieces.set(
+						untrack(this.pieces).filter(piece => !(piece.kind === "field" && piece.field === field)),
+					);
+				}
 				reject(signal.reason instanceof Error ? signal.reason : new Error("Login input cancelled"));
 			},
 			{ once: true },
@@ -274,7 +287,14 @@ export class LoginDialogState {
 		const resolve = this.#resolve;
 		if (!resolve) return;
 		this.#resolve = this.#reject = undefined;
-		resolve(untrack(untrack(this.field).text));
+		const field = untrack(this.field);
+		// Retire the answered prompt without echoing what was typed or pasted.
+		this.steps.set(
+			untrack(this.steps).map(step =>
+				step.kind === "input" && step.field === field && step.answer === undefined ? { ...step, answer: "" } : step,
+			),
+		);
+		resolve(untrack(field.text));
 	}
 
 	cancel(): void {
@@ -443,10 +463,17 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 							}
 							const status: JSXNode[] = [];
 							const live = steps.findLastIndex(step => step.kind === "progress");
+							const waitingForInput = steps.some(step => step.kind === "input" && step.answer === undefined);
+							const lastInput = steps.findLastIndex(step => step.kind === "input");
 							steps.forEach((step, index) => {
 								if (step.kind === "progress") {
+									const isLive =
+										index === live &&
+										!waitingForInput &&
+										lastInput < live &&
+										!PROGRESS_PROBLEM.test(step.message);
 									status.push(
-										index === live ? (
+										isLive ? (
 											<Live message={step.message} nodeKey={`p${index}`} />
 										) : (
 											<Done message={step.message} nodeKey={`p${index}`} />

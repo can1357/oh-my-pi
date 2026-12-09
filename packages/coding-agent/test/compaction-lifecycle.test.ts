@@ -14,6 +14,7 @@ describe("executeCompaction UI lifecycle", () => {
 		let working: string | undefined;
 		// Working row at the instant the rebuild runs: proves cleanup happens BEFORE the rebuild.
 		let workingAtRebuild: string | undefined | null = null;
+		const session = { compact };
 		const ctx = {
 			showWorking: vi.fn((kind: string) => {
 				working = kind;
@@ -25,7 +26,13 @@ describe("executeCompaction UI lifecycle", () => {
 			}),
 			maintenanceInterruptKey: () => "escape",
 			present: vi.fn(),
-			session: { compact },
+			session,
+			viewSession: session,
+			eventController: {
+				compactionWorkingSpec: () => undefined,
+				setManualCompactionSpec() {},
+				clearManualCompactionSpec() {},
+			},
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),

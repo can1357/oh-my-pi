@@ -96,6 +96,35 @@ export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undef
 	return undefined;
 }
 
+/** `process.platform` values an MCP server's `platforms` list may name. */
+const MCP_PLATFORMS: Record<NodeJS.Platform, true> = {
+	aix: true,
+	android: true,
+	cygwin: true,
+	darwin: true,
+	freebsd: true,
+	haiku: true,
+	linux: true,
+	netbsd: true,
+	openbsd: true,
+	sunos: true,
+	win32: true,
+};
+
+/**
+ * Parse an MCP `platforms` list. Anything but an array of known `process.platform`
+ * values is dropped, so a typo such as `"windows"` cannot hide the server everywhere.
+ */
+export function parseMcpPlatforms(value: unknown): NodeJS.Platform[] | undefined {
+	if (
+		!Array.isArray(value) ||
+		!value.every(entry => typeof entry === "string" && Object.hasOwn(MCP_PLATFORMS, entry))
+	) {
+		return undefined;
+	}
+	return value as NodeJS.Platform[];
+}
+
 /**
  * Parse a comma-separated string into an array of trimmed, non-empty strings.
  */
@@ -206,17 +235,39 @@ export function parseModelList(value: unknown): string[] | undefined {
 	return normalized.length > 0 ? normalized : undefined;
 }
 
+/**
+ * An agent's MCP server declaration, from frontmatter `mcp:` or `task.agentMcp`: absent, `*` or
+ * `true` → every server (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
+ * other value, YAML-null (an empty `mcp:` or a list commented out) and malformed values included,
+ * grants no server rather than widening access.
+ */
+export function parseAgentMcp(raw: unknown): string[] | undefined {
+	const flag = parseBoolean(raw);
+	const keyword = typeof raw === "string" ? raw.trim() : undefined;
+	if (raw === undefined || flag === true || keyword === "*") return undefined;
+	if (flag === false || keyword === "none") return [];
+	return (
+		parseArrayOrCSV(raw)
+			?.map(s => s.trim())
+			.filter(Boolean) ?? []
+	);
+}
+
 /** Parsed agent fields from frontmatter (excludes source/filePath/systemPrompt) */
 export interface ParsedAgentFields {
 	name: string;
 	description: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/** MCP servers the agent's sessions see: absent = every server, empty = none. */
+	mcp?: string[];
 	model?: string[];
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
+	skills?: string[];
 	readSummarize?: boolean;
+	memory?: boolean;
 	blocking?: boolean;
 	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
@@ -293,6 +344,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const blocking = parseBoolean(frontmatter.blocking);
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
+	const memory = parseBoolean(frontmatter.memory);
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -305,21 +357,33 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
+	const mcp = parseAgentMcp(frontmatter.mcp);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
+	// Only an absent or null field inherits the parent's skills; any other declaration, empty or malformed
+	// included, is an allowlist and never widens to every skill.
+	const skills =
+		frontmatter.skills == null
+			? undefined
+			: (parseArrayOrCSV(frontmatter.skills)
+					?.map(s => s.trim())
+					.filter(Boolean) ?? []);
 	return {
 		name,
 		description,
 		tools,
 		spawns,
+		mcp,
 		model,
 		output,
 		thinkingLevel,
 		blocking,
 		structured,
 		autoloadSkills,
+		skills,
 		readSummarize,
+		memory,
 		prewalk,
 		advisor,
 	};
@@ -680,6 +744,11 @@ function isWithin(parent: string, child: string): boolean {
  * home directory's own copy as project context. A repository rooted at the
  * home directory itself is not "nested below" it, so the home-level file
  * remains project context.
+ *
+ * Files in a directory whose name starts with `.` are skipped: those are
+ * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
+ * The project root itself (the repository root, or cwd without one) is exempt,
+ * so a repository cloned to `~/.dotfiles` still loads its own files.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
@@ -699,12 +768,14 @@ export async function loadStandaloneContextFiles(
 	const boundary = scanToHome ? home : (repoRoot ?? (cwdIsUnderHome ? home : filesystemRoot));
 	const includeBoundary = repoRoot === null ? cwdIsUnderHome : !samePath(boundary, home) || repoIsHome;
 	const excludeHome = scanToHome;
+	const projectRoot = repoRoot ?? cwd;
 
 	let current = cwd;
 	while (true) {
 		const atBoundary = samePath(current, boundary);
 		const atHome = excludeHome && samePath(current, home);
-		if (!(atHome || (atBoundary && !includeBoundary))) {
+		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
+		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
 			const candidate = path.join(current, fileName);
 			const content = await readFile(candidate);
 
@@ -712,21 +783,13 @@ export async function loadStandaloneContextFiles(
 			// at a priority tie, an empty first-registered file would shadow a
 			// non-empty sibling (e.g. an empty AGENTS.md shadowing CLAUDE.md).
 			if (content !== null && content !== "") {
-				const parent = path.dirname(candidate);
-				const baseName = parent.split(path.sep).pop() ?? "";
-
-				if (!baseName.startsWith(".")) {
-					const fileDir = path.dirname(candidate);
-					const calculatedDepth = calculateDepth(cwd, fileDir, path.sep);
-
-					items.push({
-						path: candidate,
-						content,
-						level: "project",
-						depth: calculatedDepth,
-						_source: createSourceMeta(providerId, candidate, "project"),
-					});
-				}
+				items.push({
+					path: candidate,
+					content,
+					level: "project",
+					depth: calculateDepth(cwd, current, path.sep),
+					_source: createSourceMeta(providerId, candidate, "project"),
+				});
 			}
 		}
 		if (atBoundary) break;

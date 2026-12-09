@@ -202,6 +202,7 @@ class RemoteCredentials
 			remove: "call",
 			removeById: "call",
 			disable: "call",
+			disableIfWireMatches: "callSync",
 			listDisabled: "call",
 			snapshot: "callSync",
 		},
@@ -221,6 +222,13 @@ class RemoteCredentials
 	}
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {
 		return remoteUnsubscribe(this.#remote.callSync("credentials.onDisabled", listener));
+	}
+	/** A source polls on its own timers; only main's `AuthStorage`, which workers resolve keys through, holds one. */
+	setSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} must be registered on the main thread, not a subagent worker`);
+	}
+	removeSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} lives on the main thread, not a subagent worker`);
 	}
 }
 
@@ -396,6 +404,7 @@ class RemoteUsage
 			providerFor: "callSync",
 			authRejection: "callSync",
 			reportingModelIds: "callSync",
+			setRefreshInterval: "notify",
 			removeProvider: "notify",
 		},
 		"usage.",
@@ -473,6 +482,7 @@ class RemoteHealth extends remoteClass<AuthStorageProtocol>()({ model: "call" },
 class RemoteLimits
 	extends remoteClass<AuthStorageProtocol>()(
 		{
+			credentialBlocks: "callSync",
 			markReached: "call",
 			rotate: "call",
 			markServiceTierUnavailable: "call",

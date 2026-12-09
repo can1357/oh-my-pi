@@ -50,8 +50,8 @@ describe("RPC durable history (persisted SessionManager)", () => {
 	// Guards Orca's delta sync: reordered append-history, dropped branch siblings, or lost
 	// IDs/parentage across close/reopen break `get_entries(since)` consumers.
 	test("linear history, branch siblings, and resume preserve IDs/parentage/tree/leaf", async () => {
-		await using cwdDir = await TempDir.create("@rpc-durable-cwd-");
-		await using sessionsDir = await TempDir.create("@rpc-durable-sessions-");
+		await using cwdDir = await TempDir.create("rpc-durable-cwd-");
+		await using sessionsDir = await TempDir.create("rpc-durable-sessions-");
 		type TreeShape = { id: string; children: TreeShape[] };
 		const shape = (nodes: SessionTreeNode[]): TreeShape[] =>
 			nodes.map(node => ({ id: node.entry.id, children: shape(node.children) }));
@@ -115,7 +115,7 @@ interface RpcServer {
 }
 
 async function startRpcServer(): Promise<RpcServer> {
-	const temp = await TempDir.create("@rpc-compatible-primitives-");
+	const temp = await TempDir.create("rpc-compatible-primitives-");
 	const child = Bun.spawn(
 		[
 			process.execPath,

@@ -18,11 +18,14 @@ import type {
 	CollabUiRequest,
 	CollabUiRequestDraft,
 	CollabUiResponseValue,
+	TranscriptFileIdentity,
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
@@ -78,6 +81,11 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	manual_compaction_end: true,
+	manual_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -300,6 +308,9 @@ export class CollabHost {
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
+	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
+	#compactionEndSeen = false;
+	#retryEndSeen = false;
 	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
 	#unnotified = new Set<number>();
 	#resyncRetry: Timer | null = null;
@@ -731,6 +742,8 @@ export class CollabHost {
 		this.#registryUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
+		this.#compactionEndSeen = false;
+		this.#retryEndSeen = false;
 		this.#unnotified.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
@@ -918,7 +931,14 @@ export class CollabHost {
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
 				break;
 			case "fetch-transcript":
-				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer);
+				void this.#handleFetchTranscript(
+					frame.reqId,
+					frame.agentId,
+					frame.fromByte,
+					frame.atRecordStart === true,
+					frame.file,
+					fromPeer,
+				);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -1398,6 +1418,8 @@ export class CollabHost {
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
@@ -1409,11 +1431,23 @@ export class CollabHost {
 				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
 			},
 			participants: this.participants,
+			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
 		};
 	}
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		// A new start supersedes an unsettled end: its own end settles the guest, and the
+		// snapshot stays unchanged meanwhile, so polling for the flag to fall would only spin.
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			this.#compactionEndSeen = false;
+		} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			this.#compactionEndSeen = true;
+		} else if (event.type === "auto_retry_start") {
+			this.#retryEndSeen = false;
+		} else if (event.type === "auto_retry_end") {
+			this.#retryEndSeen = true;
+		}
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {
 			this.#streamingInterval = setInterval(() => this.#scheduleStateBroadcast(), STREAMING_STATE_INTERVAL_MS);
@@ -1476,14 +1510,15 @@ export class CollabHost {
 					this.#send({ t: "error", message: `agent ${agentId}: empty chat message` }, fromPeer);
 					return;
 				}
-				// Mirrors the hub's #submitChatMessage: revive if parked, steer if mid-turn.
-				AgentLifecycleManager.global()
-					.ensureLive(agentId)
-					.then(session => {
+				// Mirrors the hub's chat: revive if parked, steer if mid-turn, or hand to an extension agent's receiver.
+				if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				sendOperatorMessage(agentId, trimmed, {
+					lifecycle: AgentLifecycleManager.global(),
+					prompt: async (session, body) => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						return session.prompt(trimmed, { streamingBehavior: "steer" });
-					})
-					.catch(fail);
+						await session.prompt(body, { streamingBehavior: "steer" });
+					},
+				}).catch(fail);
 				break;
 			}
 			case "kill": {
@@ -1506,9 +1541,16 @@ export class CollabHost {
 	}
 
 	/** Incremental transcript read mirroring the hub's readFileIncremental contract. */
-	async #handleFetchTranscript(reqId: number, agentId: string, fromByte: number, fromPeer: number): Promise<void> {
-		const reply = (text: string, newSize: number, error?: string) =>
-			this.#send({ t: "transcript", reqId, text, newSize, error }, fromPeer);
+	async #handleFetchTranscript(
+		reqId: number,
+		agentId: string,
+		fromByte: number,
+		atRecordStart: boolean,
+		lastFile: TranscriptFileIdentity | undefined,
+		fromPeer: number,
+	): Promise<void> {
+		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
+			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
 		const ref = AgentRegistry.global().get(agentId);
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
@@ -1516,32 +1558,61 @@ export class CollabHost {
 		}
 		const file = ref.sessionFile;
 		try {
-			const stat = await fs.stat(file);
-			if (stat.size <= fromByte) {
-				reply("", stat.size);
-				return;
-			}
-			const want = Math.min(stat.size - fromByte, TRANSCRIPT_READ_CAP);
+			// The size, the identity and the bytes all come from this one open file, whatever lands on the path.
 			const handle = await fs.open(file, "r");
-			let bytesRead: number;
-			const buf = Buffer.allocUnsafe(want);
 			try {
-				({ bytesRead } = await handle.read(buf, 0, want, fromByte));
+				const stat = await handle.stat({ bigint: true });
+				const size = Number(stat.size);
+				// Each value is left out where the file system reports none (0).
+				const identity: TranscriptFileIdentity = {
+					dev: stat.dev > 0n ? String(stat.dev) : undefined,
+					ino: stat.ino > 0n ? String(stat.ino) : undefined,
+					birthtimeNs: stat.birthtimeNs > 0n ? String(stat.birthtimeNs) : undefined,
+				};
+				// A full rewrite renames another file over the transcript: a guest that names the file its cursor came
+				// from starts over, also where the new file has a record ending at `fromByte`. A value the guest lacks
+				// matches only a value the host lacks.
+				if (
+					lastFile &&
+					(lastFile.dev !== identity.dev ||
+						lastFile.ino !== identity.ino ||
+						lastFile.birthtimeNs !== identity.birthtimeNs)
+				) {
+					reply("", 0);
+					return;
+				}
+				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
+				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
+				if (lead === 0 && size <= fromByte) {
+					reply("", size, undefined, identity);
+					return;
+				}
+				const want = lead + Math.min(size - fromByte, TRANSCRIPT_READ_CAP);
+				const buf = Buffer.allocUnsafe(want);
+				const { bytesRead } = await handle.read(buf, 0, want, fromByte - lead);
+				let slice = buf.subarray(0, bytesRead);
+				if (lead > 0) {
+					// No record ends there now: the transcript was rewritten, so the guest starts over.
+					if (slice[0] !== 0x0a) {
+						reply("", 0);
+						return;
+					}
+					slice = slice.subarray(1);
+				}
+				const reachedEof = fromByte + slice.byteLength >= size;
+				if (!reachedEof) {
+					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
+					const lastNewline = slice.lastIndexOf(0x0a);
+					if (lastNewline < 0) {
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						return;
+					}
+					slice = slice.subarray(0, lastNewline + 1);
+				}
+				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
 			} finally {
 				await handle.close();
 			}
-			let slice = buf.subarray(0, bytesRead);
-			const reachedEof = fromByte + bytesRead >= stat.size;
-			if (!reachedEof) {
-				// Trim to the last complete JSONL line so no line or UTF-8 char is split.
-				const lastNewline = slice.lastIndexOf(0x0a);
-				if (lastNewline < 0) {
-					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
-					return;
-				}
-				slice = slice.subarray(0, lastNewline + 1);
-			}
-			reply(slice.toString("utf-8"), reachedEof ? stat.size : fromByte + slice.byteLength);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));
@@ -1554,11 +1625,24 @@ export class CollabHost {
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
 			const state = this.#buildState();
+			// An observed end whose flag has fallen is sent even when it matches the last broadcast:
+			// a start and end inside one window never changed the snapshot, and a guest that saw the
+			// start but lost the end has only this settled frame to clear its row.
+			const compactionSettled = this.#compactionEndSeen && !state.isCompacting;
+			const retrySettled = this.#retryEndSeen && !state.isRetrying;
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			// A dropped `state` is retried and never becomes the dedupe baseline.
-			if (this.#broadcast({ t: "state", state }, true)) this.#lastStateJson = json;
-			else this.#scheduleStateBroadcast();
+			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
+				// A dropped `state` is retried and never becomes the dedupe baseline.
+				if (!this.#broadcast({ t: "state", state }, true)) {
+					this.#scheduleStateBroadcast();
+					return;
+				}
+				this.#lastStateJson = json;
+				if (compactionSettled) this.#compactionEndSeen = false;
+				if (retrySettled) this.#retryEndSeen = false;
+			}
+			// The end event can precede its flag falling: poll until the settled snapshot goes out.
+			if (this.#compactionEndSeen || this.#retryEndSeen) this.#scheduleStateBroadcast();
 		}, STATE_DEBOUNCE_MS);
 	}
 

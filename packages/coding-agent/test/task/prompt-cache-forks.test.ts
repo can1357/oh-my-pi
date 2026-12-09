@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 async function fixture(settingOverrides: Record<string, unknown> = {}) {
-	const dir = TempDir.createSync("@omp-task-cache-forks-");
+	const dir = TempDir.createSync("omp-task-cache-forks-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	auth.keys.setRuntime("openai-codex", "test-key");

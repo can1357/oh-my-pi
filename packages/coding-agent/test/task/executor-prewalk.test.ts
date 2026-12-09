@@ -64,6 +64,8 @@ describe("runSubprocess per-agent prewalk", () => {
 		return settings;
 	};
 
+	const withTools = (tools: string[]): Partial<AgentDefinition> => ({ prewalk: T, tools });
+
 	it.each([
 		{
 			name: "resolves a frontmatter pattern",
@@ -105,6 +107,18 @@ describe("runSubprocess per-agent prewalk", () => {
 			agent: { name: "sonic" },
 			settings: () => withSmol(s => cfgTaskPrewalk.set(s, true)),
 			armed: false,
+		},
+		{
+			name: "skips an agent whose tools cannot reach the hand-off",
+			agent: withTools(["read", "grep", "web_search"]),
+			settings: () => Settings.isolated(),
+			armed: false,
+		},
+		{
+			name: "arms an agent whose tools can reach the hand-off through bash",
+			agent: withTools(["read", "bash"]),
+			settings: () => Settings.isolated(),
+			armed: true,
 		},
 		{
 			name: "skips a target equal to the starting model",
@@ -249,7 +263,7 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 	let authStorage: AuthStorage | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-subagent-prewalk-auto-");
+		tempDir = TempDir.createSync("pi-subagent-prewalk-auto-");
 	});
 	afterEach(() => {
 		authStorage?.close();

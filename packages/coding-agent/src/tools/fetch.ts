@@ -21,6 +21,7 @@ import {
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
+import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
@@ -386,14 +387,10 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
+		// The reader's notes already name the failure: HTTP status, wall and transport cause.
 		const status = output.status ?? 0;
-		const notes = [
-			output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
-			...base.notes,
-			...(output.error ? [`Cause: ${output.error}`] : []),
-		];
 		const challenge = wall && status >= 200 && status < 300;
-		return result({ ...base, notes }, mime, challenge ? "blocked" : "failed", "");
+		return result(base, mime, challenge ? "blocked" : "failed", "");
 	}
 	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
@@ -629,7 +626,7 @@ export async function materializeReadUrlToFile(
 	const { content, details } = await fetchReadUrl(session, params, signal);
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
-	const dir = root ? path.join(root, "url-search") : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
+	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
 	await fs.mkdir(dir, { recursive: true });
 	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
 	const ext = getExtensionHint(details.finalUrl);
