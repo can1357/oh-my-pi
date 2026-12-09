@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `envRemove` to the embedded shell's options and to `PtySession.startArgv()`'s options: the listed names are dropped from the environment the shell or program inherits from the host process (without case on Windows), while an explicit `sessionEnv` or `env` value still sets them ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Added `envRemove` to the embedded shell's options and to `PtySession.startArgv()`'s options: the listed names are dropped from the environment the shell or program inherits from the host process (without case on Windows), while an explicit `sessionEnv` or `env` value still sets them ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.4.9] - 2026-12-08
 

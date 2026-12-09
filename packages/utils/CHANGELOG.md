@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added an `envRemove` option to `getShellConfig()`: the listed names (`DEFAULT_ENV_DENYLIST`, the provider API keys, when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- Added an `envRemove` option to `getShellConfig()`: the listed names (`DEFAULT_ENV_DENYLIST`, the provider API keys, when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.4.9] - 2026-12-08
 
