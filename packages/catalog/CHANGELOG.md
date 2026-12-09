@@ -19,6 +19,7 @@
 ### Fixed
 
 - The `qianwenai` roster no longer drops models the platform serves but `/models` omits: `qwen4-max` and `qwen4-35b-a3b` stay listed ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
+- Models that declare video input are no longer rejected by the model cache and by discovery-spec validation, which silently dropped every video-capable row from the persisted roster ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 - SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
 
 ## [19.4.9] - 2026-12-08

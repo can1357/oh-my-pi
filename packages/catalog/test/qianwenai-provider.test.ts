@@ -55,6 +55,11 @@ describe("qianwenai provider", () => {
 			expect(ids).toContain("qwen3.8-max");
 			expect(ids).toContain("qwen4-max");
 			expect(ids).toContain("qwen4-35b-a3b");
+			// The seeds declare video input; the persisted row must keep them, or
+			// the next launch resolves qianwenai from a cache without Qwen4.
+			const cached = await resolveProviderModels<"openai-completions">(options, "online-if-uncached");
+			expect(cached.models.map(model => model.id)).toContain("qwen4-35b-a3b");
+			expect(cached.models.map(model => model.id)).toContain("qwen4-max");
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
