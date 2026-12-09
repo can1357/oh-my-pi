@@ -983,7 +983,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
-	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all" };
+	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
 	chat_template_kwargs?: {
@@ -1423,6 +1423,9 @@ export function applyChatCompletionsReasoningParams(
 		hasTools: options?.hasTools,
 	});
 	applyChatCompletionsCompatPolicy(params, policy);
+	if (params.thinking?.type === "enabled" && compat.thinkingFormat === "zai" && compat.zaiPreservedThinking) {
+		params.thinking.clear_thinking = false;
+	}
 	if (
 		model.provider !== "cline-pass" ||
 		!policy.reasoning.enabled ||
