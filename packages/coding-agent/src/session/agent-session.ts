@@ -1159,8 +1159,11 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 	}
 }
 
-/** Transaction returned by {@link AgentSession.onBeforeSessionSwitchHooks} to stage and commit/rollback UI teardown. */
-export type SessionSwitchHooksTransaction = { commit?: () => void; rollback?: () => void };
+/** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
+export interface SessionUiTeardown {
+	commit(): void;
+	rollback(): void;
+}
 
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
@@ -1476,7 +1479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
-	readonly #beforeSessionSwitchListeners = new Set<() => SessionSwitchHooksTransaction | void>();
+	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
 	readonly #stallGuard = new StallGuard();
 	/** Set while an `awaitingAssignment` session has not started its first prompt; see {@link #startIrcWake}. */
@@ -14171,22 +14174,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
-			const uiSwitchTx = this.#beginBeforeSessionSwitchHooks();
-			try {
-				// Emit session_switch event with reason "new" to hooks
-				if (this.#extensionRunner) {
-					await this.#extensionRunner.emit({
-						type: "session_switch",
-						reason: "new",
-						previousSessionFile,
-					});
-				}
-				this.#releasePersistedBrowserTabs();
-				uiSwitchTx.commit();
-			} catch (error) {
-				uiSwitchTx.rollback();
-				throw error;
+			// The new session is committed: the outgoing session's UI goes now, before the hooks
+			// below register the incoming one's. Nothing after this point rolls the switch back.
+			this.#beginSessionUiTeardown().commit();
+			// Emit session_switch event with reason "new" to hooks
+			if (this.#extensionRunner) {
+				await this.#extensionRunner.emit({
+					type: "session_switch",
+					reason: "new",
+					previousSessionFile,
+				});
 			}
+
+			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
 			try {
@@ -14316,21 +14316,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#memory.resetContextForNewTranscript();
 
 			this.#recordActivation();
-			const uiSwitchTx = this.#beginBeforeSessionSwitchHooks();
-			try {
-				// Emit session_switch event with reason "fork" to hooks
-				if (this.#extensionRunner) {
-					await this.#extensionRunner.emit({
-						type: "session_switch",
-						reason: "fork",
-						previousSessionFile,
-					});
-				}
-				uiSwitchTx.commit();
-			} catch (error) {
-				uiSwitchTx.rollback();
-				throw error;
+			// Emit session_switch event with reason "fork" to hooks
+			if (this.#extensionRunner) {
+				await this.#extensionRunner.emit({
+					type: "session_switch",
+					reason: "fork",
+					previousSessionFile,
+				});
 			}
+
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -15588,25 +15582,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
-	/** Register a callback invoked once a session replacement commits, immediately before incoming `session_switch`/`session_branch` hooks run. */
-	onBeforeSessionSwitchHooks(listener: () => SessionSwitchHooksTransaction | void): () => void {
+	/**
+	 * Stage the outgoing conversation's UI teardown when the session moves to a different
+	 * conversation (`newSession`, `switchSession`): `listener` runs just before the incoming
+	 * `session_switch` hooks, so what they register survives. The switch commits the staged
+	 * teardown once it can no longer fail, or rolls it back with the switch. Forks and branches
+	 * continue the same conversation and keep its UI.
+	 */
+	onBeforeSessionSwitchHooks(listener: () => SessionUiTeardown): () => void {
 		this.#beforeSessionSwitchListeners.add(listener);
 		return () => {
 			this.#beforeSessionSwitchListeners.delete(listener);
 		};
 	}
 
-	#beginBeforeSessionSwitchHooks(): { commit(): void; rollback(): void } {
-		const transactions: SessionSwitchHooksTransaction[] = [];
+	#beginSessionUiTeardown(): SessionUiTeardown {
+		const staged: SessionUiTeardown[] = [];
 		try {
-			for (const listener of this.#beforeSessionSwitchListeners) {
-				const tx = listener();
-				if (tx) transactions.push(tx);
-			}
+			for (const listener of this.#beforeSessionSwitchListeners) staged.push(listener());
 		} catch (error) {
-			for (let i = transactions.length - 1; i >= 0; i--) {
-				transactions[i]?.rollback?.();
-			}
+			for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
 			throw error;
 		}
 		let settled = false;
@@ -15614,14 +15609,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit(): void {
 				if (settled) return;
 				settled = true;
-				for (const tx of transactions) tx.commit?.();
+				for (const teardown of staged) teardown.commit();
 			},
 			rollback(): void {
 				if (settled) return;
 				settled = true;
-				for (let i = transactions.length - 1; i >= 0; i--) {
-					transactions[i]?.rollback?.();
-				}
+				for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
 			},
 		};
 	}
@@ -16097,7 +16090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let cwdChangeTarget: string | undefined;
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
-		let uiSwitchTx: { commit(): void; rollback(): void } | undefined;
+		let uiTeardown: SessionUiTeardown | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -16190,7 +16183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
 			);
-			uiSwitchTx = this.#beginBeforeSessionSwitchHooks();
+			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -16335,7 +16328,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
-			uiSwitchTx?.commit();
+			uiTeardown?.commit();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -16344,7 +16337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
-			uiSwitchTx?.rollback();
+			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
@@ -16621,31 +16614,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Reload messages from entries (works for both file and in-memory mode)
 			const sessionContext = this.buildDisplaySessionContext();
 
-			const uiSwitchTx = this.#beginBeforeSessionSwitchHooks();
-			try {
-				// Emit session_branch event to hooks (after branch completes)
-				if (this.#extensionRunner) {
-					await this.#extensionRunner.emit({
-						type: "session_branch",
-						reason,
-						previousSessionFile,
-					});
-				}
-
-				if (!skipConversationRestore) {
-					this.replaceMessagesFromSessionContext(sessionContext.messages);
-					this.#advisors.resetSessionState();
-					this.#closeCodexProviderSessionsForHistoryRewrite();
-				}
-
-				this.#advisors.reattachRecorderFeeds();
-				advisorRecordersDetached = false;
-				await this.#reconcileModeAfterTransition();
-				uiSwitchTx.commit();
-			} catch (error) {
-				uiSwitchTx.rollback();
-				throw error;
+			// Emit session_branch event to hooks (after branch completes)
+			if (this.#extensionRunner) {
+				await this.#extensionRunner.emit({
+					type: "session_branch",
+					reason,
+					previousSessionFile,
+				});
 			}
+
+			if (!skipConversationRestore) {
+				this.replaceMessagesFromSessionContext(sessionContext.messages);
+				this.#advisors.resetSessionState();
+				this.#closeCodexProviderSessionsForHistoryRewrite();
+			}
+
+			this.#advisors.reattachRecorderFeeds();
+			advisorRecordersDetached = false;
+			await this.#reconcileModeAfterTransition();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -16764,26 +16750,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const sessionContext = this.buildDisplaySessionContext();
 
-			const uiSwitchTx = this.#beginBeforeSessionSwitchHooks();
-			try {
-				if (this.#extensionRunner) {
-					await this.#extensionRunner.emit({
-						type: "session_branch",
-						reason: "btw",
-						previousSessionFile,
-					});
-				}
-
-				this.replaceMessagesFromSessionContext(sessionContext.messages);
-				this.#advisors.resetSessionState();
-				this.#closeCodexProviderSessionsForHistoryRewrite();
-				advisorRecordersDetached = false;
-				await this.#reconcileModeAfterTransition();
-				uiSwitchTx.commit();
-			} catch (error) {
-				uiSwitchTx.rollback();
-				throw error;
+			if (this.#extensionRunner) {
+				await this.#extensionRunner.emit({
+					type: "session_branch",
+					reason: "btw",
+					previousSessionFile,
+				});
 			}
+
+			this.replaceMessagesFromSessionContext(sessionContext.messages);
+			this.#advisors.resetSessionState();
+			this.#closeCodexProviderSessionsForHistoryRewrite();
+			advisorRecordersDetached = false;
+			await this.#reconcileModeAfterTransition();
 
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {

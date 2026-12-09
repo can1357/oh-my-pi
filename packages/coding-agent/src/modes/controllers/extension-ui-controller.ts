@@ -49,6 +49,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -368,7 +369,7 @@ export class ExtensionUiController {
 			);
 		});
 		this.#unsubscribeBeforeSessionSwitch?.();
-		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks?.(() =>
+		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
 			this.#stageSessionSwitchTeardown(),
 		);
 
@@ -1757,7 +1758,8 @@ export class ExtensionUiController {
 		this.ctx.hud.widgets.clear();
 	}
 
-	#stageSessionSwitchTeardown(): { commit(): void; rollback(): void } {
+	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
+	#stageSessionSwitchTeardown(): SessionUiTeardown {
 		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
 		for (const entry of outgoingListeners) {
 			entry.active = false;

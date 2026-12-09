@@ -1588,9 +1588,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncDeferredCommandPreview();
 		// A session reset (not a view switch) hands the compaction queue back to the editor.
 		if (!options?.viewOnly) {
-			this.#eventController.reconcileTerminalProgress({ forceIdle: options?.sessionReplaced });
 			if (options?.sessionReplaced) {
+				this.#eventController.resetMainRun();
 				this.hud.status.background.run.set(undefined);
+			} else {
+				this.#eventController.reconcileTerminalProgress();
 			}
 			this.#inputController.restoreCompactionQueueToEditor();
 		}

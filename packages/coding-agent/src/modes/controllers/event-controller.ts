@@ -1364,9 +1364,9 @@ export class EventController {
 	}
 
 	/**
-	 * Unconditionally clear main's mirrored run and compaction state when leaving a
-	 * collab room after the replica took over. Bumps the run generation so any
-	 * queued host `agent_end` settlement cannot overwrite local status.
+	 * Drop main's run, compaction and retry state for a session that is gone: replaced by
+	 * `/new`, `/resume` or an extension switch, or a collab room left for the local session.
+	 * Bumps the run generation so a queued settle of the old run cannot overwrite the status.
 	 */
 	resetMainRun(): void {
 		this.#mainRunGeneration++;
@@ -1706,24 +1706,20 @@ export class EventController {
 		this.#terminalProgressActive = false;
 	}
 
-	/** Reconcile tracked run/compaction progress against live session state after a UI or session reset. */
-	reconcileTerminalProgress(options?: { forceIdle?: boolean }): void {
-		const mirroredGuest = Boolean(this.ctx.collabGuest) && !options?.forceIdle;
-		const mainRunning = mirroredGuest ? this.#mainRunning : this.ctx.session.isRunActive;
+	/**
+	 * Re-read run progress from live session state after a transient UI reset within the same
+	 * session: a run that ended without its `agent_end` reaching us stops counting. A collab
+	 * guest's main run is the host's, known only from mirrored events and snapshots.
+	 */
+	reconcileTerminalProgress(): void {
+		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
 		const view = this.ctx.viewSession;
-		const other = view !== this.ctx.session;
-		const viewRunning = other && (view.isStreaming || view.runStartedAt !== undefined);
+		const viewRunning = view !== this.ctx.session && (view.isStreaming || view.runStartedAt !== undefined);
 		const wasMainRunning = this.#mainRunning;
 		this.#mainRunning = mainRunning;
 		this.#viewRunning = viewRunning;
-		if (options?.forceIdle) {
-			this.#mainCompacting = false;
-			this.#viewCompacting = other && view.isCompacting;
-		}
 		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
-		if (!mainRunning && !viewRunning && (wasMainRunning || options?.forceIdle)) {
-			setRunStatus({ state: "idle" });
-		}
+		if (!mainRunning && !viewRunning && wasMainRunning) setRunStatus({ state: "idle" });
 		this.#syncTerminalProgress();
 	}
 
