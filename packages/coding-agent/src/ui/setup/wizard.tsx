@@ -38,6 +38,7 @@ import type { SceneResult, SceneView, SetupHost, SetupScene } from "./types";
 import { actionKeyId } from "../keys/hints";
 import { ActionButton } from "../overlays/panels/common";
 import { keyTitle } from "../styles/panels/common";
+import { BRAND_WORDMARK } from "../welcome/logo";
 
 /** Every onboarding scene, in order. */
 export const ALL_SCENES: readonly SetupScene[] = [
@@ -54,8 +55,8 @@ export const DISSOLVE_MS = 420;
 /** How long the outro plays before setup hands off. */
 export const OUTRO_MS = 1200;
 
-/** Rows above a scene body: blank, logo (5), brand, step counter, blank, title, [subtitle], blank. */
-const HEAD_ROWS = 11;
+/** Rows above a scene body: blank, brand mark (9), brand, step counter, blank, title, [subtitle], blank. */
+const HEAD_ROWS = 15;
 /** Rows under a scene body: blank, key hints. */
 const FOOT_ROWS = 2;
 
@@ -277,9 +278,9 @@ function SceneFrame(props: {
 	return (
 		<col key="scene" role="omp.setup.scene" grow={1} term={term}>
 			<row key="head" role="omp.setup.head" align="center">
-				<row key="brand" role="omp.setup.brand" align="center">
-					<image key="logo" role="omp.setup.mark" builtin="omp" alt="omp" w={22} />
-					<text key="name" role="omp.setup.brand.name" wrap="none" spans={[{ s: "strong", t: "omp" }]} />
+				<row key="brand" role="omp.setup.brand" align="center" gap="sm">
+					<text key="logo" role="omp.setup.mark" spans={[{ s: "accent", t: "🥧" }]} wrap="none" />
+					<text key="name" role="omp.setup.brand.name" wrap="none" spans={[{ s: "strong", t: BRAND_WORDMARK }]} />
 					<text key="label" role="omp.setup.brand.label" wrap="none" spans={[{ s: "muted", t: "Setup" }]} />
 				</row>
 				<row key="steps" role="omp.setup.steps" align="center">
@@ -384,7 +385,7 @@ function Outro(props: { readonly model: SetupWizardModel; readonly host: SetupHo
 	return (
 		<col key="outro" role="omp.setup.outro" grow={1} align="center" actions={{ click: "continue" }} term={term}>
 			<spacer key="top" grow={1} />
-			<image key="logo" role="omp.setup.outro.mark" builtin="omp" alt="omp" w={72} />
+			<text key="logo" role="omp.setup.outro.mark" spans={[{ s: "accent", t: "🥧" }]} wrap="none" />
 			<text key="title" role="omp.setup.outro.title" wrap="none" spans={[{ s: "strong", t: "You're all set" }]} />
 			{current ? (
 				<text
@@ -399,7 +400,12 @@ function Outro(props: { readonly model: SetupWizardModel; readonly host: SetupHo
 					]}
 				/>
 			) : null}
-			<text key="status" role="omp.setup.outro.status" wrap="none" spans={[{ s: "muted", t: "Starting omp…" }]} />
+			<text
+				key="status"
+				role="omp.setup.outro.status"
+				wrap="none"
+				spans={[{ s: "muted", t: `Starting ${BRAND_WORDMARK}…` }]}
+			/>
 			<progress key="progress" role="omp.setup.outro.progress" value={null} />
 			<spacer key="bottom" grow={1} />
 		</col>

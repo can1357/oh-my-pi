@@ -125,6 +125,7 @@ describe("the setup page in Tern", () => {
 		expect(ui.page()?.role).toBe("omp.app.setup");
 		expect(names(region(ui.page(), "main"))).toEqual(["col:omp.setup"]);
 		expect(screen(ui.page())).toEqual(["col:omp.setup.splash"]);
+		expect(byRole(region(ui.page(), "main"), "omp.welcome.wordmark")?.p?.spans).toEqual([{ s: "strong", t: "Pie" }]);
 		expect(region(ui.page(), "dock")).toEqual([]);
 		expect(region(ui.page(), "layer")).toEqual([]);
 
@@ -135,6 +136,7 @@ describe("the setup page in Tern", () => {
 			"row:omp.setup.head",
 			"col:omp.setup.body",
 		]);
+		expect(byRole(region(ui.page(), "main"), "omp.setup.brand.name")?.p?.spans).toEqual([{ s: "strong", t: "Pie" }]);
 		expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
 		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 
@@ -142,6 +144,9 @@ describe("the setup page in Tern", () => {
 		await settle();
 		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
 		expect(region(ui.page(), "layer")).toEqual([]);
+		expect(byRole(region(ui.page(), "main"), "omp.setup.outro.status")?.p?.spans).toEqual([
+			{ s: "muted", t: "Starting Pie…" },
+		]);
 		expect(closed).toBe(false);
 
 		ui.type(ESCAPE);

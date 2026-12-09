@@ -1,19 +1,17 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The welcome card (`omp.welcome`): the lockup — the omp mark beside the
- * `omp` wordmark with the version (and any self-update activity) under it —
- * and the session's tip.
+ * The welcome card (`omp.welcome`): the lockup — the Pie mark beside the
+ * wordmark with the version (and any self-update activity) under it — and the
+ * session's tip.
  *
- * Terminal look (`src/ui/styles/welcome/welcome.ts`): the gradient logo and
- * half-block wordmark centered, the tip under it. The intro sweeps the
- * logo's gradient on the terminal clock for {@link INTRO_MS} from
- * `introStart`; a native terminal animates its own builtin mark.
+ * Terminal look (`src/ui/styles/welcome/welcome.ts`): the static half-block
+ * brand mark and wordmark centered, with the tip under them.
  */
 import { type Accessor, computed, type JSXNode, Show, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { VersionUpdate } from "../../modes/view-model/prompt/welcome";
 import "../styles/welcome";
-import { INTRO_MS } from "./logo";
+import { BRAND_WORDMARK, INTRO_MS } from "./logo";
 import { isNewTip, type TipKeyStyle, tipText } from "./tips";
 
 export type { VersionUpdate };
@@ -79,12 +77,12 @@ export function Welcome(props: WelcomeProps): JSXNode {
 	return (
 		<card role="omp.welcome" term={look}>
 			<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
-				<image key="logo" role="omp.welcome.logo" builtin="omp" alt="omp" w={128} />
+				<text key="logo" role="omp.welcome.logo" spans={[{ t: "🥧", s: "accent" }]} wrap="none" />
 				<col key="mark" role="omp.welcome.mark">
 					<text
 						key="omp.welcome.wordmark"
 						role="omp.welcome.wordmark"
-						spans={[{ t: "omp", s: "strong" }]}
+						spans={[{ t: BRAND_WORDMARK, s: "strong" }]}
 						wrap="none"
 					/>
 					<text
@@ -125,9 +123,8 @@ export function Welcome(props: WelcomeProps): JSXNode {
 
 /**
  * The welcome card's state: version, update activity, the latched tip and the
- * intro. `playIntro` starts the sweep on the terminal clock and settles it
- * after {@link INTRO_MS}; a card built with an intro due stays {@link live}
- * until the intro played or was skipped.
+ * intro lifecycle. `playIntro` holds the transcript live for {@link INTRO_MS};
+ * a card built with an intro due stays {@link live} until it plays or is skipped.
  */
 export class WelcomeModel {
 	readonly version: Signal<string>;
@@ -148,7 +145,7 @@ export class WelcomeModel {
 		this.#introDue = signal(options?.intro === true);
 	}
 
-	/** Play the intro from `now` (terminal clock); replays when already playing. */
+	/** Start the intro's settling interval from `now` (terminal clock); restarts when already playing. */
 	playIntro(now = Date.now()): void {
 		clearTimeout(this.#timer);
 		// Start before clearing the due mark: the card never reads as still in between.

@@ -1,14 +1,14 @@
 /**
  * Terminal look of the startup splash (`omp.setup.splash`): a twinkling
- * starfield, the omp logo at double size in its gradient, a drifting nebula
- * under it, and "press ⏎ to skip" on the last row. The frame fills the
+ * starfield, the static Pie mark, a drifting nebula under it, and "press ⏎
+ * to skip" on the last row. The frame fills the
  * rows the screen gives it and animates on the terminal clock.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { gradientArt, LOGO, LOGO_WIDTH } from "../../welcome/logo";
+import { brandMarkLines } from "../../welcome/logo";
 import { formatKey, keyStyleOf } from "@oh-my-pi/pi-tui/theme/keys";
 
 /** Terminal facts of the splash: the clock time the animation counts from. */
@@ -50,16 +50,6 @@ export function centered(text: string, width: number): string {
 	return `${" ".repeat(Math.max(0, Math.floor((width - visibleWidth(shown)) / 2)))}${shown}`;
 }
 
-/** The logo at twice its size (each cell doubled across and each row doubled down). */
-function bigLogo(): string[] {
-	const rows: string[] = [];
-	for (const row of LOGO) {
-		const wide = [...row].map(ch => ch + ch).join("");
-		rows.push(wide, wide);
-	}
-	return rows;
-}
-
 /** Nebula density at a cell: soft drifting blobs under the logo. */
 function nebula(x: number, y: number, t: number, width: number, height: number): number {
 	const u = x / Math.max(1, width);
@@ -74,9 +64,8 @@ function nebula(x: number, y: number, t: number, width: number, height: number):
 
 /** The splash frame at time `t` (ms since it started), `width` × `height`. */
 export function splashRows(theme: Theme, width: number, height: number, t: number): string[] {
-	const logo = width >= 2 * LOGO_WIDTH + 2 && height >= 16 ? bigLogo() : [...LOGO];
-	const art = gradientArt(logo, "truecolor");
-	const logoWidth = Math.max(...logo.map(row => row.length));
+	const art = brandMarkLines(theme.depth);
+	const logoWidth = Math.max(...art.map(row => visibleWidth(row)));
 	const top = Math.max(0, Math.floor(height * 0.15));
 	const enter = formatKey("enter", keyStyleOf(theme.symbols, process.platform));
 	const hint = theme.fg("muted", enter === "" ? "to skip" : `press ${enter} to skip`);

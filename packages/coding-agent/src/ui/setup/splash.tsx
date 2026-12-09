@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The startup splash: the omp lockup over a starfield, "Press ⏎ to begin".
+ * The startup splash: the Pie lockup over a starfield, "Press ⏎ to begin".
  * The setup wizard opens on it; first launches show it alone before the
  * app. Natively it is the lockup and the hint; the terminal draws the
  * animated backdrop (`../styles/setup/splash.ts`).
@@ -8,6 +8,7 @@
 import { type Accessor, effect, type JSXNode, type KeyEvent, untrack } from "@oh-my-pi/pi-tui";
 import "../styles/setup";
 import type { SplashTerm } from "../styles/setup/splash";
+import { BRAND_WORDMARK } from "../welcome/logo";
 
 /** How long the splash plays before it ends by itself. */
 export const SPLASH_MS = 2600;
@@ -42,13 +43,13 @@ export function SplashView(props: {
 		>
 			<spacer key="top" grow={1} />
 			<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
-				<image key="logo" role="omp.welcome.logo" builtin="omp" alt="omp" w={128} />
+				<text key="logo" role="omp.welcome.logo" spans={[{ t: "🥧", s: "accent" }]} wrap="none" />
 				<col key="mark" role="omp.welcome.mark">
 					<text
 						key="omp.welcome.wordmark"
 						role="omp.welcome.wordmark"
 						wrap="none"
-						spans={[{ s: "strong", t: "omp" }]}
+						spans={[{ s: "strong", t: BRAND_WORDMARK }]}
 					/>
 					<text
 						key="omp.welcome.version"
