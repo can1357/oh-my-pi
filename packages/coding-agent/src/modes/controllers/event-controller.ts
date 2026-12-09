@@ -79,6 +79,12 @@ import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
+/** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
+export interface CompactionWorkingRow {
+	kind: "compaction" | "maintenance";
+	spec: WorkingSpec;
+}
+
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
@@ -411,10 +417,8 @@ export class EventController {
 	#viewRunning = false;
 	/** A focused session other than main runs an auto-compaction. False while main is viewed. */
 	#viewCompacting = false;
-	readonly #compactionWorkingSpecs = new WeakMap<
-		AgentViewSession,
-		{ kind: "compaction" | "maintenance"; spec: WorkingSpec }
-	>();
+	/** Each session's live compaction row: label and start time survive focus round-trips. */
+	readonly #compactionWorkingSpecs = new WeakMap<AgentViewSession, CompactionWorkingRow>();
 	/** Counts main's `agent_start`s: a settle queued for an older run is superseded by a newer one. */
 	#mainRunGeneration = 0;
 	/** Counts main's `agent_end`s: a run closed without one was abandoned by a transition or dispose. */
@@ -1170,7 +1174,14 @@ export class EventController {
 		// tests assert on. `message_update` enqueue is itself synchronous and
 		// needs no serialization.
 		const session = this.ctx.session;
-		this.ctx.unsubscribe = session.subscribe(event => this.dispatchSessionEvent(event, session));
+		// Events already queued behind an in-flight handler when focus swaps the subscription
+		// away belong to the old view: the dead subscription drops them instead of drawing them.
+		const subscription = { live: true };
+		const unsubscribe = session.subscribe(event => this.dispatchSessionEvent(event, subscription));
+		this.ctx.unsubscribe = () => {
+			subscription.live = false;
+			unsubscribe();
+		};
 		this.watchRequests(session);
 		// Outlives focus changes, which swap only `ctx.unsubscribe` onto the viewed session.
 		this.#unwatchMainRun?.();
@@ -1393,13 +1404,13 @@ export class EventController {
 	 * latest snapshot is meaningful; non-update events flush the pending
 	 * snapshot first so ordering is preserved.
 	 */
-	async dispatchSessionEvent(event: AgentSessionEvent, sourceSession?: AgentViewSession): Promise<void> {
+	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
 		}
 		await this.runSerialized(async () => {
-			if (sourceSession && this.ctx.viewSession !== sourceSession) return;
+			if (subscription && !subscription.live) return;
 			await this.handleEvent(event);
 		});
 	}
@@ -3023,16 +3034,17 @@ export class EventController {
 		this.ctx.ensureWorkingRow();
 	}
 
-	compactionWorkingSpec(
-		session: AgentViewSession,
-	): { kind: "compaction" | "maintenance"; spec: WorkingSpec } | undefined {
+	/** The compaction row `session` shows while it compacts, kept so a focus round-trip redraws it unchanged. */
+	compactionWorkingSpec(session: AgentViewSession): CompactionWorkingRow | undefined {
 		return this.#compactionWorkingSpecs.get(session);
 	}
 
+	/** Record the row of a foreground `/compact` running on `session`; it outranks auto-compaction rows. */
 	setManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
 		this.#compactionWorkingSpecs.set(session, { kind: "maintenance", spec });
 	}
 
+	/** Drop the foreground `/compact` row recorded with `spec`; a newer run's row stays. */
 	clearManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
 		const current = this.#compactionWorkingSpecs.get(session);
 		if (current?.kind === "maintenance" && current.spec === spec) {
@@ -3040,6 +3052,7 @@ export class EventController {
 		}
 	}
 
+	/** Drop `session`'s auto-compaction row once it no longer compacts (its end arrived while another view was shown). */
 	clearStaleAutoCompactionSpec(session: AgentViewSession): void {
 		if (this.#compactionWorkingSpecs.get(session)?.kind === "compaction") {
 			this.#compactionWorkingSpecs.delete(session);
