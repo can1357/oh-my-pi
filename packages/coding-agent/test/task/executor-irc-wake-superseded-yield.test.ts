@@ -173,7 +173,9 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 		await session.waitForIdle();
 		await session.waitForTurnObservations();
 
-		// The parent hears the agent's answer to the job result, not the payload it superseded.
+		// The parent hears the agent's answer to the job result, not the payload it superseded, as a
+		// completed reply: dropping the stale yield must not turn the undriven turn into a missing-yield failure.
+		expect(settled.status).toBe("completed");
 		expect(settled.text).toContain("The rebuild failed");
 		expect(settled.text).not.toContain("STALE verdict");
 		// agent://Child keeps serving the accepted result, and the delivery does not point the parent at it.
