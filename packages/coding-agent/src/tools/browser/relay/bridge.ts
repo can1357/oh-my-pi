@@ -21,7 +21,6 @@
  * - real child session ids (OOPIFs, workers) — created by Chrome under the
  *   shared root session and passed through verbatim
  */
-import { createHash } from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
@@ -219,7 +218,7 @@ interface ExtInstance {
  */
 function instanceCode(instanceId: string, browserSession: string): string {
 	const identity = browserSession ? `${instanceId}/${browserSession}` : instanceId;
-	return createHash("sha256").update(identity).digest("base64url").slice(0, 8);
+	return Bun.SHA256.hash(identity, "base64url").slice(0, 8);
 }
 
 function tabKeyOf(extCode: string, tabId: number): string {

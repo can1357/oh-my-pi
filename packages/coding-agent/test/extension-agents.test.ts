@@ -31,6 +31,7 @@ import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-j
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
@@ -135,7 +136,7 @@ describe("ExtensionContext.startAgent", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function start(settings = Settings.isolated()): Promise<void> {
+	async function start(settings = Settings.isolated(), storage?: SessionStorage): Promise<void> {
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);
 		let seen: ExtensionContext | undefined;
@@ -145,7 +146,7 @@ describe("ExtensionContext.startAgent", () => {
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			settings,
-			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
+			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
 			eventBus,
 			disableExtensionDiscovery: true,
 			extensions: [
@@ -233,6 +234,26 @@ describe("ExtensionContext.startAgent", () => {
 		expect(path.dirname(ref.sessionFile!)).toBe(session!.sessionManager.getSessionFile()!.slice(0, -6));
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ type: "task", agentId: id, ownerId: "Main" });
 		expect(lifecycleStatuses(id)).toEqual(["started"]);
+		agent.open("done");
+	});
+
+	it("keeps the transcript in the owner's custom storage, where the owner's history reads it", async () => {
+		const storage = new MemorySessionStorage();
+		await start(Settings.isolated(), storage);
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!({ name: "Stored", task: "Fix the flaky test" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		runCtx!.append([assistant("Found the race.")]);
+		const sessionFile = AgentRegistry.global().get(id)!.sessionFile!;
+		while (!(await storage.readText(sessionFile)).includes("Found the race.")) await untilTick();
+		expect(fs.existsSync(sessionFile)).toBe(false);
+
+		const context = { sessionFile: session!.sessionFile, sessionStorage: storage };
+		const history = await InternalUrlRouter.instance().resolve(`history://${id}`, context);
+		expect(history.content).toContain("Found the race.");
 		agent.open("done");
 	});
 

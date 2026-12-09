@@ -14,6 +14,10 @@
 
 - Fixed built-in `mv -h` printing help and moving nothing: as on macOS, it now replaces a destination that is a symbolic link to a directory instead of moving into the directory (`mv -fh new current`). Help is `mv --help`.
 
+### Changed
+
+- The first Gemma 4 token count (`Encoding.Gemma4`) in a process takes about half as long and less than half the peak memory growth ([#22322](https://github.com/can1357/oh-my-pi/pull/22322) by [@yaacovcorcos](https://github.com/yaacovcorcos)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

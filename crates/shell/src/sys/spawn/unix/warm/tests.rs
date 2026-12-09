@@ -2,8 +2,9 @@
 //! indistinguishable from a fresh `python3`.
 
 use std::{
+	ffi::OsStr,
 	fs,
-	os::unix::ffi::OsStringExt as _,
+	os::unix::ffi::{OsStrExt as _, OsStringExt as _},
 	path::{Path, PathBuf},
 	process::Command,
 	thread,
@@ -87,6 +88,7 @@ fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
 
 #[derive(Default)]
 struct Case<'a> {
+	argv0:        Option<&'a str>,
 	args:         &'a [&'a str],
 	stdin:        &'a [u8],
 	umask:        Option<u32>,
@@ -111,12 +113,14 @@ fn run(
 	env: &EnvView,
 	case: &Case<'_>,
 ) -> (Outcome, i32) {
-	let argv: Vec<BString> = std::iter::once(python.clone())
+	let argv0 = case.argv0.map_or_else(|| python.clone(), BString::from);
+	let argv: Vec<BString> = std::iter::once(argv0)
 		.chain(case.args.iter().map(|a| BString::from(*a)))
 		.collect();
 	let cwd = BString::from(cwd.as_os_str().as_encoded_bytes());
 	let (stdout, stderr, fd3) = (MemFile::default(), MemFile::default(), MemFile::writer());
 	let mut s = spec(&argv, env, NEW);
+	s.path = python.as_bstr();
 	s.cwd = cwd.as_bstr();
 	s.stdio = [
 		MemFile::reader(case.stdin).boxed(),
@@ -265,6 +269,38 @@ fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
 	let (served, pid) = run(&warm, &python, Path::new("/"), &job_env, &case);
 	assert_eq!(pid, spare, "the spare served it");
 	assert_eq!(served.stdout, "True None\n", "stderr: {}", served.stderr);
+}
+
+/// A venv interpreter invoked by relative path still finds its venv when
+/// the shell serves the command with a ready spare.
+#[test]
+fn a_relative_interpreter_keeps_its_virtual_environment() {
+	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
+	let dir = tempfile::tempdir().unwrap();
+	let dir = dir.path().canonicalize().unwrap();
+	assert!(
+		Command::new(OsStr::from_bytes(&python))
+			.args(["-I", "-m", "venv", "--without-pip", "."])
+			.current_dir(&dir)
+			.status()
+			.unwrap()
+			.success()
+	);
+	let path = dir.join("bin/python").into_os_string().into_vec().into();
+	let env = env(&[("WARM_TEST", "relative-interpreter")]);
+	let case = Case {
+		argv0: Some("bin/python"),
+		args: &["-c", "import sys; print(sys.executable, sys.prefix, sys.orig_argv[0], sep='\\n')"],
+		..Case::default()
+	};
+	let warm = spawner(true);
+	let (fresh, _) = run(&warm, &path, &dir, &env, &case);
+	assert_eq!(fresh.status, ExitStatus::Exited(0));
+	let spare = ready_spare(&env, &[]);
+	let (served, pid) = run(&warm, &path, &dir, &env, &case);
+	assert_eq!(pid, spare);
+	assert_eq!(served, fresh);
 }
 
 /// `ps`, `pgrep -f`, `pkill -f` and the session's leftover scan read the

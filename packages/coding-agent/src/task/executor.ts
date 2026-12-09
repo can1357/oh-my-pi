@@ -110,6 +110,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -625,6 +626,8 @@ export interface ExecutorOptions {
 	invokedAt?: number;
 	acquiredAt?: number;
 	sessionFile?: string | null;
+	/** Parent backend for the child's transcript, if the caller has a persisted session. */
+	sessionStorage?: SessionStorage;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -5099,6 +5102,7 @@ async function refreshSubagentIrcRoot(
 			sessionFile ??
 			registry.get(inputs.id)?.sessionFile ??
 			registry.get(MAIN_AGENT_ID)?.sessionFile,
+		sessionFile ? sessionManager.getStorage() : undefined,
 	);
 }
 
@@ -5122,6 +5126,7 @@ function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 /** Everything the lifecycle reviver of a kept-alive subagent needs, captured explicitly. */
 interface WarmReviveCapture {
 	sessionFile: string;
+	sessionStorage: SessionStorage;
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
@@ -5208,7 +5213,7 @@ function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Mod
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	return async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
-		const reopened = await SessionManager.open(capture.sessionFile, undefined, undefined, {
+		const reopened = await SessionManager.open(capture.sessionFile, undefined, capture.sessionStorage, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
@@ -5816,7 +5821,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw new AgentIdOwnedError(id);
 			}
 			const sessionManagerPromise = sessionFile
-				? SessionManager.open(sessionFile, undefined, undefined, {
+				? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
 						initialCwd: effectiveCwd,
 						parentSession: options.sessionFile ?? undefined,
 						forkTrigger: "task",
@@ -6186,6 +6191,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
+					sessionStorage: sessionManager.getStorage(),
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
 					settings: captureSubagentSettings(settings, subagentSettings),
