@@ -115,3 +115,23 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	expect(sessionsMatching("fresh")).toEqual([]);
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
 });
+
+it("retrieves bounded head and tail messages per session across many session IDs", async () => {
+	const file = path.join(bucket, "2024-01-03T00-00-00-000Z_s-long.jsonl");
+	const messages = Array.from({ length: 10 }, (_, idx) =>
+		line(message(idx % 2 === 0 ? "user" : "assistant", `msg-${idx}`)),
+	).join("");
+	fs.writeFileSync(file, header("s-long") + messages);
+	expect((await syncTranscriptIndex()).outcome).toBe("synced");
+
+	expect(transcriptSessionMessages([], 4).size).toBe(0);
+	expect(transcriptSessionMessages(["s-long"], 0).size).toBe(0);
+
+	const bounded = transcriptSessionMessages(["s-long"], 4);
+	expect(bounded.get("s-long")?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-8", "msg-9"]);
+
+	// More than SQLite's bind-variable limit (999) succeeds via json_each.
+	const manyIds = ["s-long", ...Array.from({ length: 1200 }, (_, i) => `missing-${i}`)];
+	const manyResult = transcriptSessionMessages(manyIds, 5);
+	expect(manyResult.get("s-long")?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-2", "msg-8", "msg-9"]);
+});
