@@ -12,7 +12,74 @@ import {
 	DEFAULT_TOOL_INTERCEPTOR_RULES,
 	type ToolInterceptorRule,
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { checkToolInterception, formatInterceptionDenyReason } from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
+import { createAiPermissionJudge, PermissionDeniedError, permissionService } from "../../src/permissions";
+
+async function checkToolInterception(
+	toolName: string,
+	args: unknown,
+	options: {
+		availableTools?: readonly string[];
+		toolAliases?: readonly string[];
+		rules?: ToolInterceptorRule[];
+		judge?: Judge | (() => Judge | undefined);
+		timeoutMs?: number;
+		signal?: AbortSignal;
+	} = {},
+): Promise<{ block: boolean; message?: string; suggestedTool?: string }> {
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": options.rules ?? DEFAULT_TOOL_INTERCEPTOR_RULES,
+	});
+	const decision = await permissionService.evaluate(
+		{
+			session_id: "__tool_intercept_test__",
+			channel: "interactive",
+			subject: {
+				kind: "tool",
+				name: toolName,
+				tier: "exec",
+				...(options.toolAliases?.length ? { aliases: [...options.toolAliases] } : {}),
+			},
+			args: args ?? {},
+			targets: [],
+			restriction_paths: [],
+			available_tools: options.availableTools ? [...options.availableTools] : [],
+			provider_safety_checks: [],
+			has_ui: true,
+			auto_approve: false,
+			acp_bypass: false,
+		},
+		{
+			settings,
+			cwd: process.cwd(),
+			judge: options.judge
+				? createAiPermissionJudge(options.judge, toolName, args, { timeoutMs: options.timeoutMs })
+				: undefined,
+			signal: options.signal,
+		},
+	);
+	if (decision.action === "deny") {
+		return {
+			block: true,
+			message: decision.reason ?? decision.directions,
+			suggestedTool: decision.suggested_tool || undefined,
+		};
+	}
+	return { block: false };
+}
+
+function formatInterceptionDenyReason(result: { block: boolean; message?: string; suggestedTool?: string }): string {
+	return new PermissionDeniedError(
+		{
+			action: "deny",
+			rule_id: "builtin.tool_interceptor",
+			reason: result.message,
+			suggested_tool: result.suggestedTool,
+		},
+		"tool",
+	).message;
+}
 
 const ALL_DEDICATED_TOOLS = ["read", "write", "edit", "grep", "glob", "bash"];
 
@@ -95,15 +162,13 @@ describe("toolInterceptor target selection and pattern matching", () => {
 });
 
 describe("judge-backed question rules with optional pattern prefilter", () => {
-	it("skips calling the judge when no rule's pattern prefilter matches (including in-memory JSON.parse, fetch, and title/intent strings)", async () => {
+	it("skips calling the judge when no rule's pattern prefilter matches (including in-memory JSON.parse and fetch)", async () => {
 		const { judge, spy } = makeMockJudge(() => 1.0);
 		for (const params of [
 			{ language: "py", code: "print(sum(x * x for x in range(100)))" },
 			{
 				language: "js",
 				code: 'const parsed = JSON.parse("{\\"ok\\":true}"); console.log(parsed.ok);',
-				title: "Compare with open('data.json') and read('foo')",
-				i: "Testing JSON.parse without reading files via open()",
 			},
 			{
 				language: "js",
@@ -122,8 +187,8 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 
 	it("routes tool.<name> cells to the judge and blocks only when the score meets threshold", async () => {
 		const { judge, spy } = makeMockJudge((_question, request) => {
-			const state = request.state as { code?: string };
-			return state.code?.includes("for (const target of targets)") ? 0.05 : 0.95;
+			const text = JSON.stringify(request.state);
+			return text.includes("for (const target of targets)") ? 0.05 : 0.95;
 		});
 
 		const singleWrapper = await checkToolInterception(
@@ -147,8 +212,8 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 
 	it("prefilters file-backed JSON cells for the judge and propagates suggestedTool and message", async () => {
 		const { judge, spy } = makeMockJudge((_question, request) => {
-			const state = request.state as { code?: string };
-			return state.code?.includes("statistics.median") ? 0.1 : 0.95;
+			const text = JSON.stringify(request.state);
+			return text.includes("statistics.median") ? 0.1 : 0.95;
 		});
 
 		const trivialJsonCell = [
@@ -202,7 +267,7 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 		expect(firstCallQuestions.length).toBeGreaterThanOrEqual(2);
 	});
 
-	it("preserves rule order when an earlier question rule precedes a later pattern-only rule", async () => {
+	it("short-circuits synchronous pattern-only deny rules before invoking async judge rules", async () => {
 		const rules: ToolInterceptorRule[] = [
 			{
 				tools: ["eval"],
@@ -217,23 +282,15 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 			},
 		];
 
-		const { judge: highJudge } = makeMockJudge(() => 0.9);
-		const firstWins = await checkToolInterception(
+		const { judge: highJudge, spy } = makeMockJudge(() => 0.9);
+		const syncWins = await checkToolInterception(
 			"eval",
 			{ language: "js", code: "dangerousCall('prod')" },
 			{ rules, judge: highJudge },
 		);
-		expect(firstWins.block).toBe(true);
-		expect(firstWins.message).toBe("Earlier judged rule matched.");
-
-		const { judge: lowJudge } = makeMockJudge(() => 0.1);
-		const fallbackWins = await checkToolInterception(
-			"eval",
-			{ language: "js", code: "dangerousCall('dev')" },
-			{ rules, judge: lowJudge },
-		);
-		expect(fallbackWins.block).toBe(true);
-		expect(fallbackWins.message).toBe("Later pattern-only fallback matched.");
+		expect(syncWins.block).toBe(true);
+		expect(syncWins.message).toBe("Later pattern-only fallback matched.");
+		expect(spy).not.toHaveBeenCalled();
 	});
 
 	it("does not block on a hybrid rule's pattern hit when no judge is available", async () => {

@@ -214,6 +214,7 @@ const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
 interface WirePreparedExtension {
 	readonly path: string;
 	readonly resolvedPath: string;
+	readonly scope?: "user" | "project";
 	readonly error: string | null;
 	readonly loadable: boolean;
 }
@@ -281,13 +282,21 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 		// Only a module path can be re-imported by the receiver; an `<inline-N>` source id never can.
 		const loadable = prepared.factory !== null && isFilesystemSourcePath(prepared.resolvedPath);
 		if (prepared.factory !== null && !loadable) reportInlineTransfer(prepared);
-		return { path: prepared.path, resolvedPath: prepared.resolvedPath, error: prepared.error, loadable };
+		return {
+			path: prepared.path,
+			resolvedPath: prepared.resolvedPath,
+			...(prepared.scope ? { scope: prepared.scope } : {}),
+			error: prepared.error,
+			loadable,
+		};
 	},
 	decode: data => {
 		if (!isWirePreparedExtension(data)) throw new Error("prepared-extension: malformed wire value");
+		const scope = data.scope === "user" || data.scope === "project" ? data.scope : undefined;
 		return {
 			path: data.path,
 			resolvedPath: data.resolvedPath,
+			...(scope ? { scope } : {}),
 			error: data.error,
 			factory: data.loadable ? threadLocalFactory(data.resolvedPath) : null,
 		};

@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
@@ -1885,7 +1886,7 @@ describe("ExtensionRunner", () => {
 				onResolved?: () => void;
 				/** Runs first in the requested handler, with the event it received. */
 				mutate?: (event: {
-					prompt: { full: string; session?: string; grants?: unknown[] };
+					prompt: { full: string; options?: unknown[]; grants?: unknown[] };
 					signal?: AbortSignal;
 				}) => void;
 				/** When set, the handler answers the moment the call's signal aborts, and stores the result. */
@@ -1905,6 +1906,7 @@ describe("ExtensionRunner", () => {
 			});
 
 			const setup = async (options: { ui?: boolean; select?: ExtensionUIContext["select"] } = {}) => {
+				permissionService.clearSessionGrantsByPrefix(sessionManager.getSessionId(), "");
 				const seen: Seen = { requested: [], resolved: [] };
 				globalState.__extApproval = seen;
 				fs.writeFileSync(
@@ -1989,7 +1991,7 @@ describe("ExtensionRunner", () => {
 				expect(seen.requested[0]).toMatchObject({
 					toolCallId: "call-ext-first",
 					safetyChecks: false,
-					prompt: { session: "Approve dangerous_tool for this session" },
+					prompt: { options: [{ id: "session", label: "Approve dangerous_tool for this session" }] },
 				});
 				expect(seen.ctx!.getPendingToolApprovals().map(pending => pending.toolCallId)).toEqual(["call-ext-first"]);
 				// A grant scope this prompt does not offer is refused and leaves the call pending.
@@ -2115,7 +2117,7 @@ describe("ExtensionRunner", () => {
 				const { seen, executed, run } = await setup({ select });
 				seen.mutate = event => {
 					event.prompt.full = "redacted";
-					delete event.prompt.session;
+					delete event.prompt.options;
 				};
 				await run("call-mutated-dialog");
 				expect(select).toHaveBeenCalledWith(
@@ -2128,7 +2130,7 @@ describe("ExtensionRunner", () => {
 				// The session answer is still the host's to accept, however the event was edited.
 				const second = await setup({ select: async () => "Deny" });
 				second.seen.mutate = event => {
-					delete event.prompt.session;
+					delete event.prompt.options;
 				};
 				second.seen.inHandler = "session";
 				await second.run("call-mutated-answer");

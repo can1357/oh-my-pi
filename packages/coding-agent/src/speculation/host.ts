@@ -8,16 +8,7 @@ import type {
 import type { Settings } from "../config/settings";
 import { cfgTaskSpeculativeLaunch } from "../task/settings";
 import type { ToolSession } from "../tools";
-import { approvalRestrictions, resolveApproval } from "../tools/approval";
-import { getApprovalGrants } from "../tools/approval-cache";
-import {
-	cfgToolInterceptorEnabled,
-	cfgToolInterceptorRules,
-	cfgToolsApproval,
-	cfgToolsApprovalMode,
-} from "../tools/settings";
-import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
-
+import { buildToolPermissionRequest, permissionService } from "../permissions";
 export interface SpeculationLifecycle {
 	hasHandlers(eventType: string): boolean;
 }
@@ -57,30 +48,46 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
-		const approval = resolveApproval(
-			tool,
-			args,
-			cfgToolsApprovalMode.get(this.settings),
-			cfgToolsApproval.get(this.settings),
-			getApprovalGrants(this.settings.getAgentDir(), this.toolSession.sessionManager?.getSessionId?.()),
-			approvalRestrictions(this.settings, this.toolSession.cwd),
+		const cachedPlugins = permissionService.getCachedPluginDiscovery(this.toolSession.cwd);
+		if (!cachedPlugins || cachedPlugins.operatorError !== undefined || cachedPlugins.projectError !== undefined) {
+			return { allowed: false, reason: "permission policies not ready" };
+		}
+		const sessionId = this.toolSession.sessionManager?.getSessionId?.();
+		if (permissionService.hasCustomPolicies(this.settings, this.toolSession.cwd, sessionId)) {
+			return { allowed: false, reason: "custom permission policies active" };
+		}
+		const decision = permissionService.evaluateSync(
+			buildToolPermissionRequest({
+				sessionId: sessionId ?? "__speculation__",
+				channel: "speculation",
+				tool,
+				args,
+				cwd: this.toolSession.cwd,
+				availableTools: this.toolSession.getToolContext?.()?.toolNames ?? [],
+				hasUI: false,
+				shell: tool.name === "bash" ? this.settings.getShellConfig().shell : undefined,
+				toolCommands:
+					tool.name === "bash"
+						? (tool as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
+						: undefined,
+			}),
+			{ settings: this.settings, cwd: this.toolSession.cwd, pluginDiscovery: cachedPlugins },
 		);
-		if (approval.policy !== "allow") return { allowed: false, reason: "tool approval is not auto-allow" };
-		if (cfgToolInterceptorEnabled.get(this.settings)) {
-			if (
-				hasApplicableToolInterceptorRules([tool.name], {
-					rules: cfgToolInterceptorRules.get(this.settings),
-					availableTools: this.toolSession.getToolContext?.()?.toolNames ?? [],
-					policy: "allow",
-				})
-			) {
-				return { allowed: false, reason: "active tool interceptor rule" };
-			}
+		if (decision.action !== "approve") {
+			return {
+				allowed: false,
+				reason:
+					decision.rule_id === "builtin.tool_interceptor_speculation"
+						? "active tool interceptor rule"
+						: "tool approval is not auto-allow",
+			};
+		}
+		if (decision.judge_checks && decision.judge_checks.length > 0) {
+			return { allowed: false, reason: "active tool interceptor rule" };
 		}
 		return { allowed: true };
 	}
 }
-
 /**
  * Session-scoped speculative execution config with live settings reads.
  *

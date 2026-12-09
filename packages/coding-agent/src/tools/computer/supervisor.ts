@@ -6,12 +6,14 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import {
-	type ApprovalContextSource,
-	type ApprovalPolicy,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "../approval";
+	createAiPermissionJudge,
+	executeTimeApprovalSettings,
+	PermissionNudgeError,
+	permissionService,
+	requestPermissionPrompt,
+} from "../../permissions";
 import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
@@ -38,15 +40,6 @@ const SMOKE_TIMEOUT_MS = 5_000;
 // the first ensure may load the desktop addon, so it shares the start budget.
 const CAPABILITIES_TIMEOUT_MS = 10_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
-
-/**
- * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
- * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
- */
-function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
-	const { userPolicies } = resolveApprovalFromContext(context);
-	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
-}
 
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
@@ -452,38 +445,134 @@ export class ComputerSupervisor implements ComputerController {
 		controller: AbortController,
 	): Promise<ControlVerdict> {
 		const context = pending.context ?? this.#session.getToolContext?.();
-		const policy = controlPolicy(context ?? { settings: this.#session.settings });
+		const approvalOptions = executeTimeApprovalSettings(context, this.#session.settings);
+		const approvalSettings = approvalOptions.settings;
+		const sanitizeText = context?.toolSecrets?.sanitizeText;
+		const displayReason = sanitizeText ? sanitizeText(message.reason) : message.reason;
+		const privateApproval = displayReason !== message.reason;
+		const judge = this.#session.getJudge
+			? createAiPermissionJudge(
+					() => this.#session.getJudge?.("tool-interceptor", approvalSettings),
+					"computer.control",
+					{ reason: displayReason },
+					{
+						timeoutMs: approvalSettings ? cfgJudgmentAttemptTimeoutMs.get(approvalSettings) : undefined,
+						warnScope: approvalSettings,
+						...(sanitizeText ? { sanitizeText } : {}),
+					},
+				)
+			: undefined;
+		const realSessionId =
+			(context?.sessionManager?.getSessionId?.() ?? this.#session.getSessionId?.() ?? undefined) || undefined;
+		const permissionSessionId = realSessionId ?? "__computer__";
+		const decision = await permissionService.evaluate(
+			{
+				session_id: permissionSessionId,
+				channel: "computer",
+				subject: { kind: "capability", name: "computer.control", tier: "exec" },
+				args: { reason: message.reason },
+				targets: [],
+				restriction_paths: [],
+				available_tools: context?.toolNames ?? [],
+				provider_safety_checks: [],
+				has_ui: Boolean(context?.ui) && context?.hasUI !== false,
+				auto_approve: context?.autoApprove === true,
+				acp_bypass: false,
+				...(privateApproval ? { private_approval: true, project_args: { reason: displayReason } } : {}),
+			},
+			{
+				...approvalOptions,
+				cwd: this.#session.cwd,
+				judge,
+				signal: controller.signal,
+				...(sanitizeText ? { sanitizeText } : {}),
+			},
+		);
 		let verdict: ControlVerdict;
-		if (policy === "allow") {
+		if (decision.action === "approve") {
 			verdict = "approved";
-		} else if (policy === "deny") {
+		} else if (decision.action === "deny") {
 			verdict = "denied";
+		} else if (decision.action === "nudge") {
+			const nudgeKey = permissionService.recordDecisionNudge(
+				permissionSessionId,
+				decision,
+				"computer.control",
+				approvalSettings,
+			);
+			throw new PermissionNudgeError(decision, nudgeKey);
 		} else if (!context?.ui || context.hasUI === false) {
 			verdict = "no-ui";
 		} else if (message.timeoutMs <= 0) {
 			// The run has no time left to wait in; a prompt would close before anyone could answer it.
 			verdict = "unanswered";
 		} else {
-			// The prompt closes before the run's deadline, so the script hears that nobody answered. The deadline
-			// aborts the dialog rather than riding its `timeout` option: a timed-out TUI confirm picks its
-			// highlighted option, which is Yes.
-			const deadline = AbortSignal.timeout(message.timeoutMs);
+			// The prompt closes before the run's deadline, so the script hears that nobody answered.
+			const effectiveMs =
+				decision.prompt?.timeout_ms !== undefined && decision.prompt.timeout_ms > 0
+					? Math.min(message.timeoutMs, decision.prompt.timeout_ms)
+					: message.timeoutMs;
+			const deadline = AbortSignal.timeout(effectiveMs);
 			const signal = AbortSignal.any([controller.signal, deadline]);
 			let approved = false;
+			// A custom prompt's own timeout can close the dialog before `deadline` fires; nobody answered either way.
+			let timedOut = false;
 			try {
-				approved =
-					!signal.aborted &&
-					(await untilAborted(signal, () =>
-						context.ui!.confirm(
-							"Allow foreground computer control?",
-							`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
-							{ signal },
+				const hasCustomPrompt = Boolean(
+					decision.prompt?.options?.length ||
+					decision.prompt?.title ||
+					decision.prompt?.details?.length ||
+					decision.prompt?.once_label ||
+					decision.reason,
+				);
+				if (!signal.aborted && hasCustomPrompt) {
+					const title = "Allow foreground computer control?";
+					const sanitizedReason = decision.reason
+						? sanitizeText
+							? sanitizeText(decision.reason)
+							: decision.reason
+						: "";
+					const reasonLine = sanitizedReason ? `\nReason: ${sanitizedReason}` : "";
+					const body = `${displayReason}${reasonLine}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`;
+					const outcome = await untilAborted(signal, () =>
+						requestPermissionPrompt(
+							context.ui!,
+							{
+								...decision.prompt,
+								timeout_ms: context.ui!.approve ? effectiveMs : undefined,
+							},
+							{
+								full: `${title}\n${body}`,
+								compact: `${title}\n${displayReason}${reasonLine}`,
+								signal,
+								...(sanitizeText ? { sanitizeText } : {}),
+							},
 						),
-					)) === true;
+					);
+					approved = outcome.approved;
+					timedOut = outcome.timedOut;
+					const grantsToRecord = privateApproval
+						? []
+						: realSessionId !== undefined
+							? outcome.grantsToRecord
+							: outcome.grantsToRecord.filter(g => g.scope === "persistent");
+					if (outcome.approved && grantsToRecord.length > 0) {
+						permissionService.recordGrants(permissionSessionId, grantsToRecord, approvalSettings);
+					}
+				} else if (!signal.aborted) {
+					approved =
+						(await untilAborted(signal, () =>
+							context.ui!.confirm(
+								"Allow foreground computer control?",
+								`${displayReason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
+								{ signal },
+							),
+						)) === true;
+				}
 			} catch (error) {
 				if (!deadline.aborted || controller.signal.aborted) throw error;
 			}
-			verdict = approved ? "approved" : deadline.aborted ? "unanswered" : "denied";
+			verdict = approved ? "approved" : deadline.aborted || timedOut ? "unanswered" : "denied";
 		}
 		return controller.signal.aborted || this.#pending.get(message.runId) !== pending ? "denied" : verdict;
 	}

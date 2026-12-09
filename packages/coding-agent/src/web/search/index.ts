@@ -25,7 +25,7 @@ import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
-import { truncateForPrompt } from "../../tools/approval";
+import { truncateForPrompt } from "../../permissions";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,

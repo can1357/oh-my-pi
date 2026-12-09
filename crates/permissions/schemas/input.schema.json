@@ -1,0 +1,222 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OMP Permissions Rego Input",
+  "description": "Shape of `input` passed to `package omp.permissions` policies by `omp-permissions` (`crates/permissions/src/runtime.rs`).",
+  "type": "object",
+  "required": [
+    "session_id",
+    "channel",
+    "cwd",
+    "home_dir",
+    "subject",
+    "args",
+    "targets",
+    "restriction_paths",
+    "available_tools",
+    "provider_safety_checks",
+    "grants",
+    "nudges",
+    "has_ui",
+    "auto_approve",
+    "acp_bypass"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "description": "Active session identifier."
+    },
+    "channel": {
+      "type": "string",
+      "description": "Invocation channel (e.g. `tool`, `acp`, `cfg`, `computer`, `prelude`, `cursor`, `speculation`)."
+    },
+    "cwd": {
+      "type": "string",
+      "description": "Normalized workspace working directory."
+    },
+    "home_dir": {
+      "type": "string",
+      "description": "User home directory."
+    },
+    "subject": {
+      "type": "object",
+      "description": "The tool, bash command, cfg write, capability, or prelude being authorized.",
+      "required": ["kind", "name", "tier"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["tool", "bash", "cfg", "capability", "prelude"],
+          "description": "Subject discriminator (`tool`, `bash`, `cfg`, `capability`, or `prelude`)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Tool, capability, or subject name."
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["read", "write", "exec"],
+          "description": "Effective risk tier (`read`, `write`, or `exec`)."
+        },
+        "legacy_policy_name": {
+          "type": "string",
+          "description": "Former tool name checked for legacy `tools.approval` deny/prompt entries."
+        },
+        "aliases": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Alternate subject names matched by `toolInterceptor`."
+        },
+        "tool_hint": {
+          "type": "object",
+          "description": "Tool-supplied approval descriptor (`tool.approval`).",
+          "additionalProperties": false,
+          "properties": {
+            "policy": { "type": "string", "enum": ["allow", "deny", "prompt"], "description": "Tool-recommended approval policy." },
+            "override": { "type": "boolean", "description": "When true on `prompt`, forces uncacheable per-call confirmation." },
+            "reason": { "type": "string", "description": "Human-readable reason from the tool." }
+          }
+        },
+        "command": {
+          "type": "string",
+          "description": "Raw bash command line (`kind == \"bash\"`)."
+        },
+        "shell": {
+          "type": "string",
+          "description": "Configured shell executable path (`kind == \"bash\"`), or empty string when unset."
+        },
+        "tool_commands": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Session tool command names exempt from bash pattern/interception rules (`kind == \"bash\"`)."
+        },
+        "service_name": {
+          "type": "string",
+          "description": "Supervised service name when starting a bash service (`kind == \"bash\"`)."
+        },
+        "save": {
+          "type": "boolean",
+          "description": "True when a `cfg://` write persists across sessions (`kind == \"cfg\"`)."
+        },
+        "cfg_key": {
+          "type": "string",
+          "description": "Target setting key or namespace (`kind == \"cfg\"`)."
+        },
+        "base_policy": {
+          "type": "string",
+          "enum": ["allow", "deny", "prompt"],
+          "description": "Optional caller-supplied base policy for `toolInterceptor.whenPolicy`."
+        }
+      }
+    },
+    "args": {
+      "description": "Raw tool arguments JSON value."
+    },
+    "targets": {
+      "type": "array",
+      "description": "Normalized file/URL targets accessed by the call.",
+      "items": {
+        "type": "object",
+        "required": ["key", "path"],
+        "additionalProperties": false,
+        "properties": {
+          "key": { "type": "string", "description": "Canonical grant key for this target." },
+          "path": { "type": "string", "description": "Normalized filesystem path or URL." },
+          "folder_key": { "type": "string", "description": "Canonical parent folder key." },
+          "is_tree": { "type": "boolean", "description": "True when the operation covers a directory tree recursively." },
+          "tree_folder": { "type": "string", "description": "Canonical folder root when `is_tree` is true." }
+        }
+      }
+    },
+    "covering_folder": {
+      "type": "object",
+      "description": "Common ancestor folder offered as a cached folder-grant option.",
+      "required": ["key", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "description": "Canonical folder path key." },
+        "label": { "type": "string", "description": "Shortened display label for prompt options." }
+      }
+    },
+    "target_label": { "type": "string", "description": "Session-scoped label for the single target prompt option." },
+    "target_always_label": { "type": "string", "description": "Persistent (`Remember across sessions`) label for the single target prompt option." },
+    "restriction_paths": {
+      "type": "array",
+      "description": "Normalized paths checked against `tools.restrictedFolders`.",
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "description": "Canonical target path." },
+          "recursive": { "type": "boolean", "description": "True when recursive descent under `path` can touch nested restricted folders." }
+        }
+      }
+    },
+    "available_tools": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Names of tools currently active in the agent session."
+    },
+    "provider_safety_checks": {
+      "type": "array",
+      "description": "Pending provider safety checks (non-empty forces an uncacheable prompt unless denied)."
+    },
+    "grants": {
+      "type": "array",
+      "description": "Active session and persistent grants visible to this layer.",
+      "items": {
+        "type": "object",
+        "required": ["scope", "key", "fact"],
+        "additionalProperties": false,
+        "properties": {
+          "scope": { "type": "string", "enum": ["session", "persistent"], "description": "Lifetime of the grant (`session` in-memory or `persistent` in `permissions.redb`)." },
+          "key": { "type": "string", "description": "Unique deduplication key for the grant." },
+          "fact": { "description": "Open JSON payload matched by built-in `grants.rego` or custom policies." },
+          "issuer": { "type": "string", "enum": ["user", "project"], "description": "Trust layer that offered the grant." },
+          "workspace_cwd": { "type": "string", "description": "Workspace directory bound to project-issued grants." }
+        }
+      }
+    },
+    "nudges": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Nudge keys already emitted in this session for this layer."
+    },
+    "has_ui": { "type": "boolean", "description": "True when an interactive approval UI is attached." },
+    "auto_approve": { "type": "boolean", "description": "True when non-interactive auto-approve is active." },
+    "acp_bypass": { "type": "boolean", "description": "True when ACP implicit-yolo bypasses mode prompts." },
+    "acp_explicit_yolo": { "type": "boolean", "description": "True when the operator explicitly configured `tools.approvalMode: yolo` on an ACP session, keeping `yolo` on the operator layer while still allowing stricter project modes to tighten." },
+    "inherited_capabilities": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Project layer only: capability IDs detected by the operator layer."
+    },
+    "operator_path_grant_approved": {
+      "type": "boolean",
+      "description": "Project layer only: true when the operator approved solely via a built-in path grant."
+    },
+    "operator_offers_path_grants": {
+      "type": "boolean",
+      "description": "Project layer only: true when the operator prompt offers cached path-grant options."
+    },
+    "capability_policies": {
+      "type": "object",
+      "description": "Pre-expanded effective capability policy map (atomic capability ID -> `{source_cap, policy}`) derived by Rust from `capability_groups`, `permissions.capabilities`, and any per-call `permitted_capabilities`.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["source_cap", "policy"],
+        "additionalProperties": false,
+        "properties": {
+          "source_cap": { "type": "string", "description": "Configured capability or group ID that produced this effective policy." },
+          "policy": { "description": "Raw configured action string or decision object." }
+        }
+      }
+    },
+    "permitted_capabilities": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Sorted list of atomic capability IDs whose effective action in `capability_policies` is `approve`."
+    }
+  }
+}

@@ -178,6 +178,7 @@ import {
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
+import { isReservedDenyLabel, sanitizeSingleLineLabel } from "../permissions";
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
@@ -2351,15 +2352,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
 			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
-			approve: (request, options) =>
-				askTimeoutMs(this.session.settings) === undefined
+			approve: (request, options) => {
+				const requestTimeout =
+					request.timeoutMs !== undefined && request.timeoutMs > 0 ? request.timeoutMs : undefined;
+				return (requestTimeout ?? askTimeoutMs(this.session.settings)) === undefined
 					? this.session.waitForUser(() => this.#promptCfgChange(request, options?.signal))
-					: this.#promptCfgChange(request, options?.signal),
+					: this.#promptCfgChange(request, options?.signal);
+			},
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
 				this.#selectorController.handleSettingChange(change.path, change.value);
 			},
 			persistentSettings: Settings.instance,
+			getJudge: (purpose, s) => this.session.extensionRunner?.getJudge(purpose, s),
 		});
 
 		await logger.time(
@@ -6215,21 +6220,53 @@ export class InteractiveMode implements InteractiveModeContext {
 		const headline = request.save
 			? `💾 Your agent wants to save \`${request.path}\` to your config.`
 			: `⚙️ Your agent wants to change \`${request.path}\` for this session.`;
+		const safeReason = request.reason ? replaceTabs(sanitizeText(request.reason)).trim() : "";
+		const reasonLine = safeReason ? `\nReason: ${safeReason}` : "";
 		const warning = request.shadowedBy
 			? `\n⚠️ Overridden by your ${request.shadowedBy}: the saved value won't take effect here.`
 			: "";
 		let timedOut = false;
-		const timeout = askTimeoutMs(this.session.settings);
+		const defaultTimeout = askTimeoutMs(this.session.settings);
+		const requestTimeout = request.timeoutMs !== undefined && request.timeoutMs > 0 ? request.timeoutMs : undefined;
+		const timeout =
+			requestTimeout !== undefined && defaultTimeout !== undefined
+				? Math.min(requestTimeout, defaultTimeout)
+				: (requestTimeout ?? defaultTimeout);
 		const signal =
 			callerSignal === undefined
 				? this.#dialogLifetime.signal
 				: AbortSignal.any([callerSignal, this.#dialogLifetime.signal]);
+		const allowSession = request.allowSession !== false;
+		const rawOnceLabel = request.onceLabel ? sanitizeSingleLineLabel(request.onceLabel) : "";
+		const onceLabel =
+			rawOnceLabel && !isReservedDenyLabel(rawOnceLabel) && rawOnceLabel !== CFG_APPROVE_SESSION
+				? rawOnceLabel
+				: CFG_APPROVE_ONCE;
+		const policyOptionByLabel = new Map<string, string>();
+		const extraLabels: string[] = [];
+		for (const opt of request.policyOptions ?? []) {
+			const label = sanitizeSingleLineLabel(opt.label);
+			if (
+				!label ||
+				isReservedDenyLabel(label) ||
+				label === CFG_DENY ||
+				label === onceLabel ||
+				(allowSession && label === CFG_APPROVE_SESSION)
+			) {
+				continue;
+			}
+			if (policyOptionByLabel.has(label)) continue;
+			policyOptionByLabel.set(label, opt.id);
+			extraLabels.push(label);
+		}
+		const choices = [...(allowSession ? [CFG_APPROVE_SESSION] : []), ...extraLabels, onceLabel, CFG_DENY];
+		const onceIndex = choices.indexOf(onceLabel);
 		const choice = await this.#extensionUiController.showCollabAwareSelector(
-			`${headline}\n${request.previous} → ${request.value}${warning}`,
-			[CFG_APPROVE_SESSION, CFG_APPROVE_ONCE, CFG_DENY],
+			`${headline}\n${request.previous} → ${request.value}${reasonLine}${warning}`,
+			choices,
 			{
 				// A reflexive Enter approves this change only, never the whole session.
-				initialIndex: 1,
+				initialIndex: onceIndex >= 0 ? onceIndex : 0,
 				timeout,
 				signal,
 				// An unanswered prompt approves nothing (the selector would auto-pick on expiry).
@@ -6238,8 +6275,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ kind: "permission" },
 		);
 		if (timedOut) return "timeout";
-		if (choice === CFG_APPROVE_SESSION) return "session";
-		if (choice === CFG_APPROVE_ONCE) return "once";
+		if (choice === undefined || choice === CFG_DENY) return "deny";
+		const matchedOptionId = policyOptionByLabel.get(choice);
+		if (matchedOptionId) return { kind: "option", id: matchedOptionId };
+		if (allowSession && choice === CFG_APPROVE_SESSION) return "session";
+		if (choice === onceLabel) return "once";
 		return "deny";
 	}
 

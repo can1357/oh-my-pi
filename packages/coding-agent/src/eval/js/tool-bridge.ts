@@ -320,9 +320,11 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 				summarizePreludeResult(options.session),
 			);
 		} catch (error) {
+			const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
+			const message = error instanceof Error ? error.message : String(error);
 			options.emitStatus?.({
 				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
+				error: sanitize ? sanitize(message) : message,
 			});
 			throw error;
 		}
@@ -343,7 +345,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return await runEvalBudget(args, options);
 	}
 	if (name === EVAL_SHELL_BRIDGE_NAME) {
-		return await runEvalShell(args, options);
+		return await runEvalShell(args, { ...options, toolCallId: `sh-${crypto.randomUUID()}` });
 	}
 	if (name === EVAL_WRITE_BRIDGE_NAME) {
 		return await runEvalWrite(args, options);
@@ -364,7 +366,9 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return await runEvalMcpCall(args, options);
 	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
-	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+	const secrets = options.session.getToolContext?.()?.toolSecrets;
+	const observableArgs = secrets && isRecord(call.args) ? secrets.sanitizeArguments(call.args, call.name) : call.args;
+	return bridgeValueFromToolResult(call.name, observableArgs, call.result, options.emitStatus);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
@@ -378,7 +382,9 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 		options.emitStatus?.({ op: request.label });
 		return value;
 	} catch (error) {
-		options.emitStatus?.({ op: request.label, error: error instanceof Error ? error.message : String(error) });
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
+		const message = error instanceof Error ? error.message : String(error);
+		options.emitStatus?.({ op: request.label, error: sanitize ? sanitize(message) : message });
 		throw error;
 	}
 }
@@ -476,9 +482,11 @@ async function runSessionTool(
 		}
 		return { name, args: validatedArgs, result };
 	} catch (error) {
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
+		const message = error instanceof Error ? error.message : String(error);
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: sanitize ? sanitize(message) : message,
 		});
 		throw error;
 	}
