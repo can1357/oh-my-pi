@@ -316,6 +316,15 @@ export function normalizeToolCliSchema(schema: unknown): Record<string, unknown>
 	return output;
 }
 
+function hasNamedProperties(schema: JsonObject): boolean {
+	const { properties } = schema;
+	if (!isRecord(properties)) return false;
+	for (const name in properties) {
+		if (Object.hasOwn(properties, name)) return true;
+	}
+	return false;
+}
+
 function collectLeaves(
 	schema: JsonObject,
 	parentRequired: boolean,
@@ -333,7 +342,7 @@ function collectLeaves(
 		if (!isRecord(rawChild)) continue;
 		const requiredHere = parentRequired && required.has(name);
 		propertyPath.push(name);
-		if (isRecord(rawChild.properties)) {
+		if (hasNamedProperties(rawChild)) {
 			collectLeaves(rawChild, requiredHere, propertyPath, leaves);
 		} else {
 			const repeatable = schemaType(rawChild) === "array";
@@ -440,7 +449,7 @@ function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean)
 		if (!isRecord(field)) continue;
 		const fieldPath = `${prefix}.${name}`;
 		const fieldRequired = required && requiredNames.includes(name);
-		if (isRecord(field.properties)) {
+		if (hasNamedProperties(field)) {
 			rendered += objectFieldsHelp(field, fieldPath, fieldRequired);
 			continue;
 		}
