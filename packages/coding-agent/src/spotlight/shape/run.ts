@@ -27,8 +27,12 @@ export interface Run {
 	rank?: SpotlightRank;
 	/** Normalised lines this call's cuts hid; they join {@link ShapeState.hidden} only if the shaped text is kept. */
 	hid: Set<string>;
+	/** Meaningful normalized lines the candidate window/seen cuts hide, for next-call matching. */
+	collapsed: Set<string>;
 	/** Code spans this call folded, per absolute path; they join {@link ShapeState.folded} only if the text is kept. */
 	folds: Map<string, [number, number][]>;
+	/** Previously folded file ranges present in this input, with the 0-based base row corresponding to `first`. */
+	recoveries?: Map<string, { first: number; last: number; row: number }[]>;
 	/** A cut's saved copy, as its footer names it; written only if the shaped text is kept. */
 	copy?: string;
 	/** {@link base} indexed by line text, built on first use. */
