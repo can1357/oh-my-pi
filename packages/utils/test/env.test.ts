@@ -11,6 +11,7 @@ import {
 	getDbBusyTimeoutMs,
 	parseEnvFile,
 	setInteractiveHost,
+	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
 } from "@oh-my-pi/pi-utils/env";
 
@@ -197,6 +198,15 @@ describe("filterChildShellEnv", () => {
 		);
 		expect(child).toEqual({ UNCHANGED: "parent-value" });
 	});
+});
+
+it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on POSIX", () => {
+	const win32Env: Record<string, string> = { GIT_DIR: "a", git_dir: "b", GIT_WORK_TREE: "c", KEEP: "d" };
+	stripGitRepoLocationEnv(win32Env, "win32");
+	expect(win32Env).toEqual({ KEEP: "d" });
+	const posixEnv: Record<string, string> = { GIT_DIR: "a", git_dir: "b", KEEP: "d" };
+	stripGitRepoLocationEnv(posixEnv, "linux");
+	expect(posixEnv).toEqual({ git_dir: "b", KEEP: "d" });
 });
 
 describe("isBunTestRuntime", () => {

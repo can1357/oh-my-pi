@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Moved `stripGitRepoLocationEnv` to `@oh-my-pi/pi-natives/vcs`; the package root and `@oh-my-pi/pi-utils/env` no longer export it ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
-
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

@@ -150,111 +150,17 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 }
 
 /**
- * Git variables that pin a repository location. They describe the checkout the process itself was
- * launched from (git hooks, `git --git-dir` wrappers), so forwarding them to a child makes `git`
- * ignore the command's `cwd` and use the wrong worktree or index. The location subset of the list
- * `apply_env` in `crates/vcs/src/git/cli.rs` strips; its `GIT_*_PATHSPECS` entries are left out on
- * purpose, as they do not move a git process to another repository.
- */
-const GIT_REPO_LOCATION_ENV_NAMES = [
-	"GIT_DIR",
-	"GIT_COMMON_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-];
-
-/**
- * Removes {@link GIT_REPO_LOCATION_ENV_NAMES} from a copied child env in place. Windows environment
- * lookups are case-insensitive, so a block that spells a variable `git_dir` is just as binding there;
- * match case-insensitively on win32 and exactly elsewhere.
- */
-export function stripGitRepoLocationEnv(env, platform = process.platform) {
-	if (platform !== "win32") {
-		for (const name of GIT_REPO_LOCATION_ENV_NAMES) {
-			delete env[name];
-		}
-		return;
-	}
-	const folded = new Set(GIT_REPO_LOCATION_ENV_NAMES.map(name => name.toLowerCase()));
-	for (const key of Object.keys(env)) {
-		if (folded.has(key.toLowerCase())) {
-			delete env[key];
-		}
-	}
-}
-
-/** The process environment without {@link GIT_REPO_LOCATION_ENV_NAMES}. */
-function envWithoutGitLocation() {
-	const env = { ...process.env };
-	stripGitRepoLocationEnv(env);
-	return env;
-}
-
-/**
- * The directory Git runs hooks from in `worktreeRoot`, absolute, or null when Git cannot say (no
- * `git`, a missing directory, not a repository) or names one that is not UTF-8. Git itself resolves
- * `core.hooksPath` (`~`, `%(prefix)`, includes, `GIT_CONFIG_*`, worktree config) and answers a
- * relative path against the working directory, which is the worktree root here. Repository-location
- * variables an enclosing git hook exported are dropped, so they cannot point the answer at another
- * repository.
- */
-export async function resolveHooksDir(worktreeRoot) {
-	try {
-		const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).env(envWithoutGitLocation()).quiet().nothrow();
-		if (result.exitCode !== 0) return null;
-		// Text that is not UTF-8 would name another directory; decoding it throws.
-		const dir = gitPathLine(new TextDecoder("utf-8", { fatal: true }).decode(result.stdout));
-		return dir ? path.resolve(worktreeRoot, dir) : null;
-	} catch {
-		return null;
-	}
-}
-
-/** A path git printed on its own line, without the newline that ends it; spaces around it belong to the path. */
-function gitPathLine(text) {
-	return text.endsWith("\n") ? text.slice(0, -1) : text;
-}
-
-/** The executable `post-checkout` hook in `hooksDir` (on Windows also `post-checkout.exe`), or null. */
-export async function findPostCheckoutHook(hooksDir) {
-	for (const name of process.platform === "win32" ? ["post-checkout", "post-checkout.exe"] : ["post-checkout"]) {
-		const file = path.join(hooksDir, name);
-		const executable = await fs.promises.access(file, fs.constants.X_OK).then(
-			() => true,
-			() => false,
-		);
-		if (executable) return file;
-	}
-	return null;
-}
-
-/**
  * Run Git's checkout hook in a newly created linked worktree, using the same
- * null old HEAD and branch-switch flag as `git worktree add`. With
- * `options.hooksDir` (an absolute directory, normally from {@link resolveHooksDir})
- * the `post-checkout` file in exactly that directory runs, so a caller that
- * inspected it runs what it inspected even if `core.hooksPath` changes in
- * between. On POSIX the file is executed directly (through `sh` when it is not
- * directly executable, as Git does), so config-defined hooks (`hook.<name>.event`)
- * do not run and the hook's own git commands do not inherit a pinned
- * `core.hooksPath`. On Windows, which cannot start a `#!/bin/sh` hook directly,
- * Git runs it as `git -c core.hooksPath=<dir> hook run`, and that pin is visible
- * to the hook's own git commands. With `options.outputTailBytes` only that many
- * bytes from the end of each output stream are kept, so a hook that writes
- * without end cannot grow memory without bound; by default all output is kept.
+ * null old HEAD and branch-switch flag as `git worktree add`.
  */
-export async function runPostCheckoutHook(worktreeRoot, head, options = {}) {
+export async function runPostCheckoutHook(worktreeRoot, head) {
 	const nullOid = "0".repeat(head.length);
-	const tailBytes = options.outputTailBytes ?? Infinity;
-	if ((options.hooksDir && process.platform !== "win32") || (await gitPredatesHookRun())) {
-		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir, tailBytes);
-	}
-	const hookRun = ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"];
-	return options.hooksDir
-		? spawnCaptured(["git", "-c", `core.hooksPath=${options.hooksDir}`, ...hookRun], worktreeRoot, envWithoutGitLocation(), tailBytes)
-		: spawnCaptured(["git", ...hookRun], worktreeRoot, process.env, tailBytes);
+	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head);
+	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
+		.cwd(worktreeRoot)
+		.quiet()
+		.nothrow();
+	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
@@ -266,81 +172,38 @@ async function gitPredatesHookRun() {
 }
 
 /**
- * Execute the `post-checkout` hook file directly the way Git would, for a caller
- * that gives the hooks directory and for Git before 2.36, which has no
- * `git hook run` (a worktree add whose clone path owes a post-checkout run
- * would fail with "git: 'hook' is not a git command" even though the worktree
- * was created). Without `givenHooksDir`, resolve `core.hooksPath` with `--path`
- * (expanding `~`/`~user` the way git_config_pathname does), falling back to the
- * common dir's `hooks/`. An absent or non-executable hook is success, like
- * `--ignore-missing`. The hook runs with Git's hook environment (GIT_EXEC_PATH,
- * the exec path on PATH, an empty GIT_PREFIX) and no stdin; its exit status
- * and output are kept.
+ * Git before 2.36 has no `git hook run`, so a worktree add whose clone path
+ * owes a post-checkout run would fail with "git: 'hook' is not a git command"
+ * even though the worktree was created. Execute the hook file directly the way
+ * Git would: resolve `core.hooksPath` with `--path` (expanding `~`/`~user` the
+ * way git_config_pathname does), falling back to the common dir's `hooks/`,
+ * treat an absent or non-executable hook as success like `--ignore-missing`
+ * does, run it with Git's hook environment (GIT_EXEC_PATH, the exec path on
+ * PATH, an empty GIT_PREFIX) and no stdin, and keep the hook's exit status
+ * and output.
  */
-async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDir, tailBytes) {
-	let hooksDir = givenHooksDir;
-	if (!hooksDir) {
-		const configured = gitPathLine(await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text());
-		const commonDir = gitPathLine(await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text());
-		hooksDir = configured || path.join(commonDir || ".git", "hooks");
-	}
-	const file = await findPostCheckoutHook(path.resolve(worktreeRoot, hooksDir));
-	if (!file) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
-	const execPath = await gitExecPath();
-	const env = {
-		// A caller that pinned the directory (`pr_checkout`) gets no repository-location variables; the
-		// directory-less `/wt` fallback keeps the process environment as it always had.
-		...(givenHooksDir ? envWithoutGitLocation() : process.env),
-		GIT_PREFIX: "",
-		// Git exports the exec path as given but anchors its PATH entry, so it survives the hook changing directory.
-		...(execPath && {
+async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
+	const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+	const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+	const hooksDir = configured || path.join(commonDir || ".git", "hooks");
+	const file = path.resolve(worktreeRoot, hooksDir, "post-checkout");
+	const executable = await fs.promises.access(file, fs.constants.X_OK).then(
+		() => true,
+		() => false,
+	);
+	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
+	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
+	const result = await $`${file} ${nullOid} ${head} 1 < /dev/null`
+		.cwd(worktreeRoot)
+		.env({
+			...process.env,
 			GIT_EXEC_PATH: execPath,
-			PATH: `${path.resolve(worktreeRoot, execPath)}${path.delimiter}${process.env.PATH}`,
-		}),
-	};
-	const args = [nullOid, head, "1"];
-	try {
-		return await spawnCaptured([file, ...args], worktreeRoot, env, tailBytes);
-	} catch (error) {
-		// Like Git, run an executable without a `#!` line through `sh`.
-		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnCaptured(["sh", file, ...args], worktreeRoot, env, tailBytes);
-		throw error;
-	}
-}
-
-/**
- * Git's exec directory as `git --exec-path` resolves it: a non-empty `GIT_EXEC_PATH` as given, else
- * the installation's built-in directory; undefined when git reports none, or one that is not UTF-8
- * (the captured text would hold it lossily), leaving the inherited variables alone.
- */
-async function gitExecPath() {
-	if (process.env.GIT_EXEC_PATH) return process.env.GIT_EXEC_PATH;
-	const builtIn = gitPathLine(await $`git --exec-path`.quiet().nothrow().text());
-	return builtIn && !builtIn.includes("\uFFFD") ? builtIn : undefined;
-}
-
-/** Spawn `argv` with no stdin and collect its exit status and the last `tailBytes` of stdout and stderr. */
-async function spawnCaptured(argv, cwd, env, tailBytes) {
-	const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-	const [stdout, stderr, exitCode] = await Promise.all([
-		readTail(proc.stdout, tailBytes),
-		readTail(proc.stderr, tailBytes),
-		proc.exited,
-	]);
-	return { exitCode, stdout, stderr };
-}
-
-/** Read `stream` to its end, holding at most `limit` bytes plus one chunk, and return its last `limit` bytes. */
-async function readTail(stream, limit) {
-	const chunks = [];
-	let size = 0;
-	for await (const chunk of stream) {
-		chunks.push(chunk);
-		size += chunk.byteLength;
-		while (chunks.length > 1 && size - chunks[0].byteLength >= limit) size -= chunks.shift().byteLength;
-	}
-	const bytes = Buffer.concat(chunks);
-	return bytes.subarray(Math.max(0, bytes.byteLength - limit));
+			GIT_PREFIX: "",
+			PATH: execPath ? `${execPath}:${process.env.PATH}` : process.env.PATH,
+		})
+		.quiet()
+		.nothrow();
+	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */

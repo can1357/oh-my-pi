@@ -4,7 +4,7 @@
 
 ### Added
 
-- `pr_checkout` runs the new worktree's `post-checkout` hook, as `git worktree add` and `/wt` do. It is skipped for fork PRs and when the hooks directory lies inside the worktree, reusing a worktree whose hook failed or did not finish warns, and a concurrent checkout of the same PR waits for the running hook ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi))
+- Added `github.prCheckoutHooks` (default off): `pr_checkout` then keeps the PR worktree owing its `post-checkout` hook until the hook exits 0, running it again on later `pr_checkout` calls and warning when it fails. It is skipped, with a warning, for fork PRs and when the hooks directory lies inside the worktree. `gl_mr_checkout` runs no hook ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi))
 
 ### Fixed
 
