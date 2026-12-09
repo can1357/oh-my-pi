@@ -45,6 +45,28 @@ describe("isRetryableCodexFailureEvent", () => {
 			},
 			true,
 		],
+		[
+			{
+				type: "response.failed",
+				response: {
+					error: {
+						code: "content_filter",
+						message: "ChatGPT: connection lost mid-reply (unexpected EOF)",
+					},
+				},
+			},
+			false,
+		],
+		[
+			{
+				type: "error",
+				error: {
+					code: "authentication_error",
+					message: "Please retry your request shortly",
+				},
+			},
+			false,
+		],
 	] as const)("%p → %p", (event, expected) => {
 		expect(isRetryableCodexFailureEvent(event)).toBe(expected);
 	});

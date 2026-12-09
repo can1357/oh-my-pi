@@ -245,7 +245,7 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
  * text they replaced.
  */
 export const TRANSIENT_TRANSPORT_PATTERN =
-	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504|520|521|522|523|524)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|connection.?reset|broken pipe|connection aborted|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|\b(?:context\s+)?deadline\s+exceeded\b|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|stream error.*received from peer|\bhttp2:\s*(?:server sent goaway|response body closed|client connection (?:lost|forcefully closed))\b|\btls:\s*(?:bad record mac|unexpected message|record overflow)\b|\bbad record mac\b|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|tls handshake (?:failed|timed? ?out|error)|malformed.?function.?call/i;
+	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504|520|521|522|523|524)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|connection.?reset|broken pipe|connection aborted|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|\b(?:context\s+)?deadline\s+exceeded\b|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|stream error:[^;\n]*;\s*(?:INTERNAL_ERROR|REFUSED_STREAM|ENHANCE_YOUR_CALM)\b[^\n]*received from peer|\bhttp2:\s*(?:server sent goaway|response body closed|client connection (?:lost|forcefully closed))\b|\btls:\s*(?:bad record mac|unexpected message|record overflow)\b|\bbad record mac\b|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|tls handshake (?:failed|timed? ?out|error)|malformed.?function.?call/i;
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
@@ -767,7 +767,7 @@ function classifyText(
 		// as isProviderRetryableError. classify() carries the outer terminal status
 		// down the cause chain so a wrapped phrase (ProviderHttpError 400 → cause
 		// "unexpected EOF") is caught here too.
-		if (!isTerminalClientErrorStatus(statusClean)) {
+		if (!isTerminalClientErrorStatus(statusClean) && !isNonTransientWebSocketCloseText(errorMessage)) {
 			if (isTimeoutText(errorMessage)) kinds |= Flag.Transient | Flag.Timeout;
 			else if (isTransientErrorText(errorMessage)) kinds |= Flag.Transient;
 			// A stream truncation, transport-level stream drop, or forwarded Codex
@@ -1380,15 +1380,20 @@ const TRANSIENT_WS_CLOSE_CODE_PATTERN = /\bwebsocket closed \((?:1001|1006|1011|
 const CODEX_MID_REPLY_SHELL_PATTERN =
 	/\b(?:(?:Codex|ChatGPT): connection lost mid-reply\b|codex websocket: failed to get reader:)/i;
 const NON_TRANSIENT_WS_CLOSE_PATTERN =
-	/\b(?:status\s*=\s*(?:StatusNormalClosure|StatusProtocolError|StatusUnsupportedData|StatusInvalidFramePayloadData|StatusPolicyViolation|StatusMessageTooBig|StatusMandatoryExtension|1000|1002|1003|1007|1008|1009|1010)|websocket closed \((?:1000|1002|1003|1007|1008|1009|1010)\))\b/i;
+	/\bstatus\s*=\s*(?:StatusNormalClosure|StatusProtocolError|StatusUnsupportedData|StatusInvalidFramePayloadData|StatusPolicyViolation|StatusMessageTooBig|StatusMandatoryExtension|1000|1002|1003|1007|1008|1009|1010)\b|\bwebsocket closed \((?:1000|1002|1003|1007|1008|1009|1010)\)/i;
 const HTTP2_STREAM_RESET_PATTERN =
-	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)|stream error.*received from peer|\bhttp2:\s*(?:server sent goaway|response body closed|client connection (?:lost|forcefully closed))\b/i;
+	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)|stream error:[^;\n]*;\s*(?:INTERNAL_ERROR|REFUSED_STREAM)\b[^\n]*received from peer|\bhttp2:\s*(?:server sent goaway|response body closed|client connection (?:lost|forcefully closed))\b/i;
 const WIRE_STREAM_DROP_PATTERN =
 	/\btls:\s*(?:bad record mac|unexpected message|record overflow)\b|\bbad record mac\b|\berror reading a body from connection\b|\bconnection closed before message completed\b|\bbody write aborted\b|\bRemoteProtocolError\b|\b(?:httpcore|httpx)\.ReadError\b|\bserver disconnected without sending a response\b|\bresponse payload is not completed\b|\bUND_ERR_(?:SOCKET|BODY_TIMEOUT)\b|\b(?:ERR_STREAM_PREMATURE_CLOSE|premature close)\b|\bother side closed\b|\bsocket hang up\b|\buse of closed network connection\b|\bconnection reset by peer\b|\bbroken pipe\b|\bE(?:CONNRESET|PIPE|CONNABORTED)\b/i;
 
+/** Whether the diagnostic names a non-transient WebSocket close status (e.g. 1000/1008, StatusPolicyViolation). */
+export function isNonTransientWebSocketCloseText(text: string): boolean {
+	return NON_TRANSIENT_WS_CLOSE_PATTERN.test(text);
+}
+
 function isCodexMidReplyStreamDrop(message: string): boolean {
 	if (!CODEX_MID_REPLY_SHELL_PATTERN.test(message)) return false;
-	if (NON_TRANSIENT_WS_CLOSE_PATTERN.test(message)) return false;
+	if (isNonTransientWebSocketCloseText(message)) return false;
 	if (AUTH_FAILURE_PATTERN.test(message) || CONTENT_FILTER_PATTERN.test(message)) return false;
 	if (isTerminalClientErrorStatus(status({ message }))) return false;
 	return true;
@@ -1402,18 +1407,17 @@ function isCodexMidReplyStreamDrop(message: string): boolean {
  */
 export function isTransientStreamDropError(error: unknown): boolean {
 	if (
-		typeof error === "object" &&
-		error !== null &&
-		"name" in error &&
-		(error as { name: unknown }).name === "ProviderResponseError" &&
+		error instanceof Error &&
+		error.name === "ProviderResponseError" &&
 		"kind" in error &&
-		(error as { kind: unknown }).kind === "incomplete-stream"
+		error.kind === "incomplete-stream"
 	) {
 		return true;
 	}
 	const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
 	if (!message) return false;
 	if (isTerminalClientErrorStatus(status({ message }))) return false;
+	if (isNonTransientWebSocketCloseText(message)) return false;
 	return (
 		STREAM_DROP_PATTERN.test(message) ||
 		TRANSIENT_WS_CLOSE_CODE_PATTERN.test(message) ||

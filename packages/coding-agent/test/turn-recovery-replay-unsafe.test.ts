@@ -701,6 +701,37 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				[real()],
 				undefined,
 			],
+			[
+				"Codex wrapped websocket 1008 close after real tool result",
+				{
+					errorMessage: "Codex: connection lost mid-reply (websocket closed (1008))",
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
+			[
+				"Codex policy-violation close with transport reason after real tool result",
+				{
+					errorMessage:
+						'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation and reason = "connection reset by peer")',
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
+			[
+				"peer HTTP/2 CANCEL stream error after real tool result",
+				{
+					errorMessage: "stream error: stream ID 5; CANCEL; received from peer",
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
 			["unrelated provider error", gateway("Provider returned 500 boom"), [call()], [real()], undefined],
 		])("%s → %p", (_label, extra, content, tail, expected) => {
 			const message = msg(content, extra);

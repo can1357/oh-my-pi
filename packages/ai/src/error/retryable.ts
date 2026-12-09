@@ -5,6 +5,7 @@ import {
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
 	Flag,
 	is,
+	isNonTransientWebSocketCloseText,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
@@ -70,6 +71,7 @@ export function isProviderRetryableError(error: unknown): boolean {
 		// payload succeeds on replay (see the pattern's rationale in flags.ts).
 		return ALIYUN_MM_GATEWAY_PATTERN.test(error.message);
 	}
+	if (isNonTransientWebSocketCloseText(error.message)) return false;
 	const msg = error.message.toLowerCase();
 	if (
 		isUnexpectedSocketCloseMessage(msg) ||
