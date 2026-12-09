@@ -3,18 +3,14 @@
  *
  * The shell's filesystem reports each escalation of the run's work
  * (`ShellFilesystem.onAccess`: read, then write, then execute) and each file
- * its builtins and redirections changed (`onFileChange`). {@link BashRunAccess}
- * folds both into the result's `access` and `changes`: every changed file as
- * the tool that would have made the change shows it, an `edit` diff for a file
- * that existed before the run, a `write` of the content for one it created.
+ * its builtins, redirections and Python changed (`onFileChange`). {@link BashRunAccess}
+ * folds both into the result's `access` and `changes` ({@link FileChanges}).
  */
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
-import { editDiffString, type ShellAccess, type ShellFileChange } from "@oh-my-pi/pi-natives";
+import type { ShellAccess, ShellFileChange } from "@oh-my-pi/pi-natives";
 import { shellChangeSnapshots } from "../commit/selective/journal";
-import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { BashAccess } from "./details/bash";
-import type { EditToolDetails } from "./details/edit";
-import type { WriteToolDetails } from "./details/write";
+import { type FileChangeDetails, FileChanges } from "./file-changes";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 const ACCESS_RANK: Readonly<Record<BashAccess, number>> = { read: 1, write: 2, execute: 3 };
@@ -29,32 +25,10 @@ export function escalateAccess(current: BashAccess | undefined, next: BashAccess
 	return ACCESS_RANK[next] > ACCESS_RANK[current] ? next : current;
 }
 
-/**
- * One changed file as the card of the tool that would have made the change: `before` `null` (the
- * file did not exist) is a `write` of `after`; otherwise an `edit` with the diff from `before` to
- * `after`, a delete when `after` is `null`.
- */
-export function fileChangeDispatch(path: string, before: string | null, after: string | null): ToolCommandDispatch {
-	if (before === null) {
-		const inner: WriteToolDetails = { resolvedPath: path };
-		return { tool: "write", mode: "execute", exitCode: 0, args: { path, content: after ?? "" }, inner };
-	}
-	// Compared as the edit tool compares: LF line ends, no BOM.
-	const { diff, firstChangedLine } = editDiffString(
-		normalizeToLF(stripBom(before).text),
-		after === null ? "" : normalizeToLF(stripBom(after).text),
-		path,
-	);
-	const deleted = after === null ? ({ op: "delete" } as const) : {};
-	const inner: EditToolDetails = { diff, firstChangedLine, path, ...deleted };
-	return { tool: "edit", mode: "execute", exitCode: 0, args: { path, ...deleted }, inner };
-}
-
 /** The access and file changes of one bash run, as its shell filesystem reports them. */
 export class BashRunAccess {
 	#access: BashAccess | undefined;
-	/** Changed files by path: what each held before the run first changed it, and after its last change. */
-	#changes = new Map<string, { before: string | null; after: string | null }>();
+	readonly #changes = new FileChanges();
 
 	/** The run's work escalated to `access`. */
 	note(access: ShellAccess | BashAccess): void {
@@ -63,9 +37,7 @@ export class BashRunAccess {
 
 	/** The run changed a file. */
 	change(change: ShellFileChange): void {
-		const { path, before, after } = shellChangeSnapshots(change);
-		const earlier = this.#changes.get(path);
-		this.#changes.set(path, { before: earlier ? earlier.before : before, after });
+		this.#changes.add(shellChangeSnapshots(change));
 	}
 
 	/** `details.access` so far, raised by the tiers of the tool commands the run executed. */
@@ -77,16 +49,10 @@ export class BashRunAccess {
 		return access ? { access } : {};
 	}
 
-	/** `details.access` and `details.changes` of the settled run. */
-	details(toolCommands: readonly ToolCommandDispatch[] = []): {
-		access?: BashAccess;
-		changes?: ToolCommandDispatch[];
-	} {
-		const changes: ToolCommandDispatch[] = [];
-		for (const [path, { before, after }] of this.#changes) {
-			// Changed and changed back within the run: nothing to show.
-			if (before !== after) changes.push(fileChangeDispatch(path, before, after));
-		}
-		return { ...this.access(toolCommands), ...(changes.length > 0 ? { changes } : {}) };
+	/** `details.access`, `details.changes` and `details.changesOmitted` of the settled run. */
+	async details(
+		toolCommands: readonly ToolCommandDispatch[] = [],
+	): Promise<{ access?: BashAccess } & FileChangeDetails> {
+		return { ...this.access(toolCommands), ...(await this.#changes.details()) };
 	}
 }

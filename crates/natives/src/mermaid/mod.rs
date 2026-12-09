@@ -809,6 +809,19 @@ mod tests {
 		assert_eq!(assert_clean_box(&art, "N3", "N3"), 3, "{art}");
 	}
 
+	/// The repeated N1 → N3 edge, routed around the first one, used to jog
+	/// sideways twice on its way up. It now runs straight: the art has 17
+	/// corners (12 of them on boxes) instead of 21, and every box stays whole.
+	#[test]
+	fn repeated_edge_drops_needless_bends() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render("flowchart LR\nN2 --> N3\nN1 --> N3\nN1 --> N3", &options).unwrap();
+		assert_eq!(art.matches(['┌', '┐', '└', '┘']).count(), 17, "{art}");
+		assert_eq!(assert_clean_box(&art, "N3", "N3"), 3, "{art}");
+		assert_eq!(assert_clean_box(&art, "N2", "N2"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "N1", "N1"), 0, "{art}");
+	}
+
 	/// One case of `fixtures/mermaid.json`: the exact output (or error
 	/// message) for a source and option set. Originally captured from the
 	/// TypeScript renderer; flowchart layouts have since been re-baselined

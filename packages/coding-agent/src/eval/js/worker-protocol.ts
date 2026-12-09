@@ -53,9 +53,24 @@ export type JsToolRequest =
 	| { op: "describe"; names: string[] }
 	| { op: "call"; name: string; args: Record<string, unknown> };
 
+/** A run's touch log (`eval/touch-log.ts`) and the staged hook directory it logs with (`eval/touch-hook`). */
+export interface RunTouchLog {
+	sock: string;
+	id: string;
+	hook: string;
+}
+
 export type WorkerInbound =
 	| { type: "init"; snapshot: SessionSnapshot }
-	| { type: "run"; runId: string; code: string; filename: string; snapshot: SessionSnapshot }
+	| {
+			type: "run";
+			runId: string;
+			code: string;
+			filename: string;
+			snapshot: SessionSnapshot;
+			/** Where the run logs what it changes (`shared/file-tracking.ts`). */
+			touchLog?: RunTouchLog;
+	  }
 	| ({ type: "tool"; runId: string } & JsToolRequest)
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	| { type: "close" };

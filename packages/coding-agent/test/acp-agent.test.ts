@@ -2,14 +2,18 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -22,6 +26,7 @@ import {
 	AcpAgent,
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
@@ -42,6 +47,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
@@ -54,6 +60,8 @@ import type {
 	Validator,
 } from "@oh-my-pi/pi-utils/acp";
 import {
+	ClientSideConnection,
+	ndJsonStream,
 	RequestError,
 	zForkSessionResponse,
 	zLoadSessionResponse,
@@ -62,8 +70,9 @@ import {
 	zSessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
+import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
-import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
+import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
@@ -95,6 +104,7 @@ const TEST_MODELS: Model[] = [
 	testModel("claude-sonnet-4-20250514", "Claude Sonnet", "anthropic-messages", "anthropic"),
 	testModel("gpt-5.4", "GPT-5.4", "openai-responses", "openai"),
 ];
+const MODEL_A = `${TEST_MODELS[0]!.provider}/${TEST_MODELS[0]!.id}`;
 const MODEL_B = `${TEST_MODELS[1]!.provider}/${TEST_MODELS[1]!.id}`;
 
 function makeAssistantMessage(text: string, thinking?: string) {
@@ -156,7 +166,7 @@ class FakeAgentSession {
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
-	thinkingLevel: string | undefined;
+	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
@@ -275,7 +285,15 @@ class FakeAgentSession {
 		return true;
 	}
 
-	setThinkingLevel(level: string | undefined): void {
+	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.thinkingLevel;
+	}
+
+	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
+	}
+
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
@@ -285,6 +303,11 @@ class FakeAgentSession {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
+	}
+
+	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+		await this.setModel(model);
+		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
 	}
 
 	async retry(): Promise<boolean> {
@@ -369,6 +392,7 @@ class FakeAgentSession {
 	getEvalPreludes = (): [] => [];
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
+	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
@@ -519,8 +543,11 @@ const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 afterEach(async () => {
 	vi.useRealTimers();
-	for (const harness of harnesses.splice(0)) harness.abortController.abort();
-	await Bun.sleep(0);
+	// Aborting the connection starts the agent's dispose; await it so MCP server children
+	// started in a test's cwd have exited: Windows cannot delete a directory a live process uses.
+	const closing = harnesses.splice(0);
+	for (const harness of closing) harness.abortController.abort();
+	await Promise.all(closing.map(harness => harness.agent.dispose()));
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {
@@ -739,6 +766,39 @@ describe("ACP agent", () => {
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
 	});
 
+	it("keeps an unprompted session/new out of session/list and deletes it on close", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+		expect(fs.existsSync(sessionFile)).toBe(true);
+
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).not.toContain(sessionId);
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(false);
+	});
+
+	it("keeps an unprompted session/new loadable after the connection ends", async () => {
+		const { harness, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.dispose();
+		expect(fs.existsSync(sessionFile)).toBe(true);
+	});
+
+	it("lists and keeps a session/new once it holds a conversation", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.sessionManager.appendMessage(userMessage("hi"));
+		session.sessionManager.appendMessage(makeAssistantMessage("hello"));
+		await session.sessionManager.flush();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(true);
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
+	});
+
 	it("supports multiple live ACP sessions with model and lifecycle handlers", async () => {
 		const harness = await createHarness();
 		const first = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
@@ -812,9 +872,64 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 	});
 
+	it("reports the configured plan model and restores the active model and effort on Default", async () => {
+		const { harness, sessionId } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "auto" });
+		const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+		expect([configValue(entered, "mode"), configValue(entered, "model"), configValue(entered, "thinking")]).toEqual([
+			"plan",
+			MODEL_B,
+			"high",
+		]);
+		const planUpdate = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(planUpdate, "model"), configValue(planUpdate, "thinking")]).toEqual([MODEL_B, "high"]);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([
+			configValue(restored, "mode"),
+			configValue(restored, "model"),
+			configValue(restored, "thinking"),
+		]).toEqual(["default", MODEL_A, "auto"]);
+	});
+
+	it("defers the plan model switch until the current ACP turn ends", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		try {
+			const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+			expect([configValue(entered, "mode"), configValue(entered, "model")]).toEqual(["plan", MODEL_A]);
+			session.isStreaming = false;
+			const nextTurn = promptText(harness, sessionId, "Draft a plan");
+			expect(await settlesThisTick(nextTurn)).toBe(false);
+			idle.resolve();
+			expect((await nextTurn).stopReason).toBe("end_turn");
+		} finally {
+			session.isStreaming = false;
+			idle.resolve();
+		}
+
+		const applied = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(applied, "model"), configValue(applied, "thinking")]).toEqual([MODEL_B, "high"]);
+	});
+
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession();
+		const { harness, session, writePlan } = await openPlanSession(
+			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
+			() => Settings.instance.setModelRole("plan", `${MODEL_A}:high`),
+		);
 		const planPath = await writePlan("words-counter-plan.md");
+		const entered = updatesOf(harness, "config_option_update").at(-1)!;
+		expect(configValue(entered, "thinking")).toBe("high");
 		const before = harness.updates.length;
 		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
 
@@ -829,12 +944,58 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
 		expect(modeIds(harness, before)).toContain("default");
-		expect(configValue(updatesOf(harness, "config_option_update", undefined, before)[0]!, "mode")).toBe("default");
+		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
+		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
+	});
+
+	it("plan-proposal without elicitation form does not exit plan mode", async () => {
+		const elicitations: CreateElicitationRequest[] = [];
+		// Explicit empty capabilities: the client advertises no elicitation.form, but the
+		// handler records any elicitation/create request the agent makes anyway.
+		const { session, writePlan } = await openPlanSession({
+			clientCapabilities: {},
+			elicitationHandler: async request => {
+				elicitations.push(request);
+				return { action: "cancel" };
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
+
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(elicitations).toHaveLength(0);
+		// The refusal reaches the agent only as this tool result: it must stop the agent from
+		// calling `propose` again on this client, and must not send it back into a refinement loop.
+		expect(text).toMatch(/Do not call propose again/);
+		expect(text).not.toMatch(/Plan refinement requested/);
+	});
+
+	it("plan-proposal refusal on a client without form gives a way forward through the Default mode switch", async () => {
+		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
+
+		// The refusal is the agent's only instruction on this client. The client can still present
+		// its mode selector (session/set_mode), so the refusal names that path instead of a retry.
+		expect(text).toMatch(/switch the session to Default mode/);
+	});
+
+	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
+		const { harness, sessionId, session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		// The handler awaits the plan read before it refuses; the switch lands in that window.
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		const text = ((await pending) as PlanResult).content[0]?.text ?? "";
+
+		expect(session.planModeState?.enabled).toBeFalsy();
+		expect(text).not.toMatch(/Plan mode stays on/);
 	});
 
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession({}, () =>
-			cfgPlanAutosave.set(Settings.instance, true),
+		const { harness, session, writePlan } = await openPlanSession(
+			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
+			() => cfgPlanAutosave.set(Settings.instance, true),
 		);
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
@@ -847,12 +1008,17 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession({}, async harness => {
-			const blocker = path.join(harness.cwdA, "blocker");
-			await Bun.write(blocker, "x");
-			cfgPlanAutosave.set(Settings.instance, true);
-			cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
-		});
+		const { harness, session, writePlan } = await openPlanSession(
+			{
+				elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+			},
+			async harness => {
+				const blocker = path.join(harness.cwdA, "blocker");
+				await Bun.write(blocker, "x");
+				cfgPlanAutosave.set(Settings.instance, true);
+				cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
+			},
+		);
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
 
@@ -881,6 +1047,31 @@ describe("ACP agent", () => {
 		expect(modeIds(harness, before)).not.toContain("default");
 	});
 
+	it("keeps running when the client is gone before the bootstrap updates go out", async () => {
+		// A client that disconnects right after `session/new` fails every later write.
+		let disconnected = false;
+		const refused = Promise.withResolvers<void>();
+		const { harness, sessionId } = await openWithFakeTimers(
+			{
+				sessionUpdateHook: () => {
+					if (!disconnected) return;
+					refused.resolve();
+					throw new TypeError("Cannot write to a WritableStream that is closing or closed");
+				},
+			},
+			false,
+		);
+		disconnected = true;
+		await advanceBootstrapGuard();
+		vi.useRealTimers();
+		// Building the command list reads skills and commands from disk: the first write lands later.
+		// An unhandled rejection from that write fails this test.
+		await refused.promise;
+		await Bun.sleep(1);
+		// The session survives the failed delivery.
+		expect(harness.findSession(sessionId)).toBeDefined();
+	});
+
 	it("buffers compaction notifications until the client knows the session", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
 		session.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
@@ -904,10 +1095,40 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
+		const errorMessage = "503 Service Unavailable";
+		const contextFit = "Fallback skipped for context fit: local/tiny-window.";
+		session.emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 2,
+			delayMs: 500,
+			errorMessage: `${errorMessage}\nraw-http-request=/tmp/omp-test-request.json`,
+		});
+		expect(harness.extNotifications).toEqual([]);
+
+		await advanceBootstrapGuard();
+		session.emit({
+			type: "auto_retry_end",
+			success: false,
+			attempt: 1,
+			finalError: `${errorMessage}\nraw-http-request-save-failed=permission denied\n\n${contextFit}`,
+		});
+
+		expect(harness.extNotifications).toEqual([
+			{ method: "_omp/retry/start", params: { sessionId, attempt: 1, maxAttempts: 2, delayMs: 500, errorMessage } },
+			{
+				method: "_omp/retry/end",
+				params: { sessionId, attempt: 1, success: false, finalError: `${errorMessage}\n\n${contextFit}` },
+			},
+		]);
+	});
+
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
-		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel("high") },
+		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },
 		{ configId: "model", value: MODEL_B, change: (s: FakeAgentSession) => s.setModel(TEST_MODELS[1]!) },
 	])("pushes config_option_update when $configId changes internally", async ({ configId, value, change }) => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
@@ -925,7 +1146,7 @@ describe("ACP agent", () => {
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.setThinkingLevel("medium");
+		session.setThinkingLevel(ThinkingLevel.Medium);
 		expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
 		// A prompt establishes that the client knows the session: /effort pushes exactly one update before the timer.
 		await promptText(harness, sessionId, "/effort high");
@@ -968,7 +1189,7 @@ describe("ACP agent", () => {
 			const updates = updatesOf(harness, "config_option_update", undefined, before);
 			expect(updates).toHaveLength(1);
 			expect(configValue(updates[0]!, "thinking")).toBe("high");
-			expect(session.thinkingLevel).toBe("high");
+			expect(session.thinkingLevel).toBe(ThinkingLevel.High);
 		} finally {
 			release.resolve();
 			await prompt;
@@ -1201,6 +1422,17 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("replays stored plain-string user prompts without changing their text", async () => {
+		const text = " \tKeep this spacing.\r\nSecond line.\n\n";
+		const { harness } = await replay([userMessage(text), userMessage(""), makeAssistantMessage("Stored reply.")]);
+		const chunks = updatesOf(harness, "user_message_chunk");
+
+		expect(chunks.map(update => update.content)).toEqual([{ type: "text", text }]);
+		expect(getChunkMessageId(chunks[0]!)).toBeDefined();
+		expect(chunkTexts(harness)).toEqual(["Stored reply."]);
+		expectAcpNotifications(harness.updates);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -1308,11 +1540,6 @@ describe("ACP agent", () => {
 		expect(chunkTexts(harness, stored.sessionId)).toContain("legacy reply");
 	});
 
-	const failed = (errorMessage: string) => ({
-		...makeAssistantMessage(""),
-		stopReason: "error" as const,
-		errorMessage,
-	});
 	it.each([
 		{
 			// #4902: message_end loses the race against agent_end; the text exists only on agent_end.
@@ -1330,21 +1557,6 @@ describe("ACP agent", () => {
 			],
 			text: "Composed offline.",
 		},
-		{
-			// A request failing before any stream event (e.g. Copilot's HTTP 400) only reaches agent_end.
-			name: "a provider error reaches the client only via agent_end",
-			message: failed("400 The requested model is not supported."),
-			events: () => [],
-			text: "400 The requested model is not supported.",
-		},
-		{
-			name: "a streamed error chunk races agent_end",
-			message: failed("upstream stream failed"),
-			events: (m: object) => [
-				messageUpdate(m, { type: "error", error: { errorMessage: "upstream stream failed" } }),
-			],
-			text: "upstream stream failed",
-		},
 	])("delivers the final visible text exactly once when $name", async ({ message, events, text }) => {
 		const { harness, sessionId, session } = await openSession();
 		scriptPrompt(session, () => session.finishTurn(message, events(message)));
@@ -1360,6 +1572,178 @@ describe("ACP agent", () => {
 			expect(thoughts).toHaveLength(1);
 			expect(getChunkMessageId(messageChunks[0]!)).toBe(getChunkMessageId(thoughts[0]!));
 		}
+	});
+
+	it.each([
+		{
+			name: "fallback",
+			errorMessage: "400 The requested model is not supported.",
+			errorStatus: 400,
+			streamed: false,
+		},
+		{ name: "streamed", errorMessage: "upstream stream failed", errorStatus: 500, streamed: true },
+		{ name: "missing text", streamed: false },
+	])(
+		"reports the terminal provider failure without duplicating error text ($name)",
+		async ({ errorMessage, errorStatus, streamed }) => {
+			const { harness, sessionId, session } = await openSession();
+			const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage, errorStatus };
+			const events = streamed ? [messageUpdate(message, { type: "error", error: message })] : [];
+			scriptPrompt(session, () => session.finishTurn(message, events));
+
+			await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
+				code: -32603,
+				...(errorStatus === undefined ? {} : { data: { httpStatus: errorStatus } }),
+			});
+			expectAcpNotifications(harness.updates);
+			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);
+		},
+	);
+
+	describe("provider outcomes over the ACP transport", () => {
+		afterEach(disposeTestSessions);
+
+		const quotaFailure = {
+			stopReason: "error",
+			errorMessage: "429 quota exceeded for this account",
+		} satisfies MockResponse;
+		const transientError = { throw: "503 service unavailable: overloaded_error" };
+		const answer = { content: ["Final answer."] };
+		const toolCall = (name: string): MockResponse => ({
+			content: [{ type: "toolCall", id: "toolu_probe", name, arguments: {} }],
+		});
+		const cases: Array<{
+			name: string;
+			responses: MockResponse[];
+			outcome: "error" | "end_turn" | "refusal" | "max_tokens";
+			retry?: boolean;
+			text?: string[];
+			nextPrompt?: boolean;
+			toolStatus?: "completed" | "failed";
+		}> = [
+			{
+				name: "permanent quota failure",
+				responses: [quotaFailure],
+				outcome: "error",
+				text: [quotaFailure.errorMessage],
+			},
+			{
+				name: "provider failure without error text",
+				responses: [{ stopReason: "error", errorMessage: "" }],
+				outcome: "error",
+				text: [],
+				nextPrompt: true,
+			},
+			{
+				name: "refused provider connection",
+				responses: [
+					{ stopReason: "error", errorMessage: "Couldn't connect to the API host (connection refused)." },
+				],
+				outcome: "error",
+			},
+			{ name: "retry exhaustion", responses: [transientError, transientError], retry: true, outcome: "error" },
+			{ name: "retry recovery", responses: [transientError, answer], retry: true, outcome: "end_turn" },
+			{
+				name: "provider failure after a completed tool",
+				responses: [toolCall("probe"), quotaFailure],
+				outcome: "error",
+				toolStatus: "completed",
+			},
+			{
+				name: "successful response after a failed tool",
+				responses: [toolCall("missing_tool"), answer],
+				outcome: "end_turn",
+				toolStatus: "failed",
+			},
+			{
+				name: "model refusal",
+				responses: [{ stopReason: "error", errorMessage: "The model refused to answer." }],
+				outcome: "refusal",
+			},
+			{
+				name: "structured content filter without error text",
+				responses: [{ stopReason: "error", stopDetails: { type: "sensitive" }, errorMessage: "" }],
+				outcome: "refusal",
+			},
+			{
+				name: "model token limit",
+				responses: [{ stopReason: "length", content: ["Partial answer."] }],
+				outcome: "max_tokens",
+			},
+		];
+
+		it.each(cases)(
+			"reports $outcome for $name",
+			async ({ responses, outcome, retry, text, nextPrompt, toolStatus }) => {
+				const cwd = harnessDir().path();
+				const probe: AgentTool = {
+					name: "probe",
+					label: "Probe",
+					description: "Return a result",
+					parameters: type({}),
+					execute: async () => ({ content: [{ type: "text", text: "Tool succeeded." }], details: undefined }),
+				};
+				const { session, mock } = createTestSession({
+					responses: nextPrompt ? [...responses, answer] : responses,
+					sessionManager: SessionManager.inMemory(cwd),
+					settings: {
+						"retry.enabled": retry ?? false,
+						"retry.baseDelayMs": 5,
+						"retry.maxDelayMs": 100,
+						"retry.maxRetries": 1,
+						"retry.modelFallback": false,
+					},
+					tools: [probe],
+					config: { toolRegistry: new Map([[probe.name, probe]]) },
+				});
+				const updates: SessionUpdate[] = [];
+				const clientToAgent = new TransformStream<Uint8Array>();
+				const agentToClient = new TransformStream<Uint8Array>();
+				const client = new ClientSideConnection(
+					() => ({
+						requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+						sessionUpdate: async ({ update }) => void updates.push(update),
+					}),
+					ndJsonStream(clientToAgent.writable, agentToClient.readable),
+				);
+				const server = createAcpConnection(
+					ndJsonStream(agentToClient.writable, clientToAgent.readable),
+					async () => session,
+				);
+				try {
+					await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+					const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+					const prompt = () => client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] });
+					if (outcome === "error") {
+						await expect(prompt()).rejects.toMatchObject({
+							code: -32603,
+							data: { provider: mock.provider, model: mock.id },
+						});
+					} else {
+						expect((await prompt()).stopReason).toBe(outcome);
+					}
+					expect(mock.calls).toHaveLength(responses.length);
+					const chunks = updates.flatMap(update =>
+						update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+							? [update.content.text]
+							: [],
+					);
+					if (text !== undefined) expect(chunks).toEqual(text);
+					if (outcome === "end_turn") expect(chunks.at(-1)).toBe("Final answer.");
+					if (toolStatus) expect(toolUpdates(updates, "toolu_probe").at(-1)?.status).toBe(toolStatus);
+					if (nextPrompt) {
+						// A rejected prompt releases the turn so a client can prompt again.
+						expect((await prompt()).stopReason).toBe("end_turn");
+					}
+					await client.closeSession({ sessionId });
+				} finally {
+					await clientToAgent.writable.close();
+					await server.closed;
+					await agentToClient.writable.close();
+					await client.closed;
+				}
+			},
+		);
 	});
 
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
@@ -1387,6 +1771,31 @@ describe("ACP agent", () => {
 				content: expect.arrayContaining([{ type: "content", content: { type: "text", text: "tests passed" } }]),
 			}),
 		]);
+	});
+
+	it("replays recorded tool intents as _meta.intent", async () => {
+		const { updates } = await replay([
+			userMessage("run tests"),
+			{
+				...makeAssistantMessage(""),
+				content: [
+					{
+						type: "toolCall",
+						id: "toolu_bash",
+						name: "bash",
+						arguments: { command: "npm test" },
+						intent: "Running tests",
+					},
+					{ type: "toolCall", id: "toolu_read", name: "read", arguments: { path: "a.ts" } },
+				],
+				stopReason: "toolUse",
+			},
+			toolResult("toolu_bash", "bash", "tests passed"),
+		]);
+		const [bash] = toolUpdates(updates, "toolu_bash").filter(update => update.sessionUpdate === "tool_call");
+		expect(bash).toMatchObject({ title: "$ npm test", _meta: { intent: "Running tests" } });
+		const [read] = toolUpdates(updates, "toolu_read").filter(update => update.sessionUpdate === "tool_call");
+		expect(read?._meta?.intent).toBeUndefined();
 	});
 
 	it("does not replay internal peer messages to ACP clients", async () => {
@@ -1846,6 +2255,210 @@ describe("ACP agent", () => {
 			abortRelease.resolve();
 			finishPrompt();
 		}
+	});
+
+	it("emits terminal failed tool_call_update for open tool calls on session/cancel and clears toolArgsById", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const toolStarted = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-open-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			toolStarted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run slow tool");
+		await toolStarted.promise;
+		const beforeCancel = harness.updates.length;
+
+		await harness.agent.cancel({ sessionId });
+		expect((await promptPromise).stopReason).toBe("cancelled");
+
+		const cancelUpdates = updatesOf(harness, "tool_call_update", sessionId, beforeCancel);
+		expect(cancelUpdates).toEqual([
+			{
+				sessionUpdate: "tool_call_update",
+				toolCallId: "tc-open-1",
+				status: "failed",
+			},
+		]);
+		expectAcpNotifications(harness.updates.slice(beforeCancel));
+
+		// A second cancel must not re-emit terminal updates for the already cleared tool call.
+		const afterCancel = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect(updatesOf(harness, "tool_call_update", sessionId, afterCancel)).toEqual([]);
+		finishPrompt();
+	});
+	it("bounds hung sessionUpdate tool_call_update notifications within cancelCleanupTimeoutMs", async () => {
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: notification => {
+				if (
+					notification.update.sessionUpdate === "tool_call_update" &&
+					notification.update.toolCallId === "tc-hung-1" &&
+					notification.update.status === "failed"
+				) {
+					return Promise.withResolvers<void>().promise;
+				}
+			},
+		});
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const toolStarted = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-hung-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			toolStarted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run slow tool");
+		await toolStarted.promise;
+
+		vi.useFakeTimers();
+		const cancelPromise = harness.agent.cancel({ sessionId });
+		vi.advanceTimersByTime(10_000);
+		await expect(cancelPromise).resolves.toBeUndefined();
+		expect((await promptPromise).stopReason).toBe("cancelled");
+		finishPrompt();
+		vi.useRealTimers();
+		const followUpStarted = Promise.withResolvers<void>();
+		const finishFollowUp = holdPromptStreaming(session);
+		const heldFollowUp = session.prompt;
+		session.prompt = async text => {
+			followUpStarted.resolve();
+			return heldFollowUp(text);
+		};
+		const followUpPromise = promptText(harness, sessionId, "follow up");
+		await followUpStarted.promise;
+		finishFollowUp();
+		expect((await followUpPromise).stopReason).toBe("end_turn");
+	});
+
+	it("does not re-open backgrounded tool calls on in_progress update and clears openToolCallIds across turns", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finishTurn1 = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const turn1Ready = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				result: {
+					content: [{ type: "text", text: "backgrounded" }],
+					details: { async: { state: "running", jobId: "j1" } },
+				},
+				isError: false,
+			});
+			session.emit({
+				type: "tool_execution_update",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				partialResult: {
+					content: [{ type: "text", text: "still running" }],
+					details: { async: { state: "running", jobId: "j1" } },
+				},
+			});
+			turn1Ready.resolve();
+			return heldPrompt(text);
+		};
+
+		const turn1Promise = promptText(harness, sessionId, "run bg tool");
+		await turn1Ready.promise;
+
+		const beforeCancel1 = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect((await turn1Promise).stopReason).toBe("cancelled");
+		expect(updatesOf(harness, "tool_call_update", sessionId, beforeCancel1)).toEqual([]);
+		finishTurn1();
+
+		// Turn 2: a fresh prompt + cancel must not re-emit Turn 1's tc-bg-1.
+		const finishTurn2 = holdPromptStreaming(session);
+		const turn2Started = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			turn2Started.resolve();
+			return heldPrompt(text);
+		};
+		const turn2Promise = promptText(harness, sessionId, "second turn");
+		await turn2Started.promise;
+		const beforeCancel2 = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect((await turn2Promise).stopReason).toBe("cancelled");
+		expect(updatesOf(harness, "tool_call_update", sessionId, beforeCancel2)).toEqual([]);
+		finishTurn2();
+	});
+
+	it("does not emit failed tool_call_update for suppressed agent:// calls or completed calls with in-flight delivery", async () => {
+		const releaseCompletedDelivery = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: notification => {
+				if (
+					notification.update.sessionUpdate === "tool_call_update" &&
+					notification.update.toolCallId === "tc-done-1" &&
+					notification.update.status === "completed"
+				) {
+					return releaseCompletedDelivery.promise;
+				}
+			},
+		});
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const eventsEmitted = Promise.withResolvers<void>();
+
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-agent-suppressed",
+				toolName: "write",
+				args: { path: "agent://peer-1", content: "hi" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-done-1",
+				toolName: "bash",
+				args: { command: "echo ok" },
+			});
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "tc-done-1",
+				toolName: "bash",
+				result: { content: [{ type: "text", text: "ok" }] },
+				isError: false,
+			});
+			eventsEmitted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run suppressed and completed tools");
+		await eventsEmitted.promise;
+		const beforeCancel = harness.updates.length;
+
+		await harness.agent.cancel({ sessionId });
+		expect((await promptPromise).stopReason).toBe("cancelled");
+		releaseCompletedDelivery.resolve();
+
+		const failedUpdates = updatesOf(harness, "tool_call_update", sessionId, beforeCancel).filter(
+			update => update.status === "failed",
+		);
+		expect(failedUpdates).toEqual([]);
+		finishPrompt();
 	});
 
 	it("maps agent-busy rejections to a typed session_busy error instead of internalError", async () => {
@@ -2561,6 +3174,34 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		}
 	}, 15_000);
 
+	it("loads on-disk servers named in mcp.acpServers alongside the host's, host winning on a name clash (#16783)", async () => {
+		const harness = await createHarness();
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpAcpServers.set(Settings.instance, ["delayed", "omp_acp_disk_16783"]);
+		const fixture = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+		await Bun.write(
+			path.join(harness.cwdA, ".mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					// The host's `delayed` must win: this on-disk entry would never connect.
+					delayed: { type: "stdio", command: "/nonexistent/omp-fixture-binary" },
+					omp_acp_disk_16783: fixture,
+					omp_acp_unlisted_16783: fixture,
+				},
+			}),
+		);
+		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			expect(namesOf(refreshSpy.mock.calls[0]?.[0]).sort()).toEqual([
+				`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`,
+				`mcp__omp_acp_disk_16783_${DELAYED_MCP_TOOL_NAME}`,
+			]);
+		} finally {
+			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
 	it("binds a slow server's tools before session/new returns when mcp.startupTimeoutMs covers it (#19253)", async () => {
 		const harness = await createHarness();
 		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
@@ -2652,8 +3293,12 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expires: Date.now() + 3_600_000,
 		});
 		const url = `http://127.0.0.1:${server.port}/mcp`;
+		const refreshGate = Promise.withResolvers<void>();
 		try {
 			const harness = await createHarness({ authStorage });
+			// Start reauth after the initial unauthenticated connection has failed,
+			// even when the MCP host takes longer than the default startup window.
+			cfgMcpStartupTimeoutMs.set(Settings.instance, 0);
 			const created = await harness.agent.newSession({
 				cwd: harness.cwdA,
 				mcpServers: [{ name: "expired", type: "http", url, headers: [] }],
@@ -2662,12 +3307,13 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			const session = harness.findSession(created.sessionId)!;
 
 			// Gate non-empty refreshes so the reauth prompt cannot settle while the refresh is in flight.
-			const refreshGate = Promise.withResolvers<void>();
+			const refreshStarted = Promise.withResolvers<void>();
 			const events: string[] = [];
 			session.refreshMCPTools = async tools => {
 				const names = namesOf(tools);
 				if (names.length === 0) return;
 				events.push(`refresh:start:${names.join(",")}`);
+				if (names.includes("mcp__expired_recovered_tool")) refreshStarted.resolve();
 				await refreshGate.promise;
 				events.push("refresh:done");
 			};
@@ -2677,7 +3323,14 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				return response;
 			});
 
-			await pollUntil(() => events.some(event => event.includes("mcp__expired_recovered_tool")));
+			await Promise.race([
+				refreshStarted.promise,
+				reauth.then(() => {
+					throw new Error(
+						`Reauth completed before binding recovered tools: ${harness.updates.map(chunkText).join("\n")}`,
+					);
+				}),
+			]);
 			await Bun.sleep(25);
 			expect(reauthSettled).toBe(false);
 
@@ -2690,6 +3343,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				access: "fresh-access",
 			});
 		} finally {
+			refreshGate.resolve();
 			loginSpy.mockRestore();
 			await server.stop(true);
 			database.close();

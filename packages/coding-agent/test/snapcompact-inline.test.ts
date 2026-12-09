@@ -140,7 +140,7 @@ function fakeFrames() {
 		renderer: {
 			async framesFor(text: string, shape: snapcompact.Shape, maxFrames?: number): Promise<ImageContent[]> {
 				calls.push({ text, cellWidth: shape.cellWidth });
-				const count = Math.min(snapcompact.frames(text, { shape }), maxFrames ?? Number.POSITIVE_INFINITY);
+				const count = Math.min(await snapcompact.frames(text, { shape }), maxFrames ?? Number.POSITIVE_INFINITY);
 				return Array.from({ length: count }, () => ({ type: "image", data: "ZnJhbWU=", mimeType: "image/png" }));
 			},
 		},
@@ -186,7 +186,7 @@ describe("SnapcompactInlineTransformer", () => {
 		const model = makeModel();
 		const render = spyOn(snapcompact, "renderMany");
 		expect(await transformer(EVERYTHING).transform(context, model)).toBe(context);
-		expect(estimate(withTestShape(EVERYTHING), model, context).savedTokens).toBe(0);
+		expect((await estimate(withTestShape(EVERYTHING), model, context)).savedTokens).toBe(0);
 		expect(render).not.toHaveBeenCalled();
 	});
 
@@ -199,7 +199,7 @@ describe("SnapcompactInlineTransformer", () => {
 		for (const model of [makeModel({ input: ["text"] }), getBundledModel("fireworks", "deepseek-v4-flash")]) {
 			const context = makeContext();
 			expect(await transformer(EVERYTHING, sink).transform(context, model)).toBe(context);
-			const estimated = estimate(withTestShape(EVERYTHING), model, context);
+			const estimated = await estimate(withTestShape(EVERYTHING), model, context);
 			expect(estimated.visionCapable).toBe(false);
 			expect(estimated.savedTokens).toBe(0);
 			expect(estimated.systemPrompt).toBeUndefined();
@@ -212,7 +212,7 @@ describe("SnapcompactInlineTransformer", () => {
 		for (const baseUrl of ["https://api.business.githubcopilot.com", "https://copilot-api.ghe.example.com"]) {
 			const context = makeContext();
 			const model = makeModel({ provider: "github-copilot", baseUrl, input: ["text", "image"] });
-			expect(estimate(withTestShape(EVERYTHING), model, context).visionCapable).toBe(true);
+			expect((await estimate(withTestShape(EVERYTHING), model, context)).visionCapable).toBe(true);
 			expect(imageCount(await transformer(EVERYTHING).transform(context, model))).toBeGreaterThan(0);
 		}
 	});
@@ -322,8 +322,8 @@ describe("SnapcompactInlineTransformer", () => {
 
 			// Planning counts frames on the encoded body, so /context and the image cap see the request.
 			const shape = snapcompact.resolveShape(opus, TEST_SHAPE);
-			expect(snapcompact.frames(raw, { shape })).toBeLessThan(frames.length);
-			const estimated = estimate(withTestShape(TOOLS_ONLY), opus, context);
+			expect(await snapcompact.frames(raw, { shape })).toBeLessThan(frames.length);
+			const estimated = await estimate(withTestShape(TOOLS_ONLY), opus, context);
 			expect(estimated.toolResults?.frames).toBe(frames.length);
 			// The header and legend still go out as text, so they are not counted as saved.
 			const tokenizer = new Tokenizer(opus);
@@ -457,7 +457,7 @@ describe("SnapcompactInlineTransformer", () => {
 		const { messages: originalMessages, systemPrompt: originalSystemPrompt } = context;
 		const model = makeModel();
 
-		const estimated = estimate(options, model, context);
+		const estimated = await estimate(options, model, context);
 		const result = await new SnapcompactInlineTransformer(options, undefined, frames.renderer).transform(
 			context,
 			model,
@@ -600,7 +600,7 @@ describe("SnapcompactInlineTransformer", () => {
 			],
 		};
 		const model = makeModel({ provider: "groq" });
-		const estimated = estimate(options, model, context);
+		const estimated = await estimate(options, model, context);
 		expect(estimated.toolResults).toMatchObject({ total: 2, swapped: 0, savedTokens: 0 });
 		expect(estimated.systemPrompt).toMatchObject({ applied: false, reason: "budget" });
 		expect(estimated.savedTokens).toBe(0);
@@ -842,9 +842,9 @@ describe("planInlineSwaps", () => {
 describe("estimateInlineSavings", () => {
 	const promptOnly = { renderSystemPrompt: "all", renderToolResults: false, shape: TEST_SHAPE } as const;
 
-	it("assumes the next request carries a user message even with empty history", () => {
+	it("assumes the next request carries a user message even with empty history", async () => {
 		const model = makeModel();
-		const estimated = estimate(promptOnly, model, { systemPrompt: [LARGE], messages: [] });
+		const estimated = await estimate(promptOnly, model, { systemPrompt: [LARGE], messages: [] });
 		expect(estimated.visionCapable).toBe(true);
 		expect(estimated.systemPrompt).toMatchObject({ applied: true, frames: 2 });
 		// Anthropic wire, unclassified model: the high-res tier's 56² per 1568px frame.
@@ -857,8 +857,8 @@ describe("estimateInlineSavings", () => {
 		expect(estimated.toolResults).toBeUndefined();
 	});
 
-	it("explains why a small system prompt stays text", () => {
-		const estimated = estimate(promptOnly, makeModel(), { systemPrompt: ["Be terse."], messages: [] });
+	it("explains why a small system prompt stays text", async () => {
+		const estimated = await estimate(promptOnly, makeModel(), { systemPrompt: ["Be terse."], messages: [] });
 		expect(estimated.systemPrompt).toMatchObject({ applied: false, reason: "margin" });
 		expect(estimated.savedTokens).toBe(0);
 	});
@@ -866,7 +866,7 @@ describe("estimateInlineSavings", () => {
 	it("matches what the transform actually swaps on the same context", async () => {
 		const context = makeContext();
 		const model = makeModel();
-		const estimated = estimate(withTestShape(EVERYTHING), model, context);
+		const estimated = await estimate(withTestShape(EVERYTHING), model, context);
 		const result = await transformer(EVERYTHING).transform(context, model);
 
 		const imaged = result.messages.filter(

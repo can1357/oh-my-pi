@@ -26,6 +26,8 @@ export type ChipCardTerm = {
 
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
+/** Rows a chip card band paints: the 12×4 card interior plus its top and bottom borders. */
+export const CHIP_BAND_ROWS = INNER_ROWS + 2;
 const CARD_GAP = 2;
 /** Cells of a loading chip's progress bar. */
 const BAR_COLS = 10;
@@ -88,8 +90,8 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
 		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
-			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");
-			return `${line ? theme.fg("muted", line) : ""}${" ".repeat(INNER_COLS - visibleWidth(line))}`;
+			// Cut and pad in one engine: re-measuring the cut line in JS can exceed INNER_COLS.
+			return theme.fg("muted", truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "", true));
 		});
 	} else {
 		const picture = children.find(child => child.kind === "image");

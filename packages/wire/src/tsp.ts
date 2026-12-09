@@ -18,7 +18,10 @@
  * here is optional.
  */
 
+import type { RichTextAtom } from "./rich-text";
 import type { ShellVizPresentation } from "./shell-viz";
+
+export * from "./rich-text";
 
 /** Protocol version this build speaks. */
 export const TSP_VERSION = 1;
@@ -30,7 +33,18 @@ export const TSP_DEFAULT_APC_LIMIT = 65_536;
 export const TSP_DEFAULT_CREDITS = 2;
 
 /** One-letter message verb. */
-export type TspVerb = "q" | "o" | "f" | "b" | "x" | "r" | "e";
+export type TspVerb = "q" | "o" | "f" | "b" | "s" | "x" | "r" | "e";
+
+/**
+ * Body of an `s` message (feature `styles`): installs or replaces program stylesheet `name` (1–64 of
+ * `A–Z a–z 0–9 _ -`) of surface `sf`, the live surface when absent. A null or empty `css` removes it. Selectors
+ * are confined to the surface; a surface holds at most 256 KiB of CSS over all its sheets.
+ */
+export interface TspStylesheet {
+	sf?: string;
+	name: string;
+	css: string | null;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Vocabulary
@@ -89,6 +103,7 @@ export const TSP_KINDS = [
 	"meter",
 	"effort",
 	"shell",
+	"el",
 ] as const;
 
 export type TspKind = (typeof TSP_KINDS)[number];
@@ -122,7 +137,12 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  */
 export interface TspSpan {
 	t: string;
+	/** Exact UTF-16 range of an inline mark in its source Markdown. */
+	from?: number;
+	to?: number;
 	s?: string;
+	/** Explicit foreground RGB override, such as `#ffb366`. */
+	fg?: string;
 	fx?: TspEffect;
 	href?: string;
 	/**
@@ -130,6 +150,8 @@ export interface TspSpan {
 	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
 	 */
 	status?: TspTrayStatus;
+	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
+	hovercard?: TspPropNode;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -226,10 +248,18 @@ export interface TspCommonProps {
 	 * same one so it resizes instead of swapping.
 	 */
 	motionKey?: string;
+	/**
+	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * block before it: it folds into that block's work run without counting as a step.
+	 */
+	chatPart?: TspChatPart;
 }
 
 /** A {@link TspCommonProps.mark}. */
 export type TspMark = "pick" | "drop";
+
+/** A {@link TspCommonProps.chatPart}. */
+export type TspChatPart = "prompt" | "reply" | "thought" | "note" | "working" | "hud" | "queue" | "welcome" | "notice";
 
 export type TspWrap = "word" | "char" | "none";
 export type TspTruncate = "end" | "start" | "middle";
@@ -283,6 +313,8 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On the done `omp.tray.card`: how many finished agents it stands for (the host's counts per state add it up). */
+	count?: number;
 	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
 	start?: number;
 	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
@@ -307,6 +339,22 @@ export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped"
 export type TspFleetKind = "agent" | "job";
 /** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
 export type TspTapeState = "run" | "ok" | "err";
+/**
+ * A timed shell invocation. The Work Tape highlights at most one under its parent `omp.tape.span`.
+ */
+export interface TspTapeCommand {
+	/** Epoch ms it began. */
+	t0: number;
+	/** Epoch ms it ended; absent while it runs. */
+	t1?: number;
+	state: TspTapeState;
+	/** The program its literal command word names (`rg`, `python3`); absent when that word expands at run time. */
+	name?: string;
+	/** Its source on one line: `rg -n 'fn main' src`. */
+	label: string;
+	/** How many times it ran, when more than once. */
+	runs?: number;
+}
 /** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
 export interface TspFleetTarget {
 	kind: "file" | "agent" | "job" | "url";
@@ -326,7 +374,10 @@ export interface TspRowProps {
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
-	/** On `omp.tray.ev`, `omp.agent.tail` rows and `omp.tape.span`: how the operation went, or `run` while it is in flight. */
+	/**
+	 * On `omp.tray.ev`, `omp.agent.tail` rows, `omp.tape.span` and `omp.tape.cmd`: how the operation went, or `run`
+	 * while it is in flight.
+	 */
 	state?: TspTapeState;
 	/**
 	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
@@ -338,12 +389,14 @@ export interface TspRowProps {
 	 * `omp.composer.to`: the addressed agent's state.
 	 */
 	status?: TspTrayStatus;
-	/** On `omp.tape.span`: epoch ms it began. */
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it began. */
 	t0?: number;
-	/** On `omp.tape.span`: epoch ms it ended; absent while it is open. */
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it ended; absent while it is open. */
 	t1?: number;
-	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). */
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). On `omp.tape.cmd`: its source. */
 	label?: string;
+	/** On `omp.tape.cmd`: how many times it ran, when more than once. */
+	runs?: number;
 	/** On `omp.tape.span`: what it acted on. */
 	target?: TspFleetTarget;
 	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
@@ -352,6 +405,10 @@ export interface TspRowProps {
 export interface TspCardProps {
 	/** Header content, inline. */
 	head?: TspText;
+	/** Head icon by name, over the one the role implies. */
+	icon?: string;
+	/** Muted text after the head content: a count, a version. */
+	meta?: TspText;
 	status?: TspCardStatus;
 	collapsible?: boolean;
 	collapsed?: boolean;
@@ -396,7 +453,10 @@ export interface TspMarkdownProps {
 	text?: string;
 	/** The tail is still arriving. */
 	stream?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
+	/**
+	 * Inline marks (a sent prompt's chip tokens, fleet mentions): each drawn over its `from`/`to` range
+	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
+	 */
 	marks?: readonly TspSpan[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
@@ -775,6 +835,12 @@ export interface TspEditorDecoration {
 	to: number;
 	s: string;
 	fx?: TspEffect;
+	/** An indivisible editor range: caret, selection, and deletion snap around it. */
+	atom?: boolean;
+	/** Structured clipboard payload for the atom. */
+	richAtom?: RichTextAtom;
+	/** Plain-text fallback for copies into other apps. */
+	plain?: string;
 	/** An image blob the range stands for (an attachment token): copying the range copies the image. */
 	blob?: string;
 }
@@ -942,7 +1008,7 @@ export interface TspPickerLevel {
 	label: string;
 	/** An icon drawn in place of the label. */
 	icon?: string;
-	/** A dim note after the value in its chip (the model switcher: the highlighted model's provider). */
+	/** A dim note after the value in its chip (the model switcher: the highlighted model's `provider/id`). */
 	detail?: string;
 	/** Its steps, low to high: the terminal heats the track up the ladder (color, then motion). */
 	steps: readonly { id: string; label: string }[];
@@ -1043,6 +1109,13 @@ export interface TspPickerProps {
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
 	/**
+	 * `order` is entries `at … at + order.length - 1` of a list `size` entries long (item ids only, no group
+	 * headers). Tern lays the list out at full length, draws the entries it lacks as placeholders, and asks for
+	 * them with `range` once they scroll into sight; the count reads `size`. Needs the terminal feature `window`;
+	 * `tiles` and `flow:"up"` draw `order` alone.
+	 */
+	window?: { at: number; size: number };
+	/**
 	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
 	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
 	 * hides (children stay mounted) when that room is too narrow, there are no children, or on a phone. Without an
@@ -1138,7 +1211,10 @@ export interface TspPrefsProps {
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
-	/** Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset) for text rows. */
+	/**
+	 * Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset): a text
+	 * row's value, or the filter of a menu row, whose `options` the program then narrows to the matches.
+	 */
 	editing?: { row: string; draft?: string; cursor?: number; option?: string } | null;
 }
 
@@ -1379,6 +1455,21 @@ export interface TspChartProps {
 	selected?: string;
 }
 
+/**
+ * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, …; no `svg`),
+ * drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent defaults
+ * apply; the look comes from the program's stylesheets (`s`, feature `styles`).
+ */
+export interface TspElProps {
+	tag?: string;
+	/** Space-separated class names for the program's stylesheets (`sf` and `sf-*` are Tern's and dropped). */
+	class?: string;
+	/** Plain text drawn before the children. */
+	text?: string;
+	/** `data-*`, `aria-*`, `role`, `colspan`, `rowspan`. */
+	attrs?: Readonly<Record<string, string | number | boolean>>;
+}
+
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
 export interface TspShellProps {
 	/** Canonical semantic presentation, shared with the ANSI inspector. */
@@ -1467,6 +1558,7 @@ export interface TspPropsByKind {
 	meter: TspMeterProps;
 	effort: TspEffortProps;
 	shell: TspShellProps;
+	el: TspElProps;
 }
 
 /**
@@ -1599,6 +1691,8 @@ export type TspEvent =
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
+	/** A windowed picker's placeholder rows `from … to - 1` (whole-list indices) came into sight. */
+	| { ev: "range"; sf: string; id: string; from: number; to: number }
 	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";

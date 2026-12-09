@@ -15,6 +15,7 @@
 		"alarms",
 		"scripting",
 		"downloads",
+		"contentSettings",
 		"sidePanel",
 		"nativeMessaging",
 		"notifications",

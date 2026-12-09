@@ -10,7 +10,7 @@ This is an in-file leaf move, not a new session export.
 - Opens `TreeSelectorComponent` with keyboard navigation, filters, and search
 - On selection, calls `AgentSession.navigateTree(targetId, { summarize, customInstructions })`
 - Rebuilds visible chat from the new leaf path
-- Optionally prefills editor text when selecting a user/custom message
+- Restores the draft into the editor when selecting a user request
 
 Primary implementation:
 
@@ -28,7 +28,7 @@ Any of the following opens the same selector:
 - `/tree`
 - configured keybinding for the `app.session.tree` action
 
-Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) creates a new session from the selected point, leaving the original session file unchanged. Selecting a user request restores its draft in the editor and keeps only the conversation before that request in the new session. If the original session is saved on disk, the rewind status toast offers an **Undo** action to return to it (also restoring the pre-rewind editor draft for user-request targets). Use `/resume` to reopen the original session later.
+Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) is the same move as `/tree` through a linear picker: both stop running work, call `navigateTree`, keep the path they leave as a branch of this session file, offer the summary prompt below, and reopen a past `ask` form. A turn's Edit and Retry actions rewind the same way without the summary prompt. The status toast offers an **Undo** action that moves the leaf back (also restoring the pre-rewind editor draft for user-request targets).
 
 Rewind opens on the latest ~600 entries, keeping whole user turns (which may exceed the limit). Press `a` for all earlier history without changing the selected point or branch.
 Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip within the current session tree when available. These controls belong to transcript rewind, not the tree selector below.
@@ -76,16 +76,22 @@ The selector recenters around current selection and shows up to:
 - `Ctrl+O`: cycle filter forward
 - `Shift+Ctrl+O`: cycle filter backward
 - `Alt+D/T/U/L/A`: jump directly to a filter
+- `app.tree.graph` (default `Alt+B`): swap between the Branches graph and the entry list; the selected entry's branch row takes the selection into the graph, and the list comes back under its last filter
 
 ## Filters and search semantics
 
-Initial mode comes from `treeFilterMode` (default `default`). Modes cycle in this order:
+Initial mode comes from `treeFilterMode` (default `branches`; a session that never branched opens on `default` instead). Modes cycle in this order:
 
-1. `default`
-2. `no-tools`
-3. `user-only`
-4. `labeled-only`
-5. `all`
+1. `branches`
+2. `default`
+3. `no-tools`
+4. `user-only`
+5. `labeled-only`
+6. `all`
+
+### `branches`
+
+The conversation's branches as a lane graph: one row per split (where branches part, after the prompt above it) and per branch end (named by the prompt it went on with, and where it ended). Enter on a split switches to it; on an end, to that branch's last entry. Search matches the row text and labels. In Tern the same graph also stands above the preview on every tab, following the selection.
 
 ### `default`
 
@@ -146,30 +152,30 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 - New leaf becomes the selected entry’s `parentId`
 - Root user message resets leaf to root
 - Text and image attachments are reconstructed as an editable draft
-- The selector only writes that draft when the editor is currently empty
+- The draft replaces the editor text; the rewind's Undo brings the previous draft back
 
 ### Selecting `custom_message`
 
-- Ordinary custom messages use the same parent-leaf rule and text prefill as user messages
+- Other custom messages (notices such as background job or agent completions) stay on the branch like other non-user entries; their text is never drafted
 - User-invoked skill/collaboration custom prompts restore the original user draft and image attachments, using the parent-leaf rule
 - Agent/autoload `skill-prompt` injections are not editable; selecting one lands on that node like other non-user entries
 
 ### Selecting a past `ask` tool result
 
-- Interactive `/tree` reopens the original form instead of reusing the stale answer
+- Interactive rewinds (`/tree`, Esc Esc) reopen the original form instead of reusing the stale answer
 - Cancel leaves the tree unchanged
 - A new answer is appended as a sibling tool result, preserving the old answer branch, then the agent resumes from it
 - If legacy/corrupt data cannot recover the original form `html`, selection falls back to a plain leaf move
 
 ### Selecting other nodes
 
-- New leaf becomes selected node id
+- New leaf becomes the selected node, extended through the recorded tool results of the assistant tool-call batch it sits in, so the branch never ends on tool calls that were already answered
 - Editor is not prefilled
 
 ### Selecting current leaf
 
 - Normally closes with `Already at this point`
-- The `/tree` UI treats a current-leaf user prompt as a no-op; transcript `/branch` rewind and direct `navigateTree()` calls can still rewind past that prompt
+- A current-leaf user prompt still rewinds past itself
 - A current-leaf `ask` result still permits the re-answer flow
 
 ```text
@@ -181,16 +187,16 @@ selected node
    │
    ├─ ask tool result? ──> re-answer as a sibling branch when the form is recoverable
    │
-   ├─ user or ordinary custom message? ──> leaf := parentId (or root)
-   │                                         + prefill only into an empty editor
+   ├─ user request? ──> leaf := parentId (or root)
+   │                     + draft replaces the editor text
    │
-   └─ otherwise ──> leaf := selected node id
+   └─ otherwise ──> leaf := selected node, through its batch's recorded tool results
                     + no editor prefill
 ```
 
 ## Summary-on-switch flow
 
-Summary prompting is controlled by `branchSummary.enabled` (default `false`). `Shift+Enter` requests summarization directly regardless of the prompt setting. A model must be available; provider credentials are checked only when the built-in summarizer runs (not for hook-supplied summaries or an empty abandoned path).
+Summary prompting is controlled by `branchSummary.enabled` (default `false`) and applies to both pickers. `Shift+Enter` in `/tree` requests summarization directly regardless of the prompt setting. A model must be available; provider credentials are checked only when the built-in summarizer runs (not for hook-supplied summaries or an empty abandoned path).
 
 When prompting is enabled, ordinary Enter offers:
 
@@ -200,10 +206,10 @@ When prompting is enabled, ordinary Enter offers:
 
 Flow details:
 
-- Escape in summary prompt reopens tree selector
+- Escape in summary prompt reopens the picker
 - Custom prompt cancellation returns to summary choice
 - During summarization, UI shows a loader and binds Esc to `abortBranchSummary()`
-- If summarization aborts, tree selector reopens and no move is applied
+- If summarization aborts, the picker reopens and no move is applied
 
 `navigateTree` internals:
 
@@ -228,14 +234,14 @@ Label edits in tree UI call `appendLabelChange(targetId, label)`.
 
 ## `/tree` vs adjacent operations
 
-| Operation                   | Scope                 | Result                                                                            |
-| --------------------------- | --------------------- | --------------------------------------------------------------------------------- |
-| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                          |
-| `/branch` (alias `/rewind`) | New session file      | Opens transcript rewind (also Esc Esc); branches the conversation up to the pick into a new session, restoring user-request drafts |
-| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                              |
-| `/resume`                   | Session list          | Switches to another session file                                                  |
+| Operation                   | Scope                 | Result                                                                                   |
+| --------------------------- | --------------------- | ---------------------------------------------------------------------------------------- |
+| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                                 |
+| `/branch` (alias `/rewind`) | Current session file  | Opens transcript rewind (also Esc Esc): the same move as `/tree` through a linear picker |
+| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                                     |
+| `/resume`                   | Session list          | Switches to another session file                                                         |
 
-Key distinction: `/tree` navigates inside one session file. `/branch` moves onto a new file holding the path up to the pick and leaves the current file unchanged; `/fork` duplicates the file; `/resume` switches files.
+Key distinction: `/tree` and `/branch` navigate inside one session file with one implementation and differ only in the picker. `/fork` duplicates the file; `/resume` switches files.
 
 ## Operator workflows
 

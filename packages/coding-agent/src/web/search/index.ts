@@ -8,6 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
+import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
@@ -24,6 +25,7 @@ import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
+import { truncateForPrompt } from "../../tools/approval";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -582,14 +584,25 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
+/** Approval prompt rows for a search: the query it would send to a provider. */
+function formatSearchApprovalDetails(args: unknown): string[] {
+	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
+	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+}
+
 /**
  * Web search tool implementation.
  *
  * Supports the configured web model role chain with automatic fallback.
  */
-export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails> {
+export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
 	readonly approval = "read" as const;
+	readonly formatApprovalDetails = formatSearchApprovalDetails;
+	/** Touches no file: later edits need not wait for the search. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Web Search";
 	readonly parameters = webSearchSchema;
 	readonly strict = true;
@@ -639,6 +652,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 	parameters: webSearchSchema,
 
 	approval: "read",
+	formatApprovalDetails: formatSearchApprovalDetails,
 	async execute(
 		toolCallId: string,
 		params: SearchToolParams,

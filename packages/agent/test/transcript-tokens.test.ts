@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	createCompactionSummaryMessage,
 	estimateTranscriptTokens,
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
@@ -92,6 +93,21 @@ describe("estimateTranscriptTokens", () => {
 // Contract: Cursor's reported context already holds the results of tools it ran server-side during the
 // turn, which the host stores after the assistant message (#20510). Counting them again doubles a tool-heavy
 // turn into a false compaction trigger; results the client ran afterwards are still unreported.
+// Contract: a compaction summary is sized by everything it sends. Retained prompts travel beside a snapcompact
+// archive's blocks; leaving them uncounted under-reports context by up to the retained budget.
+describe("compaction summary sizing", () => {
+	test("counts the retained prompts sent beside an archive", () => {
+		const summary = createCompactionSummaryMessage("Archived.", 1_000, new Date(0).toISOString(), {
+			blocks: [{ type: "text", text: "HEAD" }],
+		});
+		const prompts = "Always keep the checksum SILVER-OTTER-663. ".repeat(40);
+		const retained = { ...summary, retainedPrompts: [{ type: "text" as const, text: prompts }] };
+		expect(tokenizer.countMessage(retained) - tokenizer.countMessage(summary)).toBeGreaterThanOrEqual(
+			tokenizer.countTokens(prompts) * 0.9,
+		);
+	});
+});
+
 describe("usageTailStart", () => {
 	const anchorTs = 1_795_543_707_339;
 	const completedAt = 1_795_544_121_270;

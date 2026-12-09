@@ -10,7 +10,7 @@ import { type MCPAuthHandler, MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/m
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { __resetAutoQaConsentForTests, resolveAutoQaConsent } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
+import { resolveAutoQaConsent, setAutoQaConsentHandler } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
@@ -164,10 +164,16 @@ describe("cfg:// approval prompt wiring", () => {
 
 		await driveWrite();
 		expect(waits).toHaveBeenCalledTimes(1);
-		await resolveAutoQaConsent(undefined);
+		await resolveAutoQaConsent(undefined, {
+			tool: "read",
+			report: "selector dropped a line",
+			source: "builtin",
+			model: "unknown",
+			version: "0.0.0",
+		});
 		expect(waits).toHaveBeenCalledTimes(2);
 		await authHandler!("server", { wwwAuthenticate: [] });
 		expect(waits).toHaveBeenCalledTimes(3);
-		__resetAutoQaConsentForTests();
+		setAutoQaConsentHandler(null);
 	}, 60_000);
 });

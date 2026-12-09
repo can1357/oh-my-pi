@@ -188,7 +188,7 @@ content: ""
    - Enforces plan-mode write restrictions before mutating the target.
    - Updates file mutation/snapshot state for plain files and conflict resolutions; resolved conflict ids are invalidated.
 - Background work / cancellation
-   - Marks the tool `concurrency = "exclusive"` in `WriteTool`.
+   - Before writing, waits (`ctx.toolCall.earlierSettled`) for the batch's earlier commands and its earlier calls on the same file or on files they cannot name; writes to different files run in parallel, and the batch's last edit or write waits for all the others, since its LSP flush covers their files.
    - The write body is wrapped with `untilAborted`; LSP writethrough can deliver diagnostics late when its inline wait expires or schedule a deferred fetch after its `5_000` ms operation timeout, in both cases after writing the final content and applying any shebang `chmod a+x`.
 
 ## Limits & Caps
@@ -231,4 +231,4 @@ content: ""
 - Generic write receipts count UTF-8 bytes with `Buffer.byteLength(...)`; handler-owned receipts define their own content/status wording.
 - `stripWriteContent()` only removes hashline prefixes when the session’s file display mode has `hashLines` enabled; otherwise content is written unchanged. Even then it removes them only when every content row carries one and each number is one more than the row above, except after a blank, elision or header row (how `read` and `grep` number their rows); numbers that jump, such as hex dump addresses or log timestamps, stay as written, and so do partial views that skip rows without a marker (edit previews, `ast_grep` matches). `conflict://*` per-id directives are recognized behind a copied `LINE:` prefix either way.
 
-- The tool has `strict = true`, `loadMode = "essential"`, and exclusive concurrency. The native transcript view previews the first 8 content lines.
+- The tool has `strict = true`, `loadMode = "essential"`, and waits only for earlier calls of its batch that can affect its file before writing. The native transcript view previews the first 8 content lines.

@@ -110,7 +110,148 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
 });
 
-test("Tab nests the same highlighted search results by project; Enter follows their displayed order", async () => {
+test("native Show forks draws a folded family as a tree with nesting, and Fold forks goes back to cards", async () => {
+	await using ui = await nativeShell();
+	const root = mk(3, "Root", "root prompt");
+	const rewound = mk(1, "Rewound", "rewound prompt", "/w/a", {
+		created: new Date(NOW - 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "rewind",
+	});
+	const retried = mk(2, "Retried", "retried prompt", "/w/a", {
+		created: new Date(NOW - 2 * 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "retry",
+	});
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={[rewound, retried, root]} onSelect={noop} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const action = (label: string): void => {
+		const button = shown().actions!.find(action => action.label === label)!;
+		ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: button.id });
+	};
+	expect(shown().layout).toBe("cards");
+	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+	expect(JSON.stringify(shown().items![0]!.detail)).toContain("3 branches · latest");
+	expect(shown().items![0]!.badges ?? []).not.toContainEqual(expect.objectContaining({ text: "Rewind" }));
+
+	action("Show forks");
+	expect(shown().layout).toBe("tree");
+	expect(shown().items!.map(item => [item.label, item.depth, item.open])).toEqual([
+		["Root", 0, true],
+		["Retried", 1, undefined],
+		["Rewound", 1, undefined],
+	]);
+
+	action("Fold forks");
+	expect(shown().layout).toBe("cards");
+	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+});
+
+test("in a Tern with program stylesheets, the list stays folded and Show graph pops the family's lane graph over it", async () => {
+	await using ui = await nativeShell(new Shell(), { features: ["styles"] });
+	const root = mk(3, "Root", "root prompt");
+	const rewound = mk(1, "Rewound", "rewound prompt", "/w/a", {
+		created: new Date(NOW - 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "rewind",
+	});
+	const retried = mk(2, "Retried", "retried prompt", "/w/a", {
+		created: new Date(NOW - 2 * 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "retry",
+	});
+	const picked = vi.fn();
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[rewound, retried, root]}
+					onSelect={picked}
+					onCancel={noop}
+					showOverlay={(view, options) => ui.shell.overlays.show(view, options)}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const popover = () => ui.surface().layer.find(node => node.p.role === "omp.overlay.sessions.graph");
+	const action = (label: string): void => {
+		const button = shown().actions!.find(candidate => candidate.label === label)!;
+		ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: button.id });
+	};
+	// The list keeps only the family's newest session.
+	expect(shown().layout).toBe("cards");
+	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+	action("Show graph");
+
+	// The graph opens over the still-folded list, holding every session of the family.
+	expect(popover()).toBeDefined();
+	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+	expect(ui.stylesheets().get("omp-session-graph")).toContain(".sg-fork");
+	// One row per session, root first; the root's first fork continues its lane, the second opens the next one.
+	const rows = ui
+		.children(ui.node("el", "graph-rows"))
+		.map(row => ui.children(ui.children(row)[0]!).map(part => String(part.p.class)));
+	expect(rows).toEqual([
+		["sg-fork l0 w1 c1", "sg-bot l0 c0", "sg-node l0 c0"],
+		["sg-bar l1 c1", "sg-top l0 c0", "sg-node l0 c0"],
+		["sg-top l1 c1", "sg-node l1 c1"],
+	]);
+
+	// A clicked graph row is what Resume takes; the picker keeps the keys, and ↑ moves the pick up the graph.
+	ui.click("el", `session-${retried.id}`);
+	ui.click("button", "resume");
+	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: retried.path }));
+	ui.type("\x1b[A\r");
+	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: root.path }));
+	// Double-clicking a row resumes it at once.
+	ui.click("el", `session-${rewound.id}`, "dblclick");
+	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: rewound.path }));
+
+	// Back closes the popover over the folded list.
+	ui.click("button", "back");
+	expect(popover()).toBeUndefined();
+	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+});
+
+test("the fork graph holds a family's pinned members too", async () => {
+	await using ui = await nativeShell(new Shell(), { features: ["styles"] });
+	const root = mk(3, "Root", "root prompt");
+	const rewound = mk(1, "Rewound", "rewound prompt", "/w/a", {
+		created: new Date(NOW - 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "rewind",
+	});
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[rewound, root]}
+					pinnedIds={new Set([root.id])}
+					onSelect={noop}
+					onCancel={noop}
+					showOverlay={(view, options) => ui.shell.overlays.show(view, options)}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const picker = ui.node("picker");
+	const button = (picker.p as TspPickerProps).actions!.find(candidate => candidate.label === "Show graph")!;
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: button.id });
+	// A regression drops the pinned root from the graph, leaving its fork alone.
+	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(2);
+});
+
+test("Tab keeps the highlighted search results in rank order, each naming its folder", async () => {
 	await using ui = await nativeShell();
 	const docs = mk(1, "Design notes", "an unrelated opening prompt");
 	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
@@ -148,14 +289,19 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		await Promise.resolve();
 		const projects = shown();
 		expect(projects.query).toBe("apple");
-		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
-			"/w/b",
-			elsewhere.path,
-			"/w/a",
-			themes.path,
-			docs.path,
+		expect(projects.order).toEqual([elsewhere.path, themes.path, docs.path]);
+		expect(projects.items?.find(row => row.id === elsewhere.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "b", s: "path" },
 		]);
-		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
+		expect(projects.items?.find(row => row.id === docs.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "a", s: "path" },
+			{ t: " · ", s: "dim" },
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
 		ui.type("\x1b[B");
 		ui.type("\r");
 		expect(picked).toHaveBeenCalledWith(docs);
@@ -169,6 +315,39 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+test("a windowed picker sends the rows around the selection and those Tern asks for", async () => {
+	await using ui = await nativeShell();
+	const many = Array.from({ length: 1000 }, (_, i) => mk(i + 1, `Session ${i}`, `prompt ${i}`));
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={many} windowed={() => true} onSelect={noop} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const paths = (from: number, to: number): string[] => many.slice(from, to).map(session => session.path);
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().order).toEqual(paths(0, 200));
+	ui.type("\x1b[F");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().order).toEqual(paths(800, 1000));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Scrolled away from the selection, Tern asks for the rows in sight; the selection stays.
+	ui.send({ ev: "range", sf: ui.sf, id: ui.node("picker").id, from: 500, to: 530 });
+	expect(shown().window).toEqual({ at: 415, size: 1000 });
+	expect(shown().order).toEqual(paths(415, 615));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Moving the selection brings the window back to it.
+	ui.type("\x1b[A");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().selected).toBe(many[998]!.path);
+	ui.type("\x1b[H");
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().selected).toBe(many[0]!.path);
 });
 
 pickerSuite({

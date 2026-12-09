@@ -2,10 +2,12 @@
  * Agent identity colours: every subagent keeps one name colour for the
  * session, picked by the order agents arrived in it.
  *
- * Arrival order is recorded with {@link noteAgentArrival} (the agent registry
- * reports each subagent with its creation time); slots are handed out lazily,
- * by creation time, the first time any colour is needed, so agents restored on
- * resume in any order keep their original slots. A slot is never released.
+ * Arrivals are reported with {@link noteAgentArrival} (an agent registry
+ * reports itself when it registers a subagent); slots are handed out lazily,
+ * by the creation time the registry's records hold, the first time any colour
+ * is needed, so agents restored on resume in any order keep their original
+ * slots, and an agent whose record is gone by then keeps nothing. A slot is
+ * never released.
  * Main draws in the theme accent.
  *
  * The palette is resolved once per theme: declared `subagent1`…`subagent6`
@@ -20,7 +22,7 @@
 import { hexToOklch, oklabDistance, oklchCusp, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { type AgentHubRegistry, MAIN_AGENT_ID } from "../../registry/agent-hub-types";
 import { accentAtHue, DARK_MAX_LIGHTNESS, isHueClear, majorThemeHues } from "../theme/accent-hue";
 
 /** Palette slots per theme; the seventh subagent reuses the first colour. */
@@ -174,22 +176,27 @@ function resolvePalette(theme: Theme): AgentPalette {
 
 /** Arrival slot per subagent id. */
 const slots = new Map<string, number>();
-/** Agents seen but not yet given a slot, with their creation time. */
-const pending = new Map<string, number>();
+/** Registries that registered a subagent since slots were last handed out; their records hold each creation time. */
+const pending = new Set<Pick<AgentHubRegistry, "list">>();
 
-/** `agentId` joined the session at `createdAt` (ms); slots follow creation time. */
-export function noteAgentArrival(agentId: string, createdAt: number): void {
-	if (agentId === MAIN_AGENT_ID || slots.has(agentId)) return;
-	pending.set(agentId, createdAt);
+/** `registry` registered a subagent; slots follow the creation time its records hold. */
+export function noteAgentArrival(registry: Pick<AgentHubRegistry, "list">): void {
+	pending.add(registry);
 }
 
-/** `agentId`'s arrival slot; an id never noted arrives now. */
+/** `agentId`'s arrival slot; an id no reporting registry records arrives now. */
 export function agentSlot(agentId: string): number {
 	let slot = slots.get(agentId);
 	if (slot !== undefined) return slot;
 	if (pending.size > 0) {
-		for (const [id] of [...pending].sort((a, b) => a[1] - b[1])) slots.set(id, slots.size);
+		const arrived = new Map<string, number>();
+		for (const registry of pending) {
+			for (const ref of registry.list()) {
+				if (ref.kind === "sub" && !slots.has(ref.id)) arrived.set(ref.id, ref.createdAt);
+			}
+		}
 		pending.clear();
+		for (const [id] of [...arrived].sort((a, b) => a[1] - b[1])) slots.set(id, slots.size);
 		slot = slots.get(agentId);
 		if (slot !== undefined) return slot;
 	}

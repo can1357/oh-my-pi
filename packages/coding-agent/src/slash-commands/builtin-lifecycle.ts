@@ -8,7 +8,14 @@ import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-resc
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
-import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
+import {
+	COMPACT_MODES,
+	findCompactMode,
+	formatShakeSummary,
+	type ParsedCompactArgs,
+	parseCompactArgs,
+	type ShakeMode,
+} from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove } from "../session/session-move-notice";
@@ -21,11 +28,11 @@ import {
 	runSessionWorktreeHook,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
+import { DEBUG_TOOLS } from "../debug/menu";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -91,7 +98,12 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	// A switch still applying (or rolling back) decides which conversation is live.
 	if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
 	if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-		restoreDetachedDraft(ctx.composer, command.text, runtime.input?.images, runtime.input?.imageLinks);
+		restoreDetachedDraft(
+			ctx.composer,
+			runtime.input?.richText ?? command.text,
+			runtime.input?.images,
+			runtime.input?.imageLinks,
+		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
 	}
@@ -99,7 +111,13 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	} else if (origin && ctx.session.isStreaming) {
-		ctx.yieldCompaction = { ...origin, text: command.text, instructions: parsed.instructions, mode: parsed.mode };
+		ctx.yieldCompaction = {
+			...origin,
+			text: command.text,
+			...runtime.input,
+			instructions: parsed.instructions,
+			mode: parsed.mode,
+		};
 		ctx.updatePendingMessagesDisplay();
 		ctx.showStatus("Queued compaction for when the agent yields");
 		ctx.runYieldCompaction();
@@ -149,7 +167,7 @@ function relocateHandler(
 	run: (ctx: InteractiveModeContext, arg: string | undefined) => Promise<unknown>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		runtime.ctx.composer.addToHistory(command.text);
+		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText);
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, command.args || undefined);
 	};
@@ -163,13 +181,17 @@ function parseShakeMode(args: string): ShakeMode | { error: string } {
 	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
 }
 
+/** The session's workspace directories, the working directory first and marked as such. */
+function workspaceDirectoryLines(runtime: SlashCommandRuntime): string[] {
+	return [
+		`${runtime.sessionManager.getCwd()} (working directory)`,
+		...runtime.sessionManager.getAdditionalDirectories(),
+	];
+}
+
 /** Format the session's workspace directories (cwd + additional) for display. */
 function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string): string {
-	const lines = [
-		"Workspace directories:",
-		`  ${runtime.sessionManager.getCwd()} (working directory)`,
-		...runtime.sessionManager.getAdditionalDirectories().map(d => `  ${d}`),
-	];
+	const lines = ["Workspace directories:", ...workspaceDirectoryLines(runtime).map(d => `  ${d}`)];
 	return note ? `${note}\n${lines.join("\n")}` : lines.join("\n");
 }
 
@@ -639,7 +661,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "debug",
 		icon: "bug",
 		description: "Open debug tools selector",
-		handleTui: thenClear(ctx => ctx.showDebugSelector()),
+		subcommands: DEBUG_TOOLS.map(tool => ({ name: tool.id, description: tool.detail })),
+		allowArgs: true,
+		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
+		handleTui: thenClear((ctx, command) => {
+			const tool = command.args.trim();
+			return tool ? ctx.runDebugTool(tool) : ctx.showDebugSelector();
+		}),
 	},
 	{
 		name: "memory",
@@ -697,6 +725,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "move",
+		aliases: ["cd"],
 		icon: "folderMove",
 		description: "Move the current session to a different directory",
 		acpDescription: "Move the current session to a different directory",
@@ -789,7 +818,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
-			await runtime.output(formatWorkspaceDirectories(runtime));
+			if (runtime.report) runtime.report("Workspace Directories", workspaceDirectoryLines(runtime).join("\n"));
+			else await runtime.output(formatWorkspaceDirectories(runtime));
 		},
 	},
 	{

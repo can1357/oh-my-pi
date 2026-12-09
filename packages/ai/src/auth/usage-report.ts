@@ -1,5 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { resolveUsedFraction } from "../usage";
+import type { Provider } from "../types";
+import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -7,6 +8,8 @@ import type {
 	UsageLogger,
 	UsageReport,
 } from "../usage";
+import type { UsageLimitBlock } from "./blocks";
+import type { StoredCredential } from "./pool";
 import type { OAuthAccountIdentity } from "./types";
 
 /** Read a string identity field from report metadata. */
@@ -172,6 +175,61 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 		limits: mergedLimits,
 		metadata: Object.keys(mergedMetadata).length > 0 ? mergedMetadata : undefined,
 	};
+}
+
+const RETRY_AFTER_NOTE = "From retry-after refusals: an account reads exhausted until the provider's stated reset.";
+
+/** True for a report {@link blockUsageReports} derived from retry-after blocks rather than a provider probe. */
+export function isBlockDerivedReport(report: UsageReport): boolean {
+	return report.limits.length > 0 && report.limits.every(limit => limit.window?.id === RETRY_AFTER_WINDOW_ID);
+}
+
+/**
+ * Usage reports for a provider without a usage endpoint, read off its live
+ * usage-limit blocks (the retry-after deadlines its refusals stated). Every
+ * stored account gets one row per blocked scope (account-wide or one model):
+ * exhausted until its block lifts, else 0%, so the pool reads "1 of 2 accounts
+ * spent". Empty while no account is blocked. Called by `UsageService.reports`.
+ */
+export function blockUsageReports(
+	provider: Provider,
+	accounts: readonly StoredCredential[],
+	blocks: readonly UsageLimitBlock[],
+	nowMs: number,
+): UsageReport[] {
+	if (blocks.length === 0) return [];
+	// "" keys the account-wide scope.
+	const models = new Set(blocks.map(block => block.modelId ?? ""));
+	return accounts.map(({ id, credential }) => {
+		const identity = credential.type === "oauth" ? credential : undefined;
+		const limits = [...models].map((modelId): UsageLimit => {
+			const resetsAt = blocks.find(
+				block => block.credentialId === id && (block.modelId ?? "") === modelId,
+			)?.blockedUntilMs;
+			return {
+				id: modelId ? `${RETRY_AFTER_WINDOW_ID}:${modelId}` : RETRY_AFTER_WINDOW_ID,
+				label: modelId || "Usage limit",
+				scope: {
+					provider,
+					...(identity?.accountId ? { accountId: identity.accountId } : {}),
+					...(modelId ? { modelId } : {}),
+				},
+				window: {
+					id: RETRY_AFTER_WINDOW_ID,
+					label: "Retry-after",
+					...(resetsAt === undefined ? {} : { resetsAt }),
+				},
+				amount: { usedFraction: resetsAt === undefined ? 0 : 1, unit: "unknown" },
+				status: resetsAt === undefined ? "ok" : "exhausted",
+			};
+		});
+		const metadata: Record<string, unknown> = { credentialId: id };
+		for (const key of ["email", "accountId", "projectId", "orgId"] as const) {
+			const value = identity?.[key];
+			if (value) metadata[key] = value;
+		}
+		return { provider, fetchedAt: nowMs, limits, notes: [RETRY_AFTER_NOTE], metadata };
+	});
 }
 
 /** Merge reports for the same account, logging a reduction when configured. */

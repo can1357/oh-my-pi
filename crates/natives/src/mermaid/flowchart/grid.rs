@@ -382,6 +382,7 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 			routing::determine_path(graph, edge);
 		}
 	}
+	routing::straighten_routes(graph);
 	if corridor > 0 {
 		let cross = |coord: &GridCoord| match direction {
 			LayoutDirection::LR => coord.y,

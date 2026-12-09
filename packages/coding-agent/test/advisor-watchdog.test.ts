@@ -13,7 +13,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("advisor watchdog prompt discovery", () => {
 	it("appends WATCHDOG.md and active child repo context to the advisor prompt", async () => {
-		await using tempDir = await TempDir.create("@pi-advisor-watchdog-");
+		await using tempDir = await TempDir.create("pi-advisor-watchdog-");
 		const cwd = tempDir.join("project-root");
 		fs.mkdirSync(cwd, { recursive: true });
 		fs.mkdirSync(path.join(cwd, "active-project", ".git"), { recursive: true });
@@ -21,7 +21,7 @@ describe("advisor watchdog prompt discovery", () => {
 
 		const watchdogContent = "Watchdog rule: Watch out for cheating on edits.";
 		fs.writeFileSync(path.join(cwd, "WATCHDOG.md"), watchdogContent, "utf8");
-		const settings = Settings.isolated({ "async.enabled": false, "advisor.enabled": true });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", "openai/gpt-4o-mini");
 
 		const authStorage = createInMemoryAuthStorage();
@@ -68,7 +68,7 @@ describe("advisor watchdog prompt discovery", () => {
 	});
 
 	it("discovers scoped watchdogs in user-to-leaf order", async () => {
-		await using root = await TempDir.create("@pi-advisor-watchdog-");
+		await using root = await TempDir.create("pi-advisor-watchdog-");
 		const agent = root.join("user-agent");
 		const cwd = root.join("project");
 		const child = path.join(cwd, "child");

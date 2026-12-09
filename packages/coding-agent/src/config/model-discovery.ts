@@ -6,6 +6,7 @@
  * discovery lives in pi-catalog's provider-models.
  */
 import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -42,6 +43,7 @@ import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
+import { resolveProviderEndpointType } from "./provider-endpoint-type";
 
 // Default cap on `max_tokens` for auto-discovered models that do not advertise
 // their own output limit (OpenAI-models-list, Ollama, llama.cpp, new-api/
@@ -69,6 +71,14 @@ export class DiscoveryHttpError extends Error {
 		super(`HTTP ${status} from ${url}`);
 		this.name = "DiscoveryHttpError";
 		this.status = status;
+	}
+}
+
+/** A local roster request did not reach an HTTP response. */
+export class DiscoveryEndpointUnavailableError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "DiscoveryEndpointUnavailableError";
 	}
 }
 
@@ -200,9 +210,11 @@ export interface DiscoveryProviderConfig {
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	discovery: ProviderDiscovery;
+	/** Explicit endpoint type; otherwise `discovery.type` may imply one. */
+	type?: string;
 	optional?: boolean;
 	/**
-	 * Extra roots probed in order when `baseUrl` yields no reachable server.
+	 * Extra roots probed in order when `baseUrl` yields no usable roster.
 	 * Only the implicit llama.cpp provider sets this, so both its legacy (8080)
 	 * and current (9931) default ports are discovered.
 	 */
@@ -246,11 +258,46 @@ async function fetchDiscoveryJson(
 	headers: Record<string, string>,
 	signal: AbortSignal,
 ): Promise<unknown> {
-	const response = await ctx.fetch(url, { headers, signal });
+	return readDiscoveryJson(await ctx.fetch(url, { headers, signal }), url);
+}
+
+async function readDiscoveryJson(response: Response, url: string): Promise<unknown> {
 	if (!response.ok) {
 		throw new DiscoveryHttpError(response.status, url);
 	}
 	return await response.json();
+}
+
+/** Only a transport failure before response headers can mean an absent local server. */
+async function fetchLocalDiscoveryJson(
+	ctx: DiscoveryContext,
+	url: string,
+	headers: Record<string, string>,
+	timeoutMs: number,
+): Promise<unknown> {
+	let answered = false;
+	try {
+		return await withTimeoutSignal(timeoutMs, async signal => {
+			const response = await ctx.fetch(url, { headers, signal });
+			answered = true;
+			return readDiscoveryJson(response, url);
+		});
+	} catch (error) {
+		if (!answered) {
+			const network = classifyNetworkCause(error);
+			if ((network && network.kind !== "tls") || (error instanceof DOMException && error.name === "TimeoutError")) {
+				throw new DiscoveryEndpointUnavailableError(error);
+			}
+		}
+		throw error;
+	}
+}
+
+function requireLocalRoster(payload: unknown, key: "data" | "models", url: string): unknown[] {
+	if (!isRecord(payload) || !Array.isArray(payload[key])) {
+		throw new Error(`Invalid model list from ${url}: expected a ${key} array`);
+	}
+	return payload[key];
 }
 
 type OllamaDiscoveredModelMetadata = {
@@ -460,10 +507,10 @@ function extractLlamaCppModelInputCapabilities(
 }
 
 function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
-	if (!isRecord(payload) || !Array.isArray(payload.data)) {
+	if (!Array.isArray(payload)) {
 		return [];
 	}
-	return payload.data.flatMap(item => {
+	return payload.flatMap(item => {
 		if (!isRecord(item) || typeof item.id !== "string" || !item.id) {
 			return [];
 		}
@@ -533,6 +580,12 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
+/** Build a discovered row under its provider's endpoint type, when the provider has one. */
+function buildProviderModel(providerConfig: DiscoveryProviderConfig, spec: ModelSpec<Api>): Model<Api> {
+	const providerType = resolveProviderEndpointType(providerConfig.provider, providerConfig);
+	return providerType ? buildDiscoveredModel(spec, providerType) : buildModel(spec);
+}
+
 export function discoverModelsByProviderType(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -574,16 +627,13 @@ async function discoverOpenRouterModels(
 	const models: Model<Api>[] = [];
 	for (const spec of specs) {
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildDiscoveredModel(
-				{
-					...spec,
-					api: providerConfig.api,
-					provider: providerConfig.provider,
-					baseUrl: providerConfig.baseUrl ?? OPENROUTER_BASE_URL,
-					headers: providerConfig.headers,
-				},
-				"openrouter",
-			),
+			buildProviderModel(providerConfig, {
+				...spec,
+				api: providerConfig.api,
+				provider: providerConfig.provider,
+				baseUrl: providerConfig.baseUrl ?? OPENROUTER_BASE_URL,
+				headers: providerConfig.headers,
+			}),
 		);
 		if (model) models.push(model);
 	}
@@ -680,16 +730,17 @@ export async function discoverOllamaModels(
 	const tagsUrl = `${endpoint}/api/tags`;
 	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const payload = await withTimeoutSignal(
+	const payload = await fetchLocalDiscoveryJson(
+		ctx,
+		tagsUrl,
+		headers,
 		discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
-		async signal =>
-			(await fetchDiscoveryJson(ctx, tagsUrl, headers, signal)) as {
-				models?: Array<{ name?: string; model?: string }>;
-			},
 	);
-	const entries = (payload.models ?? []).flatMap(item => {
-		const id = item.model || item.name;
-		return id ? [{ id, name: item.name || id }] : [];
+	const entries = requireLocalRoster(payload, "models", tagsUrl).flatMap(item => {
+		if (!isRecord(item)) return [];
+		const name = typeof item.name === "string" ? item.name : "";
+		const id = (typeof item.model === "string" && item.model) || name;
+		return id ? [{ id, name: name || id }] : [];
 	});
 	const metadataById = new Map(
 		await Promise.all(
@@ -704,7 +755,7 @@ export async function discoverOllamaModels(
 	);
 	return entries.map(entry => {
 		const metadata = metadataById.get(entry.id);
-		return buildModel({
+		return buildProviderModel(providerConfig, {
 			id: entry.id,
 			name: entry.name,
 			api: providerConfig.api,
@@ -764,19 +815,22 @@ export async function discoverLlamaCppModels(
 	try {
 		return await discoverLlamaCppModelsAt(providerConfig, providerConfig.baseUrl, ctx);
 	} catch (primaryError) {
-		// Any HTTP status means a server answered; fall back only when nothing
-		// does, so a failing preferred server (401, 500, …) is never masked.
-		if (primaryError instanceof DiscoveryHttpError) throw primaryError;
+		// Both default ports are candidates; a different app can own the first.
+		// If neither yields a roster, prefer a real failure to a connect error.
+		let failure = primaryError;
 		for (const fallbackBaseUrl of fallbacks) {
 			try {
 				return await discoverLlamaCppModelsAt(providerConfig, fallbackBaseUrl, ctx);
 			} catch (fallbackError) {
-				// A fallback server that answered owns the outcome: its auth
-				// rejection must surface as unauthenticated, not as the primary outage.
-				if (fallbackError instanceof DiscoveryHttpError) throw fallbackError;
+				if (
+					failure instanceof DiscoveryEndpointUnavailableError &&
+					!(fallbackError instanceof DiscoveryEndpointUnavailableError)
+				) {
+					failure = fallbackError;
+				}
 			}
 		}
-		throw primaryError;
+		throw failure;
 	}
 }
 
@@ -792,9 +846,7 @@ async function discoverLlamaCppModelsAt(
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
 	const attempt = async (h: Record<string, string>) => {
 		const [payload, metadata] = await Promise.all([
-			withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs), signal =>
-				fetchDiscoveryJson(ctx, modelsUrl, h, signal),
-			),
+			fetchLocalDiscoveryJson(ctx, modelsUrl, h, discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs)),
 			discoverLlamaCppServerMetadata(ctx, baseUrl, h, customTimeoutMs),
 		]);
 		return [payload, metadata] as const;
@@ -804,7 +856,11 @@ async function discoverLlamaCppModelsAt(
 		baseHeaders,
 		attempt,
 	);
-	const models = parseLlamaCppModelList(payload);
+	const rows = requireLocalRoster(payload, "data", modelsUrl);
+	const models = parseLlamaCppModelList(rows);
+	if (rows.length > 0 && models.length === 0) {
+		throw new Error(`Invalid model list from ${modelsUrl}: no model IDs`);
+	}
 	const discovered: Model<Api>[] = [];
 	for (const item of models) {
 		const { id, decision } = item;
@@ -859,7 +915,8 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 				if (!response.ok) {
 					return undefined;
 				}
-				return parseLlamaCppModelList(await response.json());
+				const payload: unknown = await response.json();
+				return isRecord(payload) ? parseLlamaCppModelList(payload.data) : [];
 			}),
 			discoverLlamaCppServerMetadata(ctx, nativeBaseUrl, headers, customTimeoutMs),
 		]);
@@ -1194,24 +1251,28 @@ export async function discoverOpenAIModelsList(
 	// the full connect timeout on platforms that do not refuse instantly
 	// (issue #12945). Non-loopback hosts and an explicit `timeoutMs` keep the
 	// generous budget via {@link discoveryProbeTimeoutMs}.
-	const timeoutMs =
-		providerConfig.discovery.type === "lm-studio"
-			? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
-			: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
+	const lmStudio = providerConfig.discovery.type === "lm-studio";
+	const timeoutMs = lmStudio
+		? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
+		: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
 	const attempt = async (h: Record<string, string>) => {
-		const nativeMetadataPromise =
-			providerConfig.discovery.type === "lm-studio"
-				? withTimeoutSignal(timeoutMs, signal =>
-						fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
-					)
-				: Promise.resolve(null);
+		const nativeMetadataPromise = lmStudio
+			? withTimeoutSignal(timeoutMs, signal =>
+					fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
+				).catch(() => null)
+			: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
-			withTimeoutSignal(timeoutMs, async signal => {
-				return (await fetchDiscoveryJson(ctx, modelsUrl, h, signal)) as {
+			(async () => {
+				const payload = lmStudio
+					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
+					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
+				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
+				return payload as {
 					data?: Array<{
 						id?: string;
 						max_model_len?: unknown;
 						context_length?: unknown;
+						context_window?: unknown;
 						max_output_tokens?: unknown;
 						max_completion_tokens?: unknown;
 						max_tokens?: unknown;
@@ -1233,7 +1294,7 @@ export async function discoverOpenAIModelsList(
 						service_tiers?: unknown;
 					}>;
 				};
-			}),
+			})(),
 			nativeMetadataPromise,
 		]);
 		return [payload, nativeMetadata] as const;
@@ -1261,7 +1322,12 @@ export async function discoverOpenAIModelsList(
 		// runtime state and provider-reported values still win; proxy-specific
 		// headers/baseUrl/cost stay local.
 		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
-		const referenceCompat = reference?.compat as OpenAICompat | undefined;
+		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+		// are host contracts, not model facts, so only a same-provider reference
+		// lends them, as with its thinking. Class-wide effort maps still resolve
+		// for this provider through its own compat rules.
+		const sameProviderCompat =
+			reference?.provider === providerConfig.provider ? (reference.compat as OpenAICompat | undefined) : undefined;
 		// codex-lb and similar registries nest the route's identity beside its
 		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
 		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
@@ -1276,8 +1342,16 @@ export async function discoverOpenAIModelsList(
 			toPositiveNumberOrUndefined(item.max_model_len) ??
 			toPositiveNumberOrUndefined(item.context_length) ??
 			toPositiveNumberOrUndefined(metadata?.context_window) ??
-			reportedLimitsContextWindow ??
+			// LM Studio's native metadata reports the window its loaded instance
+			// actually serves, which must beat the architectural `context_window`
+			// its `/v1/models` row advertises (#3754). Only LM Studio supplies
+			// `nativeMetadata`, so other providers are unaffected.
 			nativeMetadataForModel?.contextWindow ??
+			// OpenRouter-shaped rows use `context_length`; gateways such as
+			// OpenGateway publish the same total as a flat `context_window`,
+			// which would otherwise fall through to the 128K discovery default.
+			toTokenLimitOrUndefined(item.context_window) ??
+			reportedLimitsContextWindow ??
 			reference?.contextWindow ??
 			null;
 		// A row that advertises a dedicated task answers through that task's
@@ -1353,12 +1427,14 @@ export async function discoverOpenAIModelsList(
 			compat: {
 				supportsStore: false,
 				supportsDeveloperRole: false,
-				...(referenceCompat?.supportsReasoningEffort !== undefined
-					? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+				...(sameProviderCompat?.supportsReasoningEffort !== undefined
+					? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 					: {}),
-				...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-				...(referenceCompat?.omitReasoningEffort !== undefined
-					? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+				...(sameProviderCompat?.reasoningEffortMap
+					? { reasoningEffortMap: sameProviderCompat.reasoningEffortMap }
+					: {}),
+				...(sameProviderCompat?.omitReasoningEffort !== undefined
+					? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 					: {}),
 			},
 		} as ModelSpec<Api>;
@@ -1367,14 +1443,11 @@ export async function discoverOpenAIModelsList(
 		);
 		if (prepared) specs.push(prepared);
 	}
-	// `discovery.type: "litellm"` keeps LiteLLM provider policy under any alias.
-	const build =
-		providerConfig.discovery.type === "litellm"
-			? (spec: ModelSpec<Api>) => buildDiscoveredModel(spec, "litellm")
-			: (spec: ModelSpec<Api>) => buildModel(spec);
 	const built: Model<Api>[] = [];
 	for (const spec of specs) {
-		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () => build(spec));
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+			buildProviderModel(providerConfig, spec),
+		);
 		if (model) built.push(model);
 	}
 	return built;
@@ -1452,7 +1525,7 @@ export async function discoverLiteLLMModels(
 	const built: Model<Api>[] = [];
 	for (const spec of richModels) {
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildDiscoveredModel({ ...spec, headers: baseHeaders }, "litellm"),
+			buildProviderModel(providerConfig, { ...spec, headers: baseHeaders }),
 		);
 		if (model) built.push(model);
 	}
@@ -1491,6 +1564,7 @@ export async function discoverProxyModels(
 					name?: string;
 					supported_endpoint_types?: string[];
 					context_length?: number;
+					context_window?: unknown;
 					max_output_tokens?: unknown;
 					max_completion_tokens?: unknown;
 					max_tokens?: unknown;
@@ -1527,8 +1601,11 @@ export async function discoverProxyModels(
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
 		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+		// Effort support is a host contract, so only a same-provider reference lends it.
 		const referenceEffortSupport =
-			reference?.compat && "supportsReasoningEffort" in reference.compat
+			reference?.provider === providerConfig.provider &&
+			reference.compat &&
+			"supportsReasoningEffort" in reference.compat
 				? reference.compat.supportsReasoningEffort
 				: undefined;
 		// A proxy that dispatches with its own catalog advertises the ladder it
@@ -1552,6 +1629,7 @@ export async function discoverProxyModels(
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
 		const contextWindow =
 			toPositiveNumberOrUndefined(item.context_length) ??
+			toTokenLimitOrUndefined(item.context_window) ??
 			nestedLimitsContextWindow(limits) ??
 			reference?.contextWindow ??
 			DISCOVERY_DEFAULT_CONTEXT_WINDOW;
@@ -1591,7 +1669,7 @@ export async function discoverProxyModels(
 					},
 		} as ModelSpec<Api>;
 		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildModel(withAdvertisedEfforts(spec, advertised, isAnthropic)),
+			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
 		);
 		if (model) discovered.push(model);
 	}

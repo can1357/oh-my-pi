@@ -8,7 +8,7 @@ import {
 	takeExtensionLinks,
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
-import { visibleWidth } from "../../src/text/width";
+import { setJamoWidth, visibleWidth } from "../../src/text/width";
 import { createTheme, loadThemeJsonSync, loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
@@ -377,6 +377,64 @@ describe("code frame", () => {
 });
 
 describe("hyperlinks", () => {
+	it("keeps an OSC 8 target opaque to Markdown autolinks", () => {
+		const target = "file:///home/user@host.example/.omp/agent/skills/typescript/SKILL.md";
+		const rows = render(`see \x1b]8;;${target}\x07❯ typescript\x1b]8;;\x07 for example`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["see ❯ typescript for example"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("❯ typescript");
+	});
+
+	it("keeps delimiters inside an OSC 8 target from closing surrounding Markdown", () => {
+		const target = "file:///home/user/my_skills/a*b/c[1]/SKILL.md";
+		const rows = render(`*before \x1b]8;;${target}\x07chip\x1b]8;;\x07 after*`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["before chip after"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("chip");
+	});
+
+	it("keeps a strike open across a chip whose OSC 8 target holds `~~`", () => {
+		const target = "file:///home/proj~~old/SKILL.md";
+		const rows = render(`~~before \x1b]8;;${target}\x07chip\x1b]8;;\x07 after~~`, 80, { hyperlinks: true });
+		expect(plainRows(rows)).toEqual(["before chip after"]);
+		const linked = cellGrid(rows)[0]!
+			.filter(cell => cell.link === target)
+			.map(cell => cell.ch)
+			.join("");
+		expect(linked).toBe("chip");
+	});
+
+	it("keeps pre-painted SGR styling across escaped text and trims space after <br> before SGR", () => {
+		const styled = render(`one<br>\x1b[38;2;255;0;0m   a\\_b\x1b[39m two`, 80, { textStyle: "userMessageText" });
+		expect(plainRows(styled)).toEqual(["one", "a_b two"]);
+		const row = cellGrid(styled)[1]!;
+		const aCell = row[0]!;
+		const underscoreCell = row[1]!;
+		const twoCell = row[4]!;
+		expect(underscoreCell.fg).toBe(aCell.fg);
+		expect(aCell.fg).not.toBe(twoCell.fg);
+	});
+
+	it("re-opens a pre-painted foreground after a nested style", () => {
+		const rows = render(`\x1b[31mred **bold** red\x1b[39m`, 80, { textStyle: "userMessageText" });
+		const cells = cellGrid(rows)[0]!;
+		expect(cells.slice(9, 12).map(cell => cell.fg)).toEqual(["p1", "p1", "p1"]);
+		expect(cells[4]!.bold).toBe(true);
+	});
+
+	it("keeps a pre-painted foreground on inline math inside it", () => {
+		const rows = render(`\x1b[31mred $\\alpha$ red\x1b[39m`, 80, { textStyle: "userMessageText" });
+		const cells = cellGrid(rows)[0]!;
+		const alpha = cells.find(cell => cell.ch === "α")!;
+		expect(alpha.fg).toBe(cells[0]!.fg);
+	});
+
 	it("links every wrapped fragment of a URL in code only when hyperlinks are on", () => {
 		const url =
 			"https://example.com/very/long/path/segment-one/segment-two/segment-three/segment-four?query=value&another=value";
@@ -499,5 +557,38 @@ describe("extension links", () => {
 		expect(spans.flat().every(span => span.href === "demo:g")).toBe(true);
 		expect(spans[0]!.at(-1)!.endsRow).toBe(true);
 		expect(spans[1]![0]!.start).toBe(0);
+	});
+});
+
+describe("blockRows cache invalidation", () => {
+	it("invalidates cached block rows when widthEpoch changes via setJamoWidth", () => {
+		const source = "Paragraph with jamo \u3141\u3141 text.\n\nSecond paragraph.";
+		try {
+			setJamoWidth(1);
+			const w1 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w1[0]!)).toBe(40);
+			setJamoWidth(2);
+			const w2 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w2[0]!)).toBe(40);
+			expect(w1).not.toEqual(w2);
+		} finally {
+			setJamoWidth("platform");
+		}
+	});
+
+	it("links bare URLs in highlighted code when SGR splits : and //", () => {
+		const rows = renderMarkdown("```dockerfile\nFROM https://example.com/base:latest\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(rows.join("\n")).toContain("\x1b]8;;https://example.com/base:latest\x07");
+		expect(cellGrid(rows)[1]!.some(cell => cell.link === "https://example.com/base:latest")).toBe(true);
+		const tsUrlRows = renderMarkdown("```ts\nconst url = http://example.com/a/b;\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(tsUrlRows.join("\n")).toContain("\x1b]8;;http://example.com/a/b\x07");
 	});
 });

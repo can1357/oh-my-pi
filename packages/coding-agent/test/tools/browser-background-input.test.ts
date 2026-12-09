@@ -33,7 +33,9 @@ const site = Bun.serve({
 	fetch(request) {
 		const html =
 			new URL(request.url).pathname === "/target"
-				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>`
+				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>
+<input id="entry" value="old"><input id="blocked" onbeforeinput="event.preventDefault()">
+<input id="checkbox" type="checkbox" onclick="event.preventDefault()">`
 				: "<title>Human</title><h1>Keep me</h1>";
 		return new Response(html, { headers: { "Content-Type": "text/html" } });
 	},
@@ -82,9 +84,26 @@ async function driveAndRelease(kind: BrowserKind, target: Page): Promise<void> {
 		expect(
 			await runCode(
 				name,
-				"await tab.hover('#hover'); await tab.click('button'); return [await tab.text('#hover'), await tab.text('button')];",
+				`await tab.hover("#hover");
+await tab.click("button");
+await tab.fill("#entry", "new");
+await tab.type("#entry", "!");
+const refusal = op => op().then(() => "", error => error.message);
+return [
+  await tab.text("#hover"), await tab.text("button"), await tab.value("#entry"),
+  await refusal(() => tab.fill("#blocked", "lost")),
+  await refusal(() => tab.type("#blocked", "lost")),
+  await refusal(() => tab.check("#checkbox")),
+];`,
 			),
-		).toEqual(["hovered", "clicked"]);
+		).toEqual([
+			"hovered",
+			"clicked",
+			"new!",
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not become checked"),
+		]);
 		await releaseTab(name);
 		// The page must not stay focus-emulated once omp lets it go.
 		await waitHidden(target);

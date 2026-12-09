@@ -1,4 +1,5 @@
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -8,11 +9,14 @@ import {
 	getModelMatchPreferences,
 	type ResolveCliModelResult,
 	resolveCliModel,
+	splitCliModelSpeed,
 } from "../config/model-resolver";
+import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
 	deleteModelPreset,
+	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
 	isCleanModelPresetSwitch,
@@ -27,10 +31,11 @@ import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { usage } from "./helpers/parse";
+import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
@@ -62,6 +67,31 @@ function resolveSessionModelSelector(
 		settings,
 		preferences: getModelMatchPreferences(settings),
 	});
+}
+
+/** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
+type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
+
+/** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
+function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
+	return { ...resolveSessionModelSelector(base, session, settings), speed };
+}
+
+/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
+async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
+	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	if (!model) {
+		ctx.showError(`Unknown model: ${selector}`);
+		return;
+	}
+	const speedError = speed && modelSpeedError(model, speed);
+	if (speedError) {
+		ctx.showError(speedError);
+		return;
+	}
+	if (warning) ctx.showStatus(warning);
+	await ctx.switchSessionModel(model, thinkingLevel, speed);
 }
 
 type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
@@ -108,7 +138,19 @@ function draftModeHandler(
 	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, command.args || undefined, runtime.input));
+		runWithDetachedDraft(command, runtime, () => {
+			const input = runtime.input;
+			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
+			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
+		});
+}
+
+/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
+function speedTierEnabled(
+	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
+	ultra: boolean,
+): boolean {
+	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
 }
 
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
@@ -118,13 +160,17 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const ultra = name === "ultrafast";
+			return `${ultra ? "Ultrafast" : "Fast"}: ${speedTierEnabled(runtime.ctx.session, ultra) ? "on" : "off"}`;
+		},
 		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
 			const arg = args.toLowerCase();
 			const legacyUltra = name === "fast" && arg === "ultra";
 			const ultra = name === "ultrafast" || legacyUltra;
 			const label = ultra ? "Ultrafast" : "Fast";
 			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = ultra ? ultrafastEnabled : !ultrafastEnabled && session.isFastModeEnabled();
+			const enabled = speedTierEnabled(session, ultra);
 			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 			if (enable === undefined) return undefined;
 			const applied = ultra
@@ -137,22 +183,15 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 }
 
 /**
- * `/slow [on|off|status]` for the active model: the `flex` service tier on
+ * `/slow [on|off]` for the active model: the `flex` service tier on
  * OpenAI/Google, subscription low priority (`providers.anthropic.slowMode`
  * `auto`/`off`) on Anthropic. Bare invocation toggles.
  */
 function runSlowCommand(args: string, session: AgentSession): string | undefined {
-	const arg = args.trim().toLowerCase();
-	if (arg !== "" && arg !== "toggle" && arg !== "on" && arg !== "off" && arg !== "status") return undefined;
+	const enable = toggleTarget(args.toLowerCase(), session.isSlowModeEnabled());
+	if (enable === undefined) return undefined;
 	const anthropic = session.model?.provider === "anthropic";
-	if (arg === "status") {
-		const label = anthropic ? session.getAnthropicSlowModeLabel() : undefined;
-		if (!session.isSlowModeEnabled()) return label ? `Slow mode is off (${label}).` : "Slow mode is off.";
-		if (!anthropic) return "Slow mode is on (flex tier).";
-		return label ? `Slow mode is on (${label}).` : "Slow mode is on (low priority at the Claude session limit).";
-	}
-	const enabled = arg === "on" || (arg !== "off" && !session.isSlowModeEnabled());
-	if (!session.setSlowMode(enabled)) {
+	if (!session.setSlowMode(enable)) {
 		return "The current model has no slow mode: /slow uses the flex tier on OpenAI/Google models and low priority on Anthropic subscriptions.";
 	}
 	if (!session.isSlowModeEnabled()) {
@@ -191,6 +230,28 @@ function shortDetail(value: string, limit = 48): string {
 	const singleLine = value.replace(/\s+/g, " ").trim();
 	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, limit - 1)}…`;
 }
+
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const SAMPLING_PARAMETERS = [
+	{
+		name: "temperature",
+		key: "temperature",
+		description: "a finite non-negative number",
+		accepts: value => Number.isFinite(value) && value >= 0,
+	},
+	{ name: "top_p", key: "topP", description: "a number from 0 to 1", accepts: value => value >= 0 && value <= 1 },
+	{
+		name: "top_k",
+		key: "topK",
+		description: "a non-negative integer",
+		accepts: value => Number.isSafeInteger(value) && value >= 0,
+	},
+] satisfies ReadonlyArray<{
+	name: string;
+	key: SamplingParameter;
+	description: string;
+	accepts: (value: number) => boolean;
+}>;
 
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
@@ -308,7 +369,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "loop",
 		icon: "loop",
 		get description() {
-			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop; /loop again to disable.`;
+			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		allowArgs: true,
@@ -350,6 +411,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "model",
 		description: "Switch model for this session",
 		acpDescription: "Show current model selection",
+		inlineHint: "[model]",
+		allowArgs: true,
+		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
 			if (!command.args) {
@@ -357,32 +421,40 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
-			const match = resolved.model;
+			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
 					runtime,
 				);
 			}
+			const speedError = speed && modelSpeedError(match, speed);
+			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
 				await runtime.session.setModel(match);
-				if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
+				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
+				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
 			});
 		},
-		handleTui: thenClear(ctx => ctx.showModelSelector()),
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const selector = command.args.trim();
+			if (selector) await switchModelTui(selector, runtime.ctx);
+			else runtime.ctx.showModelSelector();
+		},
 	},
 	{
 		name: "switch",
 		icon: "swap",
 		get description() {
-			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level`;
+			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
 		},
 		acpDescription: "Switch model for this session only",
 		acpInputHint: "[model]",
 		inlineHint: "[model]",
 		allowArgs: true,
+		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
 			const selector = command.args.trim();
@@ -390,28 +462,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
+			const speedError = speed && modelSpeedError(model, speed);
+			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
 				await runtime.session.setModelTemporary(model, thinkingLevel);
+				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});
 		},
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
-			const { ctx } = runtime;
 			const selector = command.args.trim();
-			if (!selector) {
-				ctx.showModelSelector({ temporaryOnly: true });
-				return;
-			}
-			const resolved = resolveSessionModelSelector(selector, ctx.session, ctx.settings);
-			if (!resolved.model) {
-				ctx.showError(`Unknown model: ${selector}`);
-				return;
-			}
-			if (resolved.warning) ctx.showStatus(resolved.warning);
-			await ctx.switchSessionModel(resolved.model, resolved.thinkingLevel);
+			if (selector) await switchModelTui(selector, runtime.ctx);
+			else runtime.ctx.showModelSelector({ temporaryOnly: true });
 		},
 	},
 	speedToggle("fast", "Toggle fast service (priority tier)"),
@@ -421,17 +486,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "fast",
 		description:
 			"Toggle slow mode: flex tier on OpenAI/Google; on Anthropic, continue at low priority after the Claude session limit",
-		acpDescription: "Toggle slow mode",
-		acpInputHint: "[on|off|status]",
-		subcommands: subcommands({
-			on: "Flex tier, or Anthropic low priority at the session limit (auto)",
-			off: "Standard service; stop Anthropic low priority",
-			status: "Show slow mode status",
-		}),
 		allowArgs: true,
-		getTuiAutocompleteDescription: runtime =>
-			runtime.ctx.session.isSlowModeEnabled() ? "Slow mode: on" : "Slow mode: off",
-		...replyHandlers("Usage: /slow [on|off|status]", runSlowCommand),
+		...replyHandlers("Usage: /slow [on|off]\nCheck status with /session info.", runSlowCommand),
 	},
 	{
 		name: "skillful",
@@ -636,7 +692,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					ctx.showStatus(NO_PRESETS_MESSAGE);
 					return;
 				}
-				const picked = await ctx.showHookSelector("Switch to model preset", names);
+				const active = findActiveModelPreset(ctx.settings);
+				// Opens on the preset in use; typing filters, as in the other pickers.
+				const picked = await ctx.showHookSelector(
+					"Switch to model preset",
+					names,
+					{
+						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+						searchable: true,
+					},
+					{ kind: "user" },
+				);
 				if (picked === undefined) return;
 				args = `switch ${picked}`;
 			}
@@ -647,6 +713,44 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (outcome.failed || outcome.usage) ctx.showWarning(outcome.message);
 			else ctx.showStatus(outcome.message);
+		},
+	},
+	{
+		name: "sampling",
+		icon: "gauge",
+		description: "Show or set sampling overrides for this session (provider support varies)",
+		inlineHint: "[parameter] [value|default]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: SAMPLING_PARAMETERS.map(({ name, description }) => ({
+			name,
+			description,
+			usage: "[value|default]",
+		})),
+		handle: async (command, runtime) => {
+			const { verb, rest } = parseSubcommand(command.args);
+			const { session } = runtime;
+			if (!verb) {
+				await runtime.output(
+					SAMPLING_PARAMETERS.map(({ name, key }) => formatSamplingParameter(name, session.agent[key])).join(", "),
+				);
+				return;
+			}
+			const parameter = SAMPLING_PARAMETERS.find(({ name }) => name === verb);
+			if (!parameter) return usage("Usage: /sampling [temperature|top_p|top_k] [value|default]", runtime);
+
+			if (rest) {
+				if (rest.toLowerCase() === "default") {
+					await session.setSamplingOverride(parameter.key, undefined);
+				} else {
+					const value = Number(rest);
+					if (!DECIMAL.test(rest) || !parameter.accepts(value)) {
+						return usage(`${parameter.name} expects ${parameter.description}, or default.`, runtime);
+					}
+					await session.setSamplingOverride(parameter.key, value);
+				}
+			}
+			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
 		},
 	},
 	{
@@ -703,6 +807,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 ];
+
+function formatSamplingParameter(name: string, value: number | undefined): string {
+	return `${name}: ${value ?? "provider default"}`;
+}
 
 const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
 

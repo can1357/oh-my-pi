@@ -748,7 +748,7 @@ export class ImageUrlService {
 				if (this.#providerFiles && this.#providerFilePosition === 0) return null;
 				const backend = await this.#ensureBackend();
 				if (!backend?.supportsLazy) return null;
-				const total = snapcompact.frames(text, { shape });
+				const total = await snapcompact.frames(text, { shape });
 				const count = maxFrames === undefined ? total : Math.min(total, maxFrames);
 				if (count <= 0) return null;
 				const textHash = Bun.hash(text).toString(16);

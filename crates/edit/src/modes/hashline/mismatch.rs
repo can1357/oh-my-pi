@@ -1,8 +1,10 @@
 //! Snapshot-tag mismatch diagnostics.
 
+use std::collections::BTreeSet;
+
 use super::{
 	format::HL_FILE_HASH_EXAMPLES,
-	messages::{format_anchored_context, json_quote},
+	messages::{anchored_context_lines, format_context_rows, json_quote},
 };
 use crate::{
 	error::{EditError, Rejection},
@@ -16,7 +18,21 @@ pub struct MismatchDetails {
 	pub actual_file_hash:   String,
 	pub file_lines:         Vec<String>,
 	pub anchor_lines:       Vec<u32>,
+	/// `(authored, current)` numbers of anchors an intervening change moved
+	/// untouched; `anchor_lines` already holds the current numbers.
+	pub moved_anchors:      Vec<(u32, u32)>,
+	/// `(authored, nearest current row)` for anchors an intervening change
+	/// rewrote. Their rows are shown for context but not marked: the nearest
+	/// row holds the rewrite, not the anchored line.
+	pub changed_anchors:    Vec<(u32, u32)>,
+	/// `(authored, bracketing current row)` for anchors an intervening change
+	/// removed. The row is an untouched neighbour, shown but not marked.
+	pub removed_anchors:    Vec<(u32, u32)>,
 	pub hash_recognized:    bool,
+	/// Whether `anchor_lines` were mapped from the tagged version's text to the
+	/// current file. False when the store holds no text for the tag (never
+	/// issued, or evicted), so the rows sit at the numbers the edit wrote.
+	pub anchors_relocated:  bool,
 	/// Absolute paths this session has already issued `expected_file_hash` for.
 	/// Non-empty when `hash_recognized` is false and the tag belongs to a
 	/// different file in the same session — e.g. a worktree lane that pasted a
@@ -84,17 +100,52 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 		.path
 		.as_ref()
 		.map_or_default(|path| format!(" for {path}"));
-	let context = format_anchored_context(&details.anchor_lines, &details.file_lines);
+	let display_lines = mismatch_context_lines(
+		&details.anchor_lines,
+		details
+			.changed_anchors
+			.iter()
+			.chain(&details.removed_anchors),
+		details.file_lines.len(),
+	);
+	let context = format_context_rows(&display_lines, &details.anchor_lines, &details.file_lines);
+	// A tag this session also issued for another file (often the same rows in
+	// a sibling checkout) must not be resent here: that is the wrong-tree
+	// write the unknown-tag reply's origin lines guard against.
+	let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
 	let mut lines = if details.hash_recognized {
-		vec![
+		let mut lines = vec![
 			format!("Edit rejected{path}: file changed between read and edit."),
-			format!(
-				"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in this \
-				 session modified this file, copy the [path#newhash] header from that edit's \
-				 response; otherwise re-read the file with `read` to refresh the tag before retrying.",
-				details.expected_file_hash, details.actual_file_hash
-			),
-		]
+			if details.anchors_relocated {
+				format!(
+					"Section is bound to #{}, but the current file hashes to #{}. If a prior edit in \
+					 this session modified this file, copy the [path#newhash] header from that edit's \
+					 response; otherwise re-read the file with `read` to refresh the tag before \
+					 retrying.",
+					details.expected_file_hash, details.actual_file_hash
+				)
+			} else {
+				// Unrelocated rows may not be the ones the edit meant, so the
+				// advice is the unknown-tag reply's: check them before resending.
+				current_tag_advice(&details.actual_file_hash, offer_resend)
+			},
+		];
+		if !details.moved_anchors.is_empty() {
+			lines.push(format!(
+				"Lines moved since #{}: {}. The rows below use the current numbers; anchors at the \
+				 old numbers now name other lines.",
+				details.expected_file_hash,
+				format_moves(&details.moved_anchors)
+			));
+		}
+		for (label, anchors) in
+			[("Changed", &details.changed_anchors), ("Removed", &details.removed_anchors)]
+		{
+			if !anchors.is_empty() {
+				lines.push(format_estimates(label, &details.expected_file_hash, anchors));
+			}
+		}
+		lines
 	} else {
 		let mut lines = vec![if details.expected_file_hash.is_empty() {
 			format!(
@@ -118,10 +169,6 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 				details.expected_file_hash
 			));
 		}
-		// A tag issued for another file (often the same rows in a sibling
-		// checkout) must not be resent here: that is the wrong-tree write the
-		// origin lines above guard against.
-		let offer_resend = !context.is_empty() && details.tag_origin_paths.is_empty();
 		lines.push(current_tag_advice(&details.actual_file_hash, offer_resend));
 		lines
 	};
@@ -130,6 +177,74 @@ pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 		lines.extend(context);
 	}
 	lines.join("\n")
+}
+
+/// Rows a stale-tag reply prints: [`MISMATCH_CONTEXT`] around each current
+/// anchor and around each `(authored, nearest row)` estimate of a changed or
+/// removed anchor.
+///
+/// [`MISMATCH_CONTEXT`]: super::messages::MISMATCH_CONTEXT
+pub fn mismatch_context_lines<'a>(
+	anchor_lines: &[u32],
+	estimates: impl IntoIterator<Item = &'a (u32, u32)>,
+	line_count: usize,
+) -> BTreeSet<u32> {
+	let mut centers = anchor_lines.to_vec();
+	centers.extend(estimates.into_iter().map(|&(_, near)| near));
+	anchored_context_lines(&centers, line_count)
+}
+
+/// `Changed since #T: line 20 (nearest current row 25). …` for one kind of
+/// `(authored, nearest row)` estimate.
+fn format_estimates(label: &str, expected_file_hash: &str, anchors: &[(u32, u32)]) -> String {
+	let mut authored: Vec<u32> = anchors.iter().map(|&(old, _)| old).collect();
+	authored.sort_unstable();
+	authored.dedup();
+	let mut nearest: Vec<u32> = anchors.iter().map(|&(_, near)| near).collect();
+	nearest.sort_unstable();
+	nearest.dedup();
+	format!(
+		"{label} since #{expected_file_hash}: line {} (nearest current {} {}). Check what now \
+		 stands there before anchoring an edit on it.",
+		format_line_runs(&authored),
+		if nearest.len() == 1 { "row" } else { "rows" },
+		format_line_runs(&nearest)
+	)
+}
+
+/// `3, 7-9`: ascending, deduplicated line numbers grouped into runs.
+fn format_line_runs(lines: &[u32]) -> String {
+	lines
+		.chunk_by(|&a, &b| b == a + 1)
+		.map(|run| {
+			let (first, last) = (run[0], run[run.len() - 1]);
+			if first == last {
+				first.to_string()
+			} else {
+				format!("{first}-{last}")
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+/// `11→17, 20-22→26-28`: moves grouped into runs that shift together.
+fn format_moves(moves: &[(u32, u32)]) -> String {
+	let mut sorted = moves.to_vec();
+	sorted.sort_unstable();
+	sorted
+		.chunk_by(|&(old_a, new_a), &(old_b, new_b)| old_b == old_a + 1 && new_b == new_a + 1)
+		.map(|run| {
+			let (first_old, first_new) = run[0];
+			let (last_old, last_new) = run[run.len() - 1];
+			if run.len() == 1 {
+				format!("{first_old}→{first_new}")
+			} else {
+				format!("{first_old}-{last_old}→{first_new}-{last_new}")
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(", ")
 }
 
 /// What to do with an unknown tag. It may be real (a restart or store

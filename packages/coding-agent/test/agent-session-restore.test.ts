@@ -284,7 +284,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 		manager.evictCompletedJobs();
 		const nextId = manager.register("bash", "next command", async () => "done");
-		expect(nextId).toBe("bg_2");
+		expect(nextId).toBe("next-command");
 		await manager.getJob(nextId)?.promise;
 	});
 

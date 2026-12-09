@@ -136,15 +136,6 @@ function Test-GitInstalled {
     }
 }
 
-function Test-GitLfsInstalled {
-    try {
-        $null = Get-Command git-lfs -ErrorAction Stop
-        return $true
-    } catch {
-        return $false
-    }
-}
-
 function Find-BashShell {
     # Check Git Bash first (most common on Windows)
     $gitBash = "C:\Program Files\Git\bin\bash.exe"
@@ -256,16 +247,6 @@ function Install-ViaBun {
                     if ($LASTEXITCODE -ne 0) {
                         throw "Failed to checkout $Ref"
                     }
-                } finally {
-                    Pop-Location
-                }
-            }
-
-            # Pull LFS files
-            if (Test-GitLfsInstalled) {
-                Push-Location $tmpRoot
-                try {
-                    Invoke-Native { git lfs pull 2>&1 | Out-Null }
                 } finally {
                     Pop-Location
                 }

@@ -3,14 +3,15 @@ import * as path from "node:path";
 import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { expectConfigExit, runConfig, runConfigJson, useTempAgentDir } from "./helpers/ucodingagen22";
 
-const agentDir = useTempAgentDir("@omp-config-cli-");
+const agentDir = useTempAgentDir("omp-config-cli-");
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
 async function runCliProcess(args: string[], env: Record<string, string>) {
 	const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), ...env },
+		// A lone delimiter names no overlay yet stays set, so `.env` files cannot fill it at startup.
+		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), PI_CONFIG_FILES: path.delimiter, ...env },
 	});
 	const [exitCode, output, error] = await Promise.all([
 		proc.exited,
@@ -103,7 +104,7 @@ describe("config list --scope", () => {
 		runConfigJson<Record<string, Record<string, unknown>>>({ action: "list", flags: { scope } });
 
 	beforeEach(() => {
-		projectDir = TempDir.createSync("@omp-config-cli-project-");
+		projectDir = TempDir.createSync("omp-config-cli-project-");
 		setProjectDir(projectDir.path());
 	});
 

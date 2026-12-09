@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use crate::file::POLL_SLICE;
 use crate::{
-	changes::{ChangeGuard, ChangeSink, Changes, FileAccess},
+	changes::{ChangeCollector, ChangeGuard, ChangeSink, Changes, FileAccess},
 	dir::{EntryBinding, ReadDir},
 	error::{
 		already_exists, invalid_argument, no_provider, not_a_directory, not_permitted,
@@ -786,6 +786,17 @@ fn create_options() -> OpenOptions {
 }
 
 impl Fs {
+	/// Whether a change sink is installed on this facade.
+	pub fn has_change_sink(&self) -> bool {
+		self.scope.changes.has_sink()
+	}
+
+	/// A [`ChangeCollector`] reporting to this facade's sink, for tracers that
+	/// observe writes outside the facade; `None` without a sink.
+	pub fn change_collector(&self) -> Option<ChangeCollector> {
+		self.scope.changes.collector()
+	}
+
 	/// The host filesystem.
 	pub fn native() -> Self {
 		Self::default()

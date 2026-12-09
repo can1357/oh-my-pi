@@ -203,11 +203,6 @@ install_bun() {
     require_bun_version
 }
 
-# Check if git-lfs is available
-has_git_lfs() {
-    command -v git-lfs >/dev/null 2>&1
-}
-
 # Install via bun
 install_via_bun() {
     echo "Installing via bun..."
@@ -225,11 +220,6 @@ install_via_bun() {
         else
             git clone "https://github.com/${REPO}.git" "$TMP_DIR"
             (cd "$TMP_DIR" && git checkout "$REF")
-        fi
-
-        # Pull LFS files
-        if has_git_lfs; then
-            (cd "$TMP_DIR" && git lfs pull)
         fi
 
         if [ ! -d "$TMP_DIR/packages/coding-agent" ]; then

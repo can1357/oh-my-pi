@@ -297,7 +297,6 @@ function perCallModelGrantPatterns(grants: PerCallModelGrants): string[] {
 
 /** Whether the configuration grants this model; the caller has already checked chat availability. */
 function computeGranted(
-	model: Model<Api>,
 	target: string,
 	grants: PerCallModelGrants,
 	chat: Model<Api>[],
@@ -352,7 +351,7 @@ export function assertPerCallModelApproved(
 		) {
 			throw new PerCallModelUnavailableError(`Per-call model ${target} is not an available chat model.`);
 		}
-		granted = computeGranted(model, target, grants, chat, cache.catalog);
+		granted = computeGranted(target, grants, chat, cache.catalog);
 		cache.decisions.set(target, granted);
 	}
 	if (granted) return;

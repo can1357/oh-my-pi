@@ -1,4 +1,4 @@
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import type { SlashCommandRuntime } from "../types";
 import { renderAsciiBar } from "../../modes/view-model/chrome/format";
 
@@ -7,9 +7,10 @@ import { renderAsciiBar } from "../../modes/view-model/chrome/format";
  * (categories + auto-compact buffer + free slack) and falls back to the
  * minimal "window/used" lines when the breakdown helper throws.
  */
-export function buildContextReportText(runtime: SlashCommandRuntime): string {
+export async function buildContextReportText(runtime: SlashCommandRuntime): Promise<string> {
 	try {
-		const breakdown = computeSessionContextBreakdown(runtime.session, { snapcompactSavings: true });
+		const session = runtime.session;
+		const breakdown = await computeSessionContextBreakdownWithSavings(session);
 		if (breakdown.contextWindow <= 0) {
 			return "Context usage is unavailable: no model is selected for this session.";
 		}

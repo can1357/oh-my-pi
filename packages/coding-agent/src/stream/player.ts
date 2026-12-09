@@ -7,6 +7,7 @@
  * stays inspectable after playback ends.
  */
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import type { StreamRow } from "@oh-my-pi/pi-wire";
 import { applyScreenFrame, type StreamScreen, type StreamScreenFrame } from "./protocol";
 import type { Recording } from "./recording";
@@ -14,6 +15,12 @@ import type { Recording } from "./recording";
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 const OSC8_CLOSE = "\x1b]8;;\x1b\\";
+const IGNORABLE_TTY_ERRORS = new Set(["EPIPE", "EIO", "EBADF", "ENXIO", "ENOTTY"]);
+
+function isIgnorableTtyError(error: unknown): boolean {
+	if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "string") return false;
+	return IGNORABLE_TTY_ERRORS.has(error.code);
+}
 
 export interface PlayOptions {
 	/** Playback rate multiplier; 2 plays twice as fast. */
@@ -36,6 +43,56 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 	};
 	out.write(painter.begin());
 	out.on("resize", onResize);
+	let cleaned = false;
+	let unregisterCleanup: (() => void) | undefined;
+	const cleanup = (fromPostmortem = false, reason?: postmortem.Reason): void | Promise<void> => {
+		if (cleaned) return;
+		cleaned = true;
+		unregisterCleanup?.();
+		unregisterCleanup = undefined;
+		out.off("resize", onResize);
+		control.dispose();
+		const bytes = fromPostmortem ? `${SYNC_END}${painter.end()}` : painter.end();
+		if (!fromPostmortem || reason === postmortem.Reason.EXIT) {
+			const onIgnorableError = (error: Error): void => {
+				if (!isIgnorableTtyError(error)) throw error;
+			};
+			if (reason !== postmortem.Reason.EXIT) out.once("error", onIgnorableError);
+			try {
+				out.write(bytes);
+			} catch (error) {
+				if (!isIgnorableTtyError(error)) throw error;
+			} finally {
+				if (reason !== postmortem.Reason.EXIT) {
+					setTimeout(() => out.off("error", onIgnorableError), 0).unref?.();
+				}
+			}
+			return;
+		}
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		let settled = false;
+		const finish = (err?: Error | null): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			// Writable invokes the write callback before emitting 'error' on nextTick.
+			setTimeout(() => out.off("error", onError), 0).unref?.();
+			if (err && !isIgnorableTtyError(err)) reject(err);
+			else resolve();
+		};
+		const onError = (err: Error): void => finish(err);
+		const timer = setTimeout(() => finish(), 500);
+		out.once("error", onError);
+		try {
+			out.write(bytes, finish);
+		} catch (error) {
+			finish(error instanceof Error ? error : new Error(String(error)));
+		}
+		return promise;
+	};
+	const unregister = postmortem.register("playback-control", reason => cleanup(true, reason));
+	if (cleaned) unregister();
+	else unregisterCleanup = unregister;
 	try {
 		const idleLimit = options.idleLimitMs ?? Number.POSITIVE_INFINITY;
 		const { events } = recording;
@@ -49,9 +106,7 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 			out.write(painter.flush());
 		}
 	} finally {
-		out.off("resize", onResize);
-		control.dispose();
-		out.write(painter.end());
+		cleanup(false);
 	}
 }
 
@@ -158,6 +213,7 @@ class PlaybackControl {
 	#quit = false;
 	#wake = Promise.withResolvers<void>();
 	readonly #raw: boolean;
+	#disposed = false;
 
 	constructor() {
 		const stdin = process.stdin;
@@ -198,9 +254,18 @@ class PlaybackControl {
 	}
 
 	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		this.#quit = true;
+		this.#wake.resolve();
 		const stdin = process.stdin;
 		stdin.off("data", this.#onData);
-		if (this.#raw) stdin.setRawMode(false);
-		stdin.pause();
+		try {
+			if (this.#raw) stdin.setRawMode(false);
+		} catch (error) {
+			if (!isIgnorableTtyError(error)) throw error;
+		} finally {
+			stdin.pause();
+		}
 	}
 }

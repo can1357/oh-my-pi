@@ -137,13 +137,6 @@ export function validateCommitMessage(
 	return finishReport(report);
 }
 
-/** Return advisory type/file-stat consistency diagnostics. */
-export function checkTypeScopeConsistency(message: ConventionalCommit, stat: string): ValidationReport {
-	const report = emptyReport();
-	typeScopeConsistency(message.type, stat, message.body, report);
-	return finishReport(report);
-}
-
 function emptyReport(): ValidationReport {
 	return { errors: [], warnings: [], ok: true };
 }

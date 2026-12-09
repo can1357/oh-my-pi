@@ -2,16 +2,20 @@ import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
+import type { InteractiveModeContext } from "../modes/types";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
 	buildArgumentCompletions,
+	buildCompactArgumentCompletions,
+	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
-	buildModelSelectorCompletions,
+	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
@@ -69,6 +73,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
 			return command.description;
@@ -87,14 +92,17 @@ function materializeTuiBuiltinSlashCommand(
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
 	const { subcommands, inlineHint } = cmd;
-	// `/mcp` and `/effort` narrow their declarative lists to live session
-	// state so the dropdown never offers a value the handler would reject.
+	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
+	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {
 		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands && runtime && cmd.name === "effort") {
 		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
 		materialized.getInlineHint = buildEffortInlineHint(runtime);
+	} else if (subcommands && runtime && cmd.name === "compact") {
+		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
@@ -105,8 +113,8 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.name === "switch"
-						? buildModelSelectorCompletions(runtime)
+					: runtime && cmd.modelArgument
+						? buildModelRoleCompletions(runtime)
 						: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
@@ -156,7 +164,12 @@ export async function executeBuiltinSlashCommand(
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(
+				runtime.ctx.composer,
+				runtime.input?.richText ?? parsed.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
 		} else {
 			clearSubmittedText(runtime);
 		}
@@ -167,26 +180,90 @@ export async function executeBuiltinSlashCommand(
 		// No TUI-specific override: adapt the text-mode `handle`, routing output
 		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;
-		const adapted: SlashCommandRuntime = {
-			session: ctx.session,
-			sessionManager: ctx.sessionManager,
-			settings: ctx.settings,
-			cwd: ctx.sessionManager.getCwd(),
-			output: (text: string) => {
-				ctx.showStatus(text);
-			},
-			report: (title: string, text: string) => {
-				ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
-			},
-			refreshCommands: () => ctx.refreshSlashCommandState(),
-			reloadPlugins: () => reloadTuiPluginState(ctx),
-			notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
-		};
-		const result = await command.handle(parsed, adapted);
+		const result = await command.handle(
+			parsed,
+			buildTuiSlashCommandRuntime(
+				ctx,
+				{
+					session: ctx.session,
+					sessionManager: ctx.sessionManager,
+					settings: ctx.settings,
+					cwd: ctx.sessionManager.getCwd(),
+				},
+				command,
+			),
+		);
 		clearSubmittedText(runtime);
 		return promptOrConsumed(result);
 	}
 	return false;
+}
+
+/**
+ * Execute a builtin slash command from a focused subagent view through its
+ * text-mode `handle`, bound to the viewed session. Reports such as `/tools`,
+ * `/dump` and `/context` then answer for the focused subagent instead of the
+ * main session.
+ *
+ * Returns `false` when the input is not a text-mode builtin, the command
+ * rejects the given arguments, or the view session is not a local session (a
+ * worker-thread subagent cannot run commands in this process).
+ */
+export async function executeViewedBuiltinSlashCommand(
+	text: string,
+	runtime: BuiltinSlashCommandRuntime,
+): Promise<string | boolean> {
+	const parsed = parseSlashCommand(text);
+	if (!parsed) return false;
+	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
+	if (!command?.handle) return false;
+	if (parsed.args.length > 0 && !command.allowArgs) return false;
+	const viewed = runtime.ctx.viewSession;
+	if (!isLocalAgentSession(viewed)) return false;
+	const ctx = runtime.ctx;
+	const result = await command.handle(
+		parsed,
+		buildTuiSlashCommandRuntime(
+			ctx,
+			{
+				session: viewed,
+				sessionManager: viewed.sessionManager,
+				settings: viewed.settings,
+				cwd: viewed.sessionManager.getCwd(),
+			},
+			command,
+			true,
+		),
+	);
+	return promptOrConsumed(result);
+}
+
+/**
+ * Adapt a builtin's text-mode `handle` to the interactive TUI: output goes to a
+ * status line (a titled report panel for multi-line text when `multilineReport`
+ * is set, or via `runtime.report`) and the runtime resolves the session facts
+ * from `facts`. `command` titles the report panel.
+ */
+function buildTuiSlashCommandRuntime(
+	ctx: InteractiveModeContext,
+	facts: Pick<SlashCommandRuntime, "session" | "sessionManager" | "settings" | "cwd">,
+	command: SlashCommandSpec,
+	multilineReport = false,
+): SlashCommandRuntime {
+	const showReport = (title: string, text: string) => {
+		ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
+	};
+	return {
+		...facts,
+		output: (text: string) => {
+			if (multilineReport && text.includes("\n")) showReport(command.description, text);
+			else ctx.showStatus(text);
+		},
+		report: (title: string, text: string) => showReport(title, text),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: () => reloadTuiPluginState(ctx),
+		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
+	};
 }
 
 function promptOrConsumed(result: SlashCommandResult | void): string | true {

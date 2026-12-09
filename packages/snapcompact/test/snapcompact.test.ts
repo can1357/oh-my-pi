@@ -40,6 +40,7 @@ import {
 	plannedFrameTokens,
 	providerFrameBudget,
 	providerImageBudget,
+	setFallbackProviderImageBudget,
 	render,
 	renderMany,
 	resolveShape,
@@ -67,6 +68,8 @@ const HIGHLIGHT = 0xfff7c2;
 const FRAME: Frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
 const LEGEND = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
 const LEGEND_NO_THINK = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
+/** Whether an installed face draws CJK; minimal installations may have none. */
+const CJK_RENDERABLE = (await scanRenderability("你")).isSafe;
 
 const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
 const say = (text: string) => ({ type: "text" as const, text });
@@ -243,16 +246,16 @@ describe("scanRenderability", () => {
 		["\u001b[31mhello \u000e \u000f \n\t   world\u001b[0m", true],
 		// Noncharacters are dropped, not counted.
 		[`${"a".repeat(200)}\u{10ffff}`, true],
-	])("scans %j", (text, isSafe) => {
-		expect(scanRenderability(text)).toMatchObject({ isSafe, unrenderableRatio: isSafe ? 0 : 1 });
+	])("scans %j", async (text, isSafe) => {
+		expect(await scanRenderability(text)).toMatchObject({ isSafe, unrenderableRatio: isSafe ? 0 : 1 });
 	});
 
 	// U+0378 is unassigned: no face has a glyph for it, so it prints as ? up to 5% of the transcript.
 	it.each([
 		[`${"a".repeat(200)}\u{378}`, true, 1 / 201],
 		[`${"a".repeat(10)}${"\u{378}".repeat(5)}`, false, 5 / 15],
-	])("counts the glyphs %j prints as ?", (text, isSafe, ratio) => {
-		const res = scanRenderability(text);
+	])("counts the glyphs %j prints as ?", async (text, isSafe, ratio) => {
+		const res = await scanRenderability(text);
 		expect(res.isSafe).toBe(isSafe);
 		expect(res.unrenderableRatio).toBeCloseTo(ratio, 5);
 	});
@@ -390,8 +393,12 @@ describe("shape resolution", () => {
 		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
 		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
 		[bedrockHaiku, { frameTokenEstimate: 1521 }],
-		// A built model's identity wins over re-parsing its id.
+		// A built model's identity wins over re-parsing its id, for its shape as for its price.
 		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		[
+			{ ...compat("house-vision-model"), identity: { class: "gemini", revision: "3.5.0" } },
+			{ cellHeight: 22, frameSize: 2048, frameTokenEstimate: 1120 },
+		],
 		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
 		[
 			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
@@ -441,6 +448,11 @@ describe("shape resolution", () => {
 		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
 		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
 		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		// A GLM row the taxonomy leaves unclassified, on Bedrock's Anthropic-family wire: the residue
+		// rule keeps GLM's grid instead of the wire's `11on16-bw`.
+		const bedrockGlm = getBundledModel("amazon-bedrock", "global.zai.glm-5.3");
+		expect(bedrockGlm.identity?.class).toBe("unknown");
+		expect(resolveShape(bedrockGlm)).toEqual(resolveShape(bedrockGlm, "8on16-bw"));
 		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
 		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
@@ -458,6 +470,15 @@ describe("shape resolution", () => {
 		// An unknown variant leaves the model-line default; an explicit setting wins over the model.
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "nope" } })).toEqual(resolveShape(gemini));
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
+	});
+
+	it("draws every Gemini 4 line in 8on22-bw at 2048px, Devin's raw effort uids included", () => {
+		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
+		// Devin lists effort uids as standalone rows; they must not fall back to the grid's own 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen-xhigh", "gemini-4-neon"]) {
+			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
+		}
 	});
 
 	it("renders frames no wider than the host's image edge", async () => {
@@ -636,30 +657,30 @@ describe("renderMany", () => {
 	it("pages text into image blocks matching the predicted frame count", async () => {
 		expect(await renderMany("", options)).toEqual([]);
 		expect(await renderMany("  \n\t  ", options)).toEqual([]);
-		expect(frames("", options)).toBe(0);
+		expect(await frames("", options)).toBe(0);
 		const [short] = await renderMany("hello world", options);
 		expect(short).toMatchObject({ type: "image", mimeType: "image/png" });
 		// The anthropic shape carries no detail hint.
 		expect(short.detail).toBeUndefined();
 		const text = "x".repeat(geometry(SHAPES.anthropic, SIZE).capacity * 2 + 10);
 		expect(await renderMany(text, options)).toHaveLength(3);
-		expect(frames(text, options)).toBe(3);
+		expect(await frames(text, options)).toBe(3);
 	});
 
-	it.skipIf(!scanRenderability("你").isSafe)(
+	it.skipIf(!CJK_RENDERABLE)(
 		"counts wide CJK as two cells on a narrow grid and one on a full-width grid",
-		() => {
+		async () => {
 			const bitmap = resolveShape(undefined, "8on16-bw"); // cols 8 (even) at 64px
 			const cap = geometry(bitmap, 64).capacity;
 			// Wide glyphs take two cells, so half a frame's worth of cells fits as chars.
-			expect(frames("你".repeat(cap / 2), { shape: bitmap, frameSize: 64 })).toBe(1);
-			expect(frames("你".repeat(cap / 2 + 1), { shape: bitmap, frameSize: 64 })).toBe(2);
+			expect(await frames("你".repeat(cap / 2), { shape: bitmap, frameSize: 64 })).toBe(1);
+			expect(await frames("你".repeat(cap / 2 + 1), { shape: bitmap, frameSize: 64 })).toBe(2);
 			// ASCII stays one cell per char on the same shape.
-			expect(frames("a".repeat(cap), { shape: bitmap, frameSize: 64 })).toBe(1);
+			expect(await frames("a".repeat(cap), { shape: bitmap, frameSize: 64 })).toBe(1);
 			const spaced = resolveShape(undefined, "cjk16-bw");
 			const spacedCap = geometry(spaced, 64).capacity;
-			expect(frames("你".repeat(spacedCap), { shape: spaced, frameSize: 64 })).toBe(1);
-			expect(frames("你".repeat(spacedCap + 1), { shape: spaced, frameSize: 64 })).toBe(2);
+			expect(await frames("你".repeat(spacedCap), { shape: spaced, frameSize: 64 })).toBe(1);
+			expect(await frames("你".repeat(spacedCap + 1), { shape: spaced, frameSize: 64 })).toBe(2);
 		},
 	);
 
@@ -849,7 +870,7 @@ describe("compact", () => {
 	it("keeps the entire transcript as text when too many characters cannot be covered", async () => {
 		const text = `${"readable history ".repeat(100)}${"\u{378}".repeat(200)}`;
 		const options = { shape: SHAPES.openai, frameSize: 64, maxFrames: 1 };
-		expect(frames(text, options)).toBe(0);
+		expect(await frames(text, options)).toBe(0);
 		expect(await renderMany(text, options)).toEqual([]);
 		const archive = archiveOf(await compactWith([user(text)], options))!;
 		expect(archive).toMatchObject({ frames: [], truncatedChars: 0 });
@@ -1035,6 +1056,21 @@ describe("frame data budget", () => {
 		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+	});
+
+	it("applies the configured fallback only to hosts no rule budgets", () => {
+		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
+		try {
+			setFallbackProviderImageBudget(50);
+			expect(providerImageBudget(ramp)).toBe(50);
+			expect(providerImageBudget(opus)).not.toBe(50);
+			setFallbackProviderImageBudget("off");
+			expect(providerImageBudget(ramp)).toBe(Number.POSITIVE_INFINITY);
+			expect(providerFrameBudget(ramp)).toBe(MAX_FRAMES_DEFAULT);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
+		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 	});
 });
 
@@ -1293,16 +1329,16 @@ describe("text layout", () => {
 		expect(wrap(text, width)).toEqual(expected);
 	});
 
-	it("lays out doc shapes in two columns with a 3-cell gutter, counting pages of wrapped lines", () => {
+	it("lays out doc shapes in two columns with a 3-cell gutter, counting pages of wrapped lines", async () => {
 		const docShape = resolveShape(undefined, "doc-8on16-bw");
 		// 1568px: 196 grid cells → (196-3)/2 = 96 per column; 1568/16 = 98 rows.
 		expect(geometry(docShape)).toEqual({ cols: 96, rows: 98, capacity: 2 * 96 * 98 });
 		// 160px: 8-char columns x 10 rows → 20 lines per page; "ab ab ab" fills a line.
 		expect(geometry(docShape, 160)).toEqual({ cols: 8, rows: 10, capacity: 160 });
 		const words = (n: number) => Array(n).fill("ab").join(" ");
-		expect(frames(words(60), { shape: docShape, frameSize: 160 })).toBe(1);
-		expect(frames(words(61), { shape: docShape, frameSize: 160 })).toBe(2);
-		expect(frames("", { shape: docShape, frameSize: 160 })).toBe(0);
+		expect(await frames(words(60), { shape: docShape, frameSize: 160 })).toBe(1);
+		expect(await frames(words(61), { shape: docShape, frameSize: 160 })).toBe(2);
+		expect(await frames("", { shape: docShape, frameSize: 160 })).toBe(0);
 	});
 });
 

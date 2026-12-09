@@ -10,6 +10,7 @@ import {
 	linkOpenAIPromotionTargets,
 } from "../scripts/generated-policies";
 import { buildModel } from "../src/build";
+import { carriesReasoning, portableReasoningIdentity } from "../src/compat/reasoning-carry";
 import { resolveProviderModels } from "../src/model-manager";
 import { cursorModelManagerOptions } from "../src/provider-models/special";
 import { card, modelSpec } from "./helpers/tcatalog2";
@@ -171,6 +172,17 @@ describe("generated model policies", () => {
 			{ "cost.longContext": tier(272_000, 20, 75, 2, 25) },
 		],
 		["Astra Codex exempt", codex("gpt-6-astra"), { "cost.longContext": undefined, "cost.cacheWrite": 0 }],
+		// Healthcare configurations bill 2x input/cache and 1.5x output above 272K, derived from their own card.
+		[
+			"Sol Healthcare API long tier",
+			spec("gpt-6.2-sol-healthcare", "openai-responses", "openai", { cost: card(2, 10, 0.1, 2.5) }),
+			{ "cost.longContext": tier(272_000, 4, 15, 0.2, 5) },
+		],
+		[
+			"Astra Healthcare keeps its card's missing cache-write rate above 272K",
+			spec("gpt-6-astra-healthcare", "openai-responses", "openai", { cost: card(10, 50, 1) }),
+			{ "cost.longContext": tier(272_000, 20, 75, 2, 0) },
+		],
 		[
 			"no tier for third-party Astra",
 			spec("gpt-6-astra", "openai-completions", "openrouter"),
@@ -268,6 +280,35 @@ describe("generated model policies", () => {
 					{ contextWindow: 1_000_000, maxTokens: 128_000 },
 				] as [string, ModelSpec<Api>, Record<string, unknown>],
 		),
+		...(["minimax", "minimax-cn", "minimax-code", "minimax-code-cn"] as const).map(
+			provider =>
+				[
+					`pins ${provider} MiniMax-M4 limits, image input, effort ladder, and Anthropic compat`,
+					spec("MiniMax-M4", "anthropic-messages", provider, {
+						input: ["text"],
+						contextWindow: 512_000,
+						maxTokens: 524_288,
+					}),
+					{
+						input: ["text", "image"],
+						contextWindow: 1_000_000,
+						maxTokens: 262_144,
+						"thinking.mode": "anthropic-adaptive",
+						"thinking.defaultLevel": "max",
+						"thinking.requiresEffort": true,
+						"compat.supportsContextManagement": false,
+						"compat.supportsForcedToolChoice": false,
+						"compat.supportsNoneToolChoice": false,
+						"compat.supportsSamplingParams": false,
+						"compat.maxImagePayloadBytes": 10_485_760,
+					},
+				] as [string, ModelSpec<Api>, Record<string, unknown>],
+		),
+		[
+			"keeps MiniMax-M4 thinking mandatory on third-party gateways",
+			spec("minimax/minimax-m4", "openai-completions", "openrouter", { reasoning: true }),
+			{ "thinking.requiresEffort": true },
+		],
 		[
 			"omits Ollama Cloud max output tokens",
 			spec("deepseek-v4-flash", "ollama-chat", "ollama-cloud", { contextWindow: 1_048_576, maxTokens: 1_048_576 }),
@@ -313,7 +354,7 @@ describe("generated model policies", () => {
 			{ applyPatchToolType: "freeform" },
 		],
 		["freeform apply_patch on Codex Spark", codex("gpt-5.3-codex-spark"), { applyPatchToolType: "freeform" }],
-		// Paid xAI Responses effort dials are stripped for off-allowlist reasoners; other hosts are outside the policy.
+		// Grok effort dials are lineage: stripped for dial-less reasoners on every host.
 		[
 			"strips xAI grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "xai", xaiLadder),
@@ -325,9 +366,9 @@ describe("generated model policies", () => {
 			{ "thinking.efforts": [Minimal, Low, Medium, High], "compat.supportsReasoningEffort": true },
 		],
 		[
-			"keeps OpenRouter grok-code-fast-1 effort",
+			"strips OpenRouter grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "openrouter", xaiLadder),
-			{ "thinking.mode": "effort", "compat.supportsReasoningEffort": true },
+			{ thinking: undefined, "compat.supportsReasoningEffort": false, "compat.omitReasoningEffort": true },
 		],
 	])("%s", (_label, model, fields) => {
 		expectFields(buildGenerated(model), fields);
@@ -476,7 +517,7 @@ describe("generated model policies", () => {
 	it("normalizes Copilot generated fallback limits", () => {
 		const models = [
 			spec("claude-opus-4.6", "anthropic-messages", "github-copilot", { contextWindow: 144_000, maxTokens: 64_000 }),
-			spec("gpt-5.4-mini", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
+			spec("gpt-5.2", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
 			spec("grok-code-fast-1", "openai-completions", "github-copilot", {
 				contextWindow: 128_000,
 				maxTokens: 64_000,
@@ -558,19 +599,56 @@ describe("applyPricingPeerFallback", () => {
 	it("prices MiniMax Token Plan rows at pay-as-you-go peers", () => {
 		const m27Cost = card(0.3, 1.2, 0.06, 0.375);
 		const flashCost = card(0.15, 0.6, 0.015);
+		const m4Cost = card(0.8, 3.1, 0.05);
+		const m4CnCost = card(0.747, 2.988, 0.0448);
 		const minimax = (id: string, provider: Provider, cost?: ModelSpec<Api>["cost"]) =>
 			spec(id, "anthropic-messages", provider, cost ? { cost } : {});
 		const result = applyPricingPeerFallback([
 			minimax("MiniMax-M3", "minimax", card(0.3, 1.2, 0.06)),
 			minimax("MiniMax-M2.7", "minimax", m27Cost),
 			minimax("MiniMax-M3.1-Flash", "minimax", flashCost),
+			minimax("MiniMax-M4", "minimax", m4Cost),
+			minimax("MiniMax-M4", "minimax-cn", m4CnCost),
 			minimax("MiniMax-M3.1-Flash", "minimax-code"),
+			minimax("MiniMax-M4", "minimax-code"),
+			minimax("MiniMax-M4", "minimax-code-cn"),
 			minimax("MiniMax-M2.7", "minimax-code"),
 			minimax("MiniMax-M2.1-lightning", "minimax-code"),
 			// No minimax-cn row: the China plan falls back to the international peer.
 			minimax("MiniMax-M3.1-Flash", "minimax-code-cn"),
 		]);
-		expect(result.slice(3).map(model => model.cost)).toEqual([flashCost, m27Cost, card(0, 0, 0), flashCost]);
+		expect(result.slice(5).map(model => model.cost)).toEqual([
+			flashCost,
+			m4Cost,
+			m4CnCost,
+			m27Cost,
+			card(0, 0, 0),
+			flashCost,
+		]);
+	});
+
+	it("prices Antigravity CLI rows at the list price of the API serving each model", () => {
+		const neonCost = card(3, 15, 0.15);
+		const opusCost = card(4, 20, 0.2, 5);
+		const gptOssCost = card(0.09, 0.36, 0);
+		const plan = (id: string) => spec(id, "antigravity-acp", "antigravity-cli");
+		const result = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("claude-opus-5-5", "anthropic-messages", "anthropic", { cost: opusCost }),
+			spec("openai/gpt-oss-120b-maas", "openai-completions", "google-vertex", { cost: gptOssCost }),
+			plan("gemini-4-neon"),
+			plan("claude-opus-5-5"),
+			plan("gpt-oss-120b-medium"),
+		]);
+		expect(result.slice(3).map(model => model.cost)).toEqual([neonCost, opusCost, gptOssCost]);
+	});
+	it("prices Google AI Ultra plan rows at Gemini API list prices", () => {
+		const neonCost = card(3, 15, 0.15);
+		const [, plan] = applyPricingPeerFallback([
+			spec("gemini-4-neon", "google-generative-ai", "google", { cost: neonCost }),
+			spec("gemini-4-neon", "google-interactions", "google-ai-ultra"),
+		]);
+		expect(plan.cost).toEqual(neonCost);
 	});
 });
 
@@ -586,5 +664,23 @@ describe("applyCatalogScores", () => {
 		applyCatalogScores([fable, opus], catalog);
 		expect([fable.int, fable.tps]).toEqual([49.3, 89.5]);
 		expect([opus.int, opus.tps]).toEqual([undefined, undefined]);
+	});
+});
+
+describe("MiniMax-M4 portable reasoning scope", () => {
+	it("carries plaintext reasoning across MiniMax's own hosts without opting third-party gateways in", () => {
+		expect(
+			carriesReasoning(
+				{ provider: "minimax", api: "anthropic-messages", model: "MiniMax-M4" },
+				{ provider: "minimax-code", api: "anthropic-messages", id: "MiniMax-M4" },
+			),
+		).toBe(true);
+		expect(portableReasoningIdentity("commandcode", "openai-completions", "minimax/minimax-m4")).toBeUndefined();
+		expect(
+			carriesReasoning(
+				{ provider: "minimax", api: "anthropic-messages", model: "MiniMax-M4" },
+				{ provider: "commandcode", api: "openai-completions", id: "minimax/minimax-m4" },
+			),
+		).toBe(false);
 	});
 });

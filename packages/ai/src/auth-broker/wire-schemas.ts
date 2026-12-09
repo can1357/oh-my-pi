@@ -36,6 +36,7 @@ import type {
 	CredentialBlockResponse,
 	CredentialBlockSnapshot,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -390,6 +391,12 @@ export const credentialDisableRequestSchema: FluentType<{ cause?: string }> = ty
 
 export const credentialDisableResponseSchema: FluentType<CredentialDisableResponse> = type({
 	ok: "boolean",
+});
+
+export const credentialDisableIfMatchesRequestSchema: FluentType<CredentialDisableIfMatchesRequest> = type({
+	"+": "reject",
+	"cause?": "string",
+	expectedData: "string",
 });
 
 /** One disabled-credential tombstone — identity + cause, never token material. */

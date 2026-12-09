@@ -45,7 +45,6 @@ export function detectTerminal(env: Env, options: DetectTerminalOptions): Detect
 			version: null,
 			notify: TERMINAL_PROFILES[id].notify,
 			richNotifications: false,
-			glyphs: false,
 		},
 		capabilities: capabilitiesFromEnv(env, { id, platform, wsl, tmuxPassthrough }),
 		wsl,

@@ -271,13 +271,14 @@ describe("spotlight shaping", () => {
 	});
 
 	it("reports each file line of a cut outline with its Spotlight score and whether the agent was shown it", async () => {
-		// The outline scores the file's own lines, the cut its prefixed view; both land on the same window lines.
+		// The outline scores the file's own lines; the window reuses those scores on its prefixed view.
 		const lines = requestHandlers(100);
 		const first = 301;
 		const out = await shape(readOf("src/big.ts", lines, { firstLine: first, header: true }), {
 			rank: item => (item.includes("Number42(") ? 1 : 0.2),
 		});
 		expect(out.steps).toEqual(["outline", "window"]);
+		expect(out.stats.spotlightCalls).toBe(1);
 		const report = out.lines;
 		if (!report) throw new Error("a changed read reports its lines");
 		expect(report.scores).toHaveLength(lines.length);
@@ -537,10 +538,15 @@ describe("spotlight shaping", () => {
 	});
 
 	it("falls back to head + tail when Spotlight does not answer, and still cuts to the budget", async () => {
-		const lines = rows(150);
+		const lines = rows(650);
 		const out = await shape(bash("ls -la /data/rows", lines.join("\n")));
 		expect(out.steps).toContain("window");
-		expect(out.stats.fallbacks).toBe(1);
+		expect(out.stats).toMatchObject({
+			spotlightCalls: 1,
+			spotlightItems: lines.length,
+			spotlightFailures: 1,
+			fallbacks: 1,
+		});
 		const shown = out.text.split("\n");
 		// One contiguous middle run hidden; the head and the tail stay.
 		const gaps = shown.filter(l => /^… \[\d+-\d+\]$/.test(l));
@@ -576,11 +582,9 @@ describe("spotlight shaping", () => {
 		const first = migrations(5);
 		await shape(bash("bin/migrate --dry-run", first.join("\n")), { state });
 		const input = bash("bin/migrate", ["Applying migrations to staging", ...first, "Done: 5 applied"].join("\n"));
-		const collapsed = [
-			"Applying migrations to staging",
-			"… [5 lines as shown before: read local://1.log:2-6]",
-			"Done: 5 applied",
-		].join("\n");
+		const collapsed = ["Applying migrations to staging", "↺ :2-6", "Done: 5 applied", "[cut: local://1.log]"].join(
+			"\n",
+		);
 		// The collapse would save tokens, just not enough.
 		expect(countTokens(collapsed)).toBeLessThan(countTokens(input.text));
 		expect(countTokens(input.text) - countTokens(collapsed)).toBeLessThan(MIN_SAVED_TOKENS);
@@ -628,51 +632,62 @@ describe("spotlight shaping", () => {
 		const first = migrations(14);
 		const state = await sawDryRun(first);
 		const again = ["Applying migrations to staging", ...first, "Done: 14 applied, 0 failed"];
-		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state });
+		const store = sink();
+		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state, store });
 		expect(out.steps).toEqual(["seen"]);
 		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [14 lines as shown before: read local://1.log:2-15]",
-				"Done: 14 applied, 0 failed",
-			].join("\n"),
+			["Applying migrations to staging", "↺ :2-15", "Done: 14 applied, 0 failed", "[cut: local://1.log]"].join("\n"),
 		);
 		// The fourteen lines are hidden as seen before, under the marker; nothing decided on the two around them.
 		const trace = traceOf(out, again);
 		expect(trace.why.join("")).toBe(`-${"r".repeat(14)}-`);
-		expect(trace.map).toEqual([1, [2, 15], 16]);
+		expect(trace.map).toEqual([1, [2, 15], 16, null]);
+		expect(store.saved.get("local://1.log")).toBe(again.join("\n"));
 		expect(trace.rank).toBeUndefined();
 	});
 
-	it("collapses seen lines only in the order the agent saw them: a dropped or changed line splits the marker", async () => {
-		const state = newShapeState();
-		const first = migrations(20);
-		await shape(bash("bin/migrate --dry-run", [...first.slice(0, 14), "took 41ms", ...first.slice(14)].join("\n")), {
-			rank: 0.5,
-			state,
-		});
-		// Migration 6 is gone and the short timing line changed: every long line was seen, but not in this order.
+	it.each(["bash", "board"])("merges adjacent seen runs across syntax but not changed text in %s", async tool => {
+		const first = migrations(36);
+		const state = await sawDryRun([...first.slice(0, 28), "took 41ms", ...first.slice(28)]);
+		// Dropping migration 6 breaks a witnessed pair; `},` and `if (root) {` are new, isolated syntax.
 		const again = [
 			"Applying migrations to staging",
 			...first.slice(0, 6),
 			...first.slice(7, 14),
+			"},",
+			...first.slice(14, 21),
+			"if (root) {",
+			...first.slice(21, 28),
 			"took 52ms",
-			...first.slice(14),
-			"Done: 19 applied, 0 failed",
+			...first.slice(28),
+			"Done: 35 applied, 0 failed",
 		];
+		const out = await shape({ tool, command: "bin/migrate", text: again.join("\n") }, { state });
 
-		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state });
+		expect(out.text.split("\n")).toEqual([
+			again[0],
+			"↺ :2-30",
+			"took 52ms",
+			"↺ :32-39",
+			again[39],
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, again).map).toEqual([1, [2, 30], 31, [32, 39], 40, null]);
+	});
 
-		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [6 lines as shown before: read local://1.log:2-7]",
-				"… [7 lines as shown before: read local://1.log:8-14]",
-				"took 52ms",
-				"… [6 lines as shown before: read local://1.log:16-21]",
-				"Done: 19 applied, 0 failed",
-			].join("\n"),
-		);
+	it("attaches a hidden commit's hash and subject after the seen range", async () => {
+		const commit = ["commit 0123456789abcdef0123456789abcdef01234567", "    fix(auth): refresh the token"];
+		const first = [...commit, ...migrations(20)];
+		const state = await sawDryRun(first);
+		const lines = [...first, "End of history"];
+		const out = await shape(bash("git log --stat", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([
+			'↺ :1-22 (1 commit: 0123456 "fix(auth): refresh the token")',
+			"End of history",
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, lines).map).toEqual([[1, 22], 23, null]);
 	});
 
 	it("keeps the last line of output that repeats an earlier run but stops short of it", async () => {
@@ -683,9 +698,66 @@ describe("spotlight shaping", () => {
 		const out = await shape(bash("bin/migrate", first.slice(0, 25).join("\n")), { rank: 0.5, state, store });
 
 		const lines = out.text.split("\n");
-		expect(lines[0]).toBe("… [24 lines as shown before: read local://1.log:1-24]");
+		expect(lines[0]).toBe("↺ :1-24");
 		expect(lines[1]).toBe(first[24]);
 		expect(store.saved.get("local://1.log")?.split("\n").slice(0, 24)).toEqual(first.slice(0, 24));
+	});
+
+	it("keeps a witnessed run that doesn't pay for its marker even beside a run that pays for the cut", async () => {
+		const cheap = ["stage 1: done", "stage 2: done", "stage 3: done", "stage 4: done"];
+		const paid = migrations(20);
+		const state = await sawDryRun([...cheap, "Running the old migration plan", ...paid]);
+		const lines = [...cheap, "Running the new migration plan", ...paid, "Done"];
+		const out = await shape(bash("bin/migrate", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([...lines.slice(0, 5), "↺ :6-25", "Done", "[cut: local://1.log]"]);
+	});
+
+	it("shows a sed retry of a file-addressed collapse whole exactly once", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const store = sink();
+		const file = readOf("staging.log", lines, { firstLine: 201, header: true });
+
+		const cut = await shape(file, { state, store });
+		expect(cut.text).toBe("[staging.log#ab12]\n↺ :201-220");
+		expect(store.saved.size).toBe(0);
+		const trace = traceOf(cut, file.shown);
+		expect(trace.map).toEqual([null, [1, 20]]);
+		expect(trace.why.join("")).toBe("r".repeat(20));
+
+		// No N| prefixes in sed; the file read collapsed 20 lines but sed requests only the first 15.
+		const sed = bash("sed -n '201,215p' staging.log", lines.slice(0, 15).join("\n"));
+		expect((await shape(sed, { state })).text).toBe(sed.text);
+		expect((await shape(sed, { state })).text.split("\n")).toEqual(["↺ :1-14", lines[14], "[cut: local://1.log]"]);
+	});
+
+	it("does not bypass on a would-be collapse that was held out", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const input = bash("bin/migrate", [...lines, "Done"].join("\n"));
+
+		const held = await shapeResult(input, context(), scorer(null), state, sink(), undefined, true);
+		expect(held.steps).toEqual(["seen"]);
+		expect((await shape(input, { state })).text).toContain("↺ :1-20");
+	});
+
+	it("still collapses when a retry repeats only a minority of its candidate lines", async () => {
+		const lines = migrations(30);
+		const state = await sawDryRun(lines);
+		const run = (n: number) => shape(bash("bin/migrate", [...lines.slice(0, n), "Done"].join("\n")), { state });
+
+		expect((await run(14)).text).toContain("↺ :1-14");
+		expect((await run(30)).text).toContain("↺ :1-30");
+	});
+
+	it("does not treat many copies of one collapsed line as a distinct-line retry", async () => {
+		const lines = Array<string>(15).fill(
+			"WARN rolling deployment: still waiting for the worker to release its lease",
+		);
+		const state = await sawDryRun(lines);
+		const input = bash("./status", [...lines, "Done"].join("\n"));
+		for (let i = 0; i < 2; i++) expect((await shape(input, { state })).text).toContain("↺ :1-15");
 	});
 
 	it("cuts output repeating one line shape to the lines that differ and its ends, naming the shape it hid", async () => {
@@ -904,8 +976,9 @@ describe("spotlight shaping", () => {
 		);
 		expect(out.text.split("\n")).toEqual([
 			"Applying migrations to staging",
-			"… [30 lines as shown before: read local://42.log:2-31]",
+			"↺ :2-31",
 			"Done: 30 applied, 0 failed",
+			"[cut: local://42.log]",
 		]);
 		expect(store.saved.size).toBe(0);
 	});
@@ -923,7 +996,7 @@ describe("spotlight shaping", () => {
 		});
 
 		expect(out.text).toContain("317|item317|on_hold");
-		expect(out.text).not.toContain("as shown before");
+		expect(out.text).not.toContain("↺ :");
 		expect(cutGaps(out.text).gaps.length).toBeGreaterThan(0);
 	});
 
@@ -959,24 +1032,51 @@ describe("spotlight shaping", () => {
 		expect(listing.text.length).toBeLessThan(code.join("\n").length / 2);
 	});
 
-	it("shows a re-ask of lines a cut hid whole", async () => {
-		const state = newShapeState();
-		const lines = Array.from(
-			{ length: 300 },
-			(_, i) =>
-				`2026-10-29T10:${String(i % 60).padStart(2, "0")} job-${i} finished status=${["ok", "retried", "skipped", "deferred", "merged"][i % 5]}`,
-		);
-		const first = await shape(bash("cat logs/jobs.log", lines.join("\n")), {
-			rank: item => (item.includes("job-1 ") ? 1 : 0),
-			state,
+	it("shows a narrow retry of a window gap without collapsing seen lines and consumes only what was displayed", async () => {
+		const known = migrations(20);
+		const state = await sawDryRun(known);
+		const lines = workerLog().map(line => `${line}; audit recipient: staging/service-operations`);
+		const cut = await shape(bash("cat logs/worker.log", lines.join("\n")), { state });
+		const [gap] = cutGaps(cut.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
+		const a = lines.slice(gap.from - 1, gap.from + 19);
+		const b = lines.slice(gap.from + 19, gap.from + 39);
+		expect(gap.to - gap.from + 1).toBeGreaterThanOrEqual(40);
+		const ask = (hidden: string[]) => bash("show-worker-history", [...known, ...hidden].join("\n"));
+
+		// The tool gathered both halves but its plain preview displayed only the first.
+		const plain = ask(a).text;
+		const full = ask([...a, ...b]);
+		expect(full.text.length).toBeGreaterThan(3_900);
+		const retry = await shapeResult(full, context(), scorer(null), state, sink(), undefined, false, {
+			text: plain,
+			tokens: countTokens(plain),
 		});
-		expect(first.steps).toEqual(["window"]);
-		const [gap] = cutGaps(first.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
-		const reask = lines.slice(gap.from - 1, gap.to).join("\n");
-		expect(reask.length).toBeGreaterThan(3_900);
-		const out = await shape(bash(`sed -n '${gap.from},${gap.to}p' logs/jobs.log`, reask), { rank: 0.5, state });
-		expect(out.text).toBe(reask);
-		expect(out.stats.reasks).toBe(1);
+		expect(retry.text).toBe(full.text);
+		expect(retry.stats.reasks).toBe(1);
+		expect((await shape(ask(a), { state })).text).toContain("↺ :");
+		// A non-overlapping call rules out bypass of the immediately previous seen-collapse.
+		await shape(bash("date", "Monday"), { state });
+		expect((await shape(ask(b), { state })).text).toBe(ask(b).text);
+	});
+
+	it("recovers a folded body despite already seen text and consumes only the displayed part of its span", async () => {
+		const lines = retryHandlers(10, (j, k) => `backoff step ${j} of handler ${k}, jittered`);
+		// These exact body lines were already shown by a different tool before the file was outlined.
+		const state = await sawDryRun(lines.slice(1, 21));
+		const file = "src/retry.ts";
+		const cut = await shape(readOf(file, lines), { state });
+		expect(cut.text).toContain("… [lines 2-21]");
+		const part = (from: number, to: number) => readOf(file, lines.slice(from - 1, to), { firstLine: from });
+		const first = part(2, 11);
+		const second = part(12, 21);
+		const retry = await shapeResult(part(2, 21), context(), scorer(null), state, sink(), undefined, false, {
+			text: first.text,
+			tokens: countTokens(first.text),
+		});
+
+		expect(retry.steps).toEqual(["none"]);
+		expect((await shape(first, { state })).text).toBe("  ↺ :2-11");
+		expect((await shape(second, { state })).text).toBe(second.text);
 	});
 
 	it("cuts a test run to its failures and summary, gaps pointing into the saved log", async () => {

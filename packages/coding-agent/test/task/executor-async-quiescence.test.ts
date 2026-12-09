@@ -9,8 +9,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import {
 	assistantStop,
 	childSessionDefaults,
@@ -28,9 +30,15 @@ interface AsyncQuiescenceHarness {
 	emitTerminalYield: (data: unknown) => void;
 	emitAssistant: (text: string, totalTokens?: number) => void;
 	finishJob: () => void;
+	/** The model cancels the job: it settles without a delivery and the run ends. */
+	cancelJob: () => void;
+	/** Owners `handOffBashJobs` handed the running jobs to, in call order. */
+	handOffs: string[];
 }
 
 interface AsyncSessionOptions {
+	/** Observable work may remain after the session's wake barrier closes. */
+	observeOnly?: boolean;
 	abort?: () => Promise<void>;
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
@@ -54,7 +62,7 @@ function createAsyncSession(
 	const prompts: string[] = [];
 	let abortCount = 0;
 	let runEndWaitCount = 0;
-	let pendingAsync = true;
+	let pendingAsync = options.observeOnly !== true;
 	let runningJobs: Array<{ id: string; label?: string }> = options.childAgent
 		? []
 		: [{ id: "job-1", label: "background build" }];
@@ -87,6 +95,11 @@ function createAsyncSession(
 		state.messages.push(message);
 		emit({ type: "message_end", message } as AgentSessionEvent);
 	};
+	const cancelJob = () => {
+		pendingAsync = false;
+		runningJobs = [];
+	};
+	const handOffs: string[] = [];
 
 	const harness: AsyncQuiescenceHarness = {
 		session: undefined as unknown as AgentSession,
@@ -96,6 +109,8 @@ function createAsyncSession(
 		emitTerminalYield,
 		emitAssistant,
 		finishJob,
+		cancelJob,
+		handOffs,
 	};
 
 	const session = {
@@ -111,12 +126,19 @@ function createAsyncSession(
 		get isRunActive() {
 			return pendingAsync;
 		},
+		hasQueuedSteering: () => false,
 		get wakeSources() {
 			if (!pendingAsync) return undefined;
 			const agents = options.childAgent ? [options.childAgent] : [];
 			return { jobs: runningJobs.map(job => job.id), agents, queued: false };
 		},
 		getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [] }),
+		handOffBashJobs: (ownerId: string) => {
+			handOffs.push(ownerId);
+			const jobs = runningJobs.map(job => ({ id: job.id, label: job.label ?? "" }));
+			cancelJob();
+			return jobs;
+		},
 		waitForRunEnd: async () => {
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
@@ -231,6 +253,107 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(harness.prompts).toHaveLength(1);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("REPORT: child reviewed");
+	});
+
+	it("hands a still-running job to the parent and returns the yield without waiting", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: build started" });
+		});
+
+		const result = await runChild(harness, "pending-jobs-handoff", { parentAgentId: "Main" });
+
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(harness.prompts).toHaveLength(1);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("REPORT: build started");
+		expect(result.handedOffJobs).toEqual([{ id: "job-1", label: "background build" }]);
+		expect(formatTaskResultSummary(result, { totalDurationMs: 0 })).toMatch(
+			/<handed-off-jobs>[\s\S]*job-1[\s\S]*<\/handed-off-jobs>/,
+		);
+	});
+
+	it("transfers the only observe-only job even after the session run ended", async () => {
+		const harness = createAsyncSession(({ harness: h }) => h.emitTerminalYield({ report: "started" }), {
+			observeOnly: true,
+		});
+		const result = await runChild(harness, "passive-handoff", { parentAgentId: "Main" });
+		expect(result.exitCode).toBe(0);
+		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
+		expect(harness.runEndWaits()).toBe(0);
+	});
+
+	it("denies a block-mode yield with a nonholding job until the worker cancels it", async () => {
+		const harness = createAsyncSession(
+			({ harness: h, promptIndex }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "started" });
+				else h.cancelJob();
+			},
+			{ observeOnly: true },
+		);
+		const result = await runChild(harness, "passive-block", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.prompts[1]).toContain("job-1");
+		expect(result.exitCode).toBe(0);
+		expect(result.handedOffJobs).toBeUndefined();
+	});
+
+	it("hands jobs off when a message-result run ends its turn", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitAssistant("Report: tests are running in job-1.");
+		});
+
+		const result = await runChild(harness, "pending-jobs-handoff-message", {
+			parentAgentId: "Main",
+			outputSchema: undefined,
+		});
+
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("Report: tests are running in job-1.");
+		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
+	});
+
+	it("keeps waiting on the job when an isolated run cannot hand it off", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "STALE" });
+			else h.emitTerminalYield({ report: "FRESH" });
+		});
+
+		const result = await runChild(harness, "pending-jobs-isolated", {
+			parentAgentId: "Main",
+			worktree: "/tmp/pending-jobs-isolated",
+		});
+
+		expect(harness.handOffs).toEqual([]);
+		expect(harness.runEndWaits()).toBe(1);
+		expect(result.handedOffJobs).toBeUndefined();
+	});
+
+	it("reminds a blocked run on every turn end until its jobs settle", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: done" });
+			// Second prompt (first reminder): the model stands by and ends its turn.
+			if (promptIndex === 3) h.cancelJob();
+		});
+
+		const result = await runChild(harness, "pending-jobs-block", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+
+		expect(harness.prompts).toHaveLength(3);
+		expect(harness.prompts[1]).toContain("job-1");
+		expect(harness.prompts[2]).toContain("job-1");
+		expect(harness.handOffs).toEqual([]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("REPORT: done");
+		expect(result.handedOffJobs).toBeUndefined();
 	});
 
 	it("terminates immediately on yield when nothing can wake the run", async () => {
