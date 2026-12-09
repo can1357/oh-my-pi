@@ -788,7 +788,7 @@ export interface SummaryOptions {
 	 * omitted; an explicit `undefined` means the remote target gets no key.
 	 */
 	remotePromptCacheKey?: string;
-	/** Provider state shared with native compaction and used to release isolated local summary routes. */
+	/** Provider state shared with native compaction (local summaries own an isolated map). */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
 	preferWebsockets?: boolean;
@@ -842,7 +842,7 @@ export interface SummaryOptions {
 export const COMPACTION_SUMMARY_SESSION_MARKER = ":compact:";
 
 export interface IsolatedSummarySession {
-	/** The caller's state map, or a lazily allocated map owned by the summaries. */
+	/** Lazily allocated provider state map owned by this summary scope. */
 	readonly providerSessionState: Map<string, ProviderSessionState>;
 	/** Reuse one provider route for sequential history windows and the display summary. */
 	getPrimarySessionId(): string;
@@ -860,11 +860,8 @@ function releaseSummaryRoute(provider: string, state: ProviderSessionState, sess
 	}
 }
 
-function createIsolatedSummarySession(
-	foregroundSessionId: string | undefined,
-	callerProviderSessionState: Map<string, ProviderSessionState> | undefined,
-): IsolatedSummarySession {
-	let providerSessionState = callerProviderSessionState;
+function createIsolatedSummarySession(foregroundSessionId: string | undefined): IsolatedSummarySession {
+	let providerSessionState: Map<string, ProviderSessionState> | undefined;
 	let baseId: string | undefined;
 	let primaryId: string | undefined;
 	let siblingIds: string[] | undefined;
@@ -904,16 +901,14 @@ function createIsolatedSummarySession(
 					for (const id of siblingIds) releaseSummaryRoute(provider, state, id);
 				}
 			}
-			if (callerProviderSessionState === undefined) {
-				for (const [provider, state] of providerSessionState) {
-					try {
-						state.close();
-					} catch (error) {
-						logger.warn("Failed to close compaction summary provider state", { provider, error });
-					}
+			for (const [provider, state] of providerSessionState) {
+				try {
+					state.close();
+				} catch (error) {
+					logger.warn("Failed to close compaction summary provider state", { provider, error });
 				}
-				providerSessionState.clear();
 			}
+			providerSessionState.clear();
 		},
 	};
 }
@@ -1140,7 +1135,7 @@ async function generateSummaryInScope(
 						options,
 					);
 				} else {
-					scope ??= createIsolatedSummarySession(options?.sessionId, options?.providerSessionState);
+					scope ??= createIsolatedSummarySession(options?.sessionId);
 					carriedSummary = await summarizeLocalConversationWindow(
 						promptText,
 						model,
@@ -2723,7 +2718,7 @@ async function generateCompactionSummaries(
 	options: SummaryOptions,
 ): Promise<{ summary: string; shortSummary: string | undefined }> {
 	const { messagesToSummarize, turnPrefixMessages, recentMessages, isSplitTurn } = preparation;
-	const scope = createIsolatedSummarySession(options.sessionId, options.providerSessionState);
+	const scope = createIsolatedSummarySession(options.sessionId);
 	const summarizeHistory = (summarySignal: AbortSignal | undefined) =>
 		generateSummaryInScope(
 			messagesToSummarize,

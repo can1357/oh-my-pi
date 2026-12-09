@@ -35,20 +35,27 @@ function statefulProvider(
 	answer: (options: SimpleStreamOptions, prompt: string) => AssistantMessage | Promise<AssistantMessage> = options =>
 		textReply(options.disableReasoning ? "Display summary" : "Full summary"),
 ) {
-	const state = new SessionRows();
+	const statesByMap = new WeakMap<Map<string, ProviderSessionState>, SessionRows>();
+	const states: SessionRows[] = [];
 	const requests: SimpleStreamOptions[] = [];
 	const completeImpl: NonNullable<SummaryOptions["completeImpl"]> = async (_model, ctx, options) => {
 		const { providerSessionState, sessionId } = options;
 		requests.push(options);
 		if (!providerSessionState || !sessionId) throw new Error("Stateful provider requires a scoped routing ID");
 		const prompt = JSON.stringify(ctx.messages);
-		providerSessionState.set("stateful-test-provider", state);
+		let state = statesByMap.get(providerSessionState);
+		if (!state) {
+			state = new SessionRows();
+			statesByMap.set(providerSessionState, state);
+			states.push(state);
+			providerSessionState.set("stateful-test-provider", state);
+		}
 		let prompts = state.prompts.get(sessionId);
 		if (prompts === undefined) state.prompts.set(sessionId, (prompts = []));
 		prompts.push(prompt);
 		return answer(options, prompt);
 	};
-	return { state, requests, completeImpl };
+	return { states, requests, completeImpl };
 }
 
 function runCompact(options: SummaryOptions, preparation = makePreparation(), signal?: AbortSignal) {
@@ -71,10 +78,11 @@ function runSummary(options: SummaryOptions) {
 
 afterEach(() => vi.restoreAllMocks());
 
-test("local history and display summaries reuse a temporary route without sending or releasing MAIN", async () => {
-	const { state, requests, completeImpl } = statefulProvider();
-	state.prompts.set(MAIN, ["live turn"]);
-	const map = new Map([["stateful-test-provider", state]]);
+test("local history and display summaries use an isolated owned map without touching caller state or MAIN", async () => {
+	const { states, requests, completeImpl } = statefulProvider();
+	const foreground = new SessionRows();
+	foreground.prompts.set(MAIN, ["live turn"]);
+	const map = new Map<string, ProviderSessionState>([["stateful-test-provider", foreground]]);
 	const result = await runCompact({
 		sessionId: MAIN,
 		promptCacheKey: "family",
@@ -87,33 +95,84 @@ test("local history and display summaries reuse a temporary route without sendin
 	const id = requests[0]!.sessionId!;
 	expect(id).toMatch(anchoredRoute);
 	expect(requests.map(request => request.sessionId)).toEqual([id, id]);
+	const summaryMap = requests[0]!.providerSessionState!;
+	expect(summaryMap).not.toBe(map);
+	expect(summaryMap.size).toBe(0);
 	for (const request of requests) {
 		expect(request.parentSessionId).toBeUndefined();
 		expect(request.promptCacheKey).toBe("family");
-		expect(request.providerSessionState).toBe(map);
+		expect(request.providerSessionState).toBe(summaryMap);
 	}
-	expect(state.released).toEqual([id]);
-	expect(state.closed).toBe(0);
-	expect([...state.prompts]).toEqual([[MAIN, ["live turn"]]]);
+	expect(states).toHaveLength(1);
+	expect(states[0]!.released).toEqual([id]);
+	expect(states[0]!.closed).toBe(1);
+	expect([...map]).toEqual([["stateful-test-provider", foreground]]);
+	expect(foreground.released).toEqual([]);
+	expect(foreground.closed).toBe(0);
+	expect([...foreground.prompts]).toEqual([[MAIN, ["live turn"]]]);
+});
+
+test("route-keyed close()-only hosts (like built-in AgyHost) are closed and never leak into the caller map", async () => {
+	interface CloseOnlyHost extends ProviderSessionState {
+		readonly sessionId: string;
+		closed: number;
+	}
+	const createHost = (sessionId: string): CloseOnlyHost => {
+		const host: CloseOnlyHost = {
+			sessionId,
+			closed: 0,
+			close() {
+				host.closed++;
+			},
+		};
+		return host;
+	};
+	const foregroundHost = createHost(MAIN);
+	const callerMap = new Map<string, ProviderSessionState>([[`antigravity-acp:acct:${MAIN}`, foregroundHost]]);
+	const summaryHosts: CloseOnlyHost[] = [];
+	const completeImpl: NonNullable<SummaryOptions["completeImpl"]> = async (_model, ctx, options) => {
+		const sessionId = options.sessionId!;
+		const key = `antigravity-acp:acct:${sessionId}`;
+		const map = options.providerSessionState!;
+		if (!map.has(key)) {
+			const host = createHost(sessionId);
+			summaryHosts.push(host);
+			map.set(key, host);
+		}
+		const prompt = JSON.stringify(ctx.messages);
+		return textReply(prompt.includes(TURN_PREFIX_TEXT) ? "Prefix context" : "Summary");
+	};
+
+	await runCompact({ sessionId: MAIN, providerSessionState: callerMap, completeImpl }, makePreparation(SPLIT_TURN));
+
+	expect([...callerMap]).toEqual([[`antigravity-acp:acct:${MAIN}`, foregroundHost]]);
+	expect(foregroundHost.closed).toBe(0);
+	expect(summaryHosts).toHaveLength(2);
+	expect(summaryHosts.map(host => host.closed)).toEqual([1, 1]);
 });
 
 test.each([SIDE, "MAIN:compact:earlier"])(
 	"direct summary does not nest a reserved route in its ID (%s)",
 	async sessionId => {
-		const { state, requests, completeImpl } = statefulProvider();
-		const providerSessionState = new Map([["stateful-test-provider", state]]);
+		const { states, requests, completeImpl } = statefulProvider();
+		const foreground = new SessionRows();
+		const providerSessionState = new Map<string, ProviderSessionState>([["stateful-test-provider", foreground]]);
 		await runSummary({ sessionId, providerSessionState, completeImpl });
 
 		const id = requests[0]!.sessionId!;
 		expect(id).toMatch(standaloneRoute);
 		expect(requests[0]?.parentSessionId).toBeUndefined();
-		expect(state.released).toEqual([id]);
-		expect(state.closed).toBe(0);
+		expect(requests[0]?.providerSessionState).not.toBe(providerSessionState);
+		expect(states).toHaveLength(1);
+		expect(states[0]!.released).toEqual([id]);
+		expect(states[0]!.closed).toBe(1);
+		expect(foreground.released).toEqual([]);
+		expect(foreground.closed).toBe(0);
 	},
 );
 
 test("direct local summaries without caller state each release their routes and close their own map's state", async () => {
-	const { state, requests, completeImpl } = statefulProvider();
+	const { states, requests, completeImpl } = statefulProvider();
 	await runSummary({ completeImpl });
 	await runSummary({ completeImpl });
 
@@ -122,13 +181,15 @@ test("direct local summaries without caller state each release their routes and 
 	expect(second?.sessionId).toMatch(standaloneRoute);
 	expect(first?.sessionId).not.toBe(second?.sessionId);
 	expect(first?.providerSessionState).not.toBe(second?.providerSessionState);
-	expect(state.released).toEqual([first!.sessionId!, second!.sessionId!]);
-	expect(state.closed).toBe(2);
-	expect([...state.prompts]).toEqual([]);
+	expect(states).toHaveLength(2);
+	expect(states[0]!.released).toEqual([first!.sessionId!]);
+	expect(states[1]!.released).toEqual([second!.sessionId!]);
+	expect(states.map(state => state.closed)).toEqual([1, 1]);
+	expect(states.flatMap(state => [...state.prompts])).toEqual([]);
 });
 
 test("split-turn summaries use distinct routes, even when the caller ID is already a shadow route", async () => {
-	const { state, requests, completeImpl } = statefulProvider((options, prompt) =>
+	const { states, requests, completeImpl } = statefulProvider((options, prompt) =>
 		textReply(
 			prompt.includes(TURN_PREFIX_TEXT)
 				? "Prefix context"
@@ -148,14 +209,16 @@ test("split-turn summaries use distinct routes, even when the caller ID is alrea
 	expect(history?.sessionId).toMatch(standaloneRoute);
 	expect(prefix?.sessionId).toMatch(standalonePrefixRoute);
 	expect(short?.sessionId).toBe(history?.sessionId);
-	expect(state.released).toHaveLength(2);
-	expect(state.released).toContain(history!.sessionId!);
-	expect(state.released).toContain(prefix!.sessionId!);
-	expect([...state.prompts]).toEqual([]);
+	expect(states).toHaveLength(1);
+	expect(states[0]!.released).toHaveLength(2);
+	expect(states[0]!.released).toContain(history!.sessionId!);
+	expect(states[0]!.released).toContain(prefix!.sessionId!);
+	expect(states[0]!.closed).toBe(1);
+	expect([...states[0]!.prompts]).toEqual([]);
 });
 
 test("an external endpoint leaves only the split-turn prefix on an isolated provider route", async () => {
-	const { state, requests, completeImpl } = statefulProvider(() => textReply("Prefix context"));
+	const { states, requests, completeImpl } = statefulProvider(() => textReply("Prefix context"));
 	const endpoint = captureFetch({ summary: "External summary" });
 	const result = await runCompact(
 		{ sessionId: MAIN, providerSessionState: new Map(), completeImpl, fetch: endpoint.fetch },
@@ -169,13 +232,16 @@ test("an external endpoint leaves only the split-turn prefix on an isolated prov
 	expect(requests).toHaveLength(1);
 	const id = requests[0]!.sessionId!;
 	expect(id).toMatch(anchoredPrefixRoute);
-	expect(state.released).toEqual([id]);
+	expect(states).toHaveLength(1);
+	expect(states[0]!.released).toEqual([id]);
+	expect(states[0]!.closed).toBe(1);
 });
 
 test("external-only summaries do not mint or release a provider routing ID", async () => {
 	const uuid = vi.spyOn(crypto, "randomUUID");
-	const { state, requests, completeImpl } = statefulProvider();
-	const providerSessionState = new Map([["stateful-test-provider", state]]);
+	const { states, requests, completeImpl } = statefulProvider();
+	const foreground = new SessionRows();
+	const providerSessionState = new Map<string, ProviderSessionState>([["stateful-test-provider", foreground]]);
 	const endpoint = captureFetch({ summary: "External summary" });
 	const options = { sessionId: MAIN, providerSessionState, completeImpl, fetch: endpoint.fetch };
 
@@ -185,8 +251,9 @@ test("external-only summaries do not mint or release a provider routing ID", asy
 	expect(endpoint.requests).toHaveLength(3);
 	expect(requests).toHaveLength(0);
 	expect(uuid).not.toHaveBeenCalled();
-	expect(state.released).toEqual([]);
-	expect(state.closed).toBe(0);
+	expect(states).toHaveLength(0);
+	expect(foreground.released).toEqual([]);
+	expect(foreground.closed).toBe(0);
 });
 
 test.each(["provider failure", "caller abort"] as const)(
@@ -196,7 +263,7 @@ test.each(["provider failure", "caller abort"] as const)(
 		const fail = Promise.withResolvers<void>();
 		const drain = Promise.withResolvers<void>();
 		const failure = new Error("Prefix service unavailable");
-		const { state, requests, completeImpl } = statefulProvider(async (_options, prompt) => {
+		const { states, requests, completeImpl } = statefulProvider(async (_options, prompt) => {
 			if (prompt.includes(TURN_PREFIX_TEXT)) {
 				await fail.promise;
 				if (mode === "provider failure") throw failure;
@@ -221,16 +288,17 @@ test.each(["provider failure", "caller abort"] as const)(
 			fail.resolve();
 			await afterQueuedJobs();
 			expect(history?.signal?.reason).toBe(failure);
-			expect(state.released).toEqual([]);
+			expect(states[0]!.released).toEqual([]);
 			drain.resolve();
 
 			const error = await outcome;
 			if (mode === "provider failure") expect(error).toBe(failure);
 			else expect(error).toMatchObject({ name: "AbortError", cause: failure });
-			expect(state.released).toHaveLength(2);
-			expect(state.released).toContain(history!.sessionId!);
-			expect(state.released).toContain(prefix!.sessionId!);
-			expect(state.closed).toBe(1);
+			expect(states).toHaveLength(1);
+			expect(states[0]!.released).toHaveLength(2);
+			expect(states[0]!.released).toContain(history!.sessionId!);
+			expect(states[0]!.released).toContain(prefix!.sessionId!);
+			expect(states[0]!.closed).toBe(1);
 		} finally {
 			fail.resolve();
 			drain.resolve();
@@ -240,7 +308,7 @@ test.each(["provider failure", "caller abort"] as const)(
 );
 
 test("an aborted prefix-only request fails compaction without starting a display summary", async () => {
-	const { state, requests, completeImpl } = statefulProvider(() => textReply("Partial prefix", "aborted"));
+	const { states, requests, completeImpl } = statefulProvider(() => textReply("Partial prefix", "aborted"));
 	const run = runCompact(
 		{ sessionId: MAIN, completeImpl },
 		makePreparation({ ...SPLIT_TURN, messagesToSummarize: [] }),
@@ -250,13 +318,14 @@ test("an aborted prefix-only request fails compaction without starting a display
 	expect(requests).toHaveLength(1);
 	const id = requests[0]!.sessionId!;
 	expect(id).toMatch(anchoredPrefixRoute);
-	expect(state.released).toEqual([id]);
-	expect(state.closed).toBe(1);
+	expect(states).toHaveLength(1);
+	expect(states[0]!.released).toEqual([id]);
+	expect(states[0]!.closed).toBe(1);
 });
 
 test("direct summary keeps the provider error and still releases and closes later states if cleanup throws", async () => {
 	const failure = new Error("Summary connection failed");
-	const { state, requests, completeImpl } = statefulProvider(() => {
+	const { states, requests, completeImpl } = statefulProvider(() => {
 		throw failure;
 	});
 	const cleanup: string[] = [];
@@ -279,6 +348,7 @@ test("direct summary keeps the provider error and still releases and closes late
 	expect(await run.catch((error: unknown) => error)).toBe(failure);
 	const id = requests[0]!.sessionId!;
 	expect(cleanup).toEqual([id, "close"]);
-	expect(state.released).toEqual([id]);
-	expect(state.closed).toBe(1);
+	expect(states).toHaveLength(1);
+	expect(states[0]!.released).toEqual([id]);
+	expect(states[0]!.closed).toBe(1);
 });

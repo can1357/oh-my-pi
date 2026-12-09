@@ -3617,7 +3617,9 @@ export class SessionMaintenance {
 		// not count, or a model burning every budget on thinking retries forever.
 		if (assistantTurnDelivered(assistantMessage)) {
 			this.#incompleteRecoveryAttempts = 0;
-			this.#providerCompactRecoveryAttempts = 0;
+			if (assistantMessage.stopReason !== "error" && assistantMessage.stopReason !== "aborted") {
+				this.#providerCompactRecoveryAttempts = 0;
+			}
 		}
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
@@ -4430,8 +4432,8 @@ export class SessionMaintenance {
 					this.#host.obfuscateTextForProvider(customInstructions),
 					signal,
 					{
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 						...options,
+						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)

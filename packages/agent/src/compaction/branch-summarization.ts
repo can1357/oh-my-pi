@@ -17,10 +17,9 @@ import type { AgentMessage } from "../types";
 import type { ReadonlySessionManager, SessionEntry } from "./entries";
 import {
 	type ConvertToLlm,
-	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
-	createCustomMessage,
 	defaultConvertToLlm,
+	getMessageFromEntry,
 } from "./messages";
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
@@ -161,51 +160,28 @@ export function collectEntriesForBranchSummary(
 // ============================================================================
 
 /**
- * Extract AgentMessage from a session entry.
- * Similar to getMessageFromEntry in compaction.ts but also handles compaction entries.
+ * Extract AgentMessage from a session entry for branch summarization.
+ * Reuses compaction's `getMessageFromEntry` and adds compaction-entry conversion
+ * plus useless tool-result skipping.
  */
-function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	switch (entry.type) {
-		case "message":
-			// Useless non-error tool results are dropped by serializeConversation()
-			// downstream. Skip them here so a large useless payload can't eat the
-			// branch-summary token budget and starve older useful entries.
-			if (entry.message.role === "toolResult" && entry.message.useless === true && entry.message.isError !== true) {
-				return undefined;
-			}
-			return entry.message;
-
-		case "custom_message":
-			// A row kept out of context is not conversation: it must not use the summary's budget.
-			if (entry.excludeFromContext) return undefined;
-			return createCustomMessage(
-				entry.customType,
-				entry.content,
-				entry.display,
-				entry.details,
-				entry.timestamp,
-				entry.attribution,
-			);
-
-		case "branch_summary":
-			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
-
-		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
-				shortSummary: entry.shortSummary,
-			});
-
-		// These don't contribute to conversation content
-		case "thinking_level_change":
-		case "model_change":
-		case "custom":
-		case "label":
-		case "service_tier_change":
-		case "ttsr_injection":
-		case "session_init":
-		case "mode_change":
-			return undefined;
+function getBranchMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
+	if (entry.type === "compaction") {
+		return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
+			shortSummary: entry.shortSummary,
+		});
 	}
+	// Useless non-error tool results are dropped by serializeConversation()
+	// downstream. Skip them here so a large useless payload can't eat the
+	// branch-summary token budget and starve older useful entries.
+	if (
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		entry.message.useless === true &&
+		entry.message.isError !== true
+	) {
+		return undefined;
+	}
+	return getMessageFromEntry(entry);
 }
 
 /**
@@ -258,7 +234,7 @@ export function prepareBranchEntries(
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		const message = getMessageFromEntry(entry);
+		const message = getBranchMessageFromEntry(entry);
 		if (!message) continue;
 
 		// Extract file ops from assistant messages (tool calls)

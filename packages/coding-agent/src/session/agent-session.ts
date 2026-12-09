@@ -7357,22 +7357,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return scan.observation;
 	}
 
-	/** Prompt pressure for cache-bridge admission and pricing; billing for ordinary providers. */
+	/** Prompt size (input + cacheRead + cacheWrite) of the last assistant turn, for cache-warmer pricing. */
 	lastPromptTokens(): number {
 		const messages = this.messages;
-		const index = messages.findLastIndex(message => message.role === "assistant");
-		const assistant = messages[index];
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (message.role === "assistant") {
+				const usage = message.usage;
+				return usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+			}
+		}
+		return 0;
+	}
+
+	/** Context occupancy for cache-bridge pressure admission, falling back to billable prompt tokens. */
+	bridgeContextTokens(): number {
 		const model = this.model;
 		if (model && providerManagesServerContext(this.#providerSessionState, model, this.sessionId)) {
-			// Parked tool turns may not have reached the journal yet.
-			if (this.agent.state.isStreaming && isAuthoritativeServerAnchor(assistant, model)) {
-				return assistant.usage.contextTokens + countServerOccupancyTail(this.agent.tokenizer, messages, index);
+			if (this.agent.state.isStreaming) {
+				const messages = this.messages;
+				const index = messages.findLastIndex(message => message.role === "assistant");
+				const assistant = messages[index];
+				if (assistant?.role === "assistant") {
+					return isAuthoritativeServerAnchor(assistant, model)
+						? assistant.usage.contextTokens + countServerOccupancyTail(this.agent.tokenizer, messages, index)
+						: this.lastPromptTokens();
+				}
 			}
 			const occupancy = this.#stats.getServerManagedOccupancy(model);
 			if (occupancy) return occupancy.tokens;
 		}
-		const usage = assistant?.role === "assistant" ? assistant.usage : undefined;
-		return usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+		return this.lastPromptTokens();
 	}
 
 	/**

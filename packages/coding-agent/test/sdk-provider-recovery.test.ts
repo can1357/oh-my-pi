@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { compact, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import { type AssistantMessage, createAssistantMessageEventStream, type Message } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -68,6 +69,7 @@ describe("SDK provider-directed recovery", () => {
 			activeGoal?: boolean;
 			keepRecentTokens?: number;
 			staleArchive?: boolean;
+			errorText?: string;
 		} = {},
 	) {
 		const dir = TempDir.createSync("omp-provider-recovery-");
@@ -127,7 +129,10 @@ describe("SDK provider-directed recovery", () => {
 					void Promise.resolve(options.beforeReply?.(session, call)).then(() => {
 						const reply = options.replies?.[call];
 						if (typeof reply === "number" || reply === "hard-error") {
-							message.content = [];
+							message.content =
+								typeof reply === "number" && options.errorText
+									? [{ type: "text", text: options.errorText }]
+									: [];
 							message.stopReason = "error";
 							message.errorMessage =
 								typeof reply === "number" ? seedError(reply) : "The endpoint rejected the request.";
@@ -300,6 +305,68 @@ describe("SDK provider-directed recovery", () => {
 		expect(providerFailures(session.agent.state.messages)).toEqual([]);
 		expect(stopErrors).toEqual([]);
 		expect(notices).toEqual([expect.stringContaining("2 attempts")]);
+	});
+
+	it("caps at two attempts even when errorRequiresCompaction carries text content", async () => {
+		const errorText = "Cold rebuild exceeded step limit; compact history before retrying.";
+		const { session, sessionManager, requests, compactions, notices } = await create({
+			replies: [429, 500, 503],
+			history: true,
+			keepRecentTokens: 512,
+			errorText,
+			beforeReply: (session, call) =>
+				call === 0 ? session.steer("Add this clarification. ".repeat(200)) : undefined,
+		});
+		await session.prompt(rejectedPrompt);
+		await session.waitForIdle();
+
+		expect(compactions).toEqual(["overflow", "overflow"]);
+		expect(requests.map(request => request.model)).toEqual([primary, primary, primary]);
+		expect(session.getLastAssistantMessage()?.errorMessage).toBe(seedError(503));
+		expect(notices).toEqual([expect.stringContaining("2 attempts")]);
+
+		// Reopening from JSONL keeps the diagnostic visible in the transcript,
+		// while excluding the rejected turn from model-facing context and `/compact` summaries.
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!);
+		const reopenedTranscript = reopened.buildSessionContext({ transcript: true });
+		expect(providerFailures(reopenedTranscript.messages)).toContainEqual(
+			expect.objectContaining({
+				errorMessage: seedError(503),
+				errorRequiresCompaction: true,
+				content: [{ type: "text", text: errorText }],
+			}),
+		);
+		const reopenedModelContext = reopened.buildSessionContext();
+		expect(providerFailures(reopenedModelContext.messages)).toEqual([]);
+
+		// Real compaction preparation and summary serialization must also exclude the diagnostic,
+		// whether it sits in the summarized history or the kept tail.
+		reopened.appendMessage({
+			role: "user",
+			content: "Proceed after reading the terminal notice.",
+			timestamp: Date.now(),
+		});
+		const preparation = prepareCompaction(reopened.getBranch(), {
+			enabled: true,
+			reserveTokens: 128,
+			keepRecentTokens: 16,
+		});
+		expect(preparation).toBeDefined();
+		const summaryPrompts: string[] = [];
+		await compact(preparation!, session.model!, "test-key", undefined, undefined, {
+			oneshotRetry: false,
+			completeImpl: async (model, ctx) => {
+				summaryPrompts.push(ctx.messages.map(text).join("\n"));
+				return { ...createAssistantMessage("Clean summary."), api, provider, model: model.id };
+			},
+		});
+		expect(summaryPrompts).toHaveLength(2);
+		expect(summaryPrompts[0]).toContain("Add this clarification.");
+		expect(summaryPrompts[1]).toContain("Proceed after reading the terminal notice.");
+		for (const prompt of summaryPrompts) {
+			expect(prompt).not.toContain(errorText);
+			expect(prompt).not.toContain(seedError(503));
+		}
 	});
 
 	it.each([

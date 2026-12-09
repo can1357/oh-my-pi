@@ -878,6 +878,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						event.error.errorRequiresCompaction !== true &&
 						isRetryableUpstreamError(
 							model,
 							event.error,

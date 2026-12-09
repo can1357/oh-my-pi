@@ -594,7 +594,9 @@ export function buildSessionContext(
 			if (
 				!options?.transcript &&
 				entry.message.role === "assistant" &&
-				(entry.message.retryRecovery || isEmptyErrorTurn(entry.message))
+				(entry.message.retryRecovery ||
+					isEmptyErrorTurn(entry.message) ||
+					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
 			) {
 				return;
 			}

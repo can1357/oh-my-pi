@@ -885,9 +885,19 @@ describe("cache warmer rent and buy-out", () => {
 	});
 
 	test.each([
-		{ label: "declines after silent compaction despite high billing", contextTokens: 20_000, input: 400_000 },
-		{ label: "admits at zero billing based on server pressure", contextTokens: 700_000, input: 0 },
-	])("server-managed bridge $label", async ({ contextTokens, input }) => {
+		{
+			label: "declines after silent compaction despite high billing",
+			contextTokens: 20_000,
+			input: 400_000,
+			admits: false,
+		},
+		{
+			label: "admits from server occupancy while pricing on real billing",
+			contextTokens: 700_000,
+			input: 25_000,
+			admits: true,
+		},
+	])("server-managed bridge $label", async ({ contextTokens, input, admits }) => {
 		vi.useRealTimers();
 		const model = makeModel({ contextWindow: 1_000_000 });
 		const parked = Promise.withResolvers<void>();
@@ -918,16 +928,22 @@ describe("cache warmer rent and buy-out", () => {
 		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
 		const compactions: number[] = [];
 		const estimates: number[] = [];
+		const billing: number[] = [];
 		const pressure: number[] = [];
 		const h = harness({
 			getMode: () => "streaming",
 			getPromptTokens: () => {
 				const tokens = session.lastPromptTokens();
-				pressure.push(tokens);
+				billing.push(tokens);
 				return tokens;
 			},
 			bridge: bridge("armed", compactions, {
 				strategy: () => "compact",
+				contextTokens: () => {
+					const tokens = session.bridgeContextTokens();
+					pressure.push(tokens);
+					return tokens;
+				},
 				estimate: tokens => {
 					estimates.push(tokens);
 					return { summaryTokens: 5_000, keptTokens: 20_000 };
@@ -946,17 +962,269 @@ describe("cache warmer rent and buy-out", () => {
 			start(h, {}, model);
 			expect(h.warmer.status.decision?.economicsAvailable).toBe(true);
 			await advance(240_000);
+			expect(billing).toContain(input);
 			expect(pressure).toContain(contextTokens);
 
-			if (input > 0) {
+			if (!admits) {
 				expect(estimates).toEqual([]);
 				expect(compactions).toEqual([]);
 			} else {
-				expect(estimates).toContain(700_000);
+				expect(estimates).toContain(input);
 				expect(compactions).toHaveLength(1);
-				expect(h.warmer.status.decision?.compactCost).toBeCloseTo(0.354, 9);
+				expect(h.warmer.status.decision?.compactCost).toBeCloseTo(0.1515, 9);
+				expect(h.replays).toHaveLength(0);
 			}
 		} finally {
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
+	});
+
+	test.each(["keepalive", "compact"] as const)(
+		"zero-billing server occupancy never fabricates cache savings or replays under %s",
+		async strategy => {
+			vi.useRealTimers();
+			const model = makeModel({ contextWindow: 1_000_000 });
+			const parked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const tool: AgentTool = {
+				name: "held",
+				label: "Held tool",
+				description: "Keep the model at a tool boundary",
+				parameters: type({}),
+				execute: async () => {
+					parked.resolve();
+					await release.promise;
+					return { content: [{ type: "text", text: "Tool complete." }] };
+				},
+			};
+			const { session } = createTestSession({
+				model,
+				tools: [tool],
+				mock: { provider: model.provider, id: model.id },
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+						usage: { input: 0, contextTokens: 700_000, contextTokensSource: "server" },
+					},
+					{ content: ["Done."] },
+				],
+			});
+			session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+			const compactions: number[] = [];
+			const h = harness({
+				getMode: () => "streaming",
+				getPromptTokens: () => session.lastPromptTokens(),
+				bridge: bridge("armed", compactions, {
+					strategy: () => strategy,
+					contextTokens: () => session.bridgeContextTokens(),
+				}),
+			});
+			const prompt = session.prompt("Continue");
+			try {
+				await Promise.race([
+					parked.promise,
+					prompt.then(() => {
+						throw new Error("The tool never parked");
+					}),
+				]);
+				expect(session.lastPromptTokens()).toBe(0);
+				expect(session.bridgeContextTokens()).toBe(700_000);
+				vi.useFakeTimers();
+				start(h, {}, model);
+				expect(h.warmer.status).toMatchObject({
+					state: "inactive",
+					reason: "cache economics unavailable",
+				});
+				await advance(SHORT_DELAY_MS);
+				expect(h.warmer.status).toMatchObject({
+					state: "inactive",
+					reason: "cache economics unavailable",
+				});
+				expect(h.replays).toHaveLength(0);
+				expect(compactions).toEqual([]);
+			} finally {
+				release.resolve();
+				h.warmer.cancel();
+				vi.useRealTimers();
+				await prompt;
+			}
+		},
+	);
+
+	test("zero-billing server occupancy offers no compactCost and rejects compact overrides on a 1h tier", async () => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input: 0, contextTokens: 700_000, contextTokensSource: "server" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		const compactions: number[] = [];
+		const decisions: Array<{ action: string; compactCost: number | undefined }> = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => session.lastPromptTokens(),
+			decide: async event => {
+				decisions.push({ action: event.action, compactCost: event.compactCost });
+				return "compact";
+			},
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				contextTokens: () => session.bridgeContextTokens(),
+			}),
+		});
+		const prompt = session.prompt("Continue");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			expect(session.lastPromptTokens()).toBe(0);
+			expect(session.bridgeContextTokens()).toBe(700_000);
+			vi.useFakeTimers();
+			start(h, { cacheRetention: "long" }, model);
+			await advance(LONG_DELAY_MS);
+			expect(decisions).toEqual([{ action: "stop", compactCost: undefined }]);
+			expect(h.warmer.status).toMatchObject({
+				state: "inactive",
+				reason: "cache economics unavailable",
+			});
+			expect(compactions).toEqual([]);
+			expect(h.replays).toHaveLength(0);
+		} finally {
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
+	});
+
+	test("live estimate-only parked tool turn does not resurrect an older persisted server anchor", async () => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: ["Earlier settled turn."],
+					usage: { input: 100_000, contextTokens: 700_000, contextTokensSource: "server" },
+				},
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input: 20_000, contextTokens: 20_000, contextTokensSource: "estimate" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		await session.prompt("Turn 1");
+		expect(session.bridgeContextTokens()).toBeGreaterThanOrEqual(700_000);
+
+		let prePersistenceSample:
+			| {
+					isStreaming: boolean;
+					liveSource: string | undefined;
+					persistedSource: string | undefined;
+					lastPrompt: number;
+					bridgeTokens: number;
+			  }
+			| undefined;
+		const unsubscribe = session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				event.message.usage.contextTokensSource === "estimate"
+			) {
+				const liveAssistant = session.messages.findLast(message => message.role === "assistant");
+				const persistedAssistant = session.sessionManager
+					.getBranchView()
+					.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+				prePersistenceSample = {
+					isStreaming: session.agent.state.isStreaming,
+					liveSource: liveAssistant?.role === "assistant" ? liveAssistant.usage.contextTokensSource : undefined,
+					persistedSource:
+						persistedAssistant?.type === "message" && persistedAssistant.message.role === "assistant"
+							? persistedAssistant.message.usage.contextTokensSource
+							: undefined,
+					lastPrompt: session.lastPromptTokens(),
+					bridgeTokens: session.bridgeContextTokens(),
+				};
+			}
+		});
+
+		const compactions: number[] = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => session.lastPromptTokens(),
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				contextTokens: () => session.bridgeContextTokens(),
+			}),
+		});
+		const prompt = session.prompt("Turn 2");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			expect(prePersistenceSample).toEqual({
+				isStreaming: true,
+				liveSource: "estimate",
+				persistedSource: "server",
+				lastPrompt: 20_000,
+				bridgeTokens: 20_000,
+			});
+			expect(session.lastPromptTokens()).toBe(20_000);
+			expect(session.bridgeContextTokens()).toBe(20_000);
+			vi.useFakeTimers();
+			start(h, {}, model);
+			await advance(SHORT_DELAY_MS);
+			expect(compactions).toEqual([]);
+		} finally {
+			unsubscribe();
 			release.resolve();
 			h.warmer.cancel();
 			vi.useRealTimers();

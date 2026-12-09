@@ -193,6 +193,8 @@ describe("AgentSession session stats", () => {
 		expect(stats.assistantMessages).toBe(1);
 		expect(stats.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 		expect(stats.cost).toBe(0);
+		expect(session.lastPromptTokens()).toBe(0);
+		expect(session.bridgeContextTokens()).toBe(0);
 
 		// Lifecycle events still flow over the usage-less history.
 		const lifecycleEvents: string[] = [];
