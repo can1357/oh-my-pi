@@ -4,11 +4,11 @@
 
 ### Added
 
-- `PI_TUI_CELL_ASPECT` sets the displayed text cell's width/height used to lay out images, for terminals whose cell shape cannot be detected (e.g. a portable or zoomed Windows Terminal).
+- `PI_TUI_CELL_ASPECT` sets the displayed text cell's width/height used to lay out images, for terminals whose cell shape cannot be detected (e.g. a portable or zoomed Windows Terminal) ([#22391](https://github.com/can1357/oh-my-pi/pull/22391)).
 
 ### Fixed
 
-- Fixed inline images in Windows Terminal looking slightly squashed or stretched with fonts whose cells are not 1:2 (e.g. Cascadia Mono): the cell shape now comes from the profile's font, including one set by a fragment file.
+- Fixed inline images in Windows Terminal looking slightly squashed or stretched with fonts whose cells are not 1:2 (e.g. Cascadia Mono): the cell shape now comes from the profile's font, including one set by a fragment file ([#22391](https://github.com/can1357/oh-my-pi/pull/22391)).
 
 - Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 - Fixed images scaled to fit a width or height cap being squeezed horizontally to whole columns instead of keeping their aspect ratio ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
