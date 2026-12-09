@@ -207,7 +207,7 @@ class "gemini" {
 		revision ">=2" {
 			web-search "gemini"
 			web-search-model "gemini-2.5-flash"
-			image-model "gemini-3-pro-image"
+			image-model "gemini-nano-banana-3"
 		}
 	}
 }
@@ -224,9 +224,12 @@ class "gemini" {
 	}
 }
 
-// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Gemini 3.x
-// bills a fixed 1,120-token budget per image regardless of pixels: 2048px packs
-// more chars per frame at the same bill.
+// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Gemini 3+
+// bills a fixed budget per image regardless of pixels: 2048px packs more chars
+// per frame at the same bill. Gemini 4 Neon reads it at the text ceiling on
+// tool output (snapcompact research/bench_tool.py: F1 .998; 1568px 1.000 on
+// 1.5x the frames; `8on16-bw` .549, denser grids exhaust reasoning) and
+// recalls 800k chars of prose better than at 1568px (mono_prod.py: .925 vs .898).
 class "gemini" {
 	snapcompact-variant "8on22-bw"
 	snapcompact-frame-size 2048

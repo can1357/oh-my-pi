@@ -49,7 +49,7 @@ describe("local memory injection scope", () => {
 		await Bun.write(path.join(getMemoryRoot(agentDir, projectCwd), "memory_summary.md"), "PROJECT_SCOPE_SUMMARY\n");
 		await Bun.write(path.join(getMemoryRoot(agentDir, hostCwd), "learned.md"), "- HOST_SCOPE_LESSON\n");
 
-		const settings = Settings.isolated({ "async.enabled": false, "memory.backend": "local" });
+		const settings = Settings.isolated({ "memory.backend": "local" });
 		await settings.reloadForCwd(hostCwd);
 		const result = await createAgentSession({
 			cwd: projectCwd,

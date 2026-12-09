@@ -68,8 +68,9 @@ function bashSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionId: () => cwd,
+		backgroundLifecycle: "interactive",
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 		toolCommands,
 		isToolActive: name => name === "bash",
 		...overrides,
@@ -101,8 +102,8 @@ async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithRes
 	verdict.resolve();
 }
 
-async function run(tool: BashTool, command: string, context?: AgentToolContext) {
-	const result = await tool.execute("bash-tool-commands", { command }, undefined, undefined, context);
+async function run(tool: BashTool, command: string, context?: AgentToolContext, timeout?: number) {
+	const result = await tool.execute("bash-tool-commands", { command, timeout }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
 }
@@ -237,13 +238,40 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
+		const { result, text } = await run(
+			new BashTool(bashSession([flagTool("fake", executed)])),
+			"fake --flag v --help",
+		);
 
 		expect(text).toContain("--flag");
 		expect(executed).toEqual([]);
 		expect(result.details?.toolCommands).toEqual([
 			expect.objectContaining({ tool: "fake", mode: "help", exitCode: 0 }),
 		]);
+	});
+
+	it("resolves paths from the shell directory after cd unless a tool cwd was supplied", async () => {
+		const reader: Tool = {
+			name: "reader",
+			label: "Reader",
+			description: "Reads a file relative to its working directory.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, path: { type: "string" } },
+				required: ["path"],
+			},
+			async execute(_id, args) {
+				const { cwd: base, path: file } = args as { cwd?: string; path: string };
+				return { content: [{ type: "text", text: await Bun.file(path.resolve(base ?? cwd, file)).text() }] };
+			},
+		};
+		await Bun.write(path.join(cwd, "input.txt"), "session directory\n");
+		await Bun.write(path.join(cwd, "subdir", "input.txt"), "shell directory\n");
+		const bash = new BashTool(bashSession([reader]));
+		const implicit = await run(bash, "cd subdir && reader --path input.txt");
+		expect(implicit.text).toContain("shell directory");
+		const explicit = await run(bash, `cd subdir && reader --cwd '${cwd}' --path input.txt`);
+		expect(explicit.text).toContain("session directory");
 	});
 
 	it("attaches a tool's image to the bash result and saves it to a linked file", async () => {
@@ -319,7 +347,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		await Bun.write(shellPath, "");
 		const tool = new BashTool(
 			bashSession([flagTool("fake")], {
-				settings: Settings.isolated({ "bash.autoBackground.enabled": false, shellPath }),
+				settings: Settings.isolated({ shellPath }),
 				getClientBridge: () => bridge,
 			}),
 		);
@@ -340,7 +368,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		let proposals = 0;
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
 					proposals++;
@@ -351,7 +379,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan", agentContext());
+			const pending = run(tool, "propose my-plan", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
 			// The user answers well after the threshold; real time, since the native shell runs the line.
 			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
@@ -369,7 +397,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const asked = Promise.withResolvers<void>();
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => {
 					asked.resolve();
@@ -379,7 +407,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			}),
 		);
 		try {
-			const pending = run(tool, "propose my-plan && echo decided", agentContext());
+			const pending = run(tool, "propose my-plan && echo decided", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
 			await answerPastThreshold(asked.promise, verdict);
 			const { result, text } = await pending;
 			expect(result.details?.async).toBeUndefined();
@@ -418,13 +446,13 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const manager = new AsyncJobManager({});
 		const tool = new BashTool(
 			bashSession([], {
-				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
 			}),
 		);
 		try {
-			const { result } = await run(tool, "propose my-plan && sleep 1", agentContext());
+			const { result } = await run(tool, "propose my-plan && sleep 0.5", agentContext(), 1.2);
 			expect(result.details?.async?.state).toBe("running");
 			await manager.waitForAll();
 		} finally {
@@ -456,7 +484,7 @@ describe("eval sh() bash interceptor (#20033)", () => {
 	});
 	function interceptedSession(enabled: boolean): ToolSession {
 		return bashSession([], {
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": enabled }),
 			getToolContext: () => ({ toolNames: ["bash", "read"] }) as unknown as AgentToolContext,
 		});
 	}

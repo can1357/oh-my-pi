@@ -685,6 +685,8 @@ pub struct Usage {
 	pub aiu: Option<Map<String, Value>>,
 	/// The model reports AI credits and this call's billing frame never arrived.
 	pub aiu_missing: Option<bool>,
+	/// The provider reported no token counts: they and `cost` are unknown, not zero.
+	pub tokens_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -737,6 +739,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.aiu_missing {
 			map.serialize_entry("aiuMissing", value)?;
 		}
+		if let Some(value) = &self.tokens_missing {
+			map.serialize_entry("tokensMissing", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"input" if self.input.is_some() => continue,
@@ -754,6 +759,7 @@ impl Serialize for Usage {
 				"credits" if self.credits.is_some() => continue,
 				"aiu" if self.aiu.is_some() => continue,
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
+				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -781,6 +787,7 @@ impl<'de> Deserialize<'de> for Usage {
 			credits: take(&mut extra, "credits"),
 			aiu: take(&mut extra, "aiu"),
 			aiu_missing: take(&mut extra, "aiuMissing"),
+			tokens_missing: take(&mut extra, "tokensMissing"),
 			extra,
 		})
 	}
@@ -3193,6 +3200,20 @@ pub struct SessionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishedShellJob {
+	pub id: String,
+	pub token: i64,
+	pub label: String,
+	#[serde(rename = "observeOnly")]
+	pub observe_only: bool,
+	pub streams: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pid: Option<i64>,
+	#[serde(rename = "deadlineAt", default, skip_serializing_if = "Option::is_none")]
+	pub deadline_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BashResult {
 	pub output: String,
 	pub cancelled: bool,
@@ -3205,6 +3226,9 @@ pub struct BashResult {
 	pub output_lines: i64,
 	#[serde(rename = "outputBytes")]
 	pub output_bytes: i64,
+	/// Jobs the command left running, independent of its own exit code.
+	#[serde(rename = "backgroundJobs", default, skip_serializing_if = "Option::is_none")]
+	pub background_jobs: Option<Vec<PublishedShellJob>>,
 	#[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
@@ -3489,6 +3513,9 @@ pub struct SessionStats {
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub credits: Option<SessionCredits>,
+	/// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	#[serde(rename = "tokensMissingCalls", default, skip_serializing_if = "Option::is_none")]
+	pub tokens_missing_calls: Option<i64>,
 	/// Server-reported AI credits of the session and its subagent tree.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub aiu: Option<SessionAiu>,
@@ -3750,6 +3777,10 @@ pub enum AutoCompactionAction {
 	Handoff,
 	#[serde(rename = "shake")]
 	Shake,
+	#[serde(rename = "spotlight")]
+	Spotlight,
+	#[serde(rename = "smolscan")]
+	Smolscan,
 	#[serde(rename = "snapcompact")]
 	Snapcompact,
 }
@@ -3762,6 +3793,8 @@ impl AutoCompactionAction {
 			Self::Remote => "remote",
 			Self::Handoff => "handoff",
 			Self::Shake => "shake",
+			Self::Spotlight => "spotlight",
+			Self::Smolscan => "smolscan",
 			Self::Snapcompact => "snapcompact",
 		}
 	}

@@ -50,6 +50,14 @@ export interface FocusProbe {
 	report(id: string): Promise<FocusSessionReport>;
 	/** Drop every queued follow-up for good, as queue editing does. */
 	dropFollowUps(id: string): Promise<void>;
+	/** Begin a request trace on the session and record one frame (the fixture's stream does not trace). */
+	beginRequest(id: string): Promise<void>;
+	/** End the session's live request trace. */
+	endRequest(id: string): Promise<void>;
+	/** Whether the session's live request is marked as restarting. */
+	restarting(id: string): Promise<boolean>;
+	/** Record an event on the session's raw SSE capture. */
+	recordRawSse(id: string, data: string): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -174,6 +182,22 @@ const probe: FocusProbe = {
 	dropFollowUps: async id => {
 		const session = local(id);
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
+	},
+	beginRequest: async id => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("bundled model missing");
+		local(id).requests.begin(model).instrument({}).onSseEvent?.({ event: "message_start", data: "{}", raw: [] });
+	},
+	endRequest: async id => {
+		local(id).requests.release();
+	},
+	restarting: async id => local(id).requests.live?.restarting ?? false,
+	recordRawSse: async (id, data) => {
+		local(id).rawSseDebugBuffer.recordEvent({
+			event: "message",
+			data,
+			raw: ["event: message", `data: ${data}`],
+		});
 	},
 };
 

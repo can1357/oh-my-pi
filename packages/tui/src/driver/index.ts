@@ -9,6 +9,7 @@
  * the log while the driver runs (see `terminal-output-guard`).
  */
 import * as tty from "node:tty";
+import { isolateThreadStartsFromConsole } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
@@ -128,6 +129,12 @@ export function createTerminalDriver(
 		!options.stdout &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true;
+	// A console whose terminal stops reading blocks every thread start, and JSC waits for the GC/JIT
+	// helper threads it starts lazily (as does the pool behind the sink's async writes): without this
+	// a stalled terminal froze the whole process.
+	if (process.platform === "win32" && process.stdout.isTTY === true && !isolateThreadStartsFromConsole()) {
+		logger.debug("thread starts still wait on the console: unexpected KernelBase loader entry");
+	}
 	// Our own descriptor of that terminal: fd 1 goes to the log while we run, so frames, geometry and
 	// resizes come from here. Without one (Windows, a descriptor that cannot be reopened) fd 1 stays ours.
 	const outputFd = ownsProcessTerminal ? terminalOutputFd() : null;

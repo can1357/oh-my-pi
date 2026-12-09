@@ -72,7 +72,6 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
-				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 				...(opts.offline ? { "models.offline": true } : {}),

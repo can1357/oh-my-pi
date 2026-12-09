@@ -449,34 +449,31 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame",
-		async () => {
-			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
-			const outPath = path.join(dir, "restore.bin");
-			const appendFd = fs.openSync(outPath, "a");
-			try {
-				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
-				const { driver } = await setup({}, sink);
+	it("emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
+		const outPath = path.join(dir, "restore.bin");
+		const appendFd = fs.openSync(outPath, "a");
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+			const { driver } = await setup({}, sink);
 
-				driver.writeRaw("F".repeat(100 * 1024));
-				expect(sink.pending()).toBeGreaterThan(0);
-				const stopping = driver.stop();
-				driver.restoreNow();
+			driver.writeRaw("F".repeat(100 * 1024));
+			expect(sink.pending()).toBeGreaterThan(0);
+			const stopping = driver.stop();
+			driver.restoreNow();
 
-				await sink.flush();
-				await stopping;
+			await sink.flush();
+			await stopping;
 
-				const text = await Bun.file(outPath).text();
-				expect(text).toContain(STREAM_RESET);
-				expect(text).toContain(CURSOR_SHOW);
-				expect(text).toContain("<restore>");
-			} finally {
-				fs.closeSync(appendFd);
-				fs.rmSync(dir, { recursive: true, force: true });
-			}
-		},
-	);
+			const text = await Bun.file(outPath).text();
+			expect(text).toContain(STREAM_RESET);
+			expect(text).toContain(CURSOR_SHOW);
+			expect(text).toContain("<restore>");
+		} finally {
+			fs.closeSync(appendFd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 
 	it("does not re-emit <input-restore> in handBack when restoreNow() interrupts stop() during drainInput", async () => {
 		const drainGate = Promise.withResolvers<void>();

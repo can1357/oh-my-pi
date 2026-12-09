@@ -5,6 +5,8 @@ import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
+import { releaseShellSessions } from "../src/exec/bash-executor";
+import { runEvalShell } from "../src/eval/shell-bridge";
 import { WriteTool } from "../src/tools/write";
 
 let dir: TempDir;
@@ -15,10 +17,10 @@ function session(file: string | null = null): ToolSession {
 		cwd: dir.path(),
 		hasUI: false,
 		getSessionFile: () => file,
-		getSessionId: () => "session-bg",
+		getSessionId: () => dir.path(),
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
-		settings: Settings.isolated({}),
+		settings: Settings.isolated(),
 	};
 }
 
@@ -28,8 +30,112 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+	manager.cancelAll();
 	await manager.dispose();
+	releaseShellSessions(dir.path());
 	await dir.remove();
+});
+
+it("returns a short command inline without claiming any background work", async () => {
+	const result = await new BashTool(session()).execute("inline", { command: "printf 'ready'" });
+	const text = result.content.find(part => part.type === "text")?.text;
+	expect(text).toContain("ready");
+	expect(text).not.toContain("proc://");
+	expect(result.details?.async).toBeUndefined();
+	expect(result.details?.backgroundJobs).toBeUndefined();
+	expect(manager.getAllJobs()).toEqual([]);
+});
+
+it("refuses an unbounded strict-scope command before any side effect", async () => {
+	const tool = new BashTool({ ...session(), strictJobScope: true });
+	await expect(tool.execute("unbounded", { command: "echo started > marker", timeout: 0 })).rejects.toThrow(
+		"finite timeout",
+	);
+	expect(await Bun.file(dir.join("marker")).exists()).toBe(false);
+	expect(manager.getAllJobs()).toEqual([]);
+});
+
+it("refuses a shell launch at capacity without starting untracked work", async () => {
+	const full = new AsyncJobManager({ maxRunningJobs: 1 });
+	const gate = Promise.withResolvers<string>();
+	full.register("task", "occupied slot", () => gate.promise);
+	try {
+		const tool = new BashTool({ ...session(), asyncJobManager: full });
+		const result = await tool.execute("no-slot", { command: "echo ran > marker &" });
+		expect(result.isError).toBe(true);
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("background job limit") });
+		expect(result.details?.backgroundJobs).toBeUndefined();
+		expect(full.getAllJobs().map(job => job.type)).toEqual(["task"]);
+		expect(await Bun.file(dir.join("marker")).exists()).toBe(false);
+	} finally {
+		gate.resolve("done");
+		await full.dispose();
+	}
+});
+
+it("publishes each survivor before returning a failing launcher, and preserves each status", async () => {
+	const tool = new BashTool(session());
+	const result = await tool.execute("two", {
+		command:
+			"(until test -e finish; do sleep 0.02; done; exit 3) & (until test -e finish; do sleep 0.02; done; exit 7) & echo started; exit 2",
+	});
+	expect(result.details?.exitCode).toBe(2);
+	const jobs = result.details?.backgroundJobs ?? [];
+	expect(new Set(jobs.map(job => job.id)).size).toBe(2);
+	const text = result.content.find(part => part.type === "text")?.text;
+	for (const { id } of jobs) {
+		expect(text).toContain(`proc://${id}`);
+		const job = manager.getJob(id);
+		expect(job).toMatchObject({ status: "running", holdsRun: false, origin: "shellChild" });
+		expect(job?.deadlineAt).toBeUndefined();
+	}
+	await Bun.write(dir.join("finish"), "");
+	await manager.waitForAll();
+	expect(jobs.map(({ id }) => manager.getJob(id)?.errorText).sort()).toEqual(["exit 3", "exit 7"]);
+});
+
+it("publishes the still-live child of a handed-off unit to its current owner", async () => {
+	const tool = new BashTool({ ...session(), getAgentId: () => "worker" });
+	const result = await tool.execute("outer", {
+		command: "(until test -e release-outer; do sleep 0.02; done; sleep 20 & exit 3) & echo started",
+	});
+	const id = result.details?.backgroundJobs?.[0]?.id;
+	const outer = id && manager.getJob(id);
+	if (!outer) throw new Error("expected outer unit");
+	manager.transferJobs("worker", "parent");
+	await Bun.write(dir.join("release-outer"), "");
+	await outer.promise;
+	const [inner] = manager.getRunningJobs({ ownerId: "parent" });
+	if (!inner) throw new Error("expected surviving inner unit");
+	expect(outer.errorText).toContain(`proc://${inner.id}`);
+	expect(manager.cancel(inner.id, { ownerId: "worker" })).toBe(false);
+	expect(manager.cancel(inner.id, { ownerId: "parent" })).toBe(true);
+	await inner.promise;
+});
+
+it("keeps the absolute finite deadline after the root spent part of it in the foreground", async () => {
+	const tool = new BashTool({ ...session(), backgroundLifecycle: "interactive", timedPromotion: false });
+	const result = await tool.execute("deadline", { command: "sleep 30 & sleep 0.3", timeout: 2 });
+	const child = result.details?.backgroundJobs?.[0];
+	if (!child?.deadlineAt) throw new Error("expected a finite child deadline");
+	const job = manager.getJob(child.id);
+	if (!job) throw new Error("expected registered job");
+	expect(job.holdsRun).toBe(true);
+	// A fresh 2s budget at publication instead of launch would exceed the child's start by ~300ms.
+	expect(child.deadlineAt - job.startTime).toBeLessThan(2_100);
+	await job.promise;
+	expect(job.status).toBe("failed");
+	expect(job.errorText).toContain("timed out");
+});
+
+it("publishes children of eval sh without substituting their status for the root's", async () => {
+	const result = await runEvalShell({ command: "sleep 30 & exit 6" }, { session: session() });
+	expect(result.exitCode).toBe(6);
+	const [child] = manager.getRunningJobs();
+	expect(child?.origin).toBe("shellChild");
+	expect(result.output).toContain(`proc://${child.id}`);
+	expect(manager.cancel(child.id)).toBe(true);
+	await child.promise;
 });
 
 it.skipIf(process.platform === "win32")(
@@ -44,7 +150,7 @@ it.skipIf(process.platform === "win32")(
 		const ready = Promise.withResolvers<void>();
 		const result = await tool.execute(
 			"term-cleanup",
-			{ command: `sh ${JSON.stringify(script)}`, async: true, timeout: 0 },
+			{ command: `sh ${JSON.stringify(script)}`, timeout: 1 },
 			undefined,
 			update => {
 				if (update.content?.some(block => block.type === "text" && block.text.includes("ready"))) ready.resolve();
@@ -86,9 +192,9 @@ it.skipIf(process.platform === "win32")("gives a background job the session iden
 	const sessionFile = dir.join("sessions", "bg.jsonl");
 	const result = await new BashTool(session(sessionFile)).execute("bg-env", {
 		command: `printf '%s|%s|%s' "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_TOOL_CALL_ID" > env.txt`,
-		async: true,
+		timeout: 1,
 	});
 	if (!result.details?.async?.jobId) throw new Error("expected background job");
 	await manager.waitForAll();
-	expect(await Bun.file(dir.join("env.txt")).text()).toBe(`session-bg|${sessionFile}|bg-env`);
+	expect(await Bun.file(dir.join("env.txt")).text()).toBe(`${dir.path()}|${sessionFile}|bg-env`);
 });

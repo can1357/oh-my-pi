@@ -1511,6 +1511,16 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = { ...chat, ...pickResponsesOnly(responses) };
 	} else if (specUsesApi(spec, "openai-completions")) {
 		compat = resolveOpenAICompletionsPolicy(spec, facts, axes);
+	} else if (specUsesApi(spec, "openai-images")) {
+		// Image endpoints read only `compat.extraBody` (e.g. SenseNova's `watermark: false`); a row
+		// configuring one resolves the shared OpenAI-compatible record, the rest keep no compat.
+		compat = spec.compat?.extraBody
+			? resolveOpenAICompletionsPolicy(
+					{ ...spec, api: "openai-completions", remoteCompaction: undefined },
+					facts,
+					axes,
+				)
+			: undefined;
 	} else if (
 		specUsesApi(spec, "openai-responses") ||
 		specUsesApi(spec, "azure-openai-responses") ||

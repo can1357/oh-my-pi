@@ -193,8 +193,8 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		}
 		if (!details?.hits) {
 			const progress = resultText(result);
-			if (state.isPartial || !progress) {
-				return callView(args, progress ? [[{ s: "muted", t: progress, fx: "shimmer" }]] : undefined);
+			if (state.isPartial && !state.cancelled && progress) {
+				return callView(args, [[{ s: "muted", t: progress, fx: "shimmer" }]]);
 			}
 			return callView(args);
 		}

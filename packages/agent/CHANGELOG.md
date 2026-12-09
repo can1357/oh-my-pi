@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An error turn from a throw with no HTTP status or error kind (a harness bug, hook, or gate) is marked `errorInternal` and logged with its stack; event listener failures log their stack too
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

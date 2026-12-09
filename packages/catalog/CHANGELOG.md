@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
+- Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
+- Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan allowance
+- Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
+- Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
+- Added Google Search grounding to Google AI Ultra plan models
+- Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go models
+
+### Changed
+
+- `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
+- The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
+- Devin's Gemini 4 Carbon and Hydrogen draw snapcompact frames at Gemini's 2048px again, like every other Gemini 4 model
+- OpenCode Go's Gemini 4 Argon models (`gemini-4-argon`, `gemini-4-argon-contributor`) generate images with Nano Banana 3 instead of Nano Banana Pro
+
+### Fixed
+
+- SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
+- The free SubQ Savant 1.4 on OpenCode Go now offers its published `low`, `high` and `max` reasoning efforts with `high` as the default, so asking for `max` no longer silently runs a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev))
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `@oh-my-pi/pi-utils/xml`; use `Bun.XML.parse` for XML documents
+
+### Added
+
+- Added the `onComment` option to `readSseEvents`; `readSseJson` and `readSseJsonOrText` observers now receive keep-alive comments as frames with `comment` set
+
+### Changed
+
+- Hex colors in 16- and 256-color terminals now use Bun's palette selection; truecolor output and style resets are unchanged
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

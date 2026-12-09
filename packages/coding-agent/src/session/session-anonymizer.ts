@@ -115,6 +115,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
+		"errorInternal",
 		"duration",
 		"ttft",
 		"dt",
