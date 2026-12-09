@@ -7,32 +7,21 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { PrDiffFile, PrDiffPayload } from "../tools/gh-pr-diff";
 import type { ViewLookupResult } from "../tools/gh-view";
 import { formatFreshnessNote } from "../tools/github-cache";
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import type { InternalResource, InternalUrl, ResolveContext } from "./types";
 
 /**
- * Resolve the working directory the protocol should use.
- *
- * Order:
- * 1. Caller-supplied `context.cwd` (the session that initiated `read`).
- * 2. First registered session via `AgentRegistry` (single-session fallback).
- * 3. `process.cwd()` (last resort).
- *
- * Use the caller's settings separately when inferring an implicit repository.
+ * Implicit Git and forge URLs use the checkout selected by the calling session.
+ * Explicit forge targets keep the caller's cwd, including for host trust checks.
+ * Without a caller, fall back to the first registered session's cwd, then process.cwd().
  */
-export function resolveCwd(context: ResolveContext | undefined): string {
+export function resolveCwd(context: ResolveContext | undefined, explicitTarget?: string): string {
+	if (!explicitTarget && context?.activeRepoRoot) return context.activeRepoRoot;
 	if (context?.cwd) return context.cwd;
 	for (const ref of AgentRegistry.global().list()) {
 		const cwd = ref.session?.sessionManager?.getCwd();
 		if (cwd) return cwd;
 	}
 	return process.cwd();
-}
-
-/** Resolve short-form forge URLs against the caller's active checkout; leave explicitly scoped URLs alone. */
-export async function resolveForgeCwd(context: ResolveContext | undefined, target?: string): Promise<string> {
-	const cwd = resolveCwd(context);
-	return target ? cwd : resolveActiveRepoCwd(cwd, context?.settings);
 }
 
 /**

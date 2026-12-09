@@ -27,7 +27,7 @@ import {
 } from "../tools/glab-mr";
 import { formatFreshnessNote } from "../tools/github-cache";
 import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
-import { renderDiffFamilyResource, resolveForgeCwd, splitInternalUrlSegments } from "./forge-diff";
+import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 export interface ParsedMrListUrl {
@@ -280,7 +280,7 @@ export class MrProtocolHandler implements ProtocolHandler {
 			throw new Error("aborted");
 		}
 		const parsed = parseMrUrl(url);
-		const cwd = await resolveForgeCwd(context, parsed.project);
+		const cwd = resolveCwd(context, parsed.project);
 
 		if (parsed.kind === "list") {
 			return fetchAndRenderMrList(url, parsed, cwd, context?.signal);

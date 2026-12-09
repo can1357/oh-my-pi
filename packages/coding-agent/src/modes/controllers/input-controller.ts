@@ -3701,12 +3701,12 @@ export class InputController {
 			},
 			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
-				const { sessionManager: manager, settings } = this.ctx.viewSession;
+				const { sessionManager: manager, activeRepoRoot } = this.ctx.viewSession;
 				return {
 					cwd: manager.getCwd(),
 					sessionId: manager.getSessionId(),
 					sessionFile: manager.getSessionFile(),
-					settings,
+					activeRepoRoot,
 				};
 			},
 			keybindings: this.ctx.keybindings,

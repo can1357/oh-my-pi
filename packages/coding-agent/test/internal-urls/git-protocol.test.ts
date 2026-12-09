@@ -8,6 +8,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 function git(cwd: string, ...args: string[]): string {
 	const proc = Bun.spawnSync(["git", ...args], {
@@ -154,24 +155,34 @@ describe("GitProtocolHandler", () => {
 		expect(res.content).toContain("Initial commit");
 	});
 
-	it("reads the only child checkout's overview from outside Git only when discovery is enabled", async () => {
+	it("does not discover a child on read when the session has no active checkout", async () => {
 		const router = InternalUrlRouter.instance();
-		const disabled = Settings.isolated({ "git.childRepoDiscovery": false });
-		await expect(router.resolve("git://", { cwd: tempDir, settings: disabled })).rejects.toThrow(
+		await expect(router.resolve("git://", { cwd: tempDir, settings: Settings.isolated() })).rejects.toThrow(
 			`git:// requires a git repository (not found from '${tempDir}')`,
 		);
 
-		const enabled = Settings.isolated({ "git.childRepoDiscovery": true });
-		const overview = await router.resolve("git://", { cwd: tempDir, settings: enabled });
+		const overview = await router.resolve("git://", { cwd: tempDir, activeRepoRoot: repoDir });
 		expect(overview.content).toContain("Update README on main");
 	});
 
-	it("reads a commit patch in the child checkout from its parent directory", async () => {
-		const result = await InternalUrlRouter.instance().resolve(`git://commit/${featureSha}`, {
+	it("keeps reading commits in the session's child checkout until the prompt is rebuilt", async () => {
+		await using kit = new LeanSessionKit("pi-git-url-");
+		const session = await kit.start({
 			cwd: tempDir,
-			settings: Settings.isolated(),
+			toolNames: ["read"],
+			restrictToolNames: true,
+			rules: [],
 		});
-		expect(result.content).toContain("+export const feature = 1;");
+		git(nonGitDir, "init");
+		const read = session.getToolByName("read")!;
+		const patch = await read.execute("read-child-commit", { path: `git://commit/${featureSha}` });
+		expect(patch.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).toContain(
+			"+export const feature = 1;",
+		);
+		await session.refreshBaseSystemPrompt();
+		await expect(read.execute("read-after-rebuild", { path: "git://branch/main" })).rejects.toThrow(
+			"git:// requires a git repository",
+		);
 	});
 
 	it("resolves git://commit/<sha> with metadata, stats, patch, and immutability for 40-char SHAs", async () => {
@@ -254,10 +265,11 @@ describe("GitProtocolHandler", () => {
 		expect(outside).toEqual([]);
 	});
 
-	it("suggests branch URLs from the active child checkout", async () => {
+	it("suggests branches from the selected checkout after a second child appears", async () => {
+		git(nonGitDir, "init");
 		const suggestions = await getInternalUrlSuggestions("git://branch/main", undefined, undefined, () => ({
 			cwd: tempDir,
-			settings: Settings.isolated(),
+			activeRepoRoot: repoDir,
 		}));
 		expect(suggestions?.items.map(item => item.value)).toEqual(["git://branch/main"]);
 	});

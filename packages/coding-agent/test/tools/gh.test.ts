@@ -430,31 +430,6 @@ describe("github tool", () => {
 		const read = (tool: GithubTool, repo: string, filePath: string) =>
 			tool.execute("file-read", { op: "file_read", repo, branch: "main", path: filePath });
 
-		it("reads a remote file from the active child checkout's default repository", async () => {
-			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gh-active-child-"));
-			try {
-				const repoDir = path.join(cwd, "repo");
-				runGit(cwd, ["init", "--quiet", "--template=", repoDir]);
-				vi.spyOn(github, "text").mockImplementation(async from => {
-					if (from !== repoDir) throw new Error("not a git repository");
-					return "https://github.com/acme/widgets";
-				});
-				vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
-					if (!args.includes("/repos/acme/widgets/contents/README.md")) throw new Error("wrong repository");
-					return {
-						type: "file",
-						encoding: "base64",
-						content: Buffer.from("Child repo README").toString("base64"),
-					} as never;
-				});
-
-				const result = await ghTool(cwd).execute("file-read", { op: "file_read", path: "README.md" });
-				expect(textOf(result)).toBe("Child repo README");
-			} finally {
-				await removeWithRetries(cwd);
-			}
-		});
-
 		it("reads repository text through GitHub's JSON contents API", async () => {
 			const jsonSpy = mockJson({
 				type: "file",
