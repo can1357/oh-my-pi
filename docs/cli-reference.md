@@ -145,7 +145,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | Flag                       | Description                                                                                                                                                                                          |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off).                                                                                 |
-| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
+| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. With `--output-schema`, `yield` is also kept. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
 | `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
 | `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
@@ -267,29 +267,45 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 #### Structured output (`--output-schema`)
 
 `--output-schema <json|path>` turns a headless run into a function that returns
-validated JSON. The model must finish with the `yield` tool, and its `data` is
-checked against the schema (JTD or JSON Schema). A value that starts with `{` is
-read as inline JSON; any other value is a path to a schema file. The flag works
+JSON shaped by your schema. The model must finish with the `yield` tool, and its
+`data` is checked against the schema (JTD or JSON Schema). A schema the `yield`
+tool cannot enforce, such as one with an unresolvable `$ref`, is a usage error.
+A value that starts with `{` is read as inline JSON; any other value is a path
+to a schema file. The flag works
 with `-p`, piped stdin, and `--mode text` or `--mode json`; interactive, `rpc`,
 `rpc-ui`, and `acp` launches are refused with a usage error. `--no-tools` still
-applies and leaves exactly `yield`; `--extension` stays rejected with it.
+applies: the run keeps the tools named in `--tools` (none without it) plus
+`yield`; `--extension` stays rejected with it. While the `yield` tool is
+required the `todo` tool is not offered. A relative schema path is read from the
+directory you launched omp in, even with `--cwd`.
 
 ```sh
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
 omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schema-mode strict "Is the build green?"
 ```
 
-- In text mode stdout carries only the validated JSON and a newline. The
-  assistant's prose is not printed; diagnostics go to stderr.
-- In `--mode json` the event stream is unchanged. The result is the `data` of
-  the `yield` `tool_execution_end` event.
+- In text mode stdout carries only the assembled result as JSON and a newline.
+  The assistant's prose is not printed; diagnostics go to stderr.
+- In `--mode json` the event stream is unchanged and nothing is assembled for
+  you. The result is carried by the `yield` `tool_execution_end` events: one
+  event with the whole `data`, or one per section when the model submits the
+  result in parts (`type` labels). Text mode assembles those parts for you.
 - The yield tool asks the model to correct a result that fails the schema up to
   three times. After that `permissive` mode accepts the data and warns on
-  stderr; `strict` mode fails the run.
+  stderr; `strict` mode fails the run. Under `permissive`, the printed JSON can
+  therefore still violate the schema.
+- Each prompt of the run (the piped or `@file` message and every positional
+  message) starts fresh: only the last prompt's result is printed. A background
+  job result that arrives after a `yield` replaces it, and the model must yield
+  again.
 - A model that stops without calling `yield` gets up to three reminders; the
-  last one forces the tool where the provider supports it. A provider error,
-  `--max-time`, or a signal ends the run without further reminders.
-- The schema is also the default schema of `task` subagents the run starts.
+  last one forces the tool where the provider supports it, and a section
+  submitted then ends the run. Reminders start only once the run has ended, so
+  background jobs are not cancelled mid-wait. A provider error, the
+  `--max-cost` cap, `--max-time`, or a signal ends the run without further
+  reminders.
+- The schema and the `--output-schema-mode` are also the defaults of the
+  `task` subagents the run starts.
 
 Exit status:
 

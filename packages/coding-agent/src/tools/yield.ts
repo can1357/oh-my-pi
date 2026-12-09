@@ -23,7 +23,7 @@ import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
-import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
+import { buildOutputValidator, formatAllValidationIssues, hasUnresolvedRefs } from "./output-schema-validator";
 
 const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure as {"error":"message"}.';
 
@@ -62,24 +62,6 @@ function looseRecordSchema(description: string): Record<string, unknown> {
 		additionalProperties: true,
 		description,
 	};
-}
-
-function hasUnresolvedRefs(schema: unknown): boolean {
-	if (schema == null) return false;
-	if (Array.isArray(schema)) {
-		for (const item of schema) {
-			if (hasUnresolvedRefs(item)) return true;
-		}
-		return false;
-	}
-	if (typeof schema !== "object") return false;
-	const record = schema as Record<string, unknown>;
-	if (typeof record.$ref === "string") return true;
-	for (const key in record) {
-		if (key === "const" || key === "default" || key === "enum" || key === "examples") continue;
-		if (hasUnresolvedRefs(record[key])) return true;
-	}
-	return false;
 }
 
 const yieldTypeSchema: Record<string, unknown> = {
