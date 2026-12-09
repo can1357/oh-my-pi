@@ -25,6 +25,7 @@ import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
+import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
@@ -98,7 +99,7 @@ interface PendingSnapshot {
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
 	clearWorking: InteractiveModeContext["clearWorking"];
-	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun">;
+	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun" | "reconcileHostViewActivity">;
 }
 
 /**
@@ -113,11 +114,24 @@ export interface GuestIdleReconcilerCtx {
  *
  * Exported for direct unit testing.
  */
-export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestIdleHostState(
+	ctx: GuestIdleReconcilerCtx,
+	isStreaming: boolean,
+	activity: GuestHostActivity = {},
+): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
 	ctx.clearWorking("turn");
-	ctx.eventController.reconcileMainRun(false);
+	ctx.eventController.reconcileMainRun(false, activity);
+	reconcileHostViewRows(ctx, false, activity);
+}
+
+/** Retry/compaction rows settle behind the mirrored events already queued; see `reconcileHostViewActivity`. */
+function reconcileHostViewRows(ctx: GuestIdleReconcilerCtx, running: boolean, activity: GuestHostActivity): void {
+	if (activity.isCompacting !== false && activity.isRetrying !== false) return;
+	ctx.eventController.reconcileHostViewActivity(running, activity).catch(err => {
+		logger.warn("collab guest activity reconcile failed", { error: String(err) });
+	});
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
@@ -131,14 +145,19 @@ export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerC
 	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
-export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestSnapshotHostState(
+	ctx: GuestSnapshotActivityReconcilerCtx,
+	isStreaming: boolean,
+	activity: GuestHostActivity = {},
+): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
 		ctx.ensureWorkingRow();
-		ctx.eventController.reconcileMainRun(true);
+		ctx.eventController.reconcileMainRun(true, activity);
+		reconcileHostViewRows(ctx, true, activity);
 		return;
 	}
-	reconcileGuestIdleHostState(ctx, false);
+	reconcileGuestIdleHostState(ctx, false, activity);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
@@ -570,7 +589,13 @@ export class CollabGuestLink {
 		this.#clearTransientUi();
 		this.#clearAgentMirror();
 		this.state = pending.state;
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming);
+		// #clearTransientUi() already cleared working rows; at the welcome/resync boundary,
+		// absent host flags default to false so a reconnect to an older host clears stale
+		// mirrored compaction/retry latches.
+		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming, {
+			isCompacting: pending.state.isCompacting ?? false,
+			isRetrying: pending.state.isRetrying ?? false,
+		});
 		this.#reconcileLifecycle(pending.state.isStreaming);
 		this.#applyHostState(pending.state);
 		this.#ctx.resetObserverRegistry();
@@ -680,7 +705,7 @@ export class CollabGuestLink {
 				this.#applyHostState(frame.state);
 				setSessionTerminalTitle(frame.state.sessionName, frame.state.cwd);
 				this.#updateStatusSegment();
-				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming);
+				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming, frame.state);
 				this.#reconcileLifecycle(frame.state.isStreaming);
 				break;
 			}
@@ -1006,6 +1031,7 @@ export class CollabGuestLink {
 		this.#ctx.syncRunningSubagentBadge();
 		this.#ctx.resetObserverRegistry();
 		this.#clearTransientUi();
+		this.#ctx.eventController.resetMainRun();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
 		if (this.#returnSessionFile) {
