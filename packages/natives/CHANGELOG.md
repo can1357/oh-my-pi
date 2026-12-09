@@ -12,6 +12,10 @@
 
 - Canary builds now clean up native addon caches left by older releases, as release builds do
 
+### Fixed
+
+- Fixed snapcompact frames drawing wrong glyphs for Latin-1 characters (`»`, `·`, `é`, `ü`, and other `U+0080`–`U+00FF` code points) on macOS Menlo and similar fonts.
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes
