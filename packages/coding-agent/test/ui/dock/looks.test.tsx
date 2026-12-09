@@ -4,11 +4,12 @@
  * lists, click targets, maintenance rows, the folded todo, widget limits,
  * the editor gap, progress rows and the deferred preview.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createRoot, type JSXNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { DownloadActivity } from "../../../src/downloads/activity";
 import type { ObservableSession } from "../../../src/task/session-observer-registry";
@@ -43,6 +44,10 @@ import {
 
 const NOW = 1_700_000_000_000;
 const env = staticEnvironment(loadThemeSync("dark"), { now: NOW });
+
+// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
+beforeAll(() => setKeyHintPlatform("darwin"));
+afterAll(() => setKeyHintPlatform(undefined));
 
 /** Paint what `factory` builds at `width`; plain rows (trailing blanks trimmed) and the block. */
 function paint(factory: () => JSXNode, width = 80): { rows: string[]; block: Block } {
