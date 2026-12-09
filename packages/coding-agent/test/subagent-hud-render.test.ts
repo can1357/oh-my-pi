@@ -425,9 +425,13 @@ describe("subagent HUD lines", () => {
 		expect(out).toContain("Inline: sync work");
 	});
 
-	it("renders nested ids as a breadcrumb and truncates long descriptions to the viewport", () => {
+	it("renders a nested id under its parent and truncates long descriptions to the viewport", () => {
 		const out = render([described("Anna.Bob", `start ${"x".repeat(300)} end`)], 60);
-		expect(out).toContain("Anna>Bob:");
+		const rows = out.split("\n");
+		const parent = rows.findIndex(row => row.includes("Anna"));
+		expect(parent).toBeGreaterThan(-1);
+		expect(rows[parent + 1]).toContain("Bob:");
+		expect(out).not.toContain("Anna>Bob");
 		expect(out).not.toContain("end");
 		expectFits(out.split("\n"), 60);
 	});
