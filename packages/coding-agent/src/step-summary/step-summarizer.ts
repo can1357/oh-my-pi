@@ -13,16 +13,20 @@
  * model yields no caption: the row stays as it was.
  */
 import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, TextContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	SimpleStreamOptions,
+	TextContent,
+	ToolResultMessage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
-import { roleCandidatePool } from "../config/model-roles";
+import { resolveSideRequestTinyModel } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import stepSummaryPrompt from "../prompts/system/step-summary.md" with { type: "text" };
 import stepSummaryUserPrompt from "../prompts/system/step-summary-user.md" with { type: "text" };
@@ -82,6 +86,11 @@ export interface StepSummarizerDeps {
 	/** The session's cost gate: a capped session sends no captions, and each reply's cost is charged to it. */
 	costGate?: () => CostGateApi | undefined;
 	telemetry?: () => AgentTelemetryConfig | undefined;
+	/**
+	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies
+	 * `providers.maxInFlightRequests` and the session's stream hooks, since captions run beside its stream.
+	 */
+	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
 	/**
 	 * Told once per summarizer when the caption model's provider rejects the
 	 * account (bad key, no credit, usage limit), since every later step would
@@ -371,19 +380,14 @@ export class StepSummarizer {
 		const digest = buildStepDigest(input, this.#recent);
 		if (!digest) return undefined;
 		const { settings, registry } = this.#deps;
-		// A dedicated id keeps caption traffic out of the foreground session's provider state and prompt cache.
-		const sessionId = `${this.#deps.sessionId}-step-summary`;
+		// Credentials resolve under the session's own id so captions use its sticky or pinned account,
+		// matching the metadata sent with them.
+		const sessionId = this.#deps.sessionId;
 		let modelLabel: string | undefined;
 		try {
 			// Offline mode keeps side requests on the session's provider, like the session's own stream.
-			const offlineProvider = cfgOffline.get(settings) ? (this.#deps.getSessionProvider?.() ?? "") : undefined;
-			const pool = roleCandidatePool("tiny", settings, registry);
-			const model = resolveModelRoleValue(
-				"@tiny",
-				offlineProvider === undefined ? pool : pool.filter(candidate => candidate.provider === offlineProvider),
-				{ settings, matchPreferences: getModelMatchPreferences(settings) },
-			).model;
-			if (!model || (offlineProvider !== undefined && model.provider !== offlineProvider)) return undefined;
+			const model = resolveSideRequestTinyModel(settings, registry, this.#deps.getSessionProvider?.());
+			if (!model) return undefined;
 			modelLabel = `${model.provider}/${model.id}`;
 			const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(TIMEOUT_MS)]);
 			const apiKey = await registry.getApiKey(model, sessionId, { signal });
@@ -399,21 +403,24 @@ export class StepSummarizer {
 			};
 			// The system prompt is the reusable prefix; a step's digest never repeats.
 			markPerCallContextMessage(message);
+			const options: SimpleStreamOptions = {
+				apiKey: registry.resolver(model, sessionId),
+				// A dedicated routing id keeps caption traffic out of the foreground conversation's provider state.
+				sessionId: `${sessionId}-step-summary`,
+				maxTokens: MAX_TOKENS,
+				disableReasoning: true,
+				temperature: 0,
+				metadata: this.#deps.metadataResolver?.(model.provider),
+				signal,
+			};
 			// The digest carries the user's request and tool output, so it follows the session's
 			// credential redaction policy like its conversation requests.
 			const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
 				instrumentedCompleteSimple(
 					model,
 					{ systemPrompt: [SYSTEM_PROMPT], messages: [message] },
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: MAX_TOKENS,
-						disableReasoning: true,
-						temperature: 0,
-						metadata: this.#deps.metadataResolver?.(model.provider),
-						signal,
-					},
+					// The session's side-request plumbing applies its in-flight cap and stream hooks.
+					this.#deps.prepareStreamOptions?.(options, model.provider) ?? options,
 					{ telemetry: resolveTelemetry(this.#deps.telemetry?.(), sessionId), oneshotKind: "step_summary" },
 				),
 			);

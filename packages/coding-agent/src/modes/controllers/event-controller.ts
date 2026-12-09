@@ -2270,6 +2270,7 @@ export class EventController {
 				obfuscator: () => owner.obfuscator,
 				costGate: () => owner.costGate,
 				telemetry: () => owner.agent.telemetry,
+				prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
 				onUnavailable: message => {
 					if (this.ctx.viewSession === owner) this.ctx.showWarning(message);
 				},
@@ -2707,6 +2708,9 @@ export class EventController {
 					);
 					if (cfgDisplayStepSummaries.get(settings)) {
 						this.#uncaptionedUsageRows.set(timestamp, text => {
+							// Redrawing a row already in scrollback clears and replays the whole display;
+							// the persisted caption shows there on the next rebuild or resume instead.
+							if (this.ctx.shell.transcript.retired(block)) return;
 							this.ctx.shell.transcript.redraw([block], () => {
 								summary.set(text);
 								return true;

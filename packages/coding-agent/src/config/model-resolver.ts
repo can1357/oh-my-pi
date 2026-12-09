@@ -62,8 +62,10 @@ import {
 	MODEL_ROLE_ALIAS_PREFIX,
 	MODEL_ROLE_IDS,
 	type ModelRole,
+	roleCandidatePool,
 } from "./model-roles";
 import type { Settings } from "./settings";
+import { cfgOffline } from "./auxiliary-model-policy";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
 import { cfgRetryFallbackChains } from "../session/settings";
@@ -1747,6 +1749,29 @@ export function resolveModelRoleValue(
 	}
 
 	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning };
+}
+
+/**
+ * The `tiny` role's model for a side request. `@tiny` expands a configured
+ * `modelRoles.tiny` and otherwise falls through tiny's alias to the smol
+ * priority chain, so it resolves even with no roles configured. With
+ * `models.offline` on, only `sessionProvider`'s models qualify. `undefined`
+ * when nothing does.
+ */
+export function resolveSideRequestTinyModel(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionProvider: string | undefined,
+): Model<Api> | undefined {
+	const offline = cfgOffline.get(settings);
+	const pool = roleCandidatePool("tiny", settings, registry);
+	const model = resolveModelRoleValue(
+		"@tiny",
+		offline ? pool.filter(candidate => candidate.provider === sessionProvider) : pool,
+		{ settings, matchPreferences: getModelMatchPreferences(settings) },
+	).model;
+	if (!model || (offline && model.provider !== sessionProvider)) return undefined;
+	return model;
 }
 
 interface ExplicitThinkingSelectorOptions {
