@@ -40,14 +40,13 @@ function click(term: TestTerminal, row: number, col = 6): void {
 }
 
 describe("hook selector, select card, hook prompts, plan save, and plan review mouse support", () => {
-	it("supports click, hover, slider arrows, wheel skipping disabled items, and anti-penetration in HookSelector picker and card modes", () => {
+	it("supports click, hover, slider arrows, and wheel skipping disabled items in HookSelector card mode", () => {
 		const theme = loadThemeSync("dark");
 		const cursorGlyph = theme.symbols.symbol("nav.cursor");
 		const picked: string[] = [];
 		const sliderChanges: number[] = [];
 		const transcript = Array.from({ length: 40 }, (_, i) => `transcript ${i}`);
 
-		// Card variant (inline + slider)
 		const cardTerm = createTestTerminal(
 			() => ({
 				main: <rows lines={transcript} />,
@@ -78,16 +77,13 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			expect(cardTerm.screen()[yesRow]).toContain(cursorGlyph);
 			expect(cardTerm.screen()[noRow]).not.toContain(cursorGlyph);
 
-			// Hover highlights enabled row; disabled row does not highlight or pick.
 			const beforeNo = cardTerm.rows()[noRow]!;
 			mouse(cardTerm, "move", noRow, 8, "none");
 			expect(cardTerm.rows()[noRow]).not.toBe(beforeNo);
 
-			const disabledRow = rowOf(cardTerm, "Disabled");
-			click(cardTerm, disabledRow);
+			click(cardTerm, rowOf(cardTerm, "Disabled"));
 			expect(picked).toEqual([]);
 
-			// Clicking slider arrows (◂/▸) and segment labels switches tiers.
 			const sliderRow = rowOf(cardTerm, "smart");
 			click(cardTerm, sliderRow, cardTerm.screen()[sliderRow]!.indexOf("▸"));
 			expect(sliderChanges).toEqual([1]);
@@ -96,7 +92,6 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			click(cardTerm, sliderRow, cardTerm.screen()[sliderRow]!.indexOf("◂"));
 			expect(sliderChanges).toEqual([1, 2, 1]);
 
-			// Wheel moves cursor skipping disabled option in both directions without scrolling transcript.
 			mouse(cardTerm, "press", noRow, 8, "wheel-down");
 			expect(cardTerm.backend.following).toBe(true);
 			expect(cardTerm.screen()[noRow]).toContain(cursorGlyph);
@@ -106,22 +101,25 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			expect(cardTerm.screen()[yesRow]).toContain(cursorGlyph);
 			expect(cardTerm.screen()[noRow]).not.toContain(cursorGlyph);
 
-			// Wheel down again and press Enter to confirm the wheel-moved cursor actually selected "No".
 			mouse(cardTerm, "press", noRow, 8, "wheel-down");
 			expect(cardTerm.screen()[noRow]).toContain(cursorGlyph);
 			cardTerm.press("enter");
 			cardTerm.render();
 			expect(picked).toEqual(["No"]);
 
-			// Clicking "Yes" in card mode confirms immediately.
 			click(cardTerm, yesRow);
 			expect(picked).toEqual(["No", "Yes"]);
 		} finally {
 			cardTerm.dispose();
 		}
+	});
 
-		// Picker variant
+	it("skips disabled items on wheel, ignores disabled clicks, and blocks penetration in HookSelector picker mode", () => {
+		const theme = loadThemeSync("dark");
+		const cursorGlyph = theme.symbols.symbol("nav.cursor");
+		const transcript = Array.from({ length: 40 }, (_, i) => `transcript ${i}`);
 		const pickerPicked: string[] = [];
+		const copied: string[] = [];
 		const pickerTerm = createTestTerminal(
 			() => ({
 				main: <rows lines={transcript} />,
@@ -135,18 +133,38 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 					/>
 				),
 			}),
-			{ columns: 70, rows: 22, screen: () => "fullscreen", theme },
+			{
+				columns: 70,
+				rows: 22,
+				screen: () => "fullscreen",
+				copySelection: text => copied.push(text),
+				theme,
+			},
 		);
 		try {
 			pickerTerm.render();
-			// Wheel down skips Blocked and lands on Third without scrolling transcript.
 			const firstRow = rowOf(pickerTerm, "First");
+			const blockedRow = rowOf(pickerTerm, "Blocked");
 			const thirdRow = rowOf(pickerTerm, "Third");
 			expect(pickerTerm.screen()[firstRow]).toContain(cursorGlyph);
+
+			// Clicking a disabled row in HookSelector picker mode does not highlight or pick it.
+			click(pickerTerm, blockedRow);
+			expect(pickerTerm.screen()[firstRow]).toContain(cursorGlyph);
+			expect(pickerPicked).toEqual([]);
+
+			// Non-item drag/press over the HookSelector picker frame blocks penetration.
+			const titleRow = rowOf(pickerTerm, "Choose");
+			mouse(pickerTerm, "press", titleRow, 4, "left");
+			mouse(pickerTerm, "drag", titleRow, 16, "left");
+			mouse(pickerTerm, "release", titleRow, 16, "left");
+			expect(copied).toEqual([]);
+			expect(pickerTerm.backend.copySelection()).toBe(false);
+
+			// Wheel down skips Blocked and lands on Third without scrolling transcript; clicking Third activates it.
 			mouse(pickerTerm, "press", firstRow, 8, "wheel-down");
 			expect(pickerTerm.backend.following).toBe(true);
 			expect(pickerTerm.screen()[thirdRow]).toContain(cursorGlyph);
-			// Clicking Third (now selected) activates it.
 			click(pickerTerm, thirdRow);
 			expect(pickerPicked).toEqual(["Third"]);
 		} finally {
@@ -183,19 +201,16 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 		);
 		try {
 			term.render();
-			// Selected row with hex swatch resumes selectedBg after \x1b[49m.
 			const primaryRow = rowOf(term, "Primary");
 			const primaryRaw = term.rows()[primaryRow]!;
 			expect(primaryRaw).toContain("#ff00aa");
 			expect(primaryRaw).toContain(`\x1b[49m${selectedBgOpen}`);
 			expect(primaryRaw.indexOf(`\x1b[49m${selectedBgOpen}`)).toBeLessThan(primaryRaw.indexOf("tail"));
 
-			// Compact mode truncates the selected option's description with \x1b[0m… and resumes selectedBg before the ellipsis.
 			const descRow = rowOf(term, ellipsis);
 			const descRaw = term.rows()[descRow]!;
 			expect(descRaw).toContain(`\x1b[0m${selectedBgOpen}${ellipsis}`);
 
-			// Hovering an unselected option containing a hex swatch resumes selectedBg after \x1b[49m through row end.
 			const secondaryRow = rowOf(term, "Secondary");
 			const beforeHover = term.rows()[secondaryRow]!;
 			mouse(term, "move", secondaryRow, 8, "none");
@@ -209,7 +224,7 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 		}
 	});
 
-	it("supports hover, wheel scrolling, click-to-focus, and drag anti-penetration in SelectCard, HookInput, HookEditor, and PlanSave", () => {
+	it("supports hover, wheel scrolling, and drag anti-penetration in SelectCard, and focuses input in input-only omp.overlay cards", () => {
 		const theme = loadThemeSync("dark");
 		const selectedBgOpen = bgOpen(theme, "selectedBg");
 		const transcript = Array.from({ length: 40 }, (_, i) => `transcript ${i}`);
@@ -244,7 +259,6 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			selectTerm.render();
 			const item0Row = rowOf(selectTerm, "Item 0");
 			const item1Row = rowOf(selectTerm, "Item 1");
-			// Hovering the selected truncated row fills the full row width with selectedBg without breaking before the border.
 			mouse(selectTerm, "move", item0Row, 6, "none");
 			const hoveredItem0 = selectTerm.rows()[item0Row]!;
 			expect(hoveredItem0).toContain(selectedBgOpen);
@@ -256,7 +270,6 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			expect(hoveredRaw).not.toBe(before);
 			expect(hoveredRaw).toContain(selectedBgOpen);
 
-			// Dragging over SelectCard title/body does not select underlying fullscreen transcript text.
 			const selectTitleRow = rowOf(selectTerm, "Debug menu");
 			mouse(selectTerm, "press", selectTitleRow, 4, "left");
 			mouse(selectTerm, "drag", item1Row, 18, "left");
@@ -274,7 +287,34 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			selectTerm.dispose();
 		}
 
-		// HookInput consumes clicks, drags, and wheel and focuses its input on click.
+		// An omp.overlay card without a list (e.g., Rename Session) focuses its input on click.
+		const renameTerm = createTestTerminal(
+			() => ({
+				dock: (
+					<card head="Rename Session" role="omp.overlay">
+						<col gap="sm" role="omp.form.field">
+							<text spans={[{ t: "Rename session", s: "strong" }]} />
+							<input text="old-name" cursor={8} prompt="> " />
+						</col>
+					</card>
+				),
+			}),
+			{ columns: 50, rows: 12, theme },
+		);
+		try {
+			renameTerm.render();
+			expect(renameTerm.surface.focused()).toBeNull();
+			click(renameTerm, rowOf(renameTerm, "Rename Session"), 4);
+			expect(renameTerm.surface.focused()?.kind).toBe("input");
+		} finally {
+			renameTerm.dispose();
+		}
+	});
+
+	it("blocks penetration and focuses fields on click in HookInput, HookEditor, and PlanSave", () => {
+		const theme = loadThemeSync("dark");
+		const transcript = Array.from({ length: 40 }, (_, i) => `transcript ${i}`);
+
 		const inputCopied: string[] = [];
 		const inputTerm = createTestTerminal(
 			() => ({
@@ -305,7 +345,6 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			inputTerm.dispose();
 		}
 
-		// HookEditor consumes clicks, drags, and wheel and focuses its editor on click.
 		const editorCopied: string[] = [];
 		const editorTerm = createTestTerminal(
 			() => ({
@@ -336,7 +375,6 @@ describe("hook selector, select card, hook prompts, plan save, and plan review m
 			editorTerm.dispose();
 		}
 
-		// PlanSave focuses its input on click and blocks click, drag, and wheel penetration over fullscreen transcript.
 		const planSaveCopied: string[] = [];
 		const savedPaths: Array<{ path: string } | undefined> = [];
 		const planSaveTerm = createTestTerminal(

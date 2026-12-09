@@ -7,7 +7,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
@@ -17,9 +17,6 @@ import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
 
 const DETAIL_ROWS = 8;
-
-/** Last painted detail scroll limit per approval node, so wheel clamps to wrapped rows. */
-const detailMaxOffset = new WeakMap<UiNode, number>();
 
 interface ApprovalTerm {
 	readonly title: string;
@@ -48,7 +45,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
-	detailMaxOffset.set(node, Math.max(0, lines.length - DETAIL_ROWS));
+	const maxOffset = Math.max(0, lines.length - DETAIL_ROWS);
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)
@@ -141,21 +138,19 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));
 	rows[ruleAt] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
 	const hits: Hit[] = [
-		{ row: 0, col: 0, width: cx.width, height: rows.length, node },
+		{ row: 0, col: 0, width: cx.width, height: rows.length, node, maxOffset },
 		...choiceHits,
-		...(expandHit ? [expandHit] : []),
+		...(expandHit ? [{ ...expandHit, maxOffset }] : []),
 	];
 	return { rows, hits };
 });
 
 defineRoleWidget("col", "omp.editor.ask.approval", {
 	mouse(node, mouse, _at, cx, hit) {
-		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
-			const maxOffset = detailMaxOffset.get(node) ?? 0;
-			if (maxOffset > 0) {
-				const step = mouse.mods.includes("alt") ? 3 : 1;
-				termOf<ApprovalTerm>(node).onWheel?.((mouse.button === "wheel-down" ? 1 : -1) * step, maxOffset);
-			}
+		const step = wheelStep(mouse);
+		if (step !== 0) {
+			const maxOffset = hit.maxOffset ?? 0;
+			if (maxOffset > 0) termOf<ApprovalTerm>(node).onWheel?.(step, maxOffset);
 			return true;
 		}
 		if (mouse.action === "press" && mouse.button === "left" && hit.act) {
@@ -163,5 +158,17 @@ defineRoleWidget("col", "omp.editor.ask.approval", {
 			return true;
 		}
 		return true;
+	},
+});
+
+defineRoleWidget("list", "omp.approval.choices", {
+	mouse(node, mouse, _at, cx, hit) {
+		if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
+			const props = propsOf<TspListProps>(node);
+			if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
+			else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+			return true;
+		}
+		return false;
 	},
 });

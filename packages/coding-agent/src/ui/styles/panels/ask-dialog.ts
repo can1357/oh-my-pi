@@ -22,7 +22,7 @@ import {
 	type PaintContext,
 	type Painter,
 } from "@oh-my-pi/pi-tui/term/paint";
-import { defineRoleWidget, type WidgetContext } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, type WidgetContext, wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -42,9 +42,6 @@ const RESERVED_ROWS = 8;
 const OPEN_INDENT = "  ";
 const MAX_HEADER_ROWS = 4;
 const MAX_DESC_ROWS = 2;
-
-/** Last painted body scroll limit per plain ask card node. */
-const askMaxOffset = new WeakMap<UiNode, number>();
 
 /** A clickable span within a painted pill row. */
 export interface PillHitSpan {
@@ -470,14 +467,10 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	const cursorStart = starts[cursor] ?? openStart;
 	const cursorEnd = starts[cursor + 1] ?? lines.length;
 	const maxOffset = Math.max(0, lines.length - bodyRows);
-	askMaxOffset.set(node, maxOffset);
-	let offset: number;
-	if (model.wheelOffset !== undefined) {
-		offset = Math.max(0, Math.min(model.wheelOffset, maxOffset));
-	} else {
+	let offset = Math.max(0, Math.min(model.scrollOffset, maxOffset));
+	if (model.followCursor) {
 		// The body moves as little as it can from where it was drawn last.
 		const top = cursorEnd - openStart <= bodyRows ? openStart : cursorStart;
-		offset = Math.max(0, Math.min(model.scrollOffset, maxOffset));
 		if (top < offset) offset = top;
 		else if (cursorEnd > offset + bodyRows)
 			offset = cursorEnd - cursorStart > bodyRows ? cursorStart : cursorEnd - bodyRows;
@@ -500,7 +493,7 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
 	const rows = boxRows(theme, title(model), content, cx.width);
 	const hitWidth = overflow ? inner - 1 : inner;
-	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: rows.length, node }];
+	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: rows.length, node, maxOffset }];
 	for (const entry of columnHits) {
 		const start = Math.max(entry.start, offset);
 		const end = Math.min(entry.end, offset + bodyRows);
@@ -514,7 +507,7 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 		if (entry.kind === "row") {
 			if (openList) hits.push({ row, col, width, height, node: openList, item: entry.id });
 		} else {
-			hits.push({ row, col, width, height, node, act: entry.id });
+			hits.push({ row, col, width, height, node, act: entry.id, maxOffset });
 		}
 	}
 	return { rows, hits };
@@ -527,12 +520,10 @@ defineRoleWidget("col", "omp.ask.card", {
 		if (delegated) return delegated(node, mouse, at, cx, hit);
 		const model = term.model;
 		if (!model) return true;
-		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
-			const maxOffset = askMaxOffset.get(node) ?? 0;
-			if (maxOffset > 0) {
-				const step = mouse.mods.includes("alt") ? 3 : 1;
-				model.wheel((mouse.button === "wheel-down" ? 1 : -1) * step, maxOffset);
-			}
+		const step = wheelStep(mouse);
+		if (step !== 0) {
+			const maxOffset = hit.maxOffset ?? 0;
+			if (maxOffset > 0) model.wheel(step, maxOffset);
 			return true;
 		}
 		if (mouse.action === "press" && mouse.button === "left") {

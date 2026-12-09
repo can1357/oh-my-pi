@@ -38,7 +38,7 @@ function click(term: TestTerminal, row: number, col = 6): void {
 }
 
 describe("ask dialog mouse support", () => {
-	it("selects single-choice options, toggles multi-select checkboxes, opens folded questions, and triggers Other prompt", async () => {
+	it("highlights hovered rows, toggles multi-select checkboxes, and handles folded questions and pills", async () => {
 		const submitted: ExtensionAskDialogResult[] = [];
 		const prompts: string[] = [];
 		let claimed = 0;
@@ -79,7 +79,6 @@ describe("ask dialog mouse support", () => {
 		});
 		try {
 			term.render();
-			// Hover highlights an option row and clears on the frame border.
 			const betaRow = rowOf(term, "Beta");
 			const before = term.rows()[betaRow]!;
 			mouse(term, "move", betaRow, 8, "none");
@@ -87,37 +86,29 @@ describe("ask dialog mouse support", () => {
 			mouse(term, "move", 0, 2, "none");
 			expect(term.rows()[betaRow]).toBe(before);
 
-			// Clicking multi-select checkboxes toggles them without submitting.
 			click(term, rowOf(term, "Alpha"));
 			click(term, rowOf(term, "Gamma"));
 			expect([...model.states[0]!.selected]).toEqual(["Alpha", "Gamma"]);
 			expect(submitted).toEqual([]);
 			expect(claimed).toBeGreaterThanOrEqual(2);
 
-			// Clicking an already-checked multi-select option unchecks it.
 			click(term, rowOf(term, "Alpha"));
 			expect([...model.states[0]!.selected]).toEqual(["Gamma"]);
 
-			// Clicking Other triggers the custom prompt callback.
 			click(term, rowOf(term, OTHER_OPTION));
 			await Bun.sleep(5);
 			expect(prompts).toEqual(["Custom answer"]);
 			expect(model.states[0]!.customInput).toBe("typed custom");
-			// After submitting custom input on a multi-question ask, it advances to q2.
 			expect(model.current).toBe(1);
 
-			// Clicking the folded q1 question reopens it.
 			click(term, rowOf(term, "Pick multiple"));
 			expect(model.current).toBe(0);
 
-			// Clicking a folded option pill directly picks it without opening q2.
 			const holdRow = rowOf(term, "Hold");
-			const holdCol = term.screen()[holdRow]!.indexOf("Hold");
-			click(term, holdRow, holdCol);
+			click(term, holdRow, term.screen()[holdRow]!.indexOf("Hold"));
 			expect(model.current).toBe(0);
 			expect([...model.states[1]!.selected]).toEqual(["Hold"]);
 
-			// Clicking the folded q2 question opens q2, then clicking "Ship" submits.
 			click(term, rowOf(term, "Final step?"));
 			expect(model.current).toBe(1);
 			click(term, rowOf(term, "Ship"));
@@ -129,13 +120,41 @@ describe("ask dialog mouse support", () => {
 				expect(first.results[0]!.customInput).toBe("typed custom");
 				expect(first.results[1]!.selectedOptions).toEqual(["Ship"]);
 			}
+		} finally {
+			term.dispose();
+		}
+	});
 
-			// Closed model suppresses hover highlights, ignores subsequent clicks, and does not reclaim keys.
+	it("suppresses hover highlights and ignores clicks after the model closes", () => {
+		let claimed = 0;
+		const model = new AskDialogModel(
+			[
+				{ id: "q1", question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] },
+				{ id: "q2", question: "Second?", options: [{ label: "Ship" }, { label: "Hold" }] },
+			],
+			{ onSubmit: () => {}, onCancel: () => {}, onPrompt: async () => undefined },
+			{
+				claimKeys: () => {
+					claimed += 1;
+				},
+				terminalRows: () => 24,
+			},
+		);
+		const term = createTestTerminal(() => ({ dock: <AskDialog model={model} /> }), {
+			columns: 80,
+			rows: 24,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			term.render();
+			click(term, rowOf(term, "Alpha"));
+			click(term, rowOf(term, "Ship"));
 			expect(model.closed).toBe(true);
+
 			const selectedBgOpen = bgOpen(loadThemeSync("dark"), "selectedBg");
 			const closedHoldRow = rowOf(term, "Hold");
 			const closedHoldBefore = term.rows()[closedHoldRow]!;
-			const closedFoldRow = rowOf(term, "Pick multiple");
+			const closedFoldRow = rowOf(term, "Pick one");
 			const closedFoldBefore = term.rows()[closedFoldRow]!;
 			mouse(term, "move", closedHoldRow, 8, "none");
 			expect(term.rows()[closedHoldRow]).toBe(closedHoldBefore);
@@ -152,10 +171,13 @@ describe("ask dialog mouse support", () => {
 		}
 	});
 
-	it("toggles Ctrl+O expand on click, avoids wheel deadzone after collapsing, and preserves hover fill across resets", () => {
+	it("preserves hover selectedBg fill across swatch resets and toggles Ctrl+O expand on click", () => {
 		const theme = loadThemeSync("dark");
 		const selectedBgOpen = bgOpen(theme, "selectedBg");
-		const longQuestion = Array.from({ length: 6 }, (_, i) => `Long question line ${i} with enough words to wrap cleanly.`).join(" ");
+		const longQuestion = Array.from(
+			{ length: 6 },
+			(_, i) => `Long question line ${i} with enough words to wrap cleanly.`,
+		).join(" ");
 		const longDesc =
 			"Line one of description with details. Line two of description with details. Line three of description overflowing past two rows. Line four extra details.";
 		const options = [
@@ -180,22 +202,49 @@ describe("ask dialog mouse support", () => {
 			expect(model.revealable).toBe(true);
 			expect(model.expanded).toBe(false);
 
-			// Hover on a row with an inline hex swatch (emits \x1b[49m) and truncated description preserves selectedBg across resets.
 			const optRow = rowOf(term, "First option");
 			mouse(term, "move", optRow, 6, "none");
-			const hoveredLabelRaw = term.rows()[optRow]!;
-			expect(hoveredLabelRaw).toContain(`\x1b[49m${selectedBgOpen}`);
-			const hoveredDescRaw = term.rows()[optRow + 1]!;
-			expect(hoveredDescRaw).toContain(selectedBgOpen);
+			expect(term.rows()[optRow]!).toContain(`\x1b[49m${selectedBgOpen}`);
+			expect(term.rows()[optRow + 1]!).toContain(selectedBgOpen);
 
-			// Clicking the Ctrl+O expand hint expands descriptions and flips the label to collapse.
 			const expandRow = rowOf(term, "expand");
-			const expandCol = term.screen()[expandRow]!.indexOf("expand");
-			click(term, expandRow, expandCol);
+			click(term, expandRow, term.screen()[expandRow]!.indexOf("expand"));
 			expect(model.expanded).toBe(true);
 			expect(term.screen().join("\n")).toContain("collapse");
 
-			// Scroll down to bottom while expanded, then collapse to shrink maxOffset; a single wheel-up moves immediately.
+			const collapseRow = rowOf(term, "collapse");
+			click(term, collapseRow, term.screen()[collapseRow]!.indexOf("collapse"));
+			expect(model.expanded).toBe(false);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("avoids wheel deadzone after collapsing expanded descriptions", () => {
+		const longQuestion = Array.from(
+			{ length: 6 },
+			(_, i) => `Long question line ${i} with enough words to wrap cleanly.`,
+		).join(" ");
+		const options = Array.from({ length: 7 }, (_, i) => ({
+			label: `Option ${i + 1}`,
+			description: `Description ${i + 1} ${"word ".repeat(16)}`,
+		}));
+		const model = new AskDialogModel(
+			[{ id: "long", question: longQuestion, options }],
+			{ onSubmit: () => {}, onCancel: () => {}, onPrompt: async () => undefined },
+			{ terminalRows: () => 18 },
+		);
+		const term = createTestTerminal(() => ({ dock: <AskDialog model={model} /> }), {
+			columns: 44,
+			rows: 18,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			term.render();
+			const expandRow = rowOf(term, "expand");
+			click(term, expandRow, term.screen()[expandRow]!.indexOf("expand"));
+			expect(model.expanded).toBe(true);
+
 			for (let i = 0; i < 20; i++) mouse(term, "press", expandRow + 1, 6, "wheel-down");
 			const expandedOffset = model.scrollOffset;
 			expect(expandedOffset).toBeGreaterThan(5);
@@ -209,15 +258,6 @@ describe("ask dialog mouse support", () => {
 			const bodyRow = rowOf(term, "Ask") + 2;
 			mouse(term, "press", bodyRow, 6, "wheel-up");
 			expect(model.scrollOffset).toBe(collapsedMax - 1);
-
-			// Scroll back to top and click expand/collapse round-trip.
-			for (let i = 0; i < 20; i++) mouse(term, "press", bodyRow, 6, "wheel-up");
-			const expandRow2 = rowOf(term, "expand");
-			click(term, expandRow2, term.screen()[expandRow2]!.indexOf("expand"));
-			expect(model.expanded).toBe(true);
-			const collapseRow = rowOf(term, "collapse");
-			click(term, collapseRow, term.screen()[collapseRow]!.indexOf("collapse"));
-			expect(model.expanded).toBe(false);
 		} finally {
 			term.dispose();
 		}
@@ -227,7 +267,10 @@ describe("ask dialog mouse support", () => {
 		const promptActive = signal(false);
 		let resolvePrompt: ((value: string | undefined) => void) | undefined;
 		let claimed = 0;
-		const longQuestion = Array.from({ length: 6 }, (_, i) => `Detailed prompt sentence ${i} wrapping multiple rows.`).join(" ");
+		const longQuestion = Array.from(
+			{ length: 6 },
+			(_, i) => `Detailed prompt sentence ${i} wrapping multiple rows.`,
+		).join(" ");
 		const model = new AskDialogModel(
 			[
 				{ id: "q1", question: longQuestion, options: [{ label: "Alpha" }, { label: "Beta" }] },

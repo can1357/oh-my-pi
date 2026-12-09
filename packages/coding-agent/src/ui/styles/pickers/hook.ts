@@ -13,12 +13,15 @@ import {
 	boxRow,
 	boxTop,
 	definePickerLook,
+	pickerItems,
 	type PickerTerm,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
+import { pickerWidget } from "@oh-my-pi/pi-tui/term/widgets/picker";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { findNode } from "../../node-tree";
 import { fillRow } from "../messages/fill";
 import { bindingGlyph, selectNavGlyphs } from "../panels/common";
@@ -38,6 +41,7 @@ export interface HookLookOption {
 /** The look's term facts (on the picker or the card). */
 export type HookLookTerm = PickerTerm & {
 	readonly look: "omp.hook";
+	readonly role?: "omp.hook";
 	/** The heading (first title line, with the countdown's seconds). */
 	readonly title: string;
 	readonly details: readonly string[];
@@ -324,7 +328,7 @@ function renderHookPanel(
 		boxBottom(theme, width),
 	];
 	const itemHits: { row: number; height: number; item: string }[] = [];
-	for (let r = 0; r < rowOwners.length; ) {
+	for (let r = 0; r < rowOwners.length;) {
 		const id = rowOwners[r];
 		if (id === undefined) {
 			r++;
@@ -375,13 +379,25 @@ function paintHook(node: UiNode, cx: PaintContext): Block {
 }
 
 definePickerLook("omp.hook", paintHook);
+defineRoleWidget("picker", "omp.hook", {
+	key: pickerWidget.key,
+	mouse(node, mouse, at, cx, hit) {
+		if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
+			const props = node.props() as TspPickerProps;
+			if (pickerItems(props).get(hit.item)?.disabled) return true;
+		}
+		pickerWidget.mouse?.(node, mouse, at, cx, hit);
+		return true;
+	},
+});
 defineRolePainter("card", "omp.overlay.hook-select", paintHook);
 defineRoleWidget("card", "omp.overlay.hook-select", {
 	mouse(node, mouse, _at, _cx, hit) {
 		const term = (node.props() as { term?: HookLookTerm }).term;
 		if (!term) return true;
-		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
-			term.onWheel?.(mouse.button === "wheel-down" ? 1 : -1);
+		const step = wheelStep(mouse, 1);
+		if (step !== 0) {
+			term.onWheel?.(step);
 			return true;
 		}
 		if (mouse.action === "press" && mouse.button === "left" && hit.item?.startsWith("slider:") && term.slider) {

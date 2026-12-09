@@ -306,6 +306,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		});
 		return {
 			look: "omp.hook",
+			role: "omp.hook",
 			title: heading$(),
 			details,
 			detailWindow: details.length ? detailWindow : undefined,

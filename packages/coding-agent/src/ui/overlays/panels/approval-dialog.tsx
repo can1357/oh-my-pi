@@ -166,6 +166,13 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		return "Deny";
 	};
 	const armed = () => now() - openedAt >= APPROVE_ARM_MS;
+	const selectChoice = (id: string) => {
+		if (!ids.includes(id)) return;
+		resetCountdown();
+		selected.set(id);
+		navigated.set(true);
+		if (id === "remember") remember.set(!untrack(remember));
+	};
 	const choose = (id: string) => {
 		if (!ids.includes(id)) return;
 		resetCountdown();
@@ -345,7 +352,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					</list>
 				)
 			}
-			<list key="choices" role="omp.approval.choices" selected={current} onSelect={choose} onActivate={choose}>
+			<list key="choices" role="omp.approval.choices" selected={current} onSelect={selectChoice} onActivate={choose}>
 				{ids.map(id => (
 					<item
 						key={id}

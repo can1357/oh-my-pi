@@ -36,6 +36,10 @@ export interface Hit {
 	readonly item?: string;
 	/** The action a click runs (buttons). */
 	readonly act?: string;
+	/** Maximum vertical scroll offset of `node` when painted. */
+	readonly maxOffset?: number;
+	/** Typed painter-to-widget payload preserved across layout shifts. */
+	readonly data?: unknown;
 }
 
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
@@ -74,6 +78,21 @@ export interface Block {
 	readonly heading?: number;
 }
 
+function sameHitData(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+	if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false;
+	const keysA = Object.keys(a);
+	const keysB = Object.keys(b);
+	if (keysA.length !== keysB.length) return false;
+	const recA = a as Record<string, unknown>;
+	const recB = b as Record<string, unknown>;
+	for (const key of keysA) {
+		if (!Object.hasOwn(recB, key) || !Object.is(recA[key], recB[key])) return false;
+	}
+	return true;
+}
+
 /** Every observable part of the block counts, including pointer routing when no cell changed. */
 function sameBlock(a: Block, b: Block): boolean {
 	if (a === b) return true;
@@ -104,6 +123,8 @@ function sameBlock(a: Block, b: Block): boolean {
 				(x.node !== y.node ||
 					x.item !== y.item ||
 					x.act !== y.act ||
+					x.maxOffset !== y.maxOffset ||
+					!sameHitData(x.data, y.data) ||
 					x.row !== y.row ||
 					x.col !== y.col ||
 					x.width !== y.width ||

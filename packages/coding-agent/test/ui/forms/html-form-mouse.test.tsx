@@ -236,11 +236,14 @@ describe("html form ask dialog mouse support", () => {
 			},
 			{ actions: [{ id: "decline", label: "Decline" }] },
 		);
-		const cancelTerm = createTestTerminal(() => ({ dock: <HtmlFormDialog model={cancelModel} terminalRows={() => 24} /> }), {
-			columns: 70,
-			rows: 22,
-			theme: loadThemeSync("dark"),
-		});
+		const cancelTerm = createTestTerminal(
+			() => ({ dock: <HtmlFormDialog model={cancelModel} terminalRows={() => 24} /> }),
+			{
+				columns: 70,
+				rows: 22,
+				theme: loadThemeSync("dark"),
+			},
+		);
 		try {
 			cancelTerm.focus(cancelTerm.surface.dock()[0]!);
 			cancelTerm.render();
@@ -357,7 +360,7 @@ describe("html form ask dialog mouse support", () => {
 		}
 	});
 
-	it("clears wheelOffset when opening a select dropdown, avoids wheel deadzone on resize, protects truncated buttons, and unhides in tight dock", () => {
+	it("resets wheel scroll when opening a select dropdown, avoids wheel deadzone on resize, and blocks truncated action clicks", () => {
 		const theme = loadThemeSync("dark");
 		const selectedBgOpen = bgOpen(theme, "selectedBg");
 		const extraFields = Array.from(
@@ -378,7 +381,6 @@ describe("html form ask dialog mouse support", () => {
 		`;
 		const actions: string[] = [];
 		const termRows = signal(14);
-		let claimed = 0;
 		const model = new HtmlFormModel(
 			parseHtmlForm(html),
 			{
@@ -386,7 +388,6 @@ describe("html form ask dialog mouse support", () => {
 				onCancel: () => actions.push("cancel"),
 				onAction: id => actions.push(id),
 				claimKeys: () => {
-					claimed += 1;
 					model.focused.set(true);
 				},
 			},
@@ -401,38 +402,37 @@ describe("html form ask dialog mouse support", () => {
 			term.focus(term.surface.dock()[0]!);
 			term.render();
 
-			// Hovering a select trigger when narrow enough to truncate the full trigger line preserves selectedBg across \x1b[0m.
+			// Hovering a select trigger when narrow enough to truncate preserves selectedBg across \x1b[0m.
 			term.resize(14, 14);
 			term.render();
 			const narrowTriggerRow = rowOf(term, "‹");
 			mouse(term, "move", narrowTriggerRow, 4, "none");
-			const hoveredNarrowTrigger = term.rows()[narrowTriggerRow]!;
-			expect(hoveredNarrowTrigger).toContain(`\x1b[0m${selectedBgOpen}`);
+			expect(term.rows()[narrowTriggerRow]!).toContain(`\x1b[0m${selectedBgOpen}`);
 			term.resize(30, 14);
 			term.render();
 			const triggerRow = rowOf(term, "Very long");
 
-			// Scroll down slightly (keeping trigger visible or then wheeling back to offset 1), then click trigger: wheelOffset clears and dropdown is visible.
+			// Scroll down slightly, then click trigger: wheel scroll resets so dropdown is visible.
 			mouse(term, "press", triggerRow, 6, "wheel-down");
-			expect(model.wheelOffset()).toBe(1);
+			expect(model.painted!.offset).toBe(1);
+			expect(model.freeScroll).toBe(true);
 			const triggerAfterScroll = rowOf(term, "Very long");
 			click(term, triggerAfterScroll, 6);
-			expect(model.wheelOffset()).toBeUndefined();
+			expect(model.freeScroll).toBe(false);
+			expect(model.scroll()).toBe(0);
 			expect(model.dropdown()).toBe(0);
 			expect(term.screen().join("\n")).toContain("Second option");
-			// Close dropdown.
 			click(term, rowOf(term, "Very long"), 6);
 			expect(model.dropdown()).toBeUndefined();
 
 			// Scroll all the way to the bottom where truncated action buttons sit; clicking the ellipsis does not fire truncated actions.
 			for (let i = 0; i < 40; i++) mouse(term, "press", 3, 6, "wheel-down");
-			const bottomOffset = model.wheelOffset()!;
+			const bottomOffset = model.painted!.offset;
 			expect(bottomOffset).toBeGreaterThan(5);
 			const btnRow = rowOf(term, "Submit");
 			const btnLine = term.screen()[btnRow]!;
 			expect(btnLine).toContain("…");
-			const ellipsisCol = btnLine.indexOf("…");
-			click(term, btnRow, ellipsisCol);
+			click(term, btnRow, btnLine.indexOf("…"));
 			expect(actions).toEqual([]);
 
 			// Grow terminal height so maxOffset shrinks; a single wheel-up moves immediately with no deadzone.
@@ -442,11 +442,29 @@ describe("html form ask dialog mouse support", () => {
 			const paintedAtBottom = model.painted!.offset;
 			expect(paintedAtBottom).toBeLessThan(bottomOffset);
 			mouse(term, "press", 4, 6, "wheel-up");
-			expect(model.wheelOffset()).toBe(paintedAtBottom - 1);
+			expect(model.painted!.offset).toBe(paintedAtBottom - 1);
+		} finally {
+			term.dispose();
+		}
+	});
 
-			// Tight dock (height 2): hidden bar retains its unhide hit and unhides on click.
-			termRows.set(2);
-			term.resize(50, 2);
+	it("unhides html form bar in a tight dock on click", () => {
+		const html = `<form><label>Name <input type="text" name="name"></label></form>`;
+		let claimed = 0;
+		const model = new HtmlFormModel(parseHtmlForm(html), {
+			onSubmit: () => {},
+			onCancel: () => {},
+			claimKeys: () => {
+				claimed += 1;
+				model.focused.set(true);
+			},
+		});
+		const term = createTestTerminal(() => ({ dock: <HtmlFormDialog model={model} terminalRows={() => 2} /> }), {
+			columns: 50,
+			rows: 2,
+			theme: loadThemeSync("dark"),
+		});
+		try {
 			model.hidden.set(true);
 			term.render();
 			const hiddenRow = rowOf(term, "hidden:");
@@ -503,16 +521,15 @@ describe("html form ask dialog mouse support", () => {
 		}
 	});
 
-	it("supports swipe deck actions (yes/no/skip/undo/hover/send), countdown reset, tight-dock unhide, narrow truncation guard, and anti-penetration", () => {
+	it("resets swipe deck countdown on hover, click, wheel, and tight-dock unhide", () => {
 		const html = `<form><booldeck yes="Keep" no="Drop"><card name="a"><p>First card?</p></card><card name="b"><p>Second card?</p></card></booldeck></form>`;
 		const transcript = Array.from({ length: 40 }, (_, i) => `transcript ${i}`);
-		const submitted: Record<string, unknown>[] = [];
 		const timedOut: Record<string, unknown>[] = [];
 		let claimed = 0;
 		const clock = signal(1_000);
 		const termRows = signal(22);
 		const model = new SwipeDeckModel(parseHtmlForm(html), {
-			onSubmit: data => submitted.push(data),
+			onSubmit: () => {},
 			onCancel: () => {},
 			onTimeout: data => timedOut.push(data),
 			claimKeys: () => {
@@ -529,14 +546,12 @@ describe("html form ask dialog mouse support", () => {
 		);
 		try {
 			term.render();
-			// Hover highlights the Keep action hint.
 			const keysRow = rowOf(term, "Keep");
 			const keepCol = term.screen()[keysRow]!.indexOf("Keep");
 			const keysRawBefore = term.rows()[keysRow]!;
 			mouse(term, "move", keysRow, keepCol, "none");
 			expect(term.rows()[keysRow]).not.toBe(keysRawBefore);
 
-			// Clicking card background (non-button) claims keys and resets countdown.
 			clock.set(5_000);
 			term.render();
 			expect(timedOut).toEqual([]);
@@ -547,14 +562,12 @@ describe("html form ask dialog mouse support", () => {
 			term.render();
 			expect(timedOut).toEqual([]);
 
-			// Wheel on swipe deck resets countdown and does not scroll transcript.
 			mouse(term, "press", keysRow, 10, "wheel-up");
 			expect(term.backend.following).toBe(true);
 			clock.set(13_000);
 			term.render();
 			expect(timedOut).toEqual([]);
 
-			// Tight dock (height 2): hidden bar unhides on click, claims keys, and resets countdown.
 			model.hidden.set(true);
 			termRows.set(2);
 			term.resize(70, 2);
@@ -570,17 +583,32 @@ describe("html form ask dialog mouse support", () => {
 			clock.set(17_000);
 			term.render();
 			expect(timedOut).toEqual([]);
+		} finally {
+			term.dispose();
+		}
+	});
 
-			// Narrow width truncates the action hint row; clicking ellipsis does not decide a card.
-			term.resize(20, 22);
+	it("supports swipe deck verdict clicks and blocks truncated ellipsis clicks", () => {
+		const html = `<form><booldeck yes="Keep" no="Drop"><card name="a"><p>First card?</p></card><card name="b"><p>Second card?</p></card></booldeck></form>`;
+		const submitted: Record<string, unknown>[] = [];
+		const model = new SwipeDeckModel(parseHtmlForm(html), {
+			onSubmit: data => submitted.push(data),
+			onCancel: () => {},
+			claimKeys: () => model.focused.set(true),
+		});
+		const term = createTestTerminal(
+			() => ({
+				dock: <SwipeDeckDialog model={model} terminalRows={() => 22} />,
+			}),
+			{ columns: 20, rows: 22, theme: loadThemeSync("dark") },
+		);
+		try {
 			term.render();
 			const narrowKeysRow = term.screen().findIndex(line => line.includes("Drop") && line.includes("…"));
 			expect(narrowKeysRow).toBeGreaterThanOrEqual(0);
-			const ellipsisCol = term.screen()[narrowKeysRow]!.indexOf("…");
-			click(term, narrowKeysRow, ellipsisCol);
+			click(term, narrowKeysRow, term.screen()[narrowKeysRow]!.indexOf("…"));
 			expect(model.verdicts()).toEqual([]);
 
-			// Restore width and verify skip -> undo -> yes -> no -> send.
 			term.resize(70, 22);
 			term.render();
 			const skipRow = rowOf(term, "skip");
@@ -599,7 +627,6 @@ describe("html form ask dialog mouse support", () => {
 			click(term, dropRow, term.screen()[dropRow]!.indexOf("Drop"));
 			expect(model.verdicts()).toEqual(["yes", "no"]);
 
-			// Click send once all cards are decided.
 			const sendRow = rowOf(term, "send");
 			click(term, sendRow, term.screen()[sendRow]!.indexOf("send"));
 			expect(submitted).toEqual([{ a: true, b: false }]);

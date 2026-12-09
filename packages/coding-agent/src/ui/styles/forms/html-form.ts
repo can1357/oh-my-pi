@@ -14,6 +14,7 @@
  */
 import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { type Block, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
@@ -61,9 +62,6 @@ export type HtmlFormLook = {
 	/** Restarts the idle countdown on pointer input. */
 	readonly onInteract?: () => void;
 };
-
-/** Last painted column scroll limit per HTML form node. */
-const formMaxOffset = new WeakMap<UiNode, number>();
 
 const HEIGHT_RATIO = 0.7;
 const CHROME_ROWS = 2;
@@ -149,6 +147,14 @@ interface View {
 	readonly hoveredAct?: string;
 }
 
+type FormHitTarget =
+	| { readonly kind: "unhide" }
+	| { readonly kind: "dropdown-box" }
+	| { readonly kind: "dropdown"; readonly field: number; readonly option: number }
+	| { readonly kind: "dropdown-toggle"; readonly field: number }
+	| { readonly kind: "choice"; readonly field: number; readonly row: number }
+	| { readonly kind: "text"; readonly field: number };
+
 interface FormColumnHit {
 	readonly start: number;
 	readonly end: number;
@@ -156,6 +162,7 @@ interface FormColumnHit {
 	readonly width?: number;
 	readonly item?: string;
 	readonly act?: string;
+	readonly target?: FormHitTarget;
 }
 
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
@@ -616,7 +623,12 @@ function optionRows(
 				lines[r] = fillRow(theme, "selectedBg", truncate(lines[r]!, width, ""), width);
 			}
 		}
-		column.hits.push({ start: rowStart, end: rowEnd, item: itemKey });
+		column.hits.push({
+			start: rowStart,
+			end: rowEnd,
+			item: itemKey,
+			target: { kind: "choice", field: index, row },
+		});
 		if (selected) column.focusEnd = caretEnd ?? lines.length;
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
@@ -675,11 +687,25 @@ function dropdownRows(
 		const rowLine = at + out.length;
 		out.push(`  ${theme.fg("accent", "│ ")}${cell}${theme.fg("accent", " │")}`);
 		if (!disabled) {
-			hits.push({ start: rowLine, end: rowLine + 1, col: 2, width: boxWidth, item: itemKey });
+			hits.push({
+				start: rowLine,
+				end: rowLine + 1,
+				col: 2,
+				width: boxWidth,
+				item: itemKey,
+				target: { kind: "dropdown", field: index, option: i },
+			});
 		}
 	}
 	out.push(`  ${edge("╰", down ? "↓" : "", "╯")}`);
-	hits.unshift({ start: at, end: at + out.length, col: 2, width: boxWidth, item: "dropdown-box" });
+	hits.unshift({
+		start: at,
+		end: at + out.length,
+		col: 2,
+		width: boxWidth,
+		item: "dropdown-box",
+		target: { kind: "dropdown-box" },
+	});
 	return { rows: out, hits };
 }
 
@@ -727,7 +753,12 @@ function openFieldLines(
 		const triggerLine = truncate(`  ${bar} ${value}`, width, "…");
 		const triggerRow = lines.length;
 		lines.push(view.hoveredItem === triggerItem ? fillRow(theme, "selectedBg", triggerLine, width) : triggerLine);
-		column.hits.push({ start: triggerRow, end: triggerRow + 1, item: triggerItem });
+		column.hits.push({
+			start: triggerRow,
+			end: triggerRow + 1,
+			item: triggerItem,
+			target: { kind: "dropdown-toggle", field: index },
+		});
 		column.focusEnd = lines.length;
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
@@ -805,7 +836,12 @@ function openFieldLines(
 				for (const row of box.rows) lines.push(head + row);
 			}
 		}
-		column.hits.push({ start: textStart, end: lines.length, item: `text:${index}` });
+		column.hits.push({
+			start: textStart,
+			end: lines.length,
+			item: `text:${index}`,
+			target: { kind: "text", field: index },
+		});
 		if (error) lines.push(clip(`    ${theme.fg("error", error)}`, width));
 	}
 	if (field.kind === "choice" && error)
@@ -1021,7 +1057,17 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		const question = active === "submit" ? model.question(0) : model.question(active);
 		return {
 			rows: [hiddenAskRow(cx, title(look), `${flattenLine(question)}${total > 1 ? ` (+${total - 1} more)` : ""}`)],
-			hits: [{ row: 0, col: 0, width: cx.width, height: 1, node, item: "unhide" }],
+			hits: [
+				{
+					row: 0,
+					col: 0,
+					width: cx.width,
+					height: 1,
+					node,
+					item: "unhide",
+					data: { kind: "unhide" } satisfies FormHitTarget,
+				},
+			],
 		};
 	}
 	const inner = cx.width - 4;
@@ -1074,19 +1120,17 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		overlayHits.push(...picker.hits);
 	}
 	const maxOffset = Math.max(0, lines.length - rows);
-	formMaxOffset.set(node, maxOffset);
-	const manualOffset = model.wheelOffset();
 	// Anchor the open group's top when it fits with the highlight; else the highlight on top
 	// (a note under it: the note on the bottom), then scroll toward the neighbouring fields or group edges.
-	let offset =
+	let anchor =
 		column.focusEnd - column.groupStart <= rows
 			? column.groupStart
 			: column.focusEnd - column.focusStart <= 1
 				? column.focusStart
 				: column.focusEnd - rows;
 	// The open box's caret row stays in view, so the terminal cursor (and an IME's text) lands in it.
-	if (column.caret) offset = Math.min(Math.max(offset, column.caret.line - rows + 1), column.caret.line);
-	offset = Math.max(0, Math.min(offset, maxOffset));
+	if (column.caret) anchor = Math.min(Math.max(anchor, column.caret.line - rows + 1), column.caret.line);
+	anchor = Math.max(0, Math.min(anchor, maxOffset));
 	let boundaryUp = column.groupStart;
 	let boundaryDown = column.groupEnd;
 	const active = view.active;
@@ -1098,20 +1142,24 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		if (previous !== undefined) boundaryUp = column.fields.get(previous)?.end ?? boundaryUp;
 		if (next !== undefined) boundaryDown = column.fields.get(next)?.start ?? boundaryDown;
 	}
-	const above = Math.max(0, offset - boundaryUp);
-	const below = Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows));
-	const upReveal = offset + rows - column.focusEnd;
-	const downReveal = column.focusStart - offset;
-	offset =
-		manualOffset !== undefined
-			? Math.max(0, Math.min(manualOffset, maxOffset))
-			: offset - Math.max(-below, Math.min(model.scroll(), above));
+	const above = Math.max(0, anchor - boundaryUp);
+	const below = Math.max(0, Math.min(boundaryDown, lines.length) - (anchor + rows));
+	const maxAbove = anchor;
+	const maxBelow = maxOffset - anchor;
+	const upReveal = anchor + rows - column.focusEnd;
+	const downReveal = column.focusStart - anchor;
+	const clampUp = model.freeScroll ? maxAbove : above;
+	const clampDown = model.freeScroll ? maxBelow : below;
+	const offset = anchor - Math.max(-clampDown, Math.min(model.scroll(), clampUp));
 	model.painted = {
 		active: view.active,
 		row: view.row,
 		offset,
+		anchor,
 		above,
 		below,
+		maxAbove,
+		maxBelow,
 		upReveal,
 		downReveal,
 	};
@@ -1140,11 +1188,11 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 			: undefined;
 	const box = boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width);
 	const hitWidth = scrolls ? inner - 1 : inner;
-	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: box.length, node }];
+	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: box.length, node, maxOffset }];
 	const visibleHits = view.note
 		? []
 		: view.dropdown !== undefined
-			? [...column.hits.filter(entry => entry.item === `dropdown-toggle:${view.active}`), ...overlayHits]
+			? [...column.hits.filter(entry => entry.target?.kind === "dropdown-toggle"), ...overlayHits]
 			: column.hits;
 	for (const entry of visibleHits) {
 		const start = Math.max(entry.start, offset);
@@ -1162,8 +1210,10 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 			width,
 			height,
 			node,
+			maxOffset,
 			...(entry.item === undefined ? {} : { item: entry.item }),
 			...(entry.act === undefined ? {} : { act: entry.act }),
+			...(entry.target === undefined ? {} : { data: entry.target }),
 		});
 	}
 	return {
@@ -1189,31 +1239,30 @@ defineAskCardMouse("omp.html-form", (node, mouse, _at, cx, hit) => {
 	const look = (node.props() as { term?: HtmlFormLook }).term;
 	const model = look?.model;
 	if (!model) return true;
-	if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+	const step = wheelStep(mouse);
+	if (step !== 0) {
 		look.onInteract?.();
-		const step = mouse.mods.includes("alt") ? 3 : 1;
-		model.wheel((mouse.button === "wheel-down" ? 1 : -1) * step, formMaxOffset.get(node) ?? 0);
+		model.wheel(step, hit.maxOffset ?? 0);
 		return true;
 	}
 	if (mouse.action === "press" && mouse.button === "left") {
 		look.onInteract?.();
-		if (hit.item === "unhide") {
+		const target = hit.data as FormHitTarget | undefined;
+		if (target?.kind === "unhide") {
 			model.hidden.set(false);
 			model.claimKeys();
 			return true;
 		}
-		if (hit.item === "dropdown-box") {
+		if (target?.kind === "dropdown-box") {
 			model.claimKeys();
 			return true;
 		}
-		const dropdownPick = hit.item ? /^dropdown:(\d+):(\d+)$/.exec(hit.item) : null;
-		if (dropdownPick) {
-			model.pickDropdown(Number(dropdownPick[1]), Number(dropdownPick[2]));
+		if (target?.kind === "dropdown") {
+			model.pickDropdown(target.field, target.option);
 			return true;
 		}
-		const dropdownToggle = hit.item ? /^dropdown-toggle:(\d+)$/.exec(hit.item) : null;
-		if (dropdownToggle) {
-			model.toggleDropdown(Number(dropdownToggle[1]));
+		if (target?.kind === "dropdown-toggle") {
+			model.toggleDropdown(target.field);
 			return true;
 		}
 		if (untrack(model.dropdown) !== undefined) {
@@ -1221,18 +1270,13 @@ defineAskCardMouse("omp.html-form", (node, mouse, _at, cx, hit) => {
 			model.claimKeys();
 			return true;
 		}
-		const choice = hit.item ? /^choice:(\d+):(other|\d+)$/.exec(hit.item) : null;
-		if (choice) {
-			const field = Number(choice[1]);
-			const target = choice[2] === "other" ? "other" : `o${choice[2]}`;
-			model.select(field, target, false);
+		if (target?.kind === "choice") {
+			model.select(target.field, target.row, false);
 			return true;
 		}
-		const textField = hit.item ? /^text:(\d+)$/.exec(hit.item) : null;
-		if (textField) {
-			const field = Number(textField[1]);
+		if (target?.kind === "text") {
 			model.claimKeys();
-			if (untrack(model.active) !== field) model.open(field);
+			if (untrack(model.active) !== target.field) model.open(target.field);
 			return true;
 		}
 		if (hit.act) {

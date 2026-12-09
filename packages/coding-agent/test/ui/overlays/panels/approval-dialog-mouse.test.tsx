@@ -36,7 +36,7 @@ function click(term: TestTerminal, row: number, col = 6): void {
 }
 
 describe("approval dialog mouse support", () => {
-	it("toggles remember across sessions and approves grant on click after arming", () => {
+	it("requires select-then-confirm for choice rows and toggles remember on click", () => {
 		let now = 1_000_000;
 		const approved: ApprovalChoice[] = [];
 		const denied: number[] = [];
@@ -64,25 +64,32 @@ describe("approval dialog mouse support", () => {
 			expect(term.screen().join("\n")).toContain("Always allow npm test");
 			expect(approved).toEqual([]);
 
-			// Before arming delay, approve clicks do not fire.
+			// First click on an unselected grant row only highlights it, even after the arming delay.
+			now += 600;
 			const grantRow = rowOf(term, "Always allow npm test");
 			click(term, grantRow);
 			expect(approved).toEqual([]);
 
-			// After arming delay, clicking the grant approves with remember: true.
-			now += 600;
+			// Second click on the now-highlighted grant row approves with remember: true.
 			click(term, grantRow);
 			expect(approved).toEqual([{ kind: "grant", index: 0, remember: true }]);
 
+			// Same select-then-confirm rule applies to session, once, and deny.
 			const sessionRow = rowOf(term, "Approve bash for session");
+			click(term, sessionRow);
+			expect(approved).toHaveLength(1);
 			click(term, sessionRow);
 			expect(approved.at(-1)).toEqual({ kind: "session" });
 
 			const onceRow = rowOf(term, "Approve Once");
 			click(term, onceRow);
+			expect(approved).toHaveLength(2);
+			click(term, onceRow);
 			expect(approved.at(-1)).toEqual({ kind: "once" });
 
 			const denyRow = rowOf(term, "Deny");
+			click(term, denyRow);
+			expect(denied).toEqual([]);
 			click(term, denyRow);
 			expect(denied).toEqual([1]);
 		} finally {
@@ -90,7 +97,45 @@ describe("approval dialog mouse support", () => {
 		}
 	});
 
-	it("supports hover highlighting, strict-key clicks, and clickable details toggle", () => {
+	it("still gates confirmation behind APPROVE_ARM_MS and supports Enter after click-selecting", () => {
+		let now = 1_000_000;
+		const approved: ApprovalChoice[] = [];
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<ApprovalDialog
+						prompt={"Allow tool: bash\nCommand: npm test"}
+						options={{
+							now: () => now,
+							grants: [{ label: "Allow npm test this session", alwaysLabel: "Always allow npm test" }],
+						}}
+						onApprove={choice => approved.push(choice)}
+						onDeny={() => {}}
+					/>
+				),
+			}),
+			{ columns: 80, rows: 20, theme: loadThemeSync("dark") },
+		);
+		try {
+			term.focus(term.surface.dock()[0]!);
+			term.render();
+			const grantRow = rowOf(term, "Allow npm test this session");
+			// First click highlights grant0; second click before APPROVE_ARM_MS does not approve.
+			click(term, grantRow);
+			click(term, grantRow);
+			expect(approved).toEqual([]);
+
+			// Pressing Enter after APPROVE_ARM_MS confirms the click-selected grant.
+			now += 600;
+			term.press("enter");
+			term.render();
+			expect(approved).toEqual([{ kind: "grant", index: 0, remember: false }]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("supports hover highlighting, clickable details toggle, and strict-key approval click", () => {
 		let now = 1_000_000;
 		const approved: ApprovalChoice[] = [];
 		const drafting = signal(true);
@@ -139,7 +184,7 @@ describe("approval dialog mouse support", () => {
 			expect(term.screen().join("\n")).toContain("Summary line");
 			expect(term.screen().join("\n")).not.toContain("Full line 2");
 
-			// Clicking Approve works in strictKeys mode even with a draft active.
+			// Clicking already-highlighted Approve works in strictKeys mode even with a draft active.
 			now += 600;
 			click(term, rowOf(term, "Approve"));
 			expect(approved).toEqual([{ kind: "once" }]);
@@ -148,26 +193,16 @@ describe("approval dialog mouse support", () => {
 		}
 	});
 
-	it("resets countdown on pointer actions, avoids wheel deadzone after resize, protects truncated hints, and preserves hover fill", () => {
+	it("preserves selectedBg hover fill across reset sequences on truncated choices", () => {
 		const theme = loadThemeSync("dark");
 		const selectedBgOpen = bgOpen(theme, "selectedBg");
-		let resets = 0;
-		const wrappedDetails = Array.from(
-			{ length: 9 },
-			(_, i) => `item-${i} ${"x".repeat(42)}`,
-		).join("\n");
 		const term = createTestTerminal(
 			() => ({
 				dock: (
 					<ApprovalDialog
-						prompt={`Allow tool: bash\n${wrappedDetails}`}
+						prompt={"Allow tool: bash\nSummary line"}
 						options={{
 							now: () => 1_000_000,
-							timeout: 5_000,
-							onTimeoutReset: () => {
-								resets += 1;
-							},
-							fullPrompt: `Allow tool: bash\n${wrappedDetails}\nExtra full line`,
 							grants: [
 								{
 									label: "Allow very long scoped command pattern across multiple directories",
@@ -185,46 +220,101 @@ describe("approval dialog mouse support", () => {
 		try {
 			term.focus(term.surface.dock()[0]!);
 			term.render();
-			// Move selection onto the long grant row so truncation inserts \x1b[0m before ellipsis; hover fill must resume selectedBg after it.
 			term.press("up");
 			term.render();
 			const grantRow = rowOf(term, "Allow very long");
 			mouse(term, "move", grantRow, 6, "none");
 			const hoveredRaw = term.rows()[grantRow]!;
 			expect(hoveredRaw).toContain(`\x1b[0m${selectedBgOpen}`);
-			expect(hoveredRaw).toContain(`${selectedBgOpen}`);
+		} finally {
+			term.dispose();
+		}
+	});
 
-			// Clicking Remember resets the countdown.
+	it("resets countdown on pointer actions and ignores clicks on truncated hints", () => {
+		const theme = loadThemeSync("dark");
+		let resets = 0;
+		const overflowingDetails = Array.from({ length: 10 }, (_, i) => `Detail line ${i}`).join("\n");
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<ApprovalDialog
+						prompt={`Allow tool: bash\n${overflowingDetails}`}
+						options={{
+							now: () => 1_000_000,
+							timeout: 5_000,
+							onTimeoutReset: () => {
+								resets += 1;
+							},
+							fullPrompt: `Allow tool: bash\n${overflowingDetails}\nFull details line`,
+							grants: [{ label: "Allow scoped command", alwaysLabel: "Always allow scoped command" }],
+						}}
+						onApprove={() => {}}
+						onDeny={() => {}}
+					/>
+				),
+			}),
+			{ columns: 120, rows: 22, theme },
+		);
+		try {
+			term.render();
 			const resetsBeforeRemember = resets;
 			click(term, rowOf(term, "Remember across sessions"));
 			expect(resets).toBe(resetsBeforeRemember + 1);
 
-			// Exact truncation boundary: when inner equals the end of "Ctrl+O details" and more hints follow, the final cell becomes an ellipsis and clicking it must not expand.
-			term.resize(120, 22);
-			term.render();
+			// Exact truncation boundary: clicking the ellipsis or truncated "detail…" label does not expand.
 			const wideHintRow = rowOf(term, "details");
 			const wideHintLine = term.screen()[wideHintRow]!;
 			const detailsEndCol = wideHintLine.indexOf("details") + "details".length;
-			// Box chrome has 2 columns on the left ("│ ") and 2 on the right (" │"); set inner = detailsEndCol - 2.
-			const boundaryCols = detailsEndCol + 2;
-			term.resize(boundaryCols, 22);
+			term.resize(detailsEndCol + 2, 22);
 			term.render();
 			const truncatedHintRow = rowOf(term, "detail");
 			const truncatedHintLine = term.screen()[truncatedHintRow]!;
 			expect(truncatedHintLine).toContain(theme.symbols.ellipsis);
-			const ellipsisCol = truncatedHintLine.indexOf(theme.symbols.ellipsis);
-			click(term, truncatedHintRow, ellipsisCol);
+			click(term, truncatedHintRow, truncatedHintLine.indexOf(theme.symbols.ellipsis));
 			click(term, truncatedHintRow, truncatedHintLine.indexOf("detail"));
 			expect(term.screen().join("\n")).not.toContain("less");
 
-			// Widening reveals the full "details" hint; clicking it expands to wrapped rows and resets countdown.
+			// Widening reveals full "details" hint; clicking it expands and resets countdown.
 			term.resize(90, 22);
 			term.render();
 			const expandRow = rowOf(term, "details");
-			const expandCol = term.screen()[expandRow]!.indexOf("details");
 			const resetsBeforeExpand = resets;
-			click(term, expandRow, expandCol);
+			click(term, expandRow, term.screen()[expandRow]!.indexOf("details"));
 			expect(resets).toBe(resetsBeforeExpand + 1);
+			expect(term.screen().join("\n")).toContain("less");
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("avoids wheel deadzone after resize reduces wrapped detail rows", () => {
+		const theme = loadThemeSync("dark");
+		let resets = 0;
+		const wrappedDetails = Array.from({ length: 9 }, (_, i) => `item-${i} ${"x".repeat(42)}`).join("\n");
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<ApprovalDialog
+						prompt={`Allow tool: bash\n${wrappedDetails}`}
+						options={{
+							now: () => 1_000_000,
+							timeout: 5_000,
+							onTimeoutReset: () => {
+								resets += 1;
+							},
+							fullPrompt: `Allow tool: bash\n${wrappedDetails}\nExtra full line`,
+						}}
+						onApprove={() => {}}
+						onDeny={() => {}}
+					/>
+				),
+			}),
+			{ columns: 90, rows: 22, theme },
+		);
+		try {
+			term.render();
+			click(term, rowOf(term, "details"), term.screen()[rowOf(term, "details")]!.indexOf("details"));
 			expect(term.screen().join("\n")).toContain("less");
 
 			term.resize(34, 22);
@@ -240,8 +330,7 @@ describe("approval dialog mouse support", () => {
 			term.render();
 			expect(term.screen().join("\n")).toContain("Extra full line");
 			expect(term.screen().join("\n")).not.toContain("item-1");
-			const wideDetailRow = rowOf(term, "Extra full line");
-			mouse(term, "press", wideDetailRow, 6, "wheel-up");
+			mouse(term, "press", rowOf(term, "Extra full line"), 6, "wheel-up");
 			expect(term.screen().join("\n")).toContain("item-1");
 			expect(term.screen().join("\n")).not.toContain("Extra full line");
 		} finally {

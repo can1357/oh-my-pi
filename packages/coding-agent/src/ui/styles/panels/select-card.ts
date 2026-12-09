@@ -3,9 +3,10 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
 import { boxBottom, boxRow, boxTop } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { windowStart } from "@oh-my-pi/pi-tui/term/painters/prefs";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspCardProps, TspListProps } from "@oh-my-pi/pi-wire";
+import { findNode } from "../../node-tree";
 import { selectRows } from "../forms/field";
 import { fillRow } from "../messages/fill";
 import { termOf } from "./common";
@@ -76,9 +77,17 @@ function paintPanel(node: UiNode, cx: PaintContext): Block {
 defineRolePainter("card", "omp.overlay", paintPanel);
 
 defineRoleWidget("card", "omp.overlay", {
-	mouse(node, mouse) {
-		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
-			termOf<SelectCardTerm>(node).onWheel?.(mouse.button === "wheel-down" ? 1 : -1);
+	mouse(node, mouse, _at, cx) {
+		const wheel = wheelStep(mouse, 1);
+		if (wheel !== 0) {
+			termOf<SelectCardTerm>(node).onWheel?.(wheel);
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left") {
+			if (findNode(node, child => child.kind === "list") === undefined) {
+				const input = findNode(node, child => child.kind === "input" || child.kind === "editor");
+				if (input) cx.focus(input);
+			}
 			return true;
 		}
 		return true;

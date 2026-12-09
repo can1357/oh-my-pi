@@ -12,6 +12,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -444,7 +445,7 @@ defineAskCardMouse("omp.swipe-deck", (node, mouse, _at, cx, hit) => {
 	const look = termOf<SwipeDeckLook>(node);
 	const model = look.model;
 	if (!model) return true;
-	if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+	if (wheelStep(mouse) !== 0) {
 		look.onInteract?.();
 		return true;
 	}

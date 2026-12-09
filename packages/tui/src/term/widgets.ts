@@ -84,6 +84,14 @@ export function nodeState<T>(node: UiNode, name: string, init: () => T): Signal<
 	return value;
 }
 
+/** Vertical wheel step (`-1`/`1`, or `±altStep` with Alt), or `0` for other mouse events. */
+export function wheelStep(mouse: MouseEvent, altStep = 3): number {
+	if (mouse.action !== "press") return 0;
+	const dir = mouse.button === "wheel-up" ? -1 : mouse.button === "wheel-down" ? 1 : 0;
+	if (dir === 0) return 0;
+	return dir * (mouse.mods.includes("alt") ? altStep : 1);
+}
+
 /**
  * The context a widget runs in for the node at the end of `path` (a focus or
  * hit path from a region root). Both backends build it: the terminal one for

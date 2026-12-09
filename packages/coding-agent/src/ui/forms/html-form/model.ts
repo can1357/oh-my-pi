@@ -189,8 +189,8 @@ export class HtmlFormModel {
 	readonly hidden = signal(false);
 	/** Rows the card is scrolled past where the highlight anchors it: positive up, negative down. */
 	readonly scroll = signal(0);
-	/** Wheel-driven viewport top row (the painter clamps; cleared on keyboard navigation or field change). */
-	readonly wheelOffset = signal<number | undefined>(undefined);
+	/** Whether the current scroll came from pointer wheel (clamped by the whole column instead of the field gap). */
+	freeScroll = false;
 	/**
 	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
@@ -201,8 +201,11 @@ export class HtmlFormModel {
 				active: Active;
 				row: number;
 				offset: number;
+				anchor: number;
 				above: number;
 				below: number;
+				maxAbove: number;
+				maxBelow: number;
 				upReveal: number;
 				downReveal: number;
 		  }
@@ -575,7 +578,7 @@ export class HtmlFormModel {
 			this.active.set(index);
 			this.row.set(row);
 			this.dropdown.set(undefined);
-			this.wheelOffset.set(undefined);
+			this.#resetScroll();
 			// Leaving the Submit row forgets the button picked on it: back on it, Enter submits again.
 			this.pressed.set(undefined);
 		});
@@ -841,6 +844,11 @@ export class HtmlFormModel {
 
 	// ─── Keys ───────────────────────────────────────────────────────────────
 
+	#resetScroll(): void {
+		this.freeScroll = false;
+		this.scroll.set(0);
+	}
+
 	/**
 	 * A key while the form holds focus; true when the form took it. Keys it does not bind return
 	 * false so app-wide shortcuts (Alt+L display reset, Ctrl+T, Ctrl+R, …) reach the shell's global
@@ -854,7 +862,9 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const minScroll = here ? -(this.freeScroll ? here.maxBelow : here.below) : 0;
+		const maxScroll = here ? (this.freeScroll ? here.maxAbove : here.above) : 0;
+		const shown = here ? Math.max(minScroll, Math.min(scroll, maxScroll)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -870,9 +880,8 @@ export class HtmlFormModel {
 			return true;
 		}
 		this.#keepScroll = false;
-		this.wheelOffset.set(undefined);
 		const handled = this.#key(routed);
-		if (!this.#keepScroll) this.scroll.set(0);
+		if (!this.#keepScroll) this.#resetScroll();
 		return handled;
 	}
 
@@ -1223,8 +1232,7 @@ export class HtmlFormModel {
 		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
 		const active = this.#activeBox();
 		if (active && boxKey(active) === boxKey(target)) {
-			this.scroll.set(0);
-			this.wheelOffset.set(undefined);
+			this.#resetScroll();
 		}
 	}
 
@@ -1308,9 +1316,13 @@ export class HtmlFormModel {
 			return;
 		}
 		if (maxOffset <= 0) return;
-		const current = untrack(this.wheelOffset) ?? this.painted?.offset ?? 0;
-		const base = Math.max(0, Math.min(current, maxOffset));
-		this.wheelOffset.set(Math.max(0, Math.min(base + delta, maxOffset)));
+		const painted = this.painted;
+		const anchor = painted?.anchor ?? 0;
+		const current = painted?.offset ?? 0;
+		const nextOffset = Math.max(0, Math.min(current + delta, maxOffset));
+		if (nextOffset === current) return;
+		this.freeScroll = true;
+		this.scroll.set(anchor - nextOffset);
 	}
 
 	/** Toggle a `<select>` dropdown open or closed from a pointer click on its trigger row. */
@@ -1325,7 +1337,7 @@ export class HtmlFormModel {
 			if (untrack(this.dropdown) !== undefined) {
 				this.dropdown.set(undefined);
 			} else {
-				this.wheelOffset.set(undefined);
+				this.#resetScroll();
 				const chosen = [...untrack(() => this.answer(field)).checked][0] ?? options[0]!;
 				this.dropdown.set(chosen);
 			}
@@ -1347,20 +1359,30 @@ export class HtmlFormModel {
 	}
 
 	/** A checkbox toggles on select only, not again on the following activation. */
-	select(field: number, item: string, activate: boolean): void {
+	select(field: number, item: string | number, activate: boolean): void {
 		this.#callbacks.claimKeys?.();
 		const target = this.fields[field];
 		if (target?.kind !== "choice" || untrack(this.note)) return;
-		const option = /^o(\d+)$/.exec(item);
-		const index = option ? Number(option[1]) : OTHER_ROW;
-		if (index === OTHER_ROW ? item !== "other" || !target.other : target.options[index]?.disabled !== false) return;
+		const index =
+			typeof item === "number"
+				? item
+				: item === "other"
+					? OTHER_ROW
+					: /^o(\d+)$/.test(item)
+						? Number(item.slice(1))
+						: Number.NaN;
+		if (!Number.isInteger(index)) return;
+		if (index === OTHER_ROW ? !target.other : target.options[index]?.disabled !== false) return;
 		batch(() => {
 			if (untrack(this.active) !== field) this.open(field);
 			this.row.set(index);
 			if (index === OTHER_ROW) {
-				this.wheelOffset.set(undefined);
+				this.#resetScroll();
 				if (!target.multi) this.chooseOther(field);
-			} else if (!target.multi || !activate) this.pick(field, index);
+			} else {
+				if (this.freeScroll) this.#resetScroll();
+				if (!target.multi || !activate) this.pick(field, index);
+			}
 		});
 	}
 }
