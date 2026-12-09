@@ -739,6 +739,7 @@ import {
 import {
 	cfgTitleGenerator,
 	cfgTitleIcons,
+	cfgTitleLanguage,
 	cfgTitleRefreshAfterPrompts,
 	cfgTitleRefreshOnReplan,
 	type TitleIcons,
@@ -13840,6 +13841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const signal = this.#titleGenerationAbortController.signal;
 		const started = performance.now();
 		const icons = this.#cardIcons();
+		const language = cfgTitleLanguage.get(this.settings)?.trim() || undefined;
 		// The fork is billed to the branch it branches from, even after the main
 		// turn moves the leaf while this request streams.
 		const usageOwner = { sessionId, parentId: this.sessionManager.getLeafId() };
@@ -13847,6 +13849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptText: prompt.render(titleForkPrompt, {
 				card: icons !== "boring",
 				nerdFonts: icons === "nf+emoji",
+				language,
 			}),
 			// Journaled where the billed message exists, so a fork that ends in a
 			// provider error still records its spend before rejecting.

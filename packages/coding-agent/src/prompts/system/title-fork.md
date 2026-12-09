@@ -19,6 +19,9 @@ Name this session with a 3-6 word title for the user's goal, informed by the use
 - code: 1-6 capital letters or digits, never more, that name the subject at a glance, made from one word or name in the title: the whole word when it has 6 letters or fewer (SEED, SCOPE, FREEZE, Z3, 404), else cut to its first syllable or leading consonants (PROV for provider, FLBK for fallback). Never initials of several words unless the user writes them so (CTA, SDK), nor a code that passes for an unrelated name.
 {% endif %}
 - Title: imperative phrase built from the user's own key words: the feature, component, or error they name.
+{% if language %}
+- Write the title text in {{ language }}; keep the icon, emoji, Nerd Font glyph and code as described above.
+{% endif %}
 - No task to name (greeting, acknowledgement, gibberish)? Answer `<title/>`.
 - No quotes, trailing punctuation, or explanation.
 {% if nerdFonts %}

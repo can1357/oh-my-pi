@@ -62,7 +62,8 @@ export const cfgTitleLanguage = register({
 		tab: "tasks",
 		group: "Modes",
 		label: "Title Language",
-		description: "Language for generated session titles; leave unset to use the model's choice",
+		description:
+			"Language for generated session titles and subagent task labels; leave unset to use the model's choice",
 	},
 });
 

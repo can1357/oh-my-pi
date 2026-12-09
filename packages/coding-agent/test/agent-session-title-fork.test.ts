@@ -11,6 +11,7 @@ import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
 	nextTitle,
+	messageTexts,
 	stubTitleModel,
 	type TestSessionOptions,
 	useSessionHarness,
@@ -107,6 +108,31 @@ describe("AgentSession auto-titling", () => {
 		expect(sideCall.options?.promptCacheKey).toBe(mainCall.options?.promptCacheKey ?? mainCall.options?.sessionId);
 		// The fork runs beside the main turn, which finishes on its own.
 		expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
+	it("adds only the configured language instruction to the fork prompt", async () => {
+		const defaultSession = createSession();
+		await promptTitled(defaultSession.target);
+		const defaultPrompt = messageTexts(defaultSession.side.calls[0]!.context.messages).at(-1)!;
+
+		const localizedSession = createSession({ settings: { "title.language": " Japanese " } });
+		await promptTitled(localizedSession.target);
+		const localizedPrompt = messageTexts(localizedSession.side.calls[0]!.context.messages).at(-1)!;
+		const titleInstruction =
+			"- Title: imperative phrase built from the user's own key words: the feature, component, or error they name.";
+
+		expect(defaultPrompt).toContain(titleInstruction);
+		expect(defaultPrompt).not.toContain("- Write the title text in");
+		expect(localizedPrompt).toBe(
+			defaultPrompt.replace(
+				titleInstruction,
+				`${titleInstruction}\n- Write the title text in Japanese; keep the icon, emoji, Nerd Font glyph and code as described above.`,
+			),
+		);
+
+		const blankLanguageSession = createSession({ settings: { "title.language": "   " } });
+		await promptTitled(blankLanguageSession.target);
+		expect(messageTexts(blankLanguageSession.side.calls[0]!.context.messages).at(-1)).toBe(defaultPrompt);
 	});
 
 	// Each title-model request named by its input: titling the first message, then carding a plain title.
