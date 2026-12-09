@@ -29,10 +29,11 @@ const MIN_DETAIL = 8;
 /** Widest detail. */
 const MAX_DETAIL = 40;
 
-function headLine(theme: Theme, entry: SubagentEntry, width: number, displayId: string): string {
+/** `label` is the entry's own id segment; nesting is drawn by the tree. */
+function headLine(theme: Theme, entry: SubagentEntry, width: number, label: string): string {
 	const accent = (text: string): string => theme.fg("accent", text);
 	const dot = theme.fg(entry.waiting ? "muted" : "accent", theme.symbols.symbol("status.running"));
-	const id = truncate(displayId, Math.max(0, width - 2));
+	const id = truncate(label, Math.max(0, width - 2));
 	const type = entry.agent?.trim();
 	const badge =
 		type && type !== "task"

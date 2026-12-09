@@ -66,7 +66,6 @@ function paint(factory: () => JSXNode, width = 80): { rows: string[]; block: Blo
 describe("subagents HUD", () => {
 	const entry = (id: string, extra: Partial<SubagentEntry> = {}): SubagentEntry => ({
 		id,
-		displayId: id,
 		description: `Work on ${id}`,
 		...extra,
 	});
@@ -283,7 +282,6 @@ describe("subagents HUD", () => {
 			entry("a", { agent: "explore", call: { tool: "read", detail: "src/a.ts", live: false, error: true } }),
 			{
 				id: "b",
-				displayId: "b",
 				preview: "Fix the parser",
 				call: { tool: "bash", detail: "bun test", live: true, startedAt: NOW - 6200 },
 			},
