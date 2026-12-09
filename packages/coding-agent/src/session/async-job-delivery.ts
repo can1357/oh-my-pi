@@ -42,6 +42,22 @@ export function isAsyncResultInjection(message: AgentMessage | undefined): boole
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
 }
 
+/**
+ * True when an async-result message carries a result that can supersede work the run already finished:
+ * any of its jobs holds the run. A delivery of only passive jobs (`holdsRun: false`) is just noted.
+ * Messages without the flag (older transcripts) count as holding.
+ */
+export function asyncResultHoldsRun(message: AgentMessage): boolean {
+	if (!isAsyncResultInjection(message) || message.role !== "custom") return true;
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null || !("jobs" in details) || !Array.isArray(details.jobs)) {
+		return true;
+	}
+	const passive = (job: unknown): boolean =>
+		typeof job === "object" && job !== null && "holdsRun" in job && job.holdsRun === false;
+	return details.jobs.length === 0 || !details.jobs.every(passive);
+}
+
 /** Result payloads longer than this spill to an artifact with an inline preview. */
 export const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
 export const ASYNC_PREVIEW_MAX_CHARS = 4_000;
@@ -77,6 +93,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
+	/** False for a passive job (`cmd &`), whose result never re-wakes the run; absent in older messages, meaning it holds. */
+	holdsRun?: boolean;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
@@ -231,6 +249,7 @@ export function buildAsyncResultBatchMessage(
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
+			holdsRun: entry.job?.holdsRun,
 			meta: entry.job?.latestDetails?.meta,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
@@ -252,6 +271,7 @@ export function buildAsyncResultBatchMessage(
 			...(job.intent ? { intent: job.intent } : {}),
 			...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
 			durationMs: job.durationMs,
+			...(job.holdsRun === false ? { holdsRun: false } : {}),
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
