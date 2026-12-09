@@ -33,6 +33,8 @@ x7m2pd="Bench: median 14.2 ms, p99 28.9 ms after the cache fix in src/cache.ts"
 - `k3f9qa` keeps that cell verbatim.
 - `x7m2pd="…"` keeps that cell as the dense note instead (`\n` for newlines).
 
+Use the exact 6-character `id` values from the cell tags; never turn numbers or cell kinds.
+
 Every cell you do not list is dropped.
 
 Rules:
