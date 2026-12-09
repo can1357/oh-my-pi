@@ -246,7 +246,7 @@ process.stdout.write(${JSON.stringify(JSON_USAGE_OUTPUT)});
 		expect(captured.userProfile).toBe(captured.home);
 		expect(captured.xdgConfigHome).toBe(path.join(captured.home, ".config"));
 		expect(captured.sshTty).toBe("omp-agy-file-auth");
-		expect(captured.disableAutoUpdate).toBe("1");
+		expect(captured.disableAutoUpdate).toBe("true");
 		expect(captured.token.auth_method).toBe("consumer");
 		expect(captured.token.token.access_token).toBe("fixture-access");
 		expect(captured.token.token.refresh_token).toBeUndefined();

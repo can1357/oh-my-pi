@@ -342,7 +342,8 @@ export async function fetchAgyUsage(params: UsageFetchParams, ctx: UsageFetchCon
 			env: {
 				...Bun.env,
 				...agyCredentialEnv(),
-				AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+				// agy only disables auto-update for the exact lowercase literal "true" ("1" is ignored).
+				AGY_CLI_DISABLE_AUTO_UPDATE: "true",
 				HOME: homeDir,
 				USERPROFILE: homeDir,
 				XDG_CONFIG_HOME: path.join(homeDir, ".config"),
