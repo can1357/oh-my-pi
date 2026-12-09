@@ -453,9 +453,11 @@ describe("gateway read-body-failed classification (#22302)", () => {
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
-	it("classifies an in-band 400 (status parsed from the message) as context overflow", () => {
-		const id = AIError.classify(new AIError.ProviderHttpError(gateway400, 400), "openai-completions");
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+	it("reports a persisted read-body-failed 400 as overflow from its text and in-band status", () => {
+		// An assistant error stored before this classification carries no overflow flag in its id.
+		const message = { stopReason: "error" as const, errorMessage: `400 ${gateway400}` };
+		expect(AIError.isContextOverflow(message)).toBe(true);
+		expect(AIError.isContextOverflow({ ...message, errorMessage: `500 ${gateway400}` })).toBe(false);
 	});
 
 	it("does not flag non-400 statuses carrying the same phrase", () => {
