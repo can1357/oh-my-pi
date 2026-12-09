@@ -373,6 +373,13 @@ describe("hyperlinks", () => {
 		expect(cells[4]!.bold).toBe(true);
 	});
 
+	it("keeps a pre-painted foreground on inline math inside it", () => {
+		const rows = render(`\x1b[31mred $\\alpha$ red\x1b[39m`, 80, { textStyle: "userMessageText" });
+		const cells = cellGrid(rows)[0]!;
+		const alpha = cells.find(cell => cell.ch === "α")!;
+		expect(alpha.fg).toBe(cells[0]!.fg);
+	});
+
 	it("links every wrapped fragment of a URL in code only when hyperlinks are on", () => {
 		const url =
 			"https://example.com/very/long/path/segment-one/segment-two/segment-three/segment-four?query=value&another=value";
