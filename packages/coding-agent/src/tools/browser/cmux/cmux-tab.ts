@@ -92,6 +92,8 @@ import {
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	type ScreenshotOptions,
 	validateScreenshotOptions,
@@ -112,10 +114,6 @@ import {
 	unwrapEvalEnvelope,
 } from "./rpc";
 import type { CmuxSocketClient } from "./socket-client";
-
-interface PageScreenshotOptions extends ScreenshotOptions {
-	encoding?: "base64" | "binary";
-}
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
@@ -1770,9 +1768,29 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	async pageScreenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
-		if (opts.selector) await this.scrollIntoView(opts.selector);
-		const result = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
-		return opts.encoding === "base64" ? result.png_base64 : Buffer.from(result.png_base64, "base64");
+		const format = pageScreenshotType(opts, "cmux");
+		if (opts.fullPage) {
+			throw new ToolError(
+				"page.screenshot() fullPage is not supported on the cmux backend; it captures the viewport",
+			);
+		}
+		if (format !== "png") {
+			throw new ToolError(
+				`page.screenshot() type "${format}" is not supported on the cmux backend; it captures PNG`,
+			);
+		}
+		if (opts.quality !== undefined) {
+			throw new ToolError("page.screenshot() quality is not supported on the cmux backend; it captures PNG");
+		}
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const { png_base64: png } = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
+		if (opts.encoding === "base64" && dest === undefined) return png;
+		const bytes = Buffer.from(png, "base64");
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? png : bytes;
 	}
 
 	async waitForFunction(

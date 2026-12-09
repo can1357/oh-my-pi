@@ -107,6 +107,8 @@ import {
 	type DiffScreenshotResult,
 	emitScreenshot,
 	formatScreenshotLegend,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
@@ -3523,6 +3525,25 @@ export class TernTab implements InProcessRunTab {
 		});
 	}
 
+	async pageScreenshot(opts: PageScreenshotOptions): Promise<Buffer | string> {
+		const format = pageScreenshotType(opts, this.product);
+		if (format === "webp") {
+			throw new ToolError(`page.screenshot() type "webp" is not supported on the ${this.product} backend`);
+		}
+		if (opts.quality !== undefined && format === "png") {
+			throw new ToolError('page.screenshot() quality is only valid with type: "jpeg"');
+		}
+		const capture = { fullPage: opts.fullPage, format, quality: opts.quality };
+		screenshotQuality(capture);
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const bytes = await this.captureBytes(capture);
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	}
+
 	/** Screenshot with selector/fullPage/annotate/format/quality and change detection. */
 	async screenshot(opts: ScreenshotOptions = {}): Promise<string | ScreenshotChangeResult> {
 		return await this.screenshotIn(opts, null);
@@ -4957,15 +4978,8 @@ export class TernPageFacade {
 		return await this.#tab.waitForNavigation(opts);
 	}
 
-	async screenshot(
-		opts: { encoding?: "base64" | "binary"; fullPage?: boolean; type?: "png" | "jpeg"; quality?: number } = {},
-	): Promise<Buffer | string> {
-		const bytes = await this.#tab.captureBytes({
-			fullPage: opts.fullPage,
-			format: opts.type ?? "png",
-			quality: opts.quality,
-		});
-		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+		return await this.#tab.pageScreenshot(opts);
 	}
 
 	async cookies(...urls: string[]): Promise<BrowserCookie[]> {
