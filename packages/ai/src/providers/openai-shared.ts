@@ -1334,6 +1334,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				}
 				params.thinking = { type: "enabled" };
 				if (policy.compat.thinkingKeep) params.thinking.keep = policy.compat.thinkingKeep;
+				if (policy.compat.thinkingFormat === "zai" && policy.compat.zaiPreservedThinking) {
+					params.thinking.clear_thinking = false;
+				}
 				if (policy.compat.supportsReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}
@@ -1423,9 +1426,6 @@ export function applyChatCompletionsReasoningParams(
 		hasTools: options?.hasTools,
 	});
 	applyChatCompletionsCompatPolicy(params, policy);
-	if (params.thinking?.type === "enabled" && compat.thinkingFormat === "zai" && compat.zaiPreservedThinking) {
-		params.thinking.clear_thinking = false;
-	}
 	if (
 		model.provider !== "cline-pass" ||
 		!policy.reasoning.enabled ||
