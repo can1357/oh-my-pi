@@ -275,6 +275,25 @@ fs.closeSync(fs.openSync("loose/plain/inside", "w"));`;
 	}
 
 	for (const runtime of ["python3", "python2.7"]) {
+		it.skipIf(!Bun.which(runtime))(
+			`${runtime}: keeps the agent's PYTHONUNBUFFERED from the processes a program starts`,
+			async () => {
+				const hook = touchHookEnv(await touchHookDir(), process.env);
+				const code = String.raw`import subprocess, sys
+probe = "import os; print(os.environ.get('PYTHONUNBUFFERED'))"
+sys.stdout.write(subprocess.check_output([sys.executable, "-c", probe]).decode())`;
+				const child = async (value: string) => {
+					const proc = Bun.spawn([runtime, "-c", code], {
+						env: { ...process.env, ...hook, PYTHONUNBUFFERED: value, PYTHONDONTWRITEBYTECODE: "1" },
+						stdout: "pipe",
+					});
+					return (await new Response(proc.stdout).text()).trim();
+				};
+				expect(await child("2")).toBe("None");
+				expect(await child("1")).toBe("1");
+			},
+		);
+
 		it.skipIf(!Bun.which(runtime))(`${runtime}: hides the hook module and still reports writes`, async () => {
 			const code = String.raw`import gc, sys
 assert "_omp_pyhook" not in sys.modules, sys.modules["_omp_pyhook"]

@@ -409,6 +409,11 @@ def _omp_warm():
         del environb[pad]
         for name, value in env:
             environb[name] = value
+        # The agent's PYTHONUNBUFFERED (`host/python.rs`) is the job's alone:
+        # what the job starts inherits nothing. The touch hook's
+        # sitecustomize leaves it to this point.
+        if environb.get(b"PYTHONUNBUFFERED") == b"2":
+            del environb[b"PYTHONUNBUFFERED"]
 
         if any(stamp(place) != mark for place, mark in marks):
             return None
