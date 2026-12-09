@@ -25,7 +25,7 @@
 
 ### Fixed
 
-- Fixed a session or advisor that fell back to another model during a long tool loop staying on that model after the primary model's cooldown ended: the next turn now goes back to the primary, with no new prompt
+- Fixed a session or advisor that fell back to another model during a long tool loop staying on that model after the primary model's cooldown ended: the next turn now goes back to the primary, with no new prompt ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `/new`, `/resume` and extension session switches dropping the widgets and terminal input listeners extensions register in `session_switch`, clearing the outgoing ones even when the switch was cancelled, and leaving the previous session's widgets, focused subagent, or busy indicator behind ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
