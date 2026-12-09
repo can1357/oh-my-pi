@@ -812,11 +812,15 @@ export class InputController {
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
+			// A repeat after closing a dialog is not a fresh request to stop the underlying turn.
+			if (key.kind === "repeat") return true;
 			// A draft addressed to an agent drops its address first; the next Esc interrupts.
 			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
+			// A held cancel must not clear the editor and trigger double-tap shutdown after a dialog closes.
+			if (key.kind === "repeat") return true;
 			this.handleCtrlC();
 			return true;
 		}

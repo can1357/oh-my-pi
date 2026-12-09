@@ -8,8 +8,9 @@
  *
  * Enter and the approve keys are ignored for {@link APPROVE_ARM_MS} after the
  * prompt opens, so a key already in flight cannot answer it. With a draft
- * host, typing edits the composer draft; submitting it steers and denies the
- * call. An explicit Deny leaves the draft in place.
+ * host, typing edits the composer draft; submitting it denies and steers by
+ * default, or queues the message without answering in queue mode. An explicit
+ * Deny leaves the draft in place. Held confirmation keys never answer or submit.
  */
 import {
 	type Accessor,
@@ -59,7 +60,9 @@ export interface ApprovalDialogOptions {
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
-	/** The composer draft typing goes to (deny and steer). */
+	/** How submitting a draft affects approval; omission denies and steers. */
+	readonly messageBehavior?: "deny" | "queue";
+	/** The composer draft typing and message submission go to. */
 	readonly draft?: {
 		readonly hasDraft: Accessor<boolean>;
 		handleInput(key: KeyEvent): void;
@@ -140,16 +143,15 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Memoized so edits to an existing draft do not re-run the reset below; only its start does.
 	const drafting = computed(() => options.draft?.hasDraft() ?? false);
 	const strict = options.strictKeys === true;
-	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
-	// Navigating while drafting lifts that: the highlight follows the selection and
-	// Enter confirms it, so arrows reach the choices instead of a forced deny.
+	const queue = options.messageBehavior === "queue";
+	// Deny mode shows what a fresh draft's Enter will do. Navigating lifts the
+	// forced Deny highlight so submitting can explicitly approve a choice instead.
 	const navigated = signal(false);
-	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
-	// must not turn this draft's Enter into an approval instead of a steer.
+	// Only a fresh draft resets navigation, not edits to its existing text.
 	effect(() => {
-		if (drafting()) navigated.set(false);
+		if (!queue && drafting()) navigated.set(false);
 	});
-	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
+	const current = () => (drafting() && !queue && !navigated() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -225,6 +227,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
+				messageBehavior: queue ? "queue" : "deny",
 				expandable: full !== undefined,
 				expanded: expanded(),
 				offset: offset(),
@@ -232,6 +235,17 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			onKey={key => {
 				if (key.kind === "release") return false;
 				resetCountdown();
+				const bindings = getKeybindings();
+				const id = selectKeyId(key);
+				// A held key must not answer again after clearing a draft or advancing to the next prompt.
+				if (
+					key.kind === "repeat" &&
+					(bindings.matches(key, "tui.input.submit") ||
+						id === "enter" ||
+						matchesAnyKey(key, appApproveKeys()) ||
+						matchesSelectCancel(key))
+				)
+					return true;
 				if (matchesAnyKey(key, appApproveKeys())) {
 					if (armed()) props.onApprove({ kind: "once" });
 					return true;
@@ -243,7 +257,6 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				}
 				const draft = options.draft;
 				const editing = draft?.hasDraft();
-				const bindings = getKeybindings();
 				if (matchesSelectCancel(key) && !(editing && bindings.matches(key, "app.clear"))) {
 					props.onDeny();
 					return true;
@@ -264,17 +277,16 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 						}
 					}
 					const submit = bindings.matches(key, "tui.input.submit");
-					// A navigated highlight off Deny confirms that choice; on Deny, Enter steers with the draft.
+					// Deny mode lets a navigated approval win; queue mode always sends first.
 					const highlighted = untrack(current);
-					if (submit && !strict && highlighted !== "deny") {
+					if (submit && !strict && !queue && highlighted !== "deny") {
 						choose(highlighted);
 						return true;
 					}
-					// Strict: Enter never sends the draft, which would deny this call.
+					// Strict never sends a draft, regardless of the message behavior.
 					if (!(strict && submit)) draft.handleInput(key);
 					return true;
 				}
-				const id = selectKeyId(key);
 				switch (id) {
 					case "pageUp":
 						scrollBy("page-up");

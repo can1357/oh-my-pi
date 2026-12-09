@@ -31,13 +31,14 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(messageBehavior?: "deny" | "queue") {
 	let uiContext: ExtensionUIContext | undefined;
-	// A real agent-core queue: approvals track and reorder its steering messages.
+	// A real agent-core queue exercises default denial and opt-in independent decisions.
 	const agent = new Agent();
 	const steeringChips = () =>
 		agent.peekSteeringQueue().map(message => (message.role === "user" ? String(message.content) : ""));
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
+		settings: Settings.isolated(messageBehavior ? { "tools.approvalMessageBehavior": messageBehavior } : {}),
 		session: {
 			agent,
 			setUsageFallbackConfirmer: vi.fn(),
@@ -78,8 +79,13 @@ function makeHarness() {
 		/** Queue a user steer the way the session does: the agent queue grows and notifies. */
 		queueSteer: steer,
 		/** Steer with what the composer submits, as the input controller does while a call waits. */
-		steerOnSubmit(): void {
-			composer.onSubmit = steer;
+		steerOnSubmit(): Promise<string> {
+			const submitted = Promise.withResolvers<string>();
+			composer.onSubmit = text => {
+				steer(text);
+				submitted.resolve(text);
+			};
+			return submitted.promise;
 		},
 		async init(): Promise<ExtensionUIContext> {
 			await controller.initHooksAndCustomTools();
@@ -610,7 +616,7 @@ describe("ExtensionUiController tool approval", () => {
 
 	/** A harness steering on submit with one approval shown and its arming delay elapsed. */
 	function approving(extra: object = {}) {
-		const h = makeHarness();
+		const h = makeHarness("queue");
 		h.steerOnSubmit();
 		const pending = h.controller.showCollabAwareApproval({ ...prompt, ...extra });
 		now = 2_000;
@@ -627,17 +633,198 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.composerFocused()).toBe(true);
 	});
 
-	it("steers with bracketed paste on Enter instead of approving the armed default", async () => {
+	it.each(["ctrl+enter", "escape"])("queues a pasted message and waits for a separate %s decision", async key => {
 		const { h, pending } = approving();
-		h.term.paste("don't run that");
-		expect(h.composer.text()).toBe("don't run that");
+		h.term.paste("also check the build directory");
+		expect(h.composer.text()).toBe("also check the build directory");
+		const draftScreen = h.screen();
+		expect(draftScreen).toContain("queue message");
+		expect(draftScreen).not.toContain("Deny and send message");
 		h.term.press("enter", { kind: "release" });
 		expect(h.steering()).toEqual([]);
 		expect(h.approvalSlot()).toBe(true);
 		h.press("enter");
-		expect(await pending).toBe("deny");
-		expect(h.steering()).toEqual(["don't run that"]);
+		await flushMicrotasks();
+		expect(h.steering()).toEqual(["also check the build directory"]);
+		expect(h.approvalSlot()).toBe(true);
+		expect(h.composer.text()).toBe("");
+		expect(h.screen()).toContain("Approve");
+		expect(h.screen()).not.toContain("Deny and send message");
+		h.press(key);
+		expect(await pending).toBe(key === "escape" ? "deny" : "once");
 	});
+
+	it("keeps deny-and-steer as the default for current, queued and later approvals", async () => {
+		const h = makeHarness();
+		h.queueSteer("earlier message");
+		h.steerOnSubmit();
+		const first = h.controller.showCollabAwareApproval(prompt);
+		const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
+		h.term.type("stop and change the plan");
+		expect(h.screen()).toContain("Deny and send message");
+		now = 2_000;
+		h.press("enter");
+		expect(await first).toBe("deny");
+		expect(await second).toBe("deny");
+		expect(await h.controller.showCollabAwareApproval(prompt)).toBe("deny");
+		expect(h.steering()).toEqual(["stop and change the plan", "earlier message"]);
+		expect(h.approvalSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it.each(["deny", "queue"] as const)("handles external steering according to %s mode", async mode => {
+		const h = makeHarness(mode);
+		const pending = h.controller.showCollabAwareApproval(prompt);
+		h.queueSteer("external instruction");
+		await flushMicrotasks();
+		if (mode === "queue") {
+			expect(h.approvalSlot()).toBe(true);
+			now = 2_000;
+			h.press("ctrl+enter");
+		}
+		expect(await pending).toBe(mode === "deny" ? "deny" : "once");
+		expect(h.steering()).toEqual(["external instruction"]);
+	});
+
+	it.each(["once", "session", "deny"] as const)(
+		"requires a fresh Enter after queuing before choosing %s",
+		async choice => {
+			const { h, pending } = approving({ session: "Approve bash for this session" });
+			h.term.type("also check the log");
+			if (choice !== "once") h.press("down");
+			if (choice === "deny") h.press("down");
+			h.press("enter");
+			h.term.press("enter", { kind: "repeat" });
+			await flushMicrotasks();
+			expect(h.steering()).toEqual(["also check the log"]);
+			expect(h.composer.text()).toBe("");
+			expect(h.approvalSlot()).toBe(true);
+			h.term.press("enter", { kind: "release" });
+			expect(h.approvalSlot()).toBe(true);
+			h.press("enter");
+			expect(await pending).toBe(choice);
+		},
+	);
+
+	it.each(["deny", "queue"] as const)("ignores held confirmation keys in %s mode until a fresh press", async mode => {
+		for (const key of ["enter", "ctrl+enter"]) {
+			const h = makeHarness(mode);
+			const pending = h.controller.showCollabAwareApproval(prompt);
+			now += 1_000;
+			h.term.press(key, { kind: "repeat" });
+			expect(h.approvalSlot()).toBe(true);
+			h.term.press(key, { kind: "release" });
+			h.press(key);
+			expect(await pending).toBe("once");
+		}
+	});
+
+	it.each(["deny", "queue"] as const)(
+		"does not let held Ctrl+C deny after clearing a draft in %s mode",
+		async mode => {
+			const h = makeHarness(mode);
+			h.steerOnSubmit();
+			const pending = h.controller.showCollabAwareApproval(prompt);
+			h.term.type("unfinished message");
+			h.press("ctrl+c");
+			expect(h.composer.text()).toBe("");
+			h.term.press("ctrl+c", { kind: "repeat" });
+			expect(h.approvalSlot()).toBe(true);
+			expect(h.steering()).toEqual([]);
+			h.term.press("ctrl+c", { kind: "release" });
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		},
+	);
+
+	it.each(["deny", "queue"] as const)(
+		"requires a fresh Esc to deny a second queued approval in %s mode",
+		async mode => {
+			const h = makeHarness(mode);
+			const first = h.controller.showCollabAwareApproval(prompt);
+			const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
+			h.press("escape");
+			expect(await first).toBe("deny");
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			h.term.press("escape", { kind: "repeat" });
+			expect(h.approvalSlot()).toBe(true);
+			expect(h.ctx.approvalOwnsComposer).toBe(true);
+			h.term.press("escape", { kind: "release" });
+			h.press("escape");
+			expect(await second).toBe("deny");
+		},
+	);
+
+	it("does not let held Esc interrupt the turn after denying the last queued approval", async () => {
+		const h = makeHarness("queue");
+		Object.assign(h.ctx, {
+			hasActiveBtw: () => false,
+			hasActiveOmfg: () => false,
+			hasActiveCleanse: () => false,
+			dismissCommandReport: () => false,
+			cancelPendingSubmission: () => false,
+			eventController: { isAwaitingAsyncWork: () => false },
+		});
+		const abort = vi.fn(async () => {});
+		Object.assign(h.ctx.session, {
+			abort,
+			prewarmModelConnection: vi.fn(),
+			clearQueue: () => {
+				const steering = h.steering().map(text => ({ text: String(text) }));
+				h.agent.clearSteeringQueue();
+				return { steering, followUp: [] };
+			},
+		});
+		new InputController(h.ctx).setupKeyHandlers();
+		h.ctx.ensureWorkingRow();
+		h.steerOnSubmit();
+		const pending = h.controller.showCollabAwareApproval(prompt);
+		h.term.type("also preserve the log");
+		h.press("enter", "escape");
+		expect(await pending).toBe("deny");
+		await flushMicrotasks();
+		expect(h.composerFocused()).toBe(true);
+		h.term.press("escape", { kind: "repeat" });
+		expect(abort).not.toHaveBeenCalled();
+		expect(h.steering()).toEqual(["also preserve the log"]);
+		expect(h.composer.text()).toBe("");
+		h.term.press("escape", { kind: "release" });
+		h.press("escape");
+		expect(abort).toHaveBeenCalledTimes(1);
+		expect(h.steering()).toEqual([]);
+		expect(h.composer.text()).toBe("also preserve the log");
+	});
+
+	it.each(["deny", "queue"] as const)(
+		"does not let held Ctrl+C exit after the last approval in %s mode",
+		async mode => {
+			const h = makeHarness(mode);
+			const shutdown = vi.fn(async () => {});
+			Object.assign(h.ctx, {
+				shutdown,
+				lastSigintTime: 0,
+				clearEditor: () => h.composer.clearDraft(),
+			});
+			new InputController(h.ctx).setupKeyHandlers();
+			h.ctx.ensureWorkingRow();
+			h.queueSteer("keep the queued instruction");
+			const pending = h.controller.showCollabAwareApproval(prompt);
+			h.press("ctrl+c");
+			expect(await pending).toBe("deny");
+			await flushMicrotasks();
+			expect(h.composerFocused()).toBe(true);
+			h.term.press("ctrl+c", { kind: "repeat" });
+			h.term.press("ctrl+c", { kind: "repeat" });
+			expect(shutdown).not.toHaveBeenCalled();
+			expect(h.steering()).toEqual(["keep the queued instruction"]);
+			h.term.press("ctrl+c", { kind: "release" });
+			h.press("ctrl+c");
+			expect(shutdown).not.toHaveBeenCalled();
+			h.press("ctrl+c");
+			expect(shutdown).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it.each(["Escape", "Deny button", "Deny choice"])("%s denies without sending or clearing the draft", async how => {
 		const { h, pending } = approving();
@@ -678,8 +865,8 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.steering()).toEqual([]);
 	});
 
-	it("holds an armed Enter behind a pending clipboard paste while the approval owns the composer", async () => {
-		const h = makeHarness();
+	it.each(["deny", "queue"] as const)("holds Enter behind pending clipboard paste in %s mode", async mode => {
+		const h = makeHarness(mode);
 		Object.assign(h.ctx.session, { prewarmModelConnection: () => {} });
 		const clipboard = Promise.withResolvers<string>();
 		new InputController(h.ctx, {
@@ -688,19 +875,23 @@ describe("ExtensionUiController tool approval", () => {
 			readText: () => clipboard.promise,
 			isTerminalLocal: () => true,
 		}).setupKeyHandlers();
-		h.steerOnSubmit();
+		const submitted = h.steerOnSubmit();
 		const pending = h.controller.showCollabAwareApproval(prompt);
 		now = 2_000;
 		h.term.paste("");
 		h.press("enter");
 		expect(h.approvalSlot()).toBe(true);
-		clipboard.resolve("stop this call");
+		clipboard.resolve("also preserve the output");
+		expect(await submitted).toBe("also preserve the output");
+		await flushMicrotasks();
+		if (mode === "queue") expect(h.approvalSlot()).toBe(true);
+		expect(h.steering()).toEqual(["also preserve the output"]);
+		if (mode === "queue") h.press("escape");
 		expect(await pending).toBe("deny");
-		expect(h.steering()).toEqual(["stop this call"]);
 	});
 
-	it("owns the composer while mounted; a steer typed there denies the call and goes ahead of earlier steers", async () => {
-		const h = makeHarness();
+	it("keeps ownership and FIFO message order until a separate approval decision", async () => {
+		const h = makeHarness("queue");
 		// A steer queued before the prompt appeared does not answer it.
 		h.queueSteer("earlier message");
 		h.steerOnSubmit();
@@ -713,33 +904,63 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(true);
 		h.term.type("keep the build dir");
 		h.press("enter");
-		expect(await pending).toBe("deny");
+		await flushMicrotasks();
+		expect(h.approvalSlot()).toBe(true);
+		expect(h.ctx.approvalOwnsComposer).toBe(true);
+		now = 2_000;
+		h.press("ctrl+enter");
+		expect(await pending).toBe("once");
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 		expect(h.ctx.composerOwner).toBeUndefined();
 		expect(h.ctx.approvalOwnsComposer).toBe(false);
-		// One-at-a-time delivery takes the head at the batch boundary: the denying steer goes first.
-		expect(h.steering()).toEqual(["keep the build dir", "earlier message"]);
+		// Approval does not reorder messages already queued for the next tool-batch boundary.
+		expect(h.steering()).toEqual(["earlier message", "keep the build dir"]);
 	});
 
-	it("one steer denies every approval of its batch, queued or requested later, until it is delivered", async () => {
-		const h = makeHarness();
+	it("keeps queued and later approvals independent of an undelivered message", async () => {
+		const h = makeHarness("queue");
 		h.steerOnSubmit();
 		const first = h.controller.showCollabAwareApproval(prompt);
 		const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
-		h.term.type("stop");
+		h.term.type("also preserve the log");
 		h.press("enter");
-		expect(await first).toBe("deny");
-		expect(await second).toBe("deny");
-		expect(h.approvalSlot()).toBe(false);
-		expect(await h.controller.showCollabAwareApproval(prompt)).toBe("deny");
-		h.agent.clearSteeringQueue();
-		void h.controller.showCollabAwareApproval(prompt);
+		await flushMicrotasks();
 		expect(h.approvalSlot()).toBe(true);
+		now = 2_000;
+		h.press("ctrl+enter");
+		expect(await first).toBe("once");
+		await flushMicrotasks();
+		expect(h.approvalSlot()).toBe(true);
+		h.press("escape");
+		expect(await second).toBe("deny");
+		const third = h.controller.showCollabAwareApproval(prompt);
+		expect(h.approvalSlot()).toBe(true);
+		now = 3_000;
+		h.press("ctrl+enter");
+		expect(await third).toBe("once");
+		expect(h.steering()).toEqual(["also preserve the log"]);
 	});
 
-	it("denies when the countdown runs out", async () => {
-		const h = makeHarness();
+	it.each(["deny", "queue"] as const)(
+		"still cancels a pending approval through its external signal in %s mode",
+		async mode => {
+			const h = makeHarness(mode);
+			h.steerOnSubmit();
+			const abort = new AbortController();
+			const pending = h.controller.showCollabAwareApproval(prompt, { signal: abort.signal });
+			h.term.type("additional context");
+			if (mode === "queue") h.press("enter");
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			abort.abort();
+			expect(await pending).toBe("deny");
+			expect(h.steering()).toEqual(mode === "queue" ? ["additional context"] : []);
+		},
+	);
+
+	it.each(["deny", "queue"] as const)("denies when the countdown runs out in %s mode", async mode => {
+		const h = makeHarness(mode);
 		const onTimeout = vi.fn();
 		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
 		expect(onTimeout).toHaveBeenCalledTimes(1);

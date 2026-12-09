@@ -22,6 +22,7 @@ interface ApprovalTerm {
 	readonly draftHost: boolean;
 	/** Only a click, the approve keys and cancel answer; Enter never sends the draft. */
 	readonly strict: boolean;
+	readonly messageBehavior: "deny" | "queue";
 	readonly expandable: boolean;
 	readonly expanded: boolean;
 	readonly offset: number;
@@ -61,7 +62,8 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		const props = propsOf<TspItemProps & { tone?: string }>(choice);
 		let label = plainText(props.label);
 		const id = choice.key();
-		if (id === "deny" && term.drafting && !term.strict) label = "Deny and send message";
+		if (id === "deny" && term.drafting && !term.strict && term.messageBehavior !== "queue")
+			label = "Deny and send message";
 		if (id === selected)
 			content.push(
 				theme.style(
@@ -77,7 +79,11 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const hints = term.strict
 		? [approve, deny]
 		: term.drafting
-			? [`${bindingGlyph("tui.input.submit", "enter", theme)} deny and send`, approve, deny]
+			? [
+					`${bindingGlyph("tui.input.submit", "enter", theme)} ${term.messageBehavior === "queue" ? "queue message" : "deny and send"}`,
+					approve,
+					deny,
+				]
 			: [
 					`${selectNavGlyphs(theme)} choose`,
 					`${bindingGlyph("tui.select.confirm", "enter", theme)} select`,
@@ -85,13 +91,14 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 					deny,
 				];
 	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
-	// A draft holds the keys: no scrolling, and typing already steers.
+	// A draft holds the keys: leave room for its message-submission hint.
 	if (!term.drafting) {
 		if (lines.length > DETAIL_ROWS)
 			hints.push(
 				`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)} scroll`,
 			);
-		if (term.draftHost && !term.strict) hints.push("type to deny and steer");
+		if (term.draftHost && !term.strict)
+			hints.push(term.messageBehavior === "queue" ? "type to queue a message" : "type to deny and steer");
 	}
 	const box = theme.symbols.box;
 	const rows = boxRows(

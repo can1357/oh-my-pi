@@ -21,6 +21,7 @@
 
 ### Changed
 
+- Added opt-in `tools.approvalMessageBehavior: queue` to queue messages while tool approvals wait without approving or denying calls; the default remains deny-and-steer. Held-key repeats no longer send drafts or answer approval prompts ([#22271](https://github.com/can1357/oh-my-pi/pull/22271) by [@jerabekfilip](https://github.com/jerabekfilip)).
 - Bash keeps Python output unbuffered only for the Python program a command starts (`python3`, `uv run`, `pytest` and other Python scripts): other programs, and the processes that program starts, no longer inherit `PYTHONUNBUFFERED`; `unset PYTHONUNBUFFERED` turns it off
 - Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
 - Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
