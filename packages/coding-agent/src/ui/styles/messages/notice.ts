@@ -18,10 +18,17 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import {
+	BLANK_LINE_ROW,
+	DECORATIVE_ROW,
+	type SelectionRow,
+	selectionRowsOf,
+	wrapWithSelection,
+} from "@oh-my-pi/pi-tui/term/selection";
+import { padTo, replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
 import type { NoticeBox, StatusRow } from "../../transcript/messages/notices";
-import { fillRow, paddedText, propsOf, termOf } from "./fill";
+import { fillRow, paddedTextBlock, propsOf, termOf } from "./fill";
 
 interface LineTerm {
 	line?: { label?: string; message: string };
@@ -42,45 +49,64 @@ function paintNoticeRow(node: UiNode, cx: PaintContext): Block {
 	if (!term.line) return EMPTY_BLOCK;
 	const tone = propsOf<{ tone: string }>(node).tone ?? "warning";
 	const text = term.line.label ? `${term.line.label}: ${term.line.message}` : term.line.message;
-	return { rows: ["", ...paddedText(cx.theme.fg(tone, text), cx.width)] };
+	const body = paddedTextBlock(cx.theme.fg(tone, text), cx.width);
+	return { rows: ["", ...body.rows], selection: [DECORATIVE_ROW, ...selectionRowsOf(body)] };
+}
+
+function statusRowBlock(cx: PaintContext, row: Pick<StatusRow, "parts" | "indent">): Block {
+	const parts = row.parts.flatMap(part =>
+		part && part.text !== "" ? [part.color ? cx.theme.fg(part.color, part.text) : part.text] : [],
+	);
+	if (parts.length === 0) return EMPTY_BLOCK;
+	// The indent pads both sides.
+	const indentWidth = terminalPaddingX(row.indent);
+	const indent = " ".repeat(indentWidth);
+	const wrapped = wrapWithSelection(
+		replaceTabs(parts.join(" ")),
+		Math.max(1, cx.width - 2 * indentWidth),
+		indentWidth,
+	);
+	return {
+		rows: wrapped.rows.map(line => indent + line),
+		selection: wrapped.selection,
+	};
 }
 
 /** Rows of one status row: parts joined by spaces under the row's indent. */
 export function statusRows(cx: PaintContext, row: Pick<StatusRow, "parts" | "indent">): string[] {
-	const parts = row.parts.flatMap(part =>
-		part && part.text !== "" ? [part.color ? cx.theme.fg(part.color, part.text) : part.text] : [],
-	);
-	if (parts.length === 0) return [];
-	// The indent pads both sides.
-	const indent = " ".repeat(terminalPaddingX(row.indent));
-	return wrap(replaceTabs(parts.join(" ")), Math.max(1, cx.width - 2 * indent.length)).map(line => indent + line);
+	return [...statusRowBlock(cx, row).rows];
 }
 
 function paintStatusBlock(node: UiNode, cx: PaintContext): Block {
 	const rows = termOf<{ rows: readonly StatusRow[] }>(node).rows ?? [];
-	return { rows: rows.flatMap(row => statusRows(cx, row)) };
+	return stack(
+		rows.map(row => statusRowBlock(cx, row)),
+		0,
+	);
 }
 
 function paintStatusToast(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<{ message: string; color: string }>(node);
 	const message = term.message ?? "";
+	const body = paddedTextBlock(term.color ? cx.theme.fg(term.color, message) : message, cx.width);
 	return {
-		rows: ["", ...paddedText(term.color ? cx.theme.fg(term.color, message) : message, cx.width)],
+		rows: ["", ...body.rows],
+		selection: [DECORATIVE_ROW, ...selectionRowsOf(body)],
 	};
 }
 
 function paintRecap(node: UiNode, cx: PaintContext): Block {
 	const recap = termOf<{ recap: string }>(node).recap ?? "";
+	const body = paddedTextBlock(cx.theme.style("dim em", `※ recap: ${recap}`), cx.width);
 	return {
-		rows: ["", ...paddedText(cx.theme.style("dim em", `※ recap: ${recap}`), cx.width)],
+		rows: ["", ...body.rows],
+		selection: [DECORATIVE_ROW, ...selectionRowsOf(body)],
 	};
 }
 
 function paintElided(node: UiNode, cx: PaintContext): Block {
 	const spans = propsOf<{ spans: readonly { t: string; s?: string }[] }>(node).spans ?? [];
-	return {
-		rows: paddedText(spans.map(span => cx.theme.style(span.s, span.t)).join(""), cx.width),
-	};
+	return paddedTextBlock(spans.map(span => cx.theme.style(span.s, span.t)).join(""), cx.width);
 }
 
 /** Turns off every text attribute but inverse, and the foreground. */
@@ -93,17 +119,24 @@ interface BoxTerm {
 	leadingSpace?: boolean;
 }
 
-/** The rows of a notice box at `width`. */
-export function noticeBoxRows(cx: PaintContext, term: Partial<BoxTerm>): string[] {
+/** The block of a notice box at `width`, with selection metadata excluding fill padding. */
+function noticeBoxBlock(cx: PaintContext, term: Partial<BoxTerm>): Block {
 	const box = term.box;
-	if (!box) return [];
+	if (!box) return EMPTY_BLOCK;
 	const theme = cx.theme;
 	const inner = Math.max(1, cx.width - 2);
 	const glyph = box.icon ? theme.symbols.icon(box.icon) : "";
-	const lines = wrap(replaceTabs(glyph ? `${glyph} ${box.header}` : box.header), inner);
+	const header = wrapWithSelection(replaceTabs(glyph ? `${glyph} ${box.header}` : box.header), inner, 1);
+	const lines: string[] = [...header.rows];
+	const innerSelection: SelectionRow[] = [...header.selection];
 	if (box.body && box.body.length > 0) {
 		lines.push("");
-		for (const text of box.body) lines.push(...wrap(replaceTabs(text), inner));
+		innerSelection.push(BLANK_LINE_ROW);
+		for (const text of box.body) {
+			const wrapped = wrapWithSelection(replaceTabs(text), inner, 1);
+			lines.push(...wrapped.rows);
+			innerSelection.push(...wrapped.selection);
+		}
 	}
 	// Each line closes its attributes and color before the fill runs on to the edge.
 	const content = ["", ...lines, ""].map(line => padTo(` ${line}${line ? CLOSE : ""}`, cx.width));
@@ -111,11 +144,19 @@ export function noticeBoxRows(cx: PaintContext, term: Partial<BoxTerm>): string[
 		? (row: string) => fillRow(theme, term.background!, row, cx.width)
 		: (row: string) => theme.style(`inverse ${term.severity ?? "warning"}`, row);
 	const rows = content.map(fill);
-	return term.leadingSpace === false ? rows : ["", ...rows];
+	const selection: SelectionRow[] = [DECORATIVE_ROW, ...innerSelection, DECORATIVE_ROW];
+	return term.leadingSpace === false
+		? { rows, selection }
+		: { rows: ["", ...rows], selection: [DECORATIVE_ROW, ...selection] };
+}
+
+/** The rows of a notice box at `width`. */
+export function noticeBoxRows(cx: PaintContext, term: Partial<BoxTerm>): string[] {
+	return [...noticeBoxBlock(cx, term).rows];
 }
 
 function paintNoticeBox(node: UiNode, cx: PaintContext): Block {
-	return { rows: noticeBoxRows(cx, termOf<BoxTerm>(node)) };
+	return noticeBoxBlock(cx, termOf<BoxTerm>(node));
 }
 
 defineRolePainter("row", "omp.notice", paintNoticeRow, { prefix: true });

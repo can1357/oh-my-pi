@@ -12,11 +12,12 @@
  * Reads {@link ReadGroupTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { stack, styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
 import {
 	READ_PREVIEW_LINES,
@@ -27,9 +28,9 @@ import {
 } from "../../transcript/read-group";
 import { paintPresenterRows } from "../figures/presented";
 import { recentActivityRow } from "../pickers/agent-hub";
-import { codeCellRows, markdownCellRows } from "../tools/code-cell";
+import { codeCellBlock, markdownCellBlock } from "../tools/code-cell";
 import { fileLink, webLink } from "../tools/file-common";
-import { frameInner, hangingWrap, statusIcon } from "../tools/frame";
+import { frameInner, hangingWrapBlock, statusIcon } from "../tools/frame";
 import { defineToolLook, toolProps } from "../tools/look";
 import { pathText } from "../tools/search";
 
@@ -70,15 +71,17 @@ function title(cx: PaintContext): string {
 	return cx.theme.fg("toolTitle", bold("Read"));
 }
 
-function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number): string[] {
+function previewBlock(cx: PaintContext, preview: ReadTermPreview, width: number): Block {
 	const theme = cx.theme;
 	const head = preview.head.path ? `Read ${readPath(cx, preview.head)}` : "Read";
 	const status = preview.status === "success" ? "complete" : preview.status;
-	const rows = preview.markdown
-		? markdownCellRows(
+	const cell = preview.markdown
+		? markdownCellBlock(
 				cx,
 				{
-					rendered: preview.text.trim() ? renderMarkdown(preview.text, frameInner(width), { theme }) : [],
+					rendered: preview.text.trim()
+						? renderMarkdownFrame(preview.text, frameInner(width), { theme })
+						: EMPTY_BLOCK,
 					title: head,
 					status,
 					expanded: preview.expanded,
@@ -86,7 +89,7 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 				},
 				width,
 			)
-		: codeCellRows(
+		: codeCellBlock(
 				cx,
 				{
 					code: preview.text,
@@ -100,12 +103,15 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 				},
 				width,
 			);
-	if (preview.usage) {
-		const paddingX = terminalPaddingX(3);
-		const pad = " ".repeat(paddingX);
-		rows.push(...wrap(theme.fg("dim", preview.usage), Math.max(1, width - 2 * paddingX)).map(row => pad + row));
-	}
-	return rows;
+	if (!preview.usage) return cell;
+	const paddingX = terminalPaddingX(3);
+	const pad = " ".repeat(paddingX);
+	const wrapped = wrapWithSelection(theme.fg("dim", preview.usage), Math.max(1, width - 2 * paddingX), paddingX);
+	const usageBlock: Block = {
+		rows: wrapped.rows.map(row => pad + row),
+		selection: wrapped.selection,
+	};
+	return stack([cell, usageBlock], 0);
 }
 
 function paintReadGroup(node: UiNode, cx: PaintContext): Block {
@@ -125,23 +131,26 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 	const bullet = theme.symbols.symbol("format.bullet");
 	const pad = " ".repeat(terminalPaddingX());
 	const indent = `${pad}  `;
-	const previews = (term.previews ?? []).flatMap(preview => previewRows(cx, preview, width));
+	const previews = (term.previews ?? []).map(preview => previewBlock(cx, preview, width));
 	const bulletPrefix = `${pad}${bullet} `;
 	const bulletHang = " ".repeat(visibleWidth(bulletPrefix));
-	if (!term.count) return { rows: hangingWrap(bulletPrefix, bulletHang, title(cx), width) };
+	if (!term.count) return hangingWrapBlock(bulletPrefix, bulletHang, title(cx), width);
 	if (term.count === 1) {
-		const rows: string[] = [];
+		const blocks: Block[] = [];
 		const single = term.single;
 		if (single) {
 			const prefix = `${pad}${glyph(cx, single.status)} `;
-			rows.push(
-				...hangingWrap(prefix, " ".repeat(visibleWidth(prefix)), `${title(cx)} ${readPath(cx, single)}`, width),
+			blocks.push(
+				hangingWrapBlock(prefix, " ".repeat(visibleWidth(prefix)), `${title(cx)} ${readPath(cx, single)}`, width),
 			);
-			for (const usage of single.usage) rows.push(...hangingWrap(indent, indent, theme.fg("dim", usage), width));
+			for (const usage of single.usage) blocks.push(hangingWrapBlock(indent, indent, theme.fg("dim", usage), width));
 		}
-		return { rows: [...rows, ...previews] };
+		blocks.push(...previews);
+		return stack(blocks, 0);
 	}
-	const rows = hangingWrap(bulletPrefix, bulletHang, `${title(cx)}${theme.fg("dim", ` (${term.count})`)}`, width);
+	const blocks: Block[] = [
+		hangingWrapBlock(bulletPrefix, bulletHang, `${title(cx)}${theme.fg("dim", ` (${term.count})`)}`, width),
+	];
 	const tree = term.tree ?? [];
 	const branch = theme.symbols.symbol("tree.branch");
 	const last = theme.symbols.symbol("tree.last");
@@ -153,8 +162,8 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 			? " ".repeat(visibleWidth(connector))
 			: `${vertical}${" ".repeat(Math.max(0, visibleWidth(connector) - visibleWidth(vertical)))}`;
 		const status = row.status === "success" ? "" : `${glyph(cx, row.status)} `;
-		rows.push(
-			...hangingWrap(
+		blocks.push(
+			hangingWrapBlock(
 				`${indent}${theme.fg("dim", connector)} `,
 				`${indent}${continuation} `,
 				`${status}${readPath(cx, row)}`,
@@ -162,9 +171,11 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 			),
 		);
 		const usagePrefix = theme.fg("dim", `${indent}${continuation} `);
-		for (const usage of row.usage) rows.push(...hangingWrap(usagePrefix, usagePrefix, theme.fg("dim", usage), width));
+		for (const usage of row.usage)
+			blocks.push(hangingWrapBlock(usagePrefix, usagePrefix, theme.fg("dim", usage), width));
 	});
-	return { rows: [...rows, ...previews] };
+	blocks.push(...previews);
+	return stack(blocks, 0);
 }
 
 defineToolLook("read-group", { paint: paintReadGroup, animated: true });

@@ -8,6 +8,13 @@ import type { TspTableColumn, TspTableProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "../../theme/contract";
 import { align, truncate, truncateMiddle, truncateStart, visibleWidth } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK } from "../paint";
+import {
+	clipSelectionRow,
+	DECORATIVE_ROW,
+	type SelectionRow,
+	type SelectionSegment,
+	trimmedEndCol,
+} from "../selection";
 import { styledText } from "./layout";
 
 const GAP = 2;
@@ -71,20 +78,51 @@ definePainter("table", (node, cx): Block => {
 			spare -= share;
 		}
 	}
-	const line = (pick: (c: TspTableColumn) => string) =>
-		truncate(
-			columns
-				.map(c => fit(theme, pick(c), widths.get(c.id)!, c))
-				.join(" ".repeat(GAP))
-				.trimEnd(),
-			cx.width,
-			"",
-		);
+	const line = (rowIndex: number, docRow: number, pick: (c: TspTableColumn) => string) => {
+		const segments: SelectionSegment[] = [];
+		let col = 0;
+		const parts = columns.map((c, colIndex) => {
+			const cellWidth = widths.get(c.id)!;
+			const raw = pick(c);
+			const cut =
+				visibleWidth(raw) <= cellWidth
+					? raw
+					: c.truncate === "start"
+						? truncateStart(raw, cellWidth, theme.symbols.ellipsis)
+						: c.truncate === "middle"
+							? truncateMiddle(raw, cellWidth, theme.symbols.ellipsis)
+							: truncate(raw, cellWidth, theme.symbols.ellipsis);
+			const textWidth = Math.min(cellWidth, visibleWidth(cut));
+			const trimmed = Math.min(textWidth, trimmedEndCol(cut));
+			const free = Math.max(0, cellWidth - textWidth);
+			const leftPad = c.align === "end" ? free : c.align === "center" ? Math.floor(free / 2) : 0;
+			const cellStartCol = col;
+			const cellEndCol = col + cellWidth;
+			segments.push({
+				startCol: cellStartCol + leftPad,
+				endCol: Math.min(cellEndCol, cellStartCol + leftPad + trimmed),
+				join: "newline",
+				table: { tableId: 0, rowIndex, colIndex, topRow: docRow, bottomRow: docRow, cellStartCol, cellEndCol },
+			});
+			col += cellWidth + GAP;
+			return fit(theme, raw, cellWidth, c);
+		});
+		return {
+			text: truncate(parts.join(" ".repeat(GAP)).trimEnd(), cx.width, ""),
+			selection: clipSelectionRow({ segments }, cx.width),
+		};
+	};
 	const ruleWidth = Math.min(
 		cx.width,
 		columns.reduce((sum, c) => sum + widths.get(c.id)!, 0) + GAP * (columns.length - 1),
 	);
-	const rows = [line(c => heads.get(c.id)!), theme.fg("border", theme.symbols.box.horizontal.repeat(ruleWidth))];
-	for (const row of cells) rows.push(line(c => row.get(c.id)!));
-	return { rows };
+	const header = line(0, 0, c => heads.get(c.id)!);
+	const rows = [header.text, theme.fg("border", theme.symbols.box.horizontal.repeat(ruleWidth))];
+	const selection: SelectionRow[] = [header.selection, DECORATIVE_ROW];
+	cells.forEach((row, index) => {
+		const built = line(index + 1, rows.length, c => row.get(c.id)!);
+		rows.push(built.text);
+		selection.push(built.selection);
+	});
+	return { rows, selection };
 });

@@ -160,11 +160,18 @@ export class SgrState {
 		for (let i = 0; i < parts.length; i++) {
 			const raw = parts[i]!;
 			if (raw.includes(":")) {
-				const head = Number(raw.slice(0, raw.indexOf(":")));
+				const colon = raw.indexOf(":");
+				const head = Number(raw.slice(0, colon));
 				if (head === 38) this.#fg = raw;
 				else if (head === 48) this.#bg = raw;
 				else if (head === 58) this.#underlineColor = raw;
-				else if (head === 4) this.#attributes.add(4);
+				else if (head === 4) {
+					const sub = raw.slice(colon + 1);
+					const nextColon = sub.indexOf(":");
+					const firstSub = nextColon >= 0 ? sub.slice(0, nextColon) : sub;
+					if (firstSub === "" || Number(firstSub) === 0) this.#attributes.delete(4);
+					else this.#attributes.add(4);
+				}
 				continue;
 			}
 			const code = raw === "" ? 0 : Number(raw);
@@ -184,7 +191,7 @@ export class SgrState {
 			else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) this.#fg = raw;
 			else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) this.#bg = raw;
 			else if (ATTRIBUTE_CODES.has(code)) this.#attributes.add(code);
-			else if (code === 21) this.#attributes.delete(4);
+			else if (code === 21) this.#attributes.delete(1);
 			else if (code === 22) {
 				this.#attributes.delete(1);
 				this.#attributes.delete(2);

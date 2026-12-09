@@ -7,7 +7,15 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSectionProps, TspTone } from "@oh-my-pi/pi-wire";
 import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK } from "../paint";
-import { bodyRows, marker } from "./card";
+import {
+	clipSelection,
+	offsetSelection,
+	selectableSpanRow,
+	type SelectionRow,
+	selectionRowsOf,
+	trimmedEndCol,
+} from "../selection";
+import { bodyBlock, marker } from "./card";
 import { styledText } from "./layout";
 
 definePainter("section", (node, cx): Block => {
@@ -16,14 +24,19 @@ definePainter("section", (node, cx): Block => {
 	if (cx.width <= 0) return EMPTY_BLOCK;
 	const head = styledText(theme, props.head);
 	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
 	if (head || props.collapsible) {
 		let line = `${marker(theme, props.collapsible, props.collapsed)}${props.tone ? theme.style(props.tone, head) : theme.style("strong", head)}`;
 		if (props.took !== undefined) line += theme.style("dim", ` ${formatDuration(props.took)}`);
-		rows.push(truncate(line, cx.width, theme.symbols.ellipsis));
+		const cut = truncate(line, cx.width, theme.symbols.ellipsis);
+		rows.push(cut);
+		selection.push(selectableSpanRow(0, trimmedEndCol(cut)));
 	}
-	if (props.collapsed) return { rows };
+	if (props.collapsed) return { rows, selection };
 	const indent = head ? 2 : 0;
-	for (const row of bodyRows(node, cx, cx.width - indent))
-		rows.push(truncate(`${" ".repeat(indent)}${row}`, cx.width, ""));
-	return { rows };
+	const rowOffset = rows.length;
+	const body = bodyBlock(node, cx, cx.width - indent);
+	for (const row of body.rows) rows.push(truncate(`${" ".repeat(indent)}${row}`, cx.width, ""));
+	selection.push(...clipSelection(offsetSelection(selectionRowsOf(body), rowOffset, indent), cx.width));
+	return { rows, selection };
 });

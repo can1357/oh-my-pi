@@ -7,7 +7,8 @@
 import type { TspCardStatus, TspPreview, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import { truncate } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
-import { bodyRows, borderOf, boxRows, disclosed } from "./card";
+import { clipSelection, offsetSelection, selectableSpanRow, selectionRowsOf, trimmedEndCol } from "../selection";
+import { bodyBlock, borderOf, boxBlock, disclosedBlock } from "./card";
 import { styledText } from "./layout";
 import { spinnerIndex } from "./spinner";
 
@@ -60,13 +61,16 @@ definePainter("tool", (node, cx): Block => {
 	const head = toolHead(cx, props);
 	const collapsed = props.collapsed === true;
 	if (props.frame === "inline") {
-		const rows = [truncate(head, cx.width, theme.symbols.ellipsis)];
-		for (const row of disclosed(theme, bodyRows(node, cx, cx.width - 2), collapsed, props.preview))
-			rows.push(truncate(`  ${row}`, cx.width, ""));
-		return { rows };
+		const headRow = truncate(head, cx.width, theme.symbols.ellipsis);
+		const body = disclosedBlock(theme, bodyBlock(node, cx, cx.width - 2), collapsed, props.preview);
+		const rows = [headRow];
+		for (const row of body.rows) rows.push(truncate(`  ${row}`, cx.width, ""));
+		const selection = [
+			selectableSpanRow(0, trimmedEndCol(headRow)),
+			...clipSelection(offsetSelection(selectionRowsOf(body), 1, 2), cx.width),
+		];
+		return { rows, selection };
 	}
-	const body = disclosed(theme, bodyRows(node, cx, cx.width - 4), collapsed, props.preview);
-	return {
-		rows: boxRows(theme, body, cx.width, head, borderOf(props.tone, props.status)),
-	};
+	const body = disclosedBlock(theme, bodyBlock(node, cx, cx.width - 4), collapsed, props.preview);
+	return boxBlock(theme, body, cx.width, head, borderOf(props.tone, props.status));
 });

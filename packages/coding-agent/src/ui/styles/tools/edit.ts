@@ -12,6 +12,13 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	BLANK_LINE_ROW,
+	DECORATIVE_ROW,
+	selectableSpanRow,
+	type SelectionRow,
+	trimmedEndCol,
+} from "@oh-my-pi/pi-tui/term/selection";
 import { renderDiff, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -381,10 +388,13 @@ const PHASE_BG: Record<EditCard["phase"], string> = {
 	error: "toolErrorBg",
 };
 
-function cardRows(state: PaintState, card: EditCard, width: number): string[] {
+function cardBlock(state: PaintState, card: EditCard, width: number): Block {
 	const theme = state.cx.theme;
 	const head = headRow(state, card, width);
-	if (card.kind === "inline") return [truncate(head, width)];
+	if (card.kind === "inline") {
+		const row = truncate(head, width);
+		return { rows: [row], selection: [selectableSpanRow(0, trimmedEndCol(row))] };
+	}
 	const inner = Math.max(1, width - 2);
 	const lines: string[] = [];
 	for (const part of card.body) lines.push(...partRows(state, part, inner, width));
@@ -393,21 +403,39 @@ function cardRows(state: PaintState, card: EditCard, width: number): string[] {
 	const border = card.phase === "error" ? "error" : "borderMuted";
 	const box = theme.symbols.box;
 	const v = theme.fg(border, box.vertical);
+	const sideWidth = visibleWidth(box.vertical);
+	const topLeadWidth = visibleWidth(`${box.topLeft}${box.horizontal.repeat(3)}`);
+	const topRightWidth = visibleWidth(box.topRight);
+	const topLabel = truncate(` ${head} `, Math.max(0, width - topLeadWidth - topRightWidth));
 	const rows = [edgeRow(theme, width, box.topLeft, box.topRight, head, border)];
-	for (const line of lines)
-		for (const row of line === "" ? [""] : wrapDiffRow(line, inner))
-			rows.push(`${v}${padTo(truncate(row, inner), inner)}${v}`);
-	rows.push(
-		edgeRow(
-			theme,
-			width,
-			box.bottomLeft,
-			box.bottomRight,
-			card.footer ? theme.fg("dim", card.footer) : undefined,
-			border,
-		),
-	);
-	return rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width));
+	const selection: SelectionRow[] = [selectableSpanRow(topLeadWidth + 1, topLeadWidth + trimmedEndCol(topLabel))];
+	for (const line of lines) {
+		if (line === "") {
+			rows.push(`${v}${padTo("", inner)}${v}`);
+			selection.push(BLANK_LINE_ROW);
+		} else {
+			const wrapped = wrapDiffRow(line, inner);
+			for (let i = 0; i < wrapped.length; i++) {
+				const cut = truncate(wrapped[i]!, inner);
+				rows.push(`${v}${padTo(cut, inner)}${v}`);
+				const end = trimmedEndCol(cut);
+				selection.push(end === 0 ? BLANK_LINE_ROW : selectableSpanRow(sideWidth, sideWidth + end));
+			}
+		}
+	}
+	const footText = card.footer ? theme.fg("dim", card.footer) : undefined;
+	rows.push(edgeRow(theme, width, box.bottomLeft, box.bottomRight, footText, border));
+	if (footText) {
+		const botLeadWidth = visibleWidth(`${box.bottomLeft}${box.horizontal.repeat(3)}`);
+		const botLabel = truncate(` ${footText} `, Math.max(0, width - botLeadWidth - visibleWidth(box.bottomRight)));
+		selection.push(selectableSpanRow(botLeadWidth + 1, botLeadWidth + trimmedEndCol(botLabel)));
+	} else {
+		selection.push(DECORATIVE_ROW);
+	}
+	return {
+		rows: rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width)),
+		selection,
+	};
 }
 
 function paintEdit(node: UiNode, cx: PaintContext): Block {
@@ -422,23 +450,32 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 	};
 	const width = cx.width;
 	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
 	edit.cards.forEach((card, index) => {
-		if (index > 0) rows.push("");
-		rows.push(...cardRows(state, card, width));
+		if (index > 0) {
+			rows.push("");
+			selection.push(BLANK_LINE_ROW);
+		}
+		const painted = cardBlock(state, card, width);
+		rows.push(...painted.rows);
+		if (painted.selection) selection.push(...painted.selection);
 	});
 	const pending = edit.pending ?? 0;
 	if (pending > 0) {
-		if (rows.length > 0) rows.push("");
+		if (rows.length > 0) {
+			rows.push("");
+			selection.push(BLANK_LINE_ROW);
+		}
 		const theme = cx.theme;
 		const glyph = state.spinning && cx.spinnerInterval > 0 ? `${spinnerGlyph(cx)} ` : "";
-		rows.push(
-			truncate(
-				`${glyph}${theme.fg("accent", "Edit")}: ${theme.fg("muted", theme.fg("dim", `${pending} more file${pending > 1 ? "s" : ""} pending…`))}`,
-				width,
-			),
+		const row = truncate(
+			`${glyph}${theme.fg("accent", "Edit")}: ${theme.fg("muted", theme.fg("dim", `${pending} more file${pending > 1 ? "s" : ""} pending…`))}`,
+			width,
 		);
+		rows.push(row);
+		selection.push(selectableSpanRow(0, trimmedEndCol(row)));
 	}
-	return { rows };
+	return { rows, selection };
 }
 
 defineToolLook("edit", { paint: paintEdit, margin: true, animated: true });

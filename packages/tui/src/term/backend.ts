@@ -1628,6 +1628,7 @@ export class TermBackend {
 				this.#surface.main,
 				node => this.#paint(node, width).rows,
 				this.#options.separator ?? (() => 1),
+				node => this.#paint(node, width).selection,
 			);
 		}
 		return this.#index.read();

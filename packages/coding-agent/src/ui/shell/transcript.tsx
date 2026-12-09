@@ -39,6 +39,7 @@ import {
 import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { selectionRowsOf, sliceSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
@@ -475,26 +476,22 @@ function paintBlock(node: UiNode, cx: PaintContext): Block {
 	if (!child) return { rows: [] };
 	const bare =
 		(child.kind === "text" || child.kind === "md") && (child.props() as { role?: string }).role === undefined;
-	const painted = bare
-		? (() => {
-				const inner = cx.paint(child, Math.max(1, cx.width - 2), cx.height);
-				return { ...inner, rows: inner.rows.map(row => ` ${row}`) };
-			})()
-		: cx.paint(child, cx.width, cx.height);
-	const rows = painted.rows;
+	const inner = bare ? cx.paint(child, Math.max(1, cx.width - 2), cx.height) : cx.paint(child, cx.width, cx.height);
+	const rows = bare ? inner.rows.map(row => ` ${row}`) : inner.rows;
 	let start = 0;
 	let end = rows.length;
 	while (start < end && blankRow(rows[start]!)) start++;
 	while (end > start && blankRow(rows[end - 1]!)) end--;
-	if (start === 0 && end === rows.length && !bare) return painted;
+	if (start === 0 && end === rows.length && !bare) return inner;
 	const shift = bare ? 1 : 0;
+	const sourceSelection = inner.selection ?? (bare ? selectionRowsOf(inner) : undefined);
+	const selection = sourceSelection ? sliceSelection(sourceSelection, start, end, shift) : undefined;
 	return {
 		rows: rows.slice(start, end),
-		...(painted.cursor ? { cursor: { row: painted.cursor.row - start, col: painted.cursor.col + shift } } : {}),
-		...(painted.hits
-			? { hits: painted.hits.map(hit => ({ ...hit, row: hit.row - start, col: hit.col + shift })) }
-			: {}),
-		...(painted.stable !== undefined ? { stable: Math.max(0, painted.stable - start) } : {}),
+		...(inner.cursor ? { cursor: { row: inner.cursor.row - start, col: inner.cursor.col + shift } } : {}),
+		...(inner.hits ? { hits: inner.hits.map(hit => ({ ...hit, row: hit.row - start, col: hit.col + shift })) } : {}),
+		...(inner.stable !== undefined ? { stable: Math.max(0, inner.stable - start) } : {}),
+		...(selection ? { selection } : {}),
 	};
 }
 
