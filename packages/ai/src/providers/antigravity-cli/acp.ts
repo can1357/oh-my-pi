@@ -67,7 +67,9 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "ignore",
-			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			windowsHide: true,
+			// agy only disables auto-update for the exact lowercase literal "true" ("1" is ignored).
+			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 		},
 	);
 	let closed = false;
