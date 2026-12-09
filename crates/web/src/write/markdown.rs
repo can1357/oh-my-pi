@@ -1232,6 +1232,10 @@ impl<'a> Writer<'a> {
 
 	/// An HTML source viewer has one explicitly marked code cell per row and
 	/// only line-number gutters beside it, as in GitHub and Pygments.
+	#[expect(
+		clippy::option_option,
+		reason = "not a source viewer, or one whose language may be unknown"
+	)]
 	fn source_cells(
 		&self,
 		range: Range<usize>,

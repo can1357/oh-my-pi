@@ -719,7 +719,7 @@ impl PipeStreams {
 		})
 	}
 
-	/// list() after indexing redirected files' new bytes.
+	/// `list()` after indexing redirected files' new bytes.
 	#[napi(ts_return_type = "Promise<Array<PipeStreamInfo>>")]
 	pub fn scan(&self) -> task::Promise<Vec<PipeStreamInfo>> {
 		let taps = Arc::clone(&self.taps);
@@ -1166,7 +1166,7 @@ impl Shell {
 
 fn job_token(token: f64) -> Option<JobToken> {
 	((1.0..=9_007_199_254_740_991.0).contains(&token) && token.fract() == 0.0)
-		.then(|| JobToken(token as u64))
+		.then_some(JobToken(token as u64))
 }
 
 /// A live external a shell session holds ([`Shell::held_processes`]).

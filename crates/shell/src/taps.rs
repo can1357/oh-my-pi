@@ -459,6 +459,10 @@ impl PipeTaps {
 			return 0;
 		}
 		let mut bytes = 0;
+		#[expect(
+			clippy::large_stack_arrays,
+			reason = "one 32 KiB read buffer per call; no heap allocation per tail read"
+		)]
 		let mut buf = [0; IO_CHUNK];
 		while index.indexed < end {
 			let want = (end - index.indexed).min(IO_CHUNK as u64) as usize;
@@ -817,6 +821,10 @@ impl FileStream {
 		// Keep neither the generation nor the registry locked across historical
 		// reads: listing and observing another watermark remain synchronous.
 		drop(index);
+		#[expect(
+			clippy::large_stack_arrays,
+			reason = "one 32 KiB read buffer per call; no heap allocation per tail read"
+		)]
 		let mut buf = [0; IO_CHUNK];
 		let mut prefix = Vec::new();
 		let mut cut = false;
@@ -926,7 +934,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 		#[cfg(windows)]
 		let read = std::os::windows::fs::FileExt::seek_read(file, buf, offset);
 		match read {
-			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
 			result => return result,
 		}
 	}

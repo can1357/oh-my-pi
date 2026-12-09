@@ -244,6 +244,10 @@ fn mathml_children(nodes: &[Node], range: Range<usize>, out: &mut String) {
 	}
 }
 
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "TeX environment names such as `{matrix}`, not Rust formatting"
+)]
 fn mathml(nodes: &[Node], node: &Node, out: &mut String) {
 	let Node::Tag(el) = node else {
 		if let Node::Text(text) = node {
@@ -362,7 +366,7 @@ fn mathml(nodes: &[Node], node: &Node, out: &mut String) {
 	}
 }
 
-fn symbol(ch: char) -> Option<&'static str> {
+const fn symbol(ch: char) -> Option<&'static str> {
 	Some(match ch {
 		'α' => "\\alpha ",
 		'β' => "\\beta ",
