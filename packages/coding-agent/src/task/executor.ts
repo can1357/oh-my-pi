@@ -125,6 +125,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
+import type { AskDialogHost } from "../tools/ask-host";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
@@ -612,6 +613,10 @@ export interface ExecutorOptions {
 	restrictToolNames?: boolean;
 	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
 	allowRestrictedExtensionTools?: boolean;
+	/** Explicit opt-in (`true`) or opt-out (`false`) for bridged `ask` tool access. */
+	ask?: boolean;
+	/** Root session's raw-UI ask host, propagated to opted-in subagents. */
+	rootAskHost?: AskDialogHost;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
@@ -5556,6 +5561,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const restrictToolNames = options.restrictToolNames === true;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
+	const explicitAsk = typeof options.ask === "boolean" ? options.ask : undefined;
+	// Subagent `ask` is opt-in: unset `agent.tools` does not grant it, while listing `"ask"` in
+	// `agent.tools` opts in unless `agent.ask === false` or `options.ask === false` (mirrors
+	// `discovery.ts` treating `tools: [..., "task"]` as opting into `spawns`).
+	const allowAsk =
+		agent.ask === false
+			? false
+			: explicitAsk !== undefined
+				? explicitAsk
+				: agent.ask === true || agent.tools?.includes("ask") === true;
 	// Add tools if specified. Unstructured runs never get `yield`, even when
 	// the frontmatter lists it.
 	let toolNames: string[] | undefined;
@@ -5565,8 +5580,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
 			toolNames = [...toolNames, "task"];
 		}
+		if (allowAsk && !restrictToolNames && !toolNames.includes("ask")) {
+			toolNames = [...toolNames, "ask"];
+		} else if (!allowAsk && toolNames.includes("ask")) {
+			toolNames = toolNames.filter(name => name !== "ask");
+		}
 	}
-
+	const effectiveAllowAsk =
+		allowAsk && Boolean(options.rootAskHost) && (!restrictToolNames || toolNames?.includes("ask") === true);
 	if (atMaxDepth && toolNames?.includes("task")) {
 		toolNames = toolNames.filter(name => name !== "task");
 	}
@@ -6082,6 +6103,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
 					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
+					rootAskHost: effectiveAllowAsk ? options.rootAskHost : undefined,
+					askEnabled: effectiveAllowAsk,
 					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
@@ -6332,6 +6355,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				...(effectiveAllowAsk ? { ask: true } : undefined),
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only

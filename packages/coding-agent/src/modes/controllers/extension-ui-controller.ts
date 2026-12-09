@@ -81,6 +81,7 @@ import {
 	type HtmlFormAction,
 	HtmlFormDialog,
 	HtmlFormModel,
+	formatAskHeading,
 	sanitizeAskTitle,
 	SwipeDeckDialog,
 	SwipeDeckModel,
@@ -966,12 +967,20 @@ export class ExtensionUiController {
 			readResult: () => T,
 		) => () => void;
 	} {
-		const skippableByComposer = !dialogOptions?.nonBlocking;
-		const baseTitle = sanitizeAskTitle(dialogOptions?.title);
-		const title = dialogOptions?.nonBlocking ? (baseTitle ? `${baseTitle} · async` : "Ask · async") : baseTitle;
+		const sourceAgentId = sanitizeAskTitle(dialogOptions?.sourceAgentId);
+		const skippableByComposer = !dialogOptions?.nonBlocking && !sourceAgentId;
+		const title = formatAskHeading({
+			title: dialogOptions?.title,
+			sourceAgentId,
+			nonBlocking: dialogOptions?.nonBlocking,
+		});
 		const blockedPrompt: { readonly kind: DialogKind; readonly msg?: string } = {
 			kind: "question",
-			msg: baseBlockedMsg,
+			msg: sourceAgentId
+				? baseBlockedMsg
+					? `[${sourceAgentId}] ${baseBlockedMsg}`
+					: `[${sourceAgentId}]`
+				: baseBlockedMsg,
 		};
 		return {
 			title,
@@ -1028,7 +1037,7 @@ export class ExtensionUiController {
 						actions: declinable ? DECLINE_ACTIONS : undefined,
 					},
 				);
-				const media = formMedia(form, this.ctx.sessionManager.getCwd());
+				const media = formMedia(form, dialogOptions.cwd ?? this.ctx.sessionManager.getCwd());
 				const timeout = dialogOptions.timeout;
 				const unmount = this.#mountAsk(
 					() =>
@@ -1103,7 +1112,7 @@ export class ExtensionUiController {
 				},
 				{ focused: false, native: () => this.ctx.shell.native() },
 			);
-			const media = formMedia(form, this.ctx.sessionManager.getCwd());
+			const media = formMedia(form, dialogOptions.cwd ?? this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
 			const unmount = this.#mountAsk(
 				() =>

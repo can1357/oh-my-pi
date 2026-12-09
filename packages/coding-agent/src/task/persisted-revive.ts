@@ -38,6 +38,7 @@ import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
+import type { AskDialogHost } from "../tools/ask-host";
 import {
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
@@ -130,6 +131,7 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	readonly rootAskHost: AskDialogHost | undefined;
 }
 
 /**
@@ -245,6 +247,7 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				rootAskHost: ctx.session.rootAskHost,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -540,6 +543,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// createAgentSession default to wildcard ("*").
 			spawns: init.spawns ?? "",
 			hasUI: false,
+			rootAskHost: spec.rootAskHost,
+			askEnabled: init.ask === true,
 			enableLsp: restrictToolNames ? false : spec.enableLsp,
 			...(restrictToolNames
 				? {

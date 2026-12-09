@@ -77,6 +77,9 @@ BLOCKING agents return inline.
 - `isolated`: worktree; changes retained, not applied.
 {% endif %}
 {% endif %}
+{% if askEnabled %}
+- `ask`: allow this child to prompt the user via `ask` (`true`|`false`; available only when interactive `ask` is enabled, overrides agent frontmatter unless `ask: false`).
+{% endif %}
 
 Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
 Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.

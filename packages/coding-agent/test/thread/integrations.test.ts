@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import { MessageChannel } from "node:worker_threads";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
@@ -16,6 +17,8 @@ import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
+import type { MainThreadLink, WorkerThreadLink } from "../../src/thread/protocol";
+import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -25,6 +28,11 @@ import {
 	integrationsThreadService,
 	toWorkerCustomTool,
 } from "../../src/thread/services/integrations";
+import { createUiAskDialogHost } from "../../src/tools/ask-host";
+import { type AskDialogHost, isAskDialogHost } from "../../src/tools/ask-host";
+import { tagImageAttachmentSource } from "../../src/utils/image-source";
+import type { ExtensionUIContext, ExtensionUIDialogOptions } from "../../src/extensibility/extensions/types";
+import { Settings } from "../../src/config/settings";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { findRemoteSession } from "../../src/thread/session-directory";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
@@ -298,6 +306,108 @@ describe("integrations thread service", () => {
 		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
 		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
 	}, 20_000);
+
+	it("bridges AskDialogHost across worker threads via askDialogHostCodec (sync isAvailable, notifyAsk, presentForm + AbortSignal)", async () => {
+		let seenAbort = false;
+		let seenOpts: ExtensionUIDialogOptions | undefined;
+		const shown = Promise.withResolvers<void>();
+		const ui = {
+			formDialog: async (_html: string, opts?: ExtensionUIDialogOptions) => {
+				seenOpts = opts;
+				if (opts?.signal) {
+					shown.resolve();
+					const { promise, resolve } = Promise.withResolvers<undefined>();
+					opts.signal.addEventListener(
+						"abort",
+						() => {
+							seenAbort = true;
+							resolve(undefined);
+						},
+						{ once: true },
+					);
+					return promise;
+				}
+				return { data: { ok: "yes" } };
+			},
+		} as unknown as ExtensionUIContext;
+		const host = createUiAskDialogHost(() => ui, Settings.isolated({ "ask.notify": "off" }));
+
+		// 1. Normal submission across worker boundary.
+		const taggedImage = tagImageAttachmentSource(
+			{ type: "image", data: "AAAA", mimeType: "image/png" },
+			"/tmp/pasted.png",
+			"image",
+		);
+		const uiSubmit = {
+			formDialog: async (_html: string, opts?: ExtensionUIDialogOptions) => {
+				seenOpts = opts;
+				return {
+					data: { ok: "yes" },
+					images: new Map([["ok", [taggedImage]]]),
+				};
+			},
+		} as unknown as ExtensionUIContext;
+		const submitHost = createUiAskDialogHost(() => uiSubmit, Settings.isolated({ "ask.notify": "off" }));
+		const ok = await probe.askHostRoundTrip(submitHost, '<form><input name="ok"></form>');
+		expect(ok.available).toBe(true);
+		expect(ok.answer?.data).toEqual({ ok: "yes" });
+		expect(ok.imageSources).toEqual([["ok", [{ path: "/tmp/pasted.png", kind: "image" }]]]);
+		expect(seenOpts?.title).toBe("Worker Title");
+		expect(seenOpts?.sourceAgentId).toBe("Worker-1");
+
+		// 2. Mid-flight AbortSignal mirrored from worker to main.
+		const aborted = await probe.askHostRoundTrip(host, '<form><input name="ok"></form>', () => shown.promise);
+		expect(aborted).toEqual({ available: true, aborted: true });
+		expect(seenAbort).toBe(true);
+	}, 20_000);
+
+	it("returns false from decoded AskDialogHost.isAvailable() after the RPC link closes", async () => {
+		const channel = new MessageChannel();
+		const syncChannel = new MessageChannel();
+		const counter = new SharedArrayBuffer(4);
+		const mainLink = new RpcLink(
+			{
+				send: frame => channel.port1.postMessage(frame),
+				listen: handler => {
+					const onMessage = (frame: RpcFrame) => handler(frame);
+					channel.port1.on("message", onMessage);
+					return () => channel.port1.off("message", onMessage);
+				},
+			},
+			{ name: "ask-close-main", syncReplies: { port: syncChannel.port1, counter: new Int32Array(counter) } },
+		);
+		const workerLink = new RpcLink(
+			{
+				send: frame => channel.port2.postMessage(frame),
+				listen: handler => {
+					const onMessage = (frame: RpcFrame) => handler(frame);
+					channel.port2.on("message", onMessage);
+					return () => channel.port2.off("message", onMessage);
+				},
+			},
+			{ name: "ask-close-worker", sync: { port: syncChannel.port2, counter: new Int32Array(counter) } },
+		);
+		integrationsThreadService.installMain?.({ threadId: "w1", link: mainLink as unknown as MainThreadLink });
+		integrationsThreadService.installWorker?.(workerLink as unknown as WorkerThreadLink);
+
+		let decodedHost: AskDialogHost | undefined;
+		workerLink.handle("receiveHost", bridged => {
+			if (isAskDialogHost(bridged)) decodedHost = bridged;
+		});
+
+		const ui = { formDialog: async () => ({ data: { ok: "yes" } }) } as unknown as ExtensionUIContext;
+		const host = createUiAskDialogHost(() => ui, Settings.isolated({ "ask.notify": "off" }));
+		await mainLink.call("receiveHost", host);
+		expect(decodedHost).toBeDefined();
+		mainLink.close("test-closed");
+		workerLink.close("test-closed");
+		channel.port1.close();
+		channel.port2.close();
+		syncChannel.port1.close();
+		syncChannel.port2.close();
+
+		expect(decodedHost?.isAvailable()).toBe(false);
+	});
 });
 
 describe("MCP tool views a worker opened on main", () => {

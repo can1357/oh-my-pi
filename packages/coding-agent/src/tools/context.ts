@@ -63,6 +63,7 @@ export type ToolBaseContext = CustomToolContext &
 
 export class ToolContextStore {
 	#uiContext: ExtensionUIContext | undefined;
+	#rawUiContext: ExtensionUIContext | undefined;
 	#hasUI = false;
 	#toolNames: string[] = [];
 
@@ -85,10 +86,14 @@ export class ToolContextStore {
 	}
 
 	setUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void {
+		this.#rawUiContext = hasUI ? uiContext : undefined;
 		this.#uiContext = this.trackUserWait ? trackUserWaits(uiContext, this.trackUserWait) : uiContext;
 		this.#hasUI = hasUI;
 	}
 
+	getRawUIContext(): ExtensionUIContext | undefined {
+		return this.#rawUiContext;
+	}
 	setToolNames(names: string[]): void {
 		this.#toolNames = names;
 	}
