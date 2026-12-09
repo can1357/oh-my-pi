@@ -308,6 +308,14 @@ describe("spotlight shaping hooks", () => {
 		expect(probes).toEqual([SHAPE_INTENT_PROBE, SHAPE_PROBE]);
 	});
 
+	it("ranks evidence at the end of a long item against the rest of the output in one request", async () => {
+		const scorer = new RecordingScorer(matchClient("sentinel", 0.1), "med");
+		const ctx = buildCallContext([], "x", "cat audit.jsonl", "find sentinel");
+		const scores = await scorer.score(["normal entry", `${"payload ".repeat(15_000)}sentinel`, "done"], ctx);
+		expect(scores).toEqual([0.1, 1, 0.1]);
+		expect(scorer.usage).toMatchObject({ calls: 1, tokens: 123 });
+	});
+
 	it("falls back to unranked shaping when Spotlight times out, and the call still returns its output", async () => {
 		const client = spotlightClient(fakeSpotlight({ hang: true }), 30);
 		const scorer = new RecordingScorer(client, "low");

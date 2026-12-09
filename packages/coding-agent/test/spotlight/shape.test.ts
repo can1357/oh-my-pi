@@ -271,13 +271,14 @@ describe("spotlight shaping", () => {
 	});
 
 	it("reports each file line of a cut outline with its Spotlight score and whether the agent was shown it", async () => {
-		// The outline scores the file's own lines, the cut its prefixed view; both land on the same window lines.
+		// The outline scores the file's own lines; the window reuses those scores on its prefixed view.
 		const lines = requestHandlers(100);
 		const first = 301;
 		const out = await shape(readOf("src/big.ts", lines, { firstLine: first, header: true }), {
 			rank: item => (item.includes("Number42(") ? 1 : 0.2),
 		});
 		expect(out.steps).toEqual(["outline", "window"]);
+		expect(out.stats.spotlightCalls).toBe(1);
 		const report = out.lines;
 		if (!report) throw new Error("a changed read reports its lines");
 		expect(report.scores).toHaveLength(lines.length);
@@ -537,10 +538,15 @@ describe("spotlight shaping", () => {
 	});
 
 	it("falls back to head + tail when Spotlight does not answer, and still cuts to the budget", async () => {
-		const lines = rows(150);
+		const lines = rows(650);
 		const out = await shape(bash("ls -la /data/rows", lines.join("\n")));
 		expect(out.steps).toContain("window");
-		expect(out.stats.fallbacks).toBe(1);
+		expect(out.stats).toMatchObject({
+			spotlightCalls: 1,
+			spotlightItems: lines.length,
+			spotlightFailures: 1,
+			fallbacks: 1,
+		});
 		const shown = out.text.split("\n");
 		// One contiguous middle run hidden; the head and the tail stay.
 		const gaps = shown.filter(l => /^… \[\d+-\d+\]$/.test(l));

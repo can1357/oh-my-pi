@@ -322,7 +322,7 @@ async function originalOf(
 			...(trace.rank ? { rank: trace.rank } : {}),
 			...(read && !read.selected ? { wholeFile: true as const } : {}),
 		});
-		heat += encodeHeat(trace.scores).padEnd(lines, "-");
+		heat += encodeHeat(trace.scores, SPOTLIGHT_VIEW_LINES).padEnd(lines, "-");
 		kept.push(...trace.kept);
 		why.push(...trace.why);
 		at += lines;
