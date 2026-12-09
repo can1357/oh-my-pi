@@ -18,7 +18,7 @@ import {
 	glabApiPaginated,
 	parseCanonicalGitlabProject,
 	parseGitlabIssueUrl,
-	resolveGitlabProject,
+	resolveGitlabReadProject,
 } from "./gl-common";
 import type {
 	GitlabInput,
@@ -113,9 +113,14 @@ export async function executeRepoView(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), undefined, signal);
+	const { cwd, ref } = await resolveGitlabReadProject(
+		session,
+		normalizeOptionalString(params.repo),
+		undefined,
+		signal,
+	);
 	const data = await glabApiJson<GlProjectApi>(
-		session.cwd,
+		cwd,
 		ref.host,
 		`projects/${encodeProjectPath(ref.path)}`,
 		undefined,
@@ -128,7 +133,7 @@ export async function executeRepoView(
 	const readmePath = extractReadmePath(data.readme_url);
 	try {
 		const file = await glabApiJson<GlFileApi>(
-			session.cwd,
+			cwd,
 			ref.host,
 			`projects/${encodeProjectPath(ref.path)}/repository/files/${encodeURIComponent(readmePath)}`,
 			{ query: targetRef ? { ref: targetRef } : undefined },
@@ -403,7 +408,12 @@ export async function executeIssueView(
 		throw new ToolError(`Invalid issue identifier '${identifier}'. Pass an issue IID, #IID, or URL.`);
 	}
 	const urlParsed = parseGitlabIssueUrl(identifier);
-	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), urlParsed.project, signal);
+	const { cwd, ref } = await resolveGitlabReadProject(
+		session,
+		normalizeOptionalString(params.repo),
+		urlParsed.project,
+		signal,
+	);
 	const iid = urlParsed.iid ?? parsePositiveDecimalInt(identifier.replace(/^#/, ""));
 	if (iid === undefined) {
 		throw new ToolError(`Invalid GitLab issue identifier '${identifier}'. Pass an issue IID, #IID, or URL.`);
@@ -420,9 +430,9 @@ export async function executeIssueView(
 		authKey,
 		fetchFresh: async () => {
 			const [issue, notes] = await Promise.all([
-				glabApiJson<GlIssueApi>(session.cwd, ref.host, `projects/${encodedPath}/issues/${iid}`, undefined, signal),
+				glabApiJson<GlIssueApi>(cwd, ref.host, `projects/${encodedPath}/issues/${iid}`, undefined, signal),
 				glabApiPaginated<GlNoteApi>(
-					session.cwd,
+					cwd,
 					ref.host,
 					`projects/${encodedPath}/issues/${iid}/notes`,
 					{ sort: "asc" },

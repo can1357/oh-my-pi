@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function git(cwd: string, ...args: string[]): string {
@@ -152,6 +154,26 @@ describe("GitProtocolHandler", () => {
 		expect(res.content).toContain("Initial commit");
 	});
 
+	it("reads the only child checkout's overview from outside Git only when discovery is enabled", async () => {
+		const router = InternalUrlRouter.instance();
+		const disabled = Settings.isolated({ "git.childRepoDiscovery": false });
+		await expect(router.resolve("git://", { cwd: tempDir, settings: disabled })).rejects.toThrow(
+			`git:// requires a git repository (not found from '${tempDir}')`,
+		);
+
+		const enabled = Settings.isolated({ "git.childRepoDiscovery": true });
+		const overview = await router.resolve("git://", { cwd: tempDir, settings: enabled });
+		expect(overview.content).toContain("Update README on main");
+	});
+
+	it("reads a commit patch in the child checkout from its parent directory", async () => {
+		const result = await InternalUrlRouter.instance().resolve(`git://commit/${featureSha}`, {
+			cwd: tempDir,
+			settings: Settings.isolated(),
+		});
+		expect(result.content).toContain("+export const feature = 1;");
+	});
+
 	it("resolves git://commit/<sha> with metadata, stats, patch, and immutability for 40-char SHAs", async () => {
 		const fullRes = await resolve(`git://commit/${featureSha}`);
 		expect(fullRes.immutable).toBe(true);
@@ -230,5 +252,13 @@ describe("GitProtocolHandler", () => {
 
 		const outside = await handler.complete("", { cwd: nonGitDir });
 		expect(outside).toEqual([]);
+	});
+
+	it("suggests branch URLs from the active child checkout", async () => {
+		const suggestions = await getInternalUrlSuggestions("git://branch/main", undefined, undefined, () => ({
+			cwd: tempDir,
+			settings: Settings.isolated(),
+		}));
+		expect(suggestions?.items.map(item => item.value)).toEqual(["git://branch/main"]);
 	});
 });

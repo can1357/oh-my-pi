@@ -7,6 +7,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { PrDiffFile, PrDiffPayload } from "../tools/gh-pr-diff";
 import type { ViewLookupResult } from "../tools/gh-view";
 import { formatFreshnessNote } from "../tools/github-cache";
+import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import type { InternalResource, InternalUrl, ResolveContext } from "./types";
 
 /**
@@ -17,9 +18,7 @@ import type { InternalResource, InternalUrl, ResolveContext } from "./types";
  * 2. First registered session via `AgentRegistry` (single-session fallback).
  * 3. `process.cwd()` (last resort).
  *
- * The cwd drives `gh repo view` / `glab repo view` and repo listings for
- * short-form URLs, so getting this right is what keeps reads of `issue://N`
- * or `mr://N/diff` from picking the wrong repo across concurrent sessions.
+ * Use the caller's settings separately when inferring an implicit repository.
  */
 export function resolveCwd(context: ResolveContext | undefined): string {
 	if (context?.cwd) return context.cwd;
@@ -28,6 +27,12 @@ export function resolveCwd(context: ResolveContext | undefined): string {
 		if (cwd) return cwd;
 	}
 	return process.cwd();
+}
+
+/** Resolve short-form forge URLs against the caller's active checkout; leave explicitly scoped URLs alone. */
+export async function resolveForgeCwd(context: ResolveContext | undefined, target?: string): Promise<string> {
+	const cwd = resolveCwd(context);
+	return target ? cwd : resolveActiveRepoCwd(cwd, context?.settings);
 }
 
 /**
