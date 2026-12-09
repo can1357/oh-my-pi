@@ -6,6 +6,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
+import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -437,6 +438,76 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(mode.planModeEnabled).toBe(true);
 			expect(prompt).not.toHaveBeenCalled();
 			expect(host.inputRequired).toBe(false);
+		});
+
+		it("requires a fresh guest approval for the disk revision and execution tier", async () => {
+			await openTieredPlanReview();
+			const draft = "# Retire the worker\n\nShut it down.";
+			const revised = "# Retain the worker\n\nKeep it running.";
+			await writePlan(draft);
+			const dispatched: Array<{ prompt: string; model?: string }> = [];
+			vi.spyOn(session, "prompt").mockImplementation(async (text, options) => {
+				if (options?.synthetic) dispatched.push({ prompt: text, model: session.model?.id });
+				return true;
+			});
+			stubClear();
+			const host = await startHost(mode);
+			const writer = await joinWelcomed(host.link);
+			const { settled } = await openReview();
+			const first = (await writer.expect("ui-request")).request;
+			expect(first.title).toContain(draft);
+			await writePlan(revised);
+			writer.send({ t: "ui-response", reqId: first.reqId, value: "Approve and execute" });
+			const fresh = await Promise.race([writer.until("ui-request"), settled.then(() => undefined)]);
+			expect(dispatched).toEqual([]);
+			if (fresh?.request.kind !== "select") throw new Error("expected a fresh review of the disk revision");
+			expect(fresh.request.title).toContain(revised);
+			expect(fresh.request.title).toContain("default:");
+			const labels = (options: Array<string | { label: string }>) =>
+				options.map(option => (typeof option === "string" ? option : option.label));
+			expect(labels(fresh.request.options).some(label => label.includes("keep context"))).toBe(false);
+
+			pressKey(mode.shell, "right");
+			expect((await writer.expect("ui-request-end")).reqId).toBe(fresh.request.reqId);
+			const changed = (await writer.expect("ui-request")).request;
+			if (changed.kind !== "select") throw new Error("expected a tier selection");
+			expect(changed.title).toContain("slow:");
+			const keep = labels(changed.options).find(label => label.includes("keep context"));
+			if (!keep) throw new Error("Keep Context missing on the larger tier");
+			writer.send({ t: "ui-response", reqId: fresh.request.reqId, value: "Approve and execute" });
+			expect((await writer.expect("ui-request-end")).reqId).toBe(fresh.request.reqId);
+			expect(dispatched).toEqual([]);
+			writer.send({ t: "ui-response", reqId: changed.reqId, value: keep });
+			await settled;
+			expect(dispatched).toEqual([{ prompt: expect.stringContaining(revised), model: "claude-opus-4-6" }]);
+			expect(dispatched[0]?.prompt).not.toContain(draft);
+		});
+
+		it("keeps an oversized review local for both connected and joining writers", async () => {
+			// Fits in UTF-16 code units but not the relay's UTF-8 byte budget.
+			const plan = `# Rollout\n\n${"界".repeat(Math.ceil(MAX_REPLICATED_PAYLOAD_BYTES / 3))}\nFinal step.`;
+			await planReady(plan);
+			stubClear();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const warnings: string[] = [];
+			const writer = await joinWelcomed(host.link, {
+				onFrame: frame => {
+					if (frame.t === "event" && frame.event.type === "notice" && frame.event.level === "warning")
+						warnings.push(frame.event.message);
+				},
+			});
+			const { settled } = await openReview();
+			expect(host.inputRequired).toBe(false);
+			const lateWriter = await joinWelcomed(host.link);
+			for (const peer of [writer, lateWriter]) {
+				peer.barrier();
+				await peer.expect("error"); // No live or replayed request precedes the barrier.
+			}
+			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
+			pressKey(mode.shell, "enter");
+			await settled;
+			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
 		});
 
 		it("replaces a review after an edit and rejects approvals of the earlier text", async () => {

@@ -6006,6 +6006,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
 		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
 		let editedContent: string | undefined;
+		let editWrite: Promise<number> | undefined;
 		let feedback = "";
 		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
 
@@ -6060,6 +6061,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// edit or tier change prevents a guest approving a plan or set of choices it hasn't seen.
 		const host = this.collabHost;
 		let guestReview: AbortController | undefined;
+		let guestApprovedContent: string | undefined;
 		const refreshGuestReview = (): void => {
 			guestReview?.abort();
 			const model = this.#planReview;
@@ -6075,7 +6077,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			const tier = slider?.segments[selectedTierIndex];
 			const heading = tier ? `${details.title} (${tier.label}: ${tier.detail})` : details.title;
-			const body = model.content();
+			const body = editedContent === undefined ? model.source() : model.content();
 			const result = host.requestGuestUi(
 				{
 					kind: "select",
@@ -6086,15 +6088,41 @@ export class InteractiveMode implements InteractiveModeContext {
 				signal,
 				{ retainOnReconnect: true },
 			);
-			void result?.then(answer => {
-				if (signal.aborted || answer.kind === "unavailable" || this.#pendingPlanReview !== pending) return;
+			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
+			void result?.then(async answer => {
+				if (!current() || answer.kind === "unavailable") return;
 				if (answer.value === undefined) {
 					this.#hidePlanReview(pending);
 					return;
 				}
 				const entry = entries[choices.findIndex(choice => choice.label === answer.value)];
 				if (entry?.kind === "save") pending.save();
-				else if (entry && model.selectOption(entry.kind === "approve" ? entry.choice.id : entry.id)) return;
+				else if (entry?.kind === "approve") {
+					// Read after the overlay's write, and pin these bytes: finalization must
+					// not re-read a different revision after the guest's pick settles.
+					let latest: string | null;
+					try {
+						if (editWrite) await editWrite;
+						latest = await this.#readPlanFile(planFilePath);
+						if (!latest) throw new Error(`Plan file empty or missing at ${planFilePath}`);
+					} catch (error) {
+						if (current()) {
+							this.showError(`Failed to read plan: ${errorMessage(error)}`);
+							this.#hidePlanReview(pending);
+						}
+						return;
+					}
+					if (!current()) return;
+					if (latest !== body) {
+						editedContent = undefined;
+						model.setPlanContent(latest);
+						return; // setPlanContent refreshes the mirror along with the annotations.
+					}
+					if (model.selectOption(entry.choice.id)) {
+						guestApprovedContent = body;
+						return;
+					}
+				} else if (entry && model.selectOption(entry.id)) return;
 				// Save doesn't settle a review. An unknown answer doesn't select a default, either.
 				refreshGuestReview();
 			});
@@ -6113,7 +6141,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					void Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
 				},
 				onFeedbackChange: value => {
 					feedback = value;
@@ -6158,8 +6186,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (choice === "execute" || choice === "compact" || choice === "keep") {
 			try {
 				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
-				const latestPlanContent = editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (editedContent !== undefined) {
+				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
+				if (guestApprovedContent === undefined && editedContent !== undefined) {
 					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
 				}
 				if (!latestPlanContent) {
