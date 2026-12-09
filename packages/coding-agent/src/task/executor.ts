@@ -4205,13 +4205,12 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		maxRuntimeMs: 0,
 		completionProbe: false,
 	});
-	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
 		report: () => monitor.lastReportTurnText(),
 		end: status => {
-			lifecycle.markSettled();
 			detach();
 			monitor.takeActiveSession();
 			monitor.finish();
