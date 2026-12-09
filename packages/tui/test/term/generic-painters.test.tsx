@@ -81,6 +81,37 @@ test("list marks the selection and clamps to max; tree folds closed nodes; json 
 	]);
 });
 
+/** Sixty-nine flags, `true` at 0‥12 14‥27 29 36 49‥50 56‥58. */
+const flags = Array.from({ length: 69 }, (_, i) =>
+	[
+		[0, 13],
+		[14, 28],
+		[29, 30],
+		[36, 37],
+		[49, 51],
+		[56, 59],
+	].some(([lo, hi]) => i >= lo! && i < hi!),
+);
+
+test("json packs long arrays: boolean strips and counts, aligned scalar rows, decimal index ranges", () => {
+	expect(paint(<json value={flags} />, 80)).toEqual([
+		"├ •  0  ■■■■■■■■■■ ■■■□■■■■■■ ■■■■■■■■□■ □□□□□□■□□□ □□□□□□□□□■",
+		"└ • 50  ■□□□□□■■■□ □□□□□□□□□",
+	]);
+	expect(paint(<json value={{ used: flags }} />, 80)).toEqual([
+		"└ • used: (69) 34 true, 35 false · true at 0‥12 14‥27 29 36 49‥50 56‥58",
+	]);
+	expect(paint(<json value={Array.from({ length: 23 }, (_, i) => i * 7)} />, 80)).toEqual([
+		"├ •  0    0   7  14  21  28  35  42  49  56  63",
+		"├ • 10   70  77  84  91  98 105 112 119 126 133",
+		"└ • 20  140 147 154",
+	]);
+	const ranges = paint(<json value={Array.from({ length: 345 }, (_, id) => ({ id }))} open={1} />, 200);
+	expect(ranges).toHaveLength(4);
+	expect(ranges[0]).toStartWith("├ •   0‥99   [{id: 0}, {id: 1}, ");
+	expect(ranges[3]).toStartWith("└ • 300‥344  [{id: 300}, {id: 301}, ");
+});
+
 test("spinner frames follow the clock at the spinner interval; a 0 interval holds the first", () => {
 	const frames = theme.symbols.spinnerFrames;
 	expect(paint(<spinner />, 10, { now: DEFAULT_SPINNER_INTERVAL_MS * 3 })).toEqual([frames[3]!]);
