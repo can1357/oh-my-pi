@@ -10,7 +10,8 @@ import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
@@ -449,6 +450,83 @@ describe("spotlight access denial", () => {
 		token = "admitted-account";
 		expect((await score()).scores).toEqual([0.5]);
 		expect(sent).toHaveLength(2);
+	});
+});
+
+describe("spotlight access verdicts in agent.db", () => {
+	/** agent.db's cache table as another omp process sees it: rows expire at their `expiresAtSec`. */
+	const agentDb = () => {
+		const rows = new Map<string, { value: string; expiresAtSec: number }>();
+		const storage = {
+			getCache: (key: string) => {
+				const row = rows.get(key);
+				return row && row.expiresAtSec * 1000 > Date.now() ? row.value : null;
+			},
+			setCache: (key: string, value: string, expiresAtSec: number) => rows.set(key, { value, expiresAtSec }),
+		} as unknown as AgentStorageApi;
+		return { rows, storage };
+	};
+	const jwt = (claims: Record<string, unknown>) =>
+		`e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+	const client = (url: string, token: string, storage: AgentStorageApi | undefined, fetchImpl: typeof fetch) =>
+		new SpotlightClient({
+			url,
+			timeoutMs: 2_000,
+			credential: { resolve: async () => token, close() {} } as never,
+			fetch: fetchImpl,
+			storage,
+		});
+
+	it("grants a login token's account until the token expires, and a probe asks only while unknown", async () => {
+		const url = "http://granted-db.test/v1/spotlight";
+		const exp = Math.floor(Date.now() / 1000) + 3_600;
+		const token = jwt({ sub: "account-1", exp });
+		const { rows, storage } = agentDb();
+		const answer = vi.fn(async () =>
+			Response.json({ answers: { q: { scores: [0.5] } }, usage: { input_tokens: 1 } }),
+		);
+		expect(spotlightAccess(url, token, storage)).toBe("unknown");
+
+		await client(url, token, storage, answer as unknown as typeof fetch).probeAccess();
+		expect(answer).toHaveBeenCalledTimes(1);
+		expect([...rows.values()].map(row => row.expiresAtSec)).toEqual([exp]);
+		// A refreshed token of the same account, in another process: the verdict stands, nothing is sent.
+		const refreshed = jwt({ sub: "account-1", exp: exp + 60 });
+		expect(spotlightAccess(url, refreshed, storage)).toBe("granted");
+		await client(url, refreshed, storage, answer as unknown as typeof fetch).probeAccess();
+		expect(answer).toHaveBeenCalledTimes(1);
+		// This process holds no verdict of its own: without agent.db the account is still unknown.
+		expect(spotlightAccess(url, refreshed)).toBe("unknown");
+	});
+
+	it("keeps a denial another process met from being sent again, without storing the API key", async () => {
+		const url = "http://denied-db.test/v1/spotlight";
+		const apiKey = "sk-stencil-denied-db";
+		const { rows, storage } = agentDb();
+		const deny = vi.fn(async () =>
+			Response.json({ error: "waitlisted", message: "No Spotlight access yet." }, { status: 403 }),
+		);
+		await expect(
+			client(url, apiKey, storage, deny as unknown as typeof fetch).rank({
+				state: {},
+				source: "test",
+				items: ["line"],
+				questions: { q: "probe" },
+			}),
+		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
+		expect([...rows.keys()].join(" ")).not.toContain(apiKey);
+
+		const unsent = vi.fn(deny);
+		await expect(
+			client(url, apiKey, storage, unsent as unknown as typeof fetch).rank({
+				state: {},
+				source: "test",
+				items: ["line"],
+				questions: { q: "probe" },
+			}),
+		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
+		expect(unsent).not.toHaveBeenCalled();
+		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
 	});
 });
 

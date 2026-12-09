@@ -7,10 +7,6 @@
  * without creating circular dependencies.
  */
 
-import type { CompactionResult, SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
-import type { CompactionSettings } from "../context-settings";
-
 /** Every selectable compaction method across `compaction.methodOrder`, `compaction.idleMethodOrder`, and `/compact <mode>`. */
 export type CompactionMethod = "remote" | "snapcompact" | "handoff" | "soft" | "spotlight" | "shake" | "smolscan";
 
@@ -74,48 +70,10 @@ export interface ParsedCompactArgs {
 /** Runtime session facts that determine whether capability-gated methods (such as Spotlight) can run. */
 export interface CompactionAvailabilityContext {
 	/**
-	 * Whether Spotlight is allowed by policy, has a Stencil credential, and is
-	 * not currently under a 403 `waitlisted`/`forbidden` denial.
-	 * Omitted defaults to `true` (pure static checks).
+	 * Whether Spotlight may serve the session: its access is not `unavailable`
+	 * ({@link spotlightSessionAccess}). Omitted defaults to `true` (pure static checks).
 	 */
 	spotlightAvailable?: boolean;
-}
-
-/** Availability check inputs for a compaction driver. */
-export interface CompactionDriverAvailabilityInput extends CompactionAvailabilityContext {
-	reason: AutoCompactionReason | "manual";
-	model: Model | undefined;
-	settings: CompactionSettings;
-	excludeMedia?: boolean;
-}
-
-/**
- * Unified contract implemented by every compaction method driver under
- * `session/compaction/`.
- *
- * Each driver declares its method identity, prefix requirement, and
- * availability predicate alongside its method-specific execution helpers.
- */
-export interface CompactionDriver {
-	readonly method: CompactionMethod;
-	/** Mirrors {@link CompactionMethodDef.requiresWarmPrefix}. */
-	readonly requiresWarmPrefix: boolean;
-	/** Whether this driver can run for `input` (model capabilities, reason, media exclusions). */
-	canRun(input: CompactionDriverAvailabilityInput): boolean;
-}
-
-/** Outcome of an in-place rewrite compaction (`shake`, `spotlight`) vs summary-entry compaction (`remote`, `soft`, `handoff`, `snapcompact`, `smolscan`). */
-export type CompactionDriverOutcome =
-	| { kind: "summary"; result: CompactionResult }
-	| { kind: "in-place"; shake: ShakeResult; tokensBefore: number; firstKeptEntryId: string }
-	| { kind: "noop"; reason: string };
-
-/** Inputs shared by query-aware non-prefix compaction drivers (`spotlight`, `smolscan`). */
-export interface QueryCompactionInputs {
-	entries: SessionEntry[];
-	query?: string;
-	targetTokens?: number;
-	signal?: AbortSignal;
 }
 
 /** Mode selector for `AgentSession.shake`. */
