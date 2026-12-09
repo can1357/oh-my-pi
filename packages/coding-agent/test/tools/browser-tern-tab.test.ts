@@ -740,6 +740,13 @@ describe("TernTab screenshots", () => {
 		await expect(result).rejects.toThrow(new RegExp(`\\b${option}\\b`));
 	});
 
+	it("treats an unsupported option set to undefined as omitted, as Puppeteer does", async () => {
+		const tab = await screenshotTab();
+		const opts = { encoding: "base64", clip: undefined, omitBackground: undefined } as const;
+		const result = await tab.page.screenshot(opts);
+		expect(result).toBe(png);
+	});
+
 	it("sizes the screenshot by the scale the capture was taken at, not one set while it ran", async () => {
 		const captureAsked = Promise.withResolvers<number>();
 		daemon = await startFakeDaemon((op, id) => {
