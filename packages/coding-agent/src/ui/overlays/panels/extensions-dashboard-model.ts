@@ -243,7 +243,7 @@ export class ExtensionDashboardModel {
 
 	#blockedReason(ext: Extension): string | undefined {
 		// MCP servers switch in mcp.json; only a legacy `mcp:<name>` entry in the list pins them.
-		if (ext.kind === "mcp" && ext.disabledReason !== "item-disabled") return undefined;
+		if (ext.kind === "mcp" && !this.runtime.getDisabledExtensions().includes(ext.id)) return undefined;
 		return this.#blocks.all ?? this.#blocks.ids.get(ext.id);
 	}
 

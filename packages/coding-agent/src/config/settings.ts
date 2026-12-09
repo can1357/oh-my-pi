@@ -1313,6 +1313,24 @@ export class Settings {
 	}
 
 	/**
+	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
+	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
+	 * `null` or empty. `undefined` when the global list is in effect.
+	 */
+	listReplacedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined && !this.#softPins.has(setting)) return "runtime";
+		for (const [layer, values] of [
+			["overlay", this.#configOverlay],
+			["project", projectLayerForMerge(this.#project)],
+		] as const) {
+			const value = getByPath(values, segments);
+			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
+		}
+		return this.#parent?.listReplacedBy(setting);
+	}
+
+	/**
 	 * Whether a runtime override — a CLI flag, a session-only write, an SDK override — sets `setting`
 	 * here or on an overlay parent. Such an override outranks the setting's environment variable; a
 	 * soft-pinned protocol default does not.

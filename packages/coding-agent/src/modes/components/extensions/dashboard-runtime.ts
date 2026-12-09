@@ -2,7 +2,7 @@ import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory
 import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
 import { parseRuleAgents, parseRuleConditionAndScope } from "../../../capability/rule";
 import type { EffectiveExtensionRoots } from "../../../capability/types";
-import { PROVENANCE_LABELS, type Settings } from "../../../config/settings";
+import { PROVENANCE_LABELS, type RawSettings, type Settings } from "../../../config/settings";
 import { getAllProvidersInfo } from "../../../discovery";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
 import { setMcpServerEnabled } from "../../../mcp/config-writer";
@@ -32,26 +32,36 @@ export function createExtensionDashboardRuntime(options: {
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
 		setExtensionDisabled: (id, disabled) => cfgDisabledExtensionList.setMember(settings, id, { member: disabled }),
 		getToggleBlocks() {
-			const owner = cfgDisabledExtensionList.provenance(settings);
-			const list = cfgDisabledExtensionList.get(settings);
-			// A session override, or an empty project / `--config` list, replaces the global list outright.
-			if (owner === "runtime" || ((owner === "project" || owner === "overlay") && list.length === 0))
-				return { all: `Set by ${PROVENANCE_LABELS[owner]}`, ids: new Map() };
+			const replacedBy = settings.listReplacedBy(cfgDisabledExtensionList);
+			if (replacedBy) return { all: `Set by ${PROVENANCE_LABELS[replacedBy]}`, ids: new Map() };
+			const project = settings.getProjectSettings();
+			const global = settings.getGlobalSettings();
+			const listed = (layer: RawSettings, key: string, id: string) => {
+				const list = layer[key];
+				return Array.isArray(list) && list.includes(id);
+			};
+			// An id neither the project nor the global config lists comes from the `--config` overlay.
 			const ids = new Map<string, string>();
-			const enabled = cfgEnabledExtensions.get(settings);
-			if (enabled.length > 0) {
-				const reason = `Enabled by ${PROVENANCE_LABELS[cfgEnabledExtensions.provenance(settings)]}`;
-				for (const id of enabled) ids.set(id, reason);
+			for (const id of cfgEnabledExtensions.get(settings)) {
+				const layer = listed(project, cfgEnabledExtensions.id, id)
+					? "project"
+					: listed(global, cfgEnabledExtensions.id, id)
+						? "global"
+						: "overlay";
+				ids.set(id, `Enabled by ${PROVENANCE_LABELS[layer]}`);
 			}
 			// Higher layers append after the global entries: copies beyond the global count are theirs.
 			const remaining = new Map<string, number>();
-			const global = settings.getGlobalSettings()[cfgDisabledExtensionList.id];
-			if (Array.isArray(global)) for (const id of global) remaining.set(id, (remaining.get(id) ?? 0) + 1);
-			const disabledBy = `Disabled by ${PROVENANCE_LABELS[owner]}`;
-			for (const id of list) {
+			const globalList = global[cfgDisabledExtensionList.id];
+			if (Array.isArray(globalList)) for (const id of globalList) remaining.set(id, (remaining.get(id) ?? 0) + 1);
+			for (const id of cfgDisabledExtensionList.get(settings)) {
 				const left = remaining.get(id) ?? 0;
 				if (left > 0) remaining.set(id, left - 1);
-				else if (!ids.has(id)) ids.set(id, disabledBy);
+				else if (!ids.has(id))
+					ids.set(
+						id,
+						`Disabled by ${PROVENANCE_LABELS[listed(project, cfgDisabledExtensionList.id, id) ? "project" : "overlay"]}`,
+					);
 			}
 			return { ids };
 		},
