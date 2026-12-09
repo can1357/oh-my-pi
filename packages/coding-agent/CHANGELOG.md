@@ -12,6 +12,7 @@
 - Markdown files in `~/.omp/agent/model-instructions/` or `.omp/model-instructions/` add their text to the system prompt only for models matching the globs in their frontmatter, at a named section (for example the end of Tool Policy › General), without forking the whole prompt ([#23546](https://github.com/can1357/oh-my-pi/pull/23546) by [@wolfiesch](https://github.com/wolfiesch))
 - Connect Sarvam Token Factory models with `/login sarvam` or `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
 - Desktop and Chrome relay cursors now show the acting agent's colors. Choose a light or dark arrow with `tools.agentCursorStyle` ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz))
+- Fullscreen transcript selection now locks drags inside Markdown table cells without copying borders or adjacent columns, copies multi-cell table drags as clean TSV, and restores soft-wrapped URLs, prose, and tool cards without spurious newlines ([#22335](https://github.com/can1357/oh-my-pi/pull/22335) by [@ltlly](https://github.com/ltlly))
 
 ### Changed
 
