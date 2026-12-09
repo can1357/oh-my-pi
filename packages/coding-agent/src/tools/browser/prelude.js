@@ -116,9 +116,13 @@
 		printAs(observation, "Observation {", "}", inspect => {
 			const lines = [];
 			for (const [key, value] of Object.entries(observation)) {
-				if (key !== "elements" && value !== undefined) lines.push(`${key}: ${showField(value, inspect)}`);
+				if (key !== "elements" && key !== "filter" && value !== undefined) {
+					lines.push(`${key}: ${showField(value, inspect)}`);
+				}
 			}
-			lines.push(`elements (${elements.length}; tab.id(n) acts on [n]):`);
+			const filter = observation.filter;
+			const summary = filter ? ` (filter ${filter.label}: ${elements.length} of ${filter.total} elements)` : "";
+			lines.push(`elements (${elements.length}; tab.id(n) acts on [n])${summary}:`);
 			for (const element of elements) lines.push(elementLine(element, inspect));
 			return lines;
 		});

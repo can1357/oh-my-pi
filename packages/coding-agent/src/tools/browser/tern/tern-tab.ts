@@ -67,6 +67,7 @@ import type {
 import { normalizeAllowedDomains, urlMatcher } from "../network";
 import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
 import { formatSelectorMatchHint } from "../selector-wait";
+import { PdfConverter } from "../../../markit/converters/pdf";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
 import { DEFAULT_STYLE_PROPERTIES } from "../queries";
 import { extractReadableFromHtml, type ReadableFormat } from "../readable";
@@ -149,6 +150,8 @@ import {
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -310,6 +313,16 @@ const CONSOLE_LIMIT = 500;
 const NAVIGATION_IDLE_MS = 500;
 /** The address a PiP opens at, and the one a stale or substituted load reports. */
 const BLANK_URL = "about:blank";
+class UnreachableKitElementError extends ToolError {}
+
+const PDF_VIEWER_URL = "webkit-pdfjs-viewer://pdfjs/web/viewer.html?file=";
+const PDF_BYTES_TO_BASE64 = `bytes => {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += 0x8000)
+		binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	return btoa(binary);
+}`;
+
 const KIT_CALL =
 	"async function (method, args) { const kit = globalThis.__ompTernKit; if (!kit) return { missing: true }; return { value: await kit[method](...args) }; }";
 /** Rendering updates an element's rect must hold still for before a native action aims at it. */
@@ -1673,10 +1686,14 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** {@link goto}, resolving the main document's response (null when none was reported). */
-	async gotoResponse(address: string, opts?: { waitUntil?: WaitUntil; timeoutMs?: number }): Promise<TernResponse | null> {
+	async gotoResponse(
+		address: string,
+		opts?: { waitUntil?: WaitUntil; timeoutMs?: number },
+	): Promise<TernResponse | null> {
 		const timeoutMs = opts?.timeoutMs ?? resolveOpTimeouts(this.#cellMs).budgetBound;
 		// A relative address (an `href` attribute read off the page) resolves against the shown page.
-		const url = URL.canParse(address) || !URL.canParse(address, this.#url) ? address : new URL(address, this.#url).href;
+		const url =
+			URL.canParse(address) || !URL.canParse(address, this.#url) ? address : new URL(address, this.#url).href;
 		// A Tern web view never reloads an unchanged address (Terns before the fix answer the
 		// `goto` and report no navigation, so the wait would never end). Reloading is what a goto
 		// to the shown address means anyway, and what Tern's own address field does: `nav reload`
@@ -2011,19 +2028,103 @@ export class TernTab implements InProcessRunTab {
 		return ref === undefined ? null : { ref, count: total };
 	}
 
+	/** Whether the element hit at `point` (viewport CSS pixels) is `spec`'s element or one of its ancestors. */
+	async #hitsAncestor(spec: TernSelector, point: readonly number[], frame: FramePath): Promise<boolean> {
+		const hit = await this.evaluateOnElement(
+			spec,
+			"(el, x, y) => { const at = el.ownerDocument.elementFromPoint(x, y); return !!at && at.contains(el); }",
+			[point[0], point[1]],
+			frame,
+		).catch(() => false);
+		return hit === true;
+	}
+
+	/** The ref of the first rendered `<label>` of the radio or checkbox `spec`, if it is one and has one. */
+	async #visibleLabel(spec: TernSelector, frame: FramePath): Promise<DomRef | undefined> {
+		const index = await this.evaluateOnElement(
+			spec,
+			"el => { if (!(el instanceof HTMLInputElement) || !/^(radio|checkbox)$/.test(el.type)) return -1; const label = Array.from(el.labels ?? []).find(l => l.getClientRects().length > 0); return label ? Array.from(document.querySelectorAll('label')).indexOf(label) : -1; }",
+			[],
+			frame,
+		).catch(() => -1);
+		if (typeof index !== "number" || index < 0) return undefined;
+		return (await this.#query(this.#spec("label"), frame, { limit: index + 1 })).nodes[index]?.ref;
+	}
+
 	/** A covering node for a refusal: tag, id, classes and the start of its text, so an unnamed backdrop is recognizable. */
 	async #describeCover(node: DomNode): Promise<string> {
-		if (node.ref === undefined) return describeDomNode(node);
-		const read = await this.#dom({ read: "query", by: "ref", value: node.ref, limit: 1, include: ["text", "attributes"] }).catch(
-			() => undefined,
-		);
+		const basic = describeDomNode(node);
+		if (node.ref === undefined) return basic;
+		const readButtons = (root: DomRef): Promise<DomMatches | undefined> =>
+			this.#dom({
+				read: "query",
+				by: "css",
+				value: 'button, [role="button" i], input[type="button" i], input[type="submit" i]',
+				root,
+				visibleOnly: true,
+				include: ["text", "value"],
+			}).catch(() => undefined);
+		const [read, buttons] = await Promise.all([
+			this.#dom({
+				read: "query",
+				by: "ref",
+				value: node.ref,
+				limit: 1,
+				include: ["text", "attributes", "value"],
+			}).catch(() => undefined),
+			readButtons(node.ref),
+		]);
 		const full = read?.nodes[0];
-		if (!full) return describeDomNode(node);
-		const id = full.attributes?.id ? `#${full.attributes.id}` : "";
-		const classes = (full.attributes?.class ?? "").split(/\s+/).filter(Boolean).slice(0, 3).map(c => `.${c}`).join("");
-		const text = (full.text ?? "").replace(/\s+/g, " ").trim();
-		const said = !node.name && text ? ` saying ${JSON.stringify(text.length > 120 ? `${text.slice(0, 120)}…` : text)}` : "";
-		return `${describeDomNode(node)}${id}${classes}${said}`;
+		const id = full?.attributes?.id ? `#${full.attributes.id}` : "";
+		const classes = (full?.attributes?.class ?? "")
+			.split(/\s+/)
+			.filter(Boolean)
+			.slice(0, 3)
+			.map(c => `.${c}`)
+			.join("");
+		const text = (full?.text ?? "").replace(/\s+/g, " ").trim();
+		const said =
+			!node.name && text ? ` saying ${JSON.stringify(text.length > 120 ? `${text.slice(0, 120)}…` : text)}` : "";
+		let detail = `${basic}${id}${classes}${said}`;
+		const labels = new Set<string>();
+		const addLabel = (button: DomNode): void => {
+			const label = (button.name || (button.tag === "input" ? button.value : button.text) || "")
+				.replace(/\s+/g, " ")
+				.trim();
+			if (label) labels.add(label);
+		};
+		const addButtons = (result: DomMatches | undefined): void => {
+			for (const button of result?.nodes ?? []) {
+				if (labels.size === 5) break;
+				addLabel(button);
+			}
+		};
+		if (
+			full?.tag === "button" ||
+			full?.attributes?.role?.toLowerCase() === "button" ||
+			(full?.tag === "input" && /^(button|submit)$/i.test(full.attributes?.type ?? ""))
+		) {
+			addLabel(full);
+		}
+		addButtons(buttons);
+		if (!labels.size) {
+			// A hit on an unnamed child of a dialog can still have dismiss buttons elsewhere in that dialog.
+			const dialog = (
+				await this.#dom({
+					read: "query",
+					by: "xpath",
+					value: 'ancestor-or-self::*[local-name()="dialog" or @role="dialog" or @role="alertdialog" or @aria-modal="true" or contains(concat(" ", normalize-space(@class), " "), " modal ")][1]',
+					root: node.ref,
+					limit: 1,
+				}).catch(() => undefined)
+			)?.nodes[0];
+			if (dialog?.ref !== undefined) {
+				addButtons(await readButtons(dialog.ref));
+				if (labels.size) detail += `; its dialog is ${describeDomNode(dialog)}`;
+			}
+		}
+		if (labels.size) detail += `; its buttons: ${Array.from(labels, label => JSON.stringify(label)).join(", ")}`;
+		return detail;
 	}
 
 	/**
@@ -2056,11 +2157,12 @@ export class TernTab implements InProcessRunTab {
 			let recentred = false;
 			let last: TargetFailure | undefined;
 			let coveredBy: DomNode | undefined;
+			let target = spec;
 			while (Date.now() < deadline) {
 				let found: { ref: DomRef; count: number } | null;
 				let resolved: DomResolved | undefined;
 				try {
-					found = await this.#locate(spec, frame);
+					found = await this.#locate(target, frame);
 					if (found) {
 						const remaining = deadline - Date.now();
 						if (remaining <= 0) break;
@@ -2104,10 +2206,35 @@ export class TernTab implements InProcessRunTab {
 					// A dead ref never names an element again.
 					if (spec.engine === "ref") break;
 				} else {
+					// The hit test lands on an element that contains the target (a `pointer-events: none`
+					// label or icon inside a link or button): clicking there is the click a user makes on it.
+					if (
+						resolved.state === "covered" &&
+						resolved.point &&
+						resolved.node &&
+						(await this.#hitsAncestor({ engine: "ref", ref: found.ref }, resolved.point, frame))
+					) {
+						return {
+							x: resolved.point[0],
+							y: resolved.point[1],
+							width: resolved.node.rect[2],
+							height: resolved.node.rect[3],
+							ref: found.ref,
+							node: resolved.node,
+						};
+					}
+					// A hidden radio or checkbox the page draws through its label: act on the label instead.
+					if (resolved.state === "hidden" && (action === "click" || action === "check") && target === spec) {
+						const label = await this.#visibleLabel({ engine: "ref", ref: found.ref }, frame);
+						if (label !== undefined) {
+							target = { engine: "ref", ref: label };
+							continue;
+						}
+					}
 					last = { reason: resolved.state, count: found.count };
-					if (resolved.state === "covered" && resolved.coveredBy) {
+					if (resolved.state === "covered") {
 						coveredBy = resolved.coveredBy;
-						last.detail = describeDomNode(resolved.coveredBy);
+						if (coveredBy) last.detail = describeDomNode(coveredBy);
 					}
 					if (
 						resolved.scroll &&
@@ -2135,7 +2262,12 @@ export class TernTab implements InProcessRunTab {
 				await untilAborted(this.#signal, () => Bun.sleep(delay));
 				delay = Math.min(250, Math.round(delay * 1.5));
 			}
-			if (last?.reason === "covered" && coveredBy) last.detail = await this.#describeCover(coveredBy);
+			if (last?.reason === "covered" && coveredBy) {
+				const cover = coveredBy;
+				// Description is read-only and can use a short diagnostic budget after the last action attempt.
+				const deadline = Math.min(outer?.deadline ?? Infinity, Date.now() + RESOLVE_SETTLE_MS);
+				last.detail = await this.#readScope.run({ ...outer, deadline }, () => this.#describeCover(cover));
+			}
 			throw targetTimeout(label, Date.now() - started, last);
 		});
 	}
@@ -2166,7 +2298,12 @@ export class TernTab implements InProcessRunTab {
 		// ZERO_MATCH_FAIL_FAST_MS fails fast, as on Chromium: the wrong page or a consent wall
 		// should cost seconds, not the whole cell.
 		if (failFast && (state === "attached" || state === "visible") && left > ZERO_MATCH_FAIL_FAST_MS) {
-			const first = await this.#waitRead(label, timeoutMs, { read: "wait", for: query, state, timeout: ZERO_MATCH_FAIL_FAST_MS });
+			const first = await this.#waitRead(label, timeoutMs, {
+				read: "wait",
+				for: query,
+				state,
+				timeout: ZERO_MATCH_FAIL_FAST_MS,
+			});
 			if (first.matched) return first.nodes ?? [];
 			if ((await this.#query(spec, frame, { limit: 1 })).nodes.length === 0) {
 				throw new ToolError(`${label} failed fast after ${Date.now() - started}ms${formatSelectorMatchHint(0)}`);
@@ -2240,7 +2377,7 @@ export class TernTab implements InProcessRunTab {
 				if (token) return { token, frame: child.path };
 			}
 		}
-		throw new ToolError(
+		throw new UnreachableKitElementError(
 			"This helper runs in the page, and page script cannot reach the element (it sits in a closed shadow root or in a frame of another site)",
 		);
 	}
@@ -2275,12 +2412,7 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Observe through a native snapshot; its ids replace the tab's id registry. */
-	async #observeNative(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<DomObservation> {
+	async #observeNative(opts?: ObserveOptions): Promise<DomObservation> {
 		let root: DomRef | undefined;
 		if (opts?.selector) {
 			const spec = this.#spec(opts.selector);
@@ -2670,8 +2802,14 @@ export class TernTab implements InProcessRunTab {
 			await this.#target(`tab.scrollIntoView(${describe(selector)})`, spec, "point", null);
 		} catch (error) {
 			// The wheel cannot reach an element in a nested scroller (a filter drawer): scroll the DOM instead.
-			if (!(this.#native && error instanceof ToolError && error.message.includes("outside the viewport"))) throw error;
-			await this.evaluateOnElement(spec, "el => el.scrollIntoView({ block: 'center', inline: 'nearest' })", [], null);
+			if (!(this.#native && error instanceof ToolError && error.message.includes("outside the viewport")))
+				throw error;
+			await this.evaluateOnElement(
+				spec,
+				"el => el.scrollIntoView({ block: 'center', inline: 'nearest' })",
+				[],
+				null,
+			);
 			return;
 		}
 		if (!this.#native) await this.#kit("scrollIntoView", [spec]);
@@ -3061,7 +3199,13 @@ export class TernTab implements InProcessRunTab {
 		);
 	}
 
-	async #evaluateOnKitElement(spec: TernSelector, fn: unknown, args: unknown[], frame: FramePath): Promise<unknown> {
+	async #evaluateOnKitElement(
+		spec: TernSelector,
+		fn: unknown,
+		args: unknown[],
+		frame: FramePath,
+		world: World = "page",
+	): Promise<unknown> {
 		const source = typeof fn === "function" ? fn.toString() : String(fn);
 		const token = await this.#kit<string | null>("mark", [spec], frame);
 		if (!token) throw new ToolError("Element handle selector no longer resolves");
@@ -3082,7 +3226,7 @@ export class TernTab implements InProcessRunTab {
 			return await (${source})(element, ...args);
 		}`;
 		try {
-			return await this.#eval(wrapper, [token, args], "page", frame);
+			return await this.#eval(wrapper, [token, args], world, frame);
 		} catch (error) {
 			if (error instanceof TernError && error.kind === "js") {
 				throw new ToolError(`elementHandle.evaluate() threw a JavaScript exception:\n${pageErrorText(error)}`);
@@ -3097,14 +3241,9 @@ export class TernTab implements InProcessRunTab {
 	// ─── Inspection ───────────────────────────────────────────────────────
 
 	/** Structured observation of interactive (or all) elements; ids feed `tab.id(n)`. */
-	async observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation> {
+	async observe(opts?: ObserveOptions): Promise<Observation> {
 		return await this.#quickRead("tab.observe()", async () => {
-			if (this.#native) return (await this.#observeNative(opts)).observation;
+			if (this.#native) return filterObservation((await this.#observeNative(opts)).observation, opts?.filter);
 			const observation = await this.#kit<Observation>("observe", [
 				{
 					includeAll: opts?.includeAll,
@@ -3115,7 +3254,7 @@ export class TernTab implements InProcessRunTab {
 			]);
 			this.#url = observation.url;
 			if (observation.title !== undefined) this.#title = observation.title;
-			return observation;
+			return filterObservation(observation, opts?.filter);
 		});
 	}
 
@@ -3176,9 +3315,60 @@ export class TernTab implements InProcessRunTab {
 		return result;
 	}
 
+	/** Read the bytes WebKit passed to its PDF.js viewer, without issuing another request. */
+	async #loadedPdfBytes(): Promise<string | undefined> {
+		if (this.product !== "WebKit") return undefined;
+		const frame = await this.#kit<string | null>("frameOf", [this.#spec(`iframe[src="${PDF_VIEWER_URL}"]`)]).catch(
+			() => null,
+		);
+		if (!frame) return undefined;
+		const base64 = await this.#eval(
+			`async function (viewerUrl) {
+				if (location.href !== viewerUrl) return null;
+				// The frame can finish loading before PDF.js hands the document back from its worker.
+				const deadline = performance.now() + 2000;
+				while (!globalThis.PDFViewerApplication?.pdfDocument) {
+					if (performance.now() >= deadline) return null;
+					const { promise, resolve } = Promise.withResolvers();
+					setTimeout(resolve, 50);
+					await promise;
+				}
+				const bytes = await globalThis.PDFViewerApplication.pdfDocument.getData();
+				return (${PDF_BYTES_TO_BASE64})(bytes);
+			}`,
+			[PDF_VIEWER_URL],
+			"page",
+			frame,
+		).catch(() => undefined);
+		return typeof base64 === "string" && base64 ? base64 : undefined;
+	}
+
 	/** Readable text/markdown of the page. */
 	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
 		const { format, opts } = extractArgs(formatArg, optsArg);
+		const contentType = await this.#eval("function () { return document.contentType; }", [], "isolated", null).catch(
+			() => "",
+		);
+		if (contentType === "application/pdf" || contentType === "text/pdf") {
+			const base64 =
+				(await this.#loadedPdfBytes()) ??
+				(await this.#eval(
+					`async function () {
+						const response = await fetch(location.href);
+						if (!response.ok) return null;
+						return (${PDF_BYTES_TO_BASE64})(new Uint8Array(await response.arrayBuffer()));
+					}`,
+					[],
+					"page",
+					null,
+				));
+			if (typeof base64 !== "string" || !base64)
+				throw new ToolError(`tab.extract(${JSON.stringify(format)}) could not read the PDF at ${this.#url}`);
+			const { markdown } = await new PdfConverter().convert(Buffer.from(base64, "base64"), {});
+			if (!markdown.trim())
+				throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no text in the PDF at ${this.#url}`);
+			return markdown;
+		}
 		return await this.#quickRead("tab.extract()", async () => {
 			const html = await this.pageContent();
 			const readable = await extractReadableFromHtml(html, this.#url, format, opts);
@@ -3202,6 +3392,53 @@ export class TernTab implements InProcessRunTab {
 
 	// ─── Screenshots, PDF ─────────────────────────────────────────────────
 
+	/** Whether a full-page resize could move this element or its frame via fixed or sticky positioning. */
+	async #usesViewportPosition(spec: TernSelector, frame: FramePath): Promise<boolean> {
+		const positioned = `element => {
+			for (let node = element; node; ) {
+				const { position } = getComputedStyle(node);
+				if (position === "fixed" || position === "sticky") return true;
+				const root = node.getRootNode();
+				node = node.assignedSlot ?? node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+			}
+			return false;
+		}`;
+		return await this.#onKit(spec, frame, async (kitSpec, kitFrame) => {
+			if (await this.#evaluateOnKitElement(kitSpec, positioned, [], kitFrame, "isolated")) return true;
+			const indices = kitFrame?.split(".") ?? [];
+			while (indices.length > 0) {
+				const index = Number(indices.pop());
+				const found = await this.#eval(
+					`function (index) {
+						const child = window[index];
+						if (!child) return true;
+						const owner = root => {
+							for (const node of root.querySelectorAll("*")) {
+								if (node.contentWindow === child) return node;
+								if (node.shadowRoot) {
+									const match = owner(node.shadowRoot);
+									if (match) return match;
+								}
+							}
+							return null;
+						};
+						const element = owner(document);
+						return !element || (${positioned})(element);
+					}`,
+					[index],
+					"isolated",
+					indices.join(".") || null,
+				);
+				if (found) return true;
+			}
+			return false;
+		}).catch(error => {
+			// Native capture can still see elements that the page kit cannot inspect.
+			if (error instanceof UnreachableKitElementError) return true;
+			throw error;
+		});
+	}
+
 	/** Capture raw image bytes: viewport, full page, or an element (optionally in a frame), at `scale` image pixels per CSS pixel (default: the viewport's). */
 	async captureBytes(
 		opts: {
@@ -3219,9 +3456,45 @@ export class TernTab implements InProcessRunTab {
 			if (opts.format === "jpeg") fields.quality = opts.quality ?? 80;
 			if (opts.selector !== undefined) {
 				// Scrolls the element into view and waits for it to be visible before measuring it.
-				await this.#target(`tab.screenshot(${describe(opts.selector)})`, opts.selector, "point", frame);
-				const rect = await this.box(opts.selector, frame);
+				const label = `tab.screenshot(${describe(opts.selector)})`;
+				let spec = this.#spec(opts.selector);
+				let rect: BoundingBox | null;
+				if (this.#native) {
+					const { node, ref } = await this.#resolveTarget(label, spec, "point", frame);
+					const [x, y, width, height] = node.rect;
+					rect = { x, y, width, height };
+					spec = { engine: "ref", ref };
+				} else {
+					await this.#target(label, spec, "point", frame);
+					rect = await this.box(spec, frame);
+				}
 				if (!rect) throw new ToolError("Screenshot selector did not resolve to a visible element");
+				const { width, height } = this.#viewport;
+				if (
+					this.product === "WebKit" &&
+					this.#client.protocolRevision >= 2 &&
+					(rect.x < 0 || rect.y < 0 || rect.x + rect.width > width || rect.y + rect.height > height)
+				) {
+					if (await this.#usesViewportPosition(spec, frame)) {
+						// Resizing can move fixed/sticky targets, so crop their visible portion in the current viewport.
+						const x = Math.max(0, rect.x);
+						const y = Math.max(0, rect.y);
+						const right = Math.min(width, rect.x + rect.width);
+						const bottom = Math.min(height, rect.y + rect.height);
+						rect = { x, y, width: right - x, height: bottom - y };
+					} else {
+						// ABHost can crop the painted full page, using document rather than viewport coordinates.
+						const [scrollX, scrollY] = (await this.#eval(
+							"() => [window.scrollX, window.scrollY]",
+							[],
+							"isolated",
+							null,
+						)) as [number, number];
+						rect.x += scrollX;
+						rect.y += scrollY;
+						fields.full = true;
+					}
+				}
 				fields.rect = rect;
 			} else if (opts.fullPage) {
 				fields.full = true;

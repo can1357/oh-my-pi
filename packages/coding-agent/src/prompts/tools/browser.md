@@ -15,7 +15,7 @@ await browser.close({name, all, kill, timeout})
 
 BrowserTab (all awaited except id, ref, frame):
 navigation:   url title goto(url, {waitUntil?}) back forward reload pushState(url)
-inspection:   observe({selector?, compact?, viewportOnly?, includeAll?}) → {url, title, viewport, scroll, elements}
+inspection:   observe({selector?, compact?, viewportOnly?, includeAll?, filter?}) → {url, title, viewport, scroll, elements}
               ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y
               extract("markdown"|"text"?, {selector?, outline?, filter?}) form(selector?)
               text(selector?) html(selector?) value attr count box styles isVisible isEnabled isChecked
@@ -54,12 +54,14 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ```
 
 ## Interaction & Waiting
-- `observe`: `viewportOnly` = on-screen only; `includeAll` adds non-interactive nodes. `text()`/`html()` without a selector read `<body>`.
+- `observe()` returns an object, not text: read `.elements` (Python: `["elements"]`), NEVER `.split()` it. `viewportOnly` = on-screen only; `includeAll` adds non-interactive nodes.
+- `observe({filter})`: case-insensitive substring in role, name, path, or value; a RegExp tests role, name, and path. Matching elements keep their ids.
+- `text()`/`html()` without a selector read `<body>`.
 - Navigation and re-renders invalidate `id`/`ref` handles → re-observe before acting.
-- `click`/`dblclick` refuse covered targets; pass `waitUnobscured: ms` to wait for transient overlays.
+- A cover refusal lists the banner's buttons when available: click one (e.g. `text/Accept` scoped to the refusal's selector) and retry. For transient overlays on `click`/`dblclick`, pass `waitUnobscured: ms`.
 - `<select>`: MUST use `select(selector, …values)`, NEVER `fill`. Accepts strings (value or label), `{value}`, `{label}`, or `{index}` (returns array for `multiple`).
 - `form(selector?)`: structured fields (labels + current values), hidden inputs, submit buttons; omitted → all forms plus loose controls.
-- `extract`: article-like main content; on listings, search results, or app UIs use `text(selector?)` or `observe()`.
+- `extract`: without a selector, filter, or outline, returns the main article if it contains most of the page's text, otherwise the whole visible page.
 - `clickAt`/`mouseMove`/`drag` `{x, y}`: latest-screenshot coordinates; pass `{css: true}` for DOM-measured (`box`/`evaluate`) coordinates after a scaled screenshot.
 {% if act %}
 - `act(intent)`: SHOULD loop over known multi-step flows (links, menus, filters, wizards) in one cell instead of `observe` per step. Name the control plus context (card, section, dialog, or menu path `"Parent › Item"` — works on closed hover menus), NEVER spatial rank ("third card"). Throws with candidate refs (`tab.ref(ref).click()`) when unsure; prefer a known selector or existing ref.

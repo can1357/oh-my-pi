@@ -87,6 +87,8 @@ import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	pressArgs,
 	optionalSelectorArgs,
 	type PendingElement,
@@ -448,12 +450,7 @@ interface TabApi {
 		url: string,
 		opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2" },
 	): Promise<void>;
-	observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation>;
+	observe(opts?: ObserveOptions): Promise<Observation>;
 	ariaSnapshot(
 		selector?: string | AriaSnapshotOptions,
 		opts?: AriaSnapshotOptions,
@@ -4072,13 +4069,7 @@ export class WorkerCore {
 		}
 	}
 
-	async #collectObservation(options: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-		signal?: AbortSignal;
-	}): Promise<Observation> {
+	async #collectObservation(options: ObserveOptions & { signal?: AbortSignal }): Promise<Observation> {
 		const page = this.#requirePage();
 		this.#clearElementCache();
 		const includeAll = options.includeAll ?? false;
@@ -4149,13 +4140,16 @@ export class WorkerCore {
 				};
 			}),
 		)) as Observation["scroll"];
-		return {
-			url: page.url(),
-			title: (await untilAborted(options.signal, () => page.title())) as string,
-			viewport: await this.#viewport(options.signal),
-			scroll,
-			elements: entries,
-		};
+		return filterObservation(
+			{
+				url: page.url(),
+				title: (await untilAborted(options.signal, () => page.title())) as string,
+				viewport: await this.#viewport(options.signal),
+				scroll,
+				elements: entries,
+			},
+			options.filter,
+		);
 	}
 
 	/**
