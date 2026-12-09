@@ -701,7 +701,7 @@ async function runPrintModeCore(
 						failed = true;
 						// An abort print mode sent itself (forced section, deadline) rejects the prompt: not a failure.
 						const deadlinePassed = options.deadline !== undefined && Date.now() >= options.deadline;
-						if (deadlinePassed && !signalTeardownActive() && !yielded) {
+						if (deadlinePassed && !deadlineExpired && !signalTeardownActive() && !yielded) {
 							// The agent's own deadline abort can reject the prompt before print mode's timer fires.
 							deadlineExpired = true;
 							writeStderrLine("Error: --max-time reached before the model called yield.");
@@ -790,7 +790,7 @@ async function runPrintModeCore(
 				writeStderrLine(
 					// Without `async.printWake` nothing waited for a run paused on a background job.
 					session.isRunActive
-						? "Error: the run was still waiting on background jobs and produced no yield; nothing was printed."
+						? "Error: the run was still waiting on background jobs and produced no yield; nothing was printed. Use --wait-async (or async.printWake) to wait for them."
 						: "Error: the model finished without calling yield; no result was produced.",
 				);
 			}
