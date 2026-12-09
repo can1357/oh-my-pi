@@ -17,7 +17,9 @@ import {
 	type LiveServerEvent,
 } from "./protocol";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
+import { cfgLiveHoldContextWhileUserSpeaks } from "./settings";
 import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { UserTurnGate } from "./user-turn-gate";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 import { DEFAULT_LIVE_VOICE } from "./voices";
 import { rmsLevel } from "../stt/wav";
@@ -131,6 +133,8 @@ export class LiveSessionController {
 			if (!this.#activeDelegationId) this.#refreshAudioPhase();
 		}),
 	);
+	/** Holds delegation context while the user speaks (`live.holdContextWhileUserSpeaks`); unset sends at once. */
+	#contextGate: UserTurnGate<LiveClientMessage> | undefined;
 
 	constructor(options: LiveSessionControllerOptions) {
 		this.#session = options.session;
@@ -178,6 +182,9 @@ export class LiveSessionController {
 			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
+			}
+			if (cfgLiveHoldContextWhileUserSpeaks.get(this.#session.settings)) {
+				this.#contextGate = new UserTurnGate(message => this.#queueSend(message));
 			}
 			this.#assertProviderAllowed();
 			this.#unsubscribeSession = this.#session.subscribe(event =>
@@ -269,6 +276,8 @@ export class LiveSessionController {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
+		// Context held for a voice that is going away is dropped, not sent into the closing call.
+		this.#contextGate?.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		let cleanupError: Error | undefined;
@@ -329,12 +338,13 @@ export class LiveSessionController {
 			case "unknown":
 				break;
 			case "input_transcript.added":
-				this.#addTranscript("user", event.item.text);
+				if (this.#addTranscript("user", event.item.text)) this.#contextGate?.speaking();
 				break;
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
 			case "turn.done":
+				if (event.turn.role === "user") this.#contextGate?.turnDone();
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
@@ -399,7 +409,7 @@ export class LiveSessionController {
 		const progress = this.#extractAssistantText(message).trim();
 		if (!progress) return;
 		for (const chunk of chunkLiveContext(progress)) {
-			this.#queueSend(buildDelegationContextAppend(delegationId, chunk, "commentary"));
+			this.#sendContext(buildDelegationContextAppend(delegationId, chunk, "commentary"));
 		}
 	}
 
@@ -413,7 +423,7 @@ export class LiveSessionController {
 			if (!text) continue;
 			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
 			for (const chunk of chunkLiveContext(finalContext)) {
-				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+				this.#sendContext(buildDelegationContextAppend(delegationId, chunk));
 			}
 			break;
 		}
@@ -449,8 +459,9 @@ export class LiveSessionController {
 		}
 	}
 
-	#addTranscript(role: LiveTranscript["role"], text: string): void {
-		if (!text) return;
+	/** Merges a streamed transcript delta; returns whether it carried new words rather than a repeat. */
+	#addTranscript(role: LiveTranscript["role"], text: string): boolean {
+		if (!text) return false;
 		const current = role === "user" ? this.#userTranscript : this.#assistantTranscript;
 		const wasFinal = role === "user" ? this.#userTranscriptFinal : this.#assistantTranscriptFinal;
 		let next: string;
@@ -458,7 +469,7 @@ export class LiveSessionController {
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (wasFinal) {
-			if (text === current || current.endsWith(text)) return;
+			if (text === current || current.endsWith(text)) return false;
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (text.startsWith(current)) {
@@ -469,6 +480,7 @@ export class LiveSessionController {
 			next = current + text;
 		}
 		this.#storeTranscript(role, next, false);
+		return true;
 	}
 
 	#finishTranscript(role: LiveTranscript["role"], text: string): void {
@@ -513,6 +525,12 @@ export class LiveSessionController {
 			return;
 		}
 		this.#emitTranscript({ role, turn, text: normalized, final });
+	}
+
+	/** Delegation context for the voice; waits for the user's turn to end when the gate is on. */
+	#sendContext(message: LiveClientMessage): void {
+		if (this.#contextGate) this.#contextGate.submit(message);
+		else this.#queueSend(message);
 	}
 
 	#queueSend(message: LiveClientMessage): void {
