@@ -3,6 +3,8 @@
  * survive nested resets, padded text blocks and hex foregrounds.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { Block } from "@oh-my-pi/pi-tui/term/paint";
+import { wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { padTo, replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
@@ -86,6 +88,22 @@ export function chipInk(theme: Theme, text: string, color: string, pill?: boolea
 export function hexFg(hex: string, text: string): string {
 	const value = Number.parseInt(hex.slice(1), 16);
 	return `\x1b[38;2;${(value >> 16) & 255};${(value >> 8) & 255};${value & 255}m${text}\x1b[39m`;
+}
+
+/**
+ * Styled text wrapped with the terminal's standard horizontal padding,
+ * every row padded to the full width, with selection metadata excluding margins.
+ */
+export function paddedTextBlock(text: string, width: number): Block {
+	if (text === "") return { rows: [], selection: [] };
+	const paddingX = terminalPaddingX();
+	const inner = Math.max(1, width - paddingX * 2);
+	const pad = " ".repeat(paddingX);
+	const wrapped = wrapWithSelection(replaceTabs(text), inner, paddingX);
+	return {
+		rows: wrapped.rows.map(line => padTo(`${pad}${line}`, width)),
+		selection: wrapped.selection,
+	};
 }
 
 /**

@@ -22,6 +22,14 @@ import { anchoredRise } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { coveredCells, hasGraphics } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import {
+	DECORATIVE_ROW,
+	maxTableId,
+	offsetSelection,
+	type SelectionRow,
+	selectionRowsOf,
+	sliceSelection,
+} from "@oh-my-pi/pi-tui/term/selection";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
@@ -63,12 +71,18 @@ function withPictures(node: UiNode, cx: PaintContext, block: Block): Block {
 	if (pictures.length === 0) return block;
 	const links = toolProps(node).term?.imageLinks;
 	const rows = [...block.rows];
+	const selection: SelectionRow[] | undefined = block.selection ? [...block.selection] : undefined;
 	pictures.forEach((picture, i) => {
 		const text = links?.[i]?.text;
 		const label = text ? cx.theme.fg("toolOutput", text) : imageLabel(picture, cx);
-		rows.push("", ...paintImage(picture, cx, label).rows);
+		const picRows = paintImage(picture, cx, label).rows;
+		rows.push("", ...picRows);
+		if (selection) {
+			selection.push(DECORATIVE_ROW);
+			for (let j = 0; j < picRows.length; j++) selection.push(DECORATIVE_ROW);
+		}
 	});
-	return { ...block, rows };
+	return { ...block, rows, ...(selection ? { selection } : {}) };
 }
 
 /** The compact summary text: bold label, muted ` · detail`, dim live seconds while running. */
@@ -189,10 +203,55 @@ function headAndTail(block: Block, rows: number): Block | undefined {
 		return kept;
 	});
 	const cursorRow = block.cursor ? (to[block.cursor.row] ?? -1) : -1;
+	let selection: SelectionRow[] | undefined;
+	if (block.selection) {
+		const sourceSelection = block.selection;
+		const headSelection = sliceSelection(sourceSelection, 0, head);
+		const tailTableIdOffset = maxTableId(headSelection) + 1;
+		const hasTableRow = (tailIdx: number, tableId: number, rowIndex: number): boolean => {
+			if (tailIdx < 0 || tailIdx >= tail.length) return false;
+			const candidate = sourceSelection[tail[tailIdx]!]!;
+			return candidate.segments.some(seg => seg.table?.tableId === tableId && seg.table.rowIndex === rowIndex);
+		};
+		const tailSelection = tail.map((source, idx): SelectionRow => {
+			const row = sourceSelection[source]!;
+			if (row.segments.length === 0) return row;
+			const contiguousNext = tail[idx + 1] === source + 1;
+			const hasTable = row.segments.some(seg => seg.table !== undefined);
+			if (contiguousNext && !hasTable) return row;
+			return {
+				segments: row.segments.map(seg => {
+					const join = contiguousNext ? seg.join : "newline";
+					if (!seg.table) return { startCol: seg.startCol, endCol: seg.endCol, join };
+					const { tableId, rowIndex, colIndex, cellStartCol, cellEndCol } = seg.table;
+					let runStart = idx;
+					while (hasTableRow(runStart - 1, tableId, rowIndex)) runStart--;
+					let runEnd = idx;
+					while (hasTableRow(runEnd + 1, tableId, rowIndex)) runEnd++;
+					return {
+						startCol: seg.startCol,
+						endCol: seg.endCol,
+						join,
+						table: {
+							tableId: tableId + tailTableIdOffset,
+							rowIndex,
+							colIndex,
+							topRow: head + runStart,
+							bottomRow: head + runEnd,
+							cellStartCol,
+							cellEndCol,
+						},
+					};
+				}),
+			};
+		});
+		selection = [...headSelection, ...tailSelection];
+	}
 	return {
 		rows: [...block.rows.slice(0, head), ...tail.map(source => block.rows[source]!)],
 		...(hits && hits.length > 0 ? { hits } : {}),
 		...(block.cursor && cursorRow >= 0 ? { cursor: { row: cursorRow, col: block.cursor.col } } : {}),
+		...(selection ? { selection } : {}),
 	};
 }
 
@@ -224,6 +283,9 @@ function paintToolBlock(node: UiNode, cx: PaintContext): Block {
 		rows: ["", ...block.rows, ""],
 		...(block.hits ? { hits: block.hits.map(hit => ({ ...hit, row: hit.row + 1 })) } : {}),
 		...(block.cursor ? { cursor: { row: block.cursor.row + 1, col: block.cursor.col } } : {}),
+		...(block.selection
+			? { selection: [DECORATIVE_ROW, ...offsetSelection(block.selection, 1, 0), DECORATIVE_ROW] }
+			: {}),
 	};
 }
 
@@ -265,7 +327,8 @@ function paintLookRows(node: UiNode, cx: PaintContext): Block {
 		if (inner.rows.length === 0) return EMPTY_BLOCK;
 		const key = tint(toolProps(node));
 		const rows = ["", ...inner.rows.map(row => ` ${row}`), ""].map(row => tintRow(cx.theme, key, row, cx.width));
-		return { rows, ...(inner.heading === undefined ? {} : { heading: inner.heading + 1 }) };
+		const selection = [DECORATIVE_ROW, ...offsetSelection(selectionRowsOf(inner), 1, 1), DECORATIVE_ROW];
+		return { rows, selection, ...(inner.heading === undefined ? {} : { heading: inner.heading + 1 }) };
 	}
 	const paddingX = look.inset ? terminalPaddingX() : 0;
 	if (paddingX > 0) {
@@ -276,6 +339,7 @@ function paintLookRows(node: UiNode, cx: PaintContext): Block {
 			rows: inner.rows.map(row => (row === "" ? row : pad + row)),
 			...(inner.hits ? { hits: inner.hits.map(hit => ({ ...hit, col: hit.col + paddingX })) } : {}),
 			...(inner.cursor ? { cursor: { row: inner.cursor.row, col: inner.cursor.col + paddingX } } : {}),
+			selection: offsetSelection(selectionRowsOf(inner), 0, paddingX),
 		};
 	}
 	return look.paint(node, still);

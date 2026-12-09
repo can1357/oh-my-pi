@@ -19,8 +19,8 @@ import { blockLines, CAPTION_MAX_ROWS, styled } from "../forms/html-form";
 import {
 	capLines,
 	capMoreLines,
+	frameBlock,
 	frameInner,
-	frameRows,
 	hangingWrap,
 	outcomeBg,
 	PREVIEW_WINDOW_ROWS,
@@ -245,15 +245,13 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 		const holder: UiNode & RasterHolder = node;
 		const rasters = cx.images && props.term?.showImages !== false ? (holder[kRasters] ??= new Map()) : undefined;
 		const draft = draftRows(cx, term.draft, frameInner(cx.width), rasters);
-		return {
-			rows: frameRows(theme, cx.width, {
-				head: statusLine(theme, { glyph: statusGlyph(node, cx), title: "Ask" }),
-				// The transcript's expand state: a live call stays unfolded natively while its body streams.
-				sections: [{ lines: props.term?.expanded === true ? draft.lines : draftTail(theme, draft) }],
-				border: "borderMuted",
-				bg: outcomeBg("pending"),
-			}),
-		};
+		return frameBlock(theme, cx.width, {
+			head: statusLine(theme, { glyph: statusGlyph(node, cx), title: "Ask" }),
+			// The transcript's expand state: a live call stays unfolded natively while its body streams.
+			sections: [{ lines: props.term?.expanded === true ? draft.lines : draftTail(theme, draft) }],
+			border: "borderMuted",
+			bg: outcomeBg("pending"),
+		});
 	}
 	if (term?.fallback !== undefined) {
 		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: "Ask" });
@@ -268,14 +266,12 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	if (term.timedOut)
 		content.push(...hangingWrap(" ", " ", theme.fg("dim", "auto-selected after timeout — not a user choice"), inner));
 	const glyph = term.timedOut ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
-	return {
-		rows: frameRows(theme, width, {
-			head: statusLine(theme, { glyph, title: "Ask" }),
-			sections: content.length > 0 ? [{ lines: content }] : [],
-			border: "borderMuted",
-			bg: outcomeBg(term.timedOut ? "warning" : "success"),
-		}),
-	};
+	return frameBlock(theme, width, {
+		head: statusLine(theme, { glyph, title: "Ask" }),
+		sections: content.length > 0 ? [{ lines: content }] : [],
+		border: "borderMuted",
+		bg: outcomeBg(term.timedOut ? "warning" : "success"),
+	});
 }
 
 defineToolLook("ask", { paint: paintAsk, margin: true, animated: true });

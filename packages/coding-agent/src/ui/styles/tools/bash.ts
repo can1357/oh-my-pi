@@ -12,6 +12,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
+import { selectionRowsOf, wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -20,14 +21,15 @@ import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
 	bracketed,
 	capLines,
+	type FrameSection,
+	frameBlock,
 	frameInner,
-	frameRows,
 	PREVIEW_WINDOW_ROWS,
 	runningMs,
 	type StatusLine,
 	statusIcon,
 	statusLine,
-	tailRows,
+	tailBlock,
 } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
@@ -109,8 +111,8 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 
 	// Rows naming the call when the frame is cut (headAndTail): the titled edge, else the bare edge and the command.
 	const tags: (string | undefined)[] = [];
-	const named = (rows: string[]): Block => ({
-		rows,
+	const named = (block: Block): Block => ({
+		...block,
 		heading: header === undefined ? Math.max(1, tags.lastIndexOf("command") + 1) : 1,
 	});
 	const command = { lines: inputRows, tags: inputRows.map(() => "command") };
@@ -123,7 +125,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 				? undefined
 				: theme.fg("dim", `elapsed ${clockText(Math.floor(elapsed / 1000) * 1000)}`);
 		return named(
-			frameRows(
+			frameBlock(
 				theme,
 				width,
 				{ head: header, sections: [command], foot, border: "accent", bg: "toolPendingBg" },
@@ -142,10 +144,32 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
+	const inner = frameInner(width);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
-	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
+	let outputSection: FrameSection | undefined;
+	if (expanded) {
+		const shown = [...outputLines];
+		if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
+		if (!((term.sole || printed.trim().length > 0) && shown.length === 0)) {
+			outputSection = { label: theme.fg("toolTitle", "Output"), lines: shown };
+		}
+	} else {
+		const tail = tailBlock(theme, outputLines, limit, inner);
+		const rows = [...tail.rows];
+		const selection = [...selectionRowsOf(tail)];
+		if (term.warning) {
+			const wrappedWarning = wrapWithSelection(
+				theme.fg("warning", bracketed(theme, term.warning)),
+				Math.max(1, inner),
+			);
+			rows.push(...wrappedWarning.rows);
+			selection.push(...wrappedWarning.selection);
+		}
+		if (!((term.sole || printed.trim().length > 0) && rows.length === 0)) {
+			outputSection = { label: theme.fg("toolTitle", "Output"), block: { rows, selection } };
+		}
+	}
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (term.liveClock) {
 		const seconds = Math.floor(runningMs(props, cx) / 1000);
@@ -155,7 +179,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	const border =
 		outcome === "error" ? "error" : outcome === "warning" ? "warning" : outcome === "running" ? "accent" : "dim";
 	return named(
-		frameRows(
+		frameBlock(
 			theme,
 			width,
 			{
@@ -163,9 +187,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 				sections: [
 					command,
 					...(cards.length > 0 ? [{ lines: cards }] : []),
-					...((term.sole || printed.trim().length > 0) && shown.length === 0
-						? []
-						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
+					...(outputSection ? [outputSection] : []),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,

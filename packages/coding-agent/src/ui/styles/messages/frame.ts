@@ -13,8 +13,19 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
+import {
+	appendSelection,
+	BLANK_LINE_ROW,
+	clipSelection,
+	DECORATIVE_ROW,
+	offsetSelection,
+	selectableSpanRow,
+	type SelectionRow,
+	selectionRowsOf,
+	wrapWithSelection,
+} from "@oh-my-pi/pi-tui/term/selection";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fillRow, propsOf, termOf } from "./fill";
 
@@ -50,10 +61,14 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<FrameTerm>(node);
 	const contentWidth = Math.max(1, cx.width - 4);
 	const content: string[] = [""];
+	const innerSelection: SelectionRow[] = [DECORATIVE_ROW];
+	let nextTableId = 0;
 	if (props.head !== undefined) {
 		const glyph = term.glyph ?? (term.icon ? theme.symbols.icon(term.icon) : "");
 		const tag = glyph ? `${glyph} ${term.tag ?? ""}` : (term.tag ?? "");
-		content.push(...wrap(theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m`), contentWidth), "");
+		const wrappedTag = wrapWithSelection(theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m`), contentWidth);
+		content.push(...wrappedTag.rows, "");
+		innerSelection.push(...wrappedTag.selection, BLANK_LINE_ROW);
 	}
 	const body = node.children().find(child => child.kind === "md");
 	let text = body ? (propsOf<{ text: string }>(body).text ?? "") : "";
@@ -64,16 +79,30 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		folded = lines.length > fold;
 		if (folded) text = lines.slice(0, fold).join("\n");
 	}
-	const { rows } = renderMarkdownFrame(replaceTabs(text), contentWidth, {
+	const frame = renderMarkdownFrame(replaceTabs(text), contentWidth, {
 		theme,
 		textStyle: "customMessageText",
 		hyperlinks: cx.hyperlinks,
 	});
-	content.push(...rows);
-	if (folded) content.push("…");
+	const bodyOffset = content.length;
+	content.push(...frame.rows);
+	nextTableId = appendSelection(innerSelection, selectionRowsOf(frame), bodyOffset, 0, nextTableId);
+	void nextTableId;
+	if (folded) {
+		content.push("…");
+		innerSelection.push(selectableSpanRow(0, 1));
+	}
 	content.push("");
+	innerSelection.push(DECORATIVE_ROW);
+	const colOffset = visibleWidth(theme.symbols.box.vertical) + 1;
+	const selection: SelectionRow[] = [
+		DECORATIVE_ROW,
+		...offsetSelection(clipSelection(innerSelection, contentWidth), 1, colOffset),
+		DECORATIVE_ROW,
+	];
 	return {
 		rows: outlinedRows(theme, content, cx.width, term.border ?? "borderMuted", "customMessageBg"),
+		selection,
 	};
 }
 
@@ -83,12 +112,15 @@ function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
 		node.children().map(child => {
 			// A rows object owns its columns, as the old frame drew its component.
 			if (child.kind === "canvas") return cx.paint(child, cx.width);
-			const { rows } = cx.paint(child, inner);
-			return { rows: rows.map(row => (row === "" ? row : ` ${row}`)) };
+			const painted = cx.paint(child, inner);
+			return {
+				rows: painted.rows.map(row => (row === "" ? row : ` ${row}`)),
+				selection: offsetSelection(selectionRowsOf(painted), 0, 1),
+			};
 		}),
 		0,
 	);
-	return { rows: block.rows };
+	return { rows: block.rows, ...(block.selection ? { selection: block.selection } : {}) };
 }
 
 for (const role of ["omp.custom", "omp.custom.delegation", "omp.hook"]) {

@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, SgrState, tokens } from "./ansi";
+import { escapeLength, SgrState, sgrParams, stripEscapes, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -285,6 +285,184 @@ export function replaceTabs(text: string): string {
 export function wrap(text: string, width: number): string[] {
 	if (width <= 0) return [];
 	return wrapTextWithAnsi(text, width, TAB_WIDTH);
+}
+
+/** Strip trailing ASCII spaces (`0x20`), preserving Unicode whitespace such as U+3000 and U+00A0. */
+export function trimTrailingAsciiSpaces(text: string): string {
+	let end = text.length;
+	while (end > 0 && text.charCodeAt(end - 1) === 0x20) end--;
+	return end === text.length ? text : text.slice(0, end);
+}
+
+/** Visible text of `text`, stripping escapes while keeping OSC 66 payloads. */
+export function plainVisibleText(text: string): string {
+	if (!text.includes("\x1b")) return text;
+	if (!text.includes(OSC66)) return stripEscapes(text);
+	let out = "";
+	for (const token of tokens(text)) {
+		if (!token.escape) out += token.text;
+		else if (token.text.startsWith(OSC66)) {
+			out += token.text.slice(token.text.indexOf(";", 5) + 1, token.text.endsWith("\x07") ? -1 : -2);
+		}
+	}
+	return out;
+}
+
+/** How one wrapped visual row connects to the visual row below it. */
+export type WrapJoin = "none" | "space" | "newline";
+
+/** Wrapped rows paired with the logical join after each row (`breaks.length === rows.length`). */
+export interface WrappedLines {
+	readonly rows: string[];
+	readonly breaks: WrapJoin[];
+}
+
+function advanceWrappedBreak(
+	plainLine: string,
+	pos: number,
+	nextPlain: string,
+): { join: WrapJoin; nextPos: number } | undefined {
+	if (nextPlain.length === 0) {
+		let nextPos = pos;
+		while (nextPos < plainLine.length && plainLine[nextPos] === " ") nextPos++;
+		return { join: nextPos > pos ? "space" : "none", nextPos };
+	}
+	if (plainLine.startsWith(nextPlain, pos)) return { join: "none", nextPos: pos + nextPlain.length };
+	let nextPos = pos;
+	while (nextPos < plainLine.length && plainLine[nextPos] === " ") nextPos++;
+	if (nextPos > pos && plainLine.startsWith(nextPlain, nextPos)) {
+		return { join: "space", nextPos: nextPos + nextPlain.length };
+	}
+	const found = plainLine.indexOf(nextPlain, pos);
+	if (found >= pos) {
+		const skipped = plainLine.slice(pos, found);
+		return { join: found > pos && /\s/.test(skipped) ? "space" : "none", nextPos: found + nextPlain.length };
+	}
+	return undefined;
+}
+
+function leadingEscapeTokens(text: string, limit: number): string[] {
+	const out: string[] = [];
+	let i = 0;
+	while (out.length < limit && i < text.length && text.charCodeAt(i) === 0x1b && !text.startsWith(OSC66, i)) {
+		const len = escapeLength(text, i);
+		if (len === 0) break;
+		out.push(text.slice(i, i + len));
+		i += len;
+	}
+	return out;
+}
+
+function probeWrappedLineCount(logicalLine: string, prefix: string, width: number, expectedFirstRow: string): number {
+	const probe = wrap(`${prefix}${logicalLine}`, width);
+	if (probe[0] === expectedFirstRow) return probe.length;
+	const plainProbe = prefix.length > 0 ? wrap(logicalLine, width) : probe;
+	if (plainProbe[0] === expectedFirstRow) return plainProbe.length;
+	// Native `write_active_codes` emits at most one SGR sequence and one OSC 8 opener before the line.
+	const lead = leadingEscapeTokens(expectedFirstRow, 2);
+	let candidatePrefix = "";
+	for (const esc of lead) {
+		candidatePrefix += esc;
+		if (candidatePrefix === prefix) continue;
+		const exactProbe = wrap(`${candidatePrefix}${logicalLine}`, width);
+		if (exactProbe[0] === expectedFirstRow) return exactProbe.length;
+	}
+	return plainProbe.length;
+}
+
+function feedWrapState(sgr: SgrState, link: string | undefined, line: string): string | undefined {
+	if (!line.includes("\x1b")) return link;
+	let currentLink = link;
+	for (const token of tokens(line)) {
+		if (!token.escape) continue;
+		const params = sgrParams(token.text);
+		if (params !== undefined) {
+			sgr.apply(params);
+			continue;
+		}
+		if (token.text.startsWith("\x1b]8;")) {
+			const end = token.text.endsWith("\x07") ? token.text.length - 1 : token.text.length - 2;
+			const secondSemi = token.text.indexOf(";", 4);
+			if (secondSemi >= 0) {
+				const uri = token.text.slice(secondSemi + 1, end);
+				currentLink = uri.length > 0 ? token.text : undefined;
+			}
+		}
+	}
+	return currentLink;
+}
+
+function breaksForLogicalLine(logicalLine: string, lineRows: readonly string[]): WrapJoin[] {
+	if (lineRows.length === 0) return [];
+	if (lineRows.length === 1) return ["newline"];
+	const plainLine = trimTrailingAsciiSpaces(plainVisibleText(logicalLine));
+	if (plainLine.length === 0) {
+		const breaks: WrapJoin[] = ["newline"];
+		for (let i = 1; i < lineRows.length; i++) breaks.push("none");
+		return breaks;
+	}
+	const breaks: WrapJoin[] = Array.from({ length: lineRows.length }, () => "none");
+	let pos = 0;
+	let lastNonEmpty = -1;
+	for (let i = 0; i < lineRows.length; i++) {
+		const rowPlain = trimTrailingAsciiSpaces(plainVisibleText(lineRows[i]!));
+		if (rowPlain.length === 0) continue;
+		if (lastNonEmpty < 0) {
+			if (plainLine.startsWith(rowPlain, 0)) pos = rowPlain.length;
+			else {
+				const found = plainLine.indexOf(rowPlain);
+				if (found >= 0) pos = found + rowPlain.length;
+			}
+		} else {
+			const matched = advanceWrappedBreak(plainLine, pos, rowPlain);
+			if (matched) {
+				breaks[lastNonEmpty] = matched.join;
+				pos = matched.nextPos;
+			} else {
+				breaks[lastNonEmpty] = "none";
+			}
+		}
+		lastNonEmpty = i;
+	}
+	if (lastNonEmpty >= 0) breaks[lastNonEmpty] = "newline";
+	else breaks[0] = "newline";
+	return breaks;
+}
+
+/**
+ * Wrap styled text to `width` cells (producing the exact same rows as {@link wrap})
+ * and record whether each row ended in a hard cut (`"none"`), a consumed space soft
+ * wrap (`"space"`), or a real newline/end (`"newline"`).
+ */
+export function wrapWithBreaks(text: string, width: number): WrappedLines {
+	if (width <= 0) return { rows: [], breaks: [] };
+	const rows = wrap(text, width);
+	if (rows.length === 0) return { rows, breaks: [] };
+	if (!text.includes("\n")) {
+		return { rows, breaks: breaksForLogicalLine(text, rows) };
+	}
+
+	const logicalLines = text.split("\n");
+	const breaks: WrapJoin[] = [];
+	const sgr = new SgrState();
+	let activeLink: string | undefined;
+	let rowIdx = 0;
+	for (let lineIdx = 0; lineIdx < logicalLines.length && rowIdx < rows.length; lineIdx++) {
+		const logicalLine = logicalLines[lineIdx]!;
+		const remainingLogical = logicalLines.length - 1 - lineIdx;
+		const maxForLine = Math.max(1, rows.length - rowIdx - remainingLogical);
+		let count = 1;
+		if (visibleWidth(logicalLine) > width) {
+			const prefix = lineIdx > 0 ? `${sgr.open()}${activeLink ?? ""}` : "";
+			count = Math.min(maxForLine, Math.max(1, probeWrappedLineCount(logicalLine, prefix, width, rows[rowIdx]!)));
+		}
+		const lineRows = rows.slice(rowIdx, rowIdx + count);
+		breaks.push(...breaksForLogicalLine(logicalLine, lineRows));
+		rowIdx += lineRows.length;
+		activeLink = feedWrapState(sgr, activeLink, logicalLine);
+	}
+	while (breaks.length < rows.length) breaks.push("newline");
+	return { rows, breaks };
 }
 
 /**
