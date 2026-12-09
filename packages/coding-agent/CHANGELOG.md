@@ -54,6 +54,7 @@
 
 ### Fixed
 
+- Session start no longer fails with `EEXIST` when the default sessions root is unusable (a sandbox that denies the transcript store): the project-move lock now lives in the session-owners directory, so draft claims and `omp mv` still serialize and a `--session-dir` start reaches `ready`. A start that cannot open the old lock cannot see its holder, so an upgrade mixing builds needs older `omp mv` runs stopped ([#22364](https://github.com/can1357/oh-my-pi/pull/22364) by [@bentam-storellet](https://github.com/bentam-storellet))
 - Codex and Kiro accounts that join after model discovery ran (a new `/login`, or logins lent by an extension's `credentials` source) now share load with the other accounts and are used for `/ultrafast` when their plan offers it; before, requests kept returning to the accounts discovery had seen
 - `omp git` AI staging now brings along the imports and callers its picked changes need, and stages new files before hunks so a failure no longer leaves them out
 - Fixed an `ask` form freezing, Ctrl+C included, when a video file was dropped into a free-text answer; the path now lands as text

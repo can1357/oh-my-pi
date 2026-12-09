@@ -658,6 +658,33 @@ function sessionOwnersDir(): string {
 }
 
 /**
+ * The session-owners dir, validated before anything opens a lock in it.
+ * Windows (named mutex) locks never touch the filesystem; elsewhere it must be
+ * a directory this user owns that nobody else can enter, because the test-run
+ * dir sits in the shared OS temp dir, where another local user could pre-create
+ * it or plant a symlink. A probe of a directory nobody created yet (`createDir`
+ * false) is still returned, so it reaches the lock, which on Linux also sees a
+ * lease an older build holds as an abstract socket.
+ */
+function validatedSessionOwnersDir(createDir: boolean): string {
+	const dir = sessionOwnersDir();
+	if (process.platform === "win32") return dir;
+	if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	let st: fs.Stats;
+	try {
+		st = fs.lstatSync(dir);
+	} catch (err) {
+		if (!createDir && isEnoent(err)) return dir;
+		throw err;
+	}
+	const uid = process.getuid?.();
+	if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+		throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+	}
+	return dir;
+}
+
+/**
  * The lock path of a session's ownership lease, shared by every acquirer and
  * prober so they cannot disagree on the name. Keyed by the session id from the
  * journal's header, not by the file's path, so every process that reaches the
@@ -669,31 +696,9 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
 		? sessionId
 		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
-	const dir = sessionOwnersDir();
-	// Windows (named mutex) locks never touch the filesystem; elsewhere the lock
-	// is a sidecar in that directory. The sidecars are empty and never removed:
-	// unlinking a lock file can split one lease between a holder of the old inode
-	// and a creator of a new one.
-	if (process.platform !== "win32") {
-		if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-		// The test-run dir sits in the shared OS temp dir, where another local
-		// user could pre-create it or plant a symlink: refuse anything but a
-		// directory this user owns that nobody else can enter. A probe of a
-		// directory nobody created yet still goes to the lock, which on Linux
-		// also sees a lease an older build holds as an abstract socket.
-		let st: fs.Stats;
-		try {
-			st = fs.lstatSync(dir);
-		} catch (err) {
-			if (!createDir && isEnoent(err)) return path.join(dir, name);
-			throw err;
-		}
-		const uid = process.getuid?.();
-		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
-			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
-		}
-	}
-	return path.join(dir, name);
+	// The sidecars are empty and never removed: unlinking a lock file can split
+	// one lease between a holder of the old inode and a creator of a new one.
+	return path.join(validatedSessionOwnersDir(createDir), name);
 }
 
 /**
@@ -754,14 +759,33 @@ function projectMoveLockPaths(): { legacy: string; shared: string } {
 	};
 }
 
-function ensureSessionOwnersDir(): void {
-	if (process.platform !== "win32") fs.mkdirSync(sessionOwnersDir(), { recursive: true, mode: 0o700 });
+let warnedUnreachableLegacyLock = false;
+
+/**
+ * Nothing else can tell the user that an older `omp mv` running at the same
+ * time is no longer excluded, so say it once per process.
+ */
+function warnUnreachableLegacyLock(legacy: string): void {
+	if (warnedUnreachableLegacyLock) return;
+	warnedUnreachableLegacyLock = true;
+	logger.warn("Legacy project-move lock unreachable; stop omp 19.4.x movers while this upgrade runs", {
+		path: legacy,
+	});
 }
 
 /**
  * Take the legacy lock when the transcript store is reachable, then the shared
  * lock. Contention on either returns null. An unreadable or uncreatable legacy
  * path is skipped, because the shared lock still serializes this build.
+ *
+ * Skipping it is the one case where an older `omp mv` is not excluded: a process
+ * that cannot open the legacy sidecar cannot observe its holder, so a held lock
+ * and a free one look alike. New builds exclude each other on the shared
+ * sidecar, and while both builds can reach the transcript store the legacy
+ * sidecar excludes them across versions; only a start whose transcript store is
+ * denied can register a draft during an older move. An upgrade that mixes
+ * builds therefore needs the older movers stopped, which the warning below
+ * names.
  */
 function acquireProjectMoveLocks(retries: number, retryDelayMs: number): FileLockHandle | null {
 	const { legacy, shared } = projectMoveLockPaths();
@@ -781,6 +805,7 @@ function acquireProjectMoveLocks(retries: number, retryDelayMs: number): FileLoc
 		} catch {
 			// The transcript store is denied (or the legacy sidecar cannot be created):
 			// the shared lock below still serializes draft registration and moves.
+			warnUnreachableLegacyLock(legacy);
 			legacyContended = false;
 			break;
 		}
@@ -788,7 +813,9 @@ function acquireProjectMoveLocks(retries: number, retryDelayMs: number): FileLoc
 	}
 	if (legacyContended && !legacyLock) return null;
 	try {
-		ensureSessionOwnersDir();
+		// Validated, not just created: the shared sidecar opens under the same
+		// ownership and mode rules as a session lease (see sessionLeasePath).
+		validatedSessionOwnersDir(true);
 		const sharedLock =
 			retries > 1 ? acquireFileLockSync(shared, { retries, retryDelayMs }) : tryAcquireFileLock(shared);
 		if (!sharedLock) {
