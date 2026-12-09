@@ -55,14 +55,25 @@ function rarityWeights(vectors: readonly SkillWords[]): Map<string, number> {
 	return weights;
 }
 
-function weightedJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>, weights: Map<string, number>): number {
+/** Weighted Jaccard; 0 unless at least `minShared` words are shared. */
+function weightedJaccard(
+	a: ReadonlySet<string>,
+	b: ReadonlySet<string>,
+	weights: Map<string, number>,
+	minShared = 1,
+): number {
 	let shared = 0;
+	let sharedCount = 0;
 	let union = 0;
 	for (const word of a) {
 		const weight = weights.get(word) ?? 0;
 		union += weight;
-		if (b.has(word)) shared += weight;
+		if (b.has(word)) {
+			shared += weight;
+			sharedCount++;
+		}
 	}
+	if (sharedCount < minShared) return 0;
 	for (const word of b) if (!a.has(word)) union += weights.get(word) ?? 0;
 	return union === 0 ? 0 : shared / union;
 }
@@ -77,9 +88,12 @@ function skillWords(name: string, description: string): SkillWords {
 	return { name: words(nameText), all: words(`${nameText} ${description}`) };
 }
 
-/** Best of name-word and name+description-word weighted overlap, in [0, 1]. */
+/**
+ * Best of name-word and name+description-word weighted overlap, in [0, 1].
+ * Names are short, so one shared word (a project prefix in a small library) is not enough there.
+ */
 function score(a: SkillWords, b: SkillWords, weights: Map<string, number>): number {
-	return Math.max(weightedJaccard(a.name, b.name, weights), weightedJaccard(a.all, b.all, weights));
+	return Math.max(weightedJaccard(a.name, b.name, weights, 2), weightedJaccard(a.all, b.all, weights));
 }
 
 export interface SimilarSkill {

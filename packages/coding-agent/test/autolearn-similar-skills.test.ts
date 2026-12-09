@@ -30,7 +30,7 @@ describe("rankSimilarSkills", () => {
 
 	it("keeps words that are Object.prototype keys", () => {
 		const ctor = entry("ts-constructor-overloads", "Typed constructor overload signatures");
-		const similar = rankSimilarSkills("constructor-patterns", "Constructor injection patterns", [ctor], 0.2);
+		const similar = rankSimilarSkills("constructor-overloads-guide", "Constructor injection patterns", [ctor], 0.2);
 		expect(similar.map(skill => skill.name)).toEqual([ctor.name]);
 	});
 
@@ -45,6 +45,11 @@ describe("rankSimilarSkills", () => {
 		expect(rankSimilarSkills("crm-export-csv", "Export the orders table as CSV", crm, 0.2)).toEqual([]);
 		const similar = rankSimilarSkills("crm-import-leads", "Diagnose a failed lead import file", crm, 0.2);
 		expect(similar.map(skill => skill.name)).toEqual(["crm-lead-import"]);
+	});
+
+	it("does not hold a create that shares only one name word with the single existing skill", () => {
+		const deploy = entry("crm-deploy", "Deploy to staging");
+		expect(rankSimilarSkills("crm-export", "Export orders as CSV", [deploy], 0.2)).toEqual([]);
 	});
 
 	it("returns the best matches first, capped", () => {
