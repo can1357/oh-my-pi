@@ -28,7 +28,7 @@ import {
 	readImageHeaderDimensions,
 	resizeImage,
 } from "../../utils/image-resize";
-import { encodeRawPng } from "../../utils/png-encode";
+import { encodeRawPng, PNG_SIGNATURE } from "../../utils/png-encode";
 import { throwIfAborted } from "../tool-errors";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import type { PointerFrame, PointerSpace } from "./pointer-space";
@@ -637,8 +637,7 @@ function paethPredictor(a: number, b: number, c: number): number {
 
 /** Decode an unpaletted, non-interlaced 8-bit PNG into RGBA pixels. */
 export function decodePng(buffer: Uint8Array): DecodedPng {
-	const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-	if (signature.some((byte, index) => buffer[index] !== byte)) throw new ToolError("Expected a PNG image");
+	if (PNG_SIGNATURE.some((byte, index) => buffer[index] !== byte)) throw new ToolError("Expected a PNG image");
 	let width = 0;
 	let height = 0;
 	let bitDepth = 0;
@@ -665,7 +664,7 @@ export function decodePng(buffer: Uint8Array): DecodedPng {
 			colorType = buffer[dataStart + 9]!;
 			interlace = buffer[dataStart + 12]!;
 		} else if (type === "IDAT") {
-			idat.push(buffer.slice(dataStart, dataEnd));
+			idat.push(buffer.subarray(dataStart, dataEnd));
 		} else if (type === "IEND") {
 			break;
 		}
@@ -676,29 +675,38 @@ export function decodePng(buffer: Uint8Array): DecodedPng {
 		throw new ToolError("PNG comparison supports non-interlaced 8-bit grayscale, RGB, gray-alpha, and RGBA images");
 	}
 	const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
-	const compressed = Buffer.concat(idat.map(chunk => Buffer.from(chunk)));
+	const compressed = idat.length === 1 ? idat[0]! : Buffer.concat(idat);
 	const raw = inflateSync(compressed);
 	const stride = width * channels;
 	if (raw.length !== (stride + 1) * height) throw new ToolError("PNG scanline data has an unexpected size");
 	const unfiltered = new Uint8Array(stride * height);
 	for (let y = 0; y < height; y++) {
 		const filter = raw[y * (stride + 1)]!;
+		const start = y * (stride + 1) + 1;
+		const out = y * stride;
+		if (filter === 0 || (filter === 2 && y === 0)) {
+			unfiltered.set(raw.subarray(start, start + stride), out);
+			continue;
+		}
+		if (filter === 2) {
+			for (let x = 0; x < stride; x++) unfiltered[out + x] = raw[start + x]! + unfiltered[out - stride + x]!;
+			continue;
+		}
 		for (let x = 0; x < stride; x++) {
-			const encoded = raw[y * (stride + 1) + x + 1]!;
-			const outIndex = y * stride + x;
+			const encoded = raw[start + x]!;
+			const outIndex = out + x;
 			const left = x >= channels ? unfiltered[outIndex - channels]! : 0;
 			const up = y > 0 ? unfiltered[outIndex - stride]! : 0;
 			const upperLeft = y > 0 && x >= channels ? unfiltered[outIndex - stride - channels]! : 0;
 			let value: number;
-			if (filter === 0) value = encoded;
-			else if (filter === 1) value = encoded + left;
-			else if (filter === 2) value = encoded + up;
+			if (filter === 1) value = encoded + left;
 			else if (filter === 3) value = encoded + Math.floor((left + up) / 2);
 			else if (filter === 4) value = encoded + paethPredictor(left, up, upperLeft);
 			else throw new ToolError(`Unsupported PNG scanline filter ${filter}`);
 			unfiltered[outIndex] = value & 0xff;
 		}
 	}
+	if (channels === 4) return { width, height, pixels: unfiltered };
 	const pixels = new Uint8Array(width * height * 4);
 	for (let i = 0, out = 0; i < unfiltered.length; i += channels, out += 4) {
 		if (colorType === 0) {
@@ -711,13 +719,11 @@ export function decodePng(buffer: Uint8Array): DecodedPng {
 			pixels[out + 1] = unfiltered[i + 1]!;
 			pixels[out + 2] = unfiltered[i + 2]!;
 			pixels[out + 3] = 255;
-		} else if (colorType === 4) {
+		} else {
 			pixels[out] = unfiltered[i]!;
 			pixels[out + 1] = unfiltered[i]!;
 			pixels[out + 2] = unfiltered[i]!;
 			pixels[out + 3] = unfiltered[i + 1]!;
-		} else {
-			pixels.set(unfiltered.subarray(i, i + 4), out);
 		}
 	}
 	return { width, height, pixels };
