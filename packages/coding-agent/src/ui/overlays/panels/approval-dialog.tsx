@@ -124,7 +124,10 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const openedAt = now();
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
-	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	// Details that add nothing to the summary (an edit's `File:` row) are not expandable, so the
+	// expand key stays the transcript's and reveals the call's diff there (#11638).
+	const fullLines = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	const full = fullLines === undefined || fullLines.join("\n") === summary.slice(1).join("\n") ? undefined : fullLines;
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
 	const remember = signal(false);
