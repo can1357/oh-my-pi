@@ -123,6 +123,90 @@ describe("composer under a waiting ask", () => {
 		expect(settled).toBe(true);
 		expect(await result).toBeUndefined();
 	});
+
+	it("cancels a mounted ask on Esc while awaiting async work before stopping the async wait", async () => {
+		const ui = h.mode.getToolUIContext();
+		const form = ui?.formDialog?.(FORM);
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		vi.spyOn(h.mode.eventController, "isAwaitingAsyncWork").mockReturnValue(true);
+		const stopWait = vi.spyOn(h.mode.eventController, "stopAwaitingAsyncWork").mockImplementation(async () => {});
+		await h.term.settle();
+		// First Esc moves focus to composer; second Esc cancels the ask without stopping the async wait.
+		h.term.press("escape");
+		await h.term.settle();
+		h.term.press("escape");
+		await h.term.settle();
+		expect(await form).toBeUndefined();
+		expect(stopWait).not.toHaveBeenCalled();
+	});
+
+	it("tracks queued dialog count across HtmlFormDialog and SwipeDeckDialog and decrements when a queued entry aborts", async () => {
+		const ui = h.mode.getToolUIContext();
+		if (!ui?.formDialog) throw new Error("the interactive mode offers no form dialog");
+		const deckForm = `<form><booldeck yes="Fix" no="Ignore"><card name="c1"><p>Card one</p></card></booldeck></form>`;
+		const abort1 = new AbortController();
+		const abort2 = new AbortController();
+		const abort3 = new AbortController();
+		const p1 = ui.formDialog(FORM, { signal: abort1.signal, title: "Agent One" });
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("Agent One"))).toBe(true);
+		expect(h.term.screen().some(row => row.includes("queued"))).toBe(false);
+
+		const p2 = ui.formDialog(deckForm, { signal: abort2.signal, title: "Agent Two" });
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("+1 queued"))).toBe(true);
+
+		const p3 = ui.formDialog(FORM, { signal: abort3.signal });
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("+2 queued"))).toBe(true);
+
+		// Aborting a queued dialog before presentation decrements the count immediately.
+		abort3.abort();
+		expect(await p3).toBeUndefined();
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("+1 queued"))).toBe(true);
+
+		// Closing p1 presents the queued SwipeDeckDialog with its title and 0 queued.
+		abort1.abort();
+		expect(await p1).toBeUndefined();
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("Agent Two"))).toBe(true);
+		expect(h.term.screen().some(row => row.includes("queued"))).toBe(false);
+
+		abort2.abort();
+		expect(await p2).toBeUndefined();
+	});
+
+	it("cleans up and advances the queue when a dialog settles synchronously during mount", async () => {
+		const ui = h.mode.getToolUIContext();
+		if (!ui?.formDialog) throw new Error("the interactive mode offers no form dialog");
+
+		const immediate = ui.formDialog(FORM, { timeout: 0 });
+		expect(await immediate).toEqual({ data: { db: "sqlite" }, timedOut: true });
+		await h.term.settle();
+		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
+
+		const abort1 = new AbortController();
+		const abort3 = new AbortController();
+		const first = ui.formDialog(FORM, { signal: abort1.signal });
+		const second = ui.formDialog(FORM, { timeout: 0 });
+		const third = ui.formDialog(
+			`<form><label><input type="radio" name="db" value="postgres" checked> Postgres</label></form>`,
+			{ signal: abort3.signal },
+		);
+
+		await h.term.settle();
+		abort1.abort();
+		expect(await first).toBeUndefined();
+		expect(await second).toEqual({ data: { db: "sqlite" }, timedOut: true });
+
+		await h.term.settle();
+		expect(h.mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		expect(h.term.screen().some(row => row.includes("Postgres"))).toBe(true);
+
+		abort3.abort();
+		await third;
+	});
 });
 
 describe("settings over a waiting prompt in inline mode", () => {
