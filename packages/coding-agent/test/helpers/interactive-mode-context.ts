@@ -62,6 +62,7 @@ import type {
 	WorkingKind,
 } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
@@ -180,6 +181,7 @@ export function createSessionStub(
 		wakeSources: undefined,
 		waitForRunEnd: async () => {},
 		getAsyncJobSnapshot: () => null,
+		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),

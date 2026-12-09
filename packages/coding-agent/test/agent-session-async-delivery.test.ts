@@ -11,7 +11,10 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as autoBackground from "@oh-my-pi/pi-coding-agent/async/auto-background";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
+import { collectElapsedTails, tailCursors } from "@oh-my-pi/pi-coding-agent/async/wait-output";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { DaemonCompletionEvent } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -166,6 +169,7 @@ function makeJob(overrides: Partial<AsyncJob> = {}): AsyncJob {
 	const id = overrides.id ?? "SchemaProbe";
 	return {
 		id,
+		generation: 1,
 		type: "task",
 		status: "completed",
 		startTime: Date.now(),
@@ -273,7 +277,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			agentId: "FlakyRetryTest",
 			request: "fix the flaky retry test",
 		});
-		await manager.waitForOwnerJobs(MAIN_AGENT_ID, { excludeSuppressed: true });
+		await manager.waitForOwnerJobs(MAIN_AGENT_ID);
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 
 		// The tangent was the user's work: finishing it starts no turn and leaves nothing to wake the owner.
@@ -513,9 +517,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			agentId: "RawCaptureOwner",
 			sessionManager: store,
 			settings: Settings.isolated({
-				"async.enabled": true,
 				"bashInterceptor.enabled": false,
-				"bash.autoBackground.enabled": false,
 			}),
 		});
 		const bash = new BashTool(
@@ -527,8 +529,10 @@ describe("AgentSession owner-routed async delivery", () => {
 		);
 		// ~109 KB: well past the sink's inline budget, so its body elides the middle.
 		const expected = `${Array.from({ length: 20_000 }, (_, index) => index + 1).join("\n")}\n`;
+		// Promote at once without the 1s floor timeout, which would also be the run's whole deadline.
+		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
 		try {
-			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", async: true });
+			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 60 });
 			const jobId = started.details?.async?.jobId;
 			if (!jobId) throw new Error("Expected background job");
 			await settleOwnedJobs(manager);
@@ -544,6 +548,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			if (!linkedPath) throw new Error("Expected linked artifact on disk");
 			expect(await Bun.file(linkedPath).text()).toBe(expected);
 		} finally {
+			promote.mockRestore();
 			await session.dispose();
 			await store.close();
 		}
@@ -893,6 +898,42 @@ describe("async result batch messages", () => {
 			await manager.dispose();
 		},
 	);
+
+	it("a pushed shell-child exit keeps its status and only the lines unseen by its actual reader", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const gate = Promise.withResolvers<void>();
+		const journal = new LineJournal();
+		journal.push("already seen\n");
+		const jobId = manager.register(
+			"bash",
+			"build",
+			async () => {
+				await gate.promise;
+				throw new Error("exit 2");
+			},
+			{ ownerId: "Child", origin: "shellChild", outputs: runJobOutputs(journal, undefined) },
+		);
+		const job = manager.getJob(jobId)!;
+		const elapsed = await collectElapsedTails(tailCursors(manager), "Child", [job], Date.now());
+		elapsed.session.commit(elapsed.picks);
+		const uri = elapsed.picks[0]!.uri;
+		job.resultTail = {
+			streamId: 0,
+			uri,
+			from: 1,
+			lines: ["already seen", "final output"],
+			fragment: "last fragment",
+		};
+		gate.resolve();
+		await job.promise;
+		const entry = { jobId, job, result: job.errorText!, durationMs: 1, epoch: 0 };
+		const push = textOf(buildAsyncResultBatchMessage([entry], manager)!.content);
+		expect(push).toContain(`exit 2\nfinal output\nlast fragment\nOutput: ${uri}`);
+		expect(push).not.toContain("already seen");
+		const parent = buildAsyncResultBatchMessage([{ ...entry, job: { ...job, ownerId: "Parent" } }], manager)!;
+		expect(textOf(parent.content)).toContain("already seen\nfinal output");
+		await manager.dispose();
+	});
 
 	it("names a bash job by its whole command in completion headers, other jobs by label only in a batch", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });

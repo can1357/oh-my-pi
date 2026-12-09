@@ -1,6 +1,29 @@
 import { expect, it } from "bun:test";
-import { RawSseDebugBuffer, rawSseRecordLines } from "../../src/debug/raw-sse-buffer";
+import {
+	RawSseDebugBuffer,
+	type RawSseDebugRecord,
+	RawSseMirror,
+	rawSseRecordLines,
+} from "../../src/debug/raw-sse-buffer";
 import { liveAfterGc } from "../helpers/gc";
+
+/** An event record with `sequence` and a `data:` line of its own. */
+function eventRecord(sequence: number): RawSseDebugRecord {
+	return {
+		kind: "event",
+		sequence,
+		timestamp: sequence,
+		event: null,
+		raw: [`data: ${sequence}`],
+		truncated: false,
+		originalChars: 0,
+	};
+}
+
+/** Let the mirror's pending start/stop continuations run (no wall-clock wait). */
+async function settle(): Promise<void> {
+	for (let i = 0; i < 3; i++) await Promise.resolve();
+}
 
 // Regression: a buffer kept records it evicted past its 1,000-event bound until the evicted prefix was compacted.
 it("frees an evicted raw SSE record at once", async () => {
@@ -37,4 +60,65 @@ it("frees an evicted raw SSE record at once", async () => {
 			.filter(line => line.startsWith("data: "))
 			.map(line => Number(line.slice(6))),
 	).toEqual(Array.from({ length: 1_000 }, (_, idx) => TRACKED + 1 + idx));
+});
+
+// A mirror of a remote capture must show what the home shows: the same records, dropped markers and counters.
+it("round-trips a capture through since/apply, counters included", () => {
+	const home = new RawSseDebugBuffer();
+	home.recordEvent({ event: "message_start", data: "{}", raw: ["event: message_start", "data: {}"] });
+	home.recordResponse({ status: 200, headers: {}, requestId: "req_1" });
+	home.recordEvent({ event: null, data: "{}", raw: ['data: {"a":1}'] });
+
+	const mirror = new RawSseDebugBuffer();
+	mirror.apply(home.since(0));
+	expect(mirror.toRawText()).toBe(home.toRawText());
+	expect(mirror.snapshot()).toEqual(home.snapshot());
+
+	// Only records appended after the handed-out sequence travel next.
+	home.recordEvent({ event: "message_stop", data: "{}", raw: ["event: message_stop"] });
+	const delta = home.since(3);
+	expect(delta.records.map(record => record.sequence)).toEqual([4]);
+	mirror.apply(delta);
+	expect(mirror.toRawText()).toBe(home.toRawText());
+});
+
+// The viewer's source for a worker-homed session: it must watch the home only while something subscribes.
+it("watches a remote capture only while subscribed, applying what the home sends", async () => {
+	let watches = 0;
+	let stops = 0;
+	const mirror = new RawSseMirror(async sink => {
+		watches += 1;
+		sink({
+			records: [eventRecord(watches)],
+			droppedRecords: 0,
+			droppedChars: 0,
+			totalEvents: watches,
+			lastUpdatedAt: watches,
+		});
+		return () => {
+			stops += 1;
+		};
+	});
+	expect(mirror.snapshot().records).toEqual([]);
+
+	const first = mirror.subscribe(() => {});
+	await settle();
+	expect(watches).toBe(1);
+	expect(mirror.snapshot().records.map(record => record.sequence)).toEqual([1]);
+
+	// A second subscriber rides the running watch; only the first one starts it.
+	const second = mirror.subscribe(() => {});
+	await settle();
+	expect(watches).toBe(1);
+	first();
+	expect(stops).toBe(0);
+	second();
+	await settle();
+	expect(stops).toBe(1);
+
+	// Refocusing the viewer starts the watch again.
+	const third = mirror.subscribe(() => {});
+	await settle();
+	expect(watches).toBe(2);
+	third();
 });

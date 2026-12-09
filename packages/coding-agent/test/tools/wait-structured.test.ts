@@ -230,13 +230,20 @@ describe("running task progress in wait and jobs rows", () => {
 		);
 	});
 
-	test("rows of a bash job and a task job without progress are exactly the id, type and label", async () => {
+	test("a task row without progress is exactly the id, type and label; a bash row adds its liveness", async () => {
 		const bashId = await running("bash", "bun test");
 		const taskId = await running("task", "Quiet");
 		const rows = render([bashId, taskId])
 			.split("\n")
 			.filter(line => line.startsWith("- `"));
-		expect(rows).toEqual([`- \`${bashId}\` [bash] — bun test`, `- \`${taskId}\` [task] — Quiet`]);
+		expect(rows).toEqual([
+			expect.stringMatching(
+				new RegExp(
+					`^- \`${RegExp.escape(bashId)}\` \\[bash\\] — bun test — up \\S+; no deadline; no output since launch$`,
+				),
+			),
+			`- \`${taskId}\` [task] — Quiet`,
+		]);
 	});
 
 	test("a batch job whose job id collided shows its own agent's progress, not the batch's first record", async () => {

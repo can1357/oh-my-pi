@@ -38,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
-import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/shake-types";
+import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 
@@ -374,6 +374,65 @@ describe("AgentSession shake", () => {
 			expect(result.tokensFreed).toBeGreaterThan(0);
 			expect(session.getContextUsage()?.tokens).toBe(20_000);
 			expect(branchAssistants().at(-1)?.contextSnapshot?.historyRewriteTokensRemoved).toBeUndefined();
+		});
+
+		it("drops older turns' thinking into the artifact beside their elided blocks and keeps the tail's", async () => {
+			const reasoning = "older reasoning ".repeat(1_000);
+			const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+			sessionManager.appendMessage(userText("plan it", Date.now() - 3));
+			const older = assistant(
+				[
+					{ type: "thinking", thinking: reasoning },
+					{ type: "redactedThinking", data: "opaque-reasoning" },
+					{ type: "text", text: `Plan:\n${fence}` },
+				],
+				{ timestamp: Date.now() - 2 },
+			);
+			sessionManager.appendMessage(older);
+			appendRecentProtectedTail();
+			const latest = assistant(
+				[
+					{ type: "thinking", thinking: "current reasoning" },
+					{ type: "text", text: "latest answer" },
+				],
+				{ timestamp: Date.now() + 3 },
+			);
+			sessionManager.appendMessage(latest);
+
+			const result = await session.shake("elide");
+
+			expect(result).toMatchObject({ thinkingBlocksDropped: 2, blocksDropped: 1 });
+			expect(formatShakeSummary(result)).toContain("2 thinking blocks");
+			// The block region addresses its text by content index: it must land although the thinking before it is gone.
+			expect(older.content).toEqual([{ type: "text", text: expect.stringContaining("[shaken ~") }]);
+			expect(latest.content.map(block => block.type)).toEqual(["thinking", "text"]);
+			if (!result.artifactId) throw new Error("Expected shake artifact");
+			const artifact = await Bun.file((await sessionManager.getArtifactPath(result.artifactId))!).text();
+			expect(artifact).toContain(reasoning);
+			expect(artifact).toContain(fence);
+			const persisted = await withPersisted(persisted =>
+				branchAssistants(persisted).map(message => message.content.map(block => block.type)),
+			);
+			expect(persisted).toEqual([["text"], ["thinking", "text"]]);
+		});
+
+		it("keeps thinking the Responses request replays from native history", async () => {
+			session.agent.setModel(GLM47);
+			const replayed = nativeTurn(
+				GLM47,
+				"replayed reasoning ".repeat(1_000),
+				"answer",
+				[encryptedReasoning("rs_elide"), answerItem("answer")],
+				{ timestamp: Date.now() - 1 },
+			);
+			sessionManager.appendMessage(replayed);
+			appendRecentProtectedTail();
+			const contentBefore = structuredClone(replayed.content);
+			const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
+
+			expect(await session.shake("elide")).toMatchObject({ tokensFreed: 0 });
+			expect(replayed.content).toEqual(contentBefore);
+			expect(rewrite).not.toHaveBeenCalled();
 		});
 
 		it("returns zero counts for an empty branch", async () => {

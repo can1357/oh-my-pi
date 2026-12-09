@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Added
 
-- Added `isCompacting` and `isRetrying` to the collaboration `SessionState` API ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield))
+- The collaboration `SessionState` API now exposes `isCompacting` and `isRetrying` so clients can tell when a session is compacting or retrying ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 

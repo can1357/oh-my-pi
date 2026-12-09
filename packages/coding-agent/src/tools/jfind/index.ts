@@ -160,6 +160,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				includeHidden: false,
 				signal,
 				deadline,
+				deadlineAt: started + timeoutMs,
 				threshold: cfgFindHitThreshold.get(this.session.settings),
 				onProgress: message => {
 					// Keep the phase the deadline interrupted; the cascade still reads files after it.

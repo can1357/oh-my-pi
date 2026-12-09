@@ -177,7 +177,7 @@ The pause/resume events are the sole mechanism that suspends the budget; `%pip` 
 
 ### Auto-backgrounding
 
-`eval.autoBackground.enabled` (default `false`) allows a cell to become a managed eval job after `eval.autoBackground.thresholdMs` (default 60,000 ms), or earlier when a steering message arrives. A cell that finishes within the foreground wait returns normally. At job-manager capacity, execution stays foreground. Backgrounding does not extend or disable the cell watchdog.
+By default, a cell still running after 60 seconds returns a job ID and continues running. A shorter timeout or an incoming steering message can end the foreground wait sooner. At the job limit, the cell stays in the foreground. Use `wait` before relying on the cell’s result; backgrounding does not extend its timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless you pass `--wait-async`.
 
 ### Kernel execution cancellation
 

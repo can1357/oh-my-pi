@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed scrolling in long plan reviews and other host prompts so the response buttons remain reachable ([#22029](https://github.com/can1357/oh-my-pi/pull/22029) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

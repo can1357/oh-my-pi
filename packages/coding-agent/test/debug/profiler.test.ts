@@ -12,3 +12,18 @@ it("starts and stops a CPU profile under Bun", async () => {
 	expect((JSON.parse(profile.data) as { nodes: unknown[] }).nodes.length).toBeGreaterThan(0);
 	expect(profile.markdown.length).toBeGreaterThan(0);
 });
+
+// Regression: JSC names RegExp frames by their source, and the secrets redaction pattern embeds secret values.
+it("keeps RegExp sources out of the captured profile", async () => {
+	const secret = "sk_live_0123456789abcdef";
+	const pattern = new RegExp(`${secret}|ghp_[A-Za-z0-9]+`, "g");
+	const haystack = "x".repeat(20_000);
+	const session = await startCpuProfile();
+	const end = performance.now() + 200;
+	while (performance.now() < end) haystack.replace(pattern, "*");
+	const profile = await session.stop();
+
+	expect(profile.data).toContain("(regexp)");
+	expect(profile.data).not.toContain(secret);
+	expect(profile.markdown).not.toContain(secret);
+});

@@ -149,9 +149,10 @@ Side-channel artifacts outside the model tool result:
 - `performance`: `startCpuProfile()`, wait for Enter/Escape, stop profiling, read a 30-second work profile with `getWorkProfile(30)`, then bundle via `createReportBundle()`
 - `work`: read `getWorkProfile(30)`, write a temp SVG, open it externally
 - `dump`: create a report bundle immediately
+- `request`: every live agent's latest provider request (main, subagents at any depth, advisors) with its phase, timing, retries and response headers, refreshed each second; a worker-homed subagent's request is mirrored to main whether or not it is focused
 - `memory`: force GC, collect numeric process and heap statistics with `collectMemoryStats()`, then bundle
 - `logs`: build a `DebugLogSource` and mount `DebugLogViewerComponent`
-- `raw-sse`: resolve a `RawSseDebugBuffer` from the session and mount `RawSseViewerComponent`
+- `raw-sse`: mount `RawSseViewerComponent` on the viewed session's capture (a focused worker-homed subagent's capture is mirrored while the viewer is open)
 - `remote-debugger`: reuse or start a loopback JavaScriptCore `RemoteInspectorServer` socket and display its host/port; the Bun API is process-wide and has no stop operation
 - `system`: call `collectSystemInfo()` and render `formatSystemInfo()` into the chat pane
 - `terminal`: `collectTerminalState()` + `formatTerminalState()` rendered into the chat pane
@@ -269,13 +270,14 @@ GDB example for an OpenOCD remote target:
 
 - Filesystem
    - Resolves program/file/cwd paths against the session cwd.
-   - Report creation writes `.tar.gz` bundles and reads the current session JSONL, its recursive artifact subtree (including nested subagent transcripts/artifacts), and same-day logs. Unrelated sibling sessions are not included; their log records are left out of `session-logs.txt` but still appear in the per-file tails of `logs.txt`.
+   - Report creation writes `.tar.gz` bundles and reads the viewed session's JSONL, its recursive artifact subtree (including nested subagent transcripts/artifacts), and same-day logs. Unrelated sibling sessions are not included; their log records are left out of `session-logs.txt` but still appear in the per-file tails of `logs.txt`.
+   - Every bundle (`/debug` reports and `omp debug report`/`memory`) adds `agents.md`, one section per registered agent of the process (status, model, activity, session file, latest provider request), and `raw-sse/<agent>.txt` with each agent's raw SSE capture. Each live transcript is flushed first; a session that does not answer within 5 seconds (a hung worker) is listed as unreadable instead of holding up the report.
    - Memory reports include only numeric process/heap counters, not heap snapshots or runtime-derived type names. Session data, artifacts, logs, settings, raw SSE diagnostics, and environment values may still contain private data; review the archive before sharing. Environment redaction matches variable names, not arbitrary secrets in values.
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
    - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
-   - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
+   - Each session owns its `rawSseDebugBuffer`; main reads a worker-homed session's capture through its mirror.
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
    - The UI-only `remote-debugger` route opens a process-wide JavaScriptCore inspector on a randomly reserved `127.0.0.1` TCP port. It probes the socket for readiness and has no stop operation.

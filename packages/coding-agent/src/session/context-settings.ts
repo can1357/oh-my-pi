@@ -3,7 +3,11 @@ import {
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
 import { combine, register, type SettingValueOf } from "../config/registry";
-import { COMPACTION_METHOD_CHOICES, DEFAULT_COMPACTION_METHOD_ORDER } from "./compaction-methods";
+import {
+	COMPACTION_METHOD_CHOICES,
+	DEFAULT_COMPACTION_METHOD_ORDER,
+	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
+} from "./compaction/registry";
 import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -339,7 +343,23 @@ export const cfgCompactionIdleEnabled = register({
 		tab: "context",
 		group: "Compaction",
 		label: "Idle Compaction",
-		description: "Compact context while idle when token count exceeds threshold",
+		description:
+			"Compact context when idle exceeds threshold (warm-prefix methods run on the idle timer; prefix-free methods run on cold resumption)",
+	},
+});
+
+export const cfgCompactionIdleMethodOrder = register({
+	id: "compaction.idleMethodOrder",
+	type: "array",
+	default: [...DEFAULT_IDLE_COMPACTION_METHOD_ORDER],
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Idle Compaction Method Order",
+		description:
+			"Preferred fallback order for idle compaction; prefix-free methods (spotlight, shake, smolscan, snapcompact) defer to cold resumption while warm-prefix methods (remote, handoff, soft) run on the idle timer",
+		options: COMPACTION_METHOD_CHOICES,
+		ordered: true,
 	},
 });
 
@@ -412,6 +432,25 @@ export const cfgCompactionDropUseless = register({
 	},
 });
 
+export const cfgCompactionSpotlightTargetTokens = register({
+	id: "compaction.spotlightTargetTokens",
+	type: "number",
+	default: 64000,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Spotlight Target Tokens",
+		description: "Target token budget for Spotlight contextual compaction and progressive trimming",
+		options: [
+			{ value: "32000", label: "32K tokens" },
+			{ value: "48000", label: "48K tokens" },
+			{ value: "64000", label: "64K tokens" },
+			{ value: "96000", label: "96K tokens" },
+			{ value: "128000", label: "128K tokens" },
+		],
+	},
+});
+
 /** Every `compaction.*` setting as one memoized snapshot (the configured compaction policy). */
 export const cfgCompaction = combine({
 	enabled: cfgCompactionEnabled,
@@ -431,10 +470,12 @@ export const cfgCompaction = combine({
 	remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,
 	v2RetainedMessageBudget: cfgCompactionV2RetainedMessageBudget,
 	idleEnabled: cfgCompactionIdleEnabled,
+	idleMethodOrder: cfgCompactionIdleMethodOrder,
 	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,
 	dropUseless: cfgCompactionDropUseless,
+	spotlightTargetTokens: cfgCompactionSpotlightTargetTokens,
 });
 
 /**

@@ -332,6 +332,8 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const providers = new Set(["refresh-fixture"]);
 		const before = registry.getAvailableForProviders(providers)[0];
 		expect(before.name).toBe("Before");
+		expect(registry.find("refresh-fixture", "FIXTURE")).toBe(before);
+		expect(registry.find("refresh-fixture", "fixture")).toBe(before);
 		await writeConfig("After", 16384);
 		await registry.reapplyModelPolicies();
 		const after = registry.getAvailableForProviders(providers)[0];

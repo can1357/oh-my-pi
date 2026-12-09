@@ -10,9 +10,8 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	fs, io,
+	fs,
 	path::{Component, Path, PathBuf},
-	time::Duration,
 };
 
 use gix::{
@@ -27,7 +26,7 @@ use super::{
 	GitRepo,
 	filter::WorktreeFilter,
 	mutate::update_reference,
-	open::{load_index_at, load_index_or_head, status_with_index},
+	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
 };
 use crate::{
 	error::{Error, Result},
@@ -2001,22 +2000,6 @@ fn write_index_map(repo: &gix::Repository, map: &BTreeMap<String, FileEntry>) ->
 	write_index_map_at(repo, map, None, lock_index(repo, None)?)
 }
 
-/// How long an index write waits for another git process (a prompt's or an
-/// editor's `git status`) to release `index.lock` before it fails.
-const INDEX_LOCK_WAIT: Duration = Duration::from_secs(2);
-
-/// Takes the lock of the index at `index_path` (the repository's without
-/// one), waiting up to [`INDEX_LOCK_WAIT`] for its holder.
-fn lock_index(repo: &gix::Repository, index_path: Option<&Path>) -> Result<gix::lock::File> {
-	gix::lock::File::acquire_to_update_resource(
-		index_path.map_or_else(|| repo.index_path(), Path::to_owned),
-		gix::lock::acquire::Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
-		None,
-		0,
-	)
-	.map_err(|err| Error::backend("git lock index", err))
-}
-
 /// Writes `map` as the index at `index_path` through `lock`, which the
 /// caller took before reading the entries the map came from.
 fn write_index_map_at(
@@ -2080,12 +2063,7 @@ fn prepare_index_map(
 		index_path.map_or_else(|| repo.index_path(), Path::to_owned),
 	);
 	index.remove_tree();
-	let mut out = io::BufWriter::with_capacity(64 * 1024, lock);
-	index
-		.write_to(&mut out, gix::index::write::Options::default())
-		.map_err(|err| Error::backend("git write index", err))?;
-	out.into_inner()
-		.map_err(|err| Error::backend("git write index", err.into_error()))
+	write_index_to_lock(&index, lock, gix::index::write::Options::default(), "git write index")
 }
 
 fn write_tree_map(
@@ -2397,7 +2375,7 @@ fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
 }
 #[cfg(test)]
 mod tests {
-	use std::process::Command;
+	use std::{process::Command, time::Duration};
 
 	use tempfile::TempDir;
 

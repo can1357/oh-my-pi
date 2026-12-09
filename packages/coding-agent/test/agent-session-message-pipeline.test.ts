@@ -370,7 +370,6 @@ describe("AgentSession message pipeline", () => {
 	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {
 		const scripted = scriptedApi(call => (call === 1 ? toolUse(tool, args) : "done"));
 		const settings = isolated({
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"tools.commands": false,
 			"web_search.enabled": true,

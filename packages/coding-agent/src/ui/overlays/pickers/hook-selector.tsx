@@ -29,6 +29,8 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { unstyledText } from "@oh-my-pi/pi-tui/text/styled-spans";
+import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import type { HookSelectorSlider } from "../../../modes/view-model/overlays/hook-selector";
 import { fuzzyFilter } from "../../../utils/fuzzy";
@@ -109,8 +111,23 @@ function hint(keys: readonly string[][], label: string): JSXNode {
 export function HookSelector(props: HookSelectorProps): JSXNode {
 	const options = props.options.map(normalize);
 	const initialTitle = read(props.title);
-	const heading = initialTitle.split(/\r?\n/, 1)[0] ?? "";
-	const details = initialTitle.split(/\r?\n/).slice(1);
+	const [heading = "", ...details] = unstyledText(initialTitle).split(/\r?\n/);
+	const detailPage = signal(0);
+	let lastPage = 0;
+	let detailWidth = 0;
+	let detailRows: string[] = [];
+	// Cache the wrapped body at the actual paint width. Paging or moving the
+	// selection in a long plan only repaints the visible rows.
+	const detailWindow = (width: number, budget: number) => {
+		if (detailWidth !== width) {
+			detailWidth = width;
+			detailRows = details.flatMap(line => (line ? wrap(line, width) : [""]));
+		}
+		const size = Math.max(1, detailRows.length > budget ? budget - 1 : budget);
+		lastPage = Math.max(0, Math.ceil(detailRows.length / size) - 1);
+		const page = Math.min(detailPage(), lastPage);
+		return { rows: detailRows.slice(page * size, (page + 1) * size), page, lastPage };
+	};
 	const plainTitle = plainInlineMarkdown(heading);
 	const disabled = new Set(
 		(props.disabledIndices ?? []).filter(index => Number.isInteger(index) && index >= 0 && index < options.length),
@@ -144,7 +161,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	const heading$ = signal(heading);
 	effect(() => {
 		const title = read(props.title);
-		if (title !== initialTitle) heading$.set(title.replace(/\s+/g, " "));
+		if (title !== initialTitle) heading$.set(unstyledText(title).replace(/\s+/g, " "));
 	});
 
 	// The countdown: restarted by every key and pick; runs out into a pick.
@@ -226,7 +243,14 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				return true;
 			}
 		}
-		switch (selectKeyId(key)) {
+		const nav = selectKeyId(key);
+		switch (nav) {
+			case "pageUp":
+			case "pageDown":
+				detailPage.set(
+					Math.max(0, Math.min(lastPage, Math.min(detailPage(), lastPage) + (nav === "pageUp" ? -1 : 1))),
+				);
+				return true;
 			case "up":
 				cursor.set(menuMove(visible().length, cursor(), -1, isDisabled));
 				return true;
@@ -278,6 +302,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			look: "omp.hook",
 			title: heading$(),
 			details,
+			detailWindow: details.length ? detailWindow : undefined,
 			slider: slider ? { caption: slider.caption, segments: slider.segments, index: sliderIndex() } : undefined,
 			outline: props.outline ?? false,
 			options: lookOptions,
@@ -308,7 +333,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				<picker
 					key={PICKER_KEY}
 					title={plainTitle}
-					subtitle={details.length > 0 ? stripEscapes(details.join("\n")) : undefined}
+					subtitle={details.length > 0 ? details.join("\n") : undefined}
 					noun="options"
 					size="md"
 					layout="rows"
@@ -352,9 +377,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 					<elapsed age={-(props.timeout ?? 0)} format="short" />
 				</row>
 			)}
-			{details.length > 0 && (
-				<text key="detail" spans={[{ t: stripEscapes(details.join("\n")), s: "accent" }]} wrap="word" />
-			)}
+			{details.length > 0 && <text key="detail" spans={[{ t: details.join("\n"), s: "accent" }]} wrap="word" />}
 			{slider?.caption && <text key="slider-caption" spans={[{ t: stripEscapes(slider.caption), s: "dim" }]} />}
 			{slider && (
 				<tabs
