@@ -8,7 +8,8 @@
  * OSC 66 text-sizing span is its declared width times its scale, and Hangul
  * Compatibility Jamo follow the runtime profile (`setJamoWidth`). Slicing,
  * truncation and wrapping run on the native width engine; `visibleWidth`
- * measures in JS and stays in exact parity with it.
+ * counts printable ASCII between escapes in JS and defers everything else
+ * to the native engine, so the two always agree.
  */
 import {
 	Ellipsis,
@@ -20,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { closeOpenHyperlink, escapeLength, forEachEscape, hyperlinkOpen, SgrState, tokens } from "./ansi";
+import { closeOpenHyperlink, escapeLength, hyperlinkOpen, SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -36,20 +37,12 @@ const RESET = "\x1b[0m";
  */
 export type JamoWidth = "platform" | "unicode" | 1 | 2;
 
-const JAMO = /[\u3131-\u318e]/;
-const JAMO_FILLER = 0x3164;
-
 let jamoProfile: JamoWidth = "platform";
 let widthConfig = 0;
-/** Cells of a visible jamo and of the filler under the current profile (read from the native engine). */
-let jamoCells = 0;
-let fillerCells = 0;
 
 function syncJamo(): void {
 	// Wire encoding: 0 = platform default, 1 = narrow, 2 = wide, 3 = unicode.
 	setHangulCompatJamoWidthOverride(jamoProfile === "unicode" ? 3 : jamoProfile === "platform" ? 0 : jamoProfile);
-	jamoCells = nativeVisibleWidth("\u3141", TAB_WIDTH);
-	fillerCells = nativeVisibleWidth("\u3164", TAB_WIDTH);
 }
 syncJamo();
 
@@ -100,55 +93,26 @@ export function visibleWidth(text: string): number {
 	if (PRINTABLE_ASCII.test(text)) return text.length;
 	// Most styled rows are printable ASCII between complete escape sequences (prose, code): one
 	// cell per character. Anything else (wide or combining text, tabs, controls, OSC 66 spans,
-	// incomplete escapes) is measured in full.
+	// incomplete escapes) is measured in full by the native engine, so measuring agrees with
+	// slicing and truncation (`Bun.stringWidth` sums the code points of Indic conjuncts and
+	// other clusters the native engine draws narrower).
 	let width = 0;
 	let start = 0;
 	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
 		const length = text.startsWith(OSC66, i) ? 0 : escapeLength(text, i);
-		if (length === 0) return measureWidth(text);
+		if (length === 0) return nativeVisibleWidth(text, TAB_WIDTH);
 		if (i > start) {
 			const run = text.slice(start, i);
-			if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+			if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
 			width += run.length;
 		}
 		i += length;
 		start = i;
 	}
-	if (start === 0) return measureWidth(text);
+	if (start === 0) return nativeVisibleWidth(text, TAB_WIDTH);
 	const run = text.slice(start);
-	if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+	if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
 	return width + run.length;
-}
-
-function measureWidth(text: string): number {
-	let measured = text;
-	let sized = 0;
-	if (text.includes("\x1b")) {
-		// `Bun.stringWidth` misreads string escapes (APC/DCS payloads count as
-		// text, OSC 66 payloads vanish): drop every complete escape and add
-		// OSC 66 spans back by their metadata.
-		measured = "";
-		let start = 0;
-		forEachEscape(text, (at, length) => {
-			if (at > start) measured += text.slice(start, at);
-			if (text.startsWith(OSC66, at)) sized += sizedWidth(text.slice(at, at + length));
-			start = at + length;
-		});
-		if (start < text.length) measured += text.slice(start);
-	}
-	let width = Bun.stringWidth(measured, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }) + sized;
-	if (measured.includes("\t")) {
-		for (let i = measured.indexOf("\t"); i !== -1; i = measured.indexOf("\t", i + 1)) width += TAB_WIDTH;
-	}
-	if (JAMO.test(measured)) {
-		// `Bun.stringWidth` draws every compatibility jamo (the filler included) wide.
-		for (let i = 0; i < measured.length; i++) {
-			const code = measured.charCodeAt(i);
-			if (code < 0x3131 || code > 0x318e) continue;
-			width += (code === JAMO_FILLER ? fillerCells : jamoCells) - 2;
-		}
-	}
-	return width;
 }
 
 /** One grapheme, or one escape sequence, of styled text. */
@@ -241,37 +205,30 @@ export function truncate(text: string, width: number, ellipsis = "…", pad = fa
 	if (!pad && text.length * 3 <= cells && !text.includes(OSC66)) return text;
 	const kind = nativeEllipsis(ellipsis);
 	if (kind !== undefined) {
-		const fitted = keepBackground(text, truncateToWidth(text, cells, kind, pad, TAB_WIDTH), ellipsis);
-		if (!hyperlinkOpen(fitted)) return fitted;
-		// The cut landed inside a hyperlink: cut again without padding so the link closes before it.
-		return cutToCells(
-			text,
-			keepBackground(text, truncateToWidth(text, cells, kind, false, TAB_WIDTH), ellipsis),
-			cells,
-			pad,
-		);
+		return keepBackground(text, truncateWithHyperlink(text, cells, kind, pad), ellipsis);
 	}
 	// A custom ellipsis: cut without one, then append it.
 	const textWidth = visibleWidth(text);
 	if (textWidth <= cells) return pad ? `${text}${spaces(cells - textWidth)}` : text;
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth > cells) return pad ? spaces(cells) : "";
-	const head = truncateToWidth(text, cells - ellipsisWidth, Ellipsis.Omit, false, TAB_WIDTH);
-	return cutToCells(text, `${head}${ellipsis}`, cells, pad);
+	const head = truncateWithHyperlink(text, cells - ellipsisWidth, Ellipsis.Omit, false);
+	const cut = `${closeOpenHyperlink(head)}${ellipsis}`;
+	return pad ? `${cut}${spaces(cells - visibleWidth(cut))}` : cut;
 }
 
-/**
- * A cut row finished: a hyperlink the cut left open is closed before the padding, so the ellipsis and the
- * cells after it do not open the link, and the row keeps its background over the padding.
- */
-function cutToCells(original: string, cut: string, cells: number, pad: boolean): string {
-	const closed = cut.startsWith(original) ? cut : closeOpenHyperlink(cut);
-	if (!pad) return closed;
-	const need = cells - visibleWidth(closed);
-	if (need <= 0) return closed;
-	const restore = closed.endsWith("\x1b[49m") ? "\x1b[49m" : "";
-	const body = restore ? closed.slice(0, -restore.length) : closed;
-	return `${body}${spaces(need)}${restore}`;
+/** Native truncation with any cut hyperlink closed before the synthetic ellipsis and fill. */
+export function truncateWithHyperlink(text: string, cells: number, kind: Ellipsis, pad: boolean): string {
+	const cut = truncateToWidth(text, cells, kind, pad, TAB_WIDTH);
+	if (cut.startsWith(text) || !hyperlinkOpen(cut)) return cut;
+	// Native fill follows the ellipsis. The unpadded cut gives its exact boundary,
+	// even when the retained label itself ends in spaces.
+	const unpadded = pad ? truncateToWidth(text, cells, kind, false, TAB_WIDTH) : cut;
+	const marker = kind === Ellipsis.Ascii ? "..." : kind === Ellipsis.Omit ? "" : "…";
+	let boundary = unpadded.length - marker.length;
+	// Keep the native reset adjacent to the marker for background restoration.
+	if (unpadded.slice(0, boundary).endsWith(RESET)) boundary -= RESET.length;
+	return closeOpenHyperlink(cut.slice(0, boundary)) + cut.slice(boundary);
 }
 
 /** `text` cut to at most `width` cells keeping its end, led by `ellipsis` when cut. */
@@ -295,7 +252,7 @@ export function truncateMiddle(text: string, width: number, ellipsis = "…"): s
 	const tailWidth = Math.ceil((cells - ellipsisWidth) / 2);
 	const headWidth = cells - ellipsisWidth - tailWidth;
 	const head = sliceColumns(text, 0, headWidth);
-	return closeOpenHyperlink(`${head}${ellipsis}${sliceCells(text, textWidth - tailWidth, tailWidth).text}`);
+	return `${closeOpenHyperlink(head)}${ellipsis}${closeOpenHyperlink(sliceCells(text, textWidth - tailWidth, tailWidth).text)}`;
 }
 
 // ─── Padding and alignment ──────────────────────────────────────────────────

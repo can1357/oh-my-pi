@@ -165,25 +165,25 @@ _[阅读 LSP 配置文档](docs/lsp-config.md)_
 
 C 程序段错误：智能体挂上 lldb，单步到出错的指针，读取栈帧。Go 服务卡死：挂上 dlv，逐个查看 goroutine。Python 进程卡住：debugpy、暂停、检查、求值。而大多数智能体还在到处加 print 调试。
 
-![omp TUI：针对 /tmp/omp-native/demo 原生二进制的实时 lldb-dap 会话。Adapter=lldb-dap，Status=stopped，Frame=xorshift32，指令指针 0x10000055C，位置 demo.c:6:10。调试作用域和变量卡片显示局部变量（x = 57351），智能体验证了计算：x 从 7 变为 57351（= 7 ^ (7<<13)）。](https://omp.sh/clips/dap-poster.webp)
+![omp TUI：针对 /tmp/omp-native/demo 原生二进制的实时 lldb-dap 会话。Adapter=lldb-dap，Status=stopped，Frame=xorshift32，指令指针 0x10000055C，位置 demo.c:6:10。调试作用域和变量卡片显示局部变量（x = 57351），智能体验证了计算：x 从 7 变为 57351（= 7 ^ (7<<13)）。](https://cdn.stencil.so/omp/clips/dap-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/dap.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/dap.mp4)_
 
 ### 04 · 时间回溯式流规则
 
 规则平时处于休眠状态，直到模型开始跑偏。一旦正则匹配，就在 token 输出到一半时中止流，把规则作为系统提醒注入，并从同一位置重试。你获得了纠偏能力，却不用每一轮都为规则付出上下文开销。注入内容在上下文压缩后依然保留，修正会持续生效。
 
-![omp TUI：智能体读取 src.rs，正要写下 Box::leak 时请求被中止（红色 `Error: Request was aborted`），琥珀色的 `⚠ Injecting rule: box-leak` 卡片注入规则内容 `Don't reach for Box::leak in production code paths`，随后智能体纠偏，提出改用 `Arc<str>` 并请用户确认。](https://omp.sh/clips/ttsr-poster.webp)
+![omp TUI：智能体读取 src.rs，正要写下 Box::leak 时请求被中止（红色 `Error: Request was aborted`），琥珀色的 `⚠ Injecting rule: box-leak` 卡片注入规则内容 `Don't reach for Box::leak in production code paths`，随后智能体纠偏，提出改用 `Arc<str>` 并请用户确认。](https://cdn.stencil.so/omp/clips/ttsr-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/ttsr.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/ttsr.mp4)_
 
 ### 05 · 一等公民的子智能体
 
 把任务拆给多个 worker，拿回带类型的结果。task 会把任务分发到相互隔离的 worktree，每个 worker 拥有自己的工具集，最终产出一个经过 schema 校验的对象，供父智能体直接读取。无需解析大段文字，并行的子智能体之间不会产生合并冲突，也不会留下没人管的修改。
 
-![omp TUI：`task` 派生出两个子智能体 `ComponentsExports` 和 `RoutesExports`，约束块要求两者之间通过 IRC 私信协作，每个子智能体的状态卡片显示成本与耗时，最后的 Findings 部分列出两边的导出，并如实附上一条关于单向握手的“IRC coordination note”。](https://omp.sh/clips/irc-poster.webp)
+![omp TUI：`task` 派生出两个子智能体 `ComponentsExports` 和 `RoutesExports`，约束块要求两者之间通过 IRC 私信协作，每个子智能体的状态卡片显示成本与耗时，最后的 Findings 部分列出两边的导出，并如实附上一条关于单向握手的“IRC coordination note”。](https://cdn.stencil.so/omp/clips/irc-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/irc.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/irc.mp4)_
 
 在运行过程中随时查看各个子智能体：`Alt+A` 打开 [Agent Hub](docs/agent-hub.md)，列表中会显示每个子智能体的当前活动与用量。打开其中一个即可查看实时对话记录、发送引导消息、重新唤醒已挂起的 worker，或在不中止父会话的情况下结束卡住的那个。
 
@@ -191,25 +191,25 @@ _[观看录屏 ↗](https://omp.sh/clips/irc.mp4)_
 
 给 “advisor” 角色配一个审阅模型，它会读取主智能体的每一轮操作，并在行内插入注释——一句提醒、一个顾虑，或一个硬性阻断。它拥有独立的上下文和模型，因此能发现执行者匆忙略过的问题。主智能体看到注释后会纠偏，或者告诉你为什么不这么做。
 
-![omp TUI：/advisor status 显示 advisor 运行在 openai-codex/gpt-5.5 上；主智能体把 catch 范围缩小到 ENOENT 而不是吞掉所有错误后，一张琥珀色的 “Advisor 1 note (concern)” 卡片提醒该修复已不符合用户字面上的验收标准。](https://omp.sh/clips/advisor-poster.webp)
+![omp TUI：/advisor status 显示 advisor 运行在 openai-codex/gpt-5.5 上；主智能体把 catch 范围缩小到 ENOENT 而不是吞掉所有错误后，一张琥珀色的 “Advisor 1 note (concern)” 卡片提醒该修复已不符合用户字面上的验收标准。](https://cdn.stencil.so/omp/clips/advisor-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/advisor.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/advisor.mp4)_
 
 ### 07 · 把链接发给别人，他们就进来了。
 
 /collab 会把你的实时会话放到中继服务器上，并返回一个链接和二维码。队友可以在另一个终端用 omp join 加入，或者直接在浏览器中打开。以读写方式共享即可结对使用同一个智能体；/collab view 则生成只读链接，任何人都能观看但无法操控。数据帧在客户端加密，中继服务器永远拿不到你的密钥。
 
-![omp TUI：/collab view 打印 “Collab session started!”，附带 omp join 命令、my.omp.sh 浏览器链接、提示 “Anyone with this link can watch the session but cannot prompt the agent”，以及一个可扫描的大二维码。](https://omp.sh/clips/collab-poster.webp)
+![omp TUI：/collab view 打印 “Collab session started!”，附带 omp join 命令、my.omp.sh 浏览器链接、提示 “Anyone with this link can watch the session but cannot prompt the agent”，以及一个可扫描的大二维码。](https://cdn.stencil.so/omp/clips/collab-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/collab.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/collab.mp4)_
 
 ### 08 · 读一篇 arXiv 上的 PDF？有何不可。
 
 web_search 串联了二十五个按优先级排列的搜索提供商，并把找到的 URL 直接交给 read。arXiv PDF、GitHub 页面、Stack Overflow 帖子都会以结构化 Markdown 返回，锚点完整保留——与处理本地文件使用同一套工具。引用、跟进、摘录，永远不会丢失出处。
 
-![omp TUI：web_search 针对推理时计算扩展返回 10 个按排名排列的 Perplexity 来源，智能体挑选了一篇 arXiv 论文，调用 read https://arxiv.org/pdf/2604.10739v1，并用真实数据总结论文的核心结论。](https://omp.sh/clips/web-poster.webp)
+![omp TUI：web_search 针对推理时计算扩展返回 10 个按排名排列的 Perplexity 来源，智能体挑选了一篇 arXiv 论文，调用 read https://arxiv.org/pdf/2604.10739v1，并用真实数据总结论文的核心结论。](https://cdn.stencil.so/omp/clips/web-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/web.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/web.mp4)_
 
 ### 09 · 毫不妥协的原生实现，Windows 上也一样。
 
@@ -253,17 +253,17 @@ omp 通过 git_overview、git_file_diff 和 git_hunk 读取工作区，然后把
 
 每个合并冲突都对应一个 URL。智能体向 `conflict://N` 写入 `@theirs`、`@ours` 或 `@base`，冲突就干净利落地解决了。批量处理用 `conflict://*`。
 
-![omp TUI：✓ Read src/session.ts（⚠ 1 个冲突），然后 ✓ Write conflict://1 · 1 行，内容为 @theirs，最后确认 “Resolved.”](https://omp.sh/clips/conflict-poster.webp)
+![omp TUI：✓ Read src/session.ts（⚠ 1 个冲突），然后 ✓ Write conflict://1 · 1 行，内容为 @theirs，最后确认 “Resolved.”](https://cdn.stencil.so/omp/clips/conflict-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/conflict.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/conflict.mp4)_
 
 ### 19 · 先预览，再接受。
 
 `ast_edit` 会返回一张带替换数量的 _（proposed）_ 卡片，修改处于暂存状态。智能体运行 `resolve "<reason>"`；TUI 将其变为 **Accept** 卡片，随后才真正写入磁盘——原子操作，要么全部成功，要么全部不做。
 
-![omp TUI：✓ AST Edit: console.log($X)（proposed）3 处替换 · 1 个文件，然后 ✓ Accept: 1 个文件中 3 处替换（AST Edit），接着是 “Applied 3 replacements in src/auth.ts.”](https://omp.sh/clips/codemod-poster.webp)
+![omp TUI：✓ AST Edit: console.log($X)（proposed）3 处替换 · 1 个文件，然后 ✓ Accept: 1 个文件中 3 处替换（AST Edit），接着是 “Applied 3 replacements in src/auth.ts.”](https://cdn.stencil.so/omp/clips/codemod-poster.webp)
 
-_[观看录屏 ↗](https://omp.sh/clips/codemod.mp4)_
+_[观看录屏 ↗](https://cdn.stencil.so/omp/clips/codemod.mp4)_
 
 ### 20 · 驱动 _真正的浏览器_。_甚至是你的 Slack？_
 
@@ -357,7 +357,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 
 直连 API 和网关。可按角色混用不同提供商。
 
-Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless
+Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
 
 ### 编程套餐
 
@@ -565,6 +565,7 @@ $ omp --mode rpc --no-session
 `omp acp`
 
 基于 JSON-RPC 的 [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol)。当编辑器声明了相应能力时，工具 I/O 会经由编辑器路由，写入操作需通过 `session/request_permission` 授权。
+收到 SIGTERM 或 SIGHUP 时，`omp acp` 会把正在进行的回合标记为已中断；之后可用 `omp --restore` 恢复。
 
 | omp 工具     | ACP 路由                            |
 | ------------ | ----------------------------------- |

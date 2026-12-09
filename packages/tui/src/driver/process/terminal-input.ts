@@ -22,11 +22,12 @@ import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
 import type {
 	CursorShape,
-	KeyboardScreenModes,
 	MouseTracking,
+	ScreenSwitch,
 	TerminalIdentity,
 	TerminalInput,
 	TerminalPort,
+	TerminalStdinListenerMap,
 } from "../io";
 import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
 import {
@@ -184,6 +185,7 @@ let nextNotifyProbe = 1;
 const CURSOR_SHAPES: Readonly<Record<CursorShape, number>> = { default: 0, block: 2, underline: 4, bar: 6 };
 const MOUSE_MODES: Readonly<Record<Exclude<MouseTracking, "off">, number>> = { click: 1000, drag: 1002, any: 1003 };
 const ALTERNATE_SCROLL_ON = "\x1b[?1007h";
+const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
@@ -309,11 +311,15 @@ export class ProcessTerminalInput implements TerminalInput {
 	#cancelHerdrSettle: (() => void) | null = null;
 	// Emoji presentation.
 	/**
-	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reset and we set it (cleared on stop).
+	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reported reset, so we own it.
+	 * It is set only while the writer has the alternate screen up and cleared on leaving it: some terminals (Kaku)
+	 * apply it to the normal screen too, where it would turn the wheel into history navigation instead of scrollback.
 	 * iTerm2 resets it on every `OSC 133;A` prompt mark, so it is re-asserted on each alternate-screen entry and
-	 * whenever mouse reporting turns off.
+	 * whenever mouse reporting turns off there.
 	 */
 	#alternateScroll = false;
+	/** The writer has the alternate screen up (see {@link switchScreen}). */
+	#alternate = false;
 	/** DEC 2027 (grapheme clustering) was reset and we set it (cleared on stop). */
 	#graphemeClustering = false;
 	/** WezTerm's Unicode version was pushed and set to 14 (popped on stop). */
@@ -324,6 +330,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#startup = false;
 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
 	#emojiProbe: { row: number; col: number }[] | null = null;
+	#lastIdempotentRestore = "";
+	#lastPopRestore = "";
 
 	constructor(port: TerminalPort, options: ProcessInputOptions = {}) {
 		this.#port = port;
@@ -415,6 +423,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
+		this.#lastIdempotentRestore = "";
+		this.#lastPopRestore = "";
 		this.#enterRawMode();
 		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
@@ -529,11 +539,26 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#syncCprPending();
 
-		this.#port.write(this.#restoreSequence());
+		const idempotentRestore = this.#idempotentRestoreSequence();
+		const popRestore = this.#popRestoreSequence();
+		this.#lastIdempotentRestore = idempotentRestore;
+		this.#lastPopRestore = popRestore;
+		this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
 		this.#rearmPaste = false;
+	}
+
+	restoreSequence(options?: { readonly idempotentOnly?: boolean }): string {
+		const idempotent = this.#started ? this.#idempotentRestoreSequence() : this.#lastIdempotentRestore;
+		if (options?.idempotentOnly) return idempotent;
+		const pop = this.#started ? this.#popRestoreSequence() : this.#lastPopRestore;
+		return `${idempotent}${pop}`;
+	}
+
+	stdinListeners(): TerminalStdinListenerMap {
+		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
 	stop(): void {
@@ -586,6 +611,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#helloSent = false;
 		this.#graphemeClustering = false;
 		this.#alternateScroll = false;
+		this.#alternate = false;
 		this.#unicodeVersionPushed = false;
 		this.#graphemeStatus = null;
 		this.#identity = { ...this.#identity, richNotifications: false };
@@ -614,7 +640,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (tracking === this.#mouse) return;
 		let out = this.#mouse === "off" ? "" : `\x1b[?${MOUSE_MODES[this.#mouse]}l`;
 		if (tracking !== "off") out += `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
-		else out += this.#alternateScroll ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
+		else out += this.#alternateScroll && this.#alternate ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
 		this.#mouse = tracking;
 		this.#port.write(out);
 	}
@@ -675,23 +701,19 @@ export class ProcessTerminalInput implements TerminalInput {
 		return wrapPassthrough(sequence, this.#multiplexer);
 	}
 
-	keyboardScreenModes(): KeyboardScreenModes {
-		const scroll = this.#alternateScroll ? ALTERNATE_SCROLL_ON : "";
+	switchScreen(alternate: boolean): ScreenSwitch {
+		this.#alternate = alternate;
+		const scroll = this.#alternateScroll ? (alternate ? ALTERNATE_SCROLL_ON : ALTERNATE_SCROLL_OFF) : "";
 		if (this.#kittyFlags !== null) {
 			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
-			return {
-				enterAlt: `\x1b[>${this.#kittyFlags}u${scroll}`,
-				leaveAltBefore: "\x1b[<u",
-				leaveAltAfter: `\x1b[=${this.#kittyFlags};1u`,
-			};
+			return alternate
+				? { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` }
+				: { before: `\x1b[<u${scroll}`, after: `\x1b[=${this.#kittyFlags};1u` };
 		}
 		// modifyOtherKeys is one global flag: re-assert on entry, never reset on exit.
-		return {
-			enterAlt: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}`,
-			leaveAltBefore: "",
-			leaveAltAfter: "",
-		};
+		if (alternate) return { before: "", after: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}` };
+		return { before: scroll, after: "" };
 	}
 
 	// ── Lifecycle internals ───────────────────────────────────────────────
@@ -718,11 +740,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 	}
 
-	#restoreSequence(): string {
+	#idempotentRestoreSequence(): string {
 		let out = this.#progress ? PROGRESS_CLEAR : "";
 		if (this.#reportFocus) out += "\x1b[?1004l";
 		if (this.#mouse !== "off") out += `\x1b[?${MOUSE_MODES[this.#mouse]}l\x1b[?1006l`;
-		if (this.#kittyFlags !== null) out += "\x1b[<u";
 		if (this.#modifyOtherKeys) out += "\x1b[>4;0m";
 		if (this.#win32Input) out += "\x1b[?9001l";
 		if (this.#inBandResize) out += "\x1b[?2048l";
@@ -734,9 +755,15 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#cursorShape !== undefined && this.#cursorShape !== "default") out += "\x1b[0 q";
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
 		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
-		if (this.#titlePushed) out += "\x1b[23;0t";
-		if (this.#alternateScroll) out += "\x1b[?1007l";
+		if (this.#alternateScroll) out += ALTERNATE_SCROLL_OFF;
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
+		return out;
+	}
+
+	#popRestoreSequence(): string {
+		let out = "";
+		if (this.#kittyFlags !== null) out += "\x1b[<u";
+		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
 	}
@@ -1237,10 +1264,10 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case 1007:
 				// Pages on the alternate screen without mouse reporting scroll by the wheel's arrow keys.
-				// Reset but settable (iTerm2's default): turn it on for the session.
+				// Reset but settable (iTerm2's default): ours to set, on the alternate screen only.
 				if (status === 2 && !this.#alternateScroll) {
 					this.#alternateScroll = true;
-					this.#port.write(ALTERNATE_SCROLL_ON);
+					if (this.#alternate) this.#port.write(ALTERNATE_SCROLL_ON);
 				}
 				return;
 			case 1010:

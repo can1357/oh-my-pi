@@ -20,7 +20,7 @@ use omp_vfs::{FileType, Metadata, child_path, is_virtual_path, normalize_lexical
 use thiserror::Error;
 use uucore::{display::Quotable, parser::shortcut_value_parser::ShortcutValueParser};
 
-use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes};
+use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes, strip_errno};
 
 macro_rules! show_error {
 	($host:expr, $($args:tt)+) => {{
@@ -87,7 +87,7 @@ use uucore::{display::Quotable, safe_traversal::{DirFd, SymlinkBehavior}};
 use super::{
 	Host,
 	InteractiveMode, Options, handle_error_with_force, is_dir_empty, is_missing_under_force, prompt_descend,
-	remove_dir_with_special_cases, remove_file, show_permission_denied_error, show_removal_error,
+	remove_dir_with_special_cases, remove_file, show_removal_error,
 	verbose_removed_directory, verbose_removed_file,
 };
 
@@ -273,11 +273,7 @@ pub fn safe_remove_file(host: &mut Host,
 		},
 		Err(e) if is_missing_under_force(&e, options) => Some(false),
 		Err(e) => {
-			if e.kind() == std::io::ErrorKind::PermissionDenied {
-				show_error!(host, "cannot remove {}: Permission denied", path.quote());
-			} else {
-				let _ = show_removal_error(host, e, path);
-			}
+			let _ = show_removal_error(host, e, path);
 			Some(true)
 		},
 	}
@@ -312,6 +308,7 @@ fn handle_permission_denied(host: &mut Host,
 	dir_fd: &DirFd,
 	entry_name: &OsStr,
 	entry_path: &Path,
+	open_error: std::io::Error,
 	options: &Options,
 ) -> bool {
 	// When we can't open a subdirectory due to permission denied,
@@ -325,8 +322,7 @@ fn handle_permission_denied(host: &mut Host,
 		// to remove its contents. Report the original permission denied error.
 		// This matches GNU rm behavior — the real problem is we lack
 		// permission to traverse the directory.
-		show_permission_denied_error(host, entry_path);
-		return true;
+		return show_removal_error(host, open_error, entry_path);
 	}
 	// Successfully removed empty directory
 	verbose_removed_directory(host, entry_path, options);
@@ -401,8 +397,8 @@ pub fn safe_remove_dir_recursive(host: &mut Host,
 					},
 					Err(gone) if is_missing_under_force(&gone, options) => return false,
 					// If we can't read the directory AND can't remove it,
-					// show permission denied error for GNU compatibility
-					Err(_) => return show_permission_denied_error(host, path),
+					// report why it could not be opened, as GNU rm does
+					Err(_) => return show_removal_error(host, e, path),
 				}
 			}
 			return show_removal_error(host, e, path);
@@ -541,7 +537,7 @@ pub fn safe_remove_dir_recursive_impl(host: &mut Host, path: &Path, mut cur_fd: 
 		Ok(entries) => entries.into_iter(),
 		Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
 			if !options.force {
-				show_permission_denied_error(host, path);
+				let _ = show_removal_error(host, e, path);
 			}
 			return !options.force;
 		},
@@ -651,7 +647,7 @@ pub fn safe_remove_dir_recursive_impl(host: &mut Host, path: &Path, mut cur_fd: 
 				Ok(fd) => fd,
 				Err(e) => {
 					if e.kind() == std::io::ErrorKind::PermissionDenied {
-						error |= handle_permission_denied(host, &cur_fd, &entry_name, path_of(&path_buf), options);
+						error |= handle_permission_denied(host, &cur_fd, &entry_name, path_of(&path_buf), e, options);
 					} else {
 						error |= handle_error_with_force(host, e, path_of(&path_buf), options);
 					}
@@ -663,7 +659,7 @@ pub fn safe_remove_dir_recursive_impl(host: &mut Host, path: &Path, mut cur_fd: 
 				Ok(child_entries) => (child_entries.into_iter(), false),
 				Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
 					if !options.force {
-						show_permission_denied_error(host, path_of(&path_buf));
+						let _ = show_removal_error(host, e, path_of(&path_buf));
 					}
 					(Vec::new().into_iter(), !options.force)
 				},
@@ -711,8 +707,8 @@ enum RmError {
 	MissingOperand,
 	#[error("cannot remove {}: No such file or directory", _0.quote())]
 	CannotRemoveNoSuchFile(OsString),
-	#[error("cannot remove {}: Permission denied", _0.quote())]
-	CannotRemovePermissionDenied(OsString),
+	#[error("cannot remove {}: {}", _0.quote(), _1)]
+	CannotRemovePermissionDenied(OsString, String),
 	#[error("cannot remove {}: Is a directory", _0.quote())]
 	CannotRemoveIsDirectory(OsString),
 	#[error("it is dangerous to operate recursively on '/'")]
@@ -752,7 +748,7 @@ fn verbose_removed_directory(host: &mut Host, path: &Path, options: &Options) {
 /// Helper function to show error with context and return error status
 fn show_removal_error(host: &mut Host, error: io::Error, path: &Path) -> bool {
 	if error.kind() == io::ErrorKind::PermissionDenied {
-		show_error!(host, "cannot remove {}: Permission denied", path.quote());
+		show_error!(host, "cannot remove {}: {}", path.quote(), denial_text(&error));
 	} else {
 		show_error!(host, "cannot remove {}: {error}", path.quote());
 	}
@@ -763,6 +759,18 @@ fn show_removal_error(host: &mut Host, error: io::Error, path: &Path) -> bool {
 fn show_permission_denied_error(host: &mut Host, path: &Path) -> bool {
 	show_error!(host, "cannot remove {}: Permission denied", path.quote());
 	true
+}
+
+/// How `rm` words a refusal: `Permission denied` for `EACCES` or an error
+/// with no errno, and the OS's text for any other errno, as `EPERM`'s
+/// `Operation not permitted` (Rust's `ErrorKind` is `PermissionDenied` for
+/// both).
+fn denial_text(error: &io::Error) -> String {
+	if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) {
+		"Permission denied".to_owned()
+	} else {
+		strip_errno(error)
+	}
 }
 
 /// Whether `e` says the entry is already gone, which `-f` ignores as GNU rm
@@ -781,8 +789,7 @@ fn handle_error_with_force(host: &mut Host, e: io::Error, path: &Path, options: 
 	// Permission denied errors should be shown even in force mode
 	// This matches GNU rm behavior
 	if e.kind() == io::ErrorKind::PermissionDenied {
-		show_permission_denied_error(host, path);
-		return true;
+		return show_removal_error(host, e, path);
 	}
 
 	if !options.force {
@@ -791,33 +798,60 @@ fn handle_error_with_force(host: &mut Host, e: io::Error, path: &Path, options: 
 	!options.force
 }
 
-/// Removes the empty directory `fs_path`.
+/// What [`remove_entry`] removes.
+#[derive(Clone, Copy)]
+enum Entry {
+	File,
+	EmptyDir,
+}
+
+impl Entry {
+	fn remove(self, host: &mut Host, fs_path: &Path) -> io::Result<()> {
+		match self {
+			Self::File => host.fs().remove_file(fs_path),
+			Self::EmptyDir => host.fs().remove_dir(fs_path),
+		}
+	}
+
+	/// Whether `metadata` (not following links) is this kind of entry, so a
+	/// symlink or junction, which `set_permissions` would follow, never is.
+	#[cfg(windows)]
+	fn is(self, metadata: &Metadata) -> bool {
+		match self {
+			Self::File => metadata.is_file(),
+			Self::EmptyDir => metadata.is_dir(),
+		}
+	}
+}
+
+/// Removes the file or empty directory `fs_path`.
 ///
-/// On Windows a directory carrying the read-only attribute refuses removal,
-/// although on Unix only the parent's permissions decide; the attribute is
+/// On Windows an entry carrying the read-only attribute can refuse removal,
+/// although on Unix only the parent's permissions decide: always for a
+/// directory, and for a file where the standard library's delete that ignores
+/// the attribute fails too (seen inside an `AppContainer`). The attribute is
 /// cleared for one more attempt and put back if that fails too.
-fn remove_empty_dir(host: &mut Host, fs_path: &Path) -> io::Result<()> {
-	let result = host.fs().remove_dir(fs_path);
+fn remove_entry(host: &mut Host, fs_path: &Path, entry: Entry) -> io::Result<()> {
+	let result = entry.remove(host, fs_path);
 	#[cfg(windows)]
 	if result
 		.as_ref()
 		.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 	{
-		// A step that finds the directory gone reports that, which `-f`
-		// ignores, rather than the stale `PermissionDenied`.
+		// A step that finds the entry gone reports that, which `-f` ignores,
+		// rather than the stale `PermissionDenied`.
 		let gone = |e: io::Error| (e.kind() == io::ErrorKind::NotFound).then_some(e);
 		let metadata = match host.fs().symlink_metadata(fs_path) {
 			Ok(metadata) => metadata,
 			Err(e) => return Err(gone(e).unwrap_or_else(|| result.unwrap_err())),
 		};
-		// Not a symlink or junction: set_permissions would follow it.
-		if metadata.is_dir() && metadata.permissions().readonly() {
+		if entry.is(&metadata) && metadata.permissions().readonly() {
 			let mut writable = metadata.permissions();
 			writable.set_readonly(false);
 			if let Err(e) = host.fs().set_permissions(fs_path, writable) {
 				return Err(gone(e).unwrap_or_else(|| result.unwrap_err()));
 			}
-			let retry = host.fs().remove_dir(fs_path);
+			let retry = entry.remove(host, fs_path);
 			if retry.is_err() {
 				// Best effort: the retry's error is the one to report.
 				let _ = host.fs().set_permissions(fs_path, metadata.permissions());
@@ -831,7 +865,7 @@ fn remove_empty_dir(host: &mut Host, fs_path: &Path) -> io::Result<()> {
 /// Helper function to remove directory handling special cases
 fn remove_dir_with_special_cases(host: &mut Host, path: &Path, options: &Options, error_occurred: bool) -> bool {
 	let path_fs = host.resolve(path);
-	match remove_empty_dir(host, &path_fs) {
+	match remove_entry(host, &path_fs, Entry::EmptyDir) {
 		Err(e) if is_missing_under_force(&e, options) => false,
 		Err(_) if !error_occurred && !is_readable(host, path) => {
 			// For compatibility with GNU test case
@@ -864,7 +898,7 @@ fn remove_dir_with_special_cases(host: &mut Host, path: &Path, options: &Options
 /// Helper function to remove a directory and handle results
 fn remove_dir_with_feedback(host: &mut Host, path: &Path, options: &Options) -> bool {
 	let path_fs = host.resolve(path);
-	match remove_empty_dir(host, &path_fs) {
+	match remove_entry(host, &path_fs, Entry::EmptyDir) {
 		Ok(_) => {
 			verbose_removed_directory(host, path, options);
 			false
@@ -1401,7 +1435,7 @@ fn remove_dir_recursive_with_provider(
 					return false;
 				},
 				Err(gone) if is_missing_under_force(&gone, options) => return false,
-				Err(_) => return show_permission_denied_error(host, path),
+				Err(_) => return show_removal_error(host, e, path),
 			}
 		},
 		Err(e) if is_missing_under_force(&e, options) => return false,
@@ -1564,7 +1598,8 @@ fn remove_file(host: &mut Host, path: &Path, options: &Options) -> bool {
 
 		// Provider removal for non-native paths, non-Unix, Redox, or when safe
 		// traversal is unavailable
-		match host.fs().remove_file(&host.resolve(path)) {
+		let fs_path = host.resolve(path);
+		match remove_entry(host, &fs_path, Entry::File) {
 			Ok(_) => {
 				verbose_removed_file(host, path, options);
 			},
@@ -1574,7 +1609,7 @@ fn remove_file(host: &mut Host, path: &Path, options: &Options) -> bool {
 					// GNU compatibility (rm/fail-eacces.sh)
 					show_error!(host, 
 						"{}",
-						RmError::CannotRemovePermissionDenied(path.as_os_str().to_os_string())
+						RmError::CannotRemovePermissionDenied(path.as_os_str().to_os_string(), denial_text(&e))
 					);
 				} else {
 					return show_removal_error(host, e, path);
@@ -1828,6 +1863,33 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert!(!host_file.exists());
 		assert!(process_file.path().exists());
+	}
+
+	/// `EPERM` prints the OS's text, `Operation not permitted`, as GNU's `rm`
+	/// does, not `EACCES`'s `Permission denied`, though Rust's `ErrorKind`
+	/// for both is `PermissionDenied`. In a sticky directory, unlinking a
+	/// file that neither the caller nor the directory's owner owns needs
+	/// `CAP_FOWNER`, and `unlinkat` refuses it with `EPERM`. As root, the test
+	/// takes `nobody`'s file system user ID on its own thread around the run
+	/// with [`AsNobody`](crate::host::AsNobody), which also clears
+	/// `CAP_FOWNER` from that thread's effective set and gives both back when
+	/// dropped; `rm` unlinks with `unlinkat` on this thread. It returns early
+	/// where the thread cannot take another file system user ID: in a process
+	/// that is not root, or where `setfsuid` does not take.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn eperm_from_unlinkat_is_operation_not_permitted() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let cwd = tempdir().unwrap();
+		std::fs::set_permissions(cwd.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+		std::fs::write(cwd.path().join("f"), b"x").unwrap();
+		let Some(nobody) = crate::host::AsNobody::new() else { return };
+		let (code, capture) = run_util::<Rm>(&["-f", "f"], "", cwd.path());
+		drop(nobody);
+		let err = capture.err();
+		assert_eq!((code, err.as_str()), (1, "rm: cannot remove 'f': Operation not permitted\n"));
+		assert!(cwd.path().join("f").exists());
 	}
 
 	#[cfg(windows)]

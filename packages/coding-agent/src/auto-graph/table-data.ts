@@ -47,8 +47,8 @@ export interface NumberCell {
 	readonly upper?: number;
 	/**
 	 * `a/b`: `b`. {@link analyzeTable} reads a score (`12/12`, `154/160`, a mean
-	 * like `0.6/4`) as the percent of `b` reached, unless its column also holds a
-	 * plain fraction; a pair (`85 / 147` under `Edit / read calls`) keeps `a`.
+	 * like `0.6/4`) as the percent of `b` reached. Plain fractions and pairs of
+	 * quantities (`4/16` under `vCPU/RAM`) are not scores.
 	 */
 	readonly denominator?: number;
 	/**
@@ -59,14 +59,15 @@ export interface NumberCell {
 	/**
 	 * A slash list of measurements in one unit (`79 / 124 µs`, `1,864 ms /
 	 * 2,678 ms`, `**675ms** / 680ms`): every listed value, the first included,
-	 * in base units, 2–4 of them. `value` is the first.
+	 * in base units, 2–4 of them. For repeated readings of one quantity,
+	 * `value` is the first and {@link figure} keeps the whole list.
 	 */
 	readonly values?: readonly number[];
 }
 
-/** A cell that is not a quantity. */
+/** A cell that is not a single quantity; a `bundle` lists different measurements and is not a category name. */
 export interface OtherCell {
-	readonly kind: "missing" | "date" | "time" | "version" | "id" | "text";
+	readonly kind: "missing" | "date" | "time" | "version" | "id" | "text" | "bundle";
 	readonly text: string;
 	readonly emphasis: boolean;
 }
@@ -166,7 +167,7 @@ const WHOLE = new RegExp(String.raw`^(?:${INTEGER})$`);
 const WRITTEN = new RegExp(String.raw`(${INTEGER})(?:\.(\d+))?`);
 
 const CELL = new RegExp(
-	String.raw`^(?<approx>~|≈|<=|>=|<|>|≤|≥)?\s*(?<sign>[+\-−±])?\s*(?<cur>[$€£¥])?\s*(?<num>${NUMBER})(?<plus>\+(?=\s*[\p{L}%]))?\s*(?<unit>%|[\p{L}×]+(?:\/\p{L}+)?|\/s)?(?<rest>.*)$`,
+	String.raw`^(?<approx>~|≈|<=|>=|<|>|≤|≥)?\s*(?<sign>[+\-−±])?\s*(?<cur>[$€£¥])?\s*(?<num>${NUMBER})(?<plus>\+(?=\s*[\p{L}%]))?\s*(?<unit>[%×]|[\p{L}]+(?:\/\p{L}+)?|\/s)?(?<rest>.*)$`,
 	"u",
 );
 
@@ -212,9 +213,9 @@ const TIME = /^\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:am|pm)?$/i;
 
 const VERSION = /^v?\d+\.\d+\.\d+|^v\d/i;
 
-/** `#12`, a bare hex hash, a hash leading its subject (`42e18af0 (Responses API)`), `PR #3`, `L42`. */
+/** `#12`, a bare or annotated hash, `PR #3`, `L42`, an ordinal (`2nd`), or a grouped code (`516-313-058`). */
 const IDENTIFIER =
-	/^(?:#\d+|[0-9a-f]{7,40}$|(?=[0-9a-f]{7,40}\s)(?=\d*[a-f])(?=[a-f]*\d)[0-9a-f]{7,40}\s|PR\s*#?\d+|L\d+\b)/i;
+	/^(?:#\d+|[0-9a-f]{7,40}$|(?=[0-9a-f]{7,40}\s)(?=\d*[a-f])(?=[a-f]*\d)[0-9a-f]{7,40}\s|PR\s*#?\d+|L\d+\b|\d+(?:st|nd|rd|th)(?=$|\s*[(])|\d{2,}(?:-\d{2,}){2,}(?=$|\s))/i;
 
 /** One number of a slash list or a sum, as written: estimate mark, sign, currency, number, unit or noun. */
 const ITEM = new RegExp(
@@ -237,7 +238,7 @@ const LINKED = /^\s*(?:\*\*|__)?\[[^\]]*\]\([^)]*\)(?:\*\*|__)?\s*$/;
 /** Most values one slash list holds; longer lists are prose. */
 const MAX_LISTED_VALUES = 4;
 
-/** Spread (max/min) within which a bare slash list repeats one measurement rather than listing different things. */
+/** Spread (max/min) within which a bare slash list looks like repeated readings of one quantity. */
 const ALIKE_SPREAD = 3;
 
 /** Cell texts that stand for "no value". */
@@ -352,6 +353,18 @@ const MARKS = /[✅❌⚠🟢🔴🟡✓✗✔★⭐↑↓⬆⬇▲▼]|\uFE0E|\
 /** Footnote marks after a value (`165*`, `12 ms†`): the value stands as written. */
 const FOOTNOTE = /^[*†‡]+$/;
 
+/** A qualifier word written before a bound rather than as an inequality. */
+const UPPER_BOUND = /^up to\s+[~≈]?\s*/i;
+
+/** A speedup annotation after a measured figure; its multiplier is not the measured value. */
+const FACTOR_NOTE = new RegExp(String.raw`^[<>≤≥]?\s*×\s*(?:${NUMBER})(?:\s*\(.*\))?$`);
+
+/** One qualifier after a unit-bearing figure (`0.19 mm, radius 2.5`), not another reading (`303 ms, then 152 ms`). */
+const COMMA_NOTE = new RegExp(String.raw`^,\s*(?!then\b)\p{L}+(?:\s+(?:${NUMBER}))?$`, "iu");
+
+/** Another counted noun after the first (`61 PRs + 5 issues`), not one total. */
+const COUNT_ADDEND = new RegExp(String.raw`^\+\s*[~≈]?\s*(?:${NUMBER})\s+(\p{L}[\p{L}-]*)`, "u");
+
 /** A whole number written with a leading zero (`03`, `004,006`): a code or a list of codes, never a quantity. */
 const ZERO_PADDED = /^0\d/;
 
@@ -409,6 +422,8 @@ const CASED_UNITS: Readonly<Record<string, readonly [Dimension, number]>> = {
 	m: ["duration", 60],
 	G: ["count", 1e9],
 	T: ["count", 1e12],
+	// Millimeter measurements keep their written scale, like counts of pixels or characters.
+	mm: ["count", 1],
 };
 
 /**
@@ -417,25 +432,63 @@ const CASED_UNITS: Readonly<Record<string, readonly [Dimension, number]>> = {
  * `Issue ID`) counts too; either only for plain numbers, so `PR | 20 ms` stays a measure.
  */
 const INDEX_HEADER =
-	/^(?:#|no\.?|n°|id|ids|rank|row|idx|index|line|lines?\s*#|ln|pr|pr\s*#|issue|commit|sha|hash|port|pid|code|exit\s*code|status|version|ver|ref|offset|priority|prio)$|\s(?:id|ids|version|ver|sha|hash|pid|port)$/i;
+	/^(?:#|no\.?|n°|id|ids|rank|row|idx|index|line|lines?\s*#|ln|pr|pr\s*#|issue|commit|sha|hash|port|pid|code|exit\s*code|status|version|ver|ref|offset|priority|prio|seed|rev|revision|file descriptor|session|page)$|\b(?:id|ids|version|ver|sha|hash|pid|port|seed|rev|revision|block index|row index|column index|(?:line|page) (?:number|no\.?|#))$|\b(?:on|at|from|to) page$|(?:[.\s]|^)(?:log|jsonl|source|trace) line$/i;
+
+/** Explicit ordinal headers can write lettered substeps (`5a`, `5b`) beside ordinary integers. */
+const POSITION_HEADER = /^(?:#|no\.?|n°|idx|index|row|run|chunk)(?: (?:id|no\.?|#))?$/i;
+const POSITION_CELL = /^\d{1,5}[a-f]?(?:\s+\([^()]*\))?$/i;
+/** A real count does not become an ordinal just because its rows happen to count up. */
+const COUNT_RESULT = /^(?:lines|files|tokens)\b/i;
+
+const MODEL_HEADER = /^model$/i;
+const MODEL_VERSION = /^\d+(?:\.\d+)?$/;
+
+/** A route listing reports HTTP status codes rather than measuring its responses. */
+const ROUTE_HEADER = /^(?:path|route|endpoint|url)$/i;
+const HTTP_ROUTE = /^(?:\/|https?:\/\/)/i;
+const RESPONSE_HEADER = /^(?:result|outcome|response|(?:http )?status(?: code)?)$/i;
+const HTTP_CODE = /^[1-5]\d{2}(?:$|\s+[-–—(:]|\s+[A-Za-z])/;
+
+/** Setting names and prose are not measures even when they start with numeric values. */
+const LABEL_HEADER = /^(?:configs?|configurations?|settings?|(?:\w+ )?description|notes?|syntax|how)$/i;
+
+/** Revisions with notes (`1 (undone)`) can name their rows, unlike a bare row counter. */
+const REVISION_HEADER = /\b(?:rev|revision)$/i;
+
+/** A phone directory's number column, distinguished from counts by an international prefix. */
+const PHONE_HEADER = /^(?:(?:phone|mobile)(?: number)?|number)$/i;
+const PHONE_NUMBER = /^\+\d{10,15}$/;
+
+/** A bundled model size, not a byte quantity; `B` otherwise means bytes. */
+const PARAMETER_PAIR_HEADER = /^active\s*\/\s*total(?: (?:params|parameters))?$/i;
 
 /** Header names of ordered steps: with monotonic values, a valid x axis for a line chart. */
 const SEQUENCE_HEADER =
 	/^(?:step|phase|stage|round|tier|level|wave|pass|attempt|iter|iteration|epoch|run|batch|day|week|month|year|quarter|n|workers?|threads?|concurrency|jobs|depth|k)$/i;
+
+/** Knobs and workload sizes used to set up a comparison, not results from it. */
+const CONTROL_HEADER =
+	/^(?:batch(?: size)?|slots?|workers?|threads?|concurrency|tier|depth|k|(?:chunk|input|block|buffer|payload|window|context) size|you want)(?: \([^)]*\))?$/i;
+/** A bare `Size` only names a setting in a workload comparison (`Size | Engine | Encode | Decode`). */
+const WORKLOAD_RESULT = /\b(?:encode|decode|latency|throughput|time|before|after)\b/i;
+const WORKLOAD_NAME = /^(?:payload|workload|fixture)(?: shape)?$/i;
+
+/** Most distinct values of an unordered control before it stops looking like a small set of chosen levels. */
+const MAX_CONTROL_LEVELS = 8;
 
 /**
  * Row labels that summarize the rows above them: `Total …` in any wording, an
  * average only as a bare label (`Mean latency` is a metric, `Mean` a summary).
  */
 const TOTAL_ROW =
-	/^(?:(?:total|totals|sum|overall|grand total|subtotal|σ)\b|(?:average|avg|mean|median|all|combined|net)\s*(?:\(.*\))?:?$)/i;
+	/^(?:(?:total|totals|sum|overall|grand total|subtotal|σ)\b|(?:average|avg|mean|median|geomean|all|combined|net)\s*(?:\(.*\))?:?$)/i;
 
 /**
  * Summary labels that say nothing else (`Total`, `**Grand total**`, `Median:`), which sum or average the
  * rows above them wherever they stand. Longer names (`Total spend`, `Totals by agent`) and words that also
  * name options (`all`, `net`, `combined`) summarize only at the table's start or end.
  */
-const BARE_TOTAL = /^(?:total|totals|sum|grand total|sub-?total|σ|average|avg|mean|median)\s*(?:\(.*\))?:?$/i;
+const BARE_TOTAL = /^(?:total|totals|sum|grand total|sub-?total|σ|average|avg|mean|median|geomean)\s*(?:\(.*\))?:?$/i;
 
 /** Relative slack within which a total row's figure matches the sum of the rows above it. */
 const APPROX_TOTAL = 0.005;
@@ -480,7 +533,7 @@ export function parseCell(markdown: string): Cell {
 /** {@link parseCell} before it drops values no axis reaches. */
 function readCell(markdown: string): Cell {
 	const plain = plainCell(markdown);
-	const text = plain.text.replace(MARKS, "").replace(/\s+/g, " ").trim();
+	const text = plain.text.replace(MARKS, "").replace(/\s+/g, " ").trim().replace(UPPER_BOUND, "≤");
 	const emphasis = plain.emphasis;
 	const other = (kind: OtherCell["kind"]): OtherCell => ({ kind, text: plain.text, emphasis });
 	if (Object.hasOwn(MISSING, text.toLowerCase())) return other("missing");
@@ -523,6 +576,8 @@ function readCell(markdown: string): Cell {
 	const groups = match.groups;
 	let unit = groups.unit ?? "";
 	let rest = groups.rest!.trim();
+	// `97-char recovery hint` describes a hint, not a measurement.
+	if (!unit && /^-\p{L}/u.test(rest)) return other("text");
 	let dim: Dimension = groups.cur ? "currency" : "count";
 	let factor = 1;
 	if (unit) {
@@ -533,6 +588,8 @@ function readCell(markdown: string): Cell {
 			dim = "rate";
 		} else {
 			// A word after the number is a noun (`16 pass`, `8+ structs`), not a unit.
+			const addend = COUNT_ADDEND.exec(rest);
+			if (addend && addend[1]!.toLowerCase() !== unit.toLowerCase()) return other("bundle");
 			rest = `${groups.plus ?? ""}${unit} ${rest}`.trim();
 			unit = "";
 		}
@@ -594,7 +651,8 @@ function readCell(markdown: string): Cell {
 		const to = sign * toNumber(arrow[2]!) * tailFactor(arrow[3], factor);
 		return { ...cell, fit: "arrow", to, toFigure: arrow[0].replace(/^(?:→|->|⇒)\s*/, "").trim() };
 	}
-	if (SHORT_NOTE.test(rest)) return { ...cell, fit: "note" };
+	if (SHORT_NOTE.test(rest) || (dim === "duration" && FACTOR_NOTE.test(rest)) || (unit && COMMA_NOTE.test(rest)))
+		return { ...cell, fit: "note" };
 	return { ...cell, fit: "prose" };
 }
 
@@ -658,6 +716,7 @@ function readItems(
  */
 function itemUnits(items: readonly Item[]): { dim: Dimension; factors: number[]; unit: string } | undefined {
 	let dim: Dimension | undefined;
+	let axisUnit: string | undefined;
 	const written: (number | undefined)[] = [];
 	const carried: (number | undefined)[] = [];
 	for (const item of items) {
@@ -671,6 +730,12 @@ function itemUnits(items: readonly Item[]): { dim: Dimension; factors: number[];
 				: undefined;
 		if (itemDim && dim && itemDim !== dim) return undefined;
 		dim ??= itemDim;
+		// Currency symbols and arbitrary rates have no normalization between them.
+		if (itemDim === "currency" || itemDim === "rate") {
+			const unit = item.currency || item.unit;
+			if (axisUnit && unit !== axisUnit) return undefined;
+			axisUnit = unit;
+		}
 		// An item's own unit or currency scales it alone (`$627 + $1.48k`); only a physical unit carries back to
 		// bare items before it (`3.2 + 9.8 s`), never a magnitude (`5 + 4k`) or a currency sign.
 		written.push(item.unit || item.currency ? (known?.[1] ?? 1) : undefined);
@@ -694,12 +759,12 @@ type CellBase = Pick<NumberCell, "emphasis" | "text">;
  * A slash list of measurements as its first value with every value kept
  * ({@link NumberCell.values}): two to {@link MAX_LISTED_VALUES} values of one
  * unit written on each (`1,864 ms / 2,678 ms`) or after the last only (`79 /
- * 124 µs`), slashes all spaced or all tight; or a spaced pair of bare values
- * that is no score (`25.0 / 27.8`, `12.6 / 9.4`). Other bare lists (`5/8`,
- * `27 / 30`, `19 / 1 / 0`) are fractions, scores or tallies, read elsewhere;
- * `2/1/20k/3k` and `7/12 / 29%` are no one list.
+ * 124 µs`), slashes all spaced or all tight; or a spaced bare pair that
+ * is not a score (`25.0 / 27.8`). Other bare lists are read as fractions
+ * and disambiguated by {@link analyzeTable}. A list of incompatible
+ * quantities is text, never just its first reading.
  */
-function listCell(text: string, base: CellBase): NumberCell | undefined {
+function listCell(text: string, base: CellBase): Cell | undefined {
 	const read = readItems(text, LIST_SEPARATOR, MAX_LISTED_VALUES + 1);
 	if (!read || read.items.length > MAX_LISTED_VALUES) return undefined;
 	const { items, separators, end } = read;
@@ -712,15 +777,14 @@ function listCell(text: string, base: CellBase): NumberCell | undefined {
 	const marked = items.map(item => Boolean(item.unit || item.currency));
 	const last = items.at(-1)!;
 	const carried = marked.slice(0, -1).every(mark => !mark) && !last.currency && knownUnit(last.unit)?.[0] !== "count";
-	// A spaced pair of bare numbers that is no score (`25.0 / 27.8`, `12.6 / 9.4`: the second is no whole, or
-	// the first exceeds it) lists two values of the column's quantity; `27 / 30` stays a score.
 	const [first, second] = items;
 	const whole = WHOLE.test(text.slice(text.indexOf("/") + 1, end).trim());
 	const score = whole && first!.value >= 0 && first!.value <= second!.value;
 	const pair = items.length === 2 && !marked.some(Boolean) && separators[0] !== "/" && !score;
-	if (!pair && (!marked.at(-1) || !(marked.every(Boolean) || carried))) return undefined;
+	if (!pair && !marked.some(Boolean)) return undefined;
 	const units = itemUnits(items);
-	if (!units) return undefined;
+	if (!units) return { ...base, kind: "bundle" };
+	if (!pair && (!marked.at(-1) || !(marked.every(Boolean) || carried))) return undefined;
 	const values = items.map((item, at) => item.value * units.factors[at]!);
 	return {
 		...base,
@@ -816,37 +880,63 @@ export function analyzeTable(header: readonly string[], rows: readonly (readonly
 		(text, index) =>
 			!PAIR_SLASH.test(text) && raw.every((cells, row) => paired[row] || fractionKind(cells[index]) !== "fraction"),
 	);
-	// A column listing bare pairs (`214 / 104`) reads every spaced pair in it as one (`22 / 49` too, which alone
-	// would read as a score).
+	// A column listing bare pairs (`214 / 104`) reads `22 / 49` as a pair too, not as a score.
 	const pairing = headers.map((_, index) =>
 		raw.some(cells => {
 			const cell = cells[index];
-			return isNumber(cell) && cell.values !== undefined && cell.unit === "";
+			return isNumber(cell) && cell.values?.length === 2 && cell.unit === "";
 		}),
 	);
+	const named = headers.map(namesParts);
+	// A slash header can name two quantities (`vCPU/RAM`), not a score out of one shared total.
+	const specs = named.map((parts, index) => {
+		if (!parts) return false;
+		let total: number | undefined;
+		for (const cells of raw) {
+			const cell = cells[index];
+			if (!isNumber(cell) || cell.denominator === undefined) continue;
+			if (total !== undefined && cell.denominator !== total) return true;
+			total = cell.denominator;
+		}
+		return false;
+	});
 	const parsed = raw.map((cells, row) =>
-		cells.map((cell, index): Cell =>
-			// A list the header does not name item by item (`Layers/heads/d_model`, unlike `in / out / cache`)
-			// holds different things where its values are unlike: none of them is the cell's number.
-			!PAIR_SLASH.test(headers[index]!) && unlikeList(cell)
-				? { kind: "text", text: cell.text, emphasis: cell.emphasis }
-				: pairing[index]
-					? asPair(cell)
-					: scoring[index] && !paired[row]
-						? asScore(cell)
-						: cell,
+		cells.map((cell, index): Cell => {
+			if (!isNumber(cell)) return cell;
+			const fraction = fractionKind(cell);
+			if (
+				(cell.values && named[index]) ||
+				(cell.denominator !== undefined &&
+					(specs[index] || (fraction === "list" && (named[index] || unlikeList(cell)))))
+			)
+				return asText(cell, "bundle");
+			if (pairing[index]) return asPair(cell);
+			return scoring[index] && !paired[row] ? asScore(cell) : cell;
+		}),
+	);
+	const routes = headers.some(
+		(header, index) => ROUTE_HEADER.test(header) && parsed.every(row => HTTP_ROUTE.test(row[index]!.text)),
+	);
+	const draft = fillDown(
+		readControls(
+			headers.map((text, index) =>
+				readColumn(index, text, parsed, routes && RESPONSE_HEADER.test(text), named[index]!),
+			),
 		),
 	);
-	const draft = fillDown(headers.map((text, index) => readColumn(index, text, parsed)));
-	// Without a text column, a leading column of named numbers (`4096B chunks`, `03`, `12-hover`) names the rows.
+	const namesRows = (column: DraftColumn) =>
+		column.role === "temporal" ||
+		(column.role === "label" && column.cells.some(cell => cell.kind !== "bundle" && cell.kind !== "missing"));
+	// Without a text column, leading named numbers (`4096B chunks`) or durations naming windows fix the categories.
 	const lead = draft[0];
-	const unnamed = !draft.some(column => column.role === "label" || column.role === "temporal");
+	const unnamed = !draft.some(namesRows);
 	if (
 		lead?.role === "measure" &&
 		unnamed &&
-		lead.cells.some(
-			cell => cell.kind !== "missing" && (!isNumber(cell) || cell.fit === "note" || cell.fit === "prose"),
-		)
+		((lead.dim === "duration" && /^(?:range|window)$/i.test(lead.header)) ||
+			lead.cells.some(
+				cell => cell.kind !== "missing" && (!isNumber(cell) || cell.fit === "note" || cell.fit === "prose"),
+			))
 	)
 		draft[0] = { ...lead, role: "label" };
 	else if (unnamed) {
@@ -860,11 +950,23 @@ export function analyzeTable(header: readonly string[], rows: readonly (readonly
 		);
 		if (worded >= 0) draft[worded] = { ...draft[worded]!, role: "label" };
 	}
-	const labels = draft.filter(column => column.role === "label" || column.role === "temporal");
+	const labels = draft.filter(namesRows);
 	// Bare codes and numbers (`#2233`, `00`, `14`) name rows only when no worded column does; `#1 (baseline)` is worded.
-	const worded = (cell: Cell) =>
-		cell.kind !== "missing" && ((cell.kind !== "id" && !isNumber(cell)) || /\s/.test(cell.text));
+	const worded = (cell: Cell) => {
+		if (cell.kind === "bundle" || cell.kind === "missing" || (isNumber(cell) && cell.values)) return false;
+		return (cell.kind !== "id" && !isNumber(cell)) || /\s/.test(cell.text);
+	};
+	const firstMeasure = draft.findIndex(column => column.role === "measure");
+	// A leading ordinal names measured rows where everything else after the figures is commentary.
+	const ordinal =
+		lead?.role === "index" &&
+		POSITION_HEADER.test(lead.header) &&
+		firstMeasure > 0 &&
+		labels.every(column => column.index > firstMeasure)
+			? lead
+			: undefined;
 	const label =
+		ordinal ??
 		labels.find(column => column.cells.some(worded)) ??
 		labels[0] ??
 		draft.find(column => column.role === "sequence") ??
@@ -1329,6 +1431,21 @@ function fillDown(columns: DraftColumn[]): DraftColumn[] {
 /** A spaced slash naming two values (`p50 / p95`, `median / max`) rather than a path or a score. */
 const PAIR_SLASH = /\S \/ \S/;
 
+/** A slash between potential part names. Tight slashes can also write a unit (`reads/s`) or a path. */
+const PART_NAMES = /(?<![/\p{L}\p{N}_.#-])([\p{L}\p{N}_.#-]+)(\s*\/\s*)([\p{L}\p{N}_.#-]+)(?![/\p{L}\p{N}_.#-])/gu;
+const QUANTILE_PART = /^(?:p\d+(?:\.\d+)?|med(?:ian)?|min(?:imum)?|max(?:imum)?|mean|avg|average)$/i;
+const PART_WORD = /\p{L}/u;
+
+/** Whether the header names different quantities, not repetitions or quantiles of one quantity. */
+function namesParts(header: string): boolean {
+	if (header.includes("÷")) return true;
+	for (const [, left, slash, right] of header.matchAll(PART_NAMES)) {
+		if (knownUnit(right!)?.[0] === "duration" || (QUANTILE_PART.test(left!) && QUANTILE_PART.test(right!))) continue;
+		if (slash !== "/" || (PART_WORD.test(left!) && PART_WORD.test(right!))) return true;
+	}
+	return false;
+}
+
 /**
  * How an `a/b` cell reads: a `score` out of a whole-number `b` with
  * `0 ≤ a ≤ b` (`12/12`, `154/160`, a mean like `0.6/4`), a `list` like
@@ -1336,30 +1453,25 @@ const PAIR_SLASH = /\S \/ \S/;
  * `undefined` for any other cell.
  */
 function fractionKind(cell: Cell | undefined): "score" | "list" | "fraction" | undefined {
-	if (!isNumber(cell) || cell.dim !== "fraction" || !cell.denominator) return undefined;
+	if (!isNumber(cell) || cell.dim !== "fraction" || cell.denominator === undefined) return undefined;
 	const after = cell.text.indexOf(cell.figure);
 	if (after < 0 || /^\s*\//.test(cell.text.slice(after + cell.figure.length))) return "list";
 	// The figure ends in its denominator as written: `/4` counts a whole, `/3.4` is a second value.
 	const whole = /\/\s*\d[\d,]*$/.test(cell.figure);
-	return whole && cell.value >= 0 && cell.value <= cell.denominator ? "score" : "fraction";
+	return whole && cell.denominator > 0 && cell.value >= 0 && cell.value <= cell.denominator ? "score" : "fraction";
 }
 
-/**
- * A bare slash list of three or more values unlike each other (`12 / 12 / 768`, `19 / 1 / 0`): a list of
- * different things, where alike values (`327 / 333 / 339`) repeat one measurement.
- */
-function unlikeList(cell: Cell): boolean {
-	if (!isNumber(cell) || cell.dim !== "fraction") return false;
+/** Disparate bare values (`12 / 12 / 768`, `19 / 1 / 0`) do not read as runs of one measurement. */
+function unlikeList(cell: NumberCell): boolean {
 	const items = readItems(cell.text.replace(MARKS, "").trim(), LIST_SEPARATOR, MAX_LISTED_VALUES)?.items;
 	if (!items || items.length < 3 || items.some(item => item.unit || item.currency)) return false;
 	const values = items.map(item => item.value);
 	return values.some(value => value <= 0) || Math.max(...values) > ALIKE_SPREAD * Math.min(...values);
 }
 
-/** A spaced bare `a / b` read as a fraction or score (`22 / 49`) as the pair of values it lists; any other cell unchanged. */
-function asPair(cell: Cell): Cell {
-	if (!isNumber(cell) || cell.denominator === undefined || cell.fit !== "fraction" || !PAIR_SLASH.test(cell.figure))
-		return cell;
+/** A spaced fraction in a column otherwise listing measurements, not scoring them out of totals. */
+function asPair(cell: NumberCell): NumberCell {
+	if (cell.denominator === undefined || cell.fit !== "fraction" || !PAIR_SLASH.test(cell.figure)) return cell;
 	return {
 		...cell,
 		dim: "count",
@@ -1370,21 +1482,54 @@ function asPair(cell: Cell): Cell {
 	};
 }
 
+/** Keep the written cell available as text, without treating its leading figure as the cell's value. */
+function asText(cell: NumberCell, kind: "text" | "bundle" = "text"): OtherCell {
+	return { kind, text: cell.text, emphasis: cell.emphasis };
+}
+
 /** A {@link fractionKind} `score` as the percent of its denominator it reached; any other cell unchanged. */
 function asScore(cell: Cell): Cell {
 	if (!isNumber(cell) || !cell.denominator || fractionKind(cell) !== "score") return cell;
 	return { ...cell, dim: "percent", value: (100 * cell.value) / cell.denominator };
 }
 
-function readColumn(index: number, header: string, parsed: readonly (readonly Cell[])[]): DraftColumn {
+function readColumn(
+	index: number,
+	header: string,
+	parsed: readonly (readonly Cell[])[],
+	httpStatus: boolean,
+	namedParts: boolean,
+): DraftColumn {
+	const label = LABEL_HEADER.test(header);
+	const revision = REVISION_HEADER.test(header);
+	const phone = PHONE_HEADER.test(header);
+	const parameters = PARAMETER_PAIR_HEADER.test(header);
+	const modelVersions =
+		MODEL_HEADER.test(header) &&
+		parsed.some(row => MODEL_VERSION.test(row[index]!.text) && row[index]!.text.includes("."));
+	const candidates = parsed.map((row): Cell => {
+		const cell = row[index]!;
+		if (!isNumber(cell)) return cell;
+		if (label || (parameters && cell.unit === "B")) return asText(cell);
+		if (
+			(revision && cell.dim === "count" && !cell.unit && WHOLE.test(cell.figure)) ||
+			(phone && PHONE_NUMBER.test(cell.text)) ||
+			(httpStatus && HTTP_CODE.test(cell.text) && cell.dim === "count" && !cell.unit) ||
+			(modelVersions && MODEL_VERSION.test(cell.text))
+		)
+			return { kind: "id", text: cell.text, emphasis: cell.emphasis };
+		return cell;
+	});
 	const cells = otherNouns(
-		resolveClock(resolveMagnitudes(resolveMinutes(parsed.map(row => row[index]!)), header)),
+		resolveClock(resolveMagnitudes(resolveMinutes(oneCurrency(candidates, header)), header)),
 		header,
 	);
 	const present = cells.filter(cell => cell.kind !== "missing");
 	const numbers = present.filter(isNumber);
 	const strict = numbers.filter(cell => cell.fit !== "prose");
-	const total = Math.max(1, present.length);
+	// A bundled count is a gap on a scalar axis; when the header names parts the bundle is the datum itself.
+	const bundles = present.reduce((count, cell) => count + (cell.kind === "bundle" ? 1 : 0), 0);
+	const total = Math.max(1, present.length - (namedParts ? 0 : bundles));
 	const numberShare = numbers.length / total;
 	const strictShare = strict.length / total;
 	const temporalShare = present.filter(cell => cell.kind === "date" || cell.kind === "time").length / total;
@@ -1408,20 +1553,34 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 	const statusShare = written ? statuses.filter(Boolean).length / written : 0;
 
 	const trimmed = header.trim();
+	const positional =
+		POSITION_HEADER.test(trimmed) && numbers.length > 0 && present.every(cell => POSITION_CELL.test(cell.text));
 	const sequential =
-		index === 0 &&
+		(trimmed === "" || (index === 0 && !COUNT_RESULT.test(trimmed))) &&
 		numbers.length >= 3 &&
 		numbers.length === present.length &&
-		numbers.every((cell, at) => cell.dim === "count" && cell.value === numbers[0]!.value + at);
+		numbers.every(
+			(cell, at) =>
+				cell.dim === "count" &&
+				!cell.unit &&
+				(index === 0 || WHOLE.test(cell.text)) &&
+				cell.value === numbers[0]!.value + at,
+		);
 	// Row numbers and identifiers are bare counts; a unit (`20 ms` under `PR`) makes the column a measure.
 	const bare = numbers.every(cell => cell.dim === "count" && !cell.unit);
 	// `1 ok`, `87 ok`, `3 fail`: every count tallies an outcome, a verdict per row rather than a quantity to plot.
 	const tallies =
 		numbers.length > 0 && bare && cells.every((cell, at) => !isNumber(cell) || statuses[at] !== undefined);
 	let role: ColumnRole;
-	if (temporalShare >= 0.8) role = "temporal";
+	// A run number repeated across test cases can distinguish their observations without becoming a measure.
+	if (positional && /^run$/i.test(trimmed) && new Set(present.map(cell => cell.text)).size < present.length)
+		role = "label";
+	else if (positional || sequential) role = "index";
+	else if (temporalShare >= 0.8) role = "temporal";
 	else if (tallies) role = "label";
-	else if (numberShare >= 0.8 && (sequential || (bare && INDEX_HEADER.test(trimmed)))) role = "index";
+	// A leading `fd` names a file descriptor; among benchmark headers it may name the search tool instead.
+	else if (numberShare >= 0.8 && bare && (INDEX_HEADER.test(trimmed) || (index === 0 && /^fd$/i.test(trimmed))))
+		role = "index";
 	// Case numbers `01–11`, `12–17`, …, `64`, `65` beside the rows' names: spans tiling one numbering say where each
 	// row sits, not how much it holds.
 	else if (index > 0 && bare && tilesSpans(present)) role = "index";
@@ -1429,13 +1588,18 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 	else if (
 		numberShare >= 0.8 &&
 		bare &&
+		!bundles &&
 		SEQUENCE_HEADER.test(trimmed) &&
 		(isMonotonic(numbers.map(cell => cell.value)) || isOrdered(numbers.map(cell => cell.value)))
 	)
 		role = "sequence";
 	else if (numberShare >= 0.8 && strictShare >= 0.6) role = "measure";
 	// A mostly numeric column whose other cells are short status words (`TIMEOUT`, `MISS`, `OOM`).
-	else if (numberShare >= 0.6 && strictShare >= 0.5 && present.every(cell => isNumber(cell) || cell.text.length <= 24))
+	else if (
+		numberShare >= 0.6 &&
+		strictShare >= 0.5 &&
+		present.every(cell => isNumber(cell) || cell.kind === "bundle" || cell.text.length <= 24)
+	)
 		role = "measure";
 	else role = "label";
 
@@ -1443,7 +1607,9 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 		index,
 		header,
 		role,
-		cells,
+		cells: positional
+			? cells.map(cell => (isNumber(cell) ? { kind: "id", text: cell.text, emphasis: cell.emphasis } : cell))
+			: cells,
 		dim,
 		unit,
 		mixed,
@@ -1455,6 +1621,50 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 		signedShare: numbers.length ? numbers.filter(cell => cell.signed).length / numbers.length : 0,
 		arrowShare: numbers.length ? numbers.filter(cell => cell.to !== undefined).length / numbers.length : 0,
 	};
+}
+
+/** Keep configured inputs available as names or axes only when another column reports a result. */
+function readControls(columns: DraftColumn[]): DraftColumn[] {
+	const roles = new Map<number, "label" | "sequence">();
+	for (const column of columns) {
+		if (column.role !== "measure") continue;
+		const workloadSize =
+			/^size$/i.test(column.header) &&
+			(column.index === 0 ||
+				columns.some(other => other.index < column.index && WORKLOAD_NAME.test(other.header))) &&
+			columns.some(other => other.role === "measure" && WORKLOAD_RESULT.test(other.header));
+		if (!workloadSize && !CONTROL_HEADER.test(column.header)) continue;
+		const cells = column.cells.filter(isNumber);
+		if (
+			!cells.every(
+				cell =>
+					(cell.dim === "count" || cell.dim === "bytes" || cell.dim === "duration") &&
+					!cell.signed &&
+					cell.to === undefined &&
+					!cell.values &&
+					Number.isInteger(cell.value),
+			)
+		)
+			continue;
+		const values = cells.map(cell => cell.value);
+		const ordered = isMonotonic(values);
+		if (ordered || new Set(values).size <= MAX_CONTROL_LEVELS)
+			roles.set(column.index, ordered && !/^you want$/i.test(column.header) ? "sequence" : "label");
+	}
+	if (!roles.size || !columns.some(column => column.role === "measure" && !roles.has(column.index))) return columns;
+	return columns.map(column => {
+		const role = roles.get(column.index);
+		return role ? { ...column, role } : column;
+	});
+}
+
+/** Two currencies do not share an axis. Use the header's currency when stated; otherwise use the leading one. */
+function oneCurrency(cells: Cell[], header: string): Cell[] {
+	const first = cells.find(cell => isNumber(cell) && cell.dim === "currency");
+	if (!isNumber(first)) return cells;
+	const unit = /[$€£¥]/.exec(header)?.[0] ?? first.unit;
+	const foreign = (cell: Cell): cell is NumberCell => isNumber(cell) && cell.dim === "currency" && cell.unit !== unit;
+	return cells.some(foreign) ? cells.map(cell => (foreign(cell) ? asText(cell) : cell)) : cells;
 }
 
 /**

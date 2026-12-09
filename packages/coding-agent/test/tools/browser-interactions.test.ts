@@ -1113,17 +1113,26 @@ return {
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
 		const html = `<!doctype html>
 <input id="number" type="number"><input id="text"><input id="email" type="email" multiple>
-<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">`;
+<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">
+<input id="reset-number" type="number" value="1" oninput="queueMicrotask(() => this.value = '1')">`;
 		const code = `await tab.fill("#number", " +.5 ");
+const decimal = await tab.value("#number");
+await tab.fill("#number", " +1e+2 ");
+const exponent = await tab.value("#number");
+const malformed = await tab.fill("#number", "1.2.3").then(() => "", error => error.message);
 await tab.fill("#text", "one\\r\\ntwo\\n");
 await tab.fill("#email", " a@b , c@d ");
 const reset = await tab.fill("#date", "2026-10-12").then(() => "", error => error.message);
-return [await tab.value("#number"), await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset];`;
+const resetNumber = await tab.fill("#reset-number", " +.5 ").then(() => "", error => error.message);
+return [decimal, exponent, malformed, await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset, resetNumber];`;
 		expect(await runInTab(html, code)).toEqual([
 			".5",
+			"1e+2",
+			expect.stringContaining("did not retain the requested value"),
 			"one two",
 			"a@b,c@d",
 			"2026-01-01",
+			expect.stringContaining("did not retain the requested value"),
 			expect.stringContaining("did not retain the requested value"),
 		]);
 	}, 30_000);

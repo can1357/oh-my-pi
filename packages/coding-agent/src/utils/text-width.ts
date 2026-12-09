@@ -1,9 +1,5 @@
-import {
-	Ellipsis,
-	truncateToWidth as nativeTruncateToWidth,
-	wrapTextWithAnsi as nativeWrapTextWithAnsi,
-} from "@oh-my-pi/pi-natives";
-import { closeOpenHyperlink } from "@oh-my-pi/pi-tui/text/ansi";
+import { Ellipsis, wrapTextWithAnsi as nativeWrapTextWithAnsi } from "@oh-my-pi/pi-natives";
+import { truncateWithHyperlink } from "@oh-my-pi/pi-tui/text/width";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 
 const SGR_SEQUENCE = /\x1b\[([0-9:;]*)m/g;
@@ -97,9 +93,8 @@ export function truncateToWidth(
 	// Printable ASCII is one cell per unit: a row that fits is returned as is, without a native call.
 	if (!pad && text.length <= maxWidth && PRINTABLE_ASCII.test(text)) return text;
 	const kind = (typeof ellipsisKind === "string" ? Ellipsis.Omit : ellipsisKind) ?? Ellipsis.Unicode;
-	const truncated = nativeTruncateToWidth(text, maxWidth, kind, pad ?? false, DEFAULT_TAB_WIDTH);
-	// A cut that lands inside an OSC 8 hyperlink must not leave the rest of the row inside it.
-	return closeOpenHyperlink(preserveTruncatedBackground(text, truncated, kind));
+	const truncated = truncateWithHyperlink(text, maxWidth, kind, pad ?? false);
+	return preserveTruncatedBackground(text, truncated, kind);
 }
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {

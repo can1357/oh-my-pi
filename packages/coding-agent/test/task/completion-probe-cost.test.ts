@@ -86,7 +86,7 @@ describe("completion probe cost persistence", () => {
 	afterAll(() => authStorage.close());
 
 	it("keeps late successful probe billing in live and cold lifetime totals across branch changes", async () => {
-		using tempDir = TempDir.createSync("@omp-completion-probe-cost-");
+		using tempDir = TempDir.createSync("omp-completion-probe-cost-");
 		const rootSessionFile = path.join(tempDir.path(), "main.jsonl");
 		const agentDir = path.join(tempDir.path(), "main");
 		await Bun.write(rootSessionFile, "");
@@ -241,7 +241,7 @@ describe("completion probe cost persistence", () => {
 	});
 
 	it("continues on the restored leaf after flushing and reopening before close", async () => {
-		using tempDir = TempDir.createSync("@omp-late-usage-reopen-");
+		using tempDir = TempDir.createSync("omp-late-usage-reopen-");
 		const original = SessionManager.create(tempDir.path(), tempDir.path());
 		let originalClosed = false;
 		let reopened: SessionManager | undefined;
@@ -315,7 +315,7 @@ describe("completion probe cost persistence", () => {
 	});
 
 	it("replays an explicit cleared leaf after late usage is flushed", async () => {
-		using tempDir = TempDir.createSync("@omp-cleared-usage-leaf-");
+		using tempDir = TempDir.createSync("omp-cleared-usage-leaf-");
 		const original = SessionManager.create(tempDir.path(), tempDir.path());
 		let reopened: SessionManager | undefined;
 		try {

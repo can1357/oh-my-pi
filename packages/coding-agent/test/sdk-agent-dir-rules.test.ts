@@ -18,7 +18,7 @@ const toolSource = (name: string) => `export default api => ({
 let kit: LeanSessionKit;
 
 beforeEach(() => {
-	kit = new LeanSessionKit("@pi-agent-dir-rules-");
+	kit = new LeanSessionKit("pi-agent-dir-rules-");
 	// The process-global agent dir: a session given its own agentDir must not read it.
 	setAgentDir(kit.dir.join("default-agent"));
 	clearCache();

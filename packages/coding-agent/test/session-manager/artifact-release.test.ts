@@ -28,7 +28,7 @@ function adopting(dir: TempDir, artifacts: ArtifactManager): SessionManager {
 
 describe("SessionManager artifact terminal release", () => {
 	it("accepts spills across nonterminal close and branch changes, then drops them after terminal release", async () => {
-		using dir = TempDir.createSync("@omp-artifact-release-");
+		using dir = TempDir.createSync("omp-artifact-release-");
 		const manager = SessionManager.inMemory(dir.path());
 		const firstEntry = manager.appendMessage({ role: "user", content: "first branch", timestamp: 1 });
 		expect(await manager.saveArtifact("first spill")).toBe("0");
@@ -41,7 +41,7 @@ describe("SessionManager artifact terminal release", () => {
 	});
 
 	it("preserves adopted artifacts and their owner when a child is released", async () => {
-		using dir = TempDir.createSync("@omp-artifact-release-");
+		using dir = TempDir.createSync("omp-artifact-release-");
 		const shared = new ArtifactManager(path.join(dir.path(), "shared"), null);
 		const child = adopting(dir, shared);
 		const sibling = adopting(dir, shared);
@@ -57,7 +57,7 @@ describe("SessionManager artifact terminal release", () => {
 	});
 
 	it("finishes a disk spill admitted before release", async () => {
-		using dir = TempDir.createSync("@omp-artifact-release-");
+		using dir = TempDir.createSync("omp-artifact-release-");
 		const ready = Promise.withResolvers<void>();
 		const manager = adopting(dir, new ArtifactManager(path.join(dir.path(), "pending"), null, ready.promise));
 		const content = `complete-${"x".repeat(32 * 1024)}`;
@@ -68,7 +68,7 @@ describe("SessionManager artifact terminal release", () => {
 	});
 
 	it("keeps owned disk artifacts readable after release without creating new spills", async () => {
-		using dir = TempDir.createSync("@omp-artifact-release-");
+		using dir = TempDir.createSync("omp-artifact-release-");
 		const manager = SessionManager.create(dir.path(), dir.path());
 		const id = await manager.saveArtifact("persisted output");
 		await release(manager);

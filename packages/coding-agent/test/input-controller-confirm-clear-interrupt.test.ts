@@ -82,6 +82,32 @@ describe("InputController confirmInterrupt", () => {
 		expect(t.session.abort).toHaveBeenCalledTimes(answer ? 1 : 0);
 	});
 
+	it.each([true, false])("on: Esc cancels a retry whose request is running only on yes (answer %p)", async answer => {
+		cfgConfirmInterrupt.set(Settings.instance, true);
+		const confirm = vi.fn(() => Promise.resolve(answer));
+		const t = createInputContext({
+			ctx: { settings: Settings.instance, showHookConfirm: confirm },
+			session: { isStreaming: true, isRetrying: true, isRetryRequestInFlight: true },
+		});
+		new InputController(t.ctx).handleInterrupt();
+		expect(t.session.abortRetry).not.toHaveBeenCalled();
+		expect(confirm).toHaveBeenCalledTimes(1);
+		await confirm.mock.results[0]?.value;
+		expect(t.session.abortRetry).toHaveBeenCalledTimes(answer ? 1 : 0);
+	});
+
+	it("on: Esc cancels a retry still waiting to send without asking", () => {
+		cfgConfirmInterrupt.set(Settings.instance, true);
+		const confirm = vi.fn(() => Promise.resolve(false));
+		const t = createInputContext({
+			ctx: { settings: Settings.instance, showHookConfirm: confirm },
+			session: { isStreaming: true, isRetrying: true },
+		});
+		new InputController(t.ctx).handleInterrupt();
+		expect(confirm).not.toHaveBeenCalled();
+		expect(t.session.abortRetry).toHaveBeenCalledTimes(1);
+	});
+
 	it("on: a yes given after its turn ended does not stop the next turn", async () => {
 		cfgConfirmInterrupt.set(Settings.instance, true);
 		const answer = Promise.withResolvers<boolean>();
