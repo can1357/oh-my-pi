@@ -283,6 +283,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
+import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -5109,6 +5110,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
+			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
+			sessionStorage: sessionManager.getSessionFile()
+				? customSessionStorage(sessionManager.getStorage())
+				: undefined,
 			status: "running" as const,
 		};
 		registeredAgentRef =

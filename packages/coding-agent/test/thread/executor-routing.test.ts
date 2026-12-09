@@ -313,7 +313,7 @@ function rootSession(): AgentSession {
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
+		sessionManager: SessionManager.inMemory(cwd),
 		settings,
 		modelRegistry,
 		agentId: MAIN_AGENT_ID,

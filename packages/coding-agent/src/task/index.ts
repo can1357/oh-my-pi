@@ -46,8 +46,7 @@ import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
-import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { customSessionStorage } from "../session/session-storage";
+import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -1587,13 +1586,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const isolated = spawnParams.isolated === true;
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
-			const storage = customSessionStorage(this.session.sessionManager?.getStorage?.());
-			const transcriptAvailable = await hasResolvableTranscript(agentId, {
+			const caller = {
 				sessionFile: this.session.getSessionFile() ?? undefined,
-				sessionStorage: storage,
-			});
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
+			};
+			const transcriptAvailable = await hasResolvableTranscript(agentId, caller);
 			const candidate = AgentRegistry.global().get(agentId);
-			const ref = candidate && agentTranscriptStorage(candidate) === storage ? candidate : undefined;
+			const ref =
+				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
 				agentId,
 				aborted,

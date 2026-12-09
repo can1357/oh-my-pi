@@ -47,8 +47,13 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
-import { artifactsDirsFromRegistry, isTranscriptRefInScope, transcriptFiles } from "./registry-helpers";
+import type { SessionStorage } from "../session/session-storage";
+import {
+	artifactsDirsFromRegistry,
+	callerTranscriptStorage,
+	isTranscriptRefInScope,
+	transcriptFiles,
+} from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -751,7 +756,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * pre-existing global scan untouched.
 	 */
 	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
-		const storage = customSessionStorage(context?.sessionStorage ?? context?.session?.sessionManager?.getStorage?.());
+		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		const root = context?.sessionFile
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)

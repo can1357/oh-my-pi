@@ -48,10 +48,11 @@ import {
 } from "../session/messages";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
 	artifactsDirsFromRegistry,
+	callerTranscriptStorage,
 	isTranscriptRefInScope,
 	sessionFilesFromDisk,
 	transcriptFiles,
@@ -454,7 +455,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 * Both the bare index and `history://<id>` lookups read this one source.
 	 */
 	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
-		const storage = customSessionStorage(context?.sessionStorage ?? context?.session?.sessionManager?.getStorage?.());
+		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		// A caller resolving a possibly-parked id refreshes its own root's
 		// persisted roster first: a same-named parked ref restored by another
