@@ -6,14 +6,10 @@
 
 - Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
 
-### Changed
-
-- A project's `disabledExtensions` now adds to the global list instead of replacing it, so an extension disabled globally stays disabled in every project; an empty project list (`disabledExtensions: []`) still clears it for that project
-
 ### Fixed
 
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
-- `/extensions` toggles work again when the project config sets `disabledExtensions` and no longer copy the project's list into the global config; an item the project config disables shows why it cannot be switched on
+- `/extensions` no longer copies a project's `disabledExtensions` into the global config when an item is toggled; while the project list applies, toggles show `Set by project config` instead of silently doing nothing ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 
 ## [19.4.10] - 2026-12-09

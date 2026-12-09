@@ -93,7 +93,7 @@ Two more locations are checked for each name:
 
 Extra files do not take the one-per-depth scope slot and are not shadowed by the file that does. `AGENTS.local.md` loads beside `AGENTS.md`. At the same depth the extra file is injected after the scope winner, so it is the more prominent of the two. `@` imports inside an extra file resolve from that file's own directory.
 
-Turn one name off with `disabledExtensions` (`context-file:project:AGENTS.local.md` or `context-file:user:AGENTS.local.md`). Turn the provider off with `disabledProviders: [custom-context]`. A project or `--config` `disabledExtensions` list adds to the global one (an empty `[]` resets it); a higher-precedence `disabledProviders` list replaces the lower one.
+Turn one name off with `disabledExtensions` (`context-file:project:AGENTS.local.md` or `context-file:user:AGENTS.local.md`). Turn the provider off with `disabledProviders: [custom-context]`. Like every array setting, a higher-precedence layer replaces the list instead of appending to it.
 
 ## Load order and shadowing
 
@@ -273,7 +273,7 @@ Two everyday uses:
 - **Non-interactive runs.** A user-level context file written for your own interactive sessions is usually wrong for `-p` runs driven by another program, which arrive with their own instructions. Disabling it in a `--config` overlay keeps your interactive setup untouched.
 - **Delegated work.** When one agent drives another, the caller's own operating instructions travel into the callee's prompt as user-level context and can contradict the task it was actually given.
 
-`disabledExtensions` is not path-scoped: only `enabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` accept the `path:` form. Non-empty project and `--config` lists add to the global list instead of replacing it; an empty `[]` or a session override replaces it.
+`disabledExtensions` is not path-scoped: only `enabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` accept the `path:` form. Like other array settings it is replaced, not merged, by a higher-precedence layer.
 
 Browse the ids interactively with `/extensions`, which lists every discovered context file with its level, source, and current state, and toggles the same setting.
 
