@@ -16,7 +16,7 @@ it.each([
 		"idle state",
 		reconcileGuestIdleHostState,
 		false,
-		{ end: 1, start: 0, clear: [["turn"]], ensure: 0, run: [[false]] },
+		{ end: 1, start: 0, clear: [["turn"]], ensure: 0, run: [[false, {}]] },
 	],
 	// Streaming state frame: live turns keep the meter open.
 	["streaming state", reconcileGuestIdleHostState, true, { end: 0, start: 0, clear: [], ensure: 0, run: [] }],
@@ -24,26 +24,26 @@ it.each([
 		"idle snapshot",
 		reconcileGuestSnapshotHostState,
 		false,
-		{ end: 1, start: 0, clear: [["turn"]], ensure: 0, run: [[false]] },
+		{ end: 1, start: 0, clear: [["turn"]], ensure: 0, run: [[false, {}]] },
 	],
 	// F4: a guest that missed `agent_start` mid-stream showed no spinner while the host kept working.
 	[
 		"streaming snapshot",
 		reconcileGuestSnapshotHostState,
 		true,
-		{ end: 0, start: 1, clear: [], ensure: 1, run: [[true]] },
+		{ end: 0, start: 1, clear: [], ensure: 1, run: [[true, {}]] },
 	],
 ] as const)("reconciles a guest's activity UI from an %s", (_, reconcile, streaming, expected) => {
 	const markActivityEnd = mock(() => {});
 	const markActivityStart = mock(() => {});
 	const clearWorking = mock((_kind?: string) => true);
 	const ensureWorkingRow = mock(() => {});
-	const reconcileMainRun = mock((_running: boolean) => {});
+	const reconcileMainRun = mock((_running: boolean, _activity?: object) => {});
 	const ctx: GuestSnapshotActivityReconcilerCtx = {
 		statusLine: { markActivityEnd, markActivityStart },
 		clearWorking,
 		ensureWorkingRow,
-		eventController: { reconcileMainRun },
+		eventController: { reconcileMainRun, reconcileHostViewActivity: async () => {} },
 	};
 	reconcile(ctx, streaming);
 	const received: Record<string, unknown> = {
