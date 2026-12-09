@@ -1587,6 +1587,11 @@ export interface AssistantMessage {
 	 */
 	errorFromAgentLoop?: boolean;
 	/**
+	 * True when the run threw this error and nothing marks it as a provider failure (no HTTP status,
+	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
+	 */
+	errorInternal?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
