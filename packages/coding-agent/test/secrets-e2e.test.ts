@@ -581,7 +581,10 @@ describe("session secret boundaries", () => {
 
 		// Switch secrets.enabled to "off" mid-session; outbound obfuscation stops, but prior placeholders still deobfuscate.
 		cfgSecretsEnabled.set(target.settings, "off");
-		await Bun.sleep(50);
+		const deadline = Date.now() + 2000;
+		while (target.obfuscator?.obfuscates() !== false && Date.now() < deadline) {
+			await Bun.sleep(5);
+		}
 		expect(target.obfuscator?.hasSecrets()).toBe(true);
 		expect(target.obfuscator?.obfuscates()).toBe(false);
 
@@ -593,11 +596,15 @@ describe("session secret boundaries", () => {
 				{ type: "toolCall", name: "bash", arguments: { name: "svc", command: `echo ${ephemeral.placeholder}` } },
 			],
 		}));
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${EPHEMERAL_SECRET}` } }],
+		}));
 		model.push(() => ({ content: ["done"] }));
 		await target.prompt("Turn 2");
 
-		expect(execute).toHaveBeenCalledTimes(2);
+		expect(execute).toHaveBeenCalledTimes(3);
 		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(execute.mock.calls[2]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
 
 		const toolResults = target.messages.filter(m => m.role === "toolResult");
 		const turn2ResultText = toolResults[1]?.content
@@ -612,6 +619,13 @@ describe("session secret boundaries", () => {
 			.map(c => c.text)
 			.join("");
 		expect(svcResultText).toContain("persistent shell service");
+
+		// Calls without placeholder substitution must not force-redact output once secrets.enabled is "off".
+		const plainResultText = toolResults[3]?.content
+			.filter((c): c is { type: "text"; text: string } => c.type === "text")
+			.map(c => c.text)
+			.join("");
+		expect(plainResultText).toBe(`got ${EPHEMERAL_SECRET}`);
 	});
 
 	it("preserves ephemeral pasted grants across branch(entryId) and branchFromBtw()", async () => {
