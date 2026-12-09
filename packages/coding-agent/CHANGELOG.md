@@ -53,6 +53,7 @@
 
 ### Fixed
 
+- Codex and Kiro accounts that join after model discovery ran (a new `/login`, or logins lent by an extension's `credentials` source) now share load with the other accounts and are used for `/ultrafast` when their plan offers it; before, requests kept returning to the accounts discovery had seen
 - `omp git` AI staging now brings along the imports and callers its picked changes need, and stages new files before hunks so a failure no longer leaves them out
 - Fixed an `ask` form freezing, Ctrl+C included, when a video file was dropped into a free-text answer; the path now lands as text
 - Long sessions no longer grow memory with every compaction: tool results, outputs and reasoning the model's context no longer holds move to a temporary file beside the session and load back when the tree, export or history needs them, so a session that compacted hundreds of times keeps about the memory of its current context
