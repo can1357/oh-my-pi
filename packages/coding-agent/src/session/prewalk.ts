@@ -534,6 +534,8 @@ export class PrewalkCoordinator {
 
 		const hasToolResults = context.toolResults.length > 0;
 		if (this.#planInjected && hasToolResults) {
+			// Only the first nudge is free; later ones need a todo turn (the plan → todo →
+			// prose → write flow), so read-only turns cannot re-arm continuation forever.
 			if (
 				this.#continueNudgesSent === 0 ||
 				(todoSucceeded && this.#continueNudgesSent < MAX_PREWALK_CONTINUE_NUDGES)
@@ -542,17 +544,15 @@ export class PrewalkCoordinator {
 			}
 		} else if (this.#continuePending) {
 			this.#continuePending = false;
-			if (this.#continueNudgesSent < MAX_PREWALK_CONTINUE_NUDGES) {
-				this.#continueNudgesSent++;
-				this.#host.agent.steer({
-					role: "custom",
-					customType: PREWALK_CONTINUE_MESSAGE_TYPE,
-					content: prewalkContinuePrompt,
-					attribution: "agent",
-					display: false,
-					timestamp: Date.now(),
-				});
-			}
+			this.#continueNudgesSent++;
+			this.#host.agent.steer({
+				role: "custom",
+				customType: PREWALK_CONTINUE_MESSAGE_TYPE,
+				content: prewalkContinuePrompt,
+				attribution: "agent",
+				display: false,
+				timestamp: Date.now(),
+			});
 		}
 
 		if (!this.#planInjected) {
