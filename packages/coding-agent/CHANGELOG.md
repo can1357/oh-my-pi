@@ -7,7 +7,7 @@
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 
 ### Fixed
-- Fixed `omp --help` on Windows failing to load the native addon when Bun runs with `--no-addons`; startup dotenv reading no longer expands the project path until a child shell needs it ([#21705](https://github.com/can1357/oh-my-pi/pull/21705) by [@jchanghong023](https://github.com/jchanghong023))
+- Fixed `omp --help` on Windows failing to load the native addon when Bun runs with `--no-addons` ([#21705](https://github.com/can1357/oh-my-pi/pull/21705) by [@jchanghong023](https://github.com/jchanghong023))
 
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
