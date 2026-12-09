@@ -59,7 +59,7 @@
 - `tab.screenshot` retries once when the page has not committed a frame right after a navigation, scroll or resize
 - Tool command `--help` now lists map parameters as `<JSON_OBJECT>` flags, and those flags accept a JSON object ([#22307](https://github.com/can1357/oh-my-pi/issues/22307))
 - Python programs run by the bash tool no longer see omp's touch-hook module `_omp_pyhook` in `sys.modules` ([#22309](https://github.com/can1357/oh-my-pi/issues/22309))
-- Fixed `/login` hiding the copyable sign-in URL for grouped providers (Kimi Code Global and friends): the dialog now shows the hyperlinked URL itself instead of the `Open sign-in page` label, and a height-capped dialog shows the whole URL or none of it ([#22259](https://github.com/can1357/oh-my-pi/issues/22259))
+- Fixed `/login` hiding the copyable sign-in URL for grouped providers (Kimi Code Global and friends): the dialog now shows the hyperlinked URL itself instead of the `Open sign-in page` label, and a height-capped dialog shows the whole URL or none of it ([#22303](https://github.com/can1357/oh-my-pi/pull/22303) by [@koeria](https://github.com/koeria))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Pressing Enter on an empty composer again while the interrupt's queued message is being sent no longer cancels it and leaves an extra empty "Interrupted by user" reply
 - The connection line now shows when you open an agent whose request is already waiting or stalled
