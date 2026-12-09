@@ -352,6 +352,7 @@ export interface ToolSession {
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
+				| "getStorage"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 			>

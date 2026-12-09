@@ -24,6 +24,7 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
@@ -312,7 +313,7 @@ function rootSession(): AgentSession {
 	const agent = new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm });
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(cwd),
+		sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
 		settings,
 		modelRegistry,
 		agentId: MAIN_AGENT_ID,
@@ -339,7 +340,9 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(failures).toEqual([]);
 		// The warm-up session registered only in its private registry.
 		expect(AgentRegistry.global().list()).toEqual([]);
-		const result = await runSubprocess(runOptions("AfterWarmUp", "ping"));
+		const result = await runSubprocess(
+			runOptions("AfterWarmUp", "ping", { sessionStorage: new FileSessionStorage() }),
+		);
 		expect(result.error).toBeUndefined();
 		expect(result.exitCode).toBe(0);
 		expect(mirrorOf(AgentRegistry.global().get("AfterWarmUp")?.session).home).toBe(worker.threadId);
