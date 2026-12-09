@@ -57,6 +57,7 @@ import {
 	type CollabHostPublication,
 	type CollabHostRegistrySource,
 	type CollabHostSnapshot,
+	type CollabInputKind,
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
@@ -215,7 +216,7 @@ interface PendingCollabUiRequest {
 	/** Peers that were handed this dialog and can still answer it. */
 	recipients: Set<number>;
 	retainOnReconnect?: boolean;
-	ask?: boolean;
+	inputKind: CollabInputKind;
 }
 
 /**
@@ -382,11 +383,11 @@ export class CollabHost {
 	}
 
 	#inputKind(): CollabHostSnapshot["inputKind"] {
-		let kind: "ask" | "dialog" | null = null;
-		for (const { request, ask } of this.#pendingUi.values()) {
-			if (request.kind === "select" && request.approval) return "approval";
-			if (ask) kind = "ask";
-			else kind ??= "dialog";
+		let kind: CollabInputKind | null = null;
+		for (const { inputKind } of this.#pendingUi.values()) {
+			if (inputKind === "approval") return inputKind;
+			if (inputKind === "ask") kind = inputKind;
+			else kind ??= inputKind;
 		}
 		return kind;
 	}
@@ -483,7 +484,7 @@ export class CollabHost {
 			recipients,
 			settle,
 			retainOnReconnect: options?.retainOnReconnect,
-			ask: options?.ask,
+			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
 		});
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;
