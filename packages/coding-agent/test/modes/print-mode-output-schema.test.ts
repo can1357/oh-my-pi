@@ -299,19 +299,18 @@ describe("print mode with an output schema", () => {
 		firstResponse: () => MockResponse = () => yieldCall({ answer: "first" }),
 		printWake?: boolean,
 	): Promise<{ code: number; mock: MockModel }> {
-		let session: AgentSession | undefined;
 		let call = 0;
 		const mock = createMockModel({
 			handler: async () => {
 				if (call++ > 0) {
-					afterFirst?.(session!, call - 1);
+					afterFirst?.(session, call - 1);
 					return prose("noted");
 				}
-				await start(session!);
+				await start(session);
 				return firstResponse();
 			},
 		});
-		session = await open(mock, undefined, { printWake });
+		const session = await open(mock, undefined, { printWake });
 		const code = await runPrintMode(session, {
 			mode: "text",
 			initialMessage: "answer with the schema",
