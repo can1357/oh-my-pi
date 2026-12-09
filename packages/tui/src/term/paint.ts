@@ -17,6 +17,7 @@ import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/stor
 import type { UiKind, UiNode } from "../node";
 import { type Accessor, computed, createRoot, signal } from "../reactive";
 import type { Theme } from "../theme/contract";
+import { sameSelection, type SelectionRow } from "./selection";
 
 /** A cell position inside a block. */
 export interface Cell {
@@ -47,6 +48,8 @@ export interface Block {
 	readonly cursor?: Cell;
 	/** Mouse targets, in this block's coordinates. */
 	readonly hits?: readonly Hit[];
+	/** Structured selection/copy metadata parallel to `rows`, in this block's coordinates. */
+	readonly selection?: readonly SelectionRow[];
 	/**
 	 * Leading rows that can no longer change while the node streams (an
 	 * answer's finished paragraphs): the main surface may move them into
@@ -112,6 +115,7 @@ function sameBlock(a: Block, b: Block): boolean {
 				return false;
 		}
 	}
+	if (!sameSelection(a.selection, b.selection)) return false;
 	return true;
 }
 

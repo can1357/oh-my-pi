@@ -15,6 +15,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { BLANK_LINE_ROW, DECORATIVE_ROW, type SelectionRow, wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { argsSummaryCells, visibleArgKeys } from "../../tools/args";
@@ -98,7 +99,7 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 		const lines = output.map(line => theme.fg("toolOutput", line));
 		output = undefined;
 		if (card.expanded) {
-			for (const line of lines) rows.push(...wrap(line, content));
+			rows.push(...lines);
 			return;
 		}
 		const shown = lines.length > COLLAPSED_LINES ? lines.slice(0, COLLAPSED_LINES) : lines;
@@ -141,12 +142,33 @@ export function defaultCard(theme: Theme, card: DefaultCard, width: number): Blo
 	const content = Math.max(1, width - 2);
 	const row = (text: string): string => tintRow(theme, card.tint, ` ${text}`, width);
 	const pad = tintRow(theme, card.tint, "", width);
-	const title = titleRows(card, theme, content);
-	const rows = [pad];
-	for (const line of title) rows.push(row(line));
-	for (const line of bodyRows(card, theme, content)) rows.push(row(line));
+	const head = `${card.glyph} ${theme.fg(card.titleColor ?? "accent", card.title)}`;
+	const inlineArgs = card.inline && !card.expanded ? argsRecord(card.args) : undefined;
+	const wrappedTitle =
+		inlineArgs && visibleArgKeys(inlineArgs).length > 0
+			? (() => {
+					const budget = Math.max(MIN_SUMMARY, content - visibleWidth(head) - 1);
+					const cut = truncate(`${head} ${theme.fg("dim", argsSummaryCells(inlineArgs, budget))}`, content);
+					return wrapWithSelection(cut, content, 1);
+				})()
+			: wrapWithSelection(head, content, 1);
+	const rows = [pad, ...wrappedTitle.rows.map(row)];
+	const selection: SelectionRow[] = [DECORATIVE_ROW, ...wrappedTitle.selection];
+	for (const line of bodyRows(card, theme, content)) {
+		if (line === "") {
+			rows.push(row(""));
+			selection.push(BLANK_LINE_ROW);
+		} else {
+			const wrapped = wrapWithSelection(line, content, 1);
+			for (let i = 0; i < wrapped.rows.length; i++) {
+				rows.push(row(wrapped.rows[i]!));
+				selection.push(wrapped.selection[i]!);
+			}
+		}
+	}
 	rows.push(pad);
-	return { rows, heading: 1 + title.length };
+	selection.push(DECORATIVE_ROW);
+	return { rows, selection, heading: 1 + wrappedTitle.rows.length };
 }
 
 /** A generic card's rows at `width`, unpadded and untinted (`tint` unread): a card nested in another tool's frame. */

@@ -5,11 +5,20 @@
  * Shared by the read and eval looks.
  */
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type SelectionRow, selectionRowsOf, sliceSelection, wrapWithSelection } from "@oh-my-pi/pi-tui/term/selection";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { expandHint, frameInner, frameRows, hangingWrap, statusIcon } from "./frame";
+import {
+	expandHint,
+	type FrameSection,
+	frameBlock,
+	frameInner,
+	hangingWrap,
+	hangingWrapBlock,
+	statusIcon,
+} from "./frame";
 
 /** A cell's state. */
 export type CellStatus = "pending" | "running" | "warning" | "complete" | "error";
@@ -159,31 +168,118 @@ export function codeCellLines(cx: PaintContext, cell: CodeCell, width: number): 
 	return lines;
 }
 
-/** A framed code cell at `width`. */
-export function codeCellRows(cx: PaintContext, cell: CodeCell, width: number): string[] {
+/** The source block of a code cell at the frame's inner width, preserving soft wraps and excluding line-number gutters. */
+function codeCellContentBlock(cx: PaintContext, cell: CodeCell, width: number): Block {
+	const theme = cx.theme;
+	const inner = Math.max(1, frameInner(width));
+	const codeMax = cell.codeMaxLines ?? 12;
+	const raw = terminalLines(replaceTabs(cell.code ?? ""));
+	const shownCount = cell.expanded ? raw.length : Math.min(raw.length, codeMax);
+	const hidden = raw.length - shownCount;
+	const tail = cell.codeTail === true && !cell.expanded && hidden > 0;
+	const start = tail ? raw.length - shownCount : 0;
+	const code = highlightCode(raw.slice(start, start + shownCount).join("\n"), cell.language, theme);
+	let numbers: readonly (number | null)[] | undefined;
+	if (cell.codeLineNumbers) numbers = cell.codeLineNumbers.slice(start, start + shownCount);
+	else if (cell.codeStartLine !== undefined)
+		numbers = Array.from({ length: shownCount }, (_, i) => cell.codeStartLine! + start + i);
+	let gutter = 0;
+	if (numbers) {
+		let max = 0;
+		for (const n of numbers) if (n !== null && n !== undefined && n > max) max = n;
+		if (max > 0) gutter = Math.max(2, String(max).length);
+	}
+	const rows: string[] = [];
+	const selection: SelectionRow[] = [];
+	if (gutter > 0 && numbers) {
+		for (let i = 0; i < code.length; i++) {
+			const n = numbers[i];
+			const label = n !== null && n !== undefined ? String(n).padStart(gutter, " ") : " ".repeat(gutter);
+			const wrapped = hangingWrapBlock(theme.fg("dim", `${label} `), " ".repeat(gutter + 1), code[i]!, inner, false);
+			rows.push(...wrapped.rows);
+			selection.push(...selectionRowsOf(wrapped));
+		}
+	} else {
+		for (const line of code) {
+			const wrapped = wrapWithSelection(line, inner);
+			rows.push(...wrapped.rows);
+			selection.push(...wrapped.selection);
+		}
+	}
+	if (hidden > 0) {
+		const padWidth = gutter > 0 ? gutter + 1 : 0;
+		const pad = " ".repeat(padWidth);
+		const hint = cell.expanded ? "" : ` ${expandHint(theme)}`;
+		const label = tail
+			? `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}${hint}`
+			: `${moreLines(hidden)}${hint}`;
+		const styledHint = theme.fg("dim", label);
+		const wrappedHint =
+			padWidth > 0 && inner > padWidth
+				? (() => {
+						const w = wrapWithSelection(styledHint, inner - padWidth, padWidth);
+						return { rows: w.rows.map(r => `${pad}${r}`), selection: w.selection };
+					})()
+				: wrapWithSelection(theme.fg("dim", `${pad}${label}`), inner);
+		if (tail) {
+			rows.unshift(...wrappedHint.rows);
+			selection.unshift(...wrappedHint.selection);
+		} else {
+			rows.push(...wrappedHint.rows);
+			selection.push(...wrappedHint.selection);
+		}
+	}
+	return { rows, selection };
+}
+
+/** A framed code cell as a `Block` at `width`. */
+export function codeCellBlock(cx: PaintContext, cell: CodeCell, width: number): Block {
 	const theme = cx.theme;
 	const output = cellOutputLines(theme, cell.output, cell.expanded, cell.outputMaxLines ?? 6);
-	const sections: { label?: string; lines: readonly string[] }[] = [{ lines: codeCellLines(cx, cell, width) }];
+	const sections: FrameSection[] = [{ block: codeCellContentBlock(cx, cell, width) }];
 	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });
-	return frameRows(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
+	return frameBlock(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
+}
+
+/** A framed code cell at `width`. */
+export function codeCellRows(cx: PaintContext, cell: CodeCell, width: number): string[] {
+	return [...codeCellBlock(cx, cell, width).rows];
+}
+
+/** What a Markdown cell shows: pre-painted rows or a full `Block` carrying selection metadata. */
+export type MarkdownCell = Omit<CodeCell, "code" | "language"> & {
+	readonly rendered: readonly string[] | Pick<Block, "rows" | "selection">;
+	readonly contentMaxLines?: number;
+};
+
+/** A framed Markdown cell as a `Block` at `width`. */
+export function markdownCellBlock(cx: PaintContext, cell: MarkdownCell, width: number): Block {
+	const theme = cx.theme;
+	const max = cell.contentMaxLines ?? 12;
+	const source: Pick<Block, "rows" | "selection"> = Array.isArray(cell.rendered)
+		? { rows: cell.rendered }
+		: (cell.rendered as Pick<Block, "rows" | "selection">);
+	const keep = cell.expanded ? source.rows.length : Math.min(source.rows.length, max);
+	const hidden = source.rows.length - keep;
+	const rows = source.rows.slice(0, keep);
+	const selection = source.selection ? sliceSelection(source.selection, 0, keep) : undefined;
+	if (hidden > 0) {
+		const hint = theme.fg("dim", `${moreLines(hidden)}${cell.expanded ? "" : ` ${expandHint(theme)}`}`);
+		if (selection) {
+			const wrappedHint = wrapWithSelection(hint, Math.max(1, frameInner(width)));
+			rows.push(...wrappedHint.rows);
+			selection.push(...wrappedHint.selection);
+		} else {
+			rows.push(hint);
+		}
+	}
+	const output = cellOutputLines(theme, cell.output, cell.expanded, cell.outputMaxLines ?? 6);
+	const sections: FrameSection[] = [selection ? { block: { rows, selection } } : { lines: rows }];
+	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });
+	return frameBlock(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
 }
 
 /** A framed Markdown cell at `width`: the rendered rows (cut to `contentMaxLines` collapsed) and the output. */
-export function markdownCellRows(
-	cx: PaintContext,
-	cell: Omit<CodeCell, "code" | "language"> & {
-		readonly rendered: readonly string[];
-		readonly contentMaxLines?: number;
-	},
-	width: number,
-): string[] {
-	const theme = cx.theme;
-	const max = cell.contentMaxLines ?? 12;
-	const shown = cell.expanded ? [...cell.rendered] : cell.rendered.slice(0, max);
-	const hidden = cell.rendered.length - shown.length;
-	if (hidden > 0) shown.push(theme.fg("dim", `${moreLines(hidden)}${cell.expanded ? "" : ` ${expandHint(theme)}`}`));
-	const output = cellOutputLines(theme, cell.output, cell.expanded, cell.outputMaxLines ?? 6);
-	const sections: { label?: string; lines: readonly string[] }[] = [{ lines: shown }];
-	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });
-	return frameRows(theme, width, { head: cellHead(cx, cell), sections, ...cellFrame(cell.status) });
+export function markdownCellRows(cx: PaintContext, cell: MarkdownCell, width: number): string[] {
+	return [...markdownCellBlock(cx, cell, width).rows];
 }

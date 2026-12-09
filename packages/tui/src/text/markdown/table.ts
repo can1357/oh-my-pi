@@ -3,7 +3,16 @@
  * width when the table fits, else shrink toward their longest word (capped at
  * 30 cells) and wrap; below one cell per column the raw source is shown.
  */
-import { padTo, spaces, truncate, visibleWidth, wrap } from "../width";
+import {
+	clipSelection,
+	DECORATIVE_ROW,
+	type SelectionJoin,
+	type SelectionRow,
+	type SelectionSegment,
+	trimmedEndCol,
+	wrapWithSelection,
+} from "../../term/selection";
+import { padTo, spaces, truncate, visibleWidth, wrapWithBreaks } from "../width";
 import type { Tokens } from "./lexer";
 
 /** Longest unbroken word a column insists on fitting. */
@@ -44,12 +53,35 @@ function lineWidths(text: string): number[] {
 	return text.split("\n").map(visibleWidth);
 }
 
-function cellLines(text: string, width: number, clamp = true): string[] {
+interface CellLines {
+	readonly lines: string[];
+	readonly breaks: SelectionJoin[];
+}
+
+function cellLinesWithBreaks(text: string, width: number, clamp = true): CellLines {
 	const cellWidth = Math.max(1, width);
-	const lines = wrap(text, cellWidth);
-	while (lines.length > 1 && lines.at(-1) === "") lines.pop();
-	if (lines.length === 0) lines.push("");
-	return lines.map(line => `${clamp && visibleWidth(line) > cellWidth ? truncate(line, cellWidth) : line}${CELL_END}`);
+	const wrapped = wrapWithBreaks(text, cellWidth);
+	const lines = wrapped.rows;
+	const breaks = wrapped.breaks;
+	while (lines.length > 1 && lines.at(-1) === "") {
+		lines.pop();
+		breaks.pop();
+	}
+	if (lines.length === 0) {
+		lines.push("");
+		breaks.push("newline");
+	}
+	breaks[breaks.length - 1] = "newline";
+	return {
+		lines: lines.map(
+			line => `${clamp && visibleWidth(line) > cellWidth ? truncate(line, cellWidth) : line}${CELL_END}`,
+		),
+		breaks,
+	};
+}
+
+function cellLines(text: string, width: number, clamp = true): string[] {
+	return cellLinesWithBreaks(text, width, clamp).lines;
 }
 
 /** Whether every box character draws one cell: then each grid row is exactly as wide as its columns say. */
@@ -120,17 +152,28 @@ export function fitColumns(natural: readonly number[], words: readonly number[],
 	return widths;
 }
 
+/** Rendered Markdown table rows paired with cell-aware selection metadata. */
+export interface RenderedTable {
+	readonly rows: string[];
+	readonly selection: SelectionRow[];
+}
+
 /**
- * Rows of `token` at `width`. `openCell` is the cell of the last row still
- * being written while streaming: it does not size its column (rows above
+ * Rows and structured cell selection metadata of `token` at `width`. `openCell` is the cell of
+ * the last row still being written while streaming: it does not size its column (rows above
  * keep their layout) and its row keeps the height its finished cells need.
  */
-export function renderTable(env: TableEnvironment, token: Tokens.Table, width: number, openCell = -1): string[] {
+export function renderTableWithSelection(
+	env: TableEnvironment,
+	token: Tokens.Table,
+	width: number,
+	openCell = -1,
+): RenderedTable {
 	const count = token.header.length;
-	if (count === 0) return [];
+	if (count === 0) return { rows: [], selection: [] };
 	const overhead = 3 * count + 1;
 	const available = width - overhead;
-	if (available < count) return wrap(token.raw.replace(/\n+$/, ""), width);
+	if (available < count) return wrapWithSelection(token.raw.replace(/\n+$/, ""), width);
 
 	const headerTexts = token.header.map(cell => env.cellText(cell, true));
 	const bodyTexts = token.rows.map(row => row.map(cell => env.cellText(cell, false)));
@@ -151,42 +194,96 @@ export function renderTable(env: TableEnvironment, token: Tokens.Table, width: n
 
 	const { box } = env;
 	const h = box.horizontal;
+	const vWidth = visibleWidth(box.vertical);
+	const cellStarts: number[] = [];
+	const cellEnds: number[] = [];
+	let col = vWidth + 1;
+	for (let i = 0; i < widths.length; i++) {
+		cellStarts.push(col);
+		cellEnds.push(col + widths[i]!);
+		col += widths[i]! + 2 + vWidth;
+	}
 	const rule = (left: string, join: string, right: string): string =>
 		`${left}${h}${widths.map(w => h.repeat(w)).join(`${h}${join}${h}`)}${h}${right}`;
 	const aligns: Align[] = token.header.map((cell, i) => cell.align ?? token.align[i] ?? null);
 	const out: string[] = [rule(box.topLeft, box.teeDown, box.topRight)];
+	const selection: SelectionRow[] = [DECORATIVE_ROW];
 	const pushRow = (
+		rowIndex: number,
 		texts: readonly string[],
 		style: ((text: string) => string) | undefined,
 		cells: readonly Tokens.TableCell[],
 		open = -1,
 	): void => {
-		const lines = widths.map((w, i) => cellLines(texts[i] ?? "", w));
-		let height = Math.max(...lines.map(l => l.length));
-		if (open >= 0 && lines[open]) {
-			height = Math.max(1, ...lines.filter((_, i) => i !== open).map(l => l.length));
-			if (lines[open]!.length > height) lines[open] = heldLines(lines[open]!, height, widths[open]!);
+		const wrapped = widths.map((w, i) => cellLinesWithBreaks(texts[i] ?? "", w));
+		let height = Math.max(...wrapped.map(cell => cell.lines.length));
+		if (open >= 0 && wrapped[open]) {
+			height = Math.max(1, ...wrapped.filter((_, i) => i !== open).map(cell => cell.lines.length));
+			if (wrapped[open]!.lines.length > height) {
+				const keptBreaks = wrapped[open]!.breaks.slice(0, height);
+				keptBreaks[height - 1] = "newline";
+				wrapped[open] = { lines: heldLines(wrapped[open]!.lines, height, widths[open]!), breaks: keptBreaks };
+			}
 		}
+		const topRow = out.length;
+		const bottomRow = topRow + height - 1;
 		for (let line = 0; line < height; line++) {
+			const segments: SelectionSegment[] = [];
 			const parts = widths.map((w, i) => {
-				const text = aligned(lines[i]![line] ?? "", w, cells[i]?.align ?? aligns[i] ?? null);
+				const cell = wrapped[i]!;
+				const align = cells[i]?.align ?? aligns[i] ?? null;
+				const rawLine = cell.lines[line];
+				const cellStartCol = cellStarts[i]!;
+				const cellEndCol = cellEnds[i]!;
+				const table = { tableId: 0, rowIndex, colIndex: i, topRow, bottomRow, cellStartCol, cellEndCol };
+				if (rawLine === undefined) {
+					segments.push({ startCol: cellStartCol, endCol: cellStartCol, join: "newline", table });
+				} else {
+					const rawWidth = Math.min(w, visibleWidth(rawLine));
+					const textEnd = Math.min(rawWidth, trimmedEndCol(rawLine));
+					const gap = Math.max(0, w - rawWidth);
+					const leftPad = align === "right" ? gap : align === "center" ? Math.floor(gap / 2) : 0;
+					const startCol = cellStartCol + leftPad;
+					const endCol = Math.min(cellEndCol, startCol + textEnd);
+					const join = line < cell.lines.length - 1 ? (cell.breaks[line] ?? "newline") : "newline";
+					segments.push({ startCol, endCol, join, table });
+				}
+				const text = aligned(rawLine ?? "", w, align);
 				return style ? style(text) : text;
 			});
 			out.push(`${box.vertical} ${parts.join(` ${box.vertical} `)} ${box.vertical}`);
+			selection.push({ segments });
 		}
 	};
-	pushRow(headerTexts, env.tableHeader, token.header);
+	pushRow(0, headerTexts, env.tableHeader, token.header);
 	const separator = rule(box.teeRight, box.cross, box.teeLeft);
 	out.push(separator);
+	selection.push(DECORATIVE_ROW);
 	token.rows.forEach((row, index) => {
-		pushRow(bodyTexts[index]!, undefined, row, index === lastRow ? growing : -1);
-		if (index < token.rows.length - 1) out.push(separator);
+		pushRow(index + 1, bodyTexts[index]!, undefined, row, index === lastRow ? growing : -1);
+		if (index < token.rows.length - 1) {
+			out.push(separator);
+			selection.push(DECORATIVE_ROW);
+		}
 	});
 	out.push(rule(box.bottomLeft, box.teeUp, box.bottomRight));
+	selection.push(DECORATIVE_ROW);
 	// Cell lines are cut to their column and padded to it, so with a narrow box every row is
 	// `overhead` plus the column widths wide; only a grid wider than `width` needs measuring.
 	let gridWidth = overhead;
 	for (const w of widths) gridWidth += w;
-	if (gridWidth <= width && narrowBox(box)) return out;
-	return out.map(row => (visibleWidth(row) > width ? padTo(row, width) : row));
+	if (gridWidth <= width && narrowBox(box)) return { rows: out, selection };
+	return {
+		rows: out.map(row => (visibleWidth(row) > width ? padTo(row, width) : row)),
+		selection: clipSelection(selection, width),
+	};
+}
+
+/**
+ * Rows of `token` at `width`. `openCell` is the cell of the last row still
+ * being written while streaming: it does not size its column (rows above
+ * keep their layout) and its row keeps the height its finished cells need.
+ */
+export function renderTable(env: TableEnvironment, token: Tokens.Table, width: number, openCell = -1): string[] {
+	return renderTableWithSelection(env, token, width, openCell).rows;
 }
