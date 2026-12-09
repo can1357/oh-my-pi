@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a WPF `scroll` with both `dx` and `dy` no longer throws `InputFailed` when one axis is at its end and the other has no UI Automation scroll container under the point: nothing is sent and it throws `BackgroundUnavailable`, so by default the scroll reruns with a real wheel in takeover ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes
@@ -11,10 +15,6 @@
 ### Fixed
 
 - Canary builds now clean up native addon caches left by older releases, as release builds do
-
-### Fixed
-
-- On Windows, a WPF `scroll` with both `dx` and `dy` no longer throws `InputFailed` when one axis is at its end and the other has no UI Automation scroll container under the point: nothing is sent and it throws `BackgroundUnavailable`, so by default the scroll reruns with a real wheel in takeover.
 
 ## [19.4.10] - 2026-12-09
 
