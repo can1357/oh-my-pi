@@ -181,10 +181,12 @@ function resolveLength(value: unknown, fontPx: number, advancePx: number, dpi: n
 /**
  * WT renders with Consolas when no configured face is installed
  * (`AtlasEngine::_resolveFontMetrics`), except Cascadia Mono / Code, which WT
- * ships with itself and so always finds even where Windows lacks them.
+ * ships with itself and so always finds even where Windows lacks them: faces
+ * listed after one of those are never used.
  */
 function withFallbackFace(faces: readonly string[]): readonly string[] {
-	return faces.some(face => /^cascadia (?:mono|code)$/i.test(face)) ? faces : [...faces, FALLBACK_FONT_FACE];
+	const bundled = faces.findIndex(face => /^cascadia (?:mono|code)$/i.test(face));
+	return bundled >= 0 ? faces.slice(0, bundled + 1) : [...faces, FALLBACK_FONT_FACE];
 }
 
 /** The font settings WT renders a profile's cells with. */

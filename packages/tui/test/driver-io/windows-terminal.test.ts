@@ -155,7 +155,7 @@ describe("fontConfigFromSettings", () => {
 			"Segoe UI Emoji",
 			"Consolas",
 		]);
-		expect(fontConfigFromSettings(withDefaults({ face: "Cascadia Code" }), undefined).faces).toEqual([
+		expect(fontConfigFromSettings(withDefaults({ face: "Cascadia Code, Iosevka" }), undefined).faces).toEqual([
 			"Cascadia Code",
 		]);
 	});
