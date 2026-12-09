@@ -38,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
-import { TIER_RANK } from "../tools/approval";
+import { TIER_RANK } from "../permissions";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";

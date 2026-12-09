@@ -55,6 +55,14 @@ pub struct ApprovalAndClause {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCommandRef {
+	/// Quote-decoded command words (`argv[0]` is the executable).
+	pub argv:              Vec<String>,
+	/// Indices into `argv` whose source word contained an unquoted glob.
+	pub glob_word_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashApprovalAnalysis {
 	/// False when the shell parser rejected the command as a syntax error.
 	pub valid:                  bool,
@@ -63,6 +71,10 @@ pub struct BashApprovalAnalysis {
 	pub single:                 Option<ApprovalSimpleCommand>,
 	pub and_chain:              Option<Vec<ApprovalAndClause>>,
 	pub restriction_segments:   Vec<String>,
+	/// Every simple command collected across the AST (including pipes,
+	/// redirections, `;`, `||`, subshells, and command substitutions) for
+	/// capability restriction (`deny`/`prompt`/`nudge`) evaluation.
+	pub restriction_commands:   Vec<ApprovalCommandRef>,
 	/// True when nested substitution scanning hit its depth limit or an unparsed
 	/// body; callers must merge fallback segments.
 	pub restriction_incomplete: bool,
@@ -631,12 +643,13 @@ fn analyze_and_clause(
 struct SegmentCollector {
 	features:   Features,
 	out:        Vec<String>,
+	commands:   Vec<ApprovalCommandRef>,
 	incomplete: bool,
 }
 
 impl SegmentCollector {
 	const fn new(features: Features) -> Self {
-		Self { features, out: Vec::new(), incomplete: false }
+		Self { features, out: Vec::new(), commands: Vec::new(), incomplete: false }
 	}
 
 	fn collect_program(&mut self, program: &Program, src: &str, depth: usize) {
@@ -677,13 +690,15 @@ impl SegmentCollector {
 					self.collect_assign_nested(assign, src, depth);
 				}
 				let mut word_tokens = Vec::new();
+				let mut glob_word_indices = Vec::new();
 				for item in ordered {
 					match item {
 						SimpleArg::Word(word) => {
 							let d = WordDecoder::decode(word, src, false);
-							if !d.text.is_empty() {
-								word_tokens.push(d.text);
+							if d.has_unquoted_glob {
+								glob_word_indices.push(word_tokens.len() as u32);
 							}
+							word_tokens.push(d.text);
 							self.collect_word_nested(word, src, depth);
 						},
 						SimpleArg::Assign(assign) => {
@@ -694,6 +709,11 @@ impl SegmentCollector {
 							self.collect_assign_nested(assign, src, depth);
 						},
 					}
+				}
+				if !word_tokens.is_empty() {
+					self
+						.commands
+						.push(ApprovalCommandRef { argv: word_tokens.clone(), glob_word_indices });
 				}
 				if !cmd.redirs().is_empty() {
 					let raw_cmd = span_text(src, cmd.span()).trim();
@@ -1176,6 +1196,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 			single: None,
 			and_chain: None,
 			restriction_segments: Vec::new(),
+			restriction_commands: Vec::new(),
 			restriction_incomplete: false,
 		};
 	};
@@ -1219,6 +1240,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 		single,
 		and_chain,
 		restriction_segments: collector.out,
+		restriction_commands: collector.commands,
 		restriction_incomplete: collector.incomplete || chain_incomplete,
 	}
 }

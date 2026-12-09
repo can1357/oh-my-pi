@@ -24,10 +24,6 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
-	analyzeBashApproval,
-	type ApprovalAndClause,
-	type ApprovalSimpleCommand,
-	type BashApprovalAnalysis,
 	PipeStreams,
 	repairHeredocContinuations,
 	type ShellCommands,
@@ -36,6 +32,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
+import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
 import {
 	compileNotifyPattern,
 	formatAsyncJobLabel,
@@ -74,12 +71,19 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import {
+	type ApprovalMode,
+	buildToolPermissionRequest,
+	formatDenyMessage,
+	type PermissionDecision,
+	permissionService,
+	TIER_RANK,
+	truncateForPrompt,
+} from "../permissions";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { hostCommandUrls, urlBacking } from "./bash-host-urls";
-import { bashInterception } from "./bash-interceptor";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -90,19 +94,10 @@ import { formatOutputNotice } from "./output-meta-format";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory } from "./path-utils";
 import {
-	bashApprovalDialect,
-	clauseMutatesShellState,
-	extractLiteralAndChainFromAnalysis,
-	hasReinterpretableExecutionArg,
-	isCompoundLiteralClauseEligible,
-	NON_POSIX_CONTROL_RE,
-} from "./bash-approval-policy";
-import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
 	tokenizeShellSegments,
-	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
@@ -112,9 +107,6 @@ import type { ToolCommandDispatch } from "./tool-commands";
 
 import { cfgAsyncEnabled, cfgLaunchEnabled, cfgToolsMaxTimeout } from "./settings";
 import {
-	type BashApprovalPatternRule,
-	type BashPatternApproval,
-	cfgBashAllowedEnvVars,
 	cfgBashAllowCompoundCommands,
 	cfgBashAutoBackgroundEnabled,
 	cfgBashAutoBackgroundThresholdMs,
@@ -129,8 +121,6 @@ import { sessionShellSpeech } from "../tts/shell-speech";
 import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
 import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
 import type { SpotlightDetails } from "./details/spotlight";
-
-const BASH_PATTERN_APPROVAL_VALUES = new Set(["allow", "deny", "prompt"]);
 
 /**
  * Shape a shell command line for an ACP-conformant `terminal/create` request.
@@ -158,379 +148,6 @@ export function wrapShellLineForClientTerminal(
 ): { command: string; args: string[] } {
 	const finalLine = shellConfig.prefix ? `${shellConfig.prefix} ${line}` : line;
 	return { command: shellConfig.shell, args: [...shellConfig.args, finalLine] };
-}
-
-// Scan complete operands so a protected target can follow ordinary paths, but
-// never borrow an operand from a later shell command.
-const RM_WORD = /(?!#)(?:[^\s;&|()<>"'`\\]|\\[^\n]|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*')+/u;
-// Include individual home roots and the macOS backing paths for /etc and /var.
-const RM_PROTECTED_TARGET =
-	/(?:\/+(?:\.\/+)*(?:(?:Applications|bin|boot|dev|etc|lib(?:32|64|x32)?|opt|proc|root|sbin|sys|usr|var|Library|System|(?:home|Users)(?:\/+[^/\s;&|()<>"'`\\]+)?|private(?:\/+(?:etc|var))?)(?:\/+\.)*(?:\/+\*?)?|[.*])?|(?:~|\$(?:HOME|\{HOME\}))(?:\/+\.)*(?:\/+\*?)?)/u;
-const CRITICAL_RM_PATTERN = new RegExp(
-	String.raw`\brm[ \t]+(?:-[^\s;&|()<>"'\x60]+[ \t]+)*(?:-[a-z]*[rf][a-z]*|--recursive|--force)[ \t]+` +
-		String.raw`(?:${RM_WORD.source}[ \t]+)*?(["']?)${RM_PROTECTED_TARGET.source}\1(?=["'\x60]?(?:[\s;&|()<>]|$))`,
-	"iu",
-);
-
-/**
- * Bash patterns flagged as safety critical for approval policy.
- *
- * Kept intentionally tight: outside yolo, built-in critical patterns force a
- * prompt even when the user allows bash.
- * New patterns should target shapes that are virtually never legitimate in automation.
- */
-export const CRITICAL_BASH_PATTERNS = [
-	// Recursive/forced removal of the filesystem, system-directory, or home roots.
-	CRITICAL_RM_PATTERN,
-	// `--no-preserve-root` defeats coreutils' own refusal to recurse on `/`, so it is critical
-	// wherever it appears — including forms this list would otherwise reach only via the target.
-	/\brm\s+(?:-\S+\s+)*--no-preserve-root\b/i,
-	/\bsudo\s+rm\b/i, // any `sudo rm`.
-	/\bchmod\s+-R\s+[0-7]+\s+\//i, // `chmod -R 777 /`.
-	/\bchmod\s+-R\s+[ugoa+\-=rwxXst,]+\s+\//, // `chmod -R u+x /`, `chmod -R u+rwx,o+w /etc` (symbolic mode, root target).
-	/\bchown\s+-R\s+\S+\s+\//i, // `chown -R user /`.
-
-	// Fork bomb (a few common spacings).
-	/:\(\)\s*\{\s*:\s*\|\s*:/i,
-
-	// Disk / filesystem destruction.
-	/>\s*\/dev\/sd[a-z]/i, // write to disk device.
-	/\bmkfs(\.|\b)/i, // format filesystem.
-	// dd to a device. Write-only pseudo-device sinks (`of=/dev/null`, `/dev/stdout`, `/dev/fd/1`, …) are
-	// excluded: they cannot destroy data, and `dd … of=/dev/null` is the standard read-throughput idiom.
-	/\bdd\s+if=.+of=\/dev\/(?!(?:null|zero|stdout|stderr|tty|fd\/\d+)(?:[\s;&|)<>]|$))/i,
-	/\bshred\s+\/dev\//i,
-	/\bcryptsetup\b/i,
-
-	// System-config destruction.
-	/>\s*\/etc\/(?:passwd|shadow|sudoers)\b/i,
-	/\btee\s+(?:-a\s+)?\/etc\/(?:passwd|shadow|sudoers)\b/i, // `tee /etc/passwd`, `tee -a /etc/sudoers`.
-
-	// Remote-fetch-then-execute (curl/wget piped to a shell or process-subbed).
-	/\b(?:curl|wget|fetch)\b[^|]*\|\s*(?:bash|sh|zsh|fish)\b/i,
-	// Process-sub variants — `bash <(curl …)`, `source <(curl …)`, `. <(curl …)`. `.` and `source` are
-	// anchored to a command boundary so `find . -name` and similar don't false-positive.
-	/(?:^|[\s;&|(])(?:bash|sh|zsh|source|\.)\s+<\(\s*(?:curl|wget|fetch)\b/i,
-	// `eval "$(curl …)"` / `eval $(curl …)` / `eval \`curl …\``.
-	/\beval\s+["'`]?\$\(\s*(?:curl|wget|fetch)\b|\beval\s+`\s*(?:curl|wget|fetch)\b/i,
-
-	// Process/host control.
-	/\bkill\s+-9\s+1\b/, // kill PID 1.
-	// Process/host control — must sit at command position so `npm run reboot-tests`
-	// or `echo 'shutdown the queue'` don't false-positive.
-	/(?:^|[\s;&|(])(?:shutdown|poweroff|reboot|halt)(?:\s|$|[;|&])/i,
-	/(?:^|[\s;&|(])init\s+0\b/i,
-
-	// Network-shell exfil.
-	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
-] as const;
-
-function normalizeBashApprovalPattern(value: string): string {
-	return value.trim().replace(/\s+/gu, " ");
-}
-
-/**
- * Matches `text` against an anchored, case-sensitive `bash.patterns` glob whose only wildcard is `*`
- * (any run of characters). Linear in `text` per literal: the first and last literals are checked as
- * prefix and suffix, and each middle literal takes its leftmost occurrence after the previous one,
- * which is enough to decide a `*`-only glob. A `.*` regex backtracks polynomially on non-matching
- * input and blocks the event loop for minutes on multi-KB commands (#20591).
- */
-function bashApprovalPatternMatches(pattern: string, text: string): boolean {
-	const parts = pattern.split("*");
-	const head = parts[0];
-	if (parts.length === 1) return text === head;
-	const tail = parts[parts.length - 1];
-	const end = text.length - tail.length;
-	if (end < head.length || !text.startsWith(head) || !text.endsWith(tail)) return false;
-	let pos = head.length;
-	for (let i = 1; i < parts.length - 1; i++) {
-		const part = parts[i];
-		if (part.length === 0) continue;
-		const index = text.indexOf(part, pos);
-		if (index === -1 || index + part.length > end) return false;
-		pos = index + part.length;
-	}
-	return true;
-}
-
-function normalizeBashPatternApproval(value: unknown): BashPatternApproval | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.trim().toLowerCase();
-	return BASH_PATTERN_APPROVAL_VALUES.has(normalized) ? (normalized as BashPatternApproval) : undefined;
-}
-
-function normalizeBashAllowedEnvList(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value
-		.filter((entry): entry is string => typeof entry === "string")
-		.map(entry => entry.trim())
-		.filter(entry => entry.length > 0);
-}
-
-function getBashApprovalPatternRules(value: unknown): BashApprovalPatternRule[] {
-	if (!Array.isArray(value)) return [];
-	return value
-		.map(item => {
-			if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
-			const record = item as Record<string, unknown>;
-			if (typeof record.match !== "string") return undefined;
-			const match = normalizeBashApprovalPattern(record.match);
-			const approval = normalizeBashPatternApproval(record.approval);
-			const env = normalizeBashAllowedEnvList(record.env);
-			if (match.length === 0 || !approval) return undefined;
-			return env.length > 0 ? { match, approval, env } : { match, approval };
-		})
-		.filter((rule): rule is BashApprovalPatternRule => !!rule);
-}
-
-function commandMatchesBashApprovalPattern(command: string, pattern: string): boolean {
-	const normalizedCommand = normalizeBashApprovalPattern(command);
-	if (normalizedCommand.length === 0) return false;
-	return bashApprovalPatternMatches(pattern, normalizedCommand);
-}
-
-// Names match exactly: a wildcard such as `CARGO_*` would also admit
-// execution-redirecting variables (`CARGO_BUILD_RUSTC_WRAPPER`, `*_RUNNER`).
-function stripAllowedLeadingEnvAssignments(command: string, allowedEnvNames: readonly string[]): string | undefined {
-	if (allowedEnvNames.length === 0) return undefined;
-	return withoutLeadingEnvironmentAssignments(command, varName => allowedEnvNames.includes(varName)) ?? undefined;
-}
-
-// `deny`/`prompt` rules are matched per segment so a dangerous command buried in
-// a compound line (`cd x && rm -rf /`, `sleep 1 & rm -rf /`) is still caught,
-// including when prefixed by leading `NAME=value` environment assignments.
-function fallbackBashRestrictionSegments(command: string): string[] {
-	const candidates: string[] = [];
-	for (const words of tokenizeShellSegments(command)) {
-		if (words.length === 0) continue;
-		candidates.push(words.join(" "));
-		let firstCmdIndex = 0;
-		while (firstCmdIndex < words.length && isShellEnvironmentAssignment(words[firstCmdIndex]!)) {
-			firstCmdIndex++;
-		}
-		if (firstCmdIndex > 0 && firstCmdIndex < words.length) {
-			candidates.push(words.slice(firstCmdIndex).join(" "));
-		}
-	}
-	return candidates;
-}
-
-// `deny`/`prompt` matching: the rule fires when its glob matches the whole
-// command or any single segment of a compound command.
-function commandSegmentMatchesBashApprovalPattern(
-	command: string,
-	pattern: string,
-	restrictionSegments: readonly string[],
-): boolean {
-	const normalizedCommand = normalizeBashApprovalPattern(command);
-	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
-}
-
-function isSimpleAllowEligible(
-	simple: ApprovalSimpleCommand | undefined,
-	hasComment: boolean,
-): simple is ApprovalSimpleCommand {
-	return (
-		!hasComment &&
-		simple !== undefined &&
-		simple.expansionFree &&
-		simple.argv.length > 0 &&
-		!hasReinterpretableExecutionArg(simple.argv, simple.globWordIndices)
-	);
-}
-
-function isNonPosixAllowEligible(command: string): boolean {
-	if (NON_POSIX_CONTROL_RE.test(command)) return false;
-	const words = tokenizeShellSegments(command)[0];
-	return words !== undefined && words.length > 0 && !hasReinterpretableExecutionArg(words);
-}
-
-// A rule "applies" to a command under approval-specific semantics: `allow` must
-// vouch for the ENTIRE command and never rides a compound line (shell control
-// syntax could smuggle an unsafe segment past a narrow allow), while `deny` and
-// `prompt` fire on any matching segment so they mean what they appear to.
-// Callers must check `isSimpleAllowEligible` / `isNonPosixAllowEligible` first.
-function simpleCommandAllowsRule(
-	command: string,
-	simple: ApprovalSimpleCommand | undefined,
-	rule: BashApprovalPatternRule,
-	allowedEnvVars: readonly string[],
-): boolean {
-	if (!simple) {
-		const trimmedCommand = command.trimStart();
-		const hasLeadingEnv =
-			withoutLeadingEnvironmentAssignments(trimmedCommand) !== null || isShellEnvironmentAssignment(trimmedCommand);
-		if (
-			(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match)
-		) {
-			return true;
-		}
-		if (!hasLeadingEnv) return false;
-		const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
-		const stripped = stripAllowedLeadingEnvAssignments(trimmedCommand, effectiveEnv);
-		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule.match);
-	}
-	const hasLeadingEnv = simple.assignNames.length > 0;
-	if (
-		(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-		commandMatchesBashApprovalPattern(simple.text, rule.match)
-	) {
-		return true;
-	}
-	if (!hasLeadingEnv) return false;
-	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
-	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
-	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
-}
-
-function findNonCompoundBashRestrictionRule(
-	command: string,
-	rules: readonly BashApprovalPatternRule[],
-	segments: readonly string[],
-): BashApprovalPatternRule | undefined {
-	let promptRule: BashApprovalPatternRule | undefined;
-	for (const rule of rules) {
-		if (
-			rule.approval !== "allow" &&
-			commandMatchesBashApprovalPattern(command, rule.match) &&
-			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
-		) {
-			if (rule.approval === "deny") return rule;
-			promptRule ??= rule;
-		}
-	}
-	for (const segment of segments) {
-		const segmentRule = rules.find(
-			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule.match),
-		);
-		if (segmentRule?.approval === "deny") return segmentRule;
-		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
-	}
-	return promptRule;
-}
-
-function matchAllowOrRestrictionRule(
-	command: string,
-	simple: ApprovalSimpleCommand | undefined,
-	restrictionSegments: readonly string[],
-	rules: readonly BashApprovalPatternRule[],
-	allowedEnvVars: readonly string[],
-): BashApprovalPatternRule | undefined {
-	return rules.find(rule =>
-		rule.approval === "allow"
-			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
-	);
-}
-
-function restrictionSegmentsFor(text: string, segments: readonly string[], incomplete: boolean): readonly string[] {
-	return incomplete ? [...segments, ...fallbackBashRestrictionSegments(text)] : segments;
-}
-
-function resolveClauseRule(
-	clause: ApprovalAndClause,
-	literalEligible: boolean,
-	restrictionSegments: readonly string[],
-	policy: BashPatternPolicy,
-): BashApprovalPatternRule | undefined {
-	return literalEligible
-		? matchAllowOrRestrictionRule(
-				clause.text,
-				clause.simple,
-				restrictionSegments,
-				policy.rules,
-				policy.allowedEnvVars,
-			)
-		: findNonCompoundBashRestrictionRule(clause.text, policy.rules, restrictionSegments);
-}
-
-function findBashApprovalPatternRule(
-	command: string,
-	analysis: BashApprovalAnalysis | null,
-	extraRestrictionSegments: readonly string[],
-	rules: readonly BashApprovalPatternRule[],
-	allowedEnvVars: readonly string[],
-): BashApprovalPatternRule | undefined {
-	const baseSegments = analysis?.valid
-		? restrictionSegmentsFor(command, analysis.restrictionSegments, analysis.restrictionIncomplete)
-		: fallbackBashRestrictionSegments(command);
-	const restrictionSegments =
-		extraRestrictionSegments.length > 0 ? [...baseSegments, ...extraRestrictionSegments] : baseSegments;
-	const simple = analysis?.valid ? analysis.single : undefined;
-	const allowEligible =
-		extraRestrictionSegments.length === 0 &&
-		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
-	if (!allowEligible) {
-		return findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
-	}
-	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
-}
-
-type BashPatternDecision =
-	| { kind: "deny"; rule: BashApprovalPatternRule }
-	| { kind: "prompt"; rule: BashApprovalPatternRule }
-	| { kind: "allow" }
-	| { kind: "unmatched" };
-
-/** One `bash.patterns` view: its rules plus the env names its `allow` rules may strip. */
-interface BashPatternPolicy {
-	rules: BashApprovalPatternRule[];
-	allowedEnvVars: string[];
-}
-
-function resolveBashPatternDecision(
-	command: string,
-	analysis: BashApprovalAnalysis | null,
-	extraRestrictionSegments: readonly string[],
-	compoundClauses: readonly (ApprovalAndClause & { simple: ApprovalSimpleCommand })[] | null,
-	patternRules: readonly BashApprovalPatternRule[],
-	allowedEnvVars: readonly string[],
-): BashPatternDecision {
-	if (compoundClauses) {
-		let promptRule: BashApprovalPatternRule | undefined;
-		for (const rule of patternRules) {
-			if (
-				rule.approval !== "allow" &&
-				commandMatchesBashApprovalPattern(command, rule.match) &&
-				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments),
-				)
-			) {
-				if (rule.approval === "deny") return { kind: "deny", rule };
-				promptRule ??= rule;
-			}
-		}
-		let hasUnmatchedSegment = false;
-		for (const clause of compoundClauses) {
-			const segmentRule = matchAllowOrRestrictionRule(
-				clause.text,
-				clause.simple,
-				clause.restrictionSegments,
-				patternRules,
-				allowedEnvVars,
-			);
-			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
-			if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
-			if (!segmentRule) hasUnmatchedSegment = true;
-		}
-		if (promptRule) return { kind: "prompt", rule: promptRule };
-		return hasUnmatchedSegment ? { kind: "unmatched" } : { kind: "allow" };
-	}
-	const patternRule = findBashApprovalPatternRule(
-		command,
-		analysis,
-		extraRestrictionSegments,
-		patternRules,
-		allowedEnvVars,
-	);
-	if (patternRule?.approval === "deny") return { kind: "deny", rule: patternRule };
-	if (patternRule?.approval === "prompt") return { kind: "prompt", rule: patternRule };
-	if (patternRule?.approval === "allow") return { kind: "allow" };
-	return { kind: "unmatched" };
 }
 
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
@@ -927,213 +544,76 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	servesToolCommandLine(command: string): boolean {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
+	readonly approvalDelegatedToPermissions = true;
+	readonly approvalSessionSettings = (): ToolSession["settings"] => this.session.settings;
+	readonly approvalToolCommands = (): string[] => toolCommandNames(this.session);
 
 	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
-		const input = (args ?? {}) as Partial<BashToolInput>;
-		const rawCommand = input.command;
-		const command = typeof rawCommand === "string" ? rawCommand : "";
-		// An intercepted call is refused outright; asking first would only approve a doomed call.
-		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
-		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
-		const toolCommands = new Set(toolCommandNames(this.session));
-		const interception = bashInterception(
-			this.session.settings,
-			command,
-			cwdCommand,
-			name,
-			ctx?.toolNames ?? [],
-			toolCommands,
-		);
-		if (interception) {
-			return { tier: "exec", override: true, policy: "deny", reason: interception.replace(/^Blocked:\s*/u, "") };
-		}
-		// A line made only of tool commands runs no program: its text is tool arguments, so
-		// `bash.patterns` and critical patterns would only match data. Each tool command passes
-		// its own approval when it runs; the line itself only reads.
-		if (isToolCommandLine(command, toolCommands)) return "read";
-		const { session: policy, authority } = this.#patternPolicies();
-		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
-		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
-		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0) {
-			return "exec";
-		}
-		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
-		const shell = this.session.settings.getShellConfig().shell;
-		const dialect = bashApprovalDialect(shell);
-		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
-		const repaired = dialect ? repairHeredocContinuations(command) : null;
-		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
-		const compoundSegments =
-			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
-		const compoundClauses =
-			compoundSegments && analysis?.andChain
-				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
-				: null;
-		const decision = resolveBashPatternDecision(
-			command,
-			analysis,
-			extraRestrictionSegments,
-			compoundClauses,
-			policy.rules,
-			policy.allowedEnvVars,
-		);
-		// Project layers may tighten the operator's `bash.patterns`, never loosen
-		// them: an operator deny or prompt still applies under a project allow.
-		const authorityDecision =
-			authority === policy
-				? decision
-				: resolveBashPatternDecision(
-						command,
-						analysis,
-						extraRestrictionSegments,
-						compoundClauses,
-						authority.rules,
-						authority.allowedEnvVars,
-					);
-		const denied =
-			authorityDecision.kind === "deny" ? authorityDecision : decision.kind === "deny" ? decision : undefined;
-		if (denied) {
+		const decision = this.#decide(args, ctx, query?.prompts === false ? "yolo" : "write");
+		const tier = decision.tier ?? "exec";
+		if (decision.action === "deny") {
 			return {
-				tier: "exec",
-				override: true,
+				tier,
+				override: decision.override ?? true,
 				policy: "deny",
-				reason: `Blocked by bash pattern: ${denied.rule.match}`,
+				...(decision.reason ? { reason: decision.reason } : {}),
 			};
 		}
-		const prompted =
-			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
-		if (prompted) {
+		if (decision.rule_id === "builtin.bash_critical") {
 			return {
-				tier: "exec",
+				tier,
 				override: true,
-				policy: "prompt",
-				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
+				...(decision.reason ? { reason: decision.reason } : {}),
 			};
 		}
-		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
-		const criticalCommand =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
-		if (!compoundSegments && criticalCommand) {
-			return { tier: "exec", override: true, reason: "Critical pattern detected" };
+		if (
+			(decision.action === "prompt" || decision.action === "nudge") &&
+			decision.rule_id !== "builtin.mode_default_prompt"
+		) {
+			return {
+				tier,
+				override: decision.override ?? true,
+				policy: "prompt",
+				...(decision.reason ? { reason: decision.reason } : {}),
+			};
 		}
-		if (compoundSegments) {
-			for (const segment of compoundSegments) {
-				const literalCommand = segment.argv.join(" ");
-				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
-					return { tier: "exec", override: true, reason: "Critical pattern detected" };
-				}
-			}
+		if (decision.rule_id === "builtin.bash_pattern_allow") {
+			return { tier: "write", policy: "allow" };
 		}
-		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
-		return "exec";
+		return tier;
 	};
-	/**
-	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers
-	 * alone (`authority`, from `Settings.grantAuthority()`); `authority` is `session` when they agree.
-	 * Shared by {@link approval} and the compound approval rows so both judge segments alike.
-	 */
-	#patternPolicies(): { session: BashPatternPolicy; authority: BashPatternPolicy } {
-		const settings = this.session.settings;
-		const rawPatterns = cfgBashPatterns.get(settings);
-		const rawAllowedEnvVars = cfgBashAllowedEnvVars.get(settings);
-		const session: BashPatternPolicy = {
-			rules: getBashApprovalPatternRules(rawPatterns),
-			allowedEnvVars: normalizeBashAllowedEnvList(rawAllowedEnvVars),
-		};
-		const authoritySettings = settings.grantAuthority?.();
-		if (!authoritySettings) return { session, authority: session };
-		const rawAuthorityPatterns = cfgBashPatterns.get(authoritySettings);
-		const rawAuthorityAllowedEnvVars = cfgBashAllowedEnvVars.get(authoritySettings);
-		if (rawAuthorityPatterns === rawPatterns && rawAuthorityAllowedEnvVars === rawAllowedEnvVars) {
-			return { session, authority: session };
-		}
-		return {
-			session,
-			authority: {
-				rules: getBashApprovalPatternRules(rawAuthorityPatterns),
-				allowedEnvVars: normalizeBashAllowedEnvList(rawAuthorityAllowedEnvVars),
-			},
-		};
+
+	/** This session's own decision on `args` under its settings, with `approvalModeOverride` when given. */
+	#decide(args: unknown, ctx: AgentToolContext | undefined, approvalModeOverride?: ApprovalMode): PermissionDecision {
+		const request = buildToolPermissionRequest({
+			sessionId: owningSessionId(this.session) ?? "__bash_approval__",
+			tool: this,
+			args: args ?? {},
+			cwd: this.session.cwd,
+			availableTools: ctx?.toolNames ?? [],
+			hasUI: true,
+			kind: "bash",
+			shell: this.session.settings.getShellConfig().shell,
+			toolCommands: toolCommandNames(this.session),
+		});
+		return permissionService.evaluateSync(request, {
+			settings: this.session.settings,
+			cwd: this.session.cwd,
+			approvalModeOverride,
+		});
 	}
 
 	#formatCompoundApprovalDetails(command: string): string[] | null {
-		if (!cfgBashAllowCompoundCommands.get(this.session.settings)) return null;
-		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
-		if (!dialect) return null;
-		const analysis = analyzeBashApproval(command, dialect);
-		if (!analysis.valid || analysis.hasControlChars || analysis.hasComment || !analysis.andChain) return null;
-		const clauses = analysis.andChain;
-		const { session: policy, authority } = this.#patternPolicies();
-		const clauseRestrictions = clauses.map(clause =>
-			restrictionSegmentsFor(clause.text, clause.restrictionSegments, analysis.restrictionIncomplete),
-		);
-		// Whole-chain restrictions apply to the complete chain rather than individual segments.
-		for (const rules of authority === policy ? [policy.rules] : [authority.rules, policy.rules]) {
-			for (const rule of rules) {
-				if (
-					rule.approval !== "allow" &&
-					commandMatchesBashApprovalPattern(command, rule.match) &&
-					!clauses.some((clause, idx) =>
-						commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clauseRestrictions[idx]!),
-					)
-				) {
-					return null;
-				}
-			}
-		}
-		const clauseEligibility = clauses.map(clause => isCompoundLiteralClauseEligible(clause));
-		const segmentCritical = clauses.map((clause, idx) => {
-			const literalCommand = clauseEligibility[idx] ? clause.simple!.argv.join(" ") : undefined;
-			return CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
-			);
+		const segments = permissionService.evaluateBashSegments(command, this.session.settings.getShellConfig().shell, {
+			settings: this.session.settings,
+			cwd: this.session.cwd,
 		});
-		const wholeChainOnlyCritical =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
-			!segmentCritical.some(Boolean);
-		if (wholeChainOnlyCritical) return null;
-
-		let chainUntainted = true;
-		const rows: string[] = [];
-		for (let i = 0; i < clauses.length; i++) {
-			const clause = clauses[i]!;
-			const isCritical = segmentCritical[i]!;
-			const literalEligible = clauseEligibility[i]!;
-			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
-			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
-			const authorityRule =
-				authority === policy
-					? segmentRule
-					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority);
-			const promptRule =
-				authorityRule?.approval === "prompt"
-					? authorityRule
-					: segmentRule?.approval === "prompt"
-						? segmentRule
-						: undefined;
-			const covered =
-				chainUntainted &&
-				literalEligible &&
-				!isCritical &&
-				!promptRule &&
-				authorityRule?.approval !== "deny" &&
-				segmentRule?.approval === "allow";
-			if (mutatesShellState) chainUntainted = false;
-			if (covered && segmentRule) {
-				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
-			} else {
-				const reason = promptRule
-					? `prompt: ${promptRule.match}`
-					: isCritical
-						? "critical pattern"
-						: "requires approval";
-				rows.push(`  ? ${truncateForPrompt(clause.text)} (${reason})`);
-			}
-		}
+		if (!segments || segments.length === 0) return null;
+		const rows = segments.map(seg =>
+			seg.allowed
+				? `  ✓ ${truncateForPrompt(seg.text)} (${seg.reason})`
+				: `  ? ${truncateForPrompt(seg.text)} (${seg.reason})`,
+		);
 		return ["Command:", ...rows];
 	}
 
@@ -1151,8 +631,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	get description(): string {
 		const shellConfig = this.session.settings.getShellConfig();
 		const approvalPatternsActive =
-			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
-			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
+			cfgBashPatterns.get(this.session.settings).some(rule => rule.approval === "allow") &&
+			permissionService.canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings });
 		return prompt.render(bashDescription, {
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
@@ -1161,8 +641,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			autoBackgroundSeconds: cfgBashAutoBackgroundThresholdMs.get(this.session.settings) / 1000,
 			approvalPatternsActive,
 			allowCompoundCommands:
-				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
-			hasLaunch: this.#launchEnabled,
+				cfgBashAllowCompoundCommands.get(this.session.settings) &&
+				Boolean(shellConfig.shell && isPosixShell(shellConfig.shell)),
 			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
 			// The embedded shell's session env is the shell config env (see bash-executor).
@@ -2121,15 +1601,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const toolCommandNameList = toolCommandNames(this.session);
 		const toolCommands = new Set(toolCommandNameList);
-		const interception = bashInterception(
-			this.session.settings,
-			rawCommand,
-			command,
-			name,
-			ctx?.toolNames ?? [],
-			toolCommands,
-		);
-		if (interception) throw new ToolError(interception);
+		// The wrapper's authorized tier always bounds this call. Unless its decision already covered these
+		// settings, theirs applies here: a deny (interception, patterns, policy) blocks and their tier caps the run.
+		const authorization = permissionService.getBashAuthorization(toolCallId, rawCommand, this.session.settings, name);
+		let approvalTier: ToolTier;
+		if (authorization?.sessionChecked) {
+			approvalTier = authorization.tier;
+		} else {
+			const decision = this.#decide({ command: rawCommand, name: rawName }, ctx);
+			if (decision.action === "deny") throw new ToolError(formatDenyMessage(decision, this.name));
+			approvalTier = decision.tier ?? "exec";
+			if (authorization && TIER_RANK[authorization.tier] < TIER_RANK[approvalTier])
+				approvalTier = authorization.tier;
+		}
 		// Tool commands exist only in the embedded shell: a line naming one never leaves it.
 		const invokedCommand = invokedToolCommand(command, toolCommands);
 		if (invokedCommand !== undefined && pty === true) {
@@ -2175,8 +1659,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
-		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);

@@ -58,7 +58,6 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult, LoadExtension
 import {
 	discoverContextFiles,
 	discoverPromptTemplates,
-	discoverSessionExtensionPaths,
 	discoverSkills,
 	createAgentSession as ompCreateAgentSession,
 } from "../sdk";
@@ -82,6 +81,7 @@ import { EventBus } from "../utils/event-bus";
 import { convertImageToPng } from "../utils/png-conversion";
 import { discoverExtensionPaths, loadExtensionFromFactory, loadExtensions } from "./extensions";
 import { ExtensionRuntime } from "./extensions/loader";
+import { discoverSessionExtensionEntries } from "./extensions/session-discovery";
 import type {
 	BashToolResultEvent,
 	EditToolResultEvent,
@@ -1226,7 +1226,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 			return { extensions: [], errors: [], runtime: createExtensionRuntime() };
 		}
 
-		const paths = await discoverSessionExtensionPaths(
+		// Entries keep discovery provenance: a project-configured extension outside cwd stays `project`.
+		const entries = await discoverSessionExtensionEntries(
 			{
 				disableExtensionDiscovery: noExtensions,
 				additionalExtensionPaths,
@@ -1235,7 +1236,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			settings,
 		);
 
-		const result = await loadExtensions(paths, cwd, eventBus);
+		const result = await loadExtensions(entries, cwd, eventBus);
 		for (let i = 0; i < extensionFactories.length; i++) {
 			const loaded = await loadExtensionFromFactory(
 				extensionFactories[i],
@@ -1243,6 +1244,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				eventBus,
 				result.runtime,
 				`<inline-loader-${i}>`,
+				"user",
 			);
 			result.extensions.push(loaded);
 		}

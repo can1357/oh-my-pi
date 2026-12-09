@@ -2,10 +2,14 @@
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
+import {
+	approvalDirectoryKey,
+	approvalTargetKey,
+	approvalTreeSearchKey,
+	isApprovalPublicUrl,
+	truncateForPrompt,
+} from "../permissions";
 import { shortenPath } from "../utils/render-utils";
-import { truncateForPrompt } from "./approval";
-import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** List delimiters the execution-side path parser splits a root on. */

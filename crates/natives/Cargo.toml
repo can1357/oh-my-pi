@@ -49,6 +49,7 @@ omp-diff.workspace = true
 omp-edit.workspace = true
 omp-xfs.workspace = true
 omp-iso.workspace = true
+omp-permissions.workspace = true
 omp-predict.workspace = true
 omp-shell.workspace = true
 omp-vfs.workspace = true
@@ -108,10 +109,10 @@ uiautomation = "=0.25.3"
 winreg.workspace = true
 
 [dev-dependencies]
-fancy-regex.workspace = true # utok scanner differential oracle
 shlex.workspace = true
 tempfile.workspace = true
 tiktoken-rs.workspace = true # utok openai differential oracle
+fancy-regex.workspace = true # utok scanner differential oracle
 two-face.workspace = true # syntaxes/builder.rs, which the highlight tests rebuild
 xkeysym = "=0.2.1"
 

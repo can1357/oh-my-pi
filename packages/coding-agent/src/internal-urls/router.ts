@@ -14,7 +14,7 @@ import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { splitUrlScheme } from "./url-scheme";
 import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
-import { TIER_RANK } from "../tools/approval";
+import { TIER_RANK } from "../permissions";
 import { AgentProtocolHandler } from "./agent-protocol";
 import { AttachmentProtocolHandler } from "./attachment-protocol";
 import { CfgProtocolHandler } from "./cfg-protocol";

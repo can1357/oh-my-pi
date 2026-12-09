@@ -243,6 +243,7 @@ rust_shared_library(
         "//crates/edit",
         "//crates/xfs",
         "//crates/iso",
+        "//crates/permissions",
         "//crates/predict",
         "//crates/shell",
         "//crates/vcs",

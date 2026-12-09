@@ -23,7 +23,7 @@ import astEditDescription from "../prompts/tools/ast-edit.md" with { type: "text
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { missingGrammarsNote, rerunWithGrammars } from "../utils/grammars";
 import type { ToolSession } from ".";
-import { resolveToolTier, strictestApproval, truncateForPrompt } from "./approval";
+import { resolveToolTier, strictestApproval, truncateForPrompt } from "../permissions";
 import { parseReadUrlTarget } from "./fetch";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
