@@ -502,7 +502,7 @@ import {
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
-	logProviderTurnError,
+	logTurnError,
 	markDuringLiveCall,
 	normalizeCustomMessagePayload,
 	operatorTitleText,
@@ -5565,10 +5565,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
 	}
 
-	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
-		const eventPromptGeneration = this.#promptGeneration;
-		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
-		const loopEpoch = this.#runEpoch;
+	/**
+	 * Synchronous bookkeeping for an agent event, run by {@link #processAgentEvent} before its first await.
+	 * Returns the hidden thinking a user interrupt demoted off an assistant `message_end`, to persist.
+	 */
+	#trackAgentEvent(
+		event: AgentEvent,
+		eventPromptGeneration: number,
+	): CustomMessage<InterruptedThinkingDetails> | undefined {
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
@@ -5720,13 +5724,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.releaseCapturedPrompt();
 			this.requests.release();
 		}
-		// Turn-boundary maintenance awaits this commit before draining steering;
-		// extension notifications must not own or delay the persistence work.
-		const messageEndPersistence =
-			event.type === "message_end"
-				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
-				: undefined;
-
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
 			this.#goalRuntime.onTurnStart(`turn-${++this.#goalTurnCounter}`, this.#goalUsage());
@@ -5759,6 +5756,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				assistant.duration !== undefined ? assistant.timestamp + assistant.duration : undefined,
 			);
 		}
+
+		return interruptedThinkingMessage;
+	}
+
+	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
+		const eventPromptGeneration = this.#promptGeneration;
+		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
+		const loopEpoch = this.#runEpoch;
+		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
+		try {
+			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
+		} catch (error) {
+			// A message_end is the transcript: a bookkeeping bug must not cost it its save and delivery.
+			if (event.type !== "message_end") throw error;
+			logger.error("Agent event bookkeeping failed", { event: event.type, role: event.message.role, error });
+		}
+		// Turn-boundary maintenance awaits this commit before draining steering;
+		// extension notifications must not own or delay the persistence work.
+		const messageEndPersistence =
+			event.type === "message_end"
+				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
+				: undefined;
 
 		if (event.type !== "agent_end") {
 			try {
@@ -6013,11 +6032,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			maintenanceRoute("entered");
 
-			// Surface provider stream failures in the main log. The routing trace
+			// Surface failed turns in the main log. The routing trace
 			// above is debug-only and drops the error fields, so a session dying
 			// repeatedly on provider errors otherwise leaves no actionable trace
 			// outside the session transcript (issue #6177).
-			logProviderTurnError(msg);
+			logTurnError(msg);
 
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.

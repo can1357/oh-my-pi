@@ -34,6 +34,8 @@
 
 ### Fixed
 
+- A failed turn whose session bookkeeping throws is still saved and emitted as `message_end`, instead of leaving JSON and RPC output with only its `message_start`
+- Errors omp throws itself are no longer logged as provider errors, and ACP reports them as `Agent run failed` instead of `Provider request failed`
 - Tern selector resolution now acts on the first visible match instead of a hidden duplicate ahead of it
 - `tab.uploadFile` no longer rejects a file input hidden behind a styled label or button, and `tab.scrollIntoView` reaches elements inside nested scrollers the wheel cannot
 - `tab.screenshot` retries once when the page has not committed a frame right after a navigation, scroll or resize
