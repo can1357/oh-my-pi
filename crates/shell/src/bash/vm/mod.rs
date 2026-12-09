@@ -544,7 +544,8 @@ pub struct Kernel {
 	/// Background jobs whose pid is still to be settled
 	/// ([`proc::Bang`]): imaged (a restored job still decides).
 	pub bangs:              Vec<proc::Bang>,
-	/// Live observed background commands, indexed independently of Bash's job tables.
+	/// Live observed background commands, indexed independently of Bash's job
+	/// tables.
 	units:                  HashMap<Vpid, BackgroundUnit>,
 	/// `(job, OS pid)`: jobs settled on their program's OS pid during the
 	/// turn, written into the job tables and `$!` of every vproc by the
@@ -570,10 +571,10 @@ pub struct Kernel {
 }
 
 struct BackgroundUnit {
-	token: JobToken,
-	job: JobId,
-	parent: Option<JobToken>,
-	run: RunId,
+	token:    JobToken,
+	job:      JobId,
+	parent:   Option<JobToken>,
+	run:      RunId,
 	// A pipeline's `$!` is its last stage, not a transferable single program.
 	pipeline: bool,
 }
@@ -1922,7 +1923,9 @@ impl Shell {
 		route.unit = parent.lineage.unit;
 		let root_run = if parent.parent.is_none() {
 			parent.runs.front().map_or(id, |r| r.id)
-		} else { parent.lineage.run() };
+		} else {
+			parent.lineage.run()
+		};
 		vp.lineage.set(route, root_run);
 		vp.source_snapshot = script.source_snapshot;
 		vp.status = status;
@@ -2062,7 +2065,9 @@ impl Shell {
 			edits.apply(vp);
 		}
 		for p in &self.k.spawned {
-			if p.lineage.detached && let Some(token) = p.lineage.unit {
+			if p.lineage.detached
+				&& let Some(token) = p.lineage.unit
+			{
 				cx.host.unit_identified(token, None, None, true);
 			}
 			let rec = Record::Proc { parent: p.parent, status: None };
@@ -2102,7 +2107,9 @@ impl Shell {
 	/// them.
 	fn apply_settled(&mut self, host: &mut dyn Host) {
 		for (job, pid) in std::mem::take(&mut self.k.settled) {
-			if let Some(unit) = self.k.units.get(&job) && !unit.pipeline {
+			if let Some(unit) = self.k.units.get(&job)
+				&& !unit.pipeline
+			{
 				host.unit_identified(unit.token, None, Some(pid), false);
 			}
 			for p in &mut self.procs {
@@ -2158,7 +2165,12 @@ impl Shell {
 	/// `SIGCHLD` owes one more run of the trap.
 	fn reaped(&mut self, cx: &mut Cx<'_>, parent: Option<Vpid>, vpid: Vpid, status: i32) {
 		if let Some(unit) = self.k.units.remove(&vpid) {
-			for child in self.k.units.values_mut().filter(|v| v.parent == Some(unit.token)) {
+			for child in self
+				.k
+				.units
+				.values_mut()
+				.filter(|v| v.parent == Some(unit.token))
+			{
 				child.parent = unit.parent;
 			}
 			cx.host.unit_ended(unit.token, status);
@@ -2576,7 +2588,13 @@ impl Shell {
 				.flat_map(|p| p.jobs.iter())
 				.find(|job| job.id == id)
 				.map(|job| job.vpid)
-				.or_else(|| self.k.units.iter().find_map(|(&v, unit)| (unit.job == id).then_some(v))),
+				.or_else(|| {
+					self
+						.k
+						.units
+						.iter()
+						.find_map(|(&v, unit)| (unit.job == id).then_some(v))
+				}),
 			_ => None,
 		};
 		let unit = job_root.and_then(|v| self.k.units.get(&v).map(|u| u.token));
@@ -2765,13 +2783,27 @@ impl Shell {
 	}
 
 	/// Signal one tracked command, even when it has been disowned.
-	pub fn cancel_unit(&mut self, _store: &mut dyn StateStore, token: JobToken, sig: Signal) -> bool {
-		if !self.unit_live(token) { return false; }
+	pub fn cancel_unit(
+		&mut self,
+		_store: &mut dyn StateStore,
+		token: JobToken,
+		sig: Signal,
+	) -> bool {
+		if !self.unit_live(token) {
+			return false;
+		}
 		let mut targets = vec![token];
 		let mut at = 0;
 		while at < targets.len() {
 			let parent = targets[at];
-			targets.extend(self.k.units.values().filter(|u| u.parent == Some(parent)).map(|u| u.token));
+			targets.extend(
+				self
+					.k
+					.units
+					.values()
+					.filter(|u| u.parent == Some(parent))
+					.map(|u| u.token),
+			);
 			self.signal_unit(parent, sig);
 			at += 1;
 		}
@@ -2781,10 +2813,21 @@ impl Shell {
 	/// Signal one unit only. Session control queues each nested unit with its
 	/// own KILL deadline, so escalation survives a parent's earlier exit.
 	pub(crate) fn signal_unit(&mut self, token: JobToken, sig: Signal) -> bool {
-		let Some(job) = self.k.units.values().find(|u| u.token == token).map(|u| u.job) else {
+		let Some(job) = self
+			.k
+			.units
+			.values()
+			.find(|u| u.token == token)
+			.map(|u| u.job)
+		else {
 			return false;
 		};
-		for p in self.procs.iter_mut().chain(&mut self.k.spawned).filter(|p| p.lineage.unit == Some(token)) {
+		for p in self
+			.procs
+			.iter_mut()
+			.chain(&mut self.k.spawned)
+			.filter(|p| p.lineage.unit == Some(token))
+		{
 			for frame in &mut p.frames {
 				if let Some(Live::Ext(ext)) = frame.scratch.as_mut().map(|s| &mut s.live) {
 					ext.take_custody();

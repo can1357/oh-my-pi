@@ -87,8 +87,8 @@ pub use crate::bash::{
 		TapSite, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict, Via,
 	},
 	ids::{
-		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, JobToken, ModeId, NativeRef, Platform, RunId,
-		ToolRef, UnitId, Vpid,
+		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, JobToken, ModeId, NativeRef,
+		Platform, RunId, ToolRef, UnitId, Vpid,
 	},
 	image::{Image, ImageDiff},
 	mem_store::MemStore,

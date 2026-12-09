@@ -43,7 +43,8 @@ impl Vpid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct JobId(pub u32);
 
-/// Host identity of one observed background command, independent of the job table.
+/// Host identity of one observed background command, independent of the job
+/// table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct JobToken(pub u64);
 
