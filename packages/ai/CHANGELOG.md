@@ -21,6 +21,9 @@
 ### Removed
 
 - Anthropic subscription replies no longer continue automatically after a server pause or when an output or time limit is reached. The partial reply is returned instead.
+### Fixed
+
+- Fixed the Cowork HTTPS transport leaving an abort listener on the caller's signal for each request that `https.request` refuses before sending it, such as one with an invalid header value; a later abort of that signal threw an uncaught `ReferenceError: Cannot access 'request' before initialization` ([#TBD](https://github.com/can1357/oh-my-pi/pull/TBD) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.10] - 2026-12-09
 
