@@ -52,6 +52,8 @@ fallbackImageCountBudget: 50 # or: off
 
 How many images one request may carry when no catalog rule names the host and the model entry sets no `imageCountBudget`, which covers newly discovered models too. Default 5. Above the limit, OMP drops the oldest images. `off` sends every image and leaves the endpoint to reject an oversized request; byte limits still apply. An `imageCountBudget` on a model entry, or a catalog rule for the host, takes precedence.
 
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
 ### Provider icons (`providerIcons`)
 
 ```yaml
@@ -366,6 +368,8 @@ override matching model tags. These fields do not configure the Anthropic Messag
 Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
+
+Image generation (`openai-images`) merges `compat.extraBody` into its generation and JSON edit bodies, so provider-specific parameters such as SenseNova's `watermark: false` can be configured per model; multipart edit uploads receive scalar entries as form fields.
 
 `openrouter-decisions` judges honor the model's `compat.openRouterRouting` and `compat.extraBody` as OpenRouter chat models do, under any base URL: routing (including an `@provider` selector pin) becomes the request's `provider` field, then `extraBody` is merged over the body. `openRouterRouting` accepts only `only` and `order`; for other [provider preferences](https://openrouter.ai/docs/provider-routing) such as `allow_fallbacks` or `data_collection`, set the whole `provider` object in `extraBody`, which replaces the routing block. Other judgment APIs ignore both keys.
 
@@ -731,6 +735,8 @@ If every metadata route is unavailable, discovery falls back to the OpenAI-compa
 ### Bifrost provider discovery
 
 When `bifrost` has a credential (`BIFROST_API_KEY` or stored `/login bifrost` auth), runtime discovery reads the gateway's `GET /models` roster from the provider `baseUrl` / `models.yml` config, otherwise `BIFROST_BASE_URL`, otherwise `http://localhost:8080/v1`. Model ids keep Bifrost's `<bifrost-provider>/<model>` form. Chat models use `openai-completions`; decision models become `openai-decisions` judges on `POST {baseUrl}/decisions`. The roster is authoritative and cached per key and base URL. Row mapping, decision-model detection, and judge retry guidance are in [Bifrost](provider-quirks.md#bifrost-bifrost).
+
+When a native judgment's response carries Bifrost routing headers saying it was served by a model other than the one sent (`x-bifrost-routing-info-requested-provider`/`-requested-model` echo the sent selector and `x-bifrost-routing-info-provider`/`-model` name a different model, as after a routing-rule rewrite or a fallback to another model), the result records that route as `gatewayRoute`. Such an answer is not cached, and when the response reports no cost its tokens are priced from the catalog entry for the served model: `<judge provider>/<provider>/<model>`, then `<provider>/<model>`. Entries with unknown pricing are skipped (a declared free tier counts as priced); if none is priced, the configured judge model's rates apply. A judgment split into several requests prices each request at its own route.
 
 ### OpenRouter-fronting discovery
 

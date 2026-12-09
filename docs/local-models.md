@@ -73,7 +73,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   the ONNX provider: the per-model worker is `mlx-server.py` running from a pinned `mlx-lm` venv
   that omp installs under `~/.omp/agent/cache/tiny-mlx-runtime/` on first use (via `uv`, else
   `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
-  (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress,
+  (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress
+  (both directories sit under `$XDG_CACHE_HOME/omp/cache/` instead when XDG caching is enabled),
   loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles,
   memory completions, and local typed judgments use the same backend. Inference runs in the
   Python worker. `PI_TINY_DTYPE` is ignored by MLX. If the venv bootstrap fails (no Python,

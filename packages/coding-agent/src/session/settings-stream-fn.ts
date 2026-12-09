@@ -37,6 +37,7 @@ import {
 	cfgProvidersOpenrouterVariant,
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
+	cfgRelocateForeignReasoning,
 	cfgRetryMaxDelayMs,
 	cfgTextVerbosity,
 	validateProviderMaxInFlightRequests,
@@ -188,6 +189,7 @@ export function createSettingsAwareStreamFn(
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			relocateDemotedReasoning: streamOptions?.relocateDemotedReasoning ?? cfgRelocateForeignReasoning.get(settings),
 			anthropicCacheKeepalive:
 				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),
 			// An off switch, not a default: the agent loop always offers its queue.

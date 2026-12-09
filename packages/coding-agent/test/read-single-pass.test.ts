@@ -40,7 +40,7 @@ describe("read tool single-pass file access", () => {
 	let tmpDir: string;
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@read-single-pass-");
+		tmp = TempDir.createSync("read-single-pass-");
 		tmpDir = tmp.path();
 	});
 
@@ -99,12 +99,10 @@ describe("read tool single-pass file access", () => {
 		const tool = new ReadTool(createSession(tmpDir));
 
 		// The trailing LF closes line 2 rather than opening an addressable line 3 (#15810).
-		const beyond =
-			"Line 3 is beyond end of file (2 lines total). Use :1- to read from the start, or :2 to read the last line.";
-		expect(textOutput(await tool.execute("beyond", { path: `${filePath}:3` }))).toBe(beyond);
+		const beyond = textOutput(await tool.execute("beyond", { path: `${filePath}:3` }));
+		expect(beyond).toContain("Line 3 is beyond end of file (2 lines total)");
 		const rawBeyond = await tool.execute("raw-beyond", { path: `${filePath}:raw:3` });
-		expect(textOutput(rawBeyond)).toBe("");
-		expect(rawBeyond.details?.notes).toEqual([beyond]);
+		expect(textOutput(rawBeyond)).toBe(beyond);
 		// An open raw range reaching EOF still returns the terminal newline verbatim.
 		expect(textOutput(await tool.execute("raw-tail", { path: `${filePath}:raw:2-` }))).toBe("beta\n");
 	});

@@ -33,6 +33,33 @@ test("paired-state skips recover the state before an exceptional ASCII unit", ()
 	}
 });
 
+test("paired UTF-16 states retain the last whole code unit at a stop or exceptional transition", () => {
+	const flip = 0xd840;
+	const barrier = 0x100;
+	const ranges = [
+		[0, barrier - 1, barrier + 1, flip - 1, flip + 1, 0xffff],
+		[flip, flip],
+		[barrier, barrier],
+	];
+	// U+0100 matches only from state 0; a lone high surrogate selects state 1.
+	const guarded = compileKernel(FIND, 2, 3, Int32Array.of(0, 2, 1, 0, 2, -1), ranges)!;
+	// With no exceptional transition, a pair may skip directly to even a non-vector-aligned stop.
+	const total = compileKernel(FIND, 2, 3, Int32Array.of(0, 2, 0, 0, 2, 0), ranges)!;
+	const pair = String.fromCharCode(barrier + 1, flip);
+	for (let at = 8; at < 24; at++) {
+		for (const previous of pair) {
+			const text = `${pair.repeat(12).slice(0, at - 1)}${previous}\u0100${pair.repeat(8)}`;
+			const layout = load(text, text.length);
+			if (layout === -1) throw new Error("Expected a UTF-16 layout");
+			const before = Number(previous.charCodeAt(0) === flip);
+			expect(runKernel(total, layout, FIND, 0, at, 0, undefined, 0)).toBe(at);
+			expect(stoppedState()).toBe(before);
+			expect(runKernel(guarded, layout, FIND, 0, text.length, 0, undefined, 0)).toBe(before ? at : ~at);
+			if (before) expect(stoppedState()).toBe(1);
+		}
+	}
+});
+
 test("vector stores preserve both mark directions and clear shared scratch", () => {
 	const ranges = [[0, 65535]];
 	const modes: ScanMode[] = [MARK_BACK, MARK_AHEAD];

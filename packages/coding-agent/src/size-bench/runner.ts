@@ -38,8 +38,11 @@ import {
 /** Probe family tag for live board updates. */
 export type SizeBenchProbeKind = "fact" | "verbatim";
 
-/** Live per-probe outcome emitted to {@link SizeBenchObserver.probeFinished}. */
-export type SizeBenchProbeStatus = "correct" | "wrong" | "refused" | "error";
+/**
+ * Live per-probe outcome emitted to {@link SizeBenchObserver.probeFinished}.
+ * `truncated`: the reply hit the output budget before any answer appeared; it is excluded from scoring.
+ */
+export type SizeBenchProbeStatus = "correct" | "wrong" | "refused" | "truncated" | "error";
 
 /** Per-model benchmark result with calibrated parameter estimate, tier curve, and cost/token totals. */
 export interface SizeBenchModelReport extends SizeBenchMetrics {
@@ -51,6 +54,8 @@ export interface SizeBenchModelReport extends SizeBenchMetrics {
 	outputTokens: number;
 	cost: number;
 	providerErrors: number;
+	/** Probes whose reply hit the output budget before an answer appeared, excluded from every accuracy. */
+	truncated: number;
 	preflightError?: string;
 }
 
@@ -81,9 +86,17 @@ export interface SizeBenchRunOptions {
 	observer?: SizeBenchObserver;
 }
 
+/**
+ * Output budget per probe. Answers are one year or one word, so compliant models stop after a few
+ * tokens; the headroom lets models that reason even with reasoning disabled finish their answer.
+ */
+const PROBE_MAX_TOKENS = 1024;
+
 interface ProbeResponse {
 	ok: boolean;
 	text: string;
+	/** The reply stopped at the output budget, so its answer may be missing. */
+	truncated?: boolean;
 	outputTokens: number;
 	cost: number;
 	error?: string;
@@ -128,6 +141,7 @@ async function runTarget(
 			outputTokens: 0,
 			cost: 0,
 			providerErrors: 1,
+			truncated: 0,
 			preflightError: error,
 			...empty,
 		};
@@ -140,10 +154,12 @@ async function runTarget(
 	// Explicit effort suffixes (`model:high`) still opt in if the user wants to compare.
 	const reasoning = toReasoningEffort(thinking);
 	const disableReasoning = thinking === undefined || shouldDisableReasoning(thinking) ? true : undefined;
-	const maxTokens = benchMaxTokens(model, disableReasoning ? 256 : 1024);
+	const maxTokens = benchMaxTokens(model, PROBE_MAX_TOKENS);
 	const startedAt = options.now();
 	let outputTokens = 0;
 	let cost = 0;
+	let providerErrors = 0;
+	let truncated = 0;
 
 	const askOne = async (system: string, user: string): Promise<ProbeResponse> => {
 		try {
@@ -183,7 +199,13 @@ async function runTarget(
 				: 0;
 			outputTokens += tok;
 			cost += turnCost;
-			return { ok: true, text: text.trim(), outputTokens: tok, cost: turnCost };
+			return {
+				ok: true,
+				text: text.trim(),
+				truncated: drained.message.stopReason === "length",
+				outputTokens: tok,
+				cost: turnCost,
+			};
 		} catch (error) {
 			return { ok: false, text: "", outputTokens: 0, cost: 0, error: errorMessage(error) };
 		}
@@ -205,33 +227,47 @@ async function runTarget(
 				factSystemPrompt,
 				`In what year was ${probe.label} (${probe.desc}) founded or established?`,
 			);
-			const outcome: FactProbeOutcome = response.ok
-				? scoreFactProbe(response.text, probe.year, probe.tier)
-				: { tier: probe.tier, ok: false, pred: null, correct: false, refused: false, absError: null };
+			const scored = response.ok ? scoreFactProbe(response.text, probe.year, probe.tier) : null;
+			// A reply cut off before its year is not a refusal: the model never got to answer.
+			const cutOff = response.truncated === true && scored?.refused === true;
+			const outcome: FactProbeOutcome =
+				scored && !cutOff
+					? scored
+					: { tier: probe.tier, ok: false, pred: null, correct: false, refused: false, absError: null };
 			factOutcomes[itemIndex] = outcome;
-			const status: SizeBenchProbeStatus = !outcome.ok
+			if (!response.ok) providerErrors += 1;
+			else if (cutOff) truncated += 1;
+			const status: SizeBenchProbeStatus = !response.ok
 				? "error"
-				: outcome.correct
-					? "correct"
-					: outcome.refused
-						? "refused"
-						: "wrong";
+				: cutOff
+					? "truncated"
+					: outcome.correct
+						? "correct"
+						: outcome.refused
+							? "refused"
+							: "wrong";
 			options.observer?.probeFinished?.(label, "fact", status);
 		} else {
 			const probe = verbatims[itemIndex]!;
 			const response = await askOne(verbatimSystemPrompt, `"${probe.prefix}"`);
-			const outcome: VerbatimProbeOutcome = response.ok
-				? scoreVerbatimProbe(response.text, probe.answer)
-				: { ok: false, pred: "", correct: false };
+			const scored = response.ok ? scoreVerbatimProbe(response.text, probe.answer) : null;
+			const cutOff = response.truncated === true && scored?.pred === "";
+			const outcome: VerbatimProbeOutcome = scored && !cutOff ? scored : { ok: false, pred: "", correct: false };
 			verbatimOutcomes[itemIndex] = outcome;
-			const status: SizeBenchProbeStatus = !outcome.ok ? "error" : outcome.correct ? "correct" : "wrong";
+			if (!response.ok) providerErrors += 1;
+			else if (cutOff) truncated += 1;
+			const status: SizeBenchProbeStatus = !response.ok
+				? "error"
+				: cutOff
+					? "truncated"
+					: outcome.correct
+						? "correct"
+						: "wrong";
 			options.observer?.probeFinished?.(label, "verbatim", status);
 		}
 	});
 
 	const metrics = summarizeSizeBench(factOutcomes, verbatimOutcomes);
-	const providerErrors =
-		factOutcomes.filter(item => !item.ok).length + verbatimOutcomes.filter(item => !item.ok).length;
 	const duration = options.now() - startedAt;
 
 	const report: SizeBenchModelReport = {
@@ -243,6 +279,7 @@ async function runTarget(
 		outputTokens,
 		cost,
 		providerErrors,
+		truncated,
 		...metrics,
 	};
 	options.observer?.modelFinished?.(report);
