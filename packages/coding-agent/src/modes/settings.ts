@@ -1002,7 +1002,7 @@ export const cfgDisplayStepSummaries = register({
 		group: "Display",
 		label: "Step Summaries",
 		description:
-			"Caption each tool-calling step in plain English above its usage row. Read-only steps are captioned locally; each other step sends one small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries your request, clipped tool output, and the model's thinking.",
+			"Caption each tool-calling step in plain English above its usage row. Read-only steps are captioned locally; each other step sends a small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries your request, clipped tool output, and the model's thinking.",
 		condition: "tokenUsageShown",
 	},
 });

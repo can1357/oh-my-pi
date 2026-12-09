@@ -331,6 +331,20 @@ describe("EventController step caption request", () => {
 			controller.resetMainRun();
 			expect(dispose).toHaveBeenCalledTimes(1);
 		});
+
+		it("is stopped when display.stepSummaries is turned off, ending its requests in flight", async () => {
+			const services = recordServices();
+			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
+			const controller = new EventController(createContext());
+			await controller.handleEvent(AGENT_START);
+			await runStep(controller, "a");
+
+			cfgDisplayStepSummaries.set(settings, false);
+			await nextTurn();
+
+			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose.mock.contexts[0]).toBe(services[0]);
+		});
 	});
 
 	describe("a caption that lands after the step ended", () => {

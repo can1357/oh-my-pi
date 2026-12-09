@@ -505,6 +505,8 @@ export class EventController {
 	readonly #stepSummarizers = new Map<AgentSession, { sessionId: string; summarizer: StepSummarizer }>();
 	/** Sessions whose disposal already drops their caption service, so a service rebuilt for one hooks it once. */
 	readonly #stepSummarizerHooked = new WeakSet<AgentSession>();
+	/** Stops the caption services when `display.stepSummaries` is turned off; set while any exists. */
+	#unlistenStepSummaries: (() => void) | undefined;
 	/** Captioners of standalone usage rows awaiting their step's caption, by assistant-message timestamp; drained at `turn_end`. */
 	#uncaptionedUsageRows = new Map<number, (summary: string) => void>();
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
@@ -2253,6 +2255,10 @@ export class EventController {
 		let entry = this.#stepSummarizers.get(owner);
 		if (!entry || entry.sessionId !== owner.sessionId) {
 			entry?.summarizer.dispose();
+			// Turning the setting off cancels requests in flight rather than only hiding what they return.
+			this.#unlistenStepSummaries ??= cfgDisplayStepSummaries.listen(settings, enabled => {
+				if (!enabled) this.#disposeStepSummarizers();
+			});
 			entry = {
 				sessionId: owner.sessionId,
 				summarizer: new StepSummarizer({
@@ -2264,6 +2270,9 @@ export class EventController {
 					costGate: () => owner.costGate,
 					telemetry: () => owner.agent.telemetry,
 					prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
+					// The agent's messages are the selected branch's: a step a rewind left behind is not among them.
+					onSelectedBranch: at =>
+						owner.messages.findLast(m => m.role === "assistant" && m.timestamp === at) !== undefined,
 					// Spent only when the warning was drawn: a failure while another session is viewed is reported
 					// again by the next one after the view returns.
 					onUnavailable: message => {
@@ -2318,6 +2327,8 @@ export class EventController {
 	}
 
 	#disposeStepSummarizers(): void {
+		this.#unlistenStepSummaries?.();
+		this.#unlistenStepSummaries = undefined;
 		for (const { summarizer } of this.#stepSummarizers.values()) summarizer.dispose();
 		this.#stepSummarizers.clear();
 	}

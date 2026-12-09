@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -462,17 +462,26 @@ describe("StepSummarizer requests", () => {
 		});
 	}
 
-	it("reports a billing rejection once, naming the model and the provider's reason", async () => {
+	it("reports a billing rejection once, naming the model and the provider's reason, and pauses requests", async () => {
 		const complete = vi
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValue(failure(402, "402 Insufficient Balance (type=insufficient_balance_error)"));
 		const onUnavailable = vi.fn((_message: string) => true);
 		const service = summarizer(onUnavailable);
 
-		expect(await service.summarize(step)).toBeUndefined();
-		expect(await service.summarize(step)).toBeUndefined();
+		try {
+			expect(await service.summarize(step)).toBeUndefined();
+			// The next step lands inside the pause: nothing is sent to an account that just refused.
+			expect(await service.summarize(step)).toBeUndefined();
+			expect(complete).toHaveBeenCalledTimes(1);
 
-		expect(complete).toHaveBeenCalledTimes(2);
+			setSystemTime(new Date(Date.now() + 61_000));
+			expect(await service.summarize(step)).toBeUndefined();
+			expect(complete).toHaveBeenCalledTimes(2);
+		} finally {
+			setSystemTime();
+		}
+
 		expect(onUnavailable).toHaveBeenCalledTimes(1);
 		expect(onUnavailable.mock.calls[0]?.[0]).toContain("deepseek/deepseek-flash");
 		expect(onUnavailable.mock.calls[0]?.[0]).toContain("402 Insufficient Balance");
@@ -485,7 +494,15 @@ describe("StepSummarizer requests", () => {
 		const onUnavailable = vi.fn((_message: string) => shown.shift() ?? true);
 		const service = summarizer(onUnavailable);
 
-		for (let attempt = 0; attempt < 5; attempt++) await service.summarize(step);
+		try {
+			for (let attempt = 0; attempt < 5; attempt++) {
+				// Each step comes after the pause the previous rejection started.
+				setSystemTime(new Date(Date.now() + 61_000));
+				await service.summarize(step);
+			}
+		} finally {
+			setSystemTime();
+		}
 
 		expect(onUnavailable).toHaveBeenCalledTimes(3);
 	});
@@ -777,6 +794,71 @@ describe("StepSummarizer requests", () => {
 		const sent = JSON.stringify(complete.mock.calls[1]?.[1]);
 		expect(sent).toContain("Earlier steps: yyyy");
 		expect(leaksSecret(sent, SECRET)).toBe(false);
+	});
+
+	it("keeps a secret out of the earlier-steps list when a local caption quoted it", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(stop("Ran the build checks"));
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			obfuscator: () => obfuscator,
+		});
+		const search = {
+			message: assistant([
+				{ type: "toolCall", id: "g", name: "grep", arguments: { pattern: `${"z".repeat(20)}${SECRET}` } },
+			]),
+			toolResults: [toolResult("g", "grep", { matchCount: 2, fileCount: 1 })],
+		};
+
+		// The caption shown on screen quotes the pattern cut to fit; the next step's digest must not carry its stub.
+		expect(await service.summarize(search)).toContain(SECRET.slice(0, 8));
+		await service.summarize({ ...step, message: { ...step.message, timestamp: 5 } });
+
+		const sent = JSON.stringify(complete.mock.calls[0]?.[1]);
+		expect(sent).toContain("Earlier steps: Found 2 matches for zzzz");
+		expect(leaksSecret(sent, SECRET)).toBe(false);
+	});
+
+	it("leaves the captions of steps a rewind left behind out of later steps' context", async () => {
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce(stop("Edited the abandoned parser"))
+			.mockResolvedValueOnce(stop("Kept the selected parser"))
+			.mockResolvedValue(stop("Ran the build checks"));
+		const selected = new Set([1, 3]);
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			onSelectedBranch: at => selected.has(at),
+		});
+
+		await service.summarize(step);
+		await service.summarize({ ...step, message: { ...step.message, timestamp: 3 } });
+		// A rewind moved the selected branch off the first step.
+		selected.delete(1);
+		await service.summarize({ ...step, message: { ...step.message, timestamp: 5 } });
+
+		const sent = JSON.stringify(complete.mock.calls[2]?.[1]);
+		expect(sent).toContain("Kept the selected parser");
+		expect(sent).not.toContain("abandoned");
+	});
+
+	it("sends nothing to a provider `providers.maxInFlightRequests` caps, so the agent never waits on a caption", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(stop("Ran the build checks"));
+		const service = new StepSummarizer({
+			settings: Settings.isolated({
+				modelRoles: { tiny: "deepseek/deepseek-flash" },
+				"providers.maxInFlightRequests": { deepseek: 2 },
+			}),
+			registry,
+			sessionId: "s",
+		});
+
+		expect(await service.summarize(step)).toBeUndefined();
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("resolves without a caption, rather than rejecting, when digest building throws", async () => {
