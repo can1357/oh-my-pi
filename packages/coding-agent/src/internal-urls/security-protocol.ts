@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../config/settings";
 
@@ -31,10 +30,12 @@ export function isSecurityEnabled(): boolean {
 	}
 }
 
+function securityEnabledFromContext(context?: ResolveContext): boolean | undefined {
+	return context?.settings ? cfgSecurityEnabled.get(context.settings) : undefined;
+}
+
 const SECURITY_DISABLED_MESSAGE =
 	"security:// is disabled. Enable it by setting `security.enabled = true` (Settings → Tools → Security).";
-
-const SCAN_RESOURCES = ["manifest", "findings", "coverage", "report", "sarif", "provenance"] as const;
 
 export class SecurityDisabledError extends Error {
 	constructor() {
@@ -47,16 +48,6 @@ function splitSecurityPath(url: InternalUrl): string[] {
 	const host = url.rawHost || url.hostname;
 	const pathname = (url.rawPathname ?? url.pathname).replace(/^\/+/, "");
 	return [host, ...pathname.split("/")].filter(Boolean).map(segment => decodeURIComponent(segment));
-}
-
-function directoryResource(url: string, content = ""): InternalResource {
-	return createSecurityResource({ url, content, contentType: "text/markdown", isDirectory: true });
-}
-
-async function scanBundle(store: SecurityStore, scanId: string) {
-	const bundle = await store.getBundle(scanId);
-	if (!bundle) throw new Error(`Unknown security scan: ${scanId}`);
-	return bundle;
 }
 
 function formatScans(scans: SecurityScanSummary[]): string {
@@ -136,41 +127,14 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 		return this.#resolveStore(path.resolve(context?.cwd ?? process.cwd()), context?.signal);
 	}
 
-	#isEnabled(context?: ResolveContext): boolean {
-		return context?.settings ? cfgSecurityEnabled.get(context.settings) : this.#enabled();
-	}
-
-	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
-		if (!this.#isEnabled(context)) throw new SecurityDisabledError();
-		const parts = splitSecurityPath(url);
-		if (parts.length === 0) return [{ name: "scans", fileType: ShellFsFileType.Dir }];
-		if (parts[0] !== "scans" || parts.length > 3 || (parts.length === 3 && parts[2] !== "findings"))
-			throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
-		const store = await this.#store(context);
-		if (parts.length === 1) {
-			return (await store.listScans()).map(scan => ({ name: scan.id, fileType: ShellFsFileType.Dir }));
-		}
-		const bundle = await scanBundle(store, parts[1]);
-		if (parts.length === 3) {
-			return bundle.findings.map(finding => ({ name: finding.id, fileType: ShellFsFileType.File }));
-		}
-		const entries: ShellFsDirEntry[] = [];
-		for (const name of SCAN_RESOURCES) {
-			if ((name === "report" && bundle.report === undefined) || (name === "sarif" && bundle.sarif === undefined))
-				continue;
-			entries.push({ name, fileType: name === "findings" ? ShellFsFileType.Dir : ShellFsFileType.File });
-		}
-		return entries;
-	}
-
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		if (!this.#isEnabled(context)) throw new SecurityDisabledError();
+		if (!(securityEnabledFromContext(context) ?? this.#enabled())) throw new SecurityDisabledError();
 		const parts = splitSecurityPath(url);
+		const store = await this.#store(context);
 		if (parts.length === 0) {
-			if (context?.skipDirectoryListing) return directoryResource("security://");
-			return directoryResource(
-				"security://",
-				[
+			return createSecurityResource({
+				url: "security://",
+				content: [
 					"# Security",
 					"",
 					"OMP-owned software-security analysis resources. The namespace is read-only; use explicit security commands or tools for mutations.",
@@ -178,24 +142,26 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 					"- `security://scans` — list scans",
 					"",
 				].join("\n"),
-			);
+				contentType: "text/markdown",
+				isDirectory: true,
+			});
 		}
 		if (parts[0] !== "scans") throw new Error(`Unknown security resource: security://${parts.join("/")}`);
-		if (parts.length === 1 && context?.skipDirectoryListing) return directoryResource("security://scans");
-		const store = await this.#store(context);
 		if (parts.length === 1) {
-			return directoryResource("security://scans", formatScans(await store.listScans()));
+			return createSecurityResource({
+				url: "security://scans",
+				content: formatScans(await store.listScans()),
+				contentType: "text/markdown",
+				isDirectory: true,
+			});
 		}
 		const scanId = parts[1];
-		if (context?.skipDirectoryListing && (parts.length === 2 || (parts.length === 3 && parts[2] === "findings"))) {
-			if (!(await store.getScan(scanId))) throw new Error(`Unknown security scan: ${scanId}`);
-			return directoryResource(`security://${parts.join("/")}`);
-		}
-		const bundle = await scanBundle(store, scanId);
+		const bundle = await store.getBundle(scanId);
+		if (!bundle) throw new Error(`Unknown security scan: ${scanId}`);
 		if (parts.length === 2) {
-			return directoryResource(
-				`security://scans/${scanId}`,
-				[
+			return createSecurityResource({
+				url: `security://scans/${scanId}`,
+				content: [
 					`# Security scan ${scanId}`,
 					"",
 					`- Status: **${bundle.scan.status}**`,
@@ -207,7 +173,9 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 					"Resources: `manifest`, `findings`, `coverage`, `report`, `sarif`, `provenance`.",
 					"",
 				].join("\n"),
-			);
+				contentType: "text/markdown",
+				isDirectory: true,
+			});
 		}
 		switch (parts[2]) {
 			case "manifest":
@@ -225,10 +193,12 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 							` (\`${sanitizeText(finding.ruleId)}\`) — **${finding.validation.status}**`,
 						].join(""),
 					);
-					return directoryResource(
-						`security://scans/${scanId}/findings`,
-						`# Findings for ${scanId}\n\n${listing.length > 0 ? listing.join("\n") : "No findings."}\n`,
-					);
+					return createSecurityResource({
+						url: `security://scans/${scanId}/findings`,
+						content: `# Findings for ${scanId}\n\n${listing.length > 0 ? listing.join("\n") : "No findings."}\n`,
+						contentType: "text/markdown",
+						isDirectory: true,
+					});
 				}
 				if (parts.length !== 4) throw new Error(`Unknown security resource: security://${parts.join("/")}`);
 				const findingId = parts[3];
@@ -276,7 +246,7 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 	}
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {
-		if (!this.#isEnabled(context)) return [];
+		if (!(securityEnabledFromContext(context) ?? this.#enabled())) return [];
 		const store = await this.#store(context);
 		const scans = await store.listScans();
 		const candidates: UrlCompletion[] = [{ value: "scans", label: "Scans", description: "Stored security scans" }];
@@ -287,7 +257,7 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 				label: scan.id,
 				description: `${scan.status}; ${scan.findingCount} findings`,
 			});
-			for (const child of SCAN_RESOURCES) {
+			for (const child of ["manifest", "findings", "coverage", "report", "sarif", "provenance"]) {
 				candidates.push({ value: `${prefix}/${child}`, label: `${scan.id}/${child}` });
 			}
 		}

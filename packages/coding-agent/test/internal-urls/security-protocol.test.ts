@@ -2,11 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { InternalUrlRouter, SecurityProtocolHandler } from "../../src/internal-urls";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
-import { InternalUrlFilesystem } from "../../src/internal-urls/url-filesystem";
 import { importCodexSecurityBundle, importSarifFile, SecurityStore } from "../../src/security";
 import { resourceText } from "../helpers/resource-text";
 
@@ -55,35 +53,6 @@ afterEach(async () => {
 });
 
 describe("security://", () => {
-	test("shell directory traversal lists scans, findings, and only available exports", async () => {
-		const scanId = "secscan_sariffixture";
-		const bundle = await bundleOf(scanId);
-		const findingId = bundle.findings[0]?.id;
-		if (!findingId) throw new Error("Expected a fixture finding");
-		delete bundle.report;
-		delete bundle.sarif;
-		await store.putBundle(bundle);
-
-		const filesystem = new InternalUrlFilesystem({ context: { cwd: repositoryRoot }, tier: "read" });
-		const list = (path: string) => filesystem.handle({ op: ShellFsOp.ReadDir, path });
-		const url = `security://scans/${scanId}`;
-		expect(await list("security://")).toEqual({ entries: [{ name: "scans", fileType: ShellFsFileType.Dir }] });
-		expect((await list("security://scans")).entries).toContainEqual({ name: scanId, fileType: ShellFsFileType.Dir });
-		expect((await list(url)).entries?.sort((a, b) => a.name.localeCompare(b.name))).toEqual([
-			{ name: "coverage", fileType: ShellFsFileType.File },
-			{ name: "findings", fileType: ShellFsFileType.Dir },
-			{ name: "manifest", fileType: ShellFsFileType.File },
-			{ name: "provenance", fileType: ShellFsFileType.File },
-		]);
-		expect((await list(`${url}/findings`)).entries).toContainEqual({
-			name: findingId,
-			fileType: ShellFsFileType.File,
-		});
-		const complete = await list("security://scans/secscan_codexfixture");
-		expect(complete.entries).toContainEqual({ name: "report", fileType: ShellFsFileType.File });
-		expect(complete.entries).toContainEqual({ name: "sarif", fileType: ShellFsFileType.File });
-	});
-
 	test("both producers render through every stable URI level", async () => {
 		const router = InternalUrlRouter.instance();
 		const expectations: Record<string, { contentType: "application/json" | "text/markdown"; marker: string }> = {
