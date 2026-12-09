@@ -27,14 +27,14 @@ describe("AgentSession role model thinking behavior", () => {
 	let sessionSettings: Settings;
 
 	beforeAll(async () => {
-		fixtureDir = TempDir.createSync("@pi-role-thinking-fixture-");
+		fixtureDir = TempDir.createSync("pi-role-thinking-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
 	});
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-role-thinking-");
+		tempDir = TempDir.createSync("pi-role-thinking-");
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();

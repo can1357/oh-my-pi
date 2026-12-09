@@ -10,7 +10,7 @@ import {
 import { startServer } from "../src/server";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-port-conflict-");
+installStatsTestIsolation("pi-stats-port-conflict-");
 
 /**
  * Directly probe a TCP endpoint, bypassing any configured HTTP proxy so the

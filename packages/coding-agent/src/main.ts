@@ -34,6 +34,7 @@ import {
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
+import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
@@ -269,8 +270,8 @@ async function writeRpcModelRestoreNotice(message: string): Promise<void> {
 	await promise;
 }
 
-/** Print a non-fatal startup warning, for launches without a UI to show it in. */
-function writeStartupWarning(warning: string): void {
+/** Print a non-fatal startup warning to stderr, for launches (and `omp render-system`) without a UI to show it in. */
+export function writeStartupWarning(warning: string): void {
 	process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 }
 
@@ -985,11 +986,6 @@ function resolveForeignSessionSource(
 
 function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex">): boolean {
 	return parsed.fromClaude === true || parsed.fromCodex === true;
-}
-
-/** A session arg naming a file rather than an id. */
-function isSessionPathArg(arg: string): boolean {
-	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
 }
 
 const SESSION_NOT_FOUND_HINT =

@@ -42,7 +42,7 @@ afterEach(async () => {
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
 function agentDir(): string {
-	const dir = TempDir.createSync("@omp-changelog-marker-");
+	const dir = TempDir.createSync("omp-changelog-marker-");
 	dirs.push(dir);
 	return dir.path();
 }

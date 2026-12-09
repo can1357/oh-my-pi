@@ -415,7 +415,11 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 	const term = props.term ?? {};
 	const edit = term.edit as EditTerm | undefined;
 	if (!edit) return { rows: [] };
-	const state: PaintState = { cx, expanded: term.expanded === true, spinning: term.spinning === true };
+	const state: PaintState = {
+		cx,
+		expanded: term.expanded === true,
+		spinning: term.spinning === true && props.status !== "cancelled",
+	};
 	const width = cx.width;
 	const rows: string[] = [];
 	edit.cards.forEach((card, index) => {

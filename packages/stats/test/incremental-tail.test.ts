@@ -9,7 +9,7 @@ import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-tail-");
+installStatsTestIsolation("pi-stats-tail-");
 
 const USAGE = {
 	input: 10,

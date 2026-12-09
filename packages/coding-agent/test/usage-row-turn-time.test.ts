@@ -216,7 +216,7 @@ describe("AgentSession synthetic follow-up marking", () => {
 	let modelRegistry: ModelRegistry;
 
 	beforeAll(() => {
-		dir = TempDir.createSync("@pi-turn-time-");
+		dir = TempDir.createSync("pi-turn-time-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));

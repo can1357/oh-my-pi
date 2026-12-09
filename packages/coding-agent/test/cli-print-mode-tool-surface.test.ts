@@ -48,7 +48,7 @@ async function runStartup(
  * name the model can reach.
  */
 async function startupToolNames(argv: string[], settings: Readonly<Record<string, unknown>> = {}): Promise<string[]> {
-	using agentDir = TempDir.createSync("@omp-headless-tools-");
+	using agentDir = TempDir.createSync("omp-headless-tools-");
 	let toolNames: string[] | undefined;
 	await runStartup(argv, settings, async options => {
 		const { session } = await createAgentSession({

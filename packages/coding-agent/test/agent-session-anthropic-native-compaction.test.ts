@@ -119,8 +119,9 @@ describe("AgentSession Anthropic native compaction", () => {
 	async function record(
 		respond: (request: number, ctx: Ctx) => Response,
 		drive: (ctx: Ctx) => Promise<void>,
+		relocateForeignReasoning = false,
 	): Promise<MessagesRequest[]> {
-		using tempDir = TempDir.createSync("@pi-anthropic-native-compaction-");
+		using tempDir = TempDir.createSync("pi-anthropic-native-compaction-");
 		const model = getBundledModel("anthropic", "claude-opus-5-5");
 		if (!model) throw new Error("Expected bundled claude-opus-5-5");
 		const requests: MessagesRequest[] = [];
@@ -148,6 +149,7 @@ describe("AgentSession Anthropic native compaction", () => {
 				"compaction.methodOrder": ["remote"],
 				"compaction.keepRecentTokens": 1,
 				"tools.intentTracing": true,
+				relocateForeignReasoning,
 			}),
 			model,
 			disableExtensionDiscovery: true,
@@ -236,6 +238,7 @@ describe("AgentSession Anthropic native compaction", () => {
 	});
 
 	it("leaves out other models' reasoning the session stopped sending after a refusal", async () => {
+		const kimiPlan = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
 		const refusal = sse("msg_refused", [thinking("Considering")], {
 			stop_reason: "refusal",
 			stop_details: { type: "refusal", category: "reasoning_extraction", explanation: null },
@@ -243,25 +246,36 @@ describe("AgentSession Anthropic native compaction", () => {
 		const [refused, live, compaction] = await record(
 			request => (request === 1 ? refusal : request === 2 ? answer(request) : captured()),
 			async ({ session }) => {
-				// An earlier Kimi turn: its reasoning reaches Claude as text.
+				// Structured reasoning from an earlier Kimi tool turn is relocated into its result.
 				const kimiTurn = assistantMessage(
 					[
-						{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "sig-kimi" },
+						{ type: "thinking", thinking: kimiPlan, thinkingSignature: "sig-kimi" },
 						{ type: "text", text: "Kimi answer" },
+						{ type: "toolCall", id: "toolu_kimi", name: "read", arguments: {} },
 					],
-					{ provider: "kimi-code", model: "k3" },
+					{ provider: "kimi-code", model: "k3", stopReason: "toolUse" },
 				);
-				for (const message of [userMessage("Plan the migration"), kimiTurn]) {
+				const result = {
+					role: "toolResult" as const,
+					toolCallId: "toolu_kimi",
+					toolName: "read",
+					content: [{ type: "text" as const, text: "index.ts contents" }],
+					isError: false,
+					timestamp: Date.now(),
+				};
+				for (const message of [userMessage("Plan the migration"), kimiTurn, result]) {
 					session.sessionManager.appendMessage(message);
 					session.agent.appendMessage(message);
 				}
 				await session.prompt("Continue");
 				await expect(session.compact()).rejects.toThrow("captured");
 			},
+			true,
 		);
-		expect(JSON.stringify(refused.messages)).toContain("kimi private plan");
-		expect(JSON.stringify(live.messages)).not.toContain("kimi private plan");
+		expect(JSON.stringify(refused.messages)).toContain(kimiPlan);
+		expect(JSON.stringify(live.messages)).toContain("index.ts contents");
+		expect(JSON.stringify(live.messages)).not.toContain(kimiPlan);
 		expectPrefix(compaction, live);
-		expect(JSON.stringify(compaction.messages)).not.toContain("kimi private plan");
+		expect(JSON.stringify(compaction.messages)).not.toContain(kimiPlan);
 	});
 });

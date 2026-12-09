@@ -175,7 +175,7 @@ describe("edit on a remote handler-written URL", () => {
 	});
 
 	function setup(shared?: Remote) {
-		const dir = TempDir.createSync("@omp-edit-remote-");
+		const dir = TempDir.createSync("omp-edit-remote-");
 		dirs.push(dir);
 		const remote: Remote = shared ?? { files: new Map(), io: [] };
 		if (!shared) registerRemote(remote);

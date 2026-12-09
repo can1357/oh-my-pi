@@ -177,6 +177,7 @@ import {
 import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
+import { RequestMonitor } from "./request-trace";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
@@ -1158,6 +1159,12 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 	}
 }
 
+/** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
+export interface SessionUiTeardown {
+	commit(): void;
+	rollback(): void;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1288,6 +1295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#runningJobCalls = new Set<string>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
+	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
@@ -1470,6 +1478,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** {@link onBeforeSessionSwitchHooks} listeners. */
+	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
 	readonly #stallGuard = new StallGuard();
 	/** Set while an `awaitingAssignment` session has not started its first prompt; see {@link #startIrcWake}. */
@@ -1743,6 +1753,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
+	/** The main loop's provider request in flight, traced for the transcript's connection line. */
+	readonly requests = new RequestMonitor();
 
 	#resetPromptMaintenanceState(): void {
 		this.#recovery.resetForNewPrompt();
@@ -2866,7 +2878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
 			sessionId: () => this.sessionId,
-			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
@@ -3510,6 +3522,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			onSpeculationChange: () => this.#emitSpeculationChange(),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
@@ -4708,6 +4721,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	#emitSpeculationChange(): void {
+		for (const listener of this.#speculationListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("AgentSession speculation listener threw", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
 	/**
 	 * Emit a UI-only notice to the session. Surfaces in interactive mode as a
 	 * `showWarning` / `showError` / `showStatus` line; non-interactive modes
@@ -5658,9 +5683,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// request start. Persisted with the message and read on rebuild.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
+			this.requests.finish(event.message);
 			this.#tools.bindReplyToCapturedPrompt(event.message);
 		}
-		if (event.type === "agent_end") this.#tools.releaseCapturedPrompt();
+		if (event.type === "agent_end") {
+			this.#tools.releaseCapturedPrompt();
+			this.requests.release();
+		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
@@ -7069,6 +7098,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return () => this.#runStateListeners.delete(listener);
 	}
 
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationListeners.add(listener);
+		return () => this.#speculationListeners.delete(listener);
+	}
+
 	/**
 	 * Epoch ms the current run started, stable across its loops and pauses and
 	 * across UI focus switches; undefined while no run is active.
@@ -7919,7 +7953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
-		this.abortRetry();
+		this.#recovery.abortRetry();
 		this.abortCompaction();
 		// A process ending under a turn still in flight cuts it off instead of
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
@@ -8028,6 +8062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
+		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
 		this.#secrets.dispose();
 
@@ -8085,6 +8120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.releaseRestoredTranscript();
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
+		this.requests.dispose();
 		this.sessionManager.releaseRetainedEntries();
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
@@ -8129,6 +8165,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionId = this.sessionId;
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
+		this.#maintenance.cancelSpeculation();
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
@@ -8184,6 +8221,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
@@ -13906,7 +13944,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -13938,8 +13976,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			await this.#cancelPostPromptTasks();
+			await this.#recovery.finishAbortedRetry();
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
 			// finishes, or the replacement turn's events are neither forwarded nor persisted.
@@ -14032,6 +14071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -14071,6 +14111,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			// The new session is committed: the outgoing session's UI goes now, so a later step that
+			// throws cannot leave it on the new session, and before the hooks below register the new one's.
+			this.#beginSessionUiTeardown().commit();
 
 			this.#clearSessionScopedToolState();
 			this.#clearCheckpointRuntimeState();
@@ -14183,27 +14226,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transcript message, inclusive, plus the artifacts, and the transition runs like
 	 * {@link branch} (`session_before_branch`/`session_branch` hooks with reason `"fork"`,
 	 * agent messages rebuilt from the cut). A cut inside an assistant tool-call batch is
-	 * extended through the batch's recorded tool results (see {@link #resolveForkLeaf}), and
+	 * extended through the batch's recorded tool results (see {@link #resolveCutLeaf}), and
 	 * the hook's `entryId` is that last kept entry. An entry fork always requires an idle
 	 * session; `options.requireIdle` applies the same rule to the whole-session fork.
 	 * Either refusal throws {@link SessionBusyError} before any session state is discarded.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
-	async fork(entryId?: string, options?: { requireIdle?: boolean; trigger?: "fork" | "rewind" }): Promise<boolean> {
+	async fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
-			if (this.sessionManager.getEntry(entryId)?.type !== "message") {
+			const target = this.sessionManager.getEntry(entryId);
+			if (!target || !isTranscriptEntry(target)) {
 				throw new Error(`Invalid entry ID for forking: ${entryId}`);
 			}
-			const leafId = this.#resolveForkLeaf(entryId);
+			const leafId = this.#resolveCutLeaf(entryId);
 			// Await inside the `using` scope so the transition stays open until it settles.
 			// Kept tool results may cite `local://N.log`, so the fork carries the spills too.
 			return await this.#branchIntoNewSession("fork", leafId, leafId, {
-				trigger: options?.trigger ?? "fork",
+				trigger: "fork",
 				copyArtifacts: true,
 				requireIdleFor,
 			});
@@ -14288,12 +14332,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The last entry an entry fork keeps: `entryId`, extended through the recorded tool
-	 * results that answer the assistant tool-call batch it sits in, so a fork never ends on
-	 * tool calls whose results exist in the source session. Non-message entries between
-	 * results (labels, custom entries) are kept only when a later result follows them.
+	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
+	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
+	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
+	 * exist in the session. Non-message entries between results (labels, custom entries) are
+	 * kept only when a later result follows them.
 	 */
-	#resolveForkLeaf(entryId: string): string {
+	#resolveCutLeaf(entryId: string): string {
 		const answered = new Set<string>();
 		let batch: AssistantMessage | undefined;
 		const path = this.sessionManager.getBranch(entryId);
@@ -15231,14 +15276,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Auto-Retry
 	// =========================================================================
 
-	/** Cancel an in-progress retry. */
+	/**
+	 * Cancel an in-progress retry. With the retried request already in flight, the
+	 * retry is that turn: stop it too, so one cancel ends both.
+	 */
 	abortRetry(): void {
+		const retriedRequestInFlight = this.isRetryRequestInFlight;
 		this.#recovery.abortRetry();
+		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
 	}
 
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
+	}
+
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	get isRetryRequestInFlight(): boolean {
+		return this.#recovery.isRetrying && this.agent.state.isStreaming;
 	}
 
 	/** Whether auto-retry is enabled. */
@@ -15525,6 +15580,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#notifyWakeState(): void {
 		for (const listener of this.#wakeStateListeners) listener();
 		this.#scheduleRunCheck();
+	}
+
+	/**
+	 * Stage the outgoing conversation's UI teardown when the session moves to a different
+	 * conversation (`newSession`, `switchSession`): `listener` runs just before the incoming
+	 * `session_switch` hooks, so what they register survives. The switch commits the staged
+	 * teardown once it can no longer fail, or rolls it back with the switch. Forks and branches
+	 * continue the same conversation and keep its UI.
+	 */
+	onBeforeSessionSwitchHooks(listener: () => SessionUiTeardown): () => void {
+		this.#beforeSessionSwitchListeners.add(listener);
+		return () => {
+			this.#beforeSessionSwitchListeners.delete(listener);
+		};
+	}
+
+	#beginSessionUiTeardown(): SessionUiTeardown {
+		const staged: SessionUiTeardown[] = [];
+		try {
+			for (const listener of this.#beforeSessionSwitchListeners) staged.push(listener());
+		} catch (error) {
+			for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
+			throw error;
+		}
+		let settled = false;
+		return {
+			commit(): void {
+				if (settled) return;
+				settled = true;
+				for (const teardown of staged) teardown.commit();
+			},
+			rollback(): void {
+				if (settled) return;
+				settled = true;
+				for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
+			},
+		};
 	}
 
 	/**
@@ -15998,6 +16090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let cwdChangeTarget: string | undefined;
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
+		let uiTeardown: SessionUiTeardown | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -16083,12 +16176,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
 			);
+			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -16233,6 +16328,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			uiTeardown?.commit();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -16241,6 +16337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
+			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
@@ -16368,24 +16465,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * artifact spills too, since kept tool results may cite `local://N.log`.
 	 *
 	 * @param entryId ID of the user request to branch before
-	 * @param options.requireIdle Refuse with {@link SessionBusyError} unless the session is idle
-	 * @param options.trigger What made the branch, recorded on the new session (default `rewind`)
 	 * @returns Object with:
 	 *   - selectedText: The request's editable text (for editor pre-fill)
 	 *   - selectedImages: Image attachments of the request (for editor draft restore)
 	 *   - cancelled: True if a hook cancelled the branch
 	 * @throws Error when `entryId` is not a user request
 	 */
-	async branch(
-		entryId: string,
-		options?: { requireIdle?: boolean; trigger?: "rewind" | "edit" | "retry" },
-	): Promise<{
+	async branch(entryId: string): Promise<{
 		selectedText: string;
-		selectedRichText?: RichText;
 		selectedImages: ImageContent[];
 		cancelled: boolean;
 	}> {
-		const queued = this.#enterSessionTransition(() => this.branch(entryId, options));
+		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
@@ -16401,11 +16492,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: [];
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
-			requireIdleFor: options?.requireIdle ? "branch the session" : undefined,
-			trigger: options?.trigger ?? "rewind",
+			trigger: "rewind",
 		});
-		const selectedRichText = request ? readMessageRichText(request) : undefined;
-		return { selectedText, selectedRichText, selectedImages, cancelled: !completed };
+		return { selectedText, selectedImages, cancelled: !completed };
 	}
 
 	/**
@@ -16462,6 +16551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16612,6 +16702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16687,8 +16778,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// =========================================================================
 
 	/**
-	 * Navigate to a different node in the session tree.
-	 * Unlike branch() which creates a new session file, this stays in the same file.
+	 * Navigate to a different node in the session tree, in the same session file (unlike
+	 * {@link branch} and {@link fork}, which move onto a new one); the path the leaf leaves
+	 * stays in the file as a branch. The one move behind every interactive rewind: Esc Esc,
+	 * `/branch` (`/rewind`), `/tree`, and a turn's Edit and Retry.
+	 *
+	 * A user request (prompt, user-invoked skill/collab prompt) rewinds past itself: the leaf
+	 * moves to its parent and its draft comes back as `editorText`/`editorImages`. Any other
+	 * entry is kept, extended through its tool-call batch's recorded results
+	 * ({@link #resolveCutLeaf}).
 	 *
 	 * @param targetId The entry ID to navigate to
 	 * @param options.summarize Whether user wants to summarize abandoned branch
@@ -16742,9 +16840,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask";
-		const targetIsUserMessage = targetEntry.type === "message" && targetEntry.message.role === "user";
+		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
+		// Where a non-user pick lands: through the recorded results of its tool-call batch.
+		const landingId = targetIsUserRequest ? targetId : this.#resolveCutLeaf(targetId);
 
-		// No-op if already at target — except for a user message, which always
+		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
 		// prompt (turn aborted before any assistant reply) is still a real move
 		// — and except mid-flight through the `ask` re-answer protocol (issue
@@ -16754,7 +16854,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// navigated straight onto the ask result), and must still return
 		// `reopenAsk` / branch the new answer instead of silently reporting a
 		// no-op (chatgpt-codex review on #5895).
-		if (targetId === oldLeafId && !targetIsUserMessage && !(options.allowAskReopen && targetIsAskResult)) {
+		if (landingId === oldLeafId && !targetIsUserRequest && !(options.allowAskReopen && targetIsAskResult)) {
 			return { cancelled: false };
 		}
 
@@ -16793,13 +16893,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new branch nor included in the summary (chatgpt-codex review on
 		// #5895).
 		const summaryAnchorId =
-			options.reanswerAskResult !== undefined &&
-			targetEntry.type === "message" &&
-			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask" &&
-			targetEntry.parentId !== null
+			options.reanswerAskResult !== undefined && targetIsAskResult && targetEntry.parentId !== null
 				? targetEntry.parentId
-				: targetId;
+				: landingId;
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
 			this.sessionManager,
 			oldLeafId,
@@ -16913,6 +17009,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#maintenance.cancelSpeculation();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
@@ -16924,7 +17021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
 
-		if (isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry)) {
+		if (targetIsUserRequest) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
 			// (null if root), the draft the user typed goes back to the editor with its images.
 			newLeafId = targetEntry.parentId;
@@ -16936,20 +17033,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#extractUserMessageImages(request.content)
 					: [];
 			if (targetImages.length > 0) editorImages = targetImages;
-		} else if (targetEntry.type === "custom_message" && targetEntry.customType !== SKILL_PROMPT_MESSAGE_TYPE) {
-			// Other custom message: leaf = parent (null if root), text goes to editor
-			newLeafId = targetEntry.parentId;
-			editorText =
-				typeof targetEntry.content === "string"
-					? targetEntry.content
-					: targetEntry.content
-							.filter((c): c is { type: "text"; text: string } => c.type === "text")
-							.map(c => c.text)
-							.join("");
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask" &&
+			targetIsAskResult &&
 			options.reanswerAskResult
 		) {
 			// `ask` toolResult, second pass: the caller re-opened the picker and
@@ -16973,11 +17060,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			isAskReanswerCompletion = true;
 		} else {
-			// Non-user message (or an agent/autoload skill-prompt injection): land the
-			// leaf on the selected node so it stays on the active branch. Injected skill
-			// prompts must not be re-editable — their content is a large expanded body,
-			// not a user turn (issue #5374).
-			newLeafId = targetId;
+			// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
+			// injection): keep the selected node on the active branch. Injected skill prompts
+			// must not be re-editable — their content is a large expanded body, not a user
+			// turn (issue #5374).
+			newLeafId = landingId;
 		}
 
 		// Switch leaf (with or without summary)

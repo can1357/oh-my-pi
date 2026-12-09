@@ -243,6 +243,38 @@ describe("selective commit flow", () => {
 		});
 	});
 
+	it("drafts and commits a new file of a million lines", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "README.md": "seed\n" });
+		// One inserted run longer than a spread call can pass as arguments.
+		const text = "x\n".repeat(1_000_000);
+		await Bun.write(repo.at("big.txt"), text);
+
+		const draft = await repo.draft();
+		draft.take({ path: "big.txt" });
+		await repo.commit(draft, "test: big file");
+
+		expect(await repo.git("show", "HEAD:big.txt")).toBe(text);
+	});
+
+	it("expires older drafts once the kept drafts hold more file text than the budget, never the newest", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "README.md": "seed\n" });
+		// Nine untracked 4 MB text files: one draft of them holds 36M characters, over the 32M budget.
+		const text = `${"x".repeat(999)}\n`.repeat(4000);
+		for (let n = 0; n < 9; n++) await Bun.write(repo.at(`data-${n}.txt`), text);
+		const session = preludeSession(repo);
+		const commit = createCommitPrelude(session);
+		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "test" });
+		const draft = async () => type({ id: "string" }).assert((await call({ action: "draft" })).details).id;
+
+		const first = await draft();
+		await call({ action: "show", draft: first });
+		const second = await draft();
+		await expect(call({ action: "show", draft: first })).rejects.toThrow(`Draft ${first} expired`);
+		await call({ action: "show", draft: second });
+	});
+
 	posixOnly("passes active session metadata to commit hooks", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "sample.txt": "before\n" });

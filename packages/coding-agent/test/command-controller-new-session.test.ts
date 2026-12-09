@@ -37,7 +37,7 @@ it.each([false, true])("resets transcript state on /new with a focused subagent:
 
 	await new CommandController(ctx).handleClearCommand();
 
-	expect(unfocus).toHaveBeenCalledTimes(focused ? 1 : 0);
+	expect(unfocus).toHaveBeenCalledTimes(1);
 	expect(ctx.focusedAgentId).toBeUndefined();
 	expect(calls.toSorted()).toEqual(["anchors", "new", "present", "transcript"]);
 });
