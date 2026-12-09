@@ -7,8 +7,9 @@ export function AskOptions(props: {
 	onPick(label: string): void;
 }): ReactNode {
 	const { request } = props;
-	// As in the terminal selector: only the leading `markableCount` rows get a marker (the rest are
-	// actions such as Other or Next), and a radio fills the row the host opened the cursor on.
+	// `markableCount` and `initialIndex` follow the terminal selector: only the leading `markableCount` rows
+	// get a marker (the rest are actions such as Other or Next), and a radio fills the row the host opened
+	// the cursor on. A select without `selectionMarker` still draws `○` on every row, unlike the terminal.
 	const markable = request.markableCount ?? request.options.length;
 	return (
 		<div className="sh-ask-options">
