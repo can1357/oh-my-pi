@@ -88,6 +88,8 @@ export interface TextEdit {
 	readonly len: number;
 	/** The edit types a bracketed paste: content, not typing (no completion opens for it). */
 	readonly paste?: boolean;
+	/** The edit is a terminal mouse click moving the caret (only the terminal widget sets it). */
+	readonly mouse?: boolean;
 }
 
 /** One key press, release or repeat, as the driver decoded it. */

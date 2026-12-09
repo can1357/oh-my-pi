@@ -570,6 +570,18 @@ describe("composer Vim mode", () => {
 			check(editor, ["Y<Esc>", "XabcdYef", "u", "Xabcdef", "u", "abcdef", ".", "Yabcdef"]);
 		});
 
+		it("rests a caret a terminal click moves in Normal mode (a click past the end) on a grapheme", () => {
+			const editor = vimEditor("abc");
+			editor.applyHostEdit({ len: 3, from: 0, to: 0, cursor: 3, text: "", mouse: true });
+			check(editor, ["", [0, 2], "iX", "abXc"]);
+		});
+
+		it("leaves a native caret move in Normal mode where it lands (no mouse flag)", () => {
+			const editor = vimEditor("abc");
+			editor.applyHostEdit({ len: 3, from: 0, to: 0, cursor: 3, text: "" });
+			check(editor, ["", [0, 3], "iX", "abcX"]);
+		});
+
 		it("treats the initial Insert session on a fresh editor as a whole-session change", () => {
 			const editor = new VimComposer();
 			editor.setVimMode(true);

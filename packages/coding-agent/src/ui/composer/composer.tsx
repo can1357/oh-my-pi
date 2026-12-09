@@ -2181,7 +2181,7 @@ export class Composer {
 			this.#provisionalSpace = undefined;
 			this.#cursor.set(this.#document.peek().clampCursor(event.cursor, before.cursor));
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
-			this.#vim?.edited(before);
+			this.#vim?.edited(before, { mouse: event.mouse === true });
 			return true;
 		}
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
@@ -2737,6 +2737,8 @@ export class Composer {
 				...(sel ? { selection: { from: sel.from, to: sel.to } } : {}),
 				caretOverflow: caretOverflow(shape(), paddingX),
 				...(glyph !== undefined ? { caretGlyph: glyph } : {}),
+				// Clicks and the wheel reach the field wherever the terminal reports them.
+				hits: true,
 			};
 		});
 		const composerTerm = computed((): ComposerTerm => ({

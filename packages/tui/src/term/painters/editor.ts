@@ -9,7 +9,8 @@
  * drawn inverse, a selected newline as one inverse blank. `decor` ranges take
  * their span styles, `ghost` text follows an end-of-text caret dimmed, the
  * placeholder fills an empty field flush right. `maxLines` (or a fixed
- * height) shows a window of rows around the caret.
+ * height) shows a window of rows around the caret, or where the mouse wheel
+ * left it until the caret, text or wrap width changes.
  *
  * Rows come back unpadded; the hardware cursor is reported while the field
  * holds the focus. Chrome around the field (frames, gutters, status) belongs
@@ -23,8 +24,8 @@ import type { Theme } from "../../theme/contract";
 import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
-import { widgetState } from "../widgets";
-import { type Block, type Cell, definePainter, type PaintContext } from "../paint";
+import { nodeState } from "../widgets";
+import { type Block, type Cell, definePainter, type Hit, type PaintContext } from "../paint";
 
 // ─── Graphemes ──────────────────────────────────────────────────────────────
 
@@ -255,13 +256,48 @@ export function caretCell(text: string, rows: readonly EditorRow[], offset: numb
  */
 export function offsetAt(text: string, rows: readonly EditorRow[], row: number, col: number): number {
 	const r = rows[Math.max(0, Math.min(rows.length - 1, row))]!;
+	return offsetInRow(text, r, col, [], [])!;
+}
+
+/** A range drawn as one piece (a label, a chip): a column on it lands on the nearer edge. */
+export interface FieldSnap {
+	readonly from: number;
+	readonly to: number;
+	/** Cells it is drawn with. */
+	readonly width: number;
+}
+
+/** {@link offsetAt} on a row drawn with `snaps` (in order) and without the `hidden` ranges' graphemes. */
+function offsetInRow(
+	text: string,
+	r: EditorRow,
+	col: number,
+	snaps: readonly FieldSnap[],
+	hidden: readonly { readonly from: number; readonly to: number }[],
+): number | undefined {
 	let cells = 0;
 	let last = r.start;
-	for (const g of graphemes(text, r.start, r.textEnd)) {
-		if (cells + g.width > col) return g.at;
-		cells += g.width;
-		last = g.at;
+	let at = r.start;
+	const walk = (to: number): number | undefined => {
+		for (const g of graphemes(text, at, to)) {
+			if (hidden.some(range => g.at >= range.from && range.to > g.at)) continue;
+			if (cells + g.width > col) return g.at;
+			cells += g.width;
+			last = g.at;
+		}
+		return undefined;
+	};
+	for (const { from, to, width } of snaps) {
+		const hit = walk(from);
+		if (hit !== undefined) return hit;
+		if (cells + width > col) return width > (col - cells) * 2 ? from : to;
+		cells += width;
+		for (const g of graphemes(text, from, to))
+			if (!hidden.some(range => g.at >= range.from && range.to > g.at)) last = g.at;
+		at = to;
 	}
+	const hit = walk(r.textEnd);
+	if (hit !== undefined) return hit;
 	if (!r.last && r.textEnd === r.end && r.textEnd > r.start) return last;
 	return r.textEnd;
 }
@@ -281,10 +317,96 @@ export function lastWrapWidth(node: UiNode): number | undefined {
 	return (node as WrapWidthHolder)[kWrapWidth];
 }
 
+/** The rows of `node`'s text at wrap width `width`. */
+function layoutAt(node: UiNode, width: number): readonly EditorRow[] {
+	const text = (node.props() as EditorProps).text ?? "";
+	return layoutField(node, text, width);
+}
+
 /** The rows of `node`'s text as it was last painted (one row per logical line before any paint). */
 export function lastLayout(node: UiNode): readonly EditorRow[] {
+	return layoutAt(node, lastWrapWidth(node) ?? Number.MAX_SAFE_INTEGER);
+}
+
+const kView = Symbol("pi-tui.editor.view");
+const kReleased = Symbol("pi-tui.editor.wheel-released");
+
+/** A wheel scroll of a field (its `wheel` state): rows from `top` show while the text and caret stay as they were. */
+export interface WheelHold {
+	readonly text: string;
+	readonly cursor: number;
+	readonly top: number;
+	readonly wrapWidth: number;
+}
+
+/** What a paint of a field with `term.hits` showed, for mapping its row hits back to the text. */
+export interface FieldView {
+	/** The painted text: a view of any other text is stale and declines its clicks. */
+	readonly text: string;
+	/** First layout row shown. */
+	readonly top: number;
+	/** Rows shown. */
+	readonly shown: number;
+	/** Rows of the whole text. */
+	readonly rows: number;
+	readonly wrapWidth: number;
+	/** Cells left of the text (the prompt). */
+	readonly lead: number;
+	/** The labels and whole chips each shown row was drawn with. */
+	readonly snaps: readonly (readonly FieldSnap[])[];
+	/** Hidden ranges each shown row was drawn without (resolved per row). */
+	readonly hidden: readonly (readonly { readonly from: number; readonly to: number }[])[];
+	/** Shown rows a whole range is cut by (the row caret inside the fragment excepted): clicks there decline. */
+	readonly declined: readonly boolean[];
+}
+
+interface ViewHolder {
+	/** The last paint's size and view: a row hit from any other paint is stale (see {@link fieldView}). */
+	[kView]?: { readonly size: string; readonly view: FieldView };
+	/** The last wheel scroll seen after its text, caret or wrap width changed. */
+	[kReleased]?: WheelHold;
+}
+
+/**
+ * The paint a row hit of `node` came from, and the shown row it names: "stale" for a painted row hit whose
+ * paint is no longer the node's last paint (another size painted since, or another text), and undefined for
+ * any other hit (a caller-supplied one).
+ */
+export function fieldView(
+	node: UiNode,
+	hit: Hit,
+): { readonly view: FieldView; readonly row: number } | "stale" | undefined {
+	const item = hit.item;
+	if (item === undefined || !/^\d+\|\d+x\d*$/.test(item)) return undefined;
+	const bar = item.indexOf("|");
+	const slot = (node as ViewHolder)[kView];
+	if (!slot || slot.size !== item.slice(bar + 1)) return "stale";
+	if (slot.view.text !== ((node.props() as EditorProps).text ?? "")) return "stale";
+	return { view: slot.view, row: Number(item.slice(0, bar)) };
+}
+
+/** The wheel scroll `node` still shows: none once its text, caret or wrap width changed, even if they change back. */
+export function heldWheel(node: UiNode, wrapWidth: number): WheelHold | null {
+	const hold = nodeState<WheelHold | null>(node, "wheel", () => null)();
+	const holder = node as ViewHolder;
+	if (hold === null || holder[kReleased] === hold) return null;
+	const props = node.props() as EditorProps;
+	if (hold.text === (props.text ?? "") && hold.cursor === caretOf(props) && hold.wrapWidth === wrapWidth) return hold;
+	holder[kReleased] = hold;
+	return null;
+}
+
+/**
+ * The text offset under column `col` of shown row `row` of `view` (see {@link fieldView}), where the
+ * painter would draw the caret for that cell: left of the text the row's start, past its end the
+ * row's end (see {@link offsetAt}), on a label or a chip drawn whole its nearer edge.
+ */
+export function offsetInView(node: UiNode, view: FieldView, row: number, col: number): number | undefined {
+	if (view.declined[row]) return undefined;
 	const text = (node.props() as EditorProps).text ?? "";
-	return layoutField(node, text, lastWrapWidth(node) ?? Number.MAX_SAFE_INTEGER);
+	const rows = layoutAt(node, view.wrapWidth);
+	const r = rows[Math.min(rows.length - 1, view.top + row)]!;
+	return offsetInRow(text, r, col - view.lead, view.snaps[row] ?? [], view.hidden[row] ?? []);
 }
 
 // ─── Props ──────────────────────────────────────────────────────────────────
@@ -331,6 +453,13 @@ export type EditorTerm = {
 	readonly caretOverflow?: number;
 	/** One cell (ANSI-styled) drawn in place of the end-of-row caret bar (push-to-talk's mic glyph). */
 	readonly caretGlyph?: string;
+	/**
+	 * Make each painted row a mouse target (a hit whose `item` the field reads back, see
+	 * {@link fieldView}): a click puts the caret on the clicked cell, the wheel scrolls a field taller
+	 * than its window. Editor fields only: an `input`'s caller slices its rows, which would drop or
+	 * shift the hits, so the input painter never emits them.
+	 */
+	readonly hits?: boolean;
 };
 
 /** What the painter reads from an `editor`/`input` node. */
@@ -526,6 +655,41 @@ function paintRow(
 	return { out: out + run.out, width: width + run.width };
 }
 
+/** The labels and the chips drawn whole on `row`, in order (what a click there snaps to). */
+function rowSnaps(
+	text: string,
+	styles: readonly Style[],
+	row: EditorRow,
+	labels: readonly RowLabel[],
+	caret: number,
+): FieldSnap[] {
+	const snaps: FieldSnap[] = labels.map(({ style, width }) => ({ from: style.from, to: style.to, width }));
+	for (const { whole, from, to } of styles) {
+		if (!whole || row.start > from || to > row.textEnd) continue;
+		// A whole range holding the row caret draws plain (see `styleAt`): no snap.
+		if (caret >= from && to > caret) continue;
+		if (snaps.some(s => to > s.from && s.to > from)) continue;
+		let width = 0;
+		for (const g of graphemes(text, from, to)) width += g.width;
+		snaps.push({ from, to, width });
+	}
+	return snaps.sort((a, b) => a.from - b.from);
+}
+
+/** Whether a whole range is cut by `row` (a click there declines), unless the row caret sits in the fragment. */
+function rowDeclined(styles: readonly Style[], row: EditorRow, caret: number): boolean {
+	for (const { whole, from, to } of styles) {
+		if (!whole) continue;
+		const lo = Math.max(from, row.start);
+		const hi = Math.min(to, row.textEnd);
+		if (lo >= hi) continue;
+		if (from >= row.start && row.textEnd >= to) continue;
+		if (caret >= lo && hi > caret) continue;
+		return true;
+	}
+	return false;
+}
+
 /**
  * Paint an editable field. With `wrap: false` (an `input`) the text stays on
  * one row as wide as it is; the caller scrolls it horizontally.
@@ -565,14 +729,18 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const caretMid = editable ? (term?.caret ?? "block") : "none";
 	const caretEnd = editable ? (term?.caretEnd ?? "bar") : "none";
 
-	// Visible window: every row, or `maxLines`/the fixed height around the caret.
+	// Visible window: every row, or `maxLines`/the fixed height around the caret (or where the wheel left it).
 	const limit = Math.min(props.maxLines ?? Number.POSITIVE_INFINITY, cx.height ?? Number.POSITIVE_INFINITY);
 	let top = 0;
+	// Every paint looks: a draft that fit for a while must not bring an old wheel scroll back.
+	const wheel = term?.hits && options?.wrap !== false ? heldWheel(node, wrapWidth) : null;
 	if (rows.length > limit) {
-		const stored = widgetState(node).get("scroll")?.() as number | undefined;
-		top = Math.max(0, Math.min(stored ?? 0, rows.length - limit));
-		if (caretRow < top) top = caretRow;
-		else if (caretRow >= top + limit) top = caretRow - limit + 1;
+		top = Math.max(0, Math.min(wheel?.top ?? nodeState(node, "scroll", () => 0)(), rows.length - limit));
+		// Off a wheel scroll the window follows the caret.
+		if (!wheel) {
+			if (caretRow < top) top = caretRow;
+			else if (caretRow >= top + limit) top = caretRow - limit + 1;
+		}
 	}
 	const bottom = Math.min(rows.length, top + (Number.isFinite(limit) ? limit : rows.length));
 
@@ -580,6 +748,11 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		text === "" ? (term?.placeholder !== undefined ? term.placeholder : (props.placeholder ?? null)) : null;
 
 	const out: string[] = [];
+	const size = `${cx.width}x${cx.height ?? ""}`;
+	const hits: Hit[] | undefined = term?.hits && options?.wrap !== false ? [] : undefined;
+	const snaps: FieldSnap[][] = [];
+	const hiddenRows: { from: number; to: number }[][] = [];
+	const declinedRows: boolean[] = [];
 	let cursor: Cell | undefined;
 	for (let r = top; r < bottom; r++) {
 		const row = rows[r]!;
@@ -618,6 +791,22 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		) {
 			labels = [];
 			({ out: body, width } = paintRun(text, row.start, row.textEnd, look, base));
+		}
+		if (hits) {
+			hits.push({ node, row: r - top, col: 0, width: cx.width, height: 1, item: `${r - top}|${size}` });
+			snaps.push(rowSnaps(text, styles, row, labels, hasCaret ? caret : -1));
+			// Hidden as drawn: the first applicable style wins (as `look` sees it), labels excluded.
+			const ranges: { from: number; to: number }[] = [];
+			let range: { from: number; to: number } | undefined;
+			for (const g of graphemes(text, row.start, row.textEnd)) {
+				const inLabel = labels.some(label => g.at >= label.style.from && label.style.to > g.at);
+				if (styleAt(g.at)?.hidden && !inLabel) {
+					if (range && range.to === g.at) range.to = g.at + g.text.length;
+					else ranges.push((range = { from: g.at, to: g.at + g.text.length }));
+				} else range = undefined;
+			}
+			hiddenRows.push(ranges);
+			declinedRows.push(rowDeclined(styles, row, hasCaret ? caret : -1));
 		}
 		let tail = "";
 		// The newline ending a selected line shows as one inverse blank.
@@ -676,7 +865,21 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			cursor = { row: r - top, col };
 		}
 	}
-	return { rows: out, ...(cursor ? { cursor } : {}) };
+	if (!hits) return { rows: out, ...(cursor ? { cursor } : {}) };
+	const view: FieldView = {
+		text,
+		top,
+		shown: bottom - top,
+		rows: rows.length,
+		wrapWidth,
+		lead: promptWidth,
+		snaps,
+		hidden: hiddenRows,
+		declined: declinedRows,
+	};
+	// Only the last paint's view is kept: a hit from an older paint (another size shown again from the cache) is stale.
+	(node as ViewHolder)[kView] = { size, view };
+	return { rows: out, hits, ...(cursor ? { cursor } : {}) };
 }
 
 definePainter("editor", (node, cx) => paintField(node, cx));
