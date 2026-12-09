@@ -26,7 +26,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
-import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatBytes, logger, sanitizeText, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
@@ -42,6 +42,9 @@ import {
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
+	type SessionSelectorLaunchOptions,
+	type SessionSemanticMatch,
+	type SessionSemanticSearcher,
 } from "../../../modes/view-model/overlays/session-selector";
 import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
@@ -62,7 +65,7 @@ import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import { actionKbd, confirmKbd, formatKeyHint, formatKeyHints, interruptKbd, kbdOf } from "../../keys/hints";
 import { pickerAction } from "./select-sheet";
 
-export interface SessionSelectorProps {
+export interface SessionSelectorProps extends SessionSelectorLaunchOptions {
 	readonly sessions: readonly SessionSelectorEntry[];
 	onSelect(session: SessionSelectorEntry): void;
 	onCancel(): void;
@@ -83,6 +86,8 @@ export interface SessionSelectorProps {
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
 	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
 	readonly historyMatcher?: SessionHistoryMatcher;
+	/** Optional semantic search runner invoked on keybinding or autoSemanticSearch. */
+	readonly semanticSearch?: SessionSemanticSearcher;
 	readonly currentSessionPath?: string;
 	readonly pinnedIds?: ReadonlySet<string>;
 	/** The folder named in the search placeholder (default: the project directory's name). */
@@ -132,9 +137,15 @@ interface NativeWindow {
 /** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
 const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
+const line = (text: string): string => flattenLine(sanitizeText(text));
+
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
 	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
+}
+
+function formatMatchScore(hit: SessionSemanticMatch): string {
+	return `${Math.round(hit.score * 100)}%`;
 }
 
 /** Query edits that delete backward: a session-delete key that is one of these edits a typed query. */
@@ -222,18 +233,32 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const graphPick = signal<{ root: string; path: string } | undefined>(undefined);
 	const scope = signal<"folder" | "all">("folder");
 	const global = signal<readonly SessionSelectorEntry[] | undefined>(undefined);
-	const message = signal<{ kind: "loading" | "error"; text: string } | undefined>(undefined);
+	const message = signal<{ kind: "loading" | "error" | "info"; text: string } | undefined>(undefined);
 	const errorOpen = signal(false);
 	const confirmDelete = signal<SessionSelectorEntry | undefined>(undefined);
 	/** The delete question's highlighted answer in the terminal (`Yes` first). */
 	const deleteAnswer = signal<"yes" | "no">("yes");
 	const rename = signal<{ session: SessionSelectorEntry; line: LineState } | undefined>(undefined);
-	const search = signal<LineState>({ text: "", cursor: 0 });
+	const initialSearchText = line(props.initialQuery ?? "");
+	const search = signal<LineState>({ text: initialSearchText, cursor: initialSearchText.length });
 	const folderSessions = signal<readonly SessionSelectorEntry[]>(props.sessions);
 	/** Prompt-history matches of `query` (scoped to folder unless `scope === "all"`). */
 	const history = signal<
 		{ query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined
 	>(undefined);
+	const semantic = signal<ReadonlyMap<string, SessionSemanticMatch> | undefined>(undefined);
+	const semanticRunning = signal(false);
+	let semanticAbort: AbortController | undefined;
+	const abortSemantic = (): void => {
+		semanticAbort?.abort();
+		semanticAbort = undefined;
+	};
+	onCleanup(abortSemantic);
+	const clearSemantic = (): void => {
+		abortSemantic();
+		semanticRunning.set(false);
+		semantic.set(undefined);
+	};
 	let settleTimer: Timer | undefined;
 	let fuzzyTimer: Timer | undefined;
 	let settleCancelledForSelection = false;
@@ -248,24 +273,31 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
+	const pendingComplete: { folder?: Promise<unknown>; all?: Promise<unknown> } = {};
 	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
 	const adoptComplete = (
 		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
 		listingScope: "folder" | "all",
 	): void => {
-		void complete?.then(
-			sessions => {
-				const target = listingScope === "folder" ? folderSessions : global;
-				if (!alive || target.peek() === sessions) return;
-				batch(() => {
-					target.set(sessions);
-					if (scope() !== listingScope) return;
-					fuzzy.set(undefined);
-					if (!settleCancelledForSelection) scheduleSettle(query());
-				});
-			},
-			() => {},
-		);
+		if (!complete) return;
+		pendingComplete[listingScope] = complete;
+		void complete
+			.then(
+				sessions => {
+					const target = listingScope === "folder" ? folderSessions : global;
+					if (!alive || target.peek() === sessions) return;
+					batch(() => {
+						target.set(sessions);
+						if (scope() !== listingScope) return;
+						fuzzy.set(undefined);
+						if (!settleCancelledForSelection && !semantic() && !semanticRunning()) scheduleSettle(query());
+					});
+				},
+				() => {},
+			)
+			.finally(() => {
+				if (pendingComplete[listingScope] === complete) pendingComplete[listingScope] = undefined;
+			});
 	};
 	adoptComplete(props.completeSessions, "folder");
 
@@ -308,6 +340,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				),
 	);
 	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
+	// Only build a full path index when a displayed fork row actually needs its parent's label.
+	const byPath = structural(() => {
+		let index: Map<string, SessionSelectorEntry> | undefined;
+		const list = all();
+		return (file: string): SessionSelectorEntry | undefined => {
+			index ??= new Map(list.map(session => [session.path, session]));
+			return index.get(file);
+		};
+	});
 	const familyHeadings = structural(() => {
 		const view = families();
 		const out = new Map<string, { count: number; newest: SessionSelectorEntry }>();
@@ -325,6 +366,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return out;
 	});
 	const visible = structural(() => {
+		const sem = semantic();
+		if (sem) {
+			const lookup = byPath();
+			const ordered: SessionSelectorEntry[] = [];
+			for (const hit of sem.values()) {
+				const entry = lookup(hit.path);
+				if (entry) ordered.push(entry);
+			}
+			return ordered;
+		}
 		const plan = matches();
 		if (!plan) return families()?.rows ?? pinnedFirst(all());
 		const late = fuzzy();
@@ -444,6 +495,97 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}, HISTORY_MERGE_DEBOUNCE_MS);
 	};
 
+	const runSemanticSearch = async (): Promise<void> => {
+		const searcher = props.semanticSearch;
+		const q = query();
+		if (!searcher || !q || confirmDelete() || rename()) return;
+		cancelSettle();
+		abortSemantic();
+		const runScope = scope();
+		const pending = pendingComplete[runScope];
+		if (!pending && all().length === 0) {
+			batch(() => {
+				semantic.set(new Map());
+				semanticRunning.set(false);
+				errorOpen.set(false);
+				message.set(undefined);
+			});
+			return;
+		}
+		const controller = new AbortController();
+		semanticAbort = controller;
+		batch(() => {
+			semanticRunning.set(true);
+			errorOpen.set(false);
+			message.set({ kind: "loading", text: pending ? "Loading sessions…" : "Searching sessions…" });
+		});
+		try {
+			if (pending) {
+				await untilAborted(controller.signal, () => pending.catch(() => {}));
+				if (controller.signal.aborted || !alive || query() !== q || scope() !== runScope) return;
+				message.set({ kind: "loading", text: "Searching sessions…" });
+			}
+			const sessions = all();
+			if (sessions.length === 0) {
+				batch(() => {
+					semantic.set(new Map());
+					semanticRunning.set(false);
+					errorOpen.set(false);
+					message.set(undefined);
+				});
+				return;
+			}
+			const outcome = await searcher({
+				query: q,
+				sessions,
+				scope: runScope,
+				signal: controller.signal,
+				onProgress: status => {
+					if (!controller.signal.aborted && alive) {
+						message.set({ kind: "loading", text: status });
+					}
+				},
+			});
+			if (controller.signal.aborted || !alive || query() !== q || scope() !== runScope) return;
+			if (outcome.backend === "unavailable") {
+				batch(() => {
+					semanticRunning.set(false);
+					showError(new Error(outcome.notice ?? "Semantic search is unavailable"));
+				});
+				if (!settleCancelledForSelection && !semantic() && query() === q && scope() === runScope) {
+					scheduleSettle(q);
+				}
+				return;
+			}
+			const byPathMap = new Map(outcome.hits.map(hit => [hit.path, hit]));
+			batch(() => {
+				semanticRunning.set(false);
+				semantic.set(byPathMap);
+				message.set(outcome.notice ? { kind: "info", text: outcome.notice } : undefined);
+				resetWindow(0);
+				selectedPath.set(outcome.hits[0]?.path ?? null);
+			});
+		} catch (err) {
+			if (controller.signal.aborted || !alive) return;
+			batch(() => {
+				semanticRunning.set(false);
+				showError(err);
+			});
+			if (!settleCancelledForSelection && !semantic() && query() === q && scope() === runScope) {
+				scheduleSettle(q);
+			}
+		} finally {
+			if (semanticAbort === controller) semanticAbort = undefined;
+		}
+	};
+
+	const initialTrimmed = initialSearchText.trim();
+	if (props.autoSemanticSearch && initialTrimmed && props.semanticSearch) {
+		void runSemanticSearch();
+	} else if (initialTrimmed) {
+		scheduleSettle(initialSearchText);
+	}
+
 	const selectAt = (index: number): void => {
 		const target = visible()[index];
 		if (!target || target.path === selectedPath()) return;
@@ -469,6 +611,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
+			const wasSemanticRunning = semanticRunning.peek();
+			clearSemantic();
+			if (message()?.kind !== "loading" || wasSemanticRunning) message.set(undefined);
 			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
 			resetWindow(0);
@@ -548,11 +693,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		});
 	};
-	const showError = (err: unknown): void =>
+	const showError = (err: unknown): void => {
+		const msg = err instanceof Error ? err.message : String(err);
 		batch(() => {
-			message.set({ kind: "error", text: `Error: ${err instanceof Error ? err.message : String(err)}` });
+			message.set({ kind: "error", text: `Error: ${truncate(line(msg), 180)}` });
 			errorOpen.set(true);
 		});
+	};
 	const requestRename = (): void => {
 		const session = selected();
 		if (!session || !props.onRename || confirmDelete() || rename()) return;
@@ -594,6 +741,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		settleCancelledForSelection = false;
 		batch(() => {
 			scope.set(next);
+			clearSemantic();
+			if (message()?.kind !== "error") message.set(undefined);
 			fuzzy.set(undefined);
 			const activeQuery = query();
 			if (activeQuery && next === "all") runSettle(activeQuery, true);
@@ -621,6 +770,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!global()) {
 			if (!props.loadAllSessions) return;
 			toggling = true;
+			abortSemantic();
+			semanticRunning.set(false);
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
@@ -693,6 +844,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			toggleFamily();
 			return true;
 		}
+		if (props.semanticSearch && query() && keybindings.matches(key, "app.session.semanticSearch")) {
+			void runSemanticSearch();
+			return true;
+		}
 		if (matchesAppInterrupt(key, keybindings)) {
 			props.onCancel();
 			return true;
@@ -739,21 +894,43 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return true;
 	};
 
-	// Only build a full path index when a displayed fork row actually needs its parent's label.
-	const byPath = structural(() => {
-		let index: Map<string, SessionSelectorEntry> | undefined;
-		const list = all();
-		return (file: string): SessionSelectorEntry | undefined => {
-			index ??= new Map(list.map(session => [session.path, session]));
-			return index.get(file);
-		};
-	});
 	const parentLabel = (file: string): string => {
 		const parent = byPath()(file);
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
 	};
+	const highlightSpans = (text: string, ranges: readonly [number, number][]): TspSpan[] => {
+		const spans: TspSpan[] = [];
+		let pos = 0;
+		for (const [start, end] of ranges) {
+			if (start > pos) spans.push({ t: text.slice(pos, start) });
+			spans.push({ t: text.slice(start, end), s: "accent strong" });
+			pos = end;
+		}
+		if (pos < text.length) spans.push({ t: text.slice(pos) });
+		return spans;
+	};
 	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
 	const passageFor = structural(() => {
+		const sem = semantic();
+		if (sem) {
+			const plan = matches();
+			const tokens = plan?.tokens ?? [];
+			return (row: SessionSelectorEntry, _label?: string): Passage | undefined => {
+				const hit = sem.get(row.path);
+				if (!hit) return undefined;
+				const parts: string[] = [];
+				const cleanReason = hit.reason ? line(hit.reason) : "";
+				if (cleanReason) parts.push(cleanReason);
+				const cleanExcerpt = hit.excerpt ? line(hit.excerpt) : "";
+				if (cleanExcerpt && !parts.includes(cleanExcerpt)) parts.push(cleanExcerpt);
+				const combined = parts.join(" · ").trim();
+				if (!combined) return undefined;
+				const text = truncateToWidth(combined, TRUNCATE_LENGTHS.LINE);
+				const ranges = tokens.length > 0 ? tokenHits(text, tokens) : [];
+				const spans = highlightSpans(text, ranges);
+				return { text, spans, hits: ranges };
+			};
+		}
 		const plan = matches();
 		const q = query();
 		if (!plan || SINGLE_ASCII.test(q))
@@ -799,14 +976,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const normalized = words.locate(text);
 				if (normalized) ranges.push([normalized.start, normalized.end]);
 			}
-			const spans: TspSpan[] = [];
-			let pos = 0;
-			for (const [start, end] of ranges) {
-				if (start > pos) spans.push({ t: text.slice(pos, start) });
-				spans.push({ t: text.slice(start, end), s: "accent strong" });
-				pos = end;
-			}
-			if (pos < text.length) spans.push({ t: text.slice(pos) });
+			const spans = highlightSpans(text, ranges);
 			const passage: Passage = { text, spans, hits: ranges };
 			cache.set(row.path, passage);
 			return passage;
@@ -834,8 +1004,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			spans: [{ t: prompt }, { t: EXCHANGE_SEPARATOR, s: "dim" }, { t: reply, s: "dim" }],
 		};
 	};
-	/** One line of transcript text, as excerpts reach a row. */
-	const line = (text: string): string => flattenLine(sanitizeText(text));
 	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
 		conversationLeafText(row.leaf, row.siblings, row.copies);
 	/** The first row of each unfolded family in the list, which carries the family's heading. */
@@ -865,6 +1033,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const pinned = pins();
 		const lookupPassage = passageFor();
 		const view = families();
+		const sem = semantic();
 		return nativeRows().map(session => {
 			const tree = view?.treeRows.get(session.path);
 			const leaf = tree ? leafText(tree) : undefined;
@@ -897,6 +1066,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					title: `Forked from “${parentLabel(session.parentSessionPath)}”`,
 				});
 			const shape = view?.shapes.get(session.path);
+			const semHit = sem?.get(session.path);
+			if (semHit) badges.push({ text: formatMatchScore(semHit), tone: "accent" });
 			return {
 				id: session.path,
 				label,
@@ -1152,6 +1323,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		const root = session && families()?.familyOf.get(session.path);
 		if (root) out.push(pickerAction("family", familyLabel(root), actionKbd("app.session.family", "alt+e")));
+		if (props.semanticSearch && query()) {
+			out.push(
+				pickerAction(
+					"semantic-search",
+					semanticRunning() ? "Searching…" : "Semantic search",
+					actionKbd("app.session.semanticSearch", "alt+s"),
+				),
+			);
+		}
 		if (props.loadAllSessions)
 			out.push(pickerAction("scope", scope() === "all" ? "This folder" : "All projects", "tab"));
 		out.push(pickerAction("close", "Close", interruptKbd(), { end: true }));
@@ -1183,6 +1363,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const root = focused && families()?.familyOf.get(focused.path);
 		const [familyKey] = keybindings.keysFor("app.session.family");
 		if (root && familyKey) parts.push(`${formatKeyHint(familyKey)} ${familyLabel(root).toLowerCase()}`);
+		const [semanticKey] = props.semanticSearch ? keybindings.keysFor("app.session.semanticSearch") : [];
+		if (semanticKey) parts.push(`${formatKeyHint(semanticKey)} semantic search`);
 		parts.push(`${formatKeyHint("enter")} select`);
 		parts.push(`${formatKeyHint("tab")} ${scope() === "all" ? "current folder" : "all projects"}`);
 		parts.push(`${formatKeyHint(appInterruptKeys(keybindings)[0] ?? "escape")} cancel`);
@@ -1196,11 +1378,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const dialog = rename();
 		const pinned = pins();
 		const view = families();
+		const sem = semantic();
+		const baseTitle =
+			props.title ??
+			`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`;
 		return {
 			look: "omp.sessions",
-			title:
-				props.title ??
-				`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
+			title: sem ? `${baseTitle} · semantic` : baseTitle,
 			field: search(),
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
@@ -1227,6 +1411,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const folder = withFolder ? sessionFolder(session) : "";
 				// The passage follows the folder, its hits moved along with it.
 				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
+				const semHit = sem?.get(session.path);
 				return {
 					id: session.path,
 					title,
@@ -1237,6 +1422,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					size: formatBytes(session.size),
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
+					matchScore: semHit ? formatMatchScore(semHit) : undefined,
 					status: session.status,
 					model: session.model ?? "",
 					fork:
@@ -1265,8 +1451,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message: message(),
 			...(choice ? { confirm: { name: sessionLabel(choice), answer: deleteAnswer() } } : {}),
 			...(dialog ? { rename: dialog.line } : {}),
-			empty:
-				query() || showFolder()
+			empty: sem
+				? "No semantic matches"
+				: query() || showFolder()
 					? "No matching sessions"
 					: `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
 			hints: hints(),
@@ -1296,6 +1483,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		else if (act === "scope") {
 			if (props.loadAllSessions) void toggleScope();
 		} else if (act === "clear") setQuery({ text: "", cursor: 0 });
+		else if (act === "semantic-search") void runSemanticSearch();
 	};
 
 	/** While renaming, the sheet gives way to the session card holding the rename form. */
@@ -1385,7 +1573,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				onRange={(from, to) => nativeWindow.set(windowAround(from, to))}
 				actions={actions}
 				state={state}
-				message={() => (state() !== "ready" ? message()?.text : undefined)}
+				message={() => (state() !== "ready" || message()?.kind === "info" ? message()?.text : undefined)}
 				empty={() =>
 					scope() === "all" || !props.loadAllSessions ? "No sessions yet" : "No sessions in this folder yet"
 				}

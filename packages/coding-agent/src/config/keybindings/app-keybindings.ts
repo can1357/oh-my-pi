@@ -65,6 +65,7 @@ interface AppKeybindings {
 	"app.session.pin": true;
 	"app.session.unpin": true;
 	"app.session.family": true;
+	"app.session.semanticSearch": true;
 	"app.tree.previousBranch": true;
 	"app.tree.nextBranch": true;
 	"app.tree.graph": true;
@@ -341,6 +342,10 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+e",
 		description:
 			"Show or fold the sessions rewinds, edits and retries forked from the selected one in the resume picker",
+	},
+	"app.session.semanticSearch": {
+		defaultKeys: "alt+s",
+		description: "Run semantic search in the resume session picker",
 	},
 	"app.tree.previousBranch": {
 		defaultKeys: [],

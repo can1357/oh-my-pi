@@ -30,6 +30,8 @@ export interface Args extends TableFlagFields {
 	alias?: string;
 	/** Objective for a fresh interactive goal session. */
 	goal?: string;
+	/** Semantic query for opening the `--resume` session picker pre-ranked. */
+	search?: string;
 	maxTime?: number;
 	warnCost?: number;
 	maxCost?: number;
@@ -104,6 +106,31 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 	}
 }
 
+/**
+ * Reject a `--search` launch whose mode or session flags cannot open the interactive resume picker.
+ */
+export function validateSearchLaunch(args: Args, interactive: boolean): void {
+	if (args.search === undefined) return;
+	if (!interactive) {
+		throw new CliUsageError("--search requires an interactive terminal (not --print or --mode).");
+	}
+	if (
+		typeof args.resume === "string" ||
+		args.continue ||
+		args.fork ||
+		args.restore ||
+		args.fromClaude ||
+		args.fromCodex ||
+		args.sessionId !== undefined ||
+		args.noSession ||
+		args.goal !== undefined
+	) {
+		throw new CliUsageError(
+			"--search opens the interactive resume picker (cannot combine with --resume <id>, --continue, --fork, --restore, --from-claude, --from-codex, --session-id, --goal, or --no-session).",
+		);
+	}
+}
+
 /** Reject a `--restore` launch carrying a prompt. Runs on the extension-aware reparse, where positionals are settled. */
 export function validateRestorePrompt(args: Args): void {
 	if (args.restore && (args.messages.length > 0 || args.fileArgs.length > 0)) {
@@ -145,6 +172,7 @@ const PARSE_DEPS: ParseDeps = {
 /** String flags rejecting a missing or flag-looking value, with their error. */
 const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
+	"--search": "--search requires a non-empty query.",
 	"--preset": "--preset requires a preset name.",
 };
 

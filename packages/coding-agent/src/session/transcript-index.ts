@@ -124,6 +124,16 @@ export interface TranscriptMatch {
 	/** The message cut around the hit, whitespace collapsed. */
 	snippet: string;
 }
+/** A message record retrieved from the transcript index. */
+export interface TranscriptMessageRecord {
+	readonly id: number;
+	readonly path: string;
+	readonly sessionId: string;
+	readonly role: TranscriptRole;
+	/** Unix milliseconds. */
+	readonly at: number;
+	readonly text: string;
+}
 
 interface IndexHandle {
 	identity: SqliteFileIdentity;
@@ -417,6 +427,28 @@ WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.cwd = ?2)
 }
 
 /**
+ * Subset of `paths` that have a user or assistant message matching `words`.
+ * Empty when the index is unavailable.
+ */
+export function transcriptSessionPaths(words: WordQuery, paths: readonly string[]): Set<string> {
+	const db = openTranscriptIndex();
+	if (!db || paths.length === 0) return new Set();
+	try {
+		const rows = db
+			.query<{ path: string }, [string, string]>(`
+SELECT DISTINCT f.path FROM messages_fts
+JOIN messages m ON m.id = messages_fts.rowid
+JOIN files f ON f.id = m.file
+WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))`)
+			.all(words.match, JSON.stringify(paths));
+		return new Set(rows.map(row => row.path));
+	} catch (error) {
+		logger.debug("Transcript index query failed", { error: String(error) });
+		return new Set();
+	}
+}
+
+/**
  * One indexed transcript file per session of `ids`, within the project `cwd`
  * when given. Sessions the index has not reached are missing. Empty when the
  * index is unavailable.
@@ -528,4 +560,176 @@ ORDER BY m.at DESC, m.id DESC`)
 		logger.debug("Transcript index query failed", { error: String(error) });
 		return [];
 	}
+}
+
+/**
+ * The newest `maxPerPath` excerpt snippets matching `words` for each of `paths`,
+ * newest first per path, keyed by `f.path`. Empty when the index is unavailable.
+ */
+export function transcriptMatchesByPaths(
+	query: WordQuery,
+	paths: readonly string[],
+	maxPerPath = 2,
+): Map<string, string[]> {
+	const result = new Map<string, string[]>();
+	const db = openTranscriptIndex();
+	if (!db || paths.length === 0 || maxPerPath <= 0) return result;
+	try {
+		const rows = db
+			.query<{ path: string; text: string }, [string, string, number]>(`
+WITH ranked AS (
+	SELECT m.id, f.path, row_number() OVER (PARTITION BY f.path ORDER BY m.at DESC, m.id DESC) AS rn
+	FROM messages_fts
+	JOIN messages m ON m.id = messages_fts.rowid
+	JOIN files f ON f.id = m.file
+	WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))
+)
+SELECT ranked.path, m.text
+FROM ranked
+JOIN messages m ON m.id = ranked.id
+WHERE ranked.rn <= ?3
+ORDER BY ranked.path ASC, ranked.rn ASC`)
+			.all(query.match, JSON.stringify(paths), maxPerPath);
+		if (rows.length === 0) return result;
+		for (const row of rows) {
+			let list = result.get(row.path);
+			if (!list) {
+				list = [];
+				result.set(row.path, list);
+			}
+			list.push(matchingExcerpt(row.text, query));
+		}
+		return result;
+	} catch (error) {
+		logger.debug("Transcript index query failed", { error: String(error) });
+		return new Map();
+	}
+}
+
+/**
+ * Bounded chronological messages (head and tail window) for each of `paths`,
+ * ordered oldest-first per path. Empty map when the index is unavailable.
+ */
+export function transcriptSessionMessages(
+	paths: readonly string[],
+	maxPerPath: number,
+): Map<string, TranscriptMessageRecord[]> {
+	const result = new Map<string, TranscriptMessageRecord[]>();
+	if (paths.length === 0 || maxPerPath <= 0) return result;
+	const db = openTranscriptIndex();
+	if (!db) return result;
+	const headCount = Math.ceil(maxPerPath / 2);
+	const tailCount = Math.floor(maxPerPath / 2);
+	try {
+		const rows = db
+			.query<
+				{ id: number; path: string; session_id: string; role: TranscriptRole; at: number; text: string },
+				[string, number, number]
+			>(
+				`WITH ranked AS (
+	SELECT
+		m.id,
+		m.file,
+		m.at,
+		row_number() OVER (PARTITION BY m.file ORDER BY m.at ASC, m.id ASC) AS rn,
+		count(*) OVER (PARTITION BY m.file) AS total
+	FROM messages m
+	JOIN files f ON f.id = m.file
+	WHERE f.path IN (SELECT value FROM json_each(?1))
+)
+SELECT m.id, f.path, f.session_id, m.role, m.at, m.text
+FROM ranked
+JOIN messages m ON m.id = ranked.id
+JOIN files f ON f.id = ranked.file
+WHERE ranked.rn <= ?2 OR ranked.rn > ranked.total - ?3
+ORDER BY f.path ASC, m.at ASC, m.id ASC`,
+			)
+			.all(JSON.stringify(paths), headCount, tailCount);
+		for (const row of rows) {
+			let list = result.get(row.path);
+			if (!list) {
+				list = [];
+				result.set(row.path, list);
+			}
+			list.push({
+				id: row.id,
+				path: row.path,
+				sessionId: row.session_id,
+				role: row.role,
+				at: row.at,
+				text: row.text,
+			});
+		}
+	} catch (error) {
+		logger.debug("Transcript session messages query failed", { error: String(error) });
+	}
+	return result;
+}
+
+/**
+ * Bounded chronological messages matching `queries` for each of `paths`,
+ * capped at `maxPerPath` per path. FTS errors on individual queries are logged
+ * and skipped so callers can merge with head/tail retrieval.
+ */
+export function transcriptMatchedMessages(
+	queries: readonly WordQuery[],
+	paths: readonly string[],
+	maxPerPath: number,
+): Map<string, TranscriptMessageRecord[]> {
+	const result = new Map<string, TranscriptMessageRecord[]>();
+	if (queries.length === 0 || paths.length === 0 || maxPerPath <= 0) return result;
+	const db = openTranscriptIndex();
+	if (!db) return result;
+	const pathsJson = JSON.stringify(paths);
+	const seenIds = new Set<number>();
+	for (const query of queries) {
+		try {
+			const ids = db
+				.query<{ id: number }, [string, string, number]>(
+					`SELECT id FROM (
+	SELECT m.id, row_number() OVER (PARTITION BY f.path ORDER BY m.at DESC, m.id DESC) AS rank
+	FROM messages_fts
+	JOIN messages m ON m.id = messages_fts.rowid
+	JOIN files f ON f.id = m.file
+	WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))
+) WHERE rank <= ?3`,
+				)
+				.all(query.match, pathsJson, maxPerPath)
+				.map(row => row.id)
+				.filter(id => !seenIds.has(id));
+			if (ids.length === 0) continue;
+			const rows = db
+				.query<
+					{ id: number; path: string; session_id: string; role: TranscriptRole; at: number; text: string },
+					[string]
+				>(
+					`SELECT m.id, f.path, f.session_id, m.role, m.at, m.text
+FROM messages m
+JOIN files f ON f.id = m.file
+WHERE m.id IN (SELECT value FROM json_each(?1))
+ORDER BY f.path ASC, m.at ASC, m.id ASC`,
+				)
+				.all(JSON.stringify(ids));
+			for (const row of rows) {
+				let list = result.get(row.path);
+				if (!list) {
+					list = [];
+					result.set(row.path, list);
+				}
+				if (list.length >= maxPerPath || seenIds.has(row.id)) continue;
+				seenIds.add(row.id);
+				list.push({
+					id: row.id,
+					path: row.path,
+					sessionId: row.session_id,
+					role: row.role,
+					at: row.at,
+					text: row.text,
+				});
+			}
+		} catch (error) {
+			logger.debug("Transcript matched messages query failed", { error: String(error) });
+		}
+	}
+	return result;
 }

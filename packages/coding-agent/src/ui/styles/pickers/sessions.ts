@@ -20,8 +20,9 @@ import {
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { replaceTabs } from "../../../utils/text-width";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { paintHookPanel } from "./hook";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { caretField, highlightRanges, tokenHits } from "./common";
@@ -39,6 +40,8 @@ export type SessionsLookRow = {
 	readonly current: boolean;
 	readonly pinned: boolean;
 	readonly status?: string;
+	/** Formatted relevance percentage when semantic search is active. */
+	readonly matchScore?: string;
 	/** What made the session a fork of its parent (`Fork` when unrecorded); absent when it has no parent. */
 	readonly fork?: string;
 	/** Its place in an unfolded family's fork tree, drawn indented under the family's heading. */
@@ -62,7 +65,7 @@ export type SessionsLookTerm = PickerTerm & {
 	readonly tokens: readonly string[];
 	/** Format only the rows the terminal actually paints, never every search result. */
 	describe(session: SessionSelectorEntry): SessionsLookRow;
-	readonly message?: { readonly kind: "loading" | "error"; readonly text: string };
+	readonly message?: { readonly kind: "loading" | "error" | "info"; readonly text: string };
 	/** The session a delete waits on, and the highlighted answer. */
 	readonly confirm?: { readonly name: string; readonly answer: "yes" | "no" };
 	/** The rename field while a session is renamed. */
@@ -259,6 +262,7 @@ function listRows(
 		const detailGuide = row.shape ? laneGuide(theme, row.shape) : "";
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
+		if (row.matchScore) badges += ` ${theme.style("accent", row.matchScore)}`;
 		const metadata = `${row.age}  ${row.size}`;
 		// The model joins the trailing metadata only with what the title can spare beyond a
 		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
@@ -343,8 +347,9 @@ function paintFrame(
 	const hits: Hit[] = [];
 	const footer = ["", theme.style("muted", term.hints), ""];
 	if (term.message) {
-		if (term.message.kind === "error") body.push(theme.style("error", replaceTabs(term.message.text)), "");
-		else body.push(theme.style("muted", term.message.text));
+		const cleanMessage = flattenLine(sanitizeText(term.message.text));
+		if (term.message.kind === "error") body.push(theme.style("error", cleanMessage), "");
+		else body.push(theme.style("muted", cleanMessage));
 	}
 	if (term.confirm) body.push(...confirmRows(cx, inner, term.confirm));
 	else if (term.rename) body.push(...renameRows(cx, inner, term.rename));

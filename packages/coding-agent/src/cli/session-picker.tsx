@@ -11,6 +11,7 @@ import type {
 	SessionHistoryMatcher,
 	SessionListing,
 	SessionSelectorEntry,
+	SessionSemanticSearcher,
 } from "../modes/view-model/overlays/session-selector";
 import { runStandalone } from "../ui/apps/fullscreen";
 import { SessionSelector, sessionSelectorFocus } from "../ui/overlays/pickers/session-selector";
@@ -25,6 +26,7 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 	setSessionPinned?(session: T, pinned: boolean): Promise<void>;
 	loadAllSessions?(): Promise<SessionListing<T>>;
 	loadFamilyTree?: SessionFamilyTreeLoader;
+	semanticSearch?: SessionSemanticSearcher;
 }
 
 /**
@@ -66,6 +68,9 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					sessions={sessions}
 					completeSessions={options.completeSessions}
 					historyMatcher={historyMatcher}
+					semanticSearch={host.semanticSearch}
+					initialQuery={options.initialQuery}
+					autoSemanticSearch={options.autoSemanticSearch}
 					pinnedIds={pinnedIds}
 					title={options.title}
 					scopeLabel={options.scopeLabel === false ? undefined : options.scopeLabel}
