@@ -282,7 +282,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!complete) return;
 		pendingComplete[listingScope] = complete;
 		void complete
-			?.then(
+			.then(
 				sessions => {
 					const target = listingScope === "folder" ? folderSessions : global;
 					if (!alive || target.peek() === sessions) return;

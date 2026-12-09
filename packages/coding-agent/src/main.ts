@@ -227,8 +227,7 @@ async function loadSessionPicker(init?: {
 	settings?: Settings;
 	registry?: ModelRegistry;
 	cwd?: string;
-	hydrateModelCaches?: HydrateStartupModelCaches;
-	sessionModel?: Model;
+	prepareSearch?: () => Promise<Model | undefined>;
 	costGate?: CostGateApi;
 }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
@@ -256,14 +255,17 @@ async function loadSessionPicker(init?: {
 				? params => {
 						const settings = init.settings!;
 						const registry = init.registry!;
+						let resolvedModel: Model | undefined;
 						cachedSemanticSearch ??= import("./session/resume-search").then(({ createResumeSemanticSearcher }) =>
 							createResumeSemanticSearcher({
 								cwd: init.cwd,
 								settings,
 								registry,
-								sessionModel: init.sessionModel,
+								getSessionModel: () => resolvedModel,
 								costGate: init.costGate,
-								beforeSearch: () => init.hydrateModelCaches?.() ?? Promise.resolve(),
+								beforeSearch: async () => {
+									resolvedModel = await init.prepareSearch?.();
+								},
 								getHistoryMatcher,
 							}),
 						);
@@ -2148,43 +2150,52 @@ export async function runRootCommand(
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
 			pauseStartupWatchdog();
-			let pickerSessionModel: Model | undefined;
-			if (parsedArgs.model) {
-				const providerHint =
-					parsedArgs.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsedArgs.model);
-				if (providerHint) await hydrateLaunchModelCaches(new Set([providerHint]));
-				const { base: selector } = splitCliModelSpeed(parsedArgs.model, modelRegistry.getAll());
-				const modelMatchPreferences = getModelMatchPreferences(settingsInstance);
-				const disabledProviders = disabledProviderIds(settingsInstance);
-				const exact = providerHint
-					? tryResolveExplicitProviderCliModel(parsedArgs.provider, selector, modelRegistry, disabledProviders)
-					: undefined;
-				if (!exact) await hydrateLaunchModelCaches();
-				const resolved =
-					exact ??
-					resolveCliModel({
-						cliProvider: parsedArgs.provider,
-						cliModel: selector,
-						modelRegistry,
-						settings: settingsInstance,
-						preferences: modelMatchPreferences,
-					});
-				if (resolved.model && resolved.disabledProvider === undefined) {
-					pickerSessionModel = resolved.model;
+			let preparedModel: Model | undefined;
+			let searchPrepared = false;
+			const prepareSearch = async (): Promise<Model | undefined> => {
+				if (searchPrepared) return preparedModel;
+				searchPrepared = true;
+				if (parsedArgs.model) {
+					const providerHint =
+						parsedArgs.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsedArgs.model);
+					if (providerHint) await hydrateLaunchModelCaches(new Set([providerHint]));
+					const { base: selector } = splitCliModelSpeed(parsedArgs.model, modelRegistry.getAll());
+					const modelMatchPreferences = getModelMatchPreferences(settingsInstance);
+					const disabledProviders = disabledProviderIds(settingsInstance);
+					const exact = providerHint
+						? tryResolveExplicitProviderCliModel(parsedArgs.provider, selector, modelRegistry, disabledProviders)
+						: undefined;
+					if (!exact) await hydrateLaunchModelCaches();
+					const resolved =
+						exact ??
+						resolveCliModel({
+							cliProvider: parsedArgs.provider,
+							cliModel: selector,
+							modelRegistry,
+							settings: settingsInstance,
+							preferences: modelMatchPreferences,
+						});
+					if (resolved.model && resolved.disabledProvider === undefined) {
+						preparedModel = resolved.model;
+					}
+				} else {
+					await hydrateLaunchModelCaches();
 				}
-			}
-			if (parsedArgs.apiKey) {
-				const rawProvider = parsedArgs.provider?.trim();
-				const pickerApiKeyProvider =
-					pickerSessionModel?.provider ??
-					(rawProvider
-						? (modelRegistry.getAll().find(m => m.provider.toLowerCase() === rawProvider.toLowerCase())
-								?.provider ?? rawProvider.toLowerCase())
-						: undefined);
-				if (pickerApiKeyProvider) {
-					authStorage.keys.setRuntime(pickerApiKeyProvider, parsedArgs.apiKey);
+				if (parsedArgs.apiKey) {
+					const rawProvider = parsedArgs.provider?.trim();
+					const matchedProvider =
+						preparedModel?.provider ??
+						(rawProvider
+							? modelRegistry.getAll().find(m => m.provider.toLowerCase() === rawProvider.toLowerCase())
+									?.provider
+							: undefined);
+					if (matchedProvider) {
+						authStorage.keys.setRuntime(matchedProvider, parsedArgs.apiKey);
+					}
 				}
-			}
+				return preparedModel;
+			};
+			// Pre-session picker search spend is bounded locally; no session exists yet to journal against.
 			const pickerCostGate = new CostGate(settingsInstance, 0, () => {});
 			const selectSessionImpl =
 				deps.selectSession ??
@@ -2192,8 +2203,7 @@ export async function runRootCommand(
 					settings: settingsInstance,
 					registry: modelRegistry,
 					cwd,
-					hydrateModelCaches: hydrateLaunchModelCaches,
-					sessionModel: pickerSessionModel,
+					prepareSearch,
 					costGate: pickerCostGate,
 				}));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {

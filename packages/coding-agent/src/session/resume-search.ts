@@ -101,6 +101,7 @@ const PASSAGE_WEIGHT = 0.65;
 
 const QUESTIONS = judgeQuestions(resumeSearchQuestions);
 
+/** Ranked semantic match returned by {@link searchResumeSessions}. */
 export interface ResumeSearchHit {
 	readonly path: string;
 	readonly id: string;
@@ -110,6 +111,7 @@ export interface ResumeSearchHit {
 	readonly backend: "judge" | "smol";
 }
 
+/** Options for running a hybrid semantic resume search via {@link searchResumeSessions}. */
 export interface ResumeSearchOptions {
 	readonly query: string;
 	readonly sessions: readonly SessionSelectorEntry[];
@@ -130,6 +132,7 @@ export interface ResumeSearchOptions {
 	readonly onProgress?: (status: string) => void;
 }
 
+/** Result envelope returned by {@link searchResumeSessions}. */
 export interface ResumeSearchResult {
 	readonly hits: readonly ResumeSearchHit[];
 	readonly backend: "judge" | "smol" | "unavailable";
@@ -442,9 +445,7 @@ async function readFallbackJsonlMessages(filePath: string, combined: AbortSignal
 				if (role !== "user" && role !== "assistant") return;
 				const content = entry.message.content;
 				const text =
-					typeof content === "string" || Array.isArray(content)
-						? sanitizeLine(textContent(content as string | ReadonlyArray<{ type: string; text?: string }>, " "))
-						: "";
+					typeof content === "string" || Array.isArray(content) ? sanitizeLine(textContent(content, " ")) : "";
 				if (!text) return;
 				collected.push({ role, text });
 			},
@@ -985,27 +986,7 @@ async function loadSurvivorPassages(
 ): Promise<Map<string, string[]>> {
 	const survivorPaths = [...new Set(survivors.map(s => s.candidate.session.path))];
 	const indexedMessages = transcriptSessionMessages(survivorPaths, 40);
-	const matchedMessages = new Map<string, TranscriptMessageRecord[]>();
-	const seenMatchedIds = new Set<number>();
-	for (const wq of allWordQueries) {
-		throwIfAborted(callerSignal);
-		if (combined.aborted) break;
-		const perQuery = transcriptMatchedMessages([wq], survivorPaths, 12);
-		for (const [filePath, rows] of perQuery) {
-			let list = matchedMessages.get(filePath);
-			if (!list) {
-				list = [];
-				matchedMessages.set(filePath, list);
-			}
-			for (const row of rows) {
-				if (list.length >= 12) break;
-				if (seenMatchedIds.has(row.id)) continue;
-				seenMatchedIds.add(row.id);
-				list.push(row);
-			}
-		}
-		await Bun.sleep(0);
-	}
+	const matchedMessages = transcriptMatchedMessages(allWordQueries, survivorPaths, 12);
 	throwIfAborted(callerSignal);
 	if (combined.aborted) return new Map();
 	const passagesByCardId = new Map<string, string[]>();
@@ -1227,6 +1208,7 @@ async function verifyStage2Smol(
 	}
 }
 
+/** Runs a two-stage hybrid (local recall + judge/smol) semantic search over resume sessions. */
 export async function searchResumeSessions(options: ResumeSearchOptions): Promise<ResumeSearchResult> {
 	const query = options.query.trim();
 	if (!query || options.sessions.length === 0) {
@@ -1364,19 +1346,23 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	);
 }
 
+/** Options for {@link createResumeSemanticSearcher}, used by the interactive and CLI session pickers. */
 export interface ResumeSemanticSearcherOptions extends Omit<
 	ResumeSearchOptions,
 	"query" | "sessions" | "signal" | "onProgress" | "historyMatcher"
 > {
 	readonly beforeSearch?: () => Promise<void>;
 	readonly getHistoryMatcher?: () => SessionHistoryMatcher | undefined;
+	readonly getSessionModel?: () => Model | undefined;
 }
 
+/** Adapts {@link searchResumeSessions} into a {@link SessionSemanticSearcher} for picker UIs. */
 export function createResumeSemanticSearcher(
 	options: ResumeSemanticSearcherOptions | (() => ResumeSemanticSearcherOptions),
 ): SessionSemanticSearcher {
 	return async ({ query, sessions, scope, signal, onProgress }) => {
-		const { cwd, beforeSearch, getHistoryMatcher, ...rest } = typeof options === "function" ? options() : options;
+		const { cwd, beforeSearch, getHistoryMatcher, getSessionModel, ...rest } =
+			typeof options === "function" ? options() : options;
 		let timeoutMs = Math.max(100, rest.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 		if (beforeSearch) {
 			const hydrationStart = Date.now();
@@ -1421,6 +1407,7 @@ export function createResumeSemanticSearcher(
 		}
 		const result = await searchResumeSessions({
 			...rest,
+			sessionModel: getSessionModel?.() ?? rest.sessionModel,
 			timeoutMs,
 			query,
 			sessions,
