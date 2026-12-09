@@ -9,8 +9,10 @@
  * step (thinking, calls with their purposes, the head of each result, the
  * request it serves, and the last few captions) rather than the conversation,
  * so a caption costs a few hundred input tokens whatever the session's context
- * size. The model comes from the `tiny` role, tried down its fallback chain. Any failure, timeout, or
- * missing model yields no caption: the row stays as it was.
+ * size. The model comes from the `tiny` role, tried down its fallback chain; a local primary is the
+ * exception and is tried alone, so a failing on-device model never sends a digest online. A few
+ * requests may be in flight at once, and a step that finds them taken gets no model caption. Any
+ * failure, timeout, or missing model yields no caption: the row stays as it was.
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, SimpleStreamOptions, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -43,6 +45,8 @@ export interface StepSummaryEntryData {
 const MAX_TOKENS = 512;
 /** A caption that lands later than this is not worth the wait. */
 const TIMEOUT_MS = 15_000;
+/** Model requests one summarizer keeps in flight; a burst of fast steps does not queue behind a slow model. */
+const MAX_IN_FLIGHT = 2;
 /** Captions of earlier steps given as context, newest last. */
 const RECENT_SUMMARIES = 2;
 
@@ -369,6 +373,7 @@ export class StepSummarizer {
 	/** Finished captions, each with the timestamp of the step it describes, earliest step first. */
 	readonly #recent: { at: number; caption: string }[] = [];
 	#reportedUnavailable = false;
+	#inFlight = 0;
 
 	constructor(deps: StepSummarizerDeps) {
 		this.#deps = deps;
@@ -395,11 +400,17 @@ export class StepSummarizer {
 			const earlier = this.#recent.filter(entry => entry.at < at).map(entry => entry.caption);
 			const digest = buildStepDigest(input, earlier, mask);
 			if (!digest) return undefined;
+			if (this.#inFlight >= MAX_IN_FLIGHT) {
+				logger.debug("step-summary: skipped, caption requests already in flight", { inFlight: this.#inFlight });
+				return undefined;
+			}
 			const { settings, registry, sessionId } = this.#deps;
 			const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(TIMEOUT_MS)]);
 			// The digest carries the user's request and tool output, so it follows the session's
 			// credential redaction policy like its conversation requests.
-			const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
+			const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(settings));
+			this.#inFlight++;
+			const response = await withCredentialRedaction(redact, () =>
 				completeSideRequest(
 					{
 						settings,
@@ -431,10 +442,14 @@ export class StepSummarizer {
 						// A dedicated routing id keeps caption traffic out of the foreground conversation's provider state.
 						routingSessionId: `${sessionId}-step-summary`,
 						oneshotKind: "step_summary",
+						// A local primary is an explicit on-device boundary: its failure leaves the step uncaptioned.
+						localBoundary: true,
 					},
 					signal,
 				),
-			);
+			).finally(() => {
+				this.#inFlight--;
+			});
 			if (!response) return undefined;
 			const reply = replyText(response.content);
 			// Kept as the model wrote it, secrets still hidden: a restored secret cut to the caption cap would

@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getSettingsForTab } from "@oh-my-pi/pi-coding-agent/config/settings-defs";
+import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import {
@@ -347,6 +350,29 @@ describe("stepSummariesFromEntries", () => {
 	});
 });
 
+describe("step summaries setting", () => {
+	beforeEach(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+	});
+	afterEach(() => resetSettingsForTest());
+
+	it("is offered only while token usage is shown", () => {
+		const stepSummaries = getSettingsForTab(createSettingsHost().entries, "appearance").find(
+			def => def.path === "display.stepSummaries",
+		);
+		if (!stepSummaries?.condition) throw new Error("display.stepSummaries should be gated on token usage");
+
+		expect(stepSummaries.condition()).toBe(false);
+
+		cfgDisplayShowTokenUsage.set(Settings.instance, true);
+		expect(stepSummaries.condition()).toBe(true);
+
+		cfgDisplayShowTokenUsage.set(Settings.instance, false);
+		expect(stepSummaries.condition()).toBe(false);
+	});
+});
+
 describe("StepSummarizer requests", () => {
 	afterEach(() => vi.restoreAllMocks());
 
@@ -415,6 +441,104 @@ describe("StepSummarizer requests", () => {
 		expect(await summarizer(onUnavailable).summarize(step)).toBeUndefined();
 
 		expect(onUnavailable).not.toHaveBeenCalled();
+	});
+
+	describe("with a local tiny model as the role's primary", () => {
+		const local = { provider: "local", id: "lfm2.5-230m", api: "local-inference" } as Model;
+		const pro = { provider: "deepseek", id: "deepseek-pro", api: "openai-completions" } as Model;
+		const catalog = {
+			getAvailable: () => [local, model, pro],
+			getAvailableForProviders: () => [local, model, pro],
+			getApiKey: async () => "key",
+			resolver: () => "key",
+		} as unknown as ModelRegistry;
+		const withFallback = (primary: string, fallback: string) =>
+			new StepSummarizer({
+				settings: Settings.isolated({
+					modelRoles: { tiny: primary },
+					"retry.fallbackChains": { tiny: [fallback] },
+				}),
+				registry: catalog,
+				sessionId: "s",
+			});
+		const asked = (complete: { mock: { calls: unknown[][] } }) =>
+			complete.mock.calls.map(([used]) => (used as Model).id);
+
+		it("never sends the digest to an online fallback when the local worker fails", async () => {
+			const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(failure(500, "local worker crashed"));
+
+			expect(await withFallback("local/lfm2.5-230m", "deepseek/deepseek-flash").summarize(step)).toBeUndefined();
+
+			expect(asked(complete)).toEqual(["lfm2.5-230m"]);
+		});
+
+		it("still walks an online primary's fallback chain", async () => {
+			const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(failure(500, "overloaded"));
+
+			expect(await withFallback("deepseek/deepseek-flash", "deepseek/deepseek-pro").summarize(step)).toBeUndefined();
+
+			expect(asked(complete)).toEqual(["deepseek-flash", "deepseek-pro"]);
+		});
+	});
+
+	describe("when requests are already in flight", () => {
+		/** Let the event-loop turn pass, so every request that can start without a timer has. */
+		async function nextTurn(): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		}
+		const stepAt = (timestamp: number) => ({ ...step, message: { ...step.message, timestamp } });
+
+		it("sends at most two, leaves the next step uncaptioned instead of queueing it, and sends again once one lands", async () => {
+			const replies: PromiseWithResolvers<never>[] = [];
+			const complete = vi.spyOn(ai, "completeSimple").mockImplementation(() => {
+				const reply = Promise.withResolvers<never>();
+				replies.push(reply);
+				return reply.promise;
+			});
+			const service = summarizer(() => true);
+
+			const first = service.summarize(stepAt(1));
+			const second = service.summarize(stepAt(2));
+			const third = service.summarize(stepAt(3));
+			await nextTurn();
+
+			expect(complete).toHaveBeenCalledTimes(2);
+			expect(await third).toBeUndefined();
+
+			replies[0]!.resolve(stop("Ran the checks"));
+			expect(await first).toBe("Ran the checks");
+			const fourth = service.summarize(stepAt(4));
+			await nextTurn();
+			expect(complete).toHaveBeenCalledTimes(3);
+
+			replies[1]!.resolve(stop("Fixed the parser"));
+			replies[2]!.resolve(stop("Reran the checks"));
+			expect(await second).toBe("Fixed the parser");
+			expect(await fourth).toBe("Reran the checks");
+		});
+
+		it("still captions a read-only step locally", async () => {
+			const replies: PromiseWithResolvers<never>[] = [];
+			vi.spyOn(ai, "completeSimple").mockImplementation(() => {
+				const reply = Promise.withResolvers<never>();
+				replies.push(reply);
+				return reply.promise;
+			});
+			const service = summarizer(() => true);
+			const pending = [service.summarize(stepAt(1)), service.summarize(stepAt(2))];
+			await nextTurn();
+			const read = {
+				message: assistant([{ type: "toolCall", id: "r", name: "read", arguments: { path: "src/a.ts" } }]),
+				toolResults: [result("r", "ok")],
+			};
+
+			expect(await service.summarize(read)).toBe("Read a.ts");
+
+			for (const reply of replies) reply.resolve(stop("Ran the checks"));
+			await Promise.all(pending);
+		});
 	});
 
 	it("keeps offline mode's captions on the session's provider", async () => {

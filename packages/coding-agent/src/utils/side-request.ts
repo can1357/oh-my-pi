@@ -54,6 +54,12 @@ export interface SideRequest {
 	routingSessionId?: string;
 	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`). */
 	oneshotKind: string;
+	/**
+	 * Treat a local primary as an explicit on-device boundary, like session titles do: when the chain's first
+	 * model runs on the device (`local-inference`), it is the only one tried, so its failure never advances
+	 * the request into an online fallback.
+	 */
+	localBoundary?: boolean;
 }
 
 /** A request that ended in an aborted or error reply; carries the reply and the model that produced it. */
@@ -72,10 +78,11 @@ export class SideRequestError extends Error {
  * Sends a side request. Tries each model of the role's chain with a usable
  * credential in order: the primary (configured, or resolved like the role's
  * alias), then `retry.fallbackChains.<role>`, else the role's built-in
- * defaults. Stops at the first reply that is not an error. Every attempt
- * passes the cost gate and reaches `onUsage`. Offline mode (`models.offline`)
- * keeps the chain on `getSessionProvider`'s provider, and tries none without
- * one.
+ * defaults. A request with `localBoundary` whose primary is a local model
+ * tries only that model. Stops at the first reply that is not an error.
+ * Every attempt passes the cost gate and reaches `onUsage`. Offline mode
+ * (`models.offline`) keeps the chain on `getSessionProvider`'s provider, and
+ * tries none without one.
  *
  * Resolves `undefined` when no candidate has a credential. Throws
  * `CostCapError` at the cost cap, a {@link SideRequestError} on an aborted
@@ -108,7 +115,9 @@ export async function completeSideRequest(
 		const provider = options.getSessionProvider?.();
 		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
 	}
-	for (const { model } of resolveRoleChain(request.role, settings, pool)) {
+	const chain = resolveRoleChain(request.role, settings, pool);
+	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
+	for (const { model } of candidates) {
 		if (!(await modelRegistry.getApiKey(model, sessionId, { signal }))) continue;
 		costGate?.admit();
 		const streamOptions: SimpleStreamOptions = {
