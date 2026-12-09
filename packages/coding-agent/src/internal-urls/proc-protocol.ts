@@ -235,14 +235,20 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		}
 		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
 
-		const names = new Set<string>();
-		for (const job of ownerJobs(session)) names.add(job.id);
-		for (const agent of runningAgentsOutsideJobs(session)) names.add(agent.id);
+		const names = new Map<string, "job" | "other">();
+		for (const job of ownerJobs(session)) names.set(job.id, "job");
+		for (const agent of runningAgentsOutsideJobs(session)) {
+			if (!names.has(agent.id)) names.set(agent.id, "other");
+		}
 		if (cfgLaunchEnabled.get(session.settings)) {
 			const { services } = await listServicesTolerant(session, context?.signal);
-			for (const service of services) names.add(service.key);
+			for (const { key } of services) {
+				// Only an exact job/service collision makes the bare URL ambiguous.
+				if (names.get(key) === "job") names.delete(key);
+				else names.set(key, "other");
+			}
 		}
-		return Array.from(names, name => ({ name, fileType: ShellFsFileType.File }));
+		return Array.from(names.keys(), name => ({ name, fileType: ShellFsFileType.File }));
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
