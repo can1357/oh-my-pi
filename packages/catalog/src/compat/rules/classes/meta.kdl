@@ -22,6 +22,12 @@ class "meta" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
 		thinking-mode "effort"
 	}
+	// Ember 1.1 can repeat reworded tool plans in visible text without issuing a call.
+	family "muse-ember" {
+		revision ">=1.1 <1.2" {
+			thinking-loop-guard "semantic"
+		}
+	}
 	models "muse-spark-1.1" "muse-spark-1.2" "muse-spark-1.2-contributor" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 		thinking-mode "effort"
