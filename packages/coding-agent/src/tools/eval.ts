@@ -10,6 +10,7 @@ import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
+import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
 import { evalPreludeSummary, getEnabledEvalPreludes, noteEvalPreludesNamed } from "../eval/preludes";
@@ -121,8 +122,8 @@ type EvalProxyExecutor = (
 
 /** Largest pretty view (by `JSON.stringify` length) kept in a cell's details; bigger ones show as text only. */
 const MAX_VIEW_JSON_CHARS = 32 * 1024;
-/** Most pretty views kept per cell; the excess shows as text only. */
-const MAX_VIEWS_PER_CELL = 16;
+/** Pretty views' total `JSON.stringify` length kept per cell; the views past it show as text only. */
+const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
 
@@ -694,17 +695,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const durationMs = Date.now() - startTime;
 
 			const cellStatus: StatusEventLog = {};
-			const cellViews: EvalViewEntry[] = [];
+			const cellViews = keptViews(result.displayOutputs);
 			const imageNotes: string[] = [];
 			let loggedLines = 0;
 			for (const output of result.displayOutputs) {
-				if (output.type === "view") {
-					// Views only restyle text already in stdout; dropped ones still show as that text.
-					if (cellViews.length >= MAX_VIEWS_PER_CELL) continue;
-					if (JSON.stringify(output.view).length > MAX_VIEW_JSON_CHARS) continue;
-					const text = sanitizeText(output.text).trim();
-					if (text) cellViews.push({ text, view: output.view });
-				} else if (output.type === "image") {
+				if (output.type === "image") {
 					// Computer frames keep their native input coordinate space: no display resizing.
 					if (output.detail === "original") {
 						images.push(output);
@@ -825,6 +820,36 @@ function buildBackgroundStartResult(
 	if (trimmedPreview.length > 0) lines.push(trimmedPreview, "");
 	lines.push(formatBackgroundNotice(jobId, timeoutSec, reason));
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
+}
+
+/**
+ * The pretty views a cell keeps, in print order. Views only restyle text already in stdout, so a
+ * dropped one still shows as that text: one over {@link MAX_VIEW_JSON_CHARS}, every one past
+ * {@link MAX_CELL_VIEW_JSON_CHARS}, and a `small` one unless a full-size view of its print site is
+ * kept too, so a loop's values render alike.
+ */
+function keptViews(outputs: readonly EvalDisplayOutput[]): EvalViewEntry[] {
+	const sized: { entry: EvalViewEntry; small: boolean; site?: string; chars: number }[] = [];
+	const sites = new Set<string>();
+	for (const output of outputs) {
+		if (output.type !== "view") continue;
+		const chars = JSON.stringify(output.view).length;
+		if (chars > MAX_VIEW_JSON_CHARS) continue;
+		const text = sanitizeText(output.text).trim();
+		if (!text) continue;
+		const small = output.small === true;
+		sized.push({ entry: { text, view: output.view }, small, site: output.site, chars });
+		if (!small && output.site !== undefined) sites.add(output.site);
+	}
+	const kept: EvalViewEntry[] = [];
+	let budget = MAX_CELL_VIEW_JSON_CHARS;
+	for (const { entry, small, site, chars } of sized) {
+		if (small && (site === undefined || !sites.has(site))) continue;
+		budget -= chars;
+		if (budget < 0) break;
+		kept.push(entry);
+	}
+	return kept;
 }
 
 /** `views` with each `text` replaced by the span of `output` showing it (the column cap may have cut it). */
