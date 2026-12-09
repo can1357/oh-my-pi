@@ -869,7 +869,7 @@ export class ProcessTerminalInput implements TerminalInput {
 				if (this.#started && read === this.#cellAspectRead) this.#update({ cellAspect });
 			},
 			(error: unknown) => {
-				logger.debug("Windows Terminal cell aspect read failed", { error: String(error) });
+				logger.debug("pi-tui: Windows Terminal cell aspect read failed", { error: String(error) });
 			},
 		);
 	}
