@@ -1,6 +1,7 @@
 import { renderJobsSection, renderFailedJobLogs, renderRunSection } from "./details/github";
 import { scheduler } from "node:timers/promises";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { github } from "../utils/github";
 import type { ToolSession } from ".";
 import type {
@@ -775,7 +776,9 @@ export async function executeRunWatch(
 	const branchInput = normalizeOptionalString(params.branch);
 	const explicitRepo = normalizeOptionalString(params.repo);
 	const runReference = parseRunReference(params.run);
-	const repo = await resolveGitHubRepo(session.cwd, explicitRepo, runReference.repo, signal);
+	const cwd =
+		explicitRepo || runReference.repo ? session.cwd : await resolveActiveRepoCwd(session.cwd, session.settings);
+	const repo = await resolveGitHubRepo(cwd, explicitRepo, runReference.repo, signal);
 	const graceSeconds = RUN_WATCH_GRACE_DEFAULT;
 	const tail = resolveTailLimit(params.tail);
 	const watchStartMs = Date.now();
@@ -796,7 +799,7 @@ export async function executeRunWatch(
 
 			let run: GhRunSnapshot;
 			try {
-				run = await fetchRunSnapshot(session.cwd, repo, runId, signal);
+				run = await fetchRunSnapshot(cwd, repo, runId, signal);
 			} catch (err) {
 				await pollFailures.handle(err);
 				continue;
@@ -832,7 +835,7 @@ export async function executeRunWatch(
 					});
 					await scheduler.wait(graceSeconds * 1000, { signal });
 					try {
-						const refetched = await fetchRunSnapshot(session.cwd, repo, runId, signal);
+						const refetched = await fetchRunSnapshot(cwd, repo, runId, signal);
 						const refetchedFailed = refetched.jobs.filter(isFailedJob);
 						// An auto-retry can reset job conclusions between
 						// detection and refetch; keep the originally-detected
@@ -850,7 +853,7 @@ export async function executeRunWatch(
 				}
 
 				const failedJobLogs = await fetchFailedJobLogs(
-					session.cwd,
+					cwd,
 					repo,
 					failedJobs.map(job => ({ run, job })),
 					tail,
@@ -887,7 +890,7 @@ export async function executeRunWatch(
 	let headSha: string;
 	if (branchInput) {
 		branch = branchInput;
-		headSha = await resolveGitHubBranchHead(session.cwd, repo, branch, signal);
+		headSha = await resolveGitHubBranchHead(cwd, repo, branch, signal);
 	} else {
 		// No branch/run selector — derive the commit from the current checkout,
 		// but only when cwd actually points at `repo`. Otherwise we'd watch an
@@ -896,14 +899,14 @@ export async function executeRunWatch(
 		// are case-insensitive — `gh repo view` returns the canonical casing
 		// while callers may pass any casing — so the equality check normalizes
 		// both sides before deciding the cwd is a different repo (PR #1951).
-		const cwdRepo = await tryResolveCurrentRepoFresh(session.cwd, signal);
+		const cwdRepo = await tryResolveCurrentRepoFresh(cwd, signal);
 		if (!githubRepoSlugEquals(cwdRepo, repo)) {
 			throw new ToolError(
 				`Cannot infer the watched commit for ${repo}: current checkout is ${cwdRepo ?? "not a GitHub repository"}. Pass \`branch\` or \`run\` to scope the watch.`,
 			);
 		}
-		branch = await requireCurrentGitBranch(session.cwd, signal);
-		headSha = await requireCurrentGitHead(session.cwd, signal);
+		branch = await requireCurrentGitBranch(cwd, signal);
+		headSha = await requireCurrentGitHead(cwd, signal);
 	}
 	let pollCount = 0;
 	let settledSuccessSignature: string | undefined;
@@ -923,7 +926,7 @@ export async function executeRunWatch(
 
 		let runs: GhRunSnapshot[];
 		try {
-			runs = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
+			runs = await fetchRunsForCommit(cwd, repo, headSha, signal, completedRunJobsCache);
 		} catch (err) {
 			await pollFailures.handle(err);
 			continue;
@@ -947,7 +950,7 @@ export async function executeRunWatch(
 				emitCommitNote(runs, note);
 				await scheduler.wait(graceSeconds * 1000, { signal });
 				try {
-					const refetched = await fetchRunsForCommit(session.cwd, repo, headSha, signal, completedRunJobsCache);
+					const refetched = await fetchRunsForCommit(cwd, repo, headSha, signal, completedRunJobsCache);
 					const refetchedPairs = refetched.flatMap(run => run.jobs.filter(isFailedJob).map(job => ({ run, job })));
 					// Keep the originally-detected failure list when an
 					// auto-retry reset the conclusions during the grace window
@@ -962,7 +965,7 @@ export async function executeRunWatch(
 				}
 			}
 
-			const failedJobLogs = await fetchFailedJobLogs(session.cwd, repo, failedPairs, tail, signal);
+			const failedJobLogs = await fetchFailedJobLogs(cwd, repo, failedPairs, tail, signal);
 			const finalDetails = buildCommitRunWatchDetails(repo, headSha, branch, runs, {
 				state: "completed",
 				failedJobLogs,
