@@ -132,6 +132,21 @@ const OVERFLOW_PATTERNS = [...CONTEXT_OVERFLOW_EVIDENCE_PATTERNS, GENERIC_LIMIT_
 const CONTEXT_OVERFLOW_CODE_PATTERN =
 	/^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded)$/;
 
+/**
+ * Gateway request-body read failure: some OpenAI-compatible gateways reject an
+ * oversized request body with a generic 400 `read body failed` diagnostic that
+ * names no token count (#22302). Bisecting a failing session's message prefix
+ * shows the same key succeeding at ~2 MB and failing past it with well-formed
+ * bodies, so the phrasing is evidence of an effective request-size limit below
+ * the declared context window, not a malformed body. Classified only on an
+ * explicit 400 and as ContextOverflow (not PayloadRejected): overflow recovery
+ * shrinks and retries the request, skips `handoff` (its request replays the
+ * same oversized input), and keeps running when local occupancy is under the
+ * payload-arbitration ceiling — a byte-limit gateway rejection can fire well
+ * before the window fills.
+ */
+const REQUEST_BODY_READ_FAILURE_PATTERN = /\bread body failed\b/i;
+
 /** Token-context evidence only — excludes GENERIC_LIMIT_OVERFLOW_PATTERN which media budgets also match (#9235). */
 function hasTokenContextOverflowEvidence(text: string): boolean {
 	return CONTEXT_OVERFLOW_EVIDENCE_PATTERNS.some(p => p.test(text));
@@ -715,6 +730,10 @@ function classifyText(
 		// worded like one (Bedrock: "429 Too many tokens, please wait…"): overflow would
 		// skip retry and the fallback chain for a compaction that cannot clear a rate cap.
 		if (matchesOverflowText(errorMessage) && !isUsageLimitStatus(statusClean)) kinds |= Flag.ContextOverflow;
+		// A gateway body-read 400 is an oversized-request rejection regardless of wording (#22302).
+		if (statusClean === 400 && REQUEST_BODY_READ_FAILURE_PATTERN.test(errorMessage)) {
+			kinds |= Flag.ContextOverflow;
+		}
 		if (matchesPayloadRejectionText(errorMessage)) kinds |= Flag.PayloadRejected;
 		if (isMalformedFunctionCallText(errorMessage)) kinds |= Flag.MalformedFunctionCall;
 		if (isProviderFinishErrorText(errorMessage)) kinds |= Flag.ProviderFinishError;
