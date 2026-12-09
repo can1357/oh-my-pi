@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- A project's `disabledExtensions` now adds to the global list instead of replacing it, so an extension disabled globally stays disabled unless the project lists it in `enabledExtensions`; an empty project list (`disabledExtensions: []`) still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
+- A `disabledExtensions` list in a project config or a `--config` file now adds to the global list instead of replacing it, so an extension disabled globally stays disabled there unless that layer lists it in `enabledExtensions`; an empty list (`disabledExtensions: []`) still clears the global one, and session overrides still replace it. SDK code that wrote `cfgDisabledExtensions` must write `cfgDisabledExtensionList`; `cfgDisabledExtensions` is now the read-only effective list ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 
 ### Added
 
