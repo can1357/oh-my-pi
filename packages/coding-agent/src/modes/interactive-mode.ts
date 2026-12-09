@@ -6561,8 +6561,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearTimeout(stillClosingTimer);
 		}
 
-		// A user quit removes the record even after an earlier stop() latched reporting off. `/restart`
-		// re-reports first: dispose may have just persisted the session, so the record gains its `--restore`.
+		// A user quit removes the record. `/restart` re-reports first: dispose may have just persisted
+		// the session, so the record gains its `--restore`.
 		if (options?.clearResume) clearProgramResume();
 		else {
 			reportProgramResume();
