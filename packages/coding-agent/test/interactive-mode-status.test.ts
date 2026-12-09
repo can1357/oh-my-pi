@@ -137,6 +137,7 @@ describe("InteractiveMode.showStatus", () => {
 				takeDisplaceableComponents: () => [],
 				dispatchMainEvent: async () => {},
 				reconcileMainRun: () => {},
+				reconcileHostViewActivity: async () => {},
 				resetMainRun: () => {},
 			},
 			resetObserverRegistry: () => {},

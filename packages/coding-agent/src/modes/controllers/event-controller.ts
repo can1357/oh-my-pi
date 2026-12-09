@@ -79,6 +79,12 @@ import { recapBlock, usageRowBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
+/** Host compaction/retry activity from a collab `state` snapshot; absent from hosts that predate it. */
+export interface GuestHostActivity {
+	readonly isCompacting?: boolean;
+	readonly isRetrying?: boolean;
+}
+
 /** A compaction working row: `maintenance` for a foreground `/compact`, `compaction` for auto-compaction. */
 export interface CompactionWorkingRow {
 	kind: "compaction" | "maintenance";
@@ -1305,40 +1311,56 @@ export class EventController {
 	}
 
 	/**
-	 * Align main's run and compaction state with an activity snapshot whose
-	 * `agent_start`, `agent_end`, or `auto_compaction_end` never arrived (a collab
-	 * `#mainCompacting`; `isCompacting: false` clears it; `undefined` leaves it
-	 * untouched when main is already idle. `isRetrying: false` clears pending
-	 * retry latches.
+	 * Align main's run, compaction and retry latches with an activity snapshot whose
+	 * `agent_start`, `agent_end` or compaction/retry edges never arrived (a collab
+	 * guest across a reconnect, or one that joined mid-compaction). A reported
+	 * `isCompacting` sets the compaction latch either way; absent (an older host), it
+	 * stays as the mirrored events left it. `isRetrying: false` clears the retry latch.
 	 */
-	reconcileMainRun(running: boolean, options?: { isCompacting?: boolean; isRetrying?: boolean }): void {
-		if (options?.isRetrying === false) {
-			this.#mainRetryPending = false;
-			if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
-		}
+	reconcileMainRun(running: boolean, options?: GuestHostActivity): void {
+		if (options?.isRetrying === false) this.#mainRetryPending = false;
+		const compacting = options?.isCompacting;
+		if (compacting !== undefined) this.#mainCompacting = compacting;
 		if (!running) {
 			if (this.#mainRunning) {
 				this.#settleMainRun(
 					this.#mainRunGeneration,
 					{ state: "idle" },
-					{ preserveCompacting: options?.isCompacting === true },
+					{ preserveCompacting: compacting === true },
 				);
 				return;
 			}
-			if (options?.isCompacting === false && this.#mainCompacting) {
-				this.#mainCompacting = false;
-				this.#syncTerminalProgress();
-			}
+			this.#syncTerminalProgress();
 			return;
 		}
-		if (options?.isCompacting === false && this.#mainCompacting) {
-			this.#mainCompacting = false;
+		if (!this.#mainRunning) {
+			this.#mainRunning = true;
+			this.#mainRunGeneration++;
+			setRunStatus({ state: "working" });
 		}
-		if (this.#mainRunning) return;
-		this.#mainRunning = true;
-		this.#mainRunGeneration++;
-		setRunStatus({ state: "working" });
 		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * Take down the main view's retry and compaction rows a host activity snapshot reports
+	 * inactive. Serialized behind the mirrored events already queued, so an older
+	 * `auto_retry_start`/`auto_compaction_start` cannot put a row back after it; a run still
+	 * open gets its turn row back.
+	 */
+	reconcileHostViewActivity(running: boolean, activity: GuestHostActivity): Promise<void> {
+		return this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			let cleared = false;
+			if (activity.isRetrying === false) {
+				this.#retryPending = false;
+				cleared = this.ctx.clearWorking("retry") || cleared;
+			}
+			if (activity.isCompacting === false) {
+				this.clearStaleAutoCompactionSpec(this.ctx.session);
+				cleared = this.ctx.clearWorking("compaction") || cleared;
+			}
+			if (cleared && running) this.ctx.ensureWorkingRow();
+		});
 	}
 
 	/**
@@ -1350,6 +1372,7 @@ export class EventController {
 		this.#mainRunGeneration++;
 		this.#mainRunning = false;
 		this.#mainCompacting = false;
+		this.clearStaleAutoCompactionSpec(this.ctx.session);
 		this.#mainRetryPending = false;
 		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
 		this.#mainStoppedWaiting = false;
