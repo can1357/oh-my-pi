@@ -293,7 +293,7 @@ async function expectCountedFiles(admin: RedisClient, prefix: string, files: Lis
 describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 	for (const session of ["/s/a/2.jsonl", "/s/a/日本[?]😀.jsonl"]) {
 		it(`a counted done directory delete of ${session} atomically removes a peer-renamed child and preserves siblings`, async () => {
-			await using s = await openRedis({ enable: true });
+			await using s = await openRedis({ enable: true, deny: "scan" });
 			const directory = `${session.slice(0, -6)}/`;
 			const artifact = `${directory}sub.jsonl`;
 			const source = "/s/c/6.jsonl";

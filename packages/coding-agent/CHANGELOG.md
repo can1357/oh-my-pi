@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added an opt-in Redis session index with scan fallback and race-safe indexed deletes, including renamed-`EVAL` fallback and Redis 6 replication support. Before enabling, upgrade every writer to the counted format, grant index access, and restart writers or drain pre-grant work. Disable/enable to rebuild after upgrading count-unaware writers. Disable and restart every writer before reducing access ([#22198](https://github.com/can1357/oh-my-pi/pull/22198) by [@sjawhar](https://github.com/sjawhar)).
+- Added an opt-in Redis session index with scan fallback and race-safe indexed deletes, including renamed-`EVAL` fallback and Redis 6 replication support. Count-unaware writers cannot share a counted prefix. Old and new writers may share disabled or uncounted prefixes. Before enabling, upgrade every writer to the counted format, grant index access, and restart writers or drain pre-grant work. Disable/enable to rebuild after upgrading count-unaware writers. Disable and restart every writer before reducing access ([#22198](https://github.com/can1357/oh-my-pi/pull/22198) by [@sjawhar](https://github.com/sjawhar)).
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
 - `generate_image` works with an Antigravity CLI login, after the API-key image providers
