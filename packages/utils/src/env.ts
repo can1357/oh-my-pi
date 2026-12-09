@@ -85,9 +85,9 @@ const GIT_REPO_LOCATION_ENV_NAMES = [
 ] as const;
 
 /**
- * Provider credentials no child process gets by default: the Python kernel
- * always drops them, and they are the default of the coding agent's
- * `bash.deniedEnvVars` setting for child shells.
+ * Provider credentials the Python kernel always drops; also the recommended
+ * value of the coding agent's `bash.deniedEnvVars` setting for child shells,
+ * which withholds nothing by default.
  */
 export const DEFAULT_ENV_DENYLIST: readonly string[] = [
 	"OPENAI_API_KEY",

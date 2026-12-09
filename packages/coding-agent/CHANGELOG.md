@@ -6,7 +6,7 @@
 
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
-- Added `bash.deniedEnvVars`: provider API keys (or the names you list) no longer reach bash tool commands (named services and commands run in an ACP client's terminal excepted), `!` commands or the programs they start, even when omp was launched with them ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+- Added `bash.deniedEnvVars`, opt-in and empty by default: the names you list (the provider API keys are the recommended value in docs/settings.md) no longer reach bash tool commands (named services and commands run in an ACP client's terminal excepted), `!` commands or the programs they start, even when omp was launched with them ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
 ### Changed
 
