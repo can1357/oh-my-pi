@@ -196,21 +196,26 @@ function Eaters(props: { readonly report: PerfReport }): JSXNode {
 }
 
 function FileRollup(props: { readonly report: PerfReport }): JSXNode {
+	const { files } = props.report;
+	const maxMs = files[0]!.ownMs; // The rollup is nonempty and ranked by attributed time.
 	return (
-		<section key="files" head="CPU by file">
-			{props.report.files.map(file => {
-				const share = threadBusyShare(props.report, file.thread, file.ownMs);
+		<section key="files" head="CPU by file · attributed time">
+			{files.map(file => {
+				const share = formatPercent(threadBusyShare(props.report, file.thread, file.ownMs));
 				return (
 					<row
 						key={`${file.thread}:${file.file}`}
-						gap="md"
+						gap="sm"
 						align="center"
-						title={`Heaviest callsite: ${file.topFrame}`}
+						title={`${share} of ${file.thread} CPU · heaviest callsite: ${file.topFrame}`}
 					>
-						<text spans={[{ t: file.file, s: "mono" }]} grow={1} truncate="middle" />
-						<text spans={[{ t: file.thread, s: "muted" }]} />
-						<meter value={share} style="bar" size="md" label={formatPercent(share)} />
-						<text spans={[{ t: formatDuration(file.ownMs) }]} />
+						<text spans={[{ t: file.file, s: "mono" }]} grow={2} basis={0} min={{ w: 0 }} truncate="middle" />
+						<text spans={[{ t: file.thread, s: "muted" }]} min={{ w: "9ch" }} max={{ w: "9ch" }} truncate="end" />
+						<col grow={1} basis={0} min={{ w: 0 }}>
+							<meter value={file.ownMs / maxMs} style="bar" size="md" />
+						</col>
+						<text spans={[{ t: formatDuration(file.ownMs) }]} min={{ w: "7ch" }} max={{ w: "7ch" }} />
+						<text spans={[{ t: share, s: "muted" }]} min={{ w: "7ch" }} max={{ w: "7ch" }} />
 					</row>
 				);
 			})}
