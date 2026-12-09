@@ -298,7 +298,14 @@ describe("SessionSelector semantic search", () => {
 		);
 		open.push(layer);
 
-		await Bun.sleep(180);
+		const waitUntil = async (predicate: () => boolean, timeoutMs = 1000): Promise<void> => {
+			const deadline = Date.now() + timeoutMs;
+			while (!predicate()) {
+				if (Date.now() >= deadline) throw new Error("Timed out waiting for condition");
+				await Bun.sleep(5);
+			}
+		};
+		await waitUntil(() => historyCalls === 1 && layer.text(120).includes("Found oauth in prompt history"));
 		expect(historyCalls).toBe(1);
 		expect(pickerOrder(layer)).toEqual(["s2"]);
 		expect(layer.text(120)).toContain("Error: Semantic search is unavailable");
@@ -323,7 +330,7 @@ describe("SessionSelector semantic search", () => {
 		);
 		open.push(layer2);
 
-		await Bun.sleep(180);
+		await waitUntil(() => rejectHistoryCalls === 1 && layer2.text(120).includes("Recovered oauth via history fallback"));
 		expect(rejectHistoryCalls).toBe(1);
 		expect(pickerOrder(layer2)).toEqual(["s1"]);
 		expect(layer2.text(120)).toContain("Error: Network failure");
