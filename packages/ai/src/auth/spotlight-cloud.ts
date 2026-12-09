@@ -1,5 +1,6 @@
 import { STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import type { AuthStorage } from "../auth-storage";
+import * as AIError from "../error";
 import { decodeJwtPayload } from "../registry/engine/common";
 import type { OAuthAccess } from "./types";
 
@@ -24,7 +25,14 @@ export async function resolveSpotlightCloudOAuth(
 	signal?: AbortSignal,
 ): Promise<OAuthAccess | undefined> {
 	if (!isPublicStencilIssuer()) return undefined;
-	const oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, { signal });
+	let oauth: OAuthAccess | undefined;
+	try {
+		oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, { signal });
+	} catch (error) {
+		// A retryable refresh outage must not escape as a non-Spotlight failure: callers fall back (Tern, then unranked rules).
+		if (error instanceof AIError.OAuthRefreshUnavailableError) return undefined;
+		throw error;
+	}
 	const tokenIssuer = oauth && decodeJwtPayload(oauth.accessToken)?.iss;
 	if (tokenIssuer === STENCIL_ISSUER || tokenIssuer === `${STENCIL_ISSUER}/`) return oauth;
 	return undefined;

@@ -85,7 +85,7 @@ function fakeSpotlight(options: {
 }
 
 function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): SpotlightClient {
-	const credential = new StencilCredential();
+	const credential = new StencilCredential(undefined, "spotlight-gateway");
 	vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 	return new SpotlightClient({
 		url: "http://spotlight.test/v1/spotlight",
@@ -366,7 +366,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("reports a lost Stencil credential once per loss, not on access checks, and again after a re-sign-in", async () => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
 		vi.spyOn(credential, "resolve").mockImplementation(async () => tokens.shift() ?? null);
 		const client = new SpotlightClient({
@@ -494,7 +494,7 @@ describe("spotlight access denial", () => {
 	it.each(ACCOUNT_REFUSALS)(
 		"stops asking after a $status $error, says so once, and asks again for another account",
 		async refusal => {
-			const credential = new StencilCredential();
+			const credential = new StencilCredential(undefined, "spotlight-gateway");
 			let token = "refused-account";
 			vi.spyOn(credential, "resolve").mockImplementation(async () => token);
 			const sent: (string | null)[] = [];
@@ -686,7 +686,7 @@ describe("spotlight refusals from in front of Cloud", () => {
 			message: "spotlight HTTP 403: Cloudflare challenged the request (cf-ray 8f00-AMS)",
 		},
 	])("names $page in one line with its ray instead of dumping HTML", async ({ response, message }) => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("token");
 		const client = new SpotlightClient({
 			url: "http://blocked.test/v1/spotlight",

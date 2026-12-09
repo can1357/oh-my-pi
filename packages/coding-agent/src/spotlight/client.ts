@@ -274,8 +274,8 @@ export class SpotlightClient {
 		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
 		this.#cloud = URL.canParse(this.url) && new URL(this.url).origin === SPOTLIGHT_CLOUD_ORIGIN;
-		this.#credential =
-			options.credential ?? new StencilCredential(undefined, this.#cloud ? "spotlight-cloud" : "spotlight-gateway");
+		const scope = this.#cloud ? "spotlight-cloud" : "spotlight-gateway";
+		this.#credential = (options.credential ?? new StencilCredential(undefined, scope)).forScope(scope);
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
