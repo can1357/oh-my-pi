@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { decodeJwtPayload } from "../registry/engine/common";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
@@ -59,6 +60,12 @@ export const OAUTH_REFRESH_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
  */
 function isAbandonedRefresh(error: unknown): boolean {
 	return error instanceof Error && error.name === "AbortError";
+}
+
+/** Issuer (`iss`) of a stored access token, trailing slashes stripped; undefined when undecodable. */
+function storedAccessTokenIssuer(token: string): string | undefined {
+	const iss = decodeJwtPayload(token)?.iss;
+	return typeof iss === "string" && iss.length > 0 ? iss.replace(/\/+$/, "") : undefined;
 }
 
 /** OAuth bearer and credential chosen for a request, with its durable row id when available. */
@@ -735,7 +742,19 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		// An issuer restriction drops rows the same way, before ranking, the preflight refresh
+		// pass, and every tryOAuth fallback below, so a filtered row's refresh token never leaves
+		// the store on this call. Both restrictions must pass for a row to be eligible.
+		const allowedIssuers =
+			options?.accessTokenIssuers !== undefined
+				? new Set(options.accessTokenIssuers.map(issuer => issuer.replace(/\/+$/, "")))
+				: undefined;
+		const credentials = stored.filter(entry => {
+			if (!this.#deps.affinity.allows(provider, sessionId, entry.credential)) return false;
+			if (allowedIssuers === undefined) return true;
+			const issuer = storedAccessTokenIssuer(entry.credential.access);
+			return issuer !== undefined && allowedIssuers.has(issuer);
+		});
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each

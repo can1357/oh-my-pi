@@ -18,7 +18,8 @@ export function isPublicStencilIssuer(): boolean {
 	return !issuer || issuer === STENCIL_ISSUER;
 }
 
-/** Do not use provider API-key overrides or a login from a private Stencil issuer. */
+/** Public-issuer Spotlight OAuth only: the selector filters stored rows by issuer before any
+ * refresh, and a generic provider key must not suppress the public login on this fixed-endpoint path. */
 export async function resolveSpotlightCloudOAuth(
 	storage: AuthStorage,
 	sessionId?: string,
@@ -27,7 +28,11 @@ export async function resolveSpotlightCloudOAuth(
 	if (!isPublicStencilIssuer()) return undefined;
 	let oauth: OAuthAccess | undefined;
 	try {
-		oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, { signal });
+		oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, {
+			signal,
+			accessTokenIssuers: [STENCIL_ISSUER],
+			ignoreGenericOverride: true,
+		});
 	} catch (error) {
 		// A retryable refresh outage must not escape as a non-Spotlight failure: callers fall back (Tern, then unranked rules).
 		if (error instanceof AIError.OAuthRefreshUnavailableError) return undefined;

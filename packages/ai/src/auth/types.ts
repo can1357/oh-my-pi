@@ -543,6 +543,19 @@ export type AuthApiKeyOptions = {
 	rejectedAccessToken?: string;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
+	/**
+	 * Restrict OAuth selection to stored rows whose access token was issued by one of these issuers
+	 * (trailing slashes ignored). The check runs inside the selector on the stored token, before any
+	 * ranking or refresh, so a non-matching row's refresh token is never sent to refresh. Rows whose
+	 * access token does not decode to a matching `iss` are ineligible. Unset: no issuer restriction.
+	 */
+	accessTokenIssuers?: readonly string[];
+	/**
+	 * When true, a runtime/config API-key override does not suppress OAuth selection for this call.
+	 * Scoped to callers that target a fixed endpoint of their own (never the overridden provider
+	 * endpoint); session account restrictions still apply inside the selector.
+	 */
+	ignoreGenericOverride?: boolean;
 };
 
 /**
