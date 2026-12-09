@@ -114,7 +114,10 @@ stdenv.mkDerivation {
   strictDeps = true;
   # Nix builders cannot reliably hardlink cache files into node_modules
   # (and Darwin's clonefile backend also rejects store permissions).
+  # Missing/stale generated dependencies must fail, not fall back to npm.
   bunInstallFlags = [
+    "--offline"
+    "--frozen-lockfile"
     "--linker=isolated"
     "--backend=copyfile"
   ];
