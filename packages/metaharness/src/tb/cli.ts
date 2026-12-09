@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { prepareAgentBinaries } from "./agent";
 import { loadTasks, resolveDataset } from "./dataset";
+import { gatewayProviderIds, startProviderForwarder } from "./forwarder";
 import { TbStore, type TbSummaryRow } from "./store";
 import { runTrial } from "./trial";
 import type { AgentConfig, GatewayConfig, OpenRouterVariant, TbTask, TrialResult, TrialRow, VmonConfig } from "./types";
@@ -302,19 +303,6 @@ function printSummary(epoch: number, rows: TbSummaryRow[], overall: TbSummaryRow
 	}
 }
 
-async function probeGateway(gatewayUrl: string): Promise<void> {
-	try {
-		const url = new URL(gatewayUrl);
-		url.pathname = "/healthz";
-		url.search = "";
-		url.hash = "";
-		const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-		if (!response.ok) console.warn(`warning: gateway health probe returned HTTP ${response.status}`);
-	} catch (error) {
-		console.warn(`warning: gateway health probe failed: ${error instanceof Error ? error.message : String(error)}`);
-	}
-}
-
 async function preflightVmon(url: string, token: string): Promise<void> {
 	const base = url.replace(/\/+$/, "");
 	let health: Response;
@@ -378,13 +366,8 @@ export async function main(argv: string[]): Promise<void> {
 	if (tasks.length === 0) throw new Error("no tasks matched the requested filters");
 
 	const providers = [...new Set(config.models.map(model => model.slice(0, model.indexOf("/"))))];
-	const gateway: GatewayConfig = {
-		url: config.gatewayUrl,
-		token: config.gatewayToken,
-		providers,
-		openrouterVariant: config.openrouterVariant,
-	};
-	await probeGateway(config.gatewayUrl);
+	const served = await gatewayProviderIds(config.gatewayUrl, config.gatewayToken);
+	const forwarded = providers.filter(provider => !served.has(provider));
 	console.log(`vmon: checking ${config.vmonUrl}`);
 	await preflightVmon(config.vmonUrl, config.vmonToken);
 	const vmon: VmonConfig = {
@@ -397,6 +380,15 @@ export async function main(argv: string[]): Promise<void> {
 		cacheDir: path.join(config.jobsDir, "_agent"),
 		rebuild: config.rebuildAgent,
 	});
+	const forwarder = forwarded.length > 0 ? await startProviderForwarder(forwarded) : null;
+	if (forwarder) console.log(`forwarding host models.yml providers: ${forwarded.join(", ")}`);
+	const gateway: GatewayConfig = {
+		url: config.gatewayUrl,
+		token: config.gatewayToken,
+		providers: providers.filter(provider => served.has(provider)),
+		forwarder: forwarder?.config ?? null,
+		openrouterVariant: config.openrouterVariant,
+	};
 	const store = new TbStore(path.join(config.jobsDir, "tb.sqlite"));
 	let stopping = false;
 	let signals = 0;
@@ -482,6 +474,7 @@ export async function main(argv: string[]): Promise<void> {
 	} finally {
 		process.off("SIGINT", onSignal);
 		store.close();
+		forwarder?.stop();
 	}
 }
 

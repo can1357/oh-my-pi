@@ -118,8 +118,17 @@ export async function runTrial(opts: {
 		opts.log?.("install agent");
 		const entrypoint = await beforeDeadline(installAgent(vm, opts.binaries));
 		opts.log?.("connect gateway");
-		const gatewayUrl = await beforeDeadline(vm.startGateway(opts.gateway.url, entrypoint));
-		await beforeDeadline(configureAgent(vm, { ...opts.gateway, url: gatewayUrl }, opts.agent));
+		const forwarder = opts.gateway.forwarder;
+		const [gatewayUrl, forwarderUrl] = await beforeDeadline(
+			vm.startTunnels(forwarder ? [opts.gateway.url, forwarder.url] : [opts.gateway.url], entrypoint),
+		);
+		await beforeDeadline(
+			configureAgent(
+				vm,
+				{ ...opts.gateway, url: gatewayUrl, forwarder: forwarder && { ...forwarder, url: forwarderUrl } },
+				opts.agent,
+			),
+		);
 		const logDirs = await vm.exec("mkdir -p /logs/agent /logs/verifier");
 		if (logDirs.exitCode !== 0) throw new Error(`Could not create log directories: ${logDirs.stderr.trim()}`);
 		checkDeadline();
