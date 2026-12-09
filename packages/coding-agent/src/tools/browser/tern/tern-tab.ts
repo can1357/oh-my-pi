@@ -117,6 +117,7 @@ import {
 	screenshotQuality,
 	screenshotScope,
 	screenshotThreshold,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
@@ -3154,8 +3155,18 @@ export class TernTab implements InProcessRunTab {
 		});
 	}
 
+	/**
+	 * Back `page.screenshot()` with the original capture in the requested encoding and optionally
+	 * save it to `path` (resolved against the run cwd). Unlike {@link screenshot}, this does not
+	 * emit a model-visible image; {@link captureBytes} only returns raw bytes and does not save.
+	 */
 	async pageScreenshot(opts: PageScreenshotOptions): Promise<Buffer | string> {
-		const format = pageScreenshotType(opts, this.product);
+		validatePageScreenshotOptions(opts, this.product);
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
 		if (format === "webp") {
 			throw new ToolError(`page.screenshot() type "webp" is not supported on the ${this.product} backend`);
 		}
@@ -3164,10 +3175,6 @@ export class TernTab implements InProcessRunTab {
 		}
 		const capture = { fullPage: opts.fullPage, format, quality: opts.quality };
 		screenshotQuality(capture);
-		const dest =
-			opts.path === undefined
-				? undefined
-				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
 		const bytes = await this.captureBytes(capture);
 		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
 		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;

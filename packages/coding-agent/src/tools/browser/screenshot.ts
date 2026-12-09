@@ -78,10 +78,14 @@ const PAGE_SCREENSHOT_OPTION_KEYS = [
 	"type",
 ] as const satisfies readonly (keyof PageScreenshotOptions)[];
 
-/** Validate facade options and infer the image type from the path if no type is given. */
-export function pageScreenshotType(opts: PageScreenshotOptions, backend: string): ScreenshotFormat {
+/** Validate facade options, allowing an extra option that the backend honors. */
+export function validatePageScreenshotOptions(
+	opts: PageScreenshotOptions,
+	backend: string,
+	extraOption?: string,
+): void {
 	for (const key in opts) {
-		if (!(PAGE_SCREENSHOT_OPTION_KEYS as readonly string[]).includes(key)) {
+		if (key !== extraOption && !PAGE_SCREENSHOT_OPTION_KEYS.some(option => option === key)) {
 			throw new ToolError(
 				`page.screenshot() option ${JSON.stringify(key)} is not supported on the ${backend} backend`,
 			);
@@ -96,13 +100,15 @@ export function pageScreenshotType(opts: PageScreenshotOptions, backend: string)
 	if (opts.path !== undefined && (typeof opts.path !== "string" || !opts.path)) {
 		throw new ToolError("page.screenshot() path must be a non-empty file path");
 	}
-	if (opts.type !== undefined) {
-		if (!SCREENSHOT_FORMATS.includes(opts.type)) {
-			throw new ToolError(`page.screenshot() type must be one of ${SCREENSHOT_FORMATS.join(", ")}`);
-		}
-		return opts.type;
+	if (opts.type !== undefined && !SCREENSHOT_FORMATS.includes(opts.type)) {
+		throw new ToolError(`page.screenshot() type must be one of ${SCREENSHOT_FORMATS.join(", ")}`);
 	}
-	switch (opts.path === undefined ? "" : path.extname(opts.path).toLowerCase()) {
+}
+
+/** Use the explicit image type, or infer it from the resolved destination. */
+export function pageScreenshotType(dest: string | undefined, type?: ScreenshotFormat): ScreenshotFormat {
+	if (type !== undefined) return type;
+	switch (dest === undefined ? "" : path.extname(dest).toLowerCase()) {
 		case ".jpg":
 		case ".jpeg":
 			return "jpeg";
