@@ -13,13 +13,13 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, path_recovered_from_tag_message,
-		stale_unseen_lines_message, unseen_lines_message, unverified_wide_lines_message,
-		wide_unseen_lines_message,
+		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, in_range_lines,
+		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
-		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
-		tag_from_other_file_error, tag_path_missing_error,
+		MismatchDetails, compact_mismatch_message, format_header_only_message,
+		mismatch_context_lines, mismatch_error, tag_from_other_file_error, tag_path_missing_error,
 	},
 	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
@@ -28,7 +28,7 @@ use super::{
 use crate::{
 	diff_string::{BlockContextSource, generate_diff_string},
 	engine::{FileOp as EngineFileOp, HeaderKind, Location, Resolved, StagedFile},
-	error::{EditError, Rejection},
+	error::{CompactReply, EditError, Rejection},
 	files::FileSource,
 	store::{Clipboard, EditStore, Snapshot, file_hash, payload_hash},
 };
@@ -162,6 +162,10 @@ pub(crate) fn mismatch(
 	// file the tag was actually for and the model doesn't follow a wrong-tree
 	// suggestion.
 	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
+	// Whether the session displayed the rows this edit changes, read before
+	// the reply records them: once recorded, they would vouch for themselves.
+	// The wording itself decides whether that is all the reply would say.
+	let compact = edited_lines_seen(store, canonical, normalized, section);
 	// A tag this path issued but no longer retains gets the stale-tag reply
 	// only when no other read file holds it. Otherwise the tag may have been
 	// pasted from that file, and the other-file reply names it. Both checks run
@@ -169,21 +173,24 @@ pub(crate) fn mismatch(
 	// the oldest tag the path remembers, which may be the one this edit names.
 	let hash_recognized =
 		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
-	// The reply hands back the current tag and prints the rows around each
-	// anchor in full, so those rows count as seen for a resend under it, minus
-	// the withheld authored numbers: a shift of one or two keeps them inside
-	// the printed window.
-	record_reply_provenance(store, canonical, normalized, || {
-		mismatch_context_lines(
-			&anchor_lines,
-			changed_anchors.iter().chain(&removed_anchors),
-			file_lines.len(),
-		)
-		.difference(&withheld)
-		.copied()
-		.collect()
-	});
-	mismatch_error(&MismatchDetails {
+	// The reply hands back the current tag. Its full wording prints the rows
+	// around each anchor, minus the withheld authored numbers: a shift of one
+	// or two keeps them inside the printed window. Its short wording prints
+	// the anchors alone, and the rows count as seen only once printed. The
+	// walk records what both wordings print; the rows only the full one prints
+	// travel with the reply until its wording is final.
+	let surrounding_rows = mismatch_context_lines(
+		&anchor_lines,
+		changed_anchors.iter().chain(&removed_anchors),
+		file_lines.len(),
+	)
+	.difference(&withheld)
+	.copied()
+	.collect::<Vec<u32>>();
+	let anchors = in_range_lines(&anchor_lines, file_lines.len())
+		.into_iter()
+		.collect::<Vec<u32>>();
+	let details = MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
 		actual_file_hash: actual,
@@ -195,7 +202,58 @@ pub(crate) fn mismatch(
 		hash_recognized,
 		anchors_relocated: previous.is_some(),
 		tag_origin_paths,
-	})
+	};
+	let compact = compact
+		.then(|| compact_mismatch_message(&details))
+		.flatten();
+	let printed = if compact.is_some() {
+		anchors
+	} else {
+		surrounding_rows.clone()
+	};
+	let tag = record_reply_provenance(store, canonical, normalized, || printed);
+	mismatch_error(&details).with_compact(compact.map(|message| CompactReply {
+		message,
+		path: canonical.clone(),
+		tag,
+		surrounding_rows,
+	}))
+}
+
+/// Whether the session already displayed every line `section` edits in
+/// `text`, the file's current content. Those lines are what the seen-line
+/// guard checks for a resend, so the tag alone lets it through: a reply joined
+/// with other files' need not print them again.
+///
+/// Only a snapshot that records displayed rows can say so. One with an empty
+/// set is content the session wrote, which it knows whole. One with no set
+/// says nothing: `grep` keeps one for a file whose rows it dropped.
+///
+/// The authored anchors are exactly the guarded lines unless a deferred block
+/// op (`PUT N*:`) replaces a span only the file's text determines; such a
+/// section keeps its full reply.
+fn edited_lines_seen(
+	store: &EditStore,
+	canonical: &Location,
+	text: &str,
+	section: &PatchSection,
+) -> bool {
+	let Ok(edits) = section.edits() else {
+		return false;
+	};
+	if has_block_edit(edits) {
+		return false;
+	}
+	let Ok(anchors) = section.collect_anchor_lines() else {
+		return false;
+	};
+	!anchors.is_empty()
+		&& store.by_content(canonical, text).is_some_and(|snapshot| {
+			snapshot
+				.seen_lines
+				.as_ref()
+				.is_some_and(|seen| seen.is_empty() || anchors.iter().all(|line| seen.contains(line)))
+		})
 }
 
 /// Paths other than `canonical` this session issued `tag` for, sorted and
@@ -919,15 +977,25 @@ fn undecodable_delete_staged(
 	Ok(item)
 }
 
+/// Rejections whose reply names its file, so one reply can carry one for
+/// every file of a multi-file call. Each hands back that file's current tag,
+/// except the one for a header that resolved to another file.
+const TAG_REJECTIONS: &[Rejection] =
+	&[Rejection::StaleTag, Rejection::UnknownTag, Rejection::OtherFileTag, Rejection::MissingTag];
 /// Stage every parsed hashline section atomically.
 ///
-/// A seen-line rejection does not end the walk: later sections are still
-/// checked, so one reply reveals the unseen lines of every file and the
-/// identical resend applies. The reply keeps the `unseen_lines` kind and also
-/// carries any other rejection a later section gets, since that reply may have
-/// recorded provenance too. Other failures after it are left for the resend
-/// to report: a paste fails when its cut sits in a rejected section, which
-/// never reached the clipboard.
+/// A seen-line or tag rejection does not end the walk: later sections are
+/// still checked, so one reply reveals the unseen lines of every file and
+/// answers every file whose header tag is missing, stale, unknown or issued
+/// for another file.
+/// When that reply answers several files, a tag reply keeps only the rows its
+/// edit changes when the session already displayed them; alone, it keeps the
+/// rows around them.
+/// A reply that revealed lines keeps the `unseen_lines` kind, since it may
+/// have recorded provenance too; otherwise the reply takes the kind of the
+/// first rejection. It also carries any other rejection a later section gets.
+/// Other failures after it are left for the resend to report: a paste fails
+/// when its cut sits in a rejected section, which never reached the clipboard.
 pub fn stage_patch(
 	patch: &Patch,
 	raw_input: &str,
@@ -940,7 +1008,8 @@ pub fn stage_patch(
 	let mut clipboard = store.start_clipboard_batch();
 	let mut staged = Vec::with_capacity(patch.sections.len());
 	let mut canonical_paths = HashMap::<Location, String>::new();
-	let mut replies = Vec::new();
+	let mut replies: Vec<(String, Option<Box<CompactReply>>)> = Vec::new();
+	let mut rejection_kinds = Vec::new();
 	for original in &patch.sections {
 		match stage_section(
 			original,
@@ -951,20 +1020,52 @@ pub fn stage_patch(
 			&mut canonical_paths,
 		) {
 			Ok(item) => staged.push(item),
-			Err(EditError::Rejected { reason: Rejection::UnseenLines, message }) => {
-				replies.push(message);
+			Err(EditError::Rejected { reason, message, compact })
+				if TAG_REJECTIONS.contains(&reason) =>
+			{
+				replies.push((message, compact));
+				rejection_kinds.push(reason);
+			},
+			Err(EditError::Rejected { reason: Rejection::UnseenLines, message, .. }) => {
+				replies.push((message, None));
+				rejection_kinds.push(Rejection::UnseenLines);
 			},
 			Err(err) if replies.is_empty() => return Err(err),
-			// Unseen-line replies name their file; `InFile` would repeat its
-			// atomicity trailer once per file.
+			// Unseen-line and tag replies name their file; `InFile` would
+			// repeat its atomicity trailer once per file.
 			Err(err @ EditError::Rejected { .. }) => {
-				replies.push(format!("[{}]: {err}", original.path));
+				replies.push((format!("[{}]: {err}", original.path), None));
 			},
 			Err(_) => {},
 		}
 	}
 	if !replies.is_empty() {
-		return Err(EditError::rejected(Rejection::UnseenLines, replies.join("\n\n")));
+		let kind = if rejection_kinds.contains(&Rejection::UnseenLines) {
+			Rejection::UnseenLines
+		} else {
+			rejection_kinds[0]
+		};
+		// Alone, a reply keeps the rows around its anchors, so they count as
+		// seen. Joined with other files', a tag reply keeps only the rows its
+		// edit changes when the session already displayed them.
+		let joined = replies.len() > 1;
+		if !joined {
+			for compact in replies.iter().filter_map(|(_, compact)| compact.as_deref()) {
+				store.record_seen_lines(&compact.path, &compact.tag, &compact.surrounding_rows);
+			}
+		}
+		let message = replies
+			.into_iter()
+			.map(|(full, compact)| {
+				if joined {
+					compact.map_or(full, |compact| compact.message)
+				} else {
+					full
+				}
+			})
+			.collect::<Vec<_>>()
+			.join("\n\n");
+		return Err(EditError::rejected(kind, message));
 	}
 	if let Some(item) = staged.iter_mut().find(|item| item.op == EngineFileOp::Noop) {
 		let canonical = item.location.canonical_key();
@@ -1263,6 +1364,10 @@ mod lifecycle {
 		}
 
 		async fn edit(&self, patch: &str) -> Result<(), String> {
+			self.edit_err(patch).await.map_err(|err| err.to_string())
+		}
+
+		fn session(&self, patch: &str) -> Session {
 			let mut session = Session::new(
 				SessionConfig {
 					mode:               EditMode::Hashline,
@@ -1276,12 +1381,29 @@ mod lifecycle {
 				self.store.clone(),
 			);
 			session.push(patch);
+			session
+		}
+
+		/// The rejection itself, for a test that checks its kind.
+		async fn edit_err(&self, patch: &str) -> EditResult<()> {
+			let mut session = self.session(patch);
 			session.finish();
 			session
 				.apply(ApplyRequest::default(), &DiskWriter)
 				.await
 				.map(|_| ())
-				.map_err(|err| err.to_string())
+		}
+
+		/// The rejection after a finished preview, which the tool computes on
+		/// the same session before the apply once the arguments streamed.
+		async fn previewed_edit_err(&self, patch: &str) -> EditResult<()> {
+			let mut session = self.session(patch);
+			session.finish();
+			session.preview();
+			session
+				.apply(ApplyRequest::default(), &DiskWriter)
+				.await
+				.map(|_| ())
 		}
 	}
 
@@ -1905,7 +2027,7 @@ mod lifecycle {
 	}
 
 	/// After a seen-line rejection, a later file's tag rejection joins the same
-	/// reply under its path, and nothing is written.
+	/// reply with the current tag for that file, and nothing is written.
 	#[tokio::test]
 	async fn multi_file_reveal_carries_a_later_tag_rejection() {
 		let ctx = Lifecycle::new("one.ts", 30);
@@ -1920,7 +2042,10 @@ mod lifecycle {
 			.await
 			.unwrap_err();
 		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
-		assert!(err.contains("[two.ts]: "), "two.ts rejection missing: {err}");
+		assert!(
+			err.contains("Edit rejected for two.ts: hash #BAD0 is not from this session."),
+			"two.ts rejection missing: {err}"
+		);
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 	}
 
@@ -1943,6 +2068,493 @@ mod lifecycle {
 		ctx.edit(&patch).await.unwrap();
 		assert_eq!(ctx.text("one.ts").lines().nth(19), Some("let v0021 = 21;"));
 		assert_eq!(ctx.text("two.ts").lines().next(), Some("let v0020 = 20;"));
+	}
+
+	/// Two files whose headers carry a placeholder get one rejection naming
+	/// each file with its current tag. Its kind is the first file's, not
+	/// `unseen_lines`, and nothing is written.
+	#[tokio::test]
+	async fn two_placeholder_sections_reveal_every_current_tag() {
+		let ctx = Lifecycle::new("case-a.ts", 30);
+		ctx.write_text("case-b.ts", &ctx.text("case-a.ts").replace("let ", "var "));
+		let seen: Vec<u32> = (1..=10).collect();
+		let tag_a = ctx.read("case-a.ts", &seen);
+		let tag_b = ctx.read("case-b.ts", &seen);
+		let before = (ctx.text("case-a.ts"), ctx.text("case-b.ts"));
+		let patch = "[case-a.ts#?]\nPUT 1.=1:\n+A\n[case-b.ts#?]\nPUT 2.=2:\n+B\n";
+		let err = ctx.edit_err(patch).await.unwrap_err();
+		assert_eq!(err.kind(), super::Rejection::MissingTag.as_str(), "{err}");
+		let reply = err.to_string();
+		for (file, tag) in [("case-a.ts", &tag_a), ("case-b.ts", &tag_b)] {
+			assert!(
+				reply.contains(&format!(
+					"Edit rejected for {file}: the header needs this file's current tag, #{tag}."
+				)),
+				"{file} not answered: {reply}"
+			);
+		}
+		assert_eq!((ctx.text("case-a.ts"), ctx.text("case-b.ts")), before);
+	}
+
+	/// A reply that refuses several files gives each file only the row its edit
+	/// changes and the header to resend under, when the session already
+	/// displayed that row: the rows around it would repeat what a read showed.
+	#[tokio::test]
+	async fn joined_tag_replies_keep_only_the_rows_they_edit() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let two = ctx.read("two.ts", &all_seen(30));
+		let before = (ctx.text("one.ts"), ctx.text("two.ts"));
+		let err = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!(
+				"Edit rejected for one.ts: the header needs this file's current tag, #{one}.\n*20:let \
+				 v0020 = 20;\nResend under [one.ts#{one}] if this is the row you meant.\n\nEdit \
+				 rejected for two.ts: the header needs this file's current tag, #{two}.\n*5:var v0005 \
+				 = 5;\nResend under [two.ts#{two}] if this is the row you meant."
+			)
+		);
+		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
+	}
+
+	/// The block a joined reply gives a file whose edited rows the session
+	/// already displayed. The wording itself is pinned by
+	/// [`joined_tag_replies_keep_only_the_rows_they_edit`].
+	fn compact_block(file: &str, tag: &str, rows: &[&str]) -> String {
+		let shown = if rows.len() == 1 {
+			"this is the row"
+		} else {
+			"these are the rows"
+		};
+		format!(
+			"Edit rejected for {file}: the header needs this file's current tag, #{tag}.\n{}\nResend \
+			 under [{file}#{tag}] if {shown} you meant.",
+			rows.join("\n")
+		)
+	}
+
+	/// A row the session saw without its neighbours, as a search hit shows it,
+	/// is enough: the neighbours go, and the identical resend under the header
+	/// the reply names applies without another round trip.
+	#[tokio::test]
+	async fn edited_rows_seen_alone_compact_and_admit_the_resend() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &[20]);
+		let two = ctx.read("two.ts", &[5]);
+		let err = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!(
+				"{}\n\n{}",
+				compact_block("one.ts", &one, &["*20:let v0020 = 20;"]),
+				compact_block("two.ts", &two, &["*5:var v0005 = 5;"])
+			)
+		);
+		ctx.edit(&format!(
+			"[one.ts#{one}]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#{two}]\nPUT 5.=5:\n+var v0005 = \
+			 50;\n"
+		))
+		.await
+		.unwrap();
+		assert_eq!(ctx.text("one.ts").lines().nth(19), Some("let v0020 = 200;"));
+		assert_eq!(ctx.text("two.ts").lines().nth(4), Some("var v0005 = 50;"));
+	}
+
+	/// A file the session never displayed keeps the rows around its anchors,
+	/// byte for byte as if it were refused alone: they are what lets the
+	/// resend under the header the reply names apply at once.
+	#[tokio::test]
+	async fn never_read_file_keeps_its_full_reply_in_a_joined_one() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let alone = Lifecycle::new("one.ts", 30);
+		alone.write_text("two.ts", &alone.text("one.ts").replace("let ", "var "));
+		let full = alone
+			.edit_err("[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n")
+			.await
+			.unwrap_err()
+			.to_string();
+		let err = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!("{}\n\n{full}", compact_block("one.ts", &one, &["*20:let v0020 = 20;"]))
+		);
+		let two = crate::store::file_hash(&ctx.text("two.ts"));
+		ctx.edit(&format!("[two.ts#{two}]\nPUT 5.=5:\n+var v0005 = 50;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("two.ts").lines().nth(4), Some("var v0005 = 50;"));
+	}
+
+	/// One refused section in a call whose other sections would apply gets the
+	/// reply it gets on its own, rows around its anchors included.
+	#[tokio::test]
+	async fn lone_refused_section_keeps_the_rows_around_its_anchors() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let before = (ctx.text("one.ts"), ctx.text("two.ts"));
+		let alone = Lifecycle::new("one.ts", 30);
+		alone.write_text("two.ts", &alone.text("one.ts").replace("let ", "var "));
+		alone.read("two.ts", &all_seen(30));
+		let full = alone
+			.edit_err("[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n")
+			.await
+			.unwrap_err()
+			.to_string();
+		let err = ctx
+			.edit_err(&format!(
+				"[one.ts#{one}]\nPUT 3.=3:\n+CHANGED\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n"
+			))
+			.await
+			.unwrap_err();
+		assert_eq!(err.to_string(), full);
+		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
+	}
+
+	/// A replacement of several lines keeps every row it replaces.
+	#[tokio::test]
+	async fn multi_line_edit_keeps_each_replaced_row() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let two = ctx.read("two.ts", &all_seen(30));
+		let err = ctx
+			.edit_err("[one.ts#?]\nPUT 18.=20:\n+A\n+B\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n")
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!(
+				"{}\n\n{}",
+				compact_block("one.ts", &one, &[
+					"*18:let v0018 = 18;",
+					"*19:let v0019 = 19;",
+					"*20:let v0020 = 20;"
+				]),
+				compact_block("two.ts", &two, &["*5:var v0005 = 5;"])
+			)
+		);
+	}
+
+	/// A tag this session never issued gets the same short block as a
+	/// placeholder once the session displayed the row it edits.
+	#[tokio::test]
+	async fn joined_unknown_tag_reply_keeps_only_the_edited_rows() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let two = ctx.read("two.ts", &all_seen(30));
+		let err = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#BAD0]\nPUT 5.=5:\n+var v0005 = \
+				 50;\n",
+			)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!(
+				"{}\n\nEdit rejected for two.ts: hash #BAD0 is not from this session.\n*5:var v0005 = \
+				 5;\nResend under [two.ts#{two}] if this is the row you meant.",
+				compact_block("one.ts", &one, &["*20:let v0020 = 20;"])
+			)
+		);
+	}
+
+	/// A stale reply whose rows sit at renumbered lines says where they moved
+	/// to, though the session displayed the rows at their new numbers. Joined
+	/// with another file's reply, it keeps that and its rows.
+	#[tokio::test]
+	async fn stale_reply_with_moved_lines_keeps_its_full_text() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let stale = ctx.read("two.ts", &all_seen(30));
+		// Lines above the anchor shift it; its changed neighbours keep the
+		// stale edit from being recovered onto the shifted number.
+		ctx.write_text(
+			"two.ts",
+			&ctx
+				.text("two.ts")
+				.replacen("var v0001 = 1;\n", "var v0001 = 1;\n// ins a\n// ins b\n", 1)
+				.replace("var v0004 = 4;", "var v0004 = 0;")
+				.replace("var v0006 = 6;", "var v0006 = 0;"),
+		);
+		ctx.read("two.ts", &all_seen(32));
+		let full = ctx
+			.edit_err(&format!("[two.ts#{stale}]\nPUT 5.=5:\n+var v0005 = 500;\n"))
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(full.contains("Lines moved since"), "{full}");
+		let one = ctx.read("one.ts", &all_seen(30));
+		let err = ctx
+			.edit_err(&format!(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#{stale}]\nPUT 5.=5:\n+var v0005 \
+				 = 500;\n"
+			))
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!("{}\n\n{full}", compact_block("one.ts", &one, &["*20:let v0020 = 20;"]))
+		);
+	}
+
+	/// A deferred block op replaces a span only the file's text determines, so
+	/// its reply keeps the rows around its anchor even when the session
+	/// displayed that anchor.
+	#[tokio::test]
+	async fn deferred_block_op_keeps_its_full_reply() {
+		let block = "function f() {\n\tconst x = 1;\n\treturn x;\n}\nlet after = 1;\n";
+		let ctx = Lifecycle::new("block.ts", 1);
+		ctx.write_text("block.ts", block);
+		ctx.write_text("two.ts", "var a = 1;\nvar b = 2;\nvar c = 3;\nvar d = 4;\nvar e = 5;\n");
+		ctx.read("block.ts", &all_seen(5));
+		let two = ctx.read("two.ts", &all_seen(5));
+		let alone = Lifecycle::new("block.ts", 1);
+		alone.write_text("block.ts", block);
+		alone.read("block.ts", &all_seen(5));
+		const PATCH: &str = "[block.ts#?]\nPUT 1*:\n+function g() {}\n";
+		let full = alone.edit_err(PATCH).await.unwrap_err().to_string();
+		let err = ctx
+			.edit_err(&format!("{PATCH}[two.ts#?]\nPUT 3.=3:\n+C\n"))
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!("{full}\n\n{}", compact_block("two.ts", &two, &["*3:var c = 3;"]))
+		);
+	}
+
+	/// A shortened reply prints the rows its edit changes and no other, so a
+	/// resend under the tag it hands back may edit those: the rows around them
+	/// were never displayed.
+	#[tokio::test]
+	async fn shortened_reply_counts_only_the_rows_it_prints() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &[20]);
+		ctx.read("two.ts", &[5]);
+		ctx.edit_err(
+			"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+		)
+		.await
+		.unwrap_err();
+		let before = ctx.text("one.ts");
+		let err = ctx
+			.edit(&format!("[one.ts#{one}]\nPUT 19.=19:\n+let v0019 = 190;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "{err}");
+		assert_eq!(ctx.text("one.ts"), before);
+	}
+
+	/// A reply that stands alone prints the rows around its anchors, so a
+	/// resend under the tag it hands back may edit them, though the session
+	/// had not displayed them before.
+	#[tokio::test]
+	async fn lone_reply_counts_the_rows_it_prints() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		let one = ctx.read("one.ts", &[20]);
+		let reply = ctx
+			.edit_err("[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n")
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(reply.contains("\n 19:let v0019 = 19;\n"), "{reply}");
+		ctx.edit(&format!("[one.ts#{one}]\nPUT 19.=19:\n+let v0019 = 190;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("one.ts").lines().nth(18), Some("let v0019 = 190;"));
+	}
+
+	/// Content no read restricts, recorded with no set or with the empty set
+	/// of a `write`, stays unrestricted by a reply that stands alone: the rows
+	/// the reply prints must not become the only lines a resend may edit.
+	#[tokio::test]
+	async fn lone_reply_leaves_unrestricted_content_unrestricted() {
+		for empty in [None, Some(&[][..])] {
+			let ctx = Lifecycle::new("one.ts", 30);
+			let one =
+				ctx.store
+					.record(&Location::Disk(ctx.canonical("one.ts")), &ctx.text("one.ts"), empty);
+			let reply = ctx
+				.edit_err("[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n")
+				.await
+				.unwrap_err()
+				.to_string();
+			assert!(reply.contains("\n 19:let v0019 = 19;\n"), "{reply}");
+			ctx.edit(&format!("[one.ts#{one}]\nPUT 3.=3:\n+let v0003 = 30;\n"))
+				.await
+				.unwrap();
+			assert_eq!(ctx.text("one.ts").lines().nth(2), Some("let v0003 = 30;"));
+		}
+	}
+
+	/// A file read only in part keeps the rows around an edit whose line the
+	/// session has not seen: the reply is where that row and its neighbours
+	/// are first shown, and a resend under the handed-back tag at one of them
+	/// applies.
+	#[tokio::test]
+	async fn unseen_edited_row_keeps_its_full_reply_in_a_joined_one() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		ctx.read("two.ts", &(1..=10).collect::<Vec<_>>());
+		let reply = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 20.=20:\n+var v0020 = \
+				 200;\n",
+			)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(reply.contains(&compact_block("one.ts", &one, &["*20:let v0020 = 20;"])), "{reply}");
+		assert!(
+			reply.contains("\n 18:var v0018 = 18;\n 19:var v0019 = 19;\n*20:var v0020 = 20;\n"),
+			"{reply}"
+		);
+		// Row 19 is one the reply printed, not one the session had displayed.
+		let two = crate::store::file_hash(&ctx.text("two.ts"));
+		ctx.edit(&format!("[two.ts#{two}]\nPUT 19.=19:\n+var v0019 = 190;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("two.ts").lines().nth(18), Some("var v0019 = 190;"));
+	}
+
+	/// Content the session wrote records no restriction on which lines were
+	/// displayed, so its reply in a joined one is short.
+	#[tokio::test]
+	async fn file_the_session_wrote_is_answered_short_in_a_joined_reply() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		let two = ctx.read("two.ts", &[]);
+		let err = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			err.to_string(),
+			format!(
+				"{}\n\n{}",
+				compact_block("one.ts", &one, &["*20:let v0020 = 20;"]),
+				compact_block("two.ts", &two, &["*5:var v0005 = 5;"])
+			)
+		);
+	}
+
+	/// The tool computes a finished preview on the session before the apply
+	/// once the arguments streamed. It is a display for the user: it may not
+	/// record rows as seen, so a file the session never read keeps the rows
+	/// around its edit, as it does without a preview.
+	#[tokio::test]
+	async fn previewed_edit_answers_a_never_read_file_with_its_full_reply() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let reply = ctx
+			.previewed_edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(
+			reply.contains("\n 18:let v0018 = 18;\n 19:let v0019 = 19;\n*20:let v0020 = 20;"),
+			"{reply}"
+		);
+		assert!(
+			reply.contains("\n 3:var v0003 = 3;\n 4:var v0004 = 4;\n*5:var v0005 = 5;"),
+			"{reply}"
+		);
+	}
+
+	/// A snapshot that records no displayed rows, as `grep` keeps for a file
+	/// whose rows it dropped, does not say the session displayed the edited
+	/// line: the reply keeps the rows around it. Only content the session
+	/// wrote, recorded with an empty set, is answered short.
+	#[tokio::test]
+	async fn file_recorded_without_displayed_rows_keeps_its_full_reply_in_a_joined_one() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		let one = ctx.read("one.ts", &all_seen(30));
+		ctx.store
+			.record(&Location::Disk(ctx.canonical("two.ts")), &ctx.text("two.ts"), None);
+		let reply = ctx
+			.edit_err(
+				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
+			)
+			.await
+			.unwrap_err()
+			.to_string();
+		assert!(reply.contains(&compact_block("one.ts", &one, &["*20:let v0020 = 20;"])), "{reply}");
+		assert!(
+			reply.contains("\n 3:var v0003 = 3;\n 4:var v0004 = 4;\n*5:var v0005 = 5;"),
+			"{reply}"
+		);
+	}
+
+	/// A placeholder, a stale tag and an unseen line in one call are all
+	/// answered by that one rejection, which keeps the `unseen_lines` kind, and
+	/// nothing is written.
+	#[tokio::test]
+	async fn placeholder_stale_and_unseen_report_together() {
+		let ctx = Lifecycle::new("one.ts", 30);
+		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
+		ctx.write_text("three.ts", &ctx.text("one.ts").replace("let ", "const "));
+		let seen: Vec<u32> = (1..=10).collect();
+		let one = ctx.read("one.ts", &seen);
+		let stale = ctx.read("two.ts", &seen);
+		let three = ctx.read("three.ts", &seen);
+		ctx.write_text(
+			"two.ts",
+			&ctx
+				.text("two.ts")
+				.replace("var v0005 = 5;", "var v0005 = 50;"),
+		);
+		let live = crate::store::file_hash(&ctx.text("two.ts"));
+		let before = (ctx.text("one.ts"), ctx.text("two.ts"), ctx.text("three.ts"));
+		let mut patch = String::from("[one.ts#?]\nPUT 1.=1:\n+ONE\n");
+		write!(patch, "[two.ts#{stale}]\nPUT 5.=5:\n+var v0005 = 500;\n").unwrap();
+		write!(patch, "[three.ts#{three}]\nPUT 20.=20:\n+const v0020 = 200;\n").unwrap();
+		let err = ctx.edit_err(&patch).await.unwrap_err();
+		let reply = err.to_string();
+		assert_eq!(err.kind(), super::Rejection::UnseenLines.as_str(), "{reply}");
+		assert!(
+			reply.contains(&format!(
+				"Edit rejected for one.ts: the header needs this file's current tag, #{one}."
+			)),
+			"one.ts not answered: {reply}"
+		);
+		assert!(
+			reply.contains("Edit rejected for two.ts: file changed between read and edit."),
+			"two.ts not answered: {reply}"
+		);
+		assert!(reply.contains(&format!("current file hashes to #{live}")), "two.ts tag: {reply}");
+		assert!(reply.contains("  20:const v0020 = 20;"), "three.ts not revealed: {reply}");
+		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts"), ctx.text("three.ts")), before);
 	}
 
 	/// The column-cut form: the read cut line 1, so it is not seen, and an edit

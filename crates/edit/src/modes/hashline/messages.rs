@@ -45,14 +45,21 @@ pub fn json_quote(s: &str) -> String {
 /// Lines of context shown either side of a hash mismatch.
 pub const MISMATCH_CONTEXT: u32 = 2;
 
+/// The anchors among `anchor_lines` that exist in a file of `line_count`
+/// lines, ascending.
+pub fn in_range_lines(anchor_lines: &[u32], line_count: usize) -> BTreeSet<u32> {
+	anchor_lines
+		.iter()
+		.copied()
+		.filter(|&line| line >= 1 && (line as usize) <= line_count)
+		.collect()
+}
+
 /// Line numbers [`format_anchored_context`] displays: each in-range anchor
 /// ±[`MISMATCH_CONTEXT`], ascending.
 pub fn anchored_context_lines(anchor_lines: &[u32], line_count: usize) -> BTreeSet<u32> {
 	let mut display_lines = BTreeSet::new();
-	for &line in anchor_lines {
-		if line < 1 || (line as usize) > line_count {
-			continue;
-		}
+	for line in in_range_lines(anchor_lines, line_count) {
 		let lo = line.saturating_sub(MISMATCH_CONTEXT).max(1);
 		let hi = (line + MISMATCH_CONTEXT).min(line_count as u32);
 		display_lines.extend(lo..=hi);

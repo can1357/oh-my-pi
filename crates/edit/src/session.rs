@@ -309,9 +309,18 @@ impl Session {
 		let generation = self.generation;
 		let streaming = !self.args.is_finished();
 		let snapshot = self.args.snapshot();
-		let mut files = self
-			.engine
-			.preview(&snapshot, streaming, &mut self.files, &self.store);
+		// A probe, as in [`Self::apply_recovery_misses`]: a finished preview
+		// reaches the tag check, whose reply would record rows as seen that only
+		// this display shows. The apply would then print a shorter reply and
+		// admit rows the model never saw. A streaming preview stops before the
+		// tag check and reads the store as it is.
+		let store = (!streaming).then(|| self.store.fork());
+		let mut files = self.engine.preview(
+			&snapshot,
+			streaming,
+			&mut self.files,
+			store.as_ref().unwrap_or(&self.store),
+		);
 		if streaming {
 			for file in &mut files {
 				if let Some(diff) = file.diff.take() {

@@ -6,7 +6,7 @@ use omp_edit::modes::hashline::{
 		format_replace_header, split_addressable_file_lines,
 	},
 	input::{Patch, SplitOptions, contains_recognizable_hashline_operations},
-	mismatch::{MismatchDetails, format_mismatch_message},
+	mismatch::{MismatchDetails, compact_mismatch_message, format_mismatch_message},
 	parser::{AbsoluteRangeOp, ParseFailure, parse_patch, parse_patch_streaming},
 	prefixes::{
 		hashline_parse_text, is_read_metadata_line, is_read_truncation_notice,
@@ -843,6 +843,76 @@ fn unrelocated_rows_are_offered_for_resend_only_when_shown_for_this_file() {
 	let relocated =
 		MismatchDetails { anchors_relocated: true, ..details(true, vec![1], Vec::new()) };
 	assert!(!offers_resend(&relocated));
+}
+
+/// A tag reply's short wording, for a reply that joins other files', keeps
+/// the anchored rows and the header to resend under, and drops the rows
+/// around them. It has none when the reply says more than that — lines a
+/// change moved, or a tag another file holds — or would show no row.
+#[test]
+fn compact_mismatch_message_keeps_anchored_rows_and_refuses_richer_replies() {
+	let details = |anchors: Vec<u32>| MismatchDetails {
+		path:               Some("a.ts".into()),
+		expected_file_hash: String::new(),
+		actual_file_hash:   "3C4D".into(),
+		file_lines:         vec![
+			"one".into(),
+			"two".into(),
+			"three".into(),
+			"four".into(),
+			"five".into(),
+			"six".into(),
+		],
+		anchor_lines:       anchors,
+		moved_anchors:      Vec::new(),
+		changed_anchors:    Vec::new(),
+		removed_anchors:    Vec::new(),
+		hash_recognized:    false,
+		anchors_relocated:  false,
+		tag_origin_paths:   Vec::new(),
+	};
+	// Neighbouring rows go; a gap between anchors keeps its `...`.
+	assert_eq!(
+		compact_mismatch_message(&details(vec![2, 5])),
+		Some(
+			"Edit rejected for a.ts: the header needs this file's current tag, \
+			 #3C4D.\n*2:two\n...\n*5:five\nResend under [a.ts#3C4D] if these are the rows you meant."
+				.into()
+		)
+	);
+	assert_eq!(
+		compact_mismatch_message(&details(vec![3])),
+		Some(
+			"Edit rejected for a.ts: the header needs this file's current tag, \
+			 #3C4D.\n*3:three\nResend under [a.ts#3C4D] if this is the row you meant."
+				.into()
+		)
+	);
+	// A stale tag whose version the store evicted shows rows at the numbers
+	// the edit wrote; the short wording opens like its full one.
+	let evicted = MismatchDetails {
+		hash_recognized: true,
+		expected_file_hash: "7E21".into(),
+		..details(vec![3])
+	};
+	assert_eq!(
+		compact_mismatch_message(&evicted),
+		Some(
+			"Edit rejected for a.ts: file changed between read and edit.\n*3:three\nResend under \
+			 [a.ts#3C4D] if this is the row you meant."
+				.into()
+		)
+	);
+	let relocated = MismatchDetails { anchors_relocated: true, ..details(vec![3]) };
+	assert_eq!(compact_mismatch_message(&relocated), None);
+	let elsewhere = MismatchDetails { tag_origin_paths: vec!["/w/b.ts".into()], ..details(vec![3]) };
+	assert_eq!(compact_mismatch_message(&elsewhere), None);
+	// No row to show: every anchor past the end of the file, none at all, or
+	// no path to name in the header.
+	for anchors in [vec![9], Vec::new()] {
+		assert_eq!(compact_mismatch_message(&details(anchors)), None);
+	}
+	assert_eq!(compact_mismatch_message(&MismatchDetails { path: None, ..details(vec![3]) }), None);
 }
 
 #[test]
