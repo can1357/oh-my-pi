@@ -22,6 +22,8 @@ import {
 	APP_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
+	normalizeProfileName,
+	profileOwningPath,
 	resolveProfileEnv,
 	setProfile,
 	VERSION,
@@ -40,6 +42,7 @@ import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
+import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
@@ -47,6 +50,7 @@ import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
+	MNEMOPI_STORE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
@@ -165,6 +169,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
 	const { smokeTestTtsWorker } = await import("./tts/tts-client");
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
+	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
@@ -198,6 +203,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();
 		await smokeTestMnemopiEmbedWorker();
+		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
 		await smokeTestSubagentWorker();
 	} finally {
@@ -302,6 +308,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === MNEMOPI_EMBED_WORKER_ARG) {
 		const { startMnemopiEmbedWorker } = await import("./mnemopi/embed-worker");
 		await startMnemopiEmbedWorker();
+		return true;
+	}
+	if (arg === MNEMOPI_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./mnemopi/store-worker");
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
@@ -508,8 +520,26 @@ export async function runCli(argv: string[]): Promise<void> {
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
+		// A session file under a named profile's root resumes in that profile: its models and
+		// credentials live there (#22120). An ID prefix names no file and picks nothing.
+		const owner =
+			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
+				? profileOwningPath(extracted.resume)
+				: undefined;
 		if (extracted.profile !== undefined) {
+			const requested = normalizeProfileName(extracted.profile);
+			if (owner !== undefined && requested !== owner) {
+				throw new Error(
+					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
+				);
+			}
 			setProfile(extracted.profile);
+		} else if (owner !== undefined) {
+			const inherited = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+			if (inherited !== undefined && inherited !== owner) {
+				process.stderr.write(`Resuming in profile "${owner}", which owns the session file (not "${inherited}")\n`);
+			}
+			setProfile(owner);
 		} else {
 			// No explicit --profile: activate any OMP_PROFILE/PI_PROFILE inherited
 			// from the environment. Module-load resolution deliberately swallows an

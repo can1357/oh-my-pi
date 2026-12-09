@@ -29,6 +29,7 @@ import { ServedModelTracker } from "../../session/transcript/served-model-marker
 import {
 	followsViewportOnly,
 	isSettledJobFrame,
+	jobResults,
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
@@ -306,6 +307,17 @@ export class UiHelpers {
 		this.#lastStatus = undefined;
 	}
 
+	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
+		const keyed = this.#keyedStatuses.get(key);
+		if (!keyed) return "missing";
+		this.#keyedStatuses.delete(key);
+		const transcript = this.ctx.shell.transcript;
+		if (!transcript.blocks().includes(keyed)) return "missing";
+		if (transcript.retired(keyed)) return "retired";
+		transcript.remove(keyed);
+		return "removed";
+	}
+
 	/** Remove the last collapsible status while nothing came after it in the transcript. */
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;
@@ -456,7 +468,10 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
+		const entries = ctx.viewSession.sessionManager.getEntries();
+		const toolStarts = toolExecutionStartTimes(entries);
+		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
+		const settledJobs = jobResults(entries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -750,17 +765,35 @@ export class UiHelpers {
 					continue;
 				}
 
+				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
-					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
-					const frame = activeToolExecutionUpdates.find(
-						event => event.toolCallId === message.toolCallId,
-					)?.partialResult;
+					const asyncDetails = message.details as
+						| { async?: { jobId?: unknown; jobIds?: unknown }; progress?: unknown }
+						| undefined;
+					const jobIds = new Set<string>();
+					if (typeof asyncDetails?.async?.jobId === "string") jobIds.add(asyncDetails.async.jobId);
+					if (Array.isArray(asyncDetails?.async?.jobIds)) {
+						for (const id of asyncDetails.async.jobIds) {
+							if (typeof id === "string") jobIds.add(id);
+						}
+					}
+					if (Array.isArray(asyncDetails?.progress)) {
+						for (const entry of asyncDetails.progress) {
+							if (entry && typeof entry === "object" && "jobId" in entry && typeof entry.jobId === "string") {
+								jobIds.add(entry.jobId);
+							}
+						}
+					}
+					// The job's latest frame in this process, else the last one the session recorded (a resume).
+					const frame =
+						activeToolExecutionUpdates.find(event => event.toolCallId === message.toolCallId)?.partialResult ??
+						recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
 						parksAsBackground(message.toolName, message.details, native) &&
-						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
+						(frame !== undefined || runningAsyncJobs.some(job => jobIds.has(job.id)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
 					const partial = isBackground && !followsViewportOnly(message.toolName, native);
 					// A background job call's persisted result is only its "still running"
@@ -798,7 +831,12 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
-				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
+				ctx.presentFileChanges(
+					message.toolCallId,
+					message.toolName,
+					recorded?.details ?? message.details,
+					message.timestamp,
+				);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.
@@ -863,7 +901,10 @@ export class UiHelpers {
 		// A replica shows history only.
 		const tip = replica || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
-			const [recap] = listSessionRecaps({ sessionIds: [sessionManager.getSessionId()], limit: 1 });
+			const [recap] = listSessionRecaps(
+				{ sessionIds: [sessionManager.getSessionId()], limit: 1 },
+				sessionManager.getRecapJournalPath?.(),
+			);
 			// `createdAt` has second precision; a recap lands at least a second after the turn it follows.
 			if (recap && recap.createdAt * 1000 > Date.parse(tip.timestamp)) {
 				const text = previewLine(recap.recap, TRUNCATE_LENGTHS.RECAP);
@@ -1047,6 +1088,7 @@ export class UiHelpers {
 			transcript.commit({
 				preserve: options.preserveExistingChat === true,
 				history: options.clearTerminalHistory === true || staleRendererRows,
+				renew: options.renew === true,
 			});
 			this.#lastStatus = undefined;
 			committed = true;

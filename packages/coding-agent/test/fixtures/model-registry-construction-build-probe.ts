@@ -6,7 +6,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const tempDir = TempDir.createSync("@model-registry-lazy-probe-");
+const tempDir = TempDir.createSync("model-registry-lazy-probe-");
 const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 const cached = buildModule.buildModel({
 	id: "cached-construction-probe",

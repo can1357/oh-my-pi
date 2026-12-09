@@ -8,7 +8,7 @@ import { declarePlugins, installPlugins, lockPlugins, pluginPackage } from "./he
 afterEach(clearClaudePluginRootsCache);
 
 test("skips stale lockfile-only directories but keeps declared and symlinked plugins", async () => {
-	using dir = TempDir.createSync("@omp-plugin-stale-");
+	using dir = TempDir.createSync("omp-plugin-stale-");
 	const home = dir.join("home");
 	const cwd = dir.join("project");
 	const root = dir.join("home", ".omp", "plugins");
@@ -25,7 +25,7 @@ test("skips stale lockfile-only directories but keeps declared and symlinked plu
 });
 
 test("keeps lockfile-only directory plugins when the project has no manifest", async () => {
-	using dir = TempDir.createSync("@omp-project-plugin-");
+	using dir = TempDir.createSync("omp-project-plugin-");
 	const cwd = dir.join("project");
 	const root = dir.join("project", ".omp", "plugins");
 	await installPlugins(root, "project-plugin");

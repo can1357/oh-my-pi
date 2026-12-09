@@ -538,6 +538,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
+		// else, and an open native session roots the resolver that captures this tool and its session.
+		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
+		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+		});
 	}
 
 	get mode(): EditMode {
@@ -588,6 +597,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	get customWireName(): string | undefined {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
+
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
 
 	/**
 	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:

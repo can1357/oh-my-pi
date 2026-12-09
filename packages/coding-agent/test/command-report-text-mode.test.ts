@@ -9,7 +9,7 @@ const rowOf = (screen: string[], text: string) => screen.findIndex(row => row.tr
 const shows = (screen: string[], text: string) => screen.some(row => row.includes(text));
 
 describe("text-mode command reports on a real terminal core", () => {
-	const h = useModeHarness("@pi-command-report-", ROWS);
+	const h = useModeHarness("pi-command-report-", ROWS);
 
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });

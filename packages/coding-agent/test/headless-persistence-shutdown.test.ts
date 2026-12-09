@@ -28,7 +28,7 @@ function failWrites(): () => void {
 
 // #11493: the first failed write predates print mode's persistence subscription.
 it("reports a first-write persistence failure and exits nonzero without a raw fatal dump", async () => {
-	using dir = TempDir.createSync("@pi-headless-shutdown-");
+	using dir = TempDir.createSync("pi-headless-shutdown-");
 	const auth = await AuthStorage.create(":memory:");
 	const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"));

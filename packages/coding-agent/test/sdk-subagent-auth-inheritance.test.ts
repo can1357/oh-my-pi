@@ -130,7 +130,7 @@ describe("task subagent OAuth pin inheritance", () => {
 	const storages: AuthStorage[] = [];
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-subagent-auth-pin-");
+		tempDir = TempDir.createSync("pi-subagent-auth-pin-");
 	});
 
 	afterEach(async () => {

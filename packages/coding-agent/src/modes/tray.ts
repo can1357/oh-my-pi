@@ -15,6 +15,7 @@
 import * as path from "node:path";
 import {
 	type TspFleetTarget,
+	type TspTapeCommand,
 	type TspTapeState,
 	type TspTrayMain,
 	type TspTrayStatus,
@@ -51,6 +52,7 @@ import {
 import { replaceTabs } from "../utils/text-width";
 import { jobWidgetGlance } from "../ui/tools/jobs/widget";
 import { type JobWidgetView } from "../tools/details/job-widget";
+import { tapeHighlight, traceCommands } from "../tools/shell-commands";
 import { jobDisplayLabel } from "../async/job-label";
 import { type AgentProgress, isWaitingOnOwnWork } from "../task/task-details";
 import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -245,7 +247,13 @@ interface TapeLog {
 	readonly spans: TapeSpan[];
 	/** The call it runs now, open. */
 	call:
-		| { readonly tool: string; readonly t0: number; readonly label: string; readonly target?: TspFleetTarget }
+		| {
+				readonly tool: string;
+				readonly t0: number;
+				readonly label: string;
+				readonly target?: TspFleetTarget;
+				readonly commands?: readonly TspTapeCommand[];
+		  }
 		| undefined;
 	/** When the newest recorded call ended (a call seen only once it ended began no earlier). */
 	lastEnd: number;
@@ -635,9 +643,27 @@ function callTarget(args: string | undefined, argsKey: string | undefined): TspF
 	return undefined;
 }
 
+/** Select at the parent's end even if the last observed trace was still open. */
+function closedHighlight(
+	commands: readonly TspTapeCommand[] | undefined,
+	t1: number,
+	state: TspTapeState,
+): TspTapeCommand | undefined {
+	const command = tapeHighlight(commands, t1);
+	return command && command.t1 === undefined ? { ...command, t1, state } : command;
+}
+
 /** An open call closed at `t1`. */
 function callSpan(call: NonNullable<TapeLog["call"]>, t1: number, state: TspTapeState): TapeSpan {
-	return { t0: call.t0, t1, state, label: call.label, target: call.target, tool: call.tool };
+	return {
+		t0: call.t0,
+		t1,
+		state,
+		label: call.label,
+		target: call.target,
+		tool: call.tool,
+		command: closedHighlight(call.commands, t1, state),
+	};
 }
 
 /** Close a span into `log`, keeping the newest {@link TAPE_SPAN_LIMIT}. */
@@ -682,6 +708,7 @@ function recordAgent(
 				label: open?.label ?? callLabel(call.tool, call.args, call.argsKey),
 				target: open?.target ?? callTarget(call.args, call.argsKey),
 				tool: call.tool,
+				command: closedHighlight(call.commands ?? open?.commands, call.endMs, call.isError ? "err" : "ok"),
 			});
 			log.lastEnd = call.endMs;
 		}
@@ -699,7 +726,11 @@ function recordAgent(
 				t0: startMs,
 				label: callLabel(current, progress.currentToolArgs, progress.currentToolArgsKey),
 				...(target ? { target } : {}),
+				commands: progress.currentToolCommands,
 			};
+		} else if (current && log.call && log.call.commands !== progress.currentToolCommands) {
+			// The programs a running shell call has started so far.
+			log.call = { ...log.call, commands: progress.currentToolCommands };
 		}
 	}
 	if (isActive(status)) {
@@ -726,6 +757,7 @@ function recordAgent(
 		label,
 		target: undefined,
 		tool: undefined,
+		command: undefined,
 	});
 	log.lastEnd = end;
 }
@@ -1245,6 +1277,7 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 				label: log.call.label,
 				target: log.call.target,
 				tool: log.call.tool,
+				command: tapeHighlight(log.call.commands, now),
 			});
 		spans.sort((a, b) => a.t0 - b.t0);
 		if (spans[0]) start = Math.min(start, spans[0].t0);
@@ -1262,6 +1295,9 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 			const job = input.jobs.find(candidate => candidate.id === item.ref);
 			const state: TspTapeState = item.status === "failed" ? "err" : isActive(item.status) ? "run" : "ok";
 			const end = item.duration !== undefined ? item.start + item.duration : undefined;
+			// A bash job's run starts with the job: its trace's clock runs from there.
+			const trace = job?.process?.trace?.();
+			const commands = trace && traceCommands(trace, item.start);
 			lanes.push({
 				ref: item.ref,
 				name: item.name,
@@ -1279,6 +1315,8 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 								: item.command || item.name,
 						target: undefined,
 						tool: undefined,
+						command:
+							state === "run" ? tapeHighlight(commands, now) : closedHighlight(commands, end ?? now, state),
 					},
 				],
 			});
@@ -1443,6 +1481,15 @@ export function runsInlineAgent(sessions: readonly ObservableSession[], callId: 
 // The tray feed
 // =============================================================================
 
+/** Where the tray takes an item it is asked to open. */
+type TrayTarget = "focus" | "thread" | "peek" | "sheet";
+
+/** The jobs the host's jobs sheet lists, read on first use: most routes never need them. */
+function lazySheetJobs(host: TrayHost): () => ReadonlySet<string> {
+	let jobs: ReadonlySet<string> | undefined;
+	return () => (jobs ??= host.sheetJobs());
+}
+
 /** What the tray needs from the session it shows. */
 export interface TrayHost {
 	/** What the tray is built from now. */
@@ -1455,6 +1502,8 @@ export interface TrayHost {
 	showAgentHub(): void;
 	/** The jobs sheet, on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
+	/** The jobs {@link showJobsSheet} can open on: every job a sheet it would show lists. */
+	sheetJobs(): ReadonlySet<string>;
 	/** Address the composer's draft to agent `id` and focus it (Steer). */
 	steer(id: string): void;
 	/** Stop agent `id`'s current turn; it stays, to be messaged or retried. */
@@ -1466,11 +1515,10 @@ export interface TrayHost {
 	/** Run failed job `id`'s command again. */
 	retryJob(id: string): void;
 	cancelJob(id: string): void;
-	/**
-	 * Unfold item `ref` (an agent id or a job id) inline in the conversation as its thread; false when
-	 * this transcript holds nothing to unfold it at.
-	 */
-	openThread(ref: string): boolean;
+	/** Unfold item `ref` (an agent id or a job id) inline in the conversation as its thread. */
+	openThread(ref: string): void;
+	/** Whether this transcript holds something to unfold item `ref` at ({@link openThread}). */
+	canOpenThread(ref: string): boolean;
 	/** Mount (or take down) the Tape's sheet, which draws {@link TrayModel.tape}. */
 	showTape(open: boolean): void;
 }
@@ -1600,29 +1648,33 @@ export class TrayFeed {
 					this.#host.killAgent(ref);
 				}
 				return;
-			case "fleet.open": {
-				// A mention opens its agent's chat, as the card's Open does, so the MAIN bar and the viewed
-				// card say where the user is and lead back; an item with no chat unfolds as `tray.thread`.
-				const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;
-				if (!openable) return this.act("tray.thread", ref);
-				this.#model.peek.set(undefined);
-				this.#host.focusAgent(ref);
-				return;
-			}
-			case "tray.thread":
+			case "fleet.open":
+			case "tray.thread": {
 				if (!ref || ref === "done") return;
+				const sheetJobs = lazySheetJobs(this.#host);
+				const canOpenThread = (thread: string) => this.#host.canOpenThread(thread);
+				const target =
+					act === "fleet.open"
+						? this.#mentionTarget(ref, item, sheetJobs, canOpenThread)
+						: this.#threadTarget(ref, item, sheetJobs, canOpenThread);
 				this.#model.peek.set(undefined);
-				if (this.#host.openThread(ref)) return;
-				// Nothing to unfold it at here: its closer look, else its transcript or the jobs sheet.
-				if (item?.look) {
-					this.#model.peek.set(item.ref);
-					this.refresh();
-				} else if (item?.item === "agent" ? item.openable : this.#doneEntry(ref)?.openable) {
-					this.#host.focusAgent(ref);
-				} else if (item?.item !== "agent") {
-					this.#host.showJobsSheet(ref);
+				switch (target) {
+					case "focus":
+						this.#host.focusAgent(ref);
+						return;
+					case "thread":
+						this.#host.openThread(ref);
+						return;
+					case "peek":
+						this.#model.peek.set(ref);
+						this.refresh();
+						return;
+					case "sheet":
+						this.#host.showJobsSheet(ref);
+						return;
 				}
 				return;
+			}
 			case "fleet.tape":
 				this.#setTape(ref !== "off");
 				return;
@@ -1688,6 +1740,54 @@ export class TrayFeed {
 
 	#doneEntry(id: string): TrayDoneEntry | undefined {
 		for (const item of this.items) if (item.item === "done") return item.entries.find(entry => entry.id === id);
+		return undefined;
+	}
+
+	/**
+	 * The mentions among `refs` whose click (`fleet.open`) opens something, decided as {@link act}
+	 * routes the click: only these are drawn as chips, so a chip never leads nowhere.
+	 * `canOpenThread` is {@link TrayHost.canOpenThread}, from the fleet threads asking (which the host's
+	 * own answer comes from, and which may still be under construction).
+	 */
+	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): Set<string> {
+		const sheetJobs = lazySheetJobs(this.#host);
+		const out = new Set<string>();
+		for (const ref of refs) {
+			if (!ref || ref === "done") continue;
+			const item = this.items.find(candidate => candidate.ref === ref);
+			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread)) out.add(ref);
+		}
+		return out;
+	}
+
+	/**
+	 * Where a mention of `ref` goes: its agent's chat, as the card's Open does, so the MAIN bar and the
+	 * viewed card say where the user is and lead back; an item with no chat goes as `tray.thread`.
+	 */
+	#mentionTarget(
+		ref: string,
+		item: TrayItem | undefined,
+		sheetJobs: () => ReadonlySet<string>,
+		canOpenThread: (ref: string) => boolean,
+	): TrayTarget | undefined {
+		const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;
+		return openable ? "focus" : this.#threadTarget(ref, item, sheetJobs, canOpenThread);
+	}
+
+	/**
+	 * Where `tray.thread` takes `ref`: unfolded in the transcript, else its closer look, else its
+	 * agent's chat, else the jobs sheet when it lists the job; nowhere otherwise.
+	 */
+	#threadTarget(
+		ref: string,
+		item: TrayItem | undefined,
+		sheetJobs: () => ReadonlySet<string>,
+		canOpenThread: (ref: string) => boolean,
+	): TrayTarget | undefined {
+		if (canOpenThread(ref)) return "thread";
+		if (item?.look) return "peek";
+		if (item?.item === "agent" ? item.openable : this.#doneEntry(ref)?.openable) return "focus";
+		if (sheetJobs().has(ref)) return "sheet";
 		return undefined;
 	}
 

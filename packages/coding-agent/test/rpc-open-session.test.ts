@@ -58,7 +58,7 @@ describe("openRpcSession", () => {
 
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
-		dir = TempDir.createSync("@omp-rpc-open-session-");
+		dir = TempDir.createSync("omp-rpc-open-session-");
 		setAgentDir(dir.join("agent"));
 		cwd = dir.join("project");
 		threadDir = dir.join("threads", "thread-a");

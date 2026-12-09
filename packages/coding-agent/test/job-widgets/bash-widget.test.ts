@@ -103,7 +103,7 @@ describe("bash job widgets", () => {
 	// A command that redirects everything prints nothing of its own: without the file as a stream, a job
 	// inspector shows "no output" for as long as it runs, and its widget has no line to read.
 	it("offers the file a command redirects its output into as a stream, beside the running command's trace", async () => {
-		const temp = TempDir.createSync("@omp-redirect-");
+		const temp = TempDir.createSync("omp-redirect-");
 		try {
 			const dir = await fs.realpath(temp.path());
 			const job = await start(`cd '${dir}' && { printf 'round 1/3\\nround 2/3\\n'; sleep 30; } > bench.log 2>&1`);

@@ -1387,12 +1387,16 @@ async function fillFocusedTarget(
 			}
 			throwIfAborted(signal);
 			try {
-				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
-				let end = value.length;
-				while (end > 0 && /\p{Cc}/u.test(value.charAt(end - 1))) end--;
+				// A leading plus is valid numeric text but Chromium may leave a number input in badInput
+				// state when it is inserted. Remove it and surrounding whitespace before native insertion.
+				const inserted =
+					prepared.kind === "number" && isNumberText(value) ? value.trim().replace(/^\+/, "") : value;
+				await untilAborted(signal, () => page.keyboard.sendCharacter(inserted));
+				let end = inserted.length;
+				while (end > 0 && /\p{Cc}/u.test(inserted.charAt(end - 1))) end--;
 				// A trailing low surrogate ends the code point its high surrogate starts.
-				const start = end > 1 && (value.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
-				const key = value.slice(start, end);
+				const start = end > 1 && (inserted.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
+				const key = inserted.slice(start, end);
 				if (key) {
 					// The insert is done; a page that navigated or dropped the field in answer has no field to tell.
 					await untilAborted(signal, () =>

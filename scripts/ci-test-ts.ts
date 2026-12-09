@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { collectTestsUnder } from "./test-discovery";
 
 type Mode =
 	| "all"
@@ -102,9 +103,6 @@ const fastWorkspacePackages = [
 	"packages/snapcompact",
 	"packages/agent",
 	"packages/mnemopi",
-	"packages/browser-relay",
-	"packages/metaharness",
-	"packages/stats",
 ];
 
 // These suites cover the native package, TUI/browser-ish behavior, local servers,
@@ -115,14 +113,18 @@ const nativeAndIntegrationPackages = [
 	"packages/tui",
 	"packages/collab-web",
 	"packages/typescript-edit-benchmark",
+	"packages/browser-relay",
 ];
+
+// Keep existing CI exclusions until the maintainers explicitly enroll these suites.
+const excludedWorkspacePackages = {
+	"packages/metaharness": "Owner opt-in required (3f9e905b20c)",
+	"packages/stats": "CI enrollment pending maintainer decision",
+};
 
 /** Suites under `scripts/`, including this runner's own; no package bucket owns them. */
 async function scriptsTestCommands(): Promise<TestCommand[]> {
-	const files = (await fs.readdir(path.join(repoRoot, "scripts")))
-		.filter(name => name.endsWith(".test.ts"))
-		.sort()
-		.map(name => `scripts/${name}`);
+	const files = await collectTestsUnder(path.join(repoRoot, "scripts"), repoRoot);
 	if (files.length === 0) return [];
 	return [
 		{
@@ -146,37 +148,37 @@ const projectToolTestCommand: TestCommand = {
 const localOnlyWorkspacePackages = ["python/robomp/web"];
 
 const codingAgentNativePathPatterns = [
-	/(^|\/)[^/]*(bash|native|browser|cmux|mnemopi|hindsight|memory)[^/]*\.test\.ts$/i,
-	/^test\/[^/]*(ask|gh|irc|task|eval|search|read|write|edit|ast|resolve|sqlite|web-search|fetch|image|ssh|tool)[^/]*\.test\.ts$/,
-	/^test\/core\/python-[^/]*\.test\.ts$/,
-	/^test\/core\/[^/]*executor[^/]*\.test\.ts$/,
-	/^test\/tools\/[^/]*(ask|gh|irc|task|eval|search|read|edit|ast|resolve|sqlite|web-search|fetch|image|ssh)[^/]*\.test\.ts$/,
+	/(^|\/)[^/]*(bash|native|browser|cmux|mnemopi|hindsight|memory)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/i,
+	/^test\/[^/]*(ask|gh|irc|task|eval|search|read|write|edit|ast|resolve|sqlite|web-search|fetch|image|ssh|tool)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/core\/python-[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/core\/[^/]*executor[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/tools\/[^/]*(ask|gh|irc|task|eval|search|read|edit|ast|resolve|sqlite|web-search|fetch|image|ssh)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 	/^test\/tools\/web-scrapers\//,
 	/^test\/web\//,
 	/^test\/ssh\//,
-	/^test\/tools\.test\.ts$/,
+	/^test\/tools[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 ];
 
 const codingAgentSingletonPathPatterns = [
-	/^test\/(settings|config|fast-mode-scope|autocomplete-max-visible)[^/]*\.test\.ts$/,
-	/^test\/[^/]*(singleton|global-state|fake-timer)[^/]*\.test\.ts$/,
+	/^test\/(settings|config|fast-mode-scope|autocomplete-max-visible)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/[^/]*(singleton|global-state|fake-timer)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 ];
 
 const codingAgentUiPathPatterns = [
 	/^test\/modes\//,
-	/^test\/(interactive-mode|main-interactive|input-controller|streaming|status-line|keybindings|editor|hook|theme|setup-wizard|job-renderer|tool-args-reveal|tool-execution)[^/]*\.test\.ts$/,
+	/^test\/(interactive-mode|main-interactive|input-controller|streaming|status-line|keybindings|editor|hook|theme|setup-wizard|job-renderer|tool-args-reveal|tool-execution)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 ];
 
 const codingAgentRuntimePathPatterns = [
-	/^test\/agent-session[^/]*\.test\.ts$/,
-	/^test\/(acp|mcp|rpc|sdk)[^/]*\.test\.ts$/,
+	/^test\/agent-session[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/(acp|mcp|rpc|sdk)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 	/^test\/(session|session-manager|task|collab|internal-urls)\//,
-	/^test\/session[^/]*\.test\.ts$/,
-	/^test\/session-manager[^/]*\.test\.ts$/,
-	/^test\/(extensions?|plugin|autolearn|skills|marketplace|oauth)[^/]*\.test\.ts$/,
-	/^test\/[^/]*oauth[^/]*\.test\.ts$/,
+	/^test\/session[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/session-manager[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/(extensions?|plugin|autolearn|skills|marketplace|oauth)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
+	/^test\/[^/]*oauth[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 	/^test\/(extensibility|discovery|tool-discovery|goals|marketplace)\//,
-	/^test\/(model|model-|model-registry|model-resolver|compaction)[^/]*\.test\.ts$/,
+	/^test\/(model|model-|model-registry|model-resolver|compaction)[^/]*[._](?:test|spec)\.(?:[jt]sx?|[cm][jt]s)$/,
 ];
 
 const codingAgentNativeContentMarkers = [
@@ -282,23 +284,6 @@ function rustTestCommand(): TestCommand {
 	};
 }
 
-async function collectTestsUnder(root: string, baseDir: string): Promise<string[]> {
-	const entries = await fs.readdir(root, { withFileTypes: true });
-	const files: string[] = [];
-	for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-		const filePath = path.join(root, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...(await collectTestsUnder(filePath, baseDir)));
-			continue;
-		}
-		if (!entry.isFile() || !entry.name.endsWith(".test.ts")) {
-			continue;
-		}
-		files.push(path.relative(baseDir, filePath).split(path.sep).join("/"));
-	}
-	return files;
-}
-
 function hasAnyMarker(content: string, markers: string[]): boolean {
 	return markers.some(marker => content.includes(marker));
 }
@@ -341,15 +326,8 @@ function classifyCodingAgentTest(testFile: string, content: string): CodingAgent
 async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> {
 	codingAgentTestPartitionPromise ??= (async () => {
 		const codingAgentDir = path.join(repoRoot, "packages/coding-agent");
-		// `test/` holds most suites, but a suite may live next to the module it covers: collect both roots so
-		// moving a file into `src/` cannot silently stop it running.
-		const testFiles = (
-			await Promise.all(
-				["test", "src"].map(root => collectTestsUnder(path.join(codingAgentDir, root), codingAgentDir)),
-			)
-		)
-			.flat()
-			.sort();
+		// Include colocated suites as well as the main test directory.
+		const testFiles = (await collectTestsUnder(codingAgentDir, codingAgentDir)).sort();
 		const partition: CodingAgentTestPartition = {
 			singleton: [],
 			ui: [],
@@ -1380,6 +1358,7 @@ const poolWidth = pooled
 	: 1;
 const testCommands = applyChunkBudget(requestedCommands, poolWidth);
 if (isDryRun) {
+	for (const [pkg, reason] of Object.entries(excludedWorkspacePackages)) console.log(`Excluded: ${pkg} — ${reason}`);
 	for (const testCommand of testCommands) printCommandHeader(testCommand);
 } else {
 	// Per-command junit reports (see spawnArgv) live only for this run; what they
