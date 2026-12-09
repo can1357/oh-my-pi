@@ -526,6 +526,8 @@ const refused = {
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
 return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
+		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
 			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
 			banner: {
@@ -540,18 +542,18 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			offscreenPressScrolled: false,
 			farDrag: "sent",
 			farDragMisses: [],
-			fill: 'tab.fill("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			type: 'tab.type("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleFill: 'handle.fill() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleType: 'handle.type() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handlePress: 'handle.press() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed> saying "OK"',
-			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed> saying "OK"',
-			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal> saying "Stay signed in"',
+			fill: `tab.fill("#name") blocked: covered by ${modal}`,
+			type: `tab.type("#name") blocked: covered by ${modal}`,
+			press: `tab.press("Enter", { selector: "#name" }) blocked: covered by ${modal}`,
+			handleFill: `handle.fill() blocked: covered by ${modal}`,
+			handleType: `handle.type() blocked: covered by ${modal}`,
+			handlePress: `handle.press() blocked: covered by ${modal}`,
+			frameFill: `frame.fill("#deep") blocked: covered by ${framed}`,
+			framePress: `frame.press("Enter", { selector: "#deep" }) blocked: covered by ${framed}`,
+			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+			tern: { fill: modal, type: modal, press: modal },
 		});
 	});
 

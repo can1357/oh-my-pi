@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import { pathToFileURL } from "node:url";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import {
@@ -11,7 +12,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
 import { parseTernSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/selectors";
 import { TernError, TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
@@ -120,14 +123,14 @@ async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): 
 	});
 }
 
-function beginRun(tab: TernTab, timeoutMs = 5_000) {
+function beginRun(tab: TernTab, timeoutMs = 5_000, cwd = os.tmpdir()) {
 	const output = new RunOutput();
 	const screenshots: ScreenshotResult[] = [];
 	tab.setRunContext({
 		timeoutMs,
 		deadline: Date.now() + timeoutMs,
 		signal: new AbortController().signal,
-		session: { cwd: os.tmpdir() },
+		session: { cwd },
 		output,
 		screenshots,
 	});
@@ -674,6 +677,76 @@ describe("TernTab on an unresponsive page", () => {
 });
 
 describe("TernTab screenshots", () => {
+	const pngBytes = encodeRawPng(new Uint8Array(3), 1, 1, 3);
+	const png = pngBytes.toBase64();
+	let jpeg: Promise<string> | undefined;
+	const jpegBase64 = () => (jpeg ??= new Bun.Image(pngBytes).jpeg({ quality: 80 }).toBase64());
+
+	async function screenshotTab(cwd?: string): Promise<TernTab> {
+		daemon = await startFakeDaemon(async op => {
+			if (op.op !== "capture") return empty;
+			return { ok: { data: op.format === "jpeg" ? await jpegBase64() : png } };
+		});
+		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
+		beginRun(tab, 5_000, cwd);
+		return tab;
+	}
+
+	it.each(["binary", "base64"] as const)(
+		"writes a page.screenshot() capture and returns the same bytes as %s",
+		async encoding => {
+			using temp = TempDir.createSync("omp-tern-page-shot-");
+			const tab = await screenshotTab(temp.path());
+			const dest = temp.join("view.png");
+			const result = await tab.page.screenshot({ encoding, path: encoding === "binary" ? "view.png" : dest });
+			const saved = Buffer.from(await Bun.file(dest).arrayBuffer());
+			expect(saved.toString("base64")).toBe(png);
+			expect(result).toEqual(encoding === "binary" ? saved : saved.toString("base64"));
+		},
+	);
+
+	it("saves JPEG for a .jpg destination unless an explicit type is set", async () => {
+		using temp = TempDir.createSync("omp-tern-page-shot-");
+		const tab = await screenshotTab(temp.path());
+		const fileUrl = pathToFileURL(temp.join("view.jpg")).href.replace(/\.jpg$/, "%2Ejpg");
+		const jpegBytes = Buffer.from(await jpegBase64(), "base64");
+		for (const [opts, filename, bytes] of [
+			[{ path: "implicit.jpg" }, "implicit.jpg", jpegBytes],
+			[{ path: "explicit.jpg", type: "png" }, "explicit.jpg", pngBytes],
+			[{ path: fileUrl }, "view.jpg", jpegBytes],
+		] as const) {
+			await tab.page.screenshot(opts);
+			expect<Buffer>(Buffer.from(await Bun.file(temp.join(filename)).arrayBuffer())).toEqual(bytes);
+		}
+	});
+
+	it("rejects page.screenshot() to a missing directory without creating it", async () => {
+		using temp = TempDir.createSync("omp-tern-page-shot-");
+		const tab = await screenshotTab(temp.path());
+		await expect(tab.page.screenshot({ path: "missing/view.png" })).rejects.toThrow(/ENOENT/);
+		await expect(fs.stat(temp.join("missing"))).rejects.toThrow(/ENOENT/);
+	});
+
+	it.each([
+		["clip", { clip: { x: 0, y: 0, width: 1, height: 1 } }],
+		["selector", { selector: "body" }],
+		["type", { type: "webp" }],
+		["quality", { quality: 80 }],
+	] as const)("refuses unsupported page.screenshot() option %s", async (option, opts) => {
+		const tab = await screenshotTab();
+		const result = tab.page.screenshot({ encoding: "binary", ...opts });
+		await expect(result).rejects.toBeInstanceOf(ToolError);
+		await expect(result).rejects.toThrow(new RegExp(`\\b${option}\\b`));
+	});
+
+	it("treats an unsupported option set to undefined as omitted, as Puppeteer does", async () => {
+		const tab = await screenshotTab();
+		const opts = { encoding: "base64", clip: undefined, omitBackground: undefined } as const;
+		const result = await tab.page.screenshot(opts);
+		expect(result).toBe(png);
+	});
+
 	it("sizes the screenshot by the scale the capture was taken at, not one set while it ran", async () => {
 		const captureAsked = Promise.withResolvers<number>();
 		daemon = await startFakeDaemon((op, id) => {

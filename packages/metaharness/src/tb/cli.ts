@@ -2,9 +2,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { connect } from "@stencil-hq/vibemon";
 import { prepareAgentBinaries } from "./agent";
 import { loadTasks, resolveDataset } from "./dataset";
+import { gatewayProviderIds, startProviderForwarder } from "./forwarder";
 import { TbStore, type TbSummaryRow } from "./store";
 import { runTrial } from "./trial";
 import type { AgentConfig, GatewayConfig, OpenRouterVariant, TbTask, TrialResult, TrialRow, VmonConfig } from "./types";
@@ -84,8 +84,8 @@ Options:
       --gateway-token <token>   Gateway token (default no-auth)
       --openrouter-variant <v>  Vendor routing: floor (default), nitro, default, online, exacto
       --rebuild-agent           Rebuild cached omp binaries
-      --vmon-url <url>          vmond gateway URL (default http://xeon.internal:17970)
-      --vmon-token <token>      vmond bearer token (default empty)
+      --vmon-url <url>          Vibemon cluster driver (default http://100.119.153.75:3000)
+      --vmon-token <key>        Team API key, e2b_… (default $E2B_API_KEY)
       --list                    Print resolved task names and exit
   -h, --help                    Show this help
 `;
@@ -107,8 +107,8 @@ export function parseArgs(argv: string[]): Config {
 		gatewayToken: "no-auth",
 		openrouterVariant: "floor",
 		rebuildAgent: false,
-		vmonUrl: "http://xeon.internal:17970",
-		vmonToken: "",
+		vmonUrl: "http://100.119.153.75:3000",
+		vmonToken: process.env.E2B_API_KEY ?? "",
 		list: false,
 		help: false,
 	};
@@ -303,30 +303,25 @@ function printSummary(epoch: number, rows: TbSummaryRow[], overall: TbSummaryRow
 	}
 }
 
-async function probeGateway(gatewayUrl: string): Promise<void> {
-	try {
-		const url = new URL(gatewayUrl);
-		url.pathname = "/healthz";
-		url.search = "";
-		url.hash = "";
-		const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-		if (!response.ok) console.warn(`warning: gateway health probe returned HTTP ${response.status}`);
-	} catch (error) {
-		console.warn(`warning: gateway health probe failed: ${error instanceof Error ? error.message : String(error)}`);
-	}
-}
-
 async function preflightVmon(url: string, token: string): Promise<void> {
-	const client = connect(url, { token: token || undefined });
+	const base = url.replace(/\/+$/, "");
+	let health: Response;
 	try {
-		await client.health();
+		health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) });
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`Cannot reach the vmon driver at ${base}/health: ${detail}. Check --vmon-url.`);
+	}
+	if (!health.ok) throw new Error(`vmon driver at ${base}/health answered HTTP ${health.status}`);
+	if (!token) throw new Error("No vmon team API key: pass --vmon-token e2b_… or set E2B_API_KEY");
+	const auth = await fetch(`${base}/v2/sandboxes?limit=1`, {
+		headers: { "X-API-Key": token },
+		signal: AbortSignal.timeout(10_000),
+	});
+	if (!auth.ok) {
 		throw new Error(
-			`Cannot reach vmond at ${url}: ${detail}. Ensure vmon serve is running and the URL/token are correct.`,
+			`vmon driver at ${base} rejected the team API key (HTTP ${auth.status}): ${(await auth.text()).slice(0, 300)}`,
 		);
-	} finally {
-		await client.close();
 	}
 }
 
@@ -371,13 +366,8 @@ export async function main(argv: string[]): Promise<void> {
 	if (tasks.length === 0) throw new Error("no tasks matched the requested filters");
 
 	const providers = [...new Set(config.models.map(model => model.slice(0, model.indexOf("/"))))];
-	const gateway: GatewayConfig = {
-		url: config.gatewayUrl,
-		token: config.gatewayToken,
-		providers,
-		openrouterVariant: config.openrouterVariant,
-	};
-	await probeGateway(config.gatewayUrl);
+	const served = await gatewayProviderIds(config.gatewayUrl, config.gatewayToken);
+	const forwarded = providers.filter(provider => !served.has(provider));
 	console.log(`vmon: checking ${config.vmonUrl}`);
 	await preflightVmon(config.vmonUrl, config.vmonToken);
 	const vmon: VmonConfig = {
@@ -390,6 +380,15 @@ export async function main(argv: string[]): Promise<void> {
 		cacheDir: path.join(config.jobsDir, "_agent"),
 		rebuild: config.rebuildAgent,
 	});
+	const forwarder = forwarded.length > 0 ? await startProviderForwarder(forwarded) : null;
+	if (forwarder) console.log(`forwarding host models.yml providers: ${forwarded.join(", ")}`);
+	const gateway: GatewayConfig = {
+		url: config.gatewayUrl,
+		token: config.gatewayToken,
+		providers: providers.filter(provider => served.has(provider)),
+		forwarder: forwarder?.config ?? null,
+		openrouterVariant: config.openrouterVariant,
+	};
 	const store = new TbStore(path.join(config.jobsDir, "tb.sqlite"));
 	let stopping = false;
 	let signals = 0;
@@ -475,6 +474,7 @@ export async function main(argv: string[]): Promise<void> {
 	} finally {
 		process.off("SIGINT", onSignal);
 		store.close();
+		forwarder?.stop();
 	}
 }
 

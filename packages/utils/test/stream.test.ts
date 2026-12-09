@@ -152,6 +152,14 @@ describe("parseJsonlLenient", () => {
 		expect(parseJsonlLenient(input)).toEqual(expected);
 	});
 
+	it("retains a large batch of records following a malformed line", () => {
+		const count = 200_000;
+		const records = parseJsonlLenient<number>(`1\n{bad}\n${"2\n".repeat(count)}3\n`);
+		expect(records.length).toBe(count + 2);
+		expect(records[0]).toBe(1);
+		expect(records.at(-1)).toBe(3);
+	});
+
 	it("notifies onMalformedRecord once per malformed line and ignores ASCII or Unicode whitespace-only lines", () => {
 		let malformed = 0;
 		const onMalformedRecord = () => {
@@ -183,6 +191,14 @@ describe("readSseJson", () => {
 		expect(await collect(readSseJson(stream, undefined, event => observed.push(event)))).toEqual([{ a: 1 }]);
 		expect(observed.map(event => event.event)).toEqual(["message", "done"]);
 		expect(observed[0].raw).toEqual(["event: message", 'data: {"a":1}']);
+	});
+
+	it("reports keep-alive comments to the observer as comment frames, never as events", async () => {
+		const observed: ServerSentEvent[] = [];
+		const stream = streamOf([": keep-alive\n\n", 'data: {"a":1}\n\n', ":\n\n"]);
+		expect(await collect(readSseJson(stream, undefined, event => observed.push(event)))).toEqual([{ a: 1 }]);
+		expect(observed.map(event => event.comment)).toEqual(["keep-alive", undefined, ""]);
+		expect(observed[0]).toMatchObject({ event: null, data: "", raw: [": keep-alive"] });
 	});
 
 	it("flushes a trailing event without the closing blank line", async () => {

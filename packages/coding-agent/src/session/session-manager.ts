@@ -39,7 +39,7 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
-import type { CompactionMethod } from "./compaction-methods";
+import type { CompactionMethod } from "./compaction";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -3911,6 +3911,11 @@ export class SessionManager {
 
 	getSessionDir(): string {
 		return this.#sessionDir;
+	}
+
+	/** Backend used to read and write this session's transcript and its child transcripts. */
+	getStorage(): SessionStorage {
+		return this.#storage;
 	}
 
 	/** Designated session storage roots, excluding the incidental parent of an opened file. */

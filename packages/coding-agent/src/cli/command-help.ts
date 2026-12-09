@@ -203,7 +203,7 @@ export const skillHelp = {
 } satisfies CommandMetadata;
 export const spotHelp = {
 	description:
-		"Rank each line of a file (or of text piped on stdin) by Stencil Spotlight's attention and print it heat-tinted",
+		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
 } satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;

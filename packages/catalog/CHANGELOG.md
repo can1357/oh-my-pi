@@ -18,6 +18,7 @@
 
 - `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
 - The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
+- Devin's Gemini 4 Carbon and Hydrogen draw snapcompact frames at Gemini's 2048px again, like every other Gemini 4 model
 
 ### Fixed
 

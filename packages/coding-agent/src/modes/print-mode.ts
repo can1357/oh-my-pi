@@ -133,27 +133,43 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
  * process.stdout.write is fire-and-forget: a large final record (e.g. a
  * multi-MB agent_end) can be dropped when the process exits before the pipe
  * drains, truncating the record mid-line while the process still exits 0.
- * Each line waits on the previous write's completion callback so records stay
- * ordered and honor backpressure; shutdown blocks on {@link drained}. Same
- * truncation class as issue #5309 (issue #7635).
+ * Only one write is in flight. Coalesce records already waiting behind it,
+ * never delaying an isolated record to fill a batch. Shutdown blocks on
+ * {@link drained}. Same truncation class as issue #5309 (issue #7635).
  */
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
+	#queued?: { text: string };
+	#failure?: { error: unknown };
 
 	writeLine(text: string): void {
-		this.#tail = this.#tail.then(() => {
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			process.stdout.write(text, err => {
-				if (err) reject(err);
-				else resolve();
-			});
-			return promise;
+		if (this.#failure) return;
+		// Cap combined chunks in UTF-16 code units without scanning UTF-8 bytes.
+		// Large records pass through intact, without copying them into another string.
+		if (this.#queued && this.#queued.text.length + text.length <= 16 * 1024) {
+			this.#queued.text += text;
+			return;
+		}
+		const batch = { text };
+		this.#queued = batch;
+		this.#tail = this.#tail.then(async () => {
+			if (this.#queued === batch) this.#queued = undefined;
+			if (this.#failure) return;
+			try {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				process.stdout.write(batch.text, err => (err ? reject(err) : resolve()));
+				await promise;
+			} catch (error) {
+				// Stop at the first failed write, even if shutdown hasn't joined the tail yet.
+				this.#failure = { error };
+			}
 		});
 	}
 
 	/** Settles once every line written so far has drained; rejects with the first write error. */
-	drained(): Promise<void> {
-		return this.#tail;
+	async drained(): Promise<void> {
+		await this.#tail;
+		if (this.#failure) throw this.#failure.error;
 	}
 }
 
@@ -570,7 +586,7 @@ async function runPrintModeCore(
 			clearTimeout(deadlineTimer);
 		}
 		if (asyncWaitExpired) {
-			writeStderrLine("Error: --max-time reached before the run ended; any running jobs were cancelled.");
+			writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");
 		}
 	}
 
@@ -647,7 +663,6 @@ async function runPrintModeCore(
 	// Block shutdown until every serialized stdout write (including the final
 	// agent_end and late JSON advisor events) has drained; process.exit would
 	// otherwise discard the buffered tail and truncate the last record.
-	await stdout.drained();
 	// Dispose before returning the status instead of hard-exiting ahead of it:
 	// the awaited `dispose()` runs the browser reaper (releaseTabsForOwner), so
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
@@ -656,7 +671,9 @@ async function runPrintModeCore(
 	// durability rather than letting it escape as a raw fatal dump.
 	let durabilityFailure = false;
 	try {
-		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		await stdout
+			.drained()
+			.finally(() => session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS }));
 	} catch (error) {
 		if (!persistenceFailure || error !== persistenceFailure) throw error;
 		durabilityFailure = true;
@@ -665,6 +682,9 @@ async function runPrintModeCore(
 		writeStderrLine(formatPersistenceDurabilityFailure(persistenceFailure.message));
 		await stderrTail;
 	}
+
+	// Event forwarding stays live during disposal (e.g. a settling tool).
+	await stdout.drained();
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.

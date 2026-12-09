@@ -56,6 +56,22 @@ describe("EventController pending replies", () => {
 		expect(remove).toHaveBeenCalledWith(views[0]!.block);
 	});
 
+	it("restores the reply of a request in flight when the view's transcript is rebuilt, and none once it ended", async () => {
+		const { requests, ctx, controller, views, settle } = await fixture();
+		const trace = requests.begin(model);
+		await settle();
+		// A focus rebuild: the providers held message_start, so only the trace can bring the reply back.
+		controller.resetTranscriptAnchors();
+		controller.restorePendingReply(ctx.session);
+		expect(views).toHaveLength(2);
+		expect(views[1]!.request.peek()).toBe(trace);
+
+		requests.release();
+		controller.resetTranscriptAnchors();
+		controller.restorePendingReply(ctx.session);
+		expect(views).toHaveLength(2);
+	});
+
 	it("keeps a pending reply below a prompt whose event arrived after the request went out", async () => {
 		const { requests, controller, views, remove, settle } = await fixture();
 		const trace = requests.begin(model);

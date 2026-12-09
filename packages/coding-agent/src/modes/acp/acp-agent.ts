@@ -2478,7 +2478,7 @@ export class AcpAgent implements Agent {
 						model: lastAssistant.model,
 						httpStatus: lastAssistant.errorStatus,
 					},
-					"Provider request failed",
+					lastAssistant.errorInternal ? "Agent run failed" : "Provider request failed",
 				);
 			}
 			default:

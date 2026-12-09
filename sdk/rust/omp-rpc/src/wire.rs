@@ -3206,6 +3206,20 @@ pub struct SessionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishedShellJob {
+	pub id: String,
+	pub token: i64,
+	pub label: String,
+	#[serde(rename = "observeOnly")]
+	pub observe_only: bool,
+	pub streams: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pid: Option<i64>,
+	#[serde(rename = "deadlineAt", default, skip_serializing_if = "Option::is_none")]
+	pub deadline_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BashResult {
 	pub output: String,
 	pub cancelled: bool,
@@ -3218,6 +3232,9 @@ pub struct BashResult {
 	pub output_lines: i64,
 	#[serde(rename = "outputBytes")]
 	pub output_bytes: i64,
+	/// Jobs the command left running, independent of its own exit code.
+	#[serde(rename = "backgroundJobs", default, skip_serializing_if = "Option::is_none")]
+	pub background_jobs: Option<Vec<PublishedShellJob>>,
 	#[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
@@ -3766,6 +3783,10 @@ pub enum AutoCompactionAction {
 	Handoff,
 	#[serde(rename = "shake")]
 	Shake,
+	#[serde(rename = "spotlight")]
+	Spotlight,
+	#[serde(rename = "smolscan")]
+	Smolscan,
 	#[serde(rename = "snapcompact")]
 	Snapcompact,
 }
@@ -3778,6 +3799,8 @@ impl AutoCompactionAction {
 			Self::Remote => "remote",
 			Self::Handoff => "handoff",
 			Self::Shake => "shake",
+			Self::Spotlight => "spotlight",
+			Self::Smolscan => "smolscan",
 			Self::Snapcompact => "snapcompact",
 		}
 	}

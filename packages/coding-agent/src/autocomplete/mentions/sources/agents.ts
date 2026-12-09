@@ -3,8 +3,10 @@
  * ({@link agentMesh}), never their subagents or this session's own — a peer
  * session is what a teammate can be addressed at.
  *
- * 100% synchronous Tier 0. Unlocked `@` lists peers of this project only;
- * `@chat:` adds every other project's, tagged with their folder name.
+ * 100% synchronous Tier 0. A bare `@` counts live peers of this project only;
+ * a typed `@<query>` searches every project's live peers by title, and `@chat:`
+ * lists every peer of every project. Peers of another project are tagged with
+ * their folder name and rank after this project's at an equal match.
  */
 import * as path from "node:path";
 import type { TspTone } from "@oh-my-pi/pi-wire";
@@ -155,15 +157,15 @@ export class PeerMentions implements MentionPart {
 
 	querySync(q: MentionQuery): MentionSourceResult {
 		const explicit = q.syntaxLock === "chat";
+		const trimmed = q.query.trim();
 		const mesh = this.#host.mesh ? this.#host.mesh() : agentMesh();
-		const peers = mesh?.peers({ allProjects: explicit }) ?? [];
+		const peers = mesh?.peers({ allProjects: explicit || trimmed !== "" }) ?? [];
 		const livePeers = explicit ? peers : peers.filter(peer => isLiveStatus(peer.status));
 
 		if (livePeers.length === 0) {
 			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
 		}
 
-		const trimmed = q.query.trim();
 		const fuzzyQuery = trimmed ? new FuzzyQuery(trimmed) : undefined;
 		const rows: CandidateRow[] = [];
 

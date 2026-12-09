@@ -34,6 +34,7 @@ import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
@@ -890,7 +891,7 @@ const streamGoogleInteractionsOnce = (
 
 			const onSseEvent = options.onSseEvent;
 			const sseObserver: SseEventObserver | undefined = onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model)
+				? event => onSseEvent(rawSseEvent(event), model)
 				: undefined;
 			const folder = new InteractionStepFolder(output, stream, () => {
 				firstTokenTime ??= performance.now();

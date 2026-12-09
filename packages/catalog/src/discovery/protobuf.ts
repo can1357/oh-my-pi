@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isArrayBufferBacked } from "@oh-my-pi/pi-utils/bytes";
 
 /**
  * High-performance, zero-builder protobuf wire codecs for @oh-my-pi/pi-catalog.
@@ -730,10 +731,6 @@ function isWireType(value: number): value is WireType {
 
 function assertWireType(actual: WireType, expected: WireType): void {
 	if (actual !== expected) throw new Error(`Unexpected protobuf wire type ${actual}; expected ${expected}`);
-}
-
-function isArrayBufferBacked(bytes: Uint8Array | undefined): bytes is Uint8Array<ArrayBuffer> {
-	return bytes?.buffer instanceof ArrayBuffer;
 }
 
 class Writer {

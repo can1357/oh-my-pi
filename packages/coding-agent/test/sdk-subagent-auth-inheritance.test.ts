@@ -122,6 +122,7 @@ async function runTasks(session: AgentSession, ...names: string[]): Promise<void
 		context: "Check the targets.",
 		tasks: names.map(name => ({ agent: "task", name, task: `Inspect ${name}.` })),
 	});
+	await session.asyncJobManager?.waitForAll();
 }
 
 describe("task subagent OAuth pin inheritance", () => {
@@ -152,7 +153,6 @@ describe("task subagent OAuth pin inheritance", () => {
 		await auth.credentials.set("anthropic", credentials);
 		const modelRegistry = new ModelRegistry(auth, tempDir.join("models.yml"));
 		const resolvedSettings = Settings.isolated({
-			"async.enabled": false,
 			"compaction.enabled": false,
 			"task.batch": true,
 			"task.isolation.enabled": false,

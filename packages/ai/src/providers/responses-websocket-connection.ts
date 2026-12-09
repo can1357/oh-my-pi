@@ -354,7 +354,9 @@ export class ResponsesWebSocketConnection {
 		let parsed: Record<string, unknown>;
 		let text: string;
 		try {
-			text = typeof data === "string" ? data : Buffer.from(data as ArrayBuffer).toString("utf-8");
+			if (typeof data === "string") text = data;
+			else if (Buffer.isBuffer(data)) text = data.toString("utf8");
+			else text = Buffer.from(data as ArrayBuffer).toString("utf8");
 			if (!text) return;
 			parsed = JSON.parse(text) as Record<string, unknown>;
 			if (parsed.type === "error" && typeof parsed.error === "object" && parsed.error) {

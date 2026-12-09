@@ -295,12 +295,15 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
 			return message;
-		case "toolResult":
+		case "toolResult": {
+			const toolResult = message as ToolResultMessage;
+			if (toolResult.collapsedAt !== undefined) return undefined;
 			return {
-				...message,
-				content: getPrunedToolResultContent(message as ToolResultMessage),
-				attribution: message.attribution ?? "agent",
+				...toolResult,
+				content: getPrunedToolResultContent(toolResult),
+				attribution: toolResult.attribution ?? "agent",
 			};
+		}
 		default:
 			return undefined;
 	}

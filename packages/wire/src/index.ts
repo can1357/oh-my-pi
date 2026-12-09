@@ -240,6 +240,10 @@ export interface SessionState {
 	isAborting?: boolean;
 	/** Texts that, submitted alone, resume the agent instead of prompting; absent from hosts that predate it (`.` and `c`). */
 	continueShortcuts?: string[];
+	/** Whether the host is currently running compaction; absent from hosts that predate it. */
+	isCompacting?: boolean;
+	/** Whether the host currently has an auto-retry in progress (backoff or retried request); absent from hosts that predate it. */
+	isRetrying?: boolean;
 }
 
 export interface AgentSnapshot {
