@@ -3200,6 +3200,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			settings,
 			parentPrefix: options.parentTaskPrefix,
+			sessionStorage: sessionManager.getStorage(),
 			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
 			getSessionFile: () => sessionManager.getSessionFile(),
 		});
