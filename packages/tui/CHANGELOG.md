@@ -9,6 +9,7 @@
 - Added mouse click caret placement, drag selection, double-click word and triple-click line selection, and wheel scrolling for terminal `editor` and `input` fields ([#22333](https://github.com/can1357/oh-my-pi/pull/22333) by [@ltlly](https://github.com/ltlly))
 
 ## [19.8.5] - 2026-12-20
+- Terminal list, picker, menu, and preference widgets now support mouse hover highlighting, click selection, wheel scrolling, scrollbar track jumps, and scrollbar thumb dragging ([#22336](https://github.com/can1357/oh-my-pi/pull/22336) by [@ltlly](https://github.com/ltlly))
 
 ### Changed
 
