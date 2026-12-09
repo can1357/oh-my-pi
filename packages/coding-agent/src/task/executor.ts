@@ -3574,6 +3574,14 @@ async function driveSessionToResult(
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	/**
+	 * Finalize as if the run never yielded when background job results superseded its last yield and it
+	 * submitted no fresh one ({@link SubagentRunMonitor.yieldInvalidatedByAsync}). An IRC wake turn sets it:
+	 * nothing demands a fresh yield there, so the reply it ended on answers those results and the stale
+	 * payload must not replace the accepted artifact. A driven run instead fails on the stale yield and keeps
+	 * it as salvage (see driveSessionToResult).
+	 */
+	discardSupersededYield?: boolean;
+	/**
 	 * The run's outcome. `refused`: the launch was refused the id because another agent or launch holds it, so it
 	 * never held the id and changes nothing keyed by it.
 	 */
@@ -3636,7 +3644,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// the narration of earlier turns.
 	const structured = usesYield(args.outputSchema);
 	let rawOutput = structured ? monitor.rawOutput() : (monitor.lastReportTurnText() ?? "");
-	const yieldItems = recordedYields(progress);
+	const yieldItems = args.discardSupersededYield && monitor.yieldInvalidatedByAsync() ? [] : recordedYields(progress);
 	// Breadcrumb the synchronous yield-payload shaping (O(rawOutput)) so a block
 	// here is attributed to this subagent rather than logged as "unknown".
 	pushLoopPhase(`subagent:${id}`);
@@ -4386,6 +4394,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			try {
 				result = await finalizeRunResult({
 					monitor: turnMonitor,
+					discardSupersededYield: true,
 					done: {
 						exitCode: aborted || error ? 1 : 0,
 						error,
