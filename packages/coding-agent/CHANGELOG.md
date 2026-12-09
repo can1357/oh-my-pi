@@ -47,6 +47,23 @@
 - `omp size-bench` runs all models concurrently by default; use `--par` to limit concurrency.
 - Prewalk lets the planning model inspect the code before asking for a plan, including on `/prewalk restart` and automatic prewalk runs.
 - The subagents dock nests subagents under the agent that spawned them, showing each child by its own name and keeping a dim placeholder row for a parent that has already finished, matching the Agent Hub's by-parent view ([#22181](https://github.com/can1357/oh-my-pi/pull/22181) by [@Serein-Zhang](https://github.com/Serein-Zhang))
+- Ask swipe decks skip a card with `s` (or the skip button); `↑` now opens the card's note
+- `↓` in an ask swipe deck steps back to the previous card keeping its answer, instead of erasing it; answering it again moves on to the next unanswered card
+- `/shake` (`/shake elide`), the `shake` compaction method, and Spotlight compaction now also drop thinking blocks from older turns, saving their text to the shake's `local://` spill; the recent protected tail and thinking the provider replays natively are kept, as with `/shake thinking`
+- Running background jobs (bash, eval) now show as one line each under the working row: what the job is for, its latest output line, and how long it has run; two lines at most, then `+N more`, and a click opens the job in the jobs sheet. In Tern the lines need a Tern that draws them; an older one shows none. In Tern the tray holds agent cards only, and `/jobs` opens the jobs sheet instead of moving focus into the tray.
+- Bash keeps Python output unbuffered only for the Python program a command starts (`python3`, `uv run`, `pytest` and other Python scripts): other programs, and the processes that program starts, no longer inherit `PYTHONUNBUFFERED`; `unset PYTHONUNBUFFERED` turns it off
+- `/compact` completion offers `spotlight` only when you are signed in to Stencil and your account is known to have Spotlight access; while that is unknown, typing `/compact` sends one minimal Spotlight request to find out
+- Spotlight's answer on whether your Stencil account has access is remembered in agent.db and shared by every omp process (sessions, subagents, `omp find`, `omp spot`, compaction): access stands until your login token expires, a refusal for 6 hours, so a refused account is not asked again by each new process
+- Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
+- Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
+- Bash no longer accepts `async`: run a command directly, or use `cmd &` to return immediately. `notify` watches output without backgrounding the command. Ordinary long bash and eval calls now share a 60-second foreground window; the `async.enabled`, `bash.autoBackground.*`, and `eval.autoBackground.*` settings are gone.
+- In an interactive session, unregistered shell children survive turns but stop at session end, even with `nohup`. Non-interactive sessions never reap those processes or expose `o2ctl services`. External programs can outlive the host; work still running inside the embedded shell ends with it. The `bash.reapBackground` setting is gone.
+- Tool args and JSON results (eval, MCP, yield) keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip, more than 50 rows show as index ranges, and containers past the shown depth fold to a one-line preview instead of `…`
+- Selector waits without an explicit `timeout` now fail fast when the selector still matches nothing, and their errors name the covering element and suggest `observe`/`ariaSnapshot` or `scrollIntoView`
+- Browser tool guidance now describes `observe`'s returned object and warns that `extract` can find nothing on search results and listings, that `waitForUrl` should match a short distinctive part, that `waitForText` matches case-insensitively as a substring of rendered text, and that `evaluate` should take a function instead of a code string
+- A `tab.goto` timeout on a page that never finished loading now points to `waitUntil: "domcontentloaded"` instead of only reporting the page address
+- Extension widgets and `onTerminalInput` listeners now reset when `/new`, `/resume`, `ctx.newSession` or `ctx.switchSession` moves to a different conversation; register them again in a `session_switch` handler. Forks and branches keep them ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
+- Spotlight groups repeated lines into one range, keeps changed values visible, and shows the full passage on a narrow retry, even when switching between `read` and `bash`.
 - `/modelpreset` opens on the preset in use and filters as you type ([#22210](https://github.com/can1357/oh-my-pi/issues/22210))
 - `/annotate` on a local file pastes `path:line — note` lines instead of the whole file ([#22158](https://github.com/can1357/oh-my-pi/issues/22158))
 - `/session` counts calls whose provider reported no token counts ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))
@@ -169,11 +186,6 @@
 - Pressing F5 (Alt+R) during an active request now aborts it and triggers an automatic retry.
 - Automatically named background jobs with single-word names now get a numeric suffix, such as `test-1`, so replies can mention them without turning ordinary words into job chips. Names such as `bun-test` are unchanged.
 - `ask` forms now appear in the transcript as the model writes them, including questions, options, and SVG images in Tern and image-capable terminals.
-- Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
-- `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
-- Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
-- Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
-- Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
