@@ -1,0 +1,88 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "macos_aarch64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "macos_x86_64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_library(
+    name = "permissions",
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    compile_data = glob(["policies/*.rego", "schemas/*.json"]),
+    crate_name = "omp_permissions",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    version = "19.4.0",
+    deps = all_crate_deps(normal = True) + [
+        "//crates/shell",
+    ],
+)
+
+rust_test(
+    name = "permissions_test",
+    crate = ":permissions",
+    compile_data = glob(["schemas/*.json"]),
+    data = select({
+        ":linux_x86_64": ["@opa_linux_amd64//file"],
+        ":linux_aarch64": ["@opa_linux_arm64//file"],
+        ":macos_aarch64": ["@opa_darwin_arm64//file"],
+        ":macos_x86_64": ["@opa_darwin_amd64//file"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    env = select({
+        ":linux_x86_64": {
+            "OMP_OPA_BIN": "$(rootpath @opa_linux_amd64//file)",
+            "OMP_REQUIRE_OPA": "1",
+        },
+        ":linux_aarch64": {
+            "OMP_OPA_BIN": "$(rootpath @opa_linux_arm64//file)",
+            "OMP_REQUIRE_OPA": "1",
+        },
+        ":macos_aarch64": {
+            "OMP_OPA_BIN": "$(rootpath @opa_darwin_arm64//file)",
+            "OMP_REQUIRE_OPA": "1",
+        },
+        ":macos_x86_64": {
+            "OMP_OPA_BIN": "$(rootpath @opa_darwin_amd64//file)",
+            "OMP_REQUIRE_OPA": "1",
+        },
+        "//conditions:default": {},
+    }),
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)

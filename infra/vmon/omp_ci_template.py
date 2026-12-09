@@ -64,6 +64,8 @@ ZIG_VERSION = "0.16.0"
 CMAKE_VERSION = "4.4.3"
 NINJA_VERSION = "1.13.2"
 BAZELISK_VERSION = "1.29.0"
+OPA_VERSION = "1.23.0"
+OPA_LINUX_AMD64_SHA256 = "5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a"
 
 # actions/checkout's workspace for this repo. Warming Bazel here makes the
 # output base (keyed by the workspace path) the one CI jobs reuse.
@@ -104,6 +106,9 @@ chmod 0755 /usr/local/bin/ninja
 curl -fsSL -o /usr/local/bin/bazelisk "https://github.com/bazelbuild/bazelisk/releases/download/v{BAZELISK_VERSION}/bazelisk-linux-amd64"
 chmod 0755 /usr/local/bin/bazelisk
 ln -sf /usr/local/bin/bazelisk /usr/local/bin/bazel
+curl -fsSL -o "$tmp/opa" "https://github.com/open-policy-agent/opa/releases/download/v{OPA_VERSION}/opa_linux_amd64_static"
+echo "{OPA_LINUX_AMD64_SHA256}  $tmp/opa" | sha256sum -c -
+install -m 0755 "$tmp/opa" /usr/local/bin/opa
 rm -rf "$tmp"
 install -d -o user -g user -m 0755 {REPO_CACHE}
 """

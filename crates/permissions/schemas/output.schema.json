@@ -1,0 +1,281 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://omp.dev/schemas/permissions/output.schema.json",
+  "title": "OMP Permissions Evaluation Output",
+  "description": "Shape of evaluation outputs produced by `package omp.permissions` (`decision`, `eval_result`, `bash_segment_statuses`) and returned by `omp-permissions` (`crates/permissions/src/types.rs`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "capabilities"],
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/decision",
+      "description": "Winning permission decision for this layer (`data.omp.permissions.decision`)."
+    },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Capability IDs declared for this call via `capabilities contains \"<id>\"`."
+    }
+  },
+  "definitions": {
+    "action": {
+      "type": "string",
+      "enum": ["approve", "nudge", "prompt", "deny"],
+      "description": "Authorization outcome in `tighten_only` lattice order (`approve < nudge < prompt < deny`)."
+    },
+    "tier": {
+      "type": "string",
+      "enum": ["read", "write", "exec"],
+      "description": "Effective risk tier (`read`, `write`, or `exec`)."
+    },
+    "policyScope": {
+      "type": "string",
+      "enum": ["user", "project"],
+      "description": "Trust layer scope (`user` = operator layer, `project` = workspace layer)."
+    },
+    "grantSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "key", "fact"],
+      "description": "Grant recorded when the user selects a prompt option.",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": ["session", "persistent"],
+          "description": "Lifetime of the grant (`session` in-memory or `persistent` in `permissions.redb`)."
+        },
+        "key": {
+          "type": "string",
+          "description": "Unique deduplication key for the grant."
+        },
+        "fact": {
+          "description": "Open JSON payload matched by built-in `grants.rego` or custom policies."
+        },
+        "issuer": {
+          "$ref": "#/definitions/policyScope",
+          "description": "Trust layer that offered the grant (stamped by Rust)."
+        },
+        "workspace_cwd": {
+          "type": "string",
+          "description": "Workspace directory bound to project-issued grants (stamped by Rust)."
+        }
+      }
+    },
+    "promptOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "description": "Policy-supplied choice rendered in the approval dialog. Accepts both singular (`grant`, `always_grant`) and plural (`grants`, `always_grants`) keys from Rego and normalizes them into `grants` and `always_grants`.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable option identifier returned when selected."
+        },
+        "label": {
+          "type": "string",
+          "description": "Label shown when the persistent toggle is off."
+        },
+        "always_label": {
+          "type": "string",
+          "description": "Label shown when the user checks \"Remember across sessions\"; enables the toggle when present."
+        },
+        "grant": {
+          "$ref": "#/definitions/grantSpec",
+          "description": "Shorthand single session/default grant (normalized into `grants`)."
+        },
+        "grants": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/grantSpec" },
+          "description": "Grants recorded when this option is selected without the persistent toggle."
+        },
+        "always_grant": {
+          "$ref": "#/definitions/grantSpec",
+          "description": "Shorthand single persistent grant (normalized into `always_grants`)."
+        },
+        "always_grants": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/grantSpec" },
+          "description": "Grants recorded when this option is selected with \"Remember across sessions\" enabled."
+        }
+      }
+    },
+    "promptSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Prompt configuration attached to a `prompt` or `nudge` decision.",
+      "properties": {
+        "cacheable": {
+          "type": "boolean",
+          "description": "Whether the approval may be remembered across calls. In ACP clients, `true` enables remembered Allow/Reject Always choices while `false` forces per-call confirmation. In the interactive TUI, `ApprovalDialog` renders whatever `options` survive; tightening an operator `cacheable: true` prompt to `false` in a project policy strips `options` down to Approve/Deny only."
+        },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/promptOption" },
+          "description": "Alternate approval choices offered alongside Approve Once and Deny."
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional custom dialog title."
+        },
+        "details": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional detail lines shown in the expanded approval dialog."
+        },
+        "once_label": {
+          "type": "string",
+          "description": "Optional override for the approve-once button label."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional auto-deny countdown timeout in milliseconds."
+        },
+        "tool_wide_reusable": {
+          "type": "boolean",
+          "description": "True when an ACP tool-wide \"always allow\" may reuse this prompt's approval."
+        }
+      }
+    },
+    "judgeOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "description": "Decision applied when an async LLM judge check matches above `threshold`.",
+      "properties": {
+        "action": { "$ref": "#/definitions/action" },
+        "reason": {
+          "type": "string",
+          "description": "Human-readable reason shown if the judge matches."
+        },
+        "directions": {
+          "type": "string",
+          "description": "Actionable alternative instructions shown to the model."
+        },
+        "suggested_tool": {
+          "type": "string",
+          "description": "Recommended tool name appended to denial/nudge feedback."
+        },
+        "nudge_key": {
+          "type": "string",
+          "description": "Session deduplication key for `nudge` outcomes (defaults to a deterministic hash)."
+        },
+        "prompt": { "$ref": "#/definitions/promptSpec" }
+      }
+    },
+    "judgeCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "question", "on_match"],
+      "description": "Async LLM judge check emitted via `judge_checks contains { ... }`.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier for correlating the verdict in `apply_judge_results`."
+        },
+        "question": {
+          "type": "string",
+          "description": "Yes/no question evaluated by the host LLM judge."
+        },
+        "threshold": {
+          "type": "number",
+          "description": "Minimum confidence score to count as a match (defaults to `0.7`)."
+        },
+        "on_match": { "$ref": "#/definitions/judgeOutcome" },
+        "layer": {
+          "$ref": "#/definitions/policyScope",
+          "description": "Trust layer that emitted the check (stamped by Rust)."
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "description": "Permission decision returned by `data.omp.permissions.decision` and `PermissionRuntime::evaluate`.",
+      "properties": {
+        "action": { "$ref": "#/definitions/action" },
+        "source": {
+          "type": "string",
+          "description": "Origin of the winning rule (`operator`, `project`, `builtin`, `tool`, `user`, `mode`, `restriction`, `judge`, or `error`). Always overwritten by `normalize_decision` for custom rules."
+        },
+        "rule_id": {
+          "type": "string",
+          "description": "Identifier of the winning rule (e.g. `builtin.mode_approve`, `user.git_no_force_main`)."
+        },
+        "issuer": {
+          "$ref": "#/definitions/policyScope",
+          "description": "Trust layer that produced the final combined decision (stamped by Rust)."
+        },
+        "tier": {
+          "$ref": "#/definitions/tier",
+          "description": "Effective risk tier (defaults to `input.subject.tier`)."
+        },
+        "priority": {
+          "type": "integer",
+          "description": "Resolved precedence band. Custom rules pass an offset clamped into `[851, 949]` for `deny` (`900 + offset`) or `[651, 799]` for non-deny (`700 + offset`)."
+        },
+        "override": {
+          "type": "boolean",
+          "description": "When true on `prompt`, forces uncacheable per-call confirmation."
+        },
+        "overrides": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Operator-only list of built-in, interceptor, or capability deny/prompt/nudge `rule_id`s (exact or `*`-glob) suppressed when this rule matches (stripped before output; fails closed in the project layer)."
+        },
+        "policy_key": {
+          "type": "string",
+          "description": "Matched `tools.approval` key or `bash.patterns` pattern string."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Human-readable explanation for the decision."
+        },
+        "directions": {
+          "type": "string",
+          "description": "Actionable instructions telling the model how to proceed on `deny` or `nudge`."
+        },
+        "suggested_tool": {
+          "type": "string",
+          "description": "Recommended alternative tool name (shown on `deny` or `nudge`)."
+        },
+        "nudge_key": {
+          "type": "string",
+          "description": "Session deduplication key for `nudge` decisions (retrying the same key escalates to `prompt`; reset on compaction)."
+        },
+        "prompt": { "$ref": "#/definitions/promptSpec" },
+        "judge_checks": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/judgeCheck" },
+          "description": "Async LLM judge checks to run before executing (omitted when `action == \"deny\"`)."
+        },
+        "prints": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Captured Rego `print(...)` debug messages (stamped by Rust; never written to stderr)."
+        }
+      }
+    },
+    "bashSegmentStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "allowed", "reason"],
+      "description": "Per-clause status returned by `data.omp.permissions.bash_segment_statuses` (`PermissionRuntime::evaluate_bash_segments`) for compound `&&` prompt formatting.",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Clause command text."
+        },
+        "allowed": {
+          "type": "boolean",
+          "description": "True when this clause is auto-approved by an authority `allow` pattern without taint or restriction."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Human-readable status label (`allowed: <pat>`, `prompt: <pat>`, `critical pattern`, or `requires approval`)."
+        }
+      }
+    }
+  }
+}

@@ -10,10 +10,12 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
 	pathIsWithin,
+	pathIsWithinLexical,
 	relativePathWithinNormalizedRoot,
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
@@ -720,20 +722,87 @@ function samePath(left: string, right: string): boolean {
 		: normalizedLeft === normalizedRight;
 }
 
+export const PLUGIN_JSON_MAX_BYTES = 4 * 1024 * 1024;
+export const MAX_PLUGINS_PER_ROOT = 256;
+
+const READ_NONBLOCK_FLAGS = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : (fs.constants.O_NONBLOCK ?? 0));
+
+const RUNTIME_PACKAGE_NAME_RE = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*$/;
+const MAX_RUNTIME_PACKAGE_NAME_LENGTH = 214;
+export const FORBIDDEN_OBJECT_KEYS: Record<string, true> = Object.assign(Object.create(null) as Record<string, true>, {
+	["__proto__"]: true,
+	constructor: true,
+	prototype: true,
+});
+
 /**
- * Return whether `child` is at or below `parent`.
+ * Validate a plugin package name against npm package-name syntax and reject
+ * traversal sequences (`..`, unscoped `/`, `\`) and prototype-key names.
  */
-function isWithin(parent: string, child: string): boolean {
-	const normalizedParent = path.resolve(parent);
-	const normalizedChild = path.resolve(child);
-	return (
-		relativePathWithinNormalizedRoot(
-			process.platform === "win32" ? normalizedParent.toLowerCase() : normalizedParent,
-			process.platform === "win32" ? normalizedChild.toLowerCase() : normalizedChild,
-		) !== null
-	);
+export function isValidPluginPackageName(name: string): boolean {
+	if (name.length === 0 || name.length > MAX_RUNTIME_PACKAGE_NAME_LENGTH) return false;
+	if (name.includes("..") || name.includes("\\") || Object.hasOwn(FORBIDDEN_OBJECT_KEYS, name)) return false;
+	if (!RUNTIME_PACKAGE_NAME_RE.test(name)) return false;
+	if (name.startsWith("@")) {
+		const slashIdx = name.indexOf("/");
+		const scope = name.slice(1, slashIdx);
+		const pkg = name.slice(slashIdx + 1);
+		if (Object.hasOwn(FORBIDDEN_OBJECT_KEYS, scope) || Object.hasOwn(FORBIDDEN_OBJECT_KEYS, pkg)) return false;
+	}
+	return true;
 }
 
+/**
+ * Resolve `<root>/node_modules/<name>` only when `name` is a valid package name
+ * and resolves lexically to a strict descendant of `<root>/node_modules`.
+ */
+export function resolvePluginPackageDir(root: string, name: string): string | null {
+	if (!isValidPluginPackageName(name)) return null;
+	const nodeModulesPath = path.resolve(root, "node_modules");
+	const resolvedDir = path.resolve(nodeModulesPath, name);
+	if (!pathIsWithinLexical(nodeModulesPath, resolvedDir)) return null;
+	const rel = relativePathWithinNormalizedRoot(nodeModulesPath, resolvedDir);
+	if (!rel) return null;
+	return resolvedDir;
+}
+
+/**
+ * Open a regular file non-blockingly (`O_RDONLY | O_NONBLOCK` on Unix), verify
+ * `fstat().isFile()`, enforce a strict byte limit (`maxBytes`), and parse UTF-8 JSON.
+ */
+export async function readBoundedRegularJson(
+	filePath: string,
+	maxBytes: number = PLUGIN_JSON_MAX_BYTES,
+): Promise<unknown> {
+	const handle = await fs.promises.open(filePath, READ_NONBLOCK_FLAGS);
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) {
+			throw new Error(`Refusing non-regular JSON file: ${filePath}`);
+		}
+		if (stat.size > maxBytes) {
+			throw new Error(`JSON file exceeds ${maxBytes} byte limit: ${filePath}`);
+		}
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+		for (;;) {
+			const toRead = Math.min(chunkSize, maxBytes + 1 - totalBytes);
+			const buf = Buffer.allocUnsafe(toRead);
+			const { bytesRead } = await handle.read(buf, 0, toRead, null);
+			if (bytesRead === 0) break;
+			totalBytes += bytesRead;
+			if (totalBytes > maxBytes) {
+				throw new Error(`JSON file exceeds ${maxBytes} byte limit: ${filePath}`);
+			}
+			chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+		}
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, totalBytes));
+		return JSON.parse(text) as unknown;
+	} finally {
+		await handle.close();
+	}
+}
 /**
  * Load standalone context files (e.g. AGENTS.md, CLAUDE.md) by walking up from
  * cwd. Shared across providers whose files live in project root rather than
@@ -761,9 +830,9 @@ export async function loadStandaloneContextFiles(
 	const cwd = path.resolve(ctx.cwd);
 	const repoRoot = ctx.repoRoot ? path.resolve(ctx.repoRoot) : null;
 	const filesystemRoot = path.parse(cwd).root;
-	const cwdIsUnderHome = isWithin(home, cwd);
+	const cwdIsUnderHome = pathIsWithinLexical(home, cwd);
 	const repoIsHome = repoRoot !== null && samePath(home, repoRoot);
-	const repoIsUnderHome = repoRoot !== null && isWithin(home, repoRoot) && !repoIsHome;
+	const repoIsUnderHome = repoRoot !== null && pathIsWithinLexical(home, repoRoot) && !repoIsHome;
 	const scanToHome = repoRoot !== null && cwdIsUnderHome && repoIsUnderHome;
 	const boundary = scanToHome ? home : (repoRoot ?? (cwdIsUnderHome ? home : filesystemRoot));
 	const includeBoundary = repoRoot === null ? cwdIsUnderHome : !samePath(boundary, home) || repoIsHome;
@@ -1154,13 +1223,60 @@ async function projectConfigDir(root: string): Promise<string> {
  * `root` that is not the user config root qualifies.
  */
 async function legacyProjectConfigDir(root: string): Promise<string | undefined> {
+	const dir = legacyProjectConfigDirCandidate(root);
+	return dir && (await hasProjectInstallState(dir)) ? dir : undefined;
+}
+
+/** `<root>/<PI_CONFIG_DIR>` when it may be a legacy project config dir, ignoring install state. */
+function legacyProjectConfigDirCandidate(root: string): string | undefined {
 	const name = getConfigDirName();
 	if (name === SOURCE_PATHS.native.projectDir) return undefined;
 	const dir = path.join(root, name);
-	const relative = path.relative(root, dir);
-	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+	if (
+		normalizePathForComparison(dir) === normalizePathForComparison(root) ||
+		!pathIsWithinLexical(path.resolve(root), path.resolve(dir))
+	) {
+		return undefined;
+	}
 	if (normalizePathForComparison(dir) === normalizePathForComparison(getBaseConfigRoot())) return undefined;
-	return (await hasProjectInstallState(dir)) ? dir : undefined;
+	return dir;
+}
+
+/** Ancestors of `cwd` that project discovery examines, nearest first, stopping before a discovery ceiling. */
+function projectDiscoveryAncestors(cwd: string): string[] {
+	const ceilings = getProjectDiscoveryCeilings();
+	const dirs: string[] = [];
+	let dir = path.resolve(cwd);
+	while (!ceilings.has(normalizePathForComparison(dir))) {
+		dirs.push(dir);
+		const parent = path.dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return dirs;
+}
+
+/** Config dirs project discovery may anchor on in `dir`: `.omp` and any legacy `PI_CONFIG_DIR` candidate. */
+function projectConfigDirCandidates(dir: string): string[] {
+	const current = path.join(dir, SOURCE_PATHS.native.projectDir);
+	const legacy = legacyProjectConfigDirCandidate(dir);
+	return legacy ? [current, legacy] : [current];
+}
+
+/**
+ * Every project plugin root {@link resolveActiveProjectRegistryPath} could select for `cwd` (a superset:
+ * install state and anchor precedence are not checked), excluding the user plugin root.
+ */
+export function projectPluginRootCandidates(cwd: string, home?: string): string[] {
+	const userRootKey = normalizePathForComparison(getPluginsDir(home));
+	const roots: string[] = [];
+	for (const dir of projectDiscoveryAncestors(cwd)) {
+		for (const configDir of projectConfigDirCandidates(dir)) {
+			const root = path.join(configDir, "plugins");
+			if (normalizePathForComparison(root) !== userRootKey) roots.push(root);
+		}
+	}
+	return roots;
 }
 
 /** Whether `configDir` holds a project plugin registry or skill manifest (`SKILLS_MANIFEST_FILE`). */
@@ -1220,6 +1336,227 @@ const pluginCacheInvalidators = new Set<() => void>();
 /** Register a process-global plugin cache invalidator called whenever plugin roots are cleared. */
 export function registerPluginCacheInvalidator(invalidator: () => void): void {
 	pluginCacheInvalidators.add(invalidator);
+}
+
+/**
+ * How an input is signed: `content` by identity, size and times; `existence` by presence and type only
+ * (project anchors such as `.git`, `.omp` and `<configDir>/agent` churn constantly); `link` by whether
+ * the path itself is a symlink, which decides if a lockfile-only package is eligible.
+ */
+export type PluginDiscoveryInputKind = "content" | "existence" | "link";
+
+/** Descriptor for an input path to add to a {@link PluginDiscoveryFingerprint}. */
+export interface PluginDiscoveryInputSpec {
+	readonly path: string;
+	readonly kind: PluginDiscoveryInputKind;
+}
+
+/** One filesystem input of plugin policy discovery and its signature when captured. */
+interface PluginDiscoveryInput {
+	readonly path: string;
+	readonly kind: PluginDiscoveryInputKind;
+	readonly signature: string;
+}
+
+/** Stat-backed fingerprint of the files `discoverPluginPolicies` reads for one cwd. */
+export interface PluginDiscoveryFingerprint {
+	readonly inputs: readonly PluginDiscoveryInput[];
+}
+
+const PLUGIN_ROOT_MANIFESTS = ["package.json", "omp-plugins.lock.json"] as const;
+
+function inputSignatureSync(filePath: string, kind: PluginDiscoveryInputKind): string {
+	try {
+		if (kind === "link") {
+			const stats = fs.lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+			if (!stats) return "missing";
+			if (stats.isSymbolicLink()) {
+				let target: string;
+				try {
+					target = fs.readlinkSync(filePath);
+				} catch (error) {
+					target = `unreadable:${(error as NodeJS.ErrnoException).code ?? "unknown"}`;
+				}
+				return `symlink:${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.ctimeNs}:${target}`;
+			}
+			return `other:${stats.dev}:${stats.ino}:${stats.mtimeNs}:${stats.ctimeNs}`;
+		}
+		const stats = fs.statSync(filePath, { throwIfNoEntry: false, bigint: true });
+		if (!stats) return "missing";
+		if (kind === "existence") return stats.isDirectory() ? "dir" : "present";
+		return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+	} catch (error) {
+		return `unreadable:${(error as NodeJS.ErrnoException).code ?? "unknown"}`;
+	}
+}
+
+/**
+ * Package names a plugin root enumerates: `package.json#dependencies` ∪ `omp-plugins.lock.json#plugins`.
+ * Enforces {@link MAX_PLUGINS_PER_ROOT} and only emits valid package names.
+ */
+async function pluginRootNames(root: string): Promise<{ names: Set<string>; budgetExceeded: boolean }> {
+	const seenRaw = new Set<string>();
+	const names = new Set<string>();
+	let budgetExceeded = false;
+
+	const recordKeys = (record: unknown): void => {
+		if (!isRecord(record)) return;
+		for (const name of Object.keys(record)) {
+			if (!seenRaw.has(name)) {
+				if (seenRaw.size >= MAX_PLUGINS_PER_ROOT) {
+					budgetExceeded = true;
+					return;
+				}
+				seenRaw.add(name);
+			}
+			if (isValidPluginPackageName(name)) {
+				names.add(name);
+			}
+		}
+	};
+
+	try {
+		const pkgData = await readBoundedRegularJson(path.join(root, "package.json"));
+		if (isRecord(pkgData)) recordKeys(pkgData.dependencies);
+	} catch {
+		// The manifest's own stat signature is recorded; discovery reports invalid input.
+	}
+
+	if (!budgetExceeded) {
+		try {
+			const lockData = await readBoundedRegularJson(path.join(root, "omp-plugins.lock.json"));
+			if (isRecord(lockData)) recordKeys(lockData.plugins);
+		} catch {
+			// The lockfile's own stat signature is recorded; discovery reports invalid input.
+		}
+	}
+
+	return { names: budgetExceeded ? new Set() : names, budgetExceeded };
+}
+
+class PluginDiscoveryFingerprintBuilder {
+	readonly #seen = new Set<string>();
+	readonly #inputs: PluginDiscoveryInput[] = [];
+
+	add(filePath: string, kind: PluginDiscoveryInputKind = "content"): void {
+		const key = `${kind}\0${filePath}`;
+		if (this.#seen.has(key)) return;
+		this.#seen.add(key);
+		this.#inputs.push({ path: filePath, kind, signature: inputSignatureSync(filePath, kind) });
+	}
+
+	addExisting(input: PluginDiscoveryInput): void {
+		const key = `${input.kind}\0${input.path}`;
+		if (this.#seen.has(key)) return;
+		this.#seen.add(key);
+		this.#inputs.push(input);
+	}
+
+	async addRoot(root: string, manifestFallbackRoot?: string): Promise<void> {
+		for (const file of PLUGIN_ROOT_MANIFESTS) this.add(path.join(root, file));
+		const { names, budgetExceeded } = await pluginRootNames(root);
+		if (budgetExceeded) return;
+		for (const name of names) {
+			const packageDir = resolvePluginPackageDir(root, name);
+			if (!packageDir) continue;
+			// With a root `package.json`, a lockfile-only entry is eligible only while its directory is a symlink.
+			this.add(packageDir, "link");
+			this.add(path.join(packageDir, "package.json"));
+			// Project plugins scrub settings against the same-name user manifest.
+			if (manifestFallbackRoot) {
+				const fallbackDir = resolvePluginPackageDir(manifestFallbackRoot, name);
+				if (fallbackDir) this.add(path.join(fallbackDir, "package.json"));
+			}
+		}
+	}
+
+	build(): PluginDiscoveryFingerprint {
+		return { inputs: this.#inputs };
+	}
+}
+
+/**
+ * Capture an asynchronous fingerprint of the operator (user) plugin root inputs.
+ */
+export async function captureOperatorPluginDiscoveryFingerprint(home?: string): Promise<PluginDiscoveryFingerprint> {
+	const builder = new PluginDiscoveryFingerprintBuilder();
+	await builder.addRoot(getPluginsDir(home));
+	return builder.build();
+}
+
+/**
+ * Capture an asynchronous fingerprint of project plugin inputs (overrides, ancestor anchors, and
+ * candidate project `.omp/plugins` roots) for `cwd`.
+ */
+export async function captureProjectPluginDiscoveryFingerprint(
+	cwd: string | undefined,
+	home?: string,
+): Promise<PluginDiscoveryFingerprint> {
+	const builder = new PluginDiscoveryFingerprintBuilder();
+	if (!cwd || cwd.trim().length === 0) return builder.build();
+	const resolvedCwd = path.resolve(cwd);
+	const userRoot = getPluginsDir(home);
+	// The path `getConfigDirPaths("plugin-overrides.json", { user: false, cwd })` yields (importing it cycles).
+	builder.add(path.resolve(resolvedCwd, CONFIG_DIR_NAME, "plugin-overrides.json"));
+	const userRootKey = normalizePathForComparison(userRoot);
+	for (const dir of projectDiscoveryAncestors(resolvedCwd)) {
+		builder.add(path.join(dir, ".git"), "existence");
+		for (const configDir of projectConfigDirCandidates(dir)) {
+			builder.add(configDir, "existence");
+			// An `agent` child marks a foreign user layout, which never anchors above the git root.
+			builder.add(path.join(configDir, "agent"), "existence");
+			// Legacy config dirs only anchor while they hold install state.
+			builder.add(projectRegistryIn(configDir), "existence");
+			builder.add(path.join(configDir, "skills.json"), "existence");
+			const root = path.join(configDir, "plugins");
+			if (normalizePathForComparison(root) !== userRootKey) await builder.addRoot(root, userRoot);
+		}
+	}
+	return builder.build();
+}
+
+/**
+ * Merge extra signed inputs (e.g. plugin root realpaths and declared policy entry paths)
+ * into an existing {@link PluginDiscoveryFingerprint}, deduplicating by `(kind, path)`.
+ */
+export function mergePluginDiscoveryFingerprint(
+	base: PluginDiscoveryFingerprint,
+	extras: readonly PluginDiscoveryInputSpec[],
+): PluginDiscoveryFingerprint {
+	if (extras.length === 0) return base;
+	const builder = new PluginDiscoveryFingerprintBuilder();
+	for (const input of base.inputs) builder.addExisting(input);
+	for (const extra of extras) builder.add(extra.path, extra.kind);
+	return builder.build();
+}
+
+/**
+ * Capture a fingerprint of every file plugin policy discovery reads for `cwd`: the user
+ * plugin root's manifest, lockfile and per-plugin `package.json` plus package-directory link status, the
+ * project overrides file, and each ancestor's project anchors and `.omp/plugins` root up to the discovery
+ * ceiling. Policy file contents are fingerprinted by the Rust policy cache. Capture BEFORE discovery so
+ * concurrent writes read stale.
+ */
+export async function capturePluginDiscoveryFingerprint(
+	cwd: string,
+	home?: string,
+): Promise<PluginDiscoveryFingerprint> {
+	const [operatorFp, projectFp] = await Promise.all([
+		captureOperatorPluginDiscoveryFingerprint(home),
+		captureProjectPluginDiscoveryFingerprint(cwd, home),
+	]);
+	const builder = new PluginDiscoveryFingerprintBuilder();
+	for (const input of operatorFp.inputs) builder.addExisting(input);
+	for (const input of projectFp.inputs) builder.addExisting(input);
+	return builder.build();
+}
+
+/** Whether no input recorded in `fingerprint` changed on disk since it was captured. */
+export function isPluginDiscoveryFingerprintFresh(fingerprint: PluginDiscoveryFingerprint): boolean {
+	for (const input of fingerprint.inputs) {
+		if (inputSignatureSync(input.path, input.kind) !== input.signature) return false;
+	}
+	return true;
 }
 
 /** The registry files {@link listClaudePluginRoots} reads for `home` and `cwd`. */
@@ -1526,7 +1863,7 @@ export async function injectPluginDirRoots(home: string, dirs: string[], cwd?: s
 				if (contained.status !== "ok") continue;
 				try {
 					const manifest = await Bun.file(contained.realPath).json();
-					if (typeof manifest?.name === "string" && manifest.name) {
+					if (isRecord(manifest) && typeof manifest.name === "string" && manifest.name) {
 						pluginName = manifest.name;
 						break;
 					}
