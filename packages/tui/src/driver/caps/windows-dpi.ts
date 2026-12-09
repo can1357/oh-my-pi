@@ -7,27 +7,25 @@
  * system DPI (`AppliedDPI`) is the estimate there, right whenever WT sits on a
  * monitor at the system scale.
  */
-import { dlopen, FFIType, type Pointer } from "bun:ffi";
+import { dlopen, FFIType, type Library } from "bun:ffi";
 import { logger } from "@oh-my-pi/pi-utils";
 
 const GW_OWNER = 4;
 
-type Handle = Pointer | bigint | null;
+const KERNEL32 = { GetConsoleWindow: { args: [], returns: FFIType.ptr } } as const;
+const USER32 = {
+	GetWindow: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.ptr },
+	GetDpiForWindow: { args: [FFIType.ptr], returns: FFIType.u32 },
+} as const;
 
 interface Win32 {
-	GetConsoleWindow(): Handle;
-	GetWindow(window: Pointer, command: number): Handle;
-	GetDpiForWindow(window: Pointer): number | bigint | Pointer | null;
+	readonly kernel32: Library<typeof KERNEL32>;
+	readonly user32: Library<typeof USER32>;
 }
 
 function openWin32(): Win32 | null {
 	try {
-		const kernel32 = dlopen("kernel32.dll", { GetConsoleWindow: { args: [], returns: FFIType.ptr } });
-		const user32 = dlopen("user32.dll", {
-			GetWindow: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.ptr },
-			GetDpiForWindow: { args: [FFIType.ptr], returns: FFIType.u32 },
-		});
-		return { ...kernel32.symbols, ...user32.symbols };
+		return { kernel32: dlopen("kernel32.dll", KERNEL32), user32: dlopen("user32.dll", USER32) };
 	} catch (error) {
 		logger.debug("pi-tui: loading Win32 window APIs failed", { error: String(error) });
 		return null;
@@ -80,10 +78,11 @@ export function systemDpiViaInterop(regExe: string): Promise<number | null> {
 export function consoleOwnerDpi(): number | null {
 	if (process.platform !== "win32") return null;
 	if (win32 === undefined) win32 = openWin32();
-	const pseudoConsole = win32?.GetConsoleWindow();
-	if (!win32 || typeof pseudoConsole !== "number" || pseudoConsole === 0) return null;
-	const owner = win32.GetWindow(pseudoConsole as Pointer, GW_OWNER);
+	if (win32 === null) return null;
+	const pseudoConsole = win32.kernel32.symbols.GetConsoleWindow();
+	if (typeof pseudoConsole !== "number" || pseudoConsole === 0) return null;
+	const owner = win32.user32.symbols.GetWindow(pseudoConsole, GW_OWNER);
 	if (typeof owner !== "number" || owner === 0) return null;
-	const dpi = Number(win32.GetDpiForWindow(owner as Pointer));
+	const dpi = win32.user32.symbols.GetDpiForWindow(owner);
 	return dpi > 0 ? dpi : null;
 }

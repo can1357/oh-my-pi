@@ -2,7 +2,10 @@
 
 export interface FontSpec {
 	readonly family: string;
-	readonly subfamily?: string;
+	/** OS/2 usWeightClass; 400 by default. */
+	readonly weight?: number;
+	/** Sets fsSelection ITALIC. */
+	readonly italic?: boolean;
 	readonly unitsPerEm: number;
 	/** hhea ascender, descender (negative), lineGap. */
 	readonly hhea: readonly [number, number, number];
@@ -57,15 +60,17 @@ function tables(spec: FontSpec): [string, number[]][] {
 		.pad(34)
 		.u16(spec.shortHmtx ? 1 : 2);
 	const os2 = new Writer()
+		.pad(4)
+		.u16(spec.weight ?? 400)
 		.pad(62)
-		.u16(spec.useTypoMetrics ? 0x80 : 0x40)
+		.u16((spec.useTypoMetrics ? 0x80 : 0x40) | (spec.italic ? 0x01 : 0))
 		.pad(68)
 		.i16(spec.typo[0])
 		.i16(spec.typo[1])
 		.i16(spec.typo[2])
 		.u16(spec.win[0])
 		.u16(spec.win[1]);
-	const names = [utf16be(spec.family), utf16be(spec.subfamily ?? "Regular")];
+	const names = [utf16be(spec.family), utf16be(spec.italic ? "Italic" : "Regular")];
 	const name = new Writer()
 		.u16(0)
 		.u16(2)

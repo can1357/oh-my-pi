@@ -1059,8 +1059,10 @@ describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
 		resize(h.stdout, 120, 40);
 		h.clock.advance(1000);
 		expect(wt.reads).toHaveLength(0);
-		const ignored = await started({ env: { PI_TUI_CELL_ASPECT: "wide" }, platform: "linux" });
-		expect(ignored.input.capabilities.cellAspect).toBeNull();
+		for (const value of ["wide", "1e308", "0.001"]) {
+			const ignored = await started({ env: { PI_TUI_CELL_ASPECT: value }, platform: "linux" });
+			expect(ignored.input.capabilities.cellAspect).toBeNull();
+		}
 	});
 
 	it.each([

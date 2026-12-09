@@ -149,6 +149,24 @@ describe("fontConfigFromSettings", () => {
 		expect(own.sizePt).toBe(9);
 	});
 
+	it("applies an update only once its target exists, as WT loads fragments in order", () => {
+		const updating = { source: "Early", settings: { profiles: [{ updates: GUID, font: { size: 14 } }] } };
+		const defining = { source: "Late", settings: { profiles: [{ guid: GUID, font: { size: 10 } }] } };
+		const late = { source: "Later", settings: { profiles: [{ updates: GUID, font: { size: 11 } }] } };
+		// The update loaded before the fragment defining GUID never attaches; the later one does.
+		expect(fontConfigFromSettings({}, GUID, [updating, defining]).sizePt).toBe(10);
+		expect(fontConfigFromSettings({}, GUID, [updating, defining, late]).sizePt).toBe(11);
+		// A profile no fragment defines existed before every fragment: the update attaches.
+		expect(fontConfigFromSettings({}, GUID, [updating]).sizePt).toBe(14);
+	});
+
+	it("reads font.weight names, numbers and the legacy fontWeight", () => {
+		expect(fontConfigFromSettings(withDefaults({ weight: "semi-bold" }), undefined).weight).toBe(600);
+		expect(fontConfigFromSettings(withDefaults({ weight: 250 }), undefined).weight).toBe(250);
+		const legacy = { profiles: { defaults: { fontWeight: "light" }, list: [] } };
+		expect(fontConfigFromSettings(legacy, undefined).weight).toBe(300);
+	});
+
 	it("splits a face list and falls back to Consolas, except for the Cascadia faces WT ships", () => {
 		expect(fontConfigFromSettings(withDefaults({ face: "Iosevka, Segoe UI Emoji" }), undefined).faces).toEqual([
 			"Iosevka",
@@ -189,17 +207,23 @@ describe("cellAspectFromFont", () => {
 		[9, 7, 15],
 		[14, 11, 23],
 	])("rounds a %ipt cell to WT's %ix%i device pixels", (sizePt, w, h) => {
-		const config = { faces: ["FiraCode Nerd Font Mono"], sizePt, cellWidth: undefined, cellHeight: undefined };
+		const config = {
+			faces: ["FiraCode Nerd Font Mono"],
+			sizePt,
+			weight: 400,
+			cellWidth: undefined,
+			cellHeight: undefined,
+		};
 		expect(cellAspectFromFont(config, fira, 96)).toBeCloseTo(w / h, 9);
 	});
 
 	it("rounds a reshaped cell the same way (12pt, cellWidth 0.8 → 13x16)", () => {
-		const config = { faces: [], sizePt: 12, cellWidth: "0.8", cellHeight: "1.0" };
+		const config = { faces: [], sizePt: 12, weight: 400, cellWidth: "0.8", cellHeight: "1.0" };
 		expect(cellAspectFromFont(config, fira, 96)).toBeCloseTo(13 / 16, 9);
 	});
 
 	it("resolves ch from the font's real 0 advance and keeps the unrounded ratio without a DPI", () => {
-		const config = { faces: [], sizePt: 12, cellWidth: "1ch", cellHeight: "1" };
+		const config = { faces: [], sizePt: 12, weight: 400, cellWidth: "1ch", cellHeight: "1" };
 		expect(cellAspectFromFont(config, fira, null)).toBeCloseTo(1200 / 1950, 9);
 		const plain = { ...config, cellWidth: undefined, cellHeight: undefined };
 		expect(cellAspectFromFont(plain, fira, null)).toBeCloseTo(0.5, 9);
@@ -208,6 +232,22 @@ describe("cellAspectFromFont", () => {
 });
 
 describe("windowsTerminalCellAspect with fonts", () => {
+	it("uses WT's bundled Cascadia Mono when Windows has no copy", async () => {
+		const local = "C:\\Users\\adam\\AppData\\Local";
+		const io = fakeIo(
+			{
+				[`${local}\\Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json`]: {
+					text: JSON.stringify({ profiles: { list: [{ guid: GUID }] } }),
+					mtimeMs: 1,
+				},
+			},
+			96,
+		);
+		const env = { LOCALAPPDATA: local, WINDIR: "C:\\Windows", WT_PROFILE_ID: GUID };
+		// Cascadia Mono 12pt at 96 DPI: 9.375 → 9 by 18.59 → 19.
+		expect(await windowsTerminalCellAspect(env, "win32", io)).toBeCloseTo(9 / 19, 9);
+	});
+
 	it("on native Windows reads the profile's font from a fragment and rounds at the window DPI", async () => {
 		const local = "C:\\Users\\adam\\AppData\\Local";
 		const io = fakeIo(
@@ -283,9 +323,9 @@ describe("windowsTerminalCellAspect", () => {
 	it("translates a Windows LOCALAPPDATA to its drive mount", async () => {
 		const file = "/mnt/d/Local/Microsoft/Windows Terminal/settings.json";
 		const io = fakeIo({ [file]: { text: JSON.stringify(withDefaults({ cellHeight: "0.6" })), mtimeMs: 1 } });
-		// width unset → 0.6em over 0.6em
+		// width unset → bundled Cascadia Mono's "0" (1200/2048 em) over 0.6em
 		const aspect = await windowsTerminalCellAspect({ ...wslEnv, LOCALAPPDATA: "D:\\Local" }, "linux", io);
-		expect(aspect).toBeCloseTo(1, 6);
+		expect(aspect).toBeCloseTo(1200 / 2048 / 0.6, 6);
 	});
 
 	it("prefers the current user's settings over a newer other account listing the same profile", async () => {
@@ -364,7 +404,8 @@ describe("windowsTerminalCellAspect", () => {
 			"win32",
 			io,
 		);
-		expect(aspect).toBeCloseTo(1, 6);
+		// No DPI from the fake io: unrounded bundled Cascadia Mono "0" over 0.6em.
+		expect(aspect).toBeCloseTo(1200 / 2048 / 0.6, 6);
 		expect(read).toContain(file);
 		expect(read).not.toContain("/proc/mounts");
 	});

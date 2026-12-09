@@ -33,7 +33,8 @@ const base: FontSpec = {
 	zeroAdvance: 1200,
 };
 
-const find = (faces: string[], io: FontIo, dirs = ["/fonts"]) => findCellFontMetrics(faces, dirs, io, path.posix.join);
+const find = (faces: string[], io: FontIo, dirs = ["/fonts"], weight = 400) =>
+	findCellFontMetrics(faces, weight, dirs, io, path.posix.join);
 
 describe("findCellFontMetrics", () => {
 	it("reads the typo metrics when the font sets USE_TYPO_METRICS", async () => {
@@ -80,13 +81,17 @@ describe("findCellFontMetrics", () => {
 		expect((await find(["Narrow Mono"], io))?.zeroAdvance).toBeCloseTo(0.45, 9);
 	});
 
-	it("prefers the regular style and reads files named like the family first", async () => {
+	it("picks the face closest to the requested weight, upright first, reading files named like the family first", async () => {
 		const io = fontIo({
 			"/fonts/aaa-unrelated.ttf": buildFont({ ...base, family: "Unrelated" }),
-			"/fonts/TestMono-Bold.ttf": buildFont({ ...base, subfamily: "Bold", zeroAdvance: 1300 }),
+			"/fonts/TestMono-Bold.ttf": buildFont({ ...base, weight: 700, zeroAdvance: 1300 }),
+			"/fonts/TestMono-BoldItalic.ttf": buildFont({ ...base, weight: 700, italic: true, zeroAdvance: 1400 }),
 			"/fonts/TestMono-Regular.ttf": buildFont(base),
 		});
 		expect((await find(["Test Mono"], io))?.zeroAdvance).toBeCloseTo(0.6, 9);
+		expect((await find(["Test Mono"], io, ["/fonts"], 700))?.zeroAdvance).toBeCloseTo(0.65, 9);
+		// 600 sits between 400 and 700: the closer, bold, wins.
+		expect((await find(["Test Mono"], io, ["/fonts"], 600))?.zeroAdvance).toBeCloseTo(0.65, 9);
 		expect(io.reads.some(file => file.includes("unrelated"))).toBe(false);
 	});
 

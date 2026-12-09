@@ -29,6 +29,9 @@ export interface FontIo {
 const FONT_FILE_RE = /\.(?:ttf|otf|ttc|otc)$/i;
 /** fsSelection bit 7: ascent/descent/lineGap come from the typo metrics. */
 const USE_TYPO_METRICS = 0x80;
+/** fsSelection bits 0 and 9: the face is italic / oblique. */
+const FS_ITALIC = 0x01;
+const FS_OBLIQUE = 0x200;
 /** Files read at once: hides per-read latency on WSL's 9p mount without flooding it. */
 const SCAN_CONCURRENCY = 16;
 /** Upper bound on one table read, so a corrupt length cannot balloon a read. */
@@ -110,28 +113,20 @@ function decodeName(platform: number, encoding: number, bytes: Uint8Array): stri
 	return undefined;
 }
 
-interface FaceNames {
-	readonly families: Set<string>;
-	readonly regular: boolean;
-}
-
-/** Family names (legacy, typographic, WWS) and whether the face is the regular style. */
-function faceNames(name: Uint8Array): FaceNames {
+/** Family names (legacy, typographic, WWS), lowercased. */
+function familyNames(name: Uint8Array): Set<string> {
 	const count = u16(name, 2);
 	const strings = u16(name, 4);
 	const families = new Set<string>();
-	let regular = false;
 	for (let i = 0; i < count; i++) {
 		const at = 6 + i * 12;
 		const id = u16(name, at + 6);
-		if (id !== 1 && id !== 2 && id !== 16 && id !== 17 && id !== 21) continue;
+		if (id !== 1 && id !== 16 && id !== 21) continue;
 		const start = strings + u16(name, at + 10);
 		const value = decodeName(u16(name, at), u16(name, at + 2), name.subarray(start, start + u16(name, at + 8)));
-		if (value === undefined) continue;
-		if (id === 2 || id === 17) regular ||= /^(?:regular|normal|book|roman)$/i.test(value.trim());
-		else families.add(value.trim().toLowerCase());
+		if (value !== undefined) families.add(value.trim().toLowerCase());
 	}
-	return { families, regular };
+	return families;
 }
 
 /** Glyph of `codePoint` from a format 4 or 12 Unicode cmap subtable, 0 when unmapped. */
@@ -191,7 +186,7 @@ function lineHeightUnits(os2: Uint8Array | undefined, hhea: Uint8Array): number 
 	return win + Math.max(0, hheaHeight - win);
 }
 
-async function faceMetrics(font: FontFile, tables: Map<string, Table>): Promise<CellFontMetrics | null> {
+async function readFace(font: FontFile, tables: Map<string, Table>): Promise<FaceMatch | null> {
 	const [head, hhea, os2, cmap] = await Promise.all([
 		font.table(tables, "head"),
 		font.table(tables, "hhea"),
@@ -209,37 +204,66 @@ async function faceMetrics(font: FontFile, tables: Map<string, Table>): Promise<
 		zeroAdvance = u16(await font.read(hmtx.offset + metric * 4, 2), 0) / unitsPerEm;
 	}
 	const lineHeight = lineHeightUnits(os2, hhea) / unitsPerEm;
-	return lineHeight > 0 && zeroAdvance > 0 ? { lineHeight, zeroAdvance } : null;
+	if (!(lineHeight > 0 && zeroAdvance > 0)) return null;
+	const hasOs2 = os2 !== undefined && os2.length >= 64;
+	return {
+		metrics: { lineHeight, zeroAdvance },
+		weight: hasOs2 ? u16(os2, 4) : 400,
+		slanted: hasOs2 && (u16(os2, 62) & (FS_ITALIC | FS_OBLIQUE)) !== 0,
+	};
 }
 
 interface FaceMatch {
 	readonly metrics: CellFontMetrics;
-	readonly regular: boolean;
+	/** OS/2 usWeightClass. */
+	readonly weight: number;
+	/** fsSelection ITALIC or OBLIQUE. */
+	readonly slanted: boolean;
 }
 
-/** The face of `file` named `family`, preferring its regular style. */
-async function matchFile(file: string, family: string, io: FontIo): Promise<FaceMatch | null> {
+/** Every face of `file` in `family` (several in a collection). */
+async function matchFile(file: string, family: string, io: FontIo): Promise<FaceMatch[]> {
 	const font = new FontFile(file, io);
+	const matches: FaceMatch[] = [];
 	try {
-		let fallback: FaceMatch | null = null;
 		for (const offset of await font.faceOffsets()) {
 			const tables = await font.tables(offset);
 			const name = await font.table(tables, "name");
-			if (name === undefined) continue;
-			const names = faceNames(name);
-			if (!names.families.has(family)) continue;
-			const metrics = await faceMetrics(font, tables);
-			if (metrics === null) continue;
-			if (names.regular) return { metrics, regular: true };
-			fallback ??= { metrics, regular: false };
+			if (name === undefined || !familyNames(name).has(family)) continue;
+			const face = await readFace(font, tables);
+			if (face !== null) matches.push(face);
 		}
-		return fallback;
 	} catch (error) {
 		// Truncated, corrupt or unreadable: not this file.
 		if (!(error instanceof Truncated))
 			logger.debug("pi-tui: reading a font file failed", { file, error: String(error) });
-		return null;
 	}
+	return matches;
+}
+
+/**
+ * The face DirectWrite's `GetFirstMatchingFont(weight, normal stretch, normal
+ * style)` picks: upright before slanted, then the closest weight, ties going
+ * lighter for a requested weight up to 500 and heavier above it (CSS rules).
+ */
+function bestFace(matches: readonly FaceMatch[], weight: number): FaceMatch | undefined {
+	let best: FaceMatch | undefined;
+	let bestRank: number[] | undefined;
+	for (const face of matches) {
+		const rank = [
+			face.slanted ? 1 : 0,
+			Math.abs(face.weight - weight),
+			(weight <= 500 ? face.weight > weight : face.weight < weight) ? 1 : 0,
+		];
+		// Lexicographic: the first differing component decides; equal ranks keep the earlier face.
+		const prev = bestRank;
+		const order = prev === undefined ? -1 : (rank.map((v, i) => v - (prev[i] ?? 0)).find(d => d !== 0) ?? 0);
+		if (order < 0) {
+			best = face;
+			bestRank = rank;
+		}
+	}
+	return best;
 }
 
 function compact(name: string): string {
@@ -253,12 +277,14 @@ function likelyFile(stem: string, family: string): boolean {
 }
 
 /**
- * Cell metrics of the first installed family in `faces` (WT's primary font),
- * searched in `dirs`. Files named like the family are read first; the rest
- * only when none of those is it. Null when no family is installed.
+ * Cell metrics of the first installed family in `faces` (WT's primary font) at
+ * the face closest to `weight`, searched in `dirs`. Files named like the
+ * family are read first; the rest only when none of those is it. Null when no
+ * family is installed.
  */
 export async function findCellFontMetrics(
 	faces: readonly string[],
+	weight: number,
 	dirs: readonly string[],
 	io: FontIo,
 	join: (...parts: string[]) => string,
@@ -280,18 +306,15 @@ export async function findCellFontMetrics(
 		const likely = files.filter(f => likelyFile(f.name.replace(FONT_FILE_RE, ""), key));
 		const rest = files.filter(f => !likely.includes(f));
 		for (const group of [likely, rest]) {
-			let fallback: CellFontMetrics | null = null;
+			const matches: FaceMatch[] = [];
 			for (let at = 0; at < group.length; at += SCAN_CONCURRENCY) {
-				const matches = await Promise.all(
+				const found = await Promise.all(
 					group.slice(at, at + SCAN_CONCURRENCY).map(({ dir, name }) => matchFile(join(dir, name), family, io)),
 				);
-				for (const match of matches) {
-					if (match === null) continue;
-					if (match.regular) return match.metrics;
-					fallback ??= match.metrics;
-				}
+				matches.push(...found.flat());
 			}
-			if (fallback !== null) return fallback;
+			const best = bestFace(matches, weight);
+			if (best !== undefined) return best.metrics;
 		}
 	}
 	return null;

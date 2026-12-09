@@ -106,20 +106,42 @@ function fragmentProfileGuid(profile: Json, source: string): string | undefined 
  * then the fragment that defines it (`SettingsLoader::FinalizeLayering`), so a
  * fragment's font only shows through keys the user's defaults leave unset.
  */
-function fragmentLayers(fragments: readonly Fragment[], profileId: string): Json[] {
+function fragmentLayers(fragments: readonly Fragment[], profileId: string, existing: ReadonlySet<string>): Json[] {
+	// WT merges fragments in load order and attaches an `updates` entry only to a
+	// profile that exists by then (`SettingsLoader::_parseFragment`): one from
+	// settings.json, a generator, or an earlier fragment. The running profile
+	// exists, so unless a fragment defines it, it came before every fragment.
+	const target = profileId.toLowerCase();
+	const definedByFragment = fragments.some(fragment =>
+		profileList(asObject(fragment.settings) ?? {}).some(entry => {
+			const profile = asObject(entry);
+			return (
+				profile !== undefined &&
+				profile.updates === undefined &&
+				fragmentProfileGuid(profile, fragment.source)?.toLowerCase() === target
+			);
+		}),
+	);
+	const known = new Set(existing);
+	if (!definedByFragment) known.add(target);
 	const updates: Json[] = [];
 	const defines: Json[] = [];
 	for (const fragment of fragments) {
 		for (const entry of profileList(asObject(fragment.settings) ?? {})) {
 			const profile = asObject(entry);
 			if (profile === undefined) continue;
-			if (sameGuid(profile.updates, profileId)) updates.push(profile);
-			else if (profile.updates === undefined) {
-				const guid = fragmentProfileGuid(profile, fragment.source);
-				if (guid !== undefined && sameGuid(guid, profileId)) defines.push(profile);
+			if (typeof profile.updates === "string") {
+				const updated = profile.updates.toLowerCase();
+				if (updated === target && known.has(updated)) updates.push(profile);
+				continue;
 			}
+			const guid = fragmentProfileGuid(profile, fragment.source)?.toLowerCase();
+			if (guid === undefined) continue;
+			known.add(guid);
+			if (guid === target) defines.push(profile);
 		}
 	}
+	// Each update becomes the profile's most important fragment parent, so the last loaded wins.
 	return [...updates.reverse(), ...defines];
 }
 
@@ -185,15 +207,47 @@ function resolveLength(value: unknown, fontPx: number, advancePx: number, dpi: n
  * listed after one of those are never used.
  */
 function withFallbackFace(faces: readonly string[]): readonly string[] {
-	const bundled = faces.findIndex(face => /^cascadia (?:mono|code)$/i.test(face));
+	const bundled = faces.findIndex(face => BUNDLED_FACE_RE.test(face));
 	return bundled >= 0 ? faces.slice(0, bundled + 1) : [...faces, FALLBACK_FONT_FACE];
 }
+
+/** WT's `font.weight` names (`TerminalSettingsSerializationHelpers.h`). */
+const FONT_WEIGHTS: Record<string, number> = {
+	thin: 100,
+	"extra-light": 200,
+	light: 300,
+	"semi-light": 350,
+	normal: 400,
+	medium: 500,
+	"semi-bold": 600,
+	bold: 700,
+	"extra-bold": 800,
+	black: 900,
+	"extra-black": 950,
+};
+
+/** A `font.weight` value: one of WT's names or a number in 1..999. */
+function parseFontWeight(value: unknown): number {
+	if (typeof value === "number") return Number.isInteger(value) && value >= 1 && value <= 999 ? value : 400;
+	return typeof value === "string" ? (FONT_WEIGHTS[value] ?? 400) : 400;
+}
+
+/**
+ * Metrics of the Cascadia Mono / Code WT ships in its package and renders with
+ * when Windows has no copy (`Feature_NearbyFontLoading`): unitsPerEm 2048,
+ * typo metrics 1900/-480/0 with USE_TYPO_METRICS, every advance 1200. Same in
+ * the WT 1.25 and Preview 1.26 packages, every weight and italics.
+ */
+const BUNDLED_CASCADIA: CellFontMetrics = { lineHeight: 2380 / 2048, zeroAdvance: 1200 / 2048 };
+const BUNDLED_FACE_RE = /^cascadia (?:mono|code)$/i;
 
 /** The font settings WT renders a profile's cells with. */
 export interface FontConfig {
 	/** `font.face` split at commas: WT uses the first installed family. */
 	readonly faces: readonly string[];
 	readonly sizePt: number;
+	/** `font.weight` as an OpenType weight class (400 when unset or invalid). */
+	readonly weight: number;
 	readonly cellWidth: unknown;
 	readonly cellHeight: unknown;
 }
@@ -214,12 +268,19 @@ export function fontConfigFromSettings(
 	// WT skips fragments from sources the user disabled (`disabledProfileSources`).
 	const disabled = Array.isArray(root.disabledProfileSources) ? root.disabledProfileSources : [];
 	const enabled = fragments.filter(fragment => !disabled.includes(fragment.source));
-	const layers = [profile, defaults, ...(id === undefined ? [] : fragmentLayers(enabled, id))];
+	const existing = new Set(
+		profileList(root).flatMap(entry => {
+			const guid = asObject(entry)?.guid;
+			return typeof guid === "string" ? [guid.toLowerCase()] : [];
+		}),
+	);
+	const layers = [profile, defaults, ...(id === undefined ? [] : fragmentLayers(enabled, id, existing))];
 	const face = fontProperty(layers, "face", "fontFace");
 	const faces = (typeof face === "string" ? face : "")
 		.split(",")
 		.map(f => f.trim())
 		.filter(Boolean);
+	const weight = fontProperty(layers, "weight", "fontWeight");
 	const size = fontProperty(layers, "size", "fontSize");
 	const sizePt =
 		typeof size === "number" && Number.isFinite(size) && size > 0
@@ -228,6 +289,7 @@ export function fontConfigFromSettings(
 	return {
 		faces: withFallbackFace(faces.length > 0 ? faces : [DEFAULT_FONT_FACE]),
 		sizePt,
+		weight: parseFontWeight(weight),
 		cellWidth: fontProperty(layers, "cellWidth"),
 		cellHeight: fontProperty(layers, "cellHeight"),
 	};
@@ -415,6 +477,7 @@ const fontMetricsCache = new WeakMap<FontIo, Map<string, Promise<CellFontMetrics
 
 function cachedFontMetrics(
 	faces: readonly string[],
+	weight: number,
 	dirs: readonly string[],
 	io: FontIo,
 	join: (...parts: string[]) => string,
@@ -424,10 +487,10 @@ function cachedFontMetrics(
 		cache = new Map();
 		fontMetricsCache.set(io, cache);
 	}
-	const key = `${faces.join(",")}\0${dirs.join("\0")}`;
+	const key = `${faces.join(",")}\0${weight}\0${dirs.join("\0")}`;
 	let lookup = cache.get(key);
 	if (lookup === undefined) {
-		lookup = findCellFontMetrics(faces, dirs, io, join);
+		lookup = findCellFontMetrics(faces, weight, dirs, io, join);
 		cache.set(key, lookup);
 	}
 	return lookup;
@@ -520,12 +583,15 @@ export async function windowsTerminalCellAspect(
 			join,
 		);
 		const config = fontConfigFromSettings(chosen.settings, profileId, fragments);
-		const metrics = await cachedFontMetrics(
+		const installed = await cachedFontMetrics(
 			config.faces,
+			config.weight,
 			[join(windowsDir, "Fonts"), join(chosen.local, "Microsoft", "Windows", "Fonts")],
 			io,
 			join,
 		);
+		// A face list ending in Cascadia (see `withFallbackFace`) renders with WT's own copy when Windows has none.
+		const metrics = installed ?? (BUNDLED_FACE_RE.test(config.faces.at(-1) ?? "") ? BUNDLED_CASCADIA : null);
 		return cellAspectFromFont(config, metrics, await io.windowDpi(native, windowsDir));
 	} catch (error) {
 		logger.debug("pi-tui: resolving Windows Terminal cell aspect failed", { error: String(error) });

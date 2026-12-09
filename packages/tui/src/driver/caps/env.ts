@@ -159,11 +159,12 @@ export interface EnvCapabilityContext extends ImageContext {
 /**
  * `PI_TUI_CELL_ASPECT`: the displayed text cell's width/height, for terminals
  * whose cell shape cannot be read (e.g. a portable Windows Terminal or a zoomed
- * one). Wins over anything detected. Null when unset or not a positive number.
+ * one). Wins over anything detected. Null when unset or outside the range a
+ * text cell can have (0.1..10), so a bad value falls back to detection.
  */
 export function cellAspectOverride(env: Env): number | null {
 	const value = Number(env.PI_TUI_CELL_ASPECT?.trim() || Number.NaN);
-	return Number.isFinite(value) && value > 0 ? value : null;
+	return value >= 0.1 && value <= 10 ? value : null;
 }
 
 /** The capabilities `env` implies before any probe reply. */
