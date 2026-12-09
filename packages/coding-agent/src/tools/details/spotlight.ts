@@ -40,8 +40,8 @@ export interface SpotlightOriginal {
 	windows?: SpotlightWindow[];
 	/**
 	 * One character per original line, from its first (at most {@link SPOTLIGHT_VIEW_LINES}): the line's rank among
-	 * the lines Spotlight scored, `0` (coldest) to `9` (hottest), `-` for a line it never scored. Lines past the end
-	 * are unscored.
+	 * the scored lines in view, `0` (coldest) to `9` (hottest), `-` for a line it never scored. Trailing unscored
+	 * lines are omitted, and heat outside the view is not recorded.
 	 */
 	heat: string;
 	/** Runs of original lines the model was shown verbatim, `[first, last]` 1-based positions in the original. */
@@ -218,9 +218,9 @@ export function heatRanks(scores: readonly (number | null)[]): (number | null)[]
 	return ranks;
 }
 
-/** The {@link SpotlightOriginal.heat} of per-line scores: each line's {@link heatRanks} rank in ten steps. */
-export function encodeHeat(scores: readonly (number | null)[]): string {
-	const ranks = heatRanks(scores.length > SPOTLIGHT_VIEW_LINES ? scores.slice(0, SPOTLIGHT_VIEW_LINES) : scores);
+/** Heat digits for per-line scores; a bounded view ranks its visible prefix only. Trailing blanks are implicit. */
+export function encodeHeat(scores: readonly (number | null)[], maxLines = scores.length): string {
+	const ranks = heatRanks(scores.length > maxLines ? scores.slice(0, maxLines) : scores);
 	let heat = "";
 	for (const rank of ranks) heat += rank === null ? "-" : String(Math.round(rank * 9));
 	return heat.replace(/-+$/, "");

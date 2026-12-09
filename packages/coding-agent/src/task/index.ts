@@ -9,7 +9,7 @@
  * Supports:
  *   - Single agent spawn per call (parallelism = parallel task calls)
  *   - Batch spawning + shared context per call when `task.batch` is enabled
- *   - Background execution through AsyncJobManager when `async.enabled` is enabled
+ *   - Background execution through AsyncJobManager for nonblocking agents
  *   - Progress tracking via JSON events
  *   - Session artifacts for debugging
  */
@@ -33,7 +33,7 @@ import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination
 import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -46,7 +46,7 @@ import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
-import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
+import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -69,7 +69,6 @@ import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
-import { cfgAsyncEnabled } from "../tools/settings";
 import {
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
@@ -155,7 +154,6 @@ interface TaskDescriptionOptions {
 	evalToolsEnabled: boolean;
 	structured: boolean;
 	steps: boolean;
-	asyncEnabled: boolean;
 	ircEnabled: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
@@ -200,7 +198,6 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
 		steps: options.steps,
-		asyncEnabled: options.asyncEnabled,
 		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
@@ -716,8 +713,7 @@ function asyncCallState(
  * Task tool - Delegate tasks to specialized agents.
  *
  * Each call spawns one subagent — or, with `task.batch`, one per `tasks[]`
- * item. When `async.enabled` is on, spawns run as AsyncJobManager jobs; when
- * disabled, the tool blocks until every spawn finishes.
+ * item. Blocking agents return inline; other spawns use the session’s job manager.
  */
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
 	readonly name = "task";
@@ -876,7 +872,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
-		if (!cfgAsyncEnabled.get(this.session.settings)) return "";
 		return prompt.render(taskAsyncContractTemplate, {
 			waitTool: hasWaitTool(this.session),
 		});
@@ -914,7 +909,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
-			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
@@ -984,6 +978,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!manager) {
 			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
 				settings: this.session.settings,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
 			});
 			this.session.agentOutputManager = manager;
 		}
@@ -1060,8 +1055,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		} catch {
 			return undefined;
 		}
-		const detached =
-			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
+		const detached = this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
 		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
@@ -1209,8 +1203,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// `blocking: true` runs inline on this turn (the parent waits on its
 		// result); every other item becomes a background job when async
 		// execution is available.
-		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
-		const manager = asyncEnabled ? this.session.asyncJobManager : undefined;
+		const manager = this.session.asyncJobManager;
 		const asyncItems = manager ? spawnItems.filter((_, index) => !itemBlocking[index]) : [];
 		// Runs started while the call streamed. An item runs detached iff it
 		// becomes a background job here; a run launched under the other mode
@@ -1228,12 +1221,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const ircEnabled = isSessionIrcEnabled(this.session);
 
 		if (!manager || asyncItems.length === 0) {
-			// Sync fallback: async execution disabled, orphaned host that never
-			// wired a job manager, or every item's agent type declares
-			// `blocking: true`.
-			if (asyncEnabled && !this.session.asyncJobManager) {
-				logger.warn("task: no AsyncJobManager registered; falling back to sync execution");
-			}
+			// Blocking agents and standalone hosts without a job manager return inline.
 			const advisory = this.session.suppressSpawnAdvisory
 				? undefined
 				: composeSpawnAdvisory({
@@ -1598,8 +1586,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const isolated = spawnParams.isolated === true;
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
-			const transcriptAvailable = await hasResolvableTranscript(agentId);
-			const ref = AgentRegistry.global().get(agentId);
+			const caller = {
+				sessionFile: this.session.getSessionFile() ?? undefined,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
+			};
+			const transcriptAvailable = await hasResolvableTranscript(agentId, caller);
+			const candidate = AgentRegistry.global().get(agentId);
+			const ref =
+				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
 				agentId,
 				aborted,
@@ -1688,6 +1682,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
+					// Publish the aborted card before throwing: nothing else settles a run that never started.
+					await reportProgress(
+						`Aborted background task ${agentId} before execution`,
+						buildDetails() as unknown as Record<string, unknown>,
+					);
 					throw new Error("Aborted before execution");
 				}
 				try {

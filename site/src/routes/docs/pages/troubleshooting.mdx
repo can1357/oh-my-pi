@@ -75,7 +75,7 @@ omp retries failed requests on its own (`retry.enabled`, on by default, up to `r
 | A turn failed partway | Press `F5` or run `/retry`. |
 | Requests to the provider keep failing the same way | Run `/fresh` to reset the connection state with the provider, then retry. The transcript does not change. |
 | Everything got slower late in a long session | The context is full. Run `/context` to see what uses it, then `/compact`. See [Context & compaction](/docs/context). |
-| omp is waiting and you do not know for what | Run `/jobs` to see background jobs, and `/hub` to see subagents. A pending approval or question also blocks the turn. |
+| omp is waiting and you do not know for what | The lines under the working row name the background jobs still running. Run `/jobs` for all of them, and `/hub` to see subagents. A pending approval or question also blocks the turn. |
 | A shell command never returns | It may be waiting for input. Press `Esc`, then ask omp to run it without prompts or in the background. |
 | The model is slow, not omp | Try `/fast` on models that support it, or switch models with `/switch`. |
 | The interface itself is sluggish or frozen | Run `/debug` and choose **Report: performance issue**. If you cannot type, run `omp debug profile <pid>` from another terminal. |
