@@ -15,7 +15,7 @@
  */
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { WritethroughCallback } from "../lsp";
@@ -321,21 +321,29 @@ export async function repairParseRegression(
 	return undefined;
 }
 
-/** A committed auto-repair, for the edit tool's result message. */
-export interface EditAutoRepairOutcome {
-	/** Unified diff of the repair (broken on-disk content → repaired content). */
-	diff: string;
-	/** `provider/id` of the model that produced the repair. */
-	model: string;
-	attempts: number;
-}
+/** Outcome of an auto-repair attempt, for the edit tool's result message. */
+export type EditAutoRepairOutcome =
+	| {
+			status: "repaired";
+			/** Unified diff of the repair (broken on-disk content → repaired content). */
+			diff: string;
+			/** `provider/id` of the model that produced the repair. */
+			model: string;
+			attempts: number;
+	  }
+	| {
+			status: "skipped";
+			reason: "changed" | "removed" | "unreadable";
+	  };
 
 /**
  * Attempt to auto-repair a committed edit that introduced a parse failure,
  * writing the repaired content through the edit tool's LSP writethrough.
  * Gated on `edit.autoRepair.enabled` and the `smol` role resolving to an
- * authenticated model. Returns `undefined` whenever repair is unavailable,
- * unsafe (file changed or recovered on its own), or rejected by validation.
+ * authenticated model. Returns `{ status: "skipped", reason }` when the file
+ * changed or became unreadable on disk while the repair model ran, and
+ * `undefined` when repair is unavailable, already parses, or is rejected by
+ * validation.
  */
 export async function attemptEditAutoRepair(options: {
 	session: ToolSession;
@@ -366,12 +374,14 @@ export async function attemptEditAutoRepair(options: {
 	// Repair against the bytes on disk, not the snapshot: a later operation in
 	// the same call or a format-on-write pass may have moved the file since the
 	// observation — and may even have restored the parse.
-	let current: string;
+	const file = Bun.file(snapshot.path);
+	let currentBytes: Uint8Array;
 	try {
-		current = await Bun.file(snapshot.path).text();
+		currentBytes = await file.bytes();
 	} catch {
 		return undefined;
 	}
+	const current = await new Blob([currentBytes]).text();
 	if (parsesSource(current, snapshot.path)) return undefined;
 
 	const modelName = `${model.provider}/${model.id}`;
@@ -381,7 +391,11 @@ export async function attemptEditAutoRepair(options: {
 	const timeout = AbortSignal.timeout(REPAIR_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const complete = async (builtPrompt: string): Promise<string> => {
-		const journal = journalCompletion(session.sessionManager, { purpose: "edit-repair", role: "smol" });
+		const journal = journalCompletion(session.sessionManager, {
+			purpose: "edit-repair",
+			role: "smol",
+			usageOnly: true,
+		});
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
@@ -397,7 +411,7 @@ export async function attemptEditAutoRepair(options: {
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, builtPrompt);
+				journal?.(attempt);
 				return attempt;
 			},
 			{ signal, provider: model.provider },
@@ -418,9 +432,27 @@ export async function attemptEditAutoRepair(options: {
 	};
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);
+	// Re-check disk before writing or returning: the repair model can take
+	// seconds, so a concurrent editor save or external tool may have modified
+	// or removed the file in the meantime.
+	let latestBytes: Uint8Array;
+	try {
+		latestBytes = await file.bytes();
+	} catch (error) {
+		const reason = isEnoent(error) ? "removed" : "unreadable";
+		logger.debug("Edit auto-repair skipped: file unreadable on disk during repair", {
+			path: snapshot.path,
+			reason,
+		});
+		return { status: "skipped", reason };
+	}
+	if (Buffer.compare(latestBytes, currentBytes) !== 0) {
+		logger.debug("Edit auto-repair skipped: file changed on disk during repair", { path: snapshot.path });
+		return { status: "skipped", reason: "changed" };
+	}
 	if (!repair) return undefined;
 
-	const written = await writethrough(snapshot.path, repair.content, options.signal, Bun.file(snapshot.path));
+	const written = await writethrough(snapshot.path, repair.content, options.signal, file);
 	session.recordFileChange?.({ path: snapshot.path, tool: "edit", before: current, after: written.finalContent });
 	logger.debug("Edit auto-repair applied", {
 		path: snapshot.path,
@@ -428,5 +460,5 @@ export async function attemptEditAutoRepair(options: {
 		regionLines: repair.region.bEnd - repair.region.bStart,
 	});
 	const diffResult = editDiffString(current, repair.content, snapshot.path);
-	return { diff: diffResult.diff, model: modelName, attempts: repair.attempts };
+	return { status: "repaired", diff: diffResult.diff, model: modelName, attempts: repair.attempts };
 }

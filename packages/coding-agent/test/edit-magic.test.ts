@@ -9,6 +9,8 @@ import { EditTool, magicEditSchema } from "@oh-my-pi/pi-coding-agent/edit";
 import { applyDescribedChange, parseMagicInput } from "@oh-my-pi/pi-coding-agent/edit/magic";
 import { applyReplace, readBufferLines } from "@oh-my-pi/pi-coding-agent/edit/magic-tools";
 import { fileViews } from "@oh-my-pi/pi-coding-agent/edit/magic-view";
+import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -445,12 +447,18 @@ describe("edit tool in magic mode", () => {
 	function magicTool(
 		cwd: string,
 		respond: (messages: Message[], model: Model<Api>) => AssistantMessage,
-		options: { settings?: Record<string, string>; roles?: Record<string, string>; models?: Model<Api>[] } = {},
+		options: {
+			settings?: Record<string, string>;
+			roles?: Record<string, string>;
+			models?: Model<Api>[];
+			sessionManager?: SessionManager;
+		} = {},
 	) {
 		const settings = Settings.isolated({ "edit.mode": "magic", ...options.settings });
 		const roles: Record<string, string> = { smol: "llama.cpp/apply-model", ...options.roles };
 		for (const role in roles) settings.setModelRole(role, roles[role]);
 		const session = makeSession(cwd, settings, {
+			sessionManager: options.sessionManager,
 			modelRegistry: {
 				getAvailable: () => options.models ?? [APPLY_MODEL],
 				getApiKey: async () => "test-key",
@@ -572,6 +580,28 @@ describe("edit tool in magic mode", () => {
 		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE);
 		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 2;\n");
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
+	});
+
+	it("journals magic-edit usage without persisting file excerpts", async () => {
+		const cwd = await dirWith({ "sample.ts": SOURCE });
+		const sessionManager = SessionManager.inMemory();
+		const billedTool = toolMsg([replace("return sum;", "return sum + 1;")]);
+		billedTool.usage.cost.total = 0.25;
+		const billedDone = textMsg("DONE");
+		billedDone.usage.cost.total = 0.15;
+		const { tool } = magicTool(cwd, messages => (messages.length === 1 ? billedTool : billedDone), {
+			sessionManager,
+		});
+		const result = await tool.execute("call", { input: "# sample.ts\n- Make total return sum + 1." });
+		expect(result.isError).toBeFalsy();
+		const journaled = sessionManager
+			.getEntries()
+			.filter((entry): entry is ModelUsageEntry => entry.type === "model_usage");
+		expect(journaled).toHaveLength(2);
+		expect(journaled.every(entry => entry.purpose === "magic-edit")).toBe(true);
+		expect(journaled.map(entry => entry.usage.cost.total)).toEqual([0.25, 0.15]);
+		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
+		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.4, 10);
 	});
 });
 

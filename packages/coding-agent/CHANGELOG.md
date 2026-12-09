@@ -109,6 +109,9 @@
 - Redis session storage whose key prefix contains `*`, `?`, `[`, `]` or `\` (such as `project[qa]:`) now keeps listing its own sessions after a refresh or restart, and no longer lists sessions stored under a similar prefix ([#22263](https://github.com/can1357/oh-my-pi/pull/22263) by [@sjawhar](https://github.com/sjawhar)).
 - `omp size-bench` no longer underestimates models that reason even with reasoning disabled: they get room to finish their answer, and replies cut off before answering are reported as unscored instead of counting as refusals or wrong guesses.
 - Remote (Anthropic) compaction no longer records kept tool calls as `No result provided` in its summary when an extension's `context` hook adds a message to each request ([#22308](https://github.com/can1357/oh-my-pi/issues/22308))
+### Fixed
+
+- Stopped `edit.autoRepair` from overwriting files saved concurrently while the repair model runs, and omitted prompt and reply payloads from `model_usage.completion` entries for `edit.autoRepair` and magic edits ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 

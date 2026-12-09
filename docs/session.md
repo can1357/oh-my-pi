@@ -244,9 +244,10 @@ identified by `purpose`.
   entry's `parentId` (`title-fork`, `recap`, `btw`). `reply` is the raw reply
   before parsing, or the tool arguments as JSON when the call answered through
   a forced tool call. Either side is left out, never truncated, when it exceeds
-  4,000 characters (a diff, a transcript). Calls whose result the session
-  already stores (`compaction:<method>`, `branch-summary`, `web-search`,
-  `image-gen`, `image-describe`) journal usage and timing only. Compaction
+  4,000 characters (a diff, a transcript). Calls whose content or result the
+  session already stores (`compaction:<method>`, `branch-summary`, `web-search`,
+  `image-gen`, `image-describe`, `edit-repair`, `magic-edit`) journal usage and
+  timing only so file contents and edit diffs are not duplicated. Compaction
   purposes name the method that made the request: `compaction:remote`
   (provider-native compaction, including OpenAI `/responses/compact` and V2
   streaming), `compaction:soft` (local summary requests), `compaction:handoff`
