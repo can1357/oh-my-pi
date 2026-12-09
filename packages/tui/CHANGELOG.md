@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Terminal pickers now skip disabled items on mouse click, hover, wheel scroll, and `Home`/`End`, and consume non-option clicks and drags so dock-mounted pickers do not leak pointer events ([#22330](https://github.com/can1357/oh-my-pi/pull/22330) by [@ltlly](https://github.com/ltlly))
 - Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
 ## [19.4.9] - 2026-12-08
