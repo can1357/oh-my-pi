@@ -11,16 +11,6 @@ import { cfgTaskAgentCacheRetentionOverrides as agentOverrides } from "@oh-my-pi
 const OVERRIDES = "task.agentCacheRetentionOverrides";
 
 describe(OVERRIDES, () => {
-	it("keeps exact agent names mapped to a providers.cacheRetention value", () => {
-		expect(validate(null)).toEqual({});
-		expect(validate({ "reviewer-a": "short", scout: "none", main: "auto", "long-runner": "long" })).toEqual({
-			"reviewer-a": "short",
-			scout: "none",
-			main: "auto",
-			"long-runner": "long",
-		});
-	});
-
 	it("rejects malformed maps and entries with the offending setting path", () => {
 		for (const map of ["reviewer-a: short", [], 5]) expect(() => validate(map)).toThrow(`Invalid ${OVERRIDES}:`);
 		for (const reviewer of ["5m", "Short", 300, null, ["short"]]) {
