@@ -33,7 +33,8 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import printYieldReminderTemplate from "../prompts/system/print-yield-reminder.md" with { type: "text" };
-import { finalizeSubprocessOutput, isAsyncResultInjection } from "../task/executor";
+import { isAsyncResultInjection } from "../session/async-job-delivery";
+import { finalizeSubprocessOutput } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
 import { resetYieldTurnState } from "../tools/yield";
@@ -431,8 +432,15 @@ async function runPrintModeCore(
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
-		if (yieldHandler && event.type === "message_start" && yielded && isAsyncResultInjection(event.message)) {
-			// A background result arriving after a recorded yield supersedes it, as in the task executor:
+		if (
+			yieldHandler &&
+			event.type === "message_start" &&
+			yielded &&
+			!yieldAbortSent &&
+			isAsyncResultInjection(event.message)
+		) {
+			// A background result arriving after a recorded yield supersedes it, as in the task executor, unless
+			// the run is already being ended on a forced final yield (the executor's aborted-run guard):
 			// the model must yield again, and the ladder demands it if it does not.
 			resetYieldState();
 		}
@@ -667,6 +675,9 @@ async function runPrintModeCore(
 				const last = session.getLastAssistantMessage();
 				if (!last || last.stopReason === "error") break;
 				if (session.costCapRefusal !== costCapRefusalBeforeTurn) break;
+				// A run still open here is a scheduling pause (without `async.printWake` nothing waited for it):
+				// something can wake it, so a reminder would not count yet.
+				if (session.isRunActive) break;
 				attempt++;
 				const final = attempt === MAX_YIELD_REMINDERS;
 				const reminder = prompt.render(printYieldReminderTemplate, {
@@ -688,7 +699,9 @@ async function runPrintModeCore(
 						await session.waitForIdle();
 					} catch (error) {
 						failed = true;
-						if (!signalTeardownActive()) {
+						// An abort print mode sent itself (forced section, deadline) rejects the prompt: not a failure.
+						const deadlinePassed = options.deadline !== undefined && Date.now() >= options.deadline;
+						if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
 							writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
 						}
 					} finally {
@@ -697,7 +710,11 @@ async function runPrintModeCore(
 				})();
 				if ((await expires(turn)) && !(yielded && !session.isRunActive)) {
 					deadlineExpired = true;
-					writeStderrLine("Error: --max-time reached before the model called yield.");
+					writeStderrLine(
+						yielded
+							? "Error: --max-time reached before the run ended; any running jobs were cancelled."
+							: "Error: --max-time reached before the model called yield.",
+					);
 					break;
 				}
 				if (failed) break;
