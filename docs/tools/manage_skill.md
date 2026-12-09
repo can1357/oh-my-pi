@@ -41,7 +41,7 @@
 2. Schema validation requires both `description` and `body` for `create` / `update`; `delete` needs only `name`.
 3. `delete` calls `deleteManagedSkill(name)`, then refreshes active skills when the callback exists.
 4. `create` normalizes the name and checks whether an active authored skill already owns it; if yes, it returns an error result without writing.
-5. Unless `distinct: true`, `create` scores the name and description against every managed skill (diacritic-folded word overlap, `autolearn.similarSkillThreshold`, default `0.2`) and returns the up-to-5 best matches as an error result without writing.
+5. Unless `distinct: true`, `create` scores the name and description against every managed skill (diacritic-folded word overlap, weighted by how rare each word is across managed skills so a shared project prefix adds little; `autolearn.similarSkillThreshold`, default `0.2`) and returns the up-to-5 best matches as an error result without writing.
 6. `create` / `update` call `writeManagedSkill(...)`, which normalizes/validates the name, sanitizes generated frontmatter, stamps provenance (see Notes), serializes same-name in-process writes, and writes `SKILL.md` under the managed-skills root.
 7. After a successful create/update, the tool refreshes active skills when the callback exists, so an interactive session can discover the change immediately.
    A refresh failure propagates after the filesystem mutation; it does not roll the skill back.

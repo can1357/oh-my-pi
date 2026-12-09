@@ -34,6 +34,19 @@ describe("rankSimilarSkills", () => {
 		expect(similar.map(skill => skill.name)).toEqual([ctor.name]);
 	});
 
+	it("does not hold a create that shares only a common project prefix", () => {
+		const crm = [
+			entry("crm-deploy-staging", "Deploy the CRM to staging with Jenkins"),
+			entry("crm-lead-import", "Diagnose a failed lead file import"),
+			entry("crm-call-analysis", "Analyze monthly call logs per employee"),
+			entry("crm-revenue-formula", "Change the revenue formula and verify on prod"),
+			entry("crm-order-filter", "Add a filter to the orders list"),
+		];
+		expect(rankSimilarSkills("crm-export-csv", "Export the orders table as CSV", crm, 0.2)).toEqual([]);
+		const similar = rankSimilarSkills("crm-import-leads", "Diagnose a failed lead import file", crm, 0.2);
+		expect(similar.map(skill => skill.name)).toEqual(["crm-lead-import"]);
+	});
+
 	it("returns the best matches first, capped", () => {
 		const many = Array.from({ length: MAX_SIMILAR_SKILLS + 2 }, (_, i) =>
 			entry(`deploy-staging-${i}`, `Deploy the app to staging, variant ${"x".repeat(i + 3)}`),

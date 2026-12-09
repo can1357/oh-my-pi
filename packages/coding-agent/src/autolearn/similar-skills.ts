@@ -4,6 +4,8 @@
  * A create is checked against every managed skill so the writing agent sees
  * the closest existing ones and chooses between updating one and confirming a
  * distinct skill. The score is a recall-oriented shortlist, not a verdict.
+ * Words are weighted by rarity across the skills compared, so a project
+ * prefix shared by many skills (`crm-v4-…`) adds little on its own.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
 import similarSkillsHeldTemplate from "../prompts/tools/similar-skills-held.md" with { type: "text" };
@@ -44,11 +46,25 @@ function words(text: string): Set<string> {
 	return out;
 }
 
-function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
-	if (a.size === 0 || b.size === 0) return 0;
+/** Smoothed inverse document frequency: a word in every skill still weighs `log 2`, so tiny libraries keep matching. */
+function rarityWeights(vectors: readonly SkillWords[]): Map<string, number> {
+	const docs = new Map<string, number>();
+	for (const vector of vectors) for (const word of vector.all) docs.set(word, (docs.get(word) ?? 0) + 1);
+	const weights = new Map<string, number>();
+	for (const [word, count] of docs) weights.set(word, Math.log(1 + vectors.length / count));
+	return weights;
+}
+
+function weightedJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>, weights: Map<string, number>): number {
 	let shared = 0;
-	for (const word of a) if (b.has(word)) shared++;
-	return shared / (a.size + b.size - shared);
+	let union = 0;
+	for (const word of a) {
+		const weight = weights.get(word) ?? 0;
+		union += weight;
+		if (b.has(word)) shared += weight;
+	}
+	for (const word of b) if (!a.has(word)) union += weights.get(word) ?? 0;
+	return union === 0 ? 0 : shared / union;
 }
 
 interface SkillWords {
@@ -61,9 +77,9 @@ function skillWords(name: string, description: string): SkillWords {
 	return { name: words(nameText), all: words(`${nameText} ${description}`) };
 }
 
-/** Best of name-word and name+description-word overlap, in [0, 1]. */
-function score(a: SkillWords, b: SkillWords): number {
-	return Math.max(jaccard(a.name, b.name), jaccard(a.all, b.all));
+/** Best of name-word and name+description-word weighted overlap, in [0, 1]. */
+function score(a: SkillWords, b: SkillWords, weights: Map<string, number>): number {
+	return Math.max(weightedJaccard(a.name, b.name, weights), weightedJaccard(a.all, b.all, weights));
 }
 
 export interface SimilarSkill {
@@ -84,12 +100,14 @@ export function rankSimilarSkills(
 ): SimilarSkill[] {
 	if (threshold <= 0) return [];
 	const target = skillWords(name, description);
-	return entries
-		.filter(entry => entry.name !== name)
-		.map(entry => ({
+	const others = entries.filter(entry => entry.name !== name);
+	const vectors = others.map(entry => skillWords(entry.name, entry.description));
+	const weights = rarityWeights([...vectors, target]);
+	return others
+		.map((entry, index) => ({
 			name: entry.name,
 			description: entry.description,
-			score: score(target, skillWords(entry.name, entry.description)),
+			score: score(target, vectors[index], weights),
 		}))
 		.filter(candidate => candidate.score >= threshold)
 		.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
@@ -115,6 +133,7 @@ export function groupSimilarSkills(
 	threshold = SIMILAR_GROUP_THRESHOLD,
 ): ManagedSkillEntry[][] {
 	const vectors = entries.map(entry => skillWords(entry.name, entry.description));
+	const weights = rarityWeights(vectors);
 	const parent = entries.map((_, index) => index);
 	const root = (index: number): number => {
 		while (parent[index] !== index) {
@@ -125,7 +144,7 @@ export function groupSimilarSkills(
 	};
 	for (let i = 0; i < entries.length; i++) {
 		for (let j = i + 1; j < entries.length; j++) {
-			if (score(vectors[i], vectors[j]) >= threshold) parent[root(i)] = root(j);
+			if (score(vectors[i], vectors[j], weights) >= threshold) parent[root(i)] = root(j);
 		}
 	}
 	const groups = new Map<number, ManagedSkillEntry[]>();

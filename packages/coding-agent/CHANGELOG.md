@@ -4,7 +4,7 @@
 
 ### Added
 
-- Auto-learn holds back a managed-skill `create` (from `manage_skill` or `learn`) when existing managed skills look similar, and lists them so the agent merges into one with `update` or confirms with `distinct: true`; tune with `autolearn.similarSkillThreshold` (`0` turns it off). `/skills learned --similar` groups near-duplicate learned skills for review ([#22252](https://github.com/can1357/oh-my-pi/pull/22252) by [@Suharaz](https://github.com/Suharaz)).
+- Auto-learn holds back a managed-skill `create` (from `manage_skill` or `learn`) when existing managed skills look similar (word overlap weighted by rarity, so a shared project prefix alone does not count), and lists them so the agent merges into one broader skill with `update` or confirms with `distinct: true`; tune with `autolearn.similarSkillThreshold` (`0` turns it off). `/skills learned --similar` groups near-duplicate learned skills for review ([#22252](https://github.com/can1357/oh-my-pi/pull/22252) by [@Suharaz](https://github.com/Suharaz)).
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
 
