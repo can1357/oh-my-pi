@@ -235,6 +235,10 @@ function streamTail(diff: string, inner: number, budget: number): { text: string
 
 function streamRows(theme: Theme, diff: string, path: string, expanded: boolean, inner: number): string[] {
 	if (!diff) return [];
+	// The live preview keeps 896c4bb17b7's viewport budget even expanded: an
+	// uncapped growing diff re-renders the whole card on every frame while the
+	// args stream, and rows past the viewport could not be reached anyway.
+	// The whole pending diff reviews in the approval dialog's Details.
 	const budget = expanded ? PREVIEW_WINDOW_ROWS : Math.min(STREAM_ROWS, PREVIEW_WINDOW_ROWS);
 	const tail = streamTail(diff, inner, budget);
 	const rows = ["", ""];
