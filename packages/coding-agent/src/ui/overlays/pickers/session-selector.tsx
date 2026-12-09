@@ -26,7 +26,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
-import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatBytes, logger, sanitizeText, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
@@ -137,6 +137,8 @@ interface NativeWindow {
 /** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
 const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
+const line = (text: string): string => flattenLine(sanitizeText(text));
+
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
 	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
@@ -237,7 +239,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	/** The delete question's highlighted answer in the terminal (`Yes` first). */
 	const deleteAnswer = signal<"yes" | "no">("yes");
 	const rename = signal<{ session: SessionSelectorEntry; line: LineState } | undefined>(undefined);
-	const initialSearchText = props.initialQuery ?? "";
+	const initialSearchText = line(props.initialQuery ?? "");
 	const search = signal<LineState>({ text: initialSearchText, cursor: initialSearchText.length });
 	const folderSessions = signal<readonly SessionSelectorEntry[]>(props.sessions);
 	/** Prompt-history matches of `query` (scoped to folder unless `scope === "all"`). */
@@ -271,24 +273,29 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
+	let listingComplete = !props.completeSessions;
 	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
 	const adoptComplete = (
 		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
 		listingScope: "folder" | "all",
 	): void => {
-		void complete?.then(
-			sessions => {
-				const target = listingScope === "folder" ? folderSessions : global;
-				if (!alive || target.peek() === sessions) return;
-				batch(() => {
-					target.set(sessions);
-					if (scope() !== listingScope) return;
-					fuzzy.set(undefined);
-					if (!settleCancelledForSelection && !semantic() && !semanticRunning()) scheduleSettle(query());
-				});
-			},
-			() => {},
-		);
+		void complete
+			?.then(
+				sessions => {
+					const target = listingScope === "folder" ? folderSessions : global;
+					if (!alive || target.peek() === sessions) return;
+					batch(() => {
+						target.set(sessions);
+						if (scope() !== listingScope) return;
+						fuzzy.set(undefined);
+						if (!settleCancelledForSelection && !semantic() && !semanticRunning()) scheduleSettle(query());
+					});
+				},
+				() => {},
+			)
+			.finally(() => {
+				if (listingScope === "folder") listingComplete = true;
+			});
 	};
 	adoptComplete(props.completeSessions, "folder");
 
@@ -492,8 +499,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!searcher || !q || confirmDelete() || rename()) return;
 		cancelSettle();
 		abortSemantic();
-		const sessions = all();
-		if (sessions.length === 0) {
+		const runScope = scope();
+		const waitingForComplete = Boolean(props.completeSessions && !listingComplete && runScope === "folder");
+		if (!waitingForComplete && all().length === 0) {
 			batch(() => {
 				semantic.set(new Map());
 				semanticRunning.set(false);
@@ -504,13 +512,27 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		const controller = new AbortController();
 		semanticAbort = controller;
-		const runScope = scope();
 		batch(() => {
 			semanticRunning.set(true);
 			errorOpen.set(false);
-			message.set({ kind: "loading", text: "Searching sessions…" });
+			message.set({ kind: "loading", text: waitingForComplete ? "Loading sessions…" : "Searching sessions…" });
 		});
 		try {
+			if (waitingForComplete) {
+				await untilAborted(controller.signal, () => props.completeSessions!.catch(() => {}));
+				if (controller.signal.aborted || !alive || query() !== q || scope() !== runScope) return;
+				message.set({ kind: "loading", text: "Searching sessions…" });
+			}
+			const sessions = all();
+			if (sessions.length === 0) {
+				batch(() => {
+					semantic.set(new Map());
+					semanticRunning.set(false);
+					errorOpen.set(false);
+					message.set(undefined);
+				});
+				return;
+			}
 			const outcome = await searcher({
 				query: q,
 				sessions,
@@ -528,6 +550,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					semanticRunning.set(false);
 					showError(new Error(outcome.notice ?? "Semantic search is unavailable"));
 				});
+				if (!settleCancelledForSelection && !semantic() && query() === q && scope() === runScope) {
+					scheduleSettle(q);
+				}
 				return;
 			}
 			const byPathMap = new Map(outcome.hits.map(hit => [hit.path, hit]));
@@ -544,6 +569,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				semanticRunning.set(false);
 				showError(err);
 			});
+			if (!settleCancelledForSelection && !semantic() && query() === q && scope() === runScope) {
+				scheduleSettle(q);
+			}
 		} finally {
 			if (semanticAbort === controller) semanticAbort = undefined;
 		}
@@ -551,14 +579,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 
 	const initialTrimmed = initialSearchText.trim();
 	if (props.autoSemanticSearch && initialTrimmed && props.semanticSearch) {
-		void (async () => {
-			if (props.completeSessions) {
-				await Promise.race([props.completeSessions.catch(() => {}), Bun.sleep(1500)]);
-			}
-			if (alive && query() === initialTrimmed) {
-				await runSemanticSearch();
-			}
-		})();
+		void runSemanticSearch();
 	} else if (initialTrimmed) {
 		scheduleSettle(initialSearchText);
 	}
@@ -588,8 +609,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
+			const wasSemanticRunning = semanticRunning.peek();
 			clearSemantic();
-			message.set(undefined);
+			if (message()?.kind !== "loading" || wasSemanticRunning) message.set(undefined);
 			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
 			resetWindow(0);
@@ -669,11 +691,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		});
 	};
-	const showError = (err: unknown): void =>
+	const showError = (err: unknown): void => {
+		const msg = err instanceof Error ? err.message : String(err);
 		batch(() => {
-			message.set({ kind: "error", text: `Error: ${err instanceof Error ? err.message : String(err)}` });
+			message.set({ kind: "error", text: `Error: ${truncate(line(msg), 180)}` });
 			errorOpen.set(true);
 		});
+	};
 	const requestRename = (): void => {
 		const session = selected();
 		if (!session || !props.onRename || confirmDelete() || rename()) return;
@@ -744,6 +768,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (!global()) {
 			if (!props.loadAllSessions) return;
 			toggling = true;
+			abortSemantic();
+			semanticRunning.set(false);
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
@@ -870,7 +896,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const parent = byPath()(file);
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
 	};
-	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
 	const highlightSpans = (text: string, ranges: readonly [number, number][]): TspSpan[] => {
 		const spans: TspSpan[] = [];
 		let pos = 0;
@@ -882,8 +907,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (pos < text.length) spans.push({ t: text.slice(pos) });
 		return spans;
 	};
-	/** One line of transcript text, as excerpts reach a row. */
-	const line = (text: string): string => flattenLine(sanitizeText(text));
+	/** Lazily computes and caches each row's matching passage for the current query + history wave. */
 	const passageFor = structural(() => {
 		const sem = semantic();
 		if (sem) {

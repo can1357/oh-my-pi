@@ -52,11 +52,13 @@ import type { CostGateApi } from "./cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "./model-usage-journal";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { listSessionRecaps } from "./session-index";
-import { visitEntriesFromFile } from "./session-loader";
+import { visitEntriesFromFileStream } from "./session-loader";
 import { textContent } from "./transcript/transcript-entry";
 import {
 	isTranscriptIndexFresh,
+	type TranscriptMessageRecord,
 	type TranscriptRole,
+	transcriptMatchedMessages,
 	transcriptMatches,
 	transcriptSessionIds,
 	transcriptSessionMessages,
@@ -254,7 +256,7 @@ function parseRerankResponse(
 	return [...bestById.values()].sort((a, b) => b.score - a.score);
 }
 
-async function resolveSmolRunner(options: ResumeSearchOptions): Promise<SmolRunner | undefined> {
+async function resolveSmolRunner(options: ResumeSearchOptions, combined: AbortSignal): Promise<SmolRunner | undefined> {
 	if (options.completeSmol) return options.completeSmol;
 	const { settings, registry, sessionModel, sessionId, usageLedger, costGate } = options;
 	const offline = cfgOffline.get(settings);
@@ -264,12 +266,17 @@ async function resolveSmolRunner(options: ResumeSearchOptions): Promise<SmolRunn
 	const pool = offline ? available.filter(candidate => candidate.provider === activeProvider) : available;
 	const model = resolveRoleSelection(["smol"], settings, pool)?.model;
 	if (!model) return undefined;
-	const apiKey = await registry.getApiKey(model, sessionId);
+	const apiKey = await untilAborted(combined, () => registry.getApiKey(model, sessionId));
+	throwIfAborted(options.signal);
 	if (!apiKey) return undefined;
 
 	const modelName = `${model.provider}/${model.id}`;
 	return async (promptText: string, signal: AbortSignal, maxTokens: number): Promise<string> => {
-		const journal = journalCompletion(usageLedger, { purpose: "resume-search:smol", role: "smol" });
+		const journal = journalCompletion(usageLedger, {
+			purpose: "resume-search:smol",
+			role: "smol",
+			usageOnly: true,
+		});
 		const response = await retryTransientCompletion(
 			async () => {
 				costGate?.admit();
@@ -285,7 +292,7 @@ async function resolveSmolRunner(options: ResumeSearchOptions): Promise<SmolRunn
 					},
 				);
 				costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, promptText);
+				journal?.(attempt);
 				return attempt;
 			},
 			{ signal, provider: model.provider },
@@ -348,6 +355,10 @@ function buildSessionCard(
 	if (recap) {
 		lines.push(`recap: ${truncate(sanitizeLine(recap), 200)}`);
 	}
+	if (excerpts.length > 0) {
+		const joined = excerpts.slice(0, 2).map(sanitizeLine).filter(Boolean).join(" | ");
+		if (joined) lines.push(`excerpts: ${truncate(joined, 180)}`);
+	}
 	const first = sanitizeLine(session.firstMessage);
 	if (first && first !== title) {
 		lines.push(`first: ${truncate(first, 160)}`);
@@ -356,36 +367,74 @@ function buildSessionCard(
 	if (lastPrompt && lastPrompt !== first && lastPrompt !== title) {
 		lines.push(`last: ${truncate(lastPrompt, 120)}`);
 	}
-	if (excerpts.length > 0) {
-		const joined = excerpts.slice(0, 2).map(sanitizeLine).filter(Boolean).join(" | ");
-		if (joined) lines.push(`excerpts: ${truncate(joined, 180)}`);
-	}
 	return truncate(lines.join("\n"), CARD_MAX_CHARS);
 }
 
 interface SimpleMessage {
+	readonly id?: number;
+	readonly at?: number;
 	readonly role: TranscriptRole;
 	readonly text: string;
 }
 
-async function readFallbackJsonlMessages(filePath: string): Promise<SimpleMessage[]> {
+function centerPassageAroundHit(text: string, hit: { start: number; end: number }, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const half = Math.floor(maxChars / 2);
+	const center = Math.floor((hit.start + hit.end) / 2);
+	let start = Math.max(0, center - half);
+	let end = start + maxChars;
+	if (end > text.length) {
+		end = text.length;
+		start = Math.max(0, end - maxChars);
+	}
+	const prefix = start > 0 ? "…" : "";
+	const suffix = end < text.length ? "…" : "";
+	const budget = Math.max(1, maxChars - prefix.length - suffix.length);
+	if (end - start > budget) {
+		end = start + budget;
+	}
+	if (start > 0) {
+		const code = text.charCodeAt(start);
+		if (code >= 0xdc00 && code <= 0xdfff) start++;
+	}
+	if (end < text.length) {
+		const code = text.charCodeAt(end - 1);
+		if (code >= 0xd800 && code <= 0xdbff) end--;
+	}
+	return `${prefix}${text.slice(start, end)}${suffix}`;
+}
+
+function firstQueryHit(text: string, wordQueries: readonly WordQuery[]): { start: number; end: number } | undefined {
+	for (const wq of wordQueries) {
+		const hit = wq.locate(text);
+		if (hit) return hit;
+	}
+	return undefined;
+}
+
+async function readFallbackJsonlMessages(filePath: string, combined: AbortSignal): Promise<SimpleMessage[]> {
 	const collected: SimpleMessage[] = [];
-	let totalBytes = 0;
 	try {
-		await visitEntriesFromFile(filePath, entry => {
-			if (entry.type !== "message") return;
-			const role = entry.message.role;
-			if (role !== "user" && role !== "assistant") return;
-			const content = entry.message.content;
-			const text =
-				typeof content === "string" || Array.isArray(content)
-					? sanitizeLine(textContent(content as string | ReadonlyArray<{ type: string; text?: string }>, " "))
-					: "";
-			if (!text) return;
-			collected.push({ role, text });
-			totalBytes += text.length;
-			if (totalBytes >= JSONL_FALLBACK_MAX_BYTES) return false;
-		});
+		await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				if (combined.aborted) return false;
+				if (entry.type !== "message") return;
+				const role = entry.message.role;
+				if (role !== "user" && role !== "assistant") return;
+				const content = entry.message.content;
+				const text =
+					typeof content === "string" || Array.isArray(content)
+						? sanitizeLine(textContent(content as string | ReadonlyArray<{ type: string; text?: string }>, " "))
+						: "";
+				if (!text) return;
+				collected.push({ role, text });
+			},
+			{
+				maxBytes: JSONL_FALLBACK_MAX_BYTES,
+				shouldContinue: () => !combined.aborted,
+			},
+		);
 	} catch (error) {
 		logger.debug("Resume search JSONL fallback read failed", { filePath, error: String(error) });
 	}
@@ -401,24 +450,38 @@ function buildPassagesForSession(
 		if (!recap) return [];
 		return [truncate(`recap: ${sanitizeLine(recap)}`, PASSAGE_MAX_CHARS)];
 	}
-	// Group consecutive user+assistant messages into turn windows.
+	// Group consecutive user+assistant messages into turn windows without merging across gaps.
 	const windows: { text: string; hitCount: number; index: number }[] = [];
 	for (let i = 0; i < messages.length;) {
 		const parts: string[] = [];
 		let len = 0;
+		let prev: SimpleMessage | undefined;
 		const startIdx = windows.length;
 		while (i < messages.length && len < PASSAGE_MAX_CHARS) {
 			const msg = messages[i]!;
+			if (prev) {
+				const hasIdGap = prev.id !== undefined && msg.id !== undefined && msg.id - prev.id > 1;
+				const hasTimeGap = prev.at !== undefined && msg.at !== undefined && msg.at - prev.at > 5 * 60_000;
+				if (hasIdGap || hasTimeGap) break;
+			}
 			const line = `[${msg.role}] ${sanitizeLine(msg.text)}`;
 			const addition = parts.length === 0 ? line : `\n${line}`;
 			if (parts.length > 0 && len + addition.length > PASSAGE_MAX_CHARS) break;
 			parts.push(line);
 			len += addition.length;
+			prev = msg;
 			i++;
 			// Keep windows aligned around 1-2 turns so distinct topics separate cleanly.
 			if (parts.length >= 2 && msg.role === "assistant") break;
 		}
-		const windowText = truncate(parts.join("\n"), PASSAGE_MAX_CHARS);
+		const rawWindowText = parts.join("\n");
+		const hit = rawWindowText.length > PASSAGE_MAX_CHARS ? firstQueryHit(rawWindowText, wordQueries) : undefined;
+		const windowText =
+			rawWindowText.length > PASSAGE_MAX_CHARS
+				? hit
+					? centerPassageAroundHit(rawWindowText, hit, PASSAGE_MAX_CHARS)
+					: truncate(rawWindowText, PASSAGE_MAX_CHARS)
+				: rawWindowText;
 		let hitCount = 0;
 		for (const wq of wordQueries) {
 			if (wq.test(windowText)) hitCount++;
@@ -450,7 +513,13 @@ function buildPassagesForSession(
 			const text = windows[idx]!.text;
 			if (pos === 0 && recap) {
 				const header = `recap: ${truncate(sanitizeLine(recap), 220)}\n`;
-				return truncate(`${header}${text}`, PASSAGE_MAX_CHARS);
+				const remaining = PASSAGE_MAX_CHARS - header.length;
+				if (text.length > remaining) {
+					const hit = firstQueryHit(text, wordQueries);
+					const body = hit ? centerPassageAroundHit(text, hit, remaining) : truncate(text, remaining);
+					return `${header}${body}`;
+				}
+				return `${header}${text}`;
 			}
 			return text;
 		});
@@ -556,11 +625,20 @@ async function recallCandidates(
 		}
 	}
 
-	// Read unscoped or cwd-scoped recaps to avoid SQLite IN(...) bind-variable limits on large listings.
-	const recapsById = new Map<string, string>();
-	for (const row of listSessionRecaps(options.cwd !== undefined ? { cwd: options.cwd } : {})) {
-		if (scopeIds.has(row.sessionId) && !recapsById.has(row.sessionId)) {
-			recapsById.set(row.sessionId, row.recap);
+	// Read unscoped recaps and filter in JS by scopeIds so sibling worktrees are included.
+	const recapsByPath = new Map<string, string>();
+	const exactCwdMatchedPaths = new Set<string>();
+	for (const row of listSessionRecaps({})) {
+		if (!scopeIds.has(row.sessionId)) continue;
+		for (const session of byId.get(row.sessionId) ?? []) {
+			if (session.cwd) {
+				if (row.cwd === session.cwd && !exactCwdMatchedPaths.has(session.path)) {
+					exactCwdMatchedPaths.add(session.path);
+					recapsByPath.set(session.path, row.recap);
+				}
+			} else if (!recapsByPath.has(session.path)) {
+				recapsByPath.set(session.path, row.recap);
+			}
 		}
 	}
 
@@ -572,14 +650,21 @@ async function recallCandidates(
 	}
 	const allWordQueries: WordQuery[] = [...(rawWordQuery ? [rawWordQuery] : []), ...expandedWordQueries];
 
-	const runWordRecall = (wq: WordQuery, isRaw: boolean) => {
-		const matchedIds = transcriptSessionIds(wq, options.cwd);
+	const runWordRecall = async (wq: WordQuery, isRaw: boolean): Promise<void> => {
+		throwIfAborted(options.signal);
+		if (combined.aborted) return;
+		const matchedIds = transcriptSessionIds(wq, undefined);
 		const scopedIds: string[] = [];
-		for (const id of matchedIds) {
-			if (scopeIds.has(id)) scopedIds.push(id);
+		const seenScopedIds = new Set<string>();
+		for (const session of sessions) {
+			if (matchedIds.has(session.id) && !seenScopedIds.has(session.id)) {
+				seenScopedIds.add(session.id);
+				scopedIds.push(session.id);
+			}
 		}
 		if (scopedIds.length > 0) {
-			const matches = transcriptMatches(wq, scopedIds, 2);
+			const matchIds = scopedIds.slice(0, STAGE1_JUDGE_CAP);
+			const matches = transcriptMatches(wq, matchIds, 2);
 			const matchedWithExcerpt = new Set<string>();
 			for (const match of matches) {
 				matchedWithExcerpt.add(match.sessionId);
@@ -595,7 +680,7 @@ async function recallCandidates(
 			}
 		}
 		for (const session of sessions) {
-			const recap = recapsById.get(session.id);
+			const recap = recapsByPath.get(session.path);
 			if (session.title && wq.test(session.title)) {
 				addSignal(session, isRaw);
 			} else if (recap && wq.test(recap)) {
@@ -604,10 +689,15 @@ async function recallCandidates(
 				addSignal(session, isRaw, matchingExcerpt(session.firstMessage, wq));
 			}
 		}
+		await Bun.sleep(0);
 	};
 
-	if (rawWordQuery) runWordRecall(rawWordQuery, true);
-	for (const wq of expandedWordQueries) runWordRecall(wq, false);
+	if (rawWordQuery) await runWordRecall(rawWordQuery, true);
+	for (const wq of expandedWordQueries) {
+		throwIfAborted(options.signal);
+		if (combined.aborted) break;
+		await runWordRecall(wq, false);
+	}
 
 	// When no expanded keywords were generated and raw query is multi-word with sparse matches,
 	// probe individual meaningful tokens so descriptive queries still find FTS5 passages.
@@ -620,16 +710,17 @@ async function recallCandidates(
 			const singleTokens = query.split(/\s+/).filter(t => t.length >= 3);
 			if (singleTokens.length > 1) {
 				for (const token of singleTokens.slice(0, 6)) {
+					throwIfAborted(options.signal);
+					if (combined.aborted) break;
 					const wq = wordQuery(token);
 					if (wq) {
-						runWordRecall(wq, false);
+						await runWordRecall(wq, false);
 						allWordQueries.push(wq);
 					}
 				}
 			}
 		}
 	}
-
 	// Build candidate list up to cap, keeping a recency floor.
 	const candidateCap = useNativeJudge ? STAGE1_JUDGE_CAP : STAGE1_SMOL_CAP;
 	const recentReserve = Math.min(RECENT_FLOOR, Math.floor(candidateCap / 3));
@@ -661,7 +752,7 @@ async function recallCandidates(
 
 	const candidates: CandidateRecord[] = chosenSessions.map((session, idx) => {
 		const cardId = `s${String(idx).padStart(3, "0")}`;
-		const recap = recapsById.get(session.id);
+		const recap = recapsByPath.get(session.path);
 		const excerpts = signalsByPath.get(session.path)?.excerpts ?? [];
 		return {
 			session,
@@ -781,7 +872,7 @@ async function scoreStage1Cards(
 				registry: options.registry,
 				sessionModel: options.sessionModel,
 				sessionId: options.sessionId,
-				purpose: "resume-search:cards",
+				purpose: "resume-search",
 				onUsage: journalJudgmentUsage(options.usageLedger),
 				cache: sharedJudgmentCache(),
 				costGate: options.costGate,
@@ -876,17 +967,24 @@ async function scoreStage1Cards(
 async function loadSurvivorPassages(
 	survivors: readonly ScoredCandidate[],
 	allWordQueries: readonly WordQuery[],
+	combined: AbortSignal,
 ): Promise<Map<string, string[]>> {
-	const survivorIds = [...new Set(survivors.map(s => s.candidate.session.id))];
-	const indexedMessages = transcriptSessionMessages(survivorIds, 40);
+	const survivorPaths = [...new Set(survivors.map(s => s.candidate.session.path))];
+	const indexedMessages = transcriptSessionMessages(survivorPaths, 40);
+	const matchedMessages = transcriptMatchedMessages(allWordQueries, survivorPaths, 12);
 	const passagesByCardId = new Map<string, string[]>();
 
 	await Promise.all(
 		survivors.map(async survivor => {
-			const sid = survivor.candidate.session.id;
-			const indexed = indexedMessages.get(sid);
+			const filePath = survivor.candidate.session.path;
+			const headTail = indexedMessages.get(filePath) ?? [];
+			const matched = matchedMessages.get(filePath) ?? [];
+			const mergedById = new Map<number, TranscriptMessageRecord>();
+			for (const msg of headTail) mergedById.set(msg.id, msg);
+			for (const msg of matched) mergedById.set(msg.id, msg);
+			const merged = [...mergedById.values()].sort((a, b) => a.at - b.at || a.id - b.id);
 			const msgs: readonly SimpleMessage[] =
-				indexed && indexed.length > 0 ? indexed : await readFallbackJsonlMessages(survivor.candidate.session.path);
+				merged.length > 0 ? merged : await readFallbackJsonlMessages(filePath, combined);
 			passagesByCardId.set(
 				survivor.candidate.cardId,
 				buildPassagesForSession(msgs, survivor.candidate.recap, allWordQueries),
@@ -1067,10 +1165,10 @@ async function verifyStage2Smol(
 			const finalScore = CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * s2.score;
 			if (finalScore < threshold) continue;
 			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
-			const excerpt =
-				passages.length > 0
-					? extractExcerptFromPassage(passages[0]!, allWordQueries)
-					: fallbackExcerpt(survivor.candidate);
+			const matchingPassage = passages.find(passage => allWordQueries.some(wq => wq.test(passage))) ?? passages[0];
+			const excerpt = matchingPassage
+				? extractExcerptFromPassage(matchingPassage, allWordQueries)
+				: fallbackExcerpt(survivor.candidate);
 			entries.push({
 				hit: {
 					path: survivor.candidate.session.path,
@@ -1107,7 +1205,7 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 
 	const useNativeJudge =
 		options.judge !== undefined || hasNativeJudge(options.settings, options.registry, options.sessionModel);
-	const smolRunner = await resolveSmolRunner(options);
+	const smolRunner = await resolveSmolRunner(options, combined);
 	if (!useNativeJudge && !smolRunner) {
 		return {
 			hits: [],
@@ -1185,7 +1283,7 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	}
 
 	options.onProgress?.(`Verifying top ${survivors.length} sessions…`);
-	const passagesByCardId = await loadSurvivorPassages(survivors, allWordQueries);
+	const passagesByCardId = await loadSurvivorPassages(survivors, allWordQueries, combined);
 	throwIfAborted(options.signal);
 	if (deadline.aborted) {
 		return mapStage1FallbackHits(
@@ -1241,7 +1339,10 @@ export function createResumeSemanticSearcher(
 ): SessionSemanticSearcher {
 	return async ({ query, sessions, scope, signal, onProgress }) => {
 		const { cwd, beforeSearch, getHistoryMatcher, ...rest } = typeof options === "function" ? options() : options;
-		await beforeSearch?.();
+		if (beforeSearch) {
+			await untilAborted(signal, () => beforeSearch());
+		}
+		throwIfAborted(signal);
 		let historyMatcher: SessionHistoryMatcher | undefined;
 		try {
 			historyMatcher = getHistoryMatcher?.();

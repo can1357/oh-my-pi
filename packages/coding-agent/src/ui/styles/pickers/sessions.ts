@@ -20,8 +20,9 @@ import {
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { replaceTabs } from "../../../utils/text-width";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { paintHookPanel } from "./hook";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { caretField, highlightRanges, tokenHits } from "./common";
@@ -346,8 +347,9 @@ function paintFrame(
 	const hits: Hit[] = [];
 	const footer = ["", theme.style("muted", term.hints), ""];
 	if (term.message) {
-		if (term.message.kind === "error") body.push(theme.style("error", replaceTabs(term.message.text)), "");
-		else body.push(theme.style("muted", replaceTabs(term.message.text)));
+		const cleanMessage = flattenLine(sanitizeText(term.message.text));
+		if (term.message.kind === "error") body.push(theme.style("error", cleanMessage), "");
+		else body.push(theme.style("muted", cleanMessage));
 	}
 	if (term.confirm) body.push(...confirmRows(cx, inner, term.confirm));
 	else if (term.rename) body.push(...renameRows(cx, inner, term.rename));

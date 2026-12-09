@@ -120,6 +120,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { CostGate, type CostGateApi } from "./session/cost-gate";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
@@ -227,6 +228,8 @@ async function loadSessionPicker(init?: {
 	registry?: ModelRegistry;
 	cwd?: string;
 	hydrateModelCaches?: HydrateStartupModelCaches;
+	sessionModel?: Model;
+	costGate?: CostGateApi;
 }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
@@ -258,6 +261,8 @@ async function loadSessionPicker(init?: {
 								cwd: init.cwd,
 								settings,
 								registry,
+								sessionModel: init.sessionModel,
+								costGate: init.costGate,
 								beforeSearch: () => init.hydrateModelCaches?.() ?? Promise.resolve(),
 								getHistoryMatcher,
 							}),
@@ -2143,6 +2148,38 @@ export async function runRootCommand(
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
 			pauseStartupWatchdog();
+			let pickerSessionModel: Model | undefined;
+			if (parsedArgs.model) {
+				const providerHint =
+					parsedArgs.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsedArgs.model);
+				if (providerHint) await hydrateLaunchModelCaches(new Set([providerHint]));
+				const { base: selector } = splitCliModelSpeed(parsedArgs.model, modelRegistry.getAll());
+				const modelMatchPreferences = getModelMatchPreferences(settingsInstance);
+				const disabledProviders = disabledProviderIds(settingsInstance);
+				const exact = providerHint
+					? tryResolveExplicitProviderCliModel(parsedArgs.provider, selector, modelRegistry, disabledProviders)
+					: undefined;
+				if (!exact) await hydrateLaunchModelCaches();
+				const resolved =
+					exact ??
+					resolveCliModel({
+						cliProvider: parsedArgs.provider,
+						cliModel: selector,
+						modelRegistry,
+						settings: settingsInstance,
+						preferences: modelMatchPreferences,
+					});
+				if (resolved.model && resolved.disabledProvider === undefined) {
+					pickerSessionModel = resolved.model;
+				}
+			}
+			if (parsedArgs.apiKey) {
+				const pickerApiKeyProvider = parsedArgs.provider?.trim() || pickerSessionModel?.provider;
+				if (pickerApiKeyProvider) {
+					authStorage.keys.setRuntime(pickerApiKeyProvider, parsedArgs.apiKey);
+				}
+			}
+			const pickerCostGate = new CostGate(settingsInstance, 0, () => {});
 			const selectSessionImpl =
 				deps.selectSession ??
 				(await loadSessionPicker({
@@ -2150,6 +2187,8 @@ export async function runRootCommand(
 					registry: modelRegistry,
 					cwd,
 					hydrateModelCaches: hydrateLaunchModelCaches,
+					sessionModel: pickerSessionModel,
+					costGate: pickerCostGate,
 				}));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,

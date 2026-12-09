@@ -117,6 +117,8 @@ Handled after initial session-manager construction:
 5. if canceled, print `No session selected` and exit
 6. on selection, `SessionManager.open(selected.path)`, then switch process/project-scoped state to the session's cwd (`switchToResumedProject`: `setProjectDir`, plugin-cache resets, settings reload) and re-resolve scoped models
 
+`omp --search <query>` and `omp --resume --search <query>` follow the same interactive picker flow, pre-ranking sessions by hybrid semantic search for `<query>`.
+
 ### `--continue`
 
 Uses `SessionManager.continueRecent(...)` directly (breadcrumb-first behavior above).
@@ -147,6 +149,7 @@ Flow:
    - exit -> hide overlay, then `ctx.shutdown()`
 
 `/resume <id-prefix>` resolves local then global matches with `resolveResumeTarget`, the same resolver the CLI's `--resume <id>` uses, and switches to the copy it picks. `/resume @claude` and `/resume @codex` instead open read-only-source import pickers: the selected foreign transcript is persisted as an OMP session, then switched to; deletion, history augmentation, and all-project scope are not offered in those pickers.
+`/resume ?<query>` opens the in-session picker pre-ranked by semantic search for `<query>`.
 
 ## Session selector component behavior
 
@@ -155,6 +158,7 @@ Flow:
 - Up/Down and Page Up/Page Down navigation (clamped, not wrapped)
 - Enter to select
 - `app.session.delete` (Backspace or Delete by default; Backspace edits a typed search first) to delete after confirmation
+- `app.session.semanticSearch` (`Alt+S` by default) to toggle hybrid semantic search in the picker
 - Esc to cancel; Ctrl+C to exit
 - Tab to toggle current-folder / all-projects scope
 - mouse wheel/click in the fullscreen picker

@@ -8,6 +8,7 @@ import {
 	indexedMessageCounts,
 	isTranscriptIndexFresh,
 	syncTranscriptIndex,
+	transcriptMatchedMessages,
 	transcriptSessionIds,
 	transcriptSessionMessages,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
@@ -116,7 +117,7 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
 });
 
-it("retrieves bounded head and tail messages per session across many session IDs", async () => {
+it("retrieves bounded head and tail messages per path across many paths", async () => {
 	const file = path.join(bucket, "2024-01-03T00-00-00-000Z_s-long.jsonl");
 	const messages = Array.from({ length: 10 }, (_, idx) =>
 		line(message(idx % 2 === 0 ? "user" : "assistant", `msg-${idx}`)),
@@ -125,13 +126,36 @@ it("retrieves bounded head and tail messages per session across many session IDs
 	expect((await syncTranscriptIndex()).outcome).toBe("synced");
 
 	expect(transcriptSessionMessages([], 4).size).toBe(0);
-	expect(transcriptSessionMessages(["s-long"], 0).size).toBe(0);
+	expect(transcriptSessionMessages([file], 0).size).toBe(0);
 
-	const bounded = transcriptSessionMessages(["s-long"], 4);
-	expect(bounded.get("s-long")?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-8", "msg-9"]);
+	const bounded = transcriptSessionMessages([file], 4);
+	expect(bounded.get(file)?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-8", "msg-9"]);
+	expect(bounded.get(file)?.every(entry => entry.path === file && typeof entry.id === "number")).toBe(true);
 
 	// More than SQLite's bind-variable limit (999) succeeds via json_each.
-	const manyIds = ["s-long", ...Array.from({ length: 1200 }, (_, i) => `missing-${i}`)];
-	const manyResult = transcriptSessionMessages(manyIds, 5);
-	expect(manyResult.get("s-long")?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-2", "msg-8", "msg-9"]);
+	const manyPaths = [file, ...Array.from({ length: 1200 }, (_, i) => path.join(bucket, `missing-${i}.jsonl`))];
+	const manyResult = transcriptSessionMessages(manyPaths, 5);
+	expect(manyResult.get(file)?.map(entry => entry.text)).toEqual(["msg-0", "msg-1", "msg-2", "msg-8", "msg-9"]);
+});
+
+it("retrieves mid-transcript FTS matches outside the head/tail window", async () => {
+	const file = path.join(bucket, "2024-01-04T00-00-00-000Z_s-mid.jsonl");
+	const messages = Array.from({ length: 50 }, (_, idx) =>
+		line(
+			message(
+				idx % 2 === 0 ? "user" : "assistant",
+				idx === 25 ? "Found mid-transcript zephyrus-needle-99 here" : `filler-message-${idx}`,
+			),
+		),
+	).join("");
+	fs.writeFileSync(file, header("s-mid") + messages);
+	expect((await syncTranscriptIndex()).outcome).toBe("synced");
+
+	const headTail = transcriptSessionMessages([file], 40);
+	expect(headTail.get(file)?.some(entry => entry.text.includes("zephyrus-needle-99"))).toBe(false);
+
+	const wq = wordQuery("zephyrus-needle-99");
+	expect(wq).toBeDefined();
+	const matched = transcriptMatchedMessages([wq!], [file], 12);
+	expect(matched.get(file)?.map(entry => entry.text)).toEqual(["Found mid-transcript zephyrus-needle-99 here"]);
 });
