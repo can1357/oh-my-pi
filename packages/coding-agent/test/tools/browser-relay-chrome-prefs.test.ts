@@ -148,6 +148,7 @@ describe("authenticatorSamples", () => {
 });
 
 const browser = {
+	id: "chrome",
 	name: "Google Chrome",
 	dir: "/nonexistent",
 	executable: "/nonexistent/chrome",
