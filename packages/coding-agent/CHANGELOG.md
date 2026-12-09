@@ -4,6 +4,8 @@
 
 ### Added
 
+- `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
+- `tab.goto` resolves a relative address against the page currently shown
 - Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
@@ -15,6 +17,9 @@
 
 ### Changed
 
+- Selector waits without an explicit `timeout` now fail fast when the selector still matches nothing, and their errors name the covering element and suggest `observe`/`ariaSnapshot` or `scrollIntoView`
+- Browser tool guidance now describes `observe`'s returned object and warns that `extract` can find nothing on search results and listings, that `waitForUrl` should match a short distinctive part, that `waitForText` matches case-insensitively as a substring of rendered text, and that `evaluate` should take a function instead of a code string
+- A `tab.goto` timeout on a page that never finished loading now points to `waitUntil: "domcontentloaded"` instead of only reporting the page address
 - Extension widgets and `onTerminalInput` listeners now reset when `/new`, `/resume`, `ctx.newSession` or `ctx.switchSession` moves to a different conversation; register them again in a `session_switch` handler. Forks and branches keep them ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
 - Spotlight groups repeated lines into one range, keeps changed values visible, and shows the full passage on a narrow retry, even when switching between `read` and `bash`.
 - `/modelpreset` opens on the preset in use and filters as you type ([#22210](https://github.com/can1357/oh-my-pi/issues/22210))
@@ -28,6 +33,9 @@
 
 ### Fixed
 
+- Tern selector resolution now acts on the first visible match instead of a hidden duplicate ahead of it
+- `tab.uploadFile` no longer rejects a file input hidden behind a styled label or button, and `tab.scrollIntoView` reaches elements inside nested scrollers the wheel cannot
+- `tab.screenshot` retries once when the page has not committed a frame right after a navigation, scroll or resize
 - Tool command `--help` now lists map parameters as `<JSON_OBJECT>` flags, and those flags accept a JSON object ([#22307](https://github.com/can1357/oh-my-pi/issues/22307))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
