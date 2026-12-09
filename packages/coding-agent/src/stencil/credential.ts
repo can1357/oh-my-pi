@@ -69,6 +69,11 @@ export class StencilCredential {
 		this.#scope = scope;
 	}
 
+	/** The same credential narrowed to `scope`, so an injected generic credential cannot spend a gateway key on Cloud (or vice versa). */
+	forScope(scope: StencilCredentialScope): StencilCredential {
+		return scope === this.#scope ? this : new StencilCredential(this.#borrowed, scope);
+	}
+
 	async #openStorage(): Promise<AuthStorage> {
 		if (this.#borrowed) return this.#borrowed;
 		const opening = (this.#storage ??= discoverAuthStorage());

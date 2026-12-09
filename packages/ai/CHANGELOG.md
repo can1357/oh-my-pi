@@ -15,6 +15,8 @@
 - Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
 - Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
 
+- Kept custom gateway credentials out of public Spotlight requests ([#21822](https://github.com/can1357/oh-my-pi/pull/21822) by [@jchanghong023](https://github.com/jchanghong023))
+
 ### Changed
 
 - The auth gateway now relays Spotlight requests up to 32 MiB over HTTP or stdio, including zstd and gzip uploads
