@@ -66,7 +66,6 @@ function createSession(
 		hasUI: false,
 		enableLsp: options.parentEnableLsp,
 		settings: Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": options.isolationEnabled ?? false,
 			"isolation.backend": "rcopy",
 			...(options.taskEnableLsp !== undefined ? { "task.enableLsp": options.taskEnableLsp } : {}),

@@ -30,7 +30,6 @@ afterEach(async () => {
 
 async function startAdvised(backend: string, inMemory = false) {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"advisor.enabled": true,
 		"compaction.enabled": false,
 		"memory.backend": backend,

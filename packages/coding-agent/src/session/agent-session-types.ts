@@ -106,6 +106,8 @@ export type AsyncJobSnapshotItem = Pick<
 
 /** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
 export interface HandedOffJob {
+	deadlineAt?: number;
+	observeOnly?: boolean;
 	id: string;
 	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
 	label: string;
@@ -152,7 +154,7 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
-export type { ShakeMode, ShakeResult } from "./shake-types";
+export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
  * Prewalk switches an active session one-way from its starting model to a

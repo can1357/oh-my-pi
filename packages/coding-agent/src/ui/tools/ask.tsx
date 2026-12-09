@@ -4,7 +4,7 @@
  * the call shows the form as it streams in, unanswerable; once it runs, the ask
  * panel over the composer owns the questions (the transcript shows nothing);
  * the result lists each question over its answer (passwords masked), the
- * notes on selected options, and a notice when the deadline answered.
+ * notes on chosen options and cards, and a notice when the deadline answered.
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */
@@ -121,15 +121,15 @@ function detailsNotes(details: AskDetails | undefined): OptionNote[] {
 	const notes: OptionNote[] = [];
 	for (const entry of raw) {
 		if (!isRecord(entry)) continue;
-		const { name, question, option, value, text } = entry;
+		// The transcript shows a note under its answer by label; the submitted value plays no part.
+		const { name, question, option, text } = entry;
 		if (
 			typeof name === "string" &&
 			typeof question === "string" &&
 			typeof option === "string" &&
-			typeof value === "string" &&
 			typeof text === "string"
 		)
-			notes.push({ name, question, option, value, text });
+			notes.push({ name, question, option, text });
 	}
 	return notes;
 }

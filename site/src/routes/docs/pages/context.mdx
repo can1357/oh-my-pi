@@ -91,7 +91,7 @@ Because `/handoff` prepares its summary in the background, it does not abruptly 
 
 | Command | Removes | Recovery |
 | --- | --- | --- |
-| `/shake` or `/shake elide` | Eligible tool outputs and large fenced/XML blocks | Saved to recoverable `local://N.log` spill files in persisted sessions. |
+| `/shake` or `/shake elide` | Eligible tool outputs, large fenced/XML blocks, and reasoning blocks of older turns | Saved to recoverable `local://N.log` spill files in persisted sessions. |
 | `/shake images` | Image blocks from the active context | Not recoverable (no spill file created). |
 | `/shake thinking` | Stored reasoning blocks not required for native provider replay | Not recoverable (no spill file created). |
 

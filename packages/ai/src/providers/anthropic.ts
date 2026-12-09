@@ -21,6 +21,7 @@ import {
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
 	readSseEvents,
+	type ServerSentEvent,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
@@ -795,7 +796,10 @@ async function* iterateAnthropicEvents(
 	// A `message_delta` with `stop_reason` already ends generation (some gateways
 	// omit `message_stop`), so a later `error` frame is not a truncation.
 	let sawTerminalDelta = false;
-	for await (const sse of readSseEvents(response.body, signal, onSseEvent ? { captureRaw: true } : undefined)) {
+	const sseOptions = onSseEvent
+		? { captureRaw: true, onComment: (comment: ServerSentEvent) => notifyRawSseEvent(onSseEvent, comment) }
+		: undefined;
+	for await (const sse of readSseEvents(response.body, signal, sseOptions)) {
 		notifyRawSseEvent(onSseEvent, sse);
 		if (sse.event === "error") {
 			throw createAnthropicSseStreamError(sse.data, sawMessageStart && !sawMessageEnd && !sawTerminalDelta);

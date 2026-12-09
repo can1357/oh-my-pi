@@ -118,7 +118,7 @@ describe("createAgentSession cwd after /move", () => {
 	it("runs tools from the moved session directory", async () => {
 		fs.mkdirSync(cwdA);
 		await Bun.write(path.join(cwdB, "moved.txt"), "moved cwd");
-		const { session, sessionManager } = await startInA({ settings: Settings.isolated({ "async.enabled": false }) });
+		const { session, sessionManager } = await startInA({ settings: Settings.isolated() });
 		await sessionManager.moveTo(cwdB);
 		expect(sessionManager.getSessionDir().startsWith(`${agentDir}${path.sep}`)).toBe(true);
 		// A relative read proves cwd rebinding without creating the process-scoped shell snapshot cache.
