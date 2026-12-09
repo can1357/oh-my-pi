@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { visibleWidth as nativeVisibleWidth } from "@oh-my-pi/pi-natives";
-import { SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
+import { normalizeRow } from "../../src/driver/output/ansi";
+import { hyperlinkOpen, SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	align,
 	padTo,
@@ -255,6 +256,49 @@ describe("truncate", () => {
 		expect(truncateMiddle("abc", 1)).toBe("…");
 		expect(truncateMiddle("abc", 0)).toBe("");
 		expect(truncateMiddle("\x1b[31mabcdefghij", 5)).toBe("\x1b[31mab\x1b[0m…\x1b[31mij");
+	});
+});
+
+describe("hyperlink state across a cut", () => {
+	const target = "https://example.com/a/long/target";
+	const open8 = `\x1b]8;;${target}\x07`;
+	const CLOSE8 = "\x1b]8;;\x07";
+
+	it("closes the retained label before native and custom ellipses", () => {
+		const text = `${open8}abcdefghijklmnop${CLOSE8}`;
+		expect(truncate(text, 8)).toBe(`${open8}abcdefg${CLOSE8}…`);
+		expect(truncate(text, 8, "~>")).toBe(`${open8}abcdef${CLOSE8}~>`);
+	});
+
+	it("keeps a wide-character fill outside the link and inside the row background", () => {
+		const text = `\x1b[41m${open8}${"界".repeat(7)}${CLOSE8}`;
+		const cut = truncate(text, 12, "…", true);
+		expect(cut).toBe(`\x1b[41m${open8}${"界".repeat(5)}${CLOSE8}\x1b[0m\x1b[41m… \x1b[49m`);
+		expect(visibleWidth(cut)).toBe(12);
+		expect(padTo(`${open8}${"界".repeat(7)}${CLOSE8}`, 11)).toBe(`${open8}${"界".repeat(5)}${CLOSE8} `);
+	});
+
+	it("closes each retained slice independently", () => {
+		const text = `${open8}abcdefghijklmnop${CLOSE8}`;
+		expect(truncateStart(text, 8)).toBe(`…${open8}jklmnop${CLOSE8}`);
+		expect(truncateMiddle(text, 8)).toBe(`${open8}abc${CLOSE8}…${open8}mnop${CLOSE8}`);
+		const middle = truncateMiddle(`${open8}abcdefgh${CLOSE8}ijklmnop`, 8);
+		expect(middle).toContain(`${open8}abc${CLOSE8}…`);
+		expect(hyperlinkOpen(middle)).toBe(false);
+	});
+
+	it("closes a link opened with an ST terminator", () => {
+		const st = `\x1b]8;;${target}\x1b\\abcdefghijklmnop\x1b]8;;\x1b\\`;
+		expect(truncate(st, 6)).toBe(`\x1b]8;;${target}\x1b\\abcde${CLOSE8}…`);
+	});
+
+	it("does not mistake a tmux DCS payload for a top-level closer", () => {
+		const payload = "\x1bPtmux;\x1b\x1b]8;;\x07\x1b\\";
+		expect(hyperlinkOpen(`${open8}${payload}`)).toBe(true);
+	});
+
+	it("row normalization does not append a second closer to a cut link", () => {
+		expect(normalizeRow(`${open8}abcdefghijklmnop${CLOSE8}`, 8)).toBe(`${open8}abcdefgh${CLOSE8}`);
 	});
 });
 

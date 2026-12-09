@@ -5,7 +5,7 @@
  * autowrap off nothing wraps or scrolls by accident) and closed (SGR reset,
  * open OSC 8 hyperlink closed), so every row can be rewritten on its own.
  */
-import { forEachEscape } from "../../text/ansi";
+import { forEachEscape, hyperlinkOpen } from "../../text/ansi";
 import { textSizedRows } from "../../text/osc";
 import { replaceTabs, truncate, visibleWidth } from "../../text/width";
 
@@ -84,7 +84,7 @@ export function normalizeRowMeta(row: string, width: number): NormalizedRow {
 	}
 	if (text.includes("\x1b")) {
 		if (text.includes("\x1b[") && !text.endsWith(SGR_RESET)) text += SGR_RESET;
-		if (text.lastIndexOf("\x1b]8;") > text.lastIndexOf(HYPERLINK_CLOSE)) text += HYPERLINK_CLOSE;
+		if (hyperlinkOpen(text)) text += HYPERLINK_CLOSE;
 	}
 	const osc66 = text.includes("\x1b]66;");
 	const graphics = osc66 || hasGraphics(text);

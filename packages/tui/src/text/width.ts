@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, SgrState, tokens } from "./ansi";
+import { closeOpenHyperlink, escapeLength, hyperlinkOpen, SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -204,15 +204,31 @@ export function truncate(text: string, width: number, ellipsis = "…", pad = fa
 	// No UTF-16 unit is wider than 3 cells; OSC 66 spans are sized by metadata.
 	if (!pad && text.length * 3 <= cells && !text.includes(OSC66)) return text;
 	const kind = nativeEllipsis(ellipsis);
-	if (kind !== undefined) return keepBackground(text, truncateToWidth(text, cells, kind, pad, TAB_WIDTH), ellipsis);
+	if (kind !== undefined) {
+		return keepBackground(text, truncateWithHyperlink(text, cells, kind, pad), ellipsis);
+	}
 	// A custom ellipsis: cut without one, then append it.
 	const textWidth = visibleWidth(text);
 	if (textWidth <= cells) return pad ? `${text}${spaces(cells - textWidth)}` : text;
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth > cells) return pad ? spaces(cells) : "";
-	const head = truncateToWidth(text, cells - ellipsisWidth, Ellipsis.Omit, false, TAB_WIDTH);
-	const out = `${head}${ellipsis}`;
-	return pad ? `${out}${spaces(cells - visibleWidth(out))}` : out;
+	const head = truncateWithHyperlink(text, cells - ellipsisWidth, Ellipsis.Omit, false);
+	const cut = `${closeOpenHyperlink(head)}${ellipsis}`;
+	return pad ? `${cut}${spaces(cells - visibleWidth(cut))}` : cut;
+}
+
+/** Native truncation with any cut hyperlink closed before the synthetic ellipsis and fill. */
+export function truncateWithHyperlink(text: string, cells: number, kind: Ellipsis, pad: boolean): string {
+	const cut = truncateToWidth(text, cells, kind, pad, TAB_WIDTH);
+	if (cut.startsWith(text) || !hyperlinkOpen(cut)) return cut;
+	// Native fill follows the ellipsis. The unpadded cut gives its exact boundary,
+	// even when the retained label itself ends in spaces.
+	const unpadded = pad ? truncateToWidth(text, cells, kind, false, TAB_WIDTH) : cut;
+	const marker = kind === Ellipsis.Ascii ? "..." : kind === Ellipsis.Omit ? "" : "…";
+	let boundary = unpadded.length - marker.length;
+	// Keep the native reset adjacent to the marker for background restoration.
+	if (unpadded.slice(0, boundary).endsWith(RESET)) boundary -= RESET.length;
+	return closeOpenHyperlink(cut.slice(0, boundary)) + cut.slice(boundary);
 }
 
 /** `text` cut to at most `width` cells keeping its end, led by `ellipsis` when cut. */
@@ -223,7 +239,7 @@ export function truncateStart(text: string, width: number, ellipsis = "…"): st
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth > cells) return "";
 	const keep = cells - ellipsisWidth;
-	return `${ellipsis}${sliceCells(text, textWidth - keep, keep).text}`;
+	return closeOpenHyperlink(`${ellipsis}${sliceCells(text, textWidth - keep, keep).text}`);
 }
 
 /** `text` cut to at most `width` cells keeping both ends around `ellipsis` (the end gets the odd cell). */
@@ -236,7 +252,7 @@ export function truncateMiddle(text: string, width: number, ellipsis = "…"): s
 	const tailWidth = Math.ceil((cells - ellipsisWidth) / 2);
 	const headWidth = cells - ellipsisWidth - tailWidth;
 	const head = sliceColumns(text, 0, headWidth);
-	return `${head}${ellipsis}${sliceCells(text, textWidth - tailWidth, tailWidth).text}`;
+	return `${closeOpenHyperlink(head)}${ellipsis}${closeOpenHyperlink(sliceCells(text, textWidth - tailWidth, tailWidth).text)}`;
 }
 
 // ─── Padding and alignment ──────────────────────────────────────────────────
