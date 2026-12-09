@@ -86,6 +86,7 @@ function makeHarness(
 			showAsyncWait: () => counts.asyncWait++,
 			compactionWorkingSpec: () => undefined,
 			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
