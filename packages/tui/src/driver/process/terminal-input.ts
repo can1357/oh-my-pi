@@ -864,9 +864,14 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#readCellAspect(): Promise<void> {
 		const read = ++this.#cellAspectRead;
-		return this.#readWindowsTerminalCell(this.#env, this.#platform).then(cellAspect => {
-			if (this.#started && read === this.#cellAspectRead) this.#update({ cellAspect });
-		});
+		return this.#readWindowsTerminalCell(this.#env, this.#platform).then(
+			cellAspect => {
+				if (this.#started && read === this.#cellAspectRead) this.#update({ cellAspect });
+			},
+			(error: unknown) => {
+				logger.debug("Windows Terminal cell aspect read failed", { error: String(error) });
+			},
+		);
 	}
 
 	/** The startup read, as a wait that also ends when `#quiesce()` releases it. */
@@ -877,7 +882,7 @@ export class ProcessTerminalInput implements TerminalInput {
 			resolve();
 		};
 		this.#releaseCellAspectWait = release;
-		void this.#readCellAspect().then(release);
+		void this.#readCellAspect().finally(release);
 		return promise;
 	}
 
