@@ -332,13 +332,13 @@ export function renderInline(
 				out += renderLink(env, ctx, token as Tokens.Link, sgr);
 				break;
 			case "image":
-				out += ctx.text((token as Tokens.Image).text);
+				out += activeCtx().text((token as Tokens.Image).text);
 				break;
 			case "br":
 				lineBreak();
 				break;
 			case "math":
-				out += ctx.text(latexToUnicode((token as unknown as MathToken).text, env.latex));
+				out += activeCtx().text(latexToUnicode((token as unknown as MathToken).text, env.latex));
 				break;
 			case "checkbox":
 				break;
