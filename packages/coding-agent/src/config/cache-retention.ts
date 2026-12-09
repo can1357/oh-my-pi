@@ -23,6 +23,8 @@ export function validateAgentCacheRetentionOverrides(value: unknown): Record<str
 		);
 	}
 	for (const [agentName, setting] of Object.entries(value)) {
+		// `null` clears an entry a lower-priority config set, as in the compaction threshold map.
+		if (setting === null) continue;
 		if (!isCacheRetentionSettingValue(setting)) {
 			throw new Error(
 				`Invalid cache retention for task.agentCacheRetentionOverrides.${agentName}: ${String(setting)}. Expected one of: ${CACHE_RETENTION_SETTING_VALUES.join(", ")}.`,
