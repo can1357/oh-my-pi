@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree, firstDiff } from "@oh-my-pi/pi-tui/testing/corpus";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	BackgroundCompactionModel,
@@ -49,6 +50,10 @@ beforeAll(() => {
 afterAll(() => {
 	Date.now = realNow;
 });
+
+// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
+beforeAll(() => setKeyHintPlatform("darwin"));
+afterAll(() => setKeyHintPlatform(undefined));
 
 /** A described node in the corpus form. */
 interface DescribedNode {
