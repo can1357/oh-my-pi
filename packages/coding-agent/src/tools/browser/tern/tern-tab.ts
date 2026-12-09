@@ -107,6 +107,8 @@ import {
 	type DiffScreenshotResult,
 	emitScreenshot,
 	formatScreenshotLegend,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
@@ -117,6 +119,7 @@ import {
 	screenshotQuality,
 	screenshotScope,
 	screenshotThreshold,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
@@ -3523,6 +3526,31 @@ export class TernTab implements InProcessRunTab {
 		});
 	}
 
+	/**
+	 * Back `page.screenshot()` with the original capture in the requested encoding and optionally
+	 * save it to `path` (resolved against the run cwd). Unlike {@link screenshot}, this does not
+	 * emit a model-visible image; {@link captureBytes} only returns raw bytes and does not save.
+	 */
+	async pageScreenshot(opts: PageScreenshotOptions): Promise<Buffer | string> {
+		validatePageScreenshotOptions(opts, this.product);
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
+		if (format === "webp") {
+			throw new ToolError(`page.screenshot() type "webp" is not supported on the ${this.product} backend`);
+		}
+		if (opts.quality !== undefined && format === "png") {
+			throw new ToolError('page.screenshot() quality is only valid with type: "jpeg"');
+		}
+		const capture = { fullPage: opts.fullPage, format, quality: opts.quality };
+		screenshotQuality(capture);
+		const bytes = await this.captureBytes(capture);
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	}
+
 	/** Screenshot with selector/fullPage/annotate/format/quality and change detection. */
 	async screenshot(opts: ScreenshotOptions = {}): Promise<string | ScreenshotChangeResult> {
 		return await this.screenshotIn(opts, null);
@@ -4957,15 +4985,8 @@ export class TernPageFacade {
 		return await this.#tab.waitForNavigation(opts);
 	}
 
-	async screenshot(
-		opts: { encoding?: "base64" | "binary"; fullPage?: boolean; type?: "png" | "jpeg"; quality?: number } = {},
-	): Promise<Buffer | string> {
-		const bytes = await this.#tab.captureBytes({
-			fullPage: opts.fullPage,
-			format: opts.type ?? "png",
-			quality: opts.quality,
-		});
-		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+		return await this.#tab.pageScreenshot(opts);
 	}
 
 	async cookies(...urls: string[]): Promise<BrowserCookie[]> {
