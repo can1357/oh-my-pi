@@ -10,12 +10,14 @@
 - Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
 - Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
 - Added Google Search grounding to Google AI Ultra plan models
+- Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go models
 
 ### Changed
 
 - `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
 - The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
 - Devin's Gemini 4 Carbon and Hydrogen draw snapcompact frames at Gemini's 2048px again, like every other Gemini 4 model
+- OpenCode Go's Gemini 4 Argon models (`gemini-4-argon`, `gemini-4-argon-contributor`) generate images with Nano Banana 3 instead of Nano Banana Pro
 
 ### Fixed
 
