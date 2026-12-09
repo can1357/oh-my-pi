@@ -175,12 +175,48 @@ describe("error-id classification", () => {
 	it.each([
 		"Codex websocket transport error: websocket closed (1000)",
 		"Codex websocket transport error: websocket closed (1008)",
+		"Codex: connection lost mid-reply (websocket closed (1008))",
+		"Codex: connection lost mid-reply (websocket closed (1000))",
 		"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation)",
+		'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation and reason = "connection reset by peer")',
+		'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusNormalClosure and reason = "unexpected EOF")',
 		"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusNormalClosure)",
 		"ChatGPT: connection lost mid-reply (401 Unauthorized)",
 	])("does not infer a retry from a normal, policy, or auth close: %s", errorMessage => {
 		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
+		expect(AIError.isTransientStreamDropError(errorMessage)).toBe(false);
+	});
+
+	it("keeps peer HTTP/2 CANCEL stream resets non-retryable while retrying INTERNAL_ERROR and REFUSED_STREAM", () => {
+		const cancelled = "stream error: stream ID 5; CANCEL; received from peer";
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage: cancelled })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(cancelled))).toBe(false);
+		expect(AIError.isTransientStreamDropError(cancelled)).toBe(false);
+
+		for (const retryable of [
+			"stream error: stream ID 5; INTERNAL_ERROR; received from peer",
+			"stream error: stream ID 5; REFUSED_STREAM; received from peer",
+		]) {
+			expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage: retryable })))).toBe(true);
+			expect(AIError.isProviderRetryableError(new Error(retryable))).toBe(true);
+			expect(AIError.isTransientStreamDropError(retryable)).toBe(true);
+		}
+	});
+
+	it("matches live ProviderResponseError incomplete-stream instances without accepting plain objects", () => {
+		expect(
+			AIError.isTransientStreamDropError(
+				new AIError.ProviderResponseError("custom truncated stream", { kind: "incomplete-stream" }),
+			),
+		).toBe(true);
+		expect(
+			AIError.isTransientStreamDropError({
+				name: "ProviderResponseError",
+				kind: "incomplete-stream",
+				message: "custom truncated stream",
+			}),
+		).toBe(false);
 	});
 
 	it("keeps TLS wire-drop phrases on a terminal 4xx terminal", () => {
