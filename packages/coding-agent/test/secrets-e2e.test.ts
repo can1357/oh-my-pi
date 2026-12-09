@@ -22,6 +22,7 @@ import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/f
 import { scanWireReferences } from "../src/atoms/wire-reference";
 import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { waitFor } from "./helpers/t-coding-agen-34";
 
 const API_SOURCE = "omp-test/secrets-e2e";
 const SECRET = "synthetic-secret-token-999";
@@ -581,12 +582,9 @@ describe("session secret boundaries", () => {
 
 		// Switch secrets.enabled to "off" mid-session; outbound obfuscation stops, but prior placeholders still deobfuscate.
 		cfgSecretsEnabled.set(target.settings, "off");
-		const deadline = Date.now() + 2000;
-		while (target.obfuscator?.obfuscates() !== false && Date.now() < deadline) {
-			await Bun.sleep(5);
-		}
+		// The setting reaches the obfuscator through an async settings listener.
+		await waitFor(() => target.obfuscator?.obfuscates() === false);
 		expect(target.obfuscator?.hasSecrets()).toBe(true);
-		expect(target.obfuscator?.obfuscates()).toBe(false);
 
 		model.push(() => ({
 			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
