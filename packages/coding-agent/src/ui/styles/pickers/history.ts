@@ -9,13 +9,20 @@ import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
 	boxedSheet,
 	definePickerLook,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
 	type PickerTerm,
 	pickerEntries,
 	pickerPage,
+	pickerScrollWindow,
 	pointer,
+	resolvePickerScrollPin,
 	scrollbar,
-	scrollWindow,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -55,16 +62,29 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 	const body: string[] = ["", caretField(theme, "> ", term.field.text, term.field.cursor, inner), ""];
 	const hits: Hit[] = [];
 	const entries = pickerEntries(props);
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
 	if (entries.length === 0) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query);
 		const message = term.searched ? "No matching history" : "No history yet";
 		body.push(theme.style("muted", `  ${theme.symbols.symbol("status.info")} ${message}`));
 	} else {
 		const visible = pickerPage(node);
 		const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
-		const { start, end } = scrollWindow(entries.length, selectedIndex, visible);
-		const overflow = entries.length > visible;
-		const rowWidth = overflow ? inner - 1 : inner;
+		const { start, end, pinned } = pickerScrollWindow(
+			node,
+			entries.length,
+			selectedIndex,
+			visible,
+			props.selected,
+			undefined,
+			inner >= 1,
+		);
+		const overflow = entries.length > visible && inner >= 1;
+		const rowWidth = Math.max(0, overflow ? inner - 1 : inner);
 		const bar = overflow ? scrollbar(theme, entries.length, start, end - start) : undefined;
+		const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
+		const listTop = body.length + 1;
 		const gutter = 2;
 		for (let i = start; i < end; i++) {
 			const entry = entries[i]!;
@@ -82,13 +102,35 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 			if (showTime) {
 				line = `${truncate(line, rowWidth - timeWidth - 1, theme.symbols.ellipsis, true)} ${theme.style("dim", time)}`;
 			}
-			line = selected ? theme.style("selectedBg", truncate(line, rowWidth, "", true)) : truncate(line, rowWidth);
-			hits.push({ row: body.length + 1, col: 2, width: inner, height: 1, node, item: item.id });
+			line = selected
+				? theme.style("selectedBg", truncate(line, rowWidth, "", true))
+				: hover === item.id
+					? theme.bg("selectedBg", padTo(truncate(line, rowWidth), rowWidth))
+					: truncate(line, rowWidth);
+			if (rowWidth > 0) hits.push({ row: body.length + 1, col: 2, width: rowWidth, height: 1, node, item: item.id });
 			body.push(bar ? `${padTo(line, rowWidth)}${bar[i - start]}` : line);
+		}
+		if (overflow) {
+			hits.push({
+				row: listTop,
+				col: 2 + rowWidth,
+				width: 1,
+				height: end - start,
+				node,
+				item: PICKER_SCROLLBAR_HIT,
+			});
+			scrollbarMeta = {
+				total: entries.length,
+				start,
+				visible,
+				height: end - start,
+				selected: props.selected,
+				pinned,
+			};
 		}
 	}
 	body.push("", ...keyHintRows(theme, hints(theme), inner), "");
-	return boxedSheet(node, theme, width, term.title, body, hits);
+	return boxedSheet(node, theme, width, term.title, body, hits, scrollbarMeta);
 }
 
 definePickerLook("omp.history", paintHistory);

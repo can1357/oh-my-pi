@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Terminal list, picker, menu, and preference widgets now support mouse hover highlighting, click selection, wheel scrolling, scrollbar track jumps, and scrollbar thumb dragging ([#22336](https://github.com/can1357/oh-my-pi/pull/22336) by [@ltlly](https://github.com/ltlly))
+
 ### Changed
 
 - JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview

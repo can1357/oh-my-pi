@@ -11,7 +11,15 @@
  * keys are away at an ask above).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	type Cell,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+} from "@oh-my-pi/pi-tui/term/paint";
+import { withFieldHitRow } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -94,6 +102,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const top = shape.top?.(chrome);
 	if (top !== undefined) rows.push(top);
 	let cursor: Cell | undefined;
+	const textRows: number[] = [];
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
@@ -110,9 +119,11 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 			overflow: Math.max(0, width - contentWidth),
 		});
 		const textFirst = Array.isArray(rendered);
+		const textRow = rows.length + (textFirst ? 0 : rendered.textRow);
+		textRows.push(textRow);
 		if (block.cursor?.row === i) {
 			cursor = {
-				row: rows.length + (textFirst ? 0 : rendered.textRow),
+				row: textRow,
 				col: side + gutterWidth + block.cursor.col,
 			};
 		}
@@ -121,6 +132,21 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
 
+	let hits: Hit[] | undefined;
+	const fieldHit = block.hits?.[0];
+	if (field && !term.faint && fieldHit && textRows.length > 0) {
+		const hitCol = side + gutterWidth;
+		const hitWidth = Math.min(cx.width - hitCol, Math.max(contentWidth, wrapWidth + caretOverflow(shape, paddingX)));
+		if (hitWidth > 0) {
+			const contiguous = textRows.every((row, i) => row === textRows[0]! + i);
+			hits = contiguous
+				? [{ ...fieldHit, row: textRows[0]!, col: hitCol, width: hitWidth, height: textRows.length }]
+				: textRows.map((row, i) =>
+						withFieldHitRow({ ...fieldHit, row, col: hitCol, width: hitWidth, height: 1 }, i),
+					);
+		}
+	}
+
 	// The popup covers the transcript above the composer rather than taking room from it.
 	const popup = node.children().find(child => {
 		if (child.kind === "overlay") return true;
@@ -128,12 +154,21 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		const childProps = child.props();
 		return "modal" in childProps && childProps.modal === false;
 	});
-	const covering = popup ? cx.paint(popup, cx.width).rows : [];
+	const popupBlock = popup ? cx.paint(popup, cx.width) : undefined;
+	const covering = popupBlock ? popupBlock.rows : [];
+	const popupTop = rows.length;
 	rows.push(...covering);
+	if (!term.faint && popupBlock?.hits?.length) {
+		hits ??= [];
+		for (const hit of popupBlock.hits) {
+			hits.push({ ...hit, row: hit.row + popupTop });
+		}
+	}
 	return {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),
 		...(cursor ? { cursor } : {}),
+		...(hits ? { hits } : {}),
 	};
 }
 

@@ -15,9 +15,18 @@ import {
 	boxRow,
 	boxTop,
 	definePickerLook,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
 	PICKER_WINDOW,
+	peekPickerScrollPin,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
 	type PickerTerm,
+	resolvePickerScrollPin,
+	scrollbarGeometry,
 	sheetHit,
+	withPickerScrollbar,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -133,9 +142,7 @@ function scrollColumn(
 	end: number,
 ): string[] {
 	const shown = end - start;
-	const size = Math.max(1, Math.floor((height * shown) / count));
-	const travel = height - size;
-	const top = Math.round((start / (count - shown)) * travel);
+	const { top, thumb: size } = scrollbarGeometry(count, start, shown, height);
 	const thumb = theme.style("accent", "█");
 	const track = theme.style("muted", "│");
 	return Array.from({ length: height }, (_, row) => (row >= top && row < top + size ? thumb : track));
@@ -146,6 +153,7 @@ function listRows(
 	node: UiNode,
 	term: SessionsLookTerm,
 	selectedId: string | null | undefined,
+	query: string | null | undefined,
 	cx: PaintContext,
 	width: number,
 	budget: number,
@@ -177,6 +185,8 @@ function listRows(
 	const key = `${term.title}\0${term.field.text}`;
 	const state = nodeState<{ start: number; key: string } | null>(node, PICKER_WINDOW, () => null);
 	const last = state.peek();
+	const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+	const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
 	const cache = new Map<number, SessionsLookRow>();
 	const at = (index: number): SessionsLookRow => {
 		let row = cache.get(index);
@@ -186,21 +196,44 @@ function listRows(
 		}
 		return row;
 	};
-	const { start, end } = sessionWindow(
-		sessions.length,
-		selectedIndex,
-		budget,
-		last?.key === key ? last.start : undefined,
-		i => {
-			const row = at(i);
-			const main = 1 + Number(showDetails && Boolean(row.detail));
-			const groups = contextGroups(row);
-			const kept = i === selectedIndex ? groups.slice(groups.length - keptGroups(groups, budget - main)) : groups;
-			return main + kept.reduce((sum, size) => sum + size, 0);
-		},
-	);
-	if (last?.start !== start || last.key !== key) state.set({ start, key });
-	const overflow = start > 0 || end < sessions.length;
+	const rowHeight = (i: number): number => {
+		const row = at(i);
+		const main = 1 + Number(showDetails && Boolean(row.detail));
+		const groups = contextGroups(row);
+		const kept = i === selectedIndex ? groups.slice(groups.length - keptGroups(groups, budget - main)) : groups;
+		return main + kept.reduce((sum, size) => sum + size, 0);
+	};
+	const candidateStart = width >= 1 ? peekPickerScrollPin(pin, selectedId, sessions.length, query, key) : undefined;
+	let start: number;
+	let end: number;
+	if (candidateStart !== undefined) {
+		start = Math.max(0, Math.min(candidateStart, Math.max(0, sessions.length - 1)));
+		end = start;
+		let used = 0;
+		while (end < sessions.length) {
+			const next = rowHeight(end);
+			if (used > 0 && used + next > budget) break;
+			used += next;
+			end++;
+		}
+		while (start > 0 && used + rowHeight(start - 1) <= budget) {
+			used += rowHeight(start - 1);
+			start--;
+		}
+	} else {
+		({ start, end } = sessionWindow(
+			sessions.length,
+			selectedIndex,
+			budget,
+			last?.key === key ? last.start : undefined,
+			rowHeight,
+		));
+	}
+	const overflow = (start > 0 || end < sessions.length) && width >= 1;
+	const pinnedStart = resolvePickerScrollPin(node, pin, selectedId, sessions.length, overflow, query, key);
+	if (last?.start !== start || last.key !== key) {
+		state.set({ start, key });
+	}
 	const rowWidth = Math.max(0, width - Number(overflow));
 	const gutter = 2;
 	const dim = (text: string): string => theme.style("dim", text);
@@ -280,18 +313,30 @@ function listRows(
 		);
 		const title = theme.style("strong", mark(row.title, titleWidth, tokenHits(row.title, term.tokens)));
 		const main = `${lead}${guide}${pin}${title}${badges}`;
-		rows.push(withFacts ? `${truncate(main, mainWidth, "", true)} ${dim(trail)}` : truncate(main, rowWidth));
+		const hovered = i !== selectedIndex && hover === row.id;
+		const mainLine = withFacts ? `${truncate(main, mainWidth, "", true)} ${dim(trail)}` : truncate(main, rowWidth);
+		rows.push(hovered ? theme.bg("selectedBg", padTo(mainLine, rowWidth)) : mainLine);
 		ids.push(row.id);
 		if (showDetails && row.detail) {
-			rows.push(
-				`  ${indent}${detailGuide}${dim(mark(row.detail, rowWidth - gutter - indent.length - visibleWidth(detailGuide), row.detailHits))}`,
-			);
+			const detailLine = `  ${indent}${detailGuide}${dim(mark(row.detail, rowWidth - gutter - indent.length - visibleWidth(detailGuide), row.detailHits))}`;
+			rows.push(hovered ? theme.bg("selectedBg", padTo(detailLine, rowWidth)) : detailLine);
 			ids.push(row.id);
 		}
 	}
-	if (!overflow) return { rows, ids };
+	if (!overflow) {
+		return { rows, ids, overflow: false, start, end, rowWidth, pinned: false, context: key };
+	}
 	const bar = scrollColumn(theme, rows.length, sessions.length, start, end);
-	return { rows: rows.map((row, index) => `${padTo(row, rowWidth)}${bar[index]}`), ids };
+	return {
+		rows: rows.map((row, index) => `${padTo(row, rowWidth)}${bar[index]}`),
+		ids,
+		overflow: true,
+		start,
+		end,
+		rowWidth,
+		pinned: pinnedStart !== undefined,
+		context: key,
+	};
 }
 
 /** The delete question in place of the list: the session's name and a Yes/No choice. */
@@ -335,6 +380,7 @@ function paintFrame(
 	cx: PaintContext,
 	term: SessionsLookTerm,
 	selected: string | null | undefined,
+	query: string | null | undefined,
 ): Block {
 	const width = cx.width;
 	const theme = cx.theme;
@@ -346,21 +392,68 @@ function paintFrame(
 		if (term.message.kind === "error") body.push(theme.style("error", replaceTabs(term.message.text)), "");
 		else body.push(theme.style("muted", term.message.text));
 	}
-	if (term.confirm) body.push(...confirmRows(cx, inner, term.confirm));
-	else if (term.rename) body.push(...renameRows(cx, inner, term.rename));
-	else {
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
+	const retirePin = (): void => {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, selected, 0, false, query);
+	};
+	if (term.confirm) {
+		retirePin();
+		body.push(...confirmRows(cx, inner, term.confirm));
+	} else if (term.rename) {
+		retirePin();
+		body.push(...renameRows(cx, inner, term.rename));
+	} else {
 		body.push(caretField(theme, "> ", term.field.text, term.field.cursor, inner), "");
-		if (term.sessions.length === 0) body.push(truncate(theme.style("muted", term.empty), inner));
-		else {
+		if (term.sessions.length === 0) {
+			retirePin();
+			body.push(truncate(theme.style("muted", term.empty), inner));
+		} else {
 			const height = term.fill ?? cx.height;
 			const budget =
 				height === undefined ? term.budget : Math.min(term.budget, height - footer.length - 2 - body.length);
-			const list = budget > 0 ? listRows(node, term, selected, cx, inner, budget) : { rows: [], ids: [] };
+			if (budget <= 0) retirePin();
+			const list =
+				budget > 0
+					? listRows(node, term, selected, query, cx, inner, budget)
+					: {
+							rows: [],
+							ids: [],
+							overflow: false,
+							start: 0,
+							end: 0,
+							rowWidth: inner,
+							pinned: false,
+							context: "",
+						};
+			const listTop = body.length + 1;
 			list.rows.forEach((row, index) => {
 				const item = list.ids[index];
-				if (item !== undefined) hits.push({ row: body.length + 1, col: 2, width: inner, height: 1, node, item });
+				if (item !== undefined && list.rowWidth > 0)
+					hits.push({ row: body.length + 1, col: 2, width: list.rowWidth, height: 1, node, item });
 				body.push(row);
 			});
+			const maxRowsAfterFill = term.fill !== undefined ? Math.max(0, term.fill - footer.length - 2) : body.length;
+			const barHeight = Math.max(0, Math.min(list.rows.length, maxRowsAfterFill + 1 - listTop));
+			if (list.overflow && barHeight > 0) {
+				hits.push({
+					row: listTop,
+					col: 2 + list.rowWidth,
+					width: 1,
+					height: barHeight,
+					node,
+					item: PICKER_SCROLLBAR_HIT,
+				});
+				scrollbarMeta = {
+					total: term.sessions.length,
+					start: list.start,
+					visible: Math.max(1, list.end - list.start),
+					height: barHeight,
+					selected,
+					pinned: list.pinned,
+					context: list.context,
+				};
+			}
 		}
 	}
 	if (term.fill !== undefined) {
@@ -374,13 +467,27 @@ function paintFrame(
 		...[...body, ...footer].map(row => boxRow(theme, width, truncate(row, inner))),
 		boxBottom(theme, width),
 	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits.filter(hit => hit.row < body.length + 1)] };
+	const maxHitRow = body.length + 1;
+	const clippedHits: Hit[] = [];
+	for (const hit of hits) {
+		if (hit.row >= maxHitRow) continue;
+		const height = Math.min(hit.height, maxHitRow - hit.row);
+		if (height > 0) clippedHits.push(height === hit.height ? hit : { ...hit, height });
+	}
+	return {
+		rows,
+		hits: withPickerScrollbar(node, [sheetHit(node, width, rows.length), ...clippedHits], scrollbarMeta),
+	};
 }
 
 function paintSessions(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term?: SessionsLookTerm };
-	if (!props.term || cx.width < 6) return { rows: [] };
-	return paintFrame(node, cx, props.term, props.selected);
+	if (!props.term || cx.width < 6) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query);
+		return { rows: [] };
+	}
+	return paintFrame(node, cx, props.term, props.selected, props.query);
 }
 
 definePickerLook("omp.sessions", paintSessions);
@@ -389,7 +496,7 @@ definePickerLook("omp.sessions", paintSessions);
 function paintRename(node: UiNode, cx: PaintContext): Block {
 	const term = (node.props() as { term?: SessionsLookTerm }).term;
 	if (!term || cx.width < 6) return { rows: [] };
-	return paintFrame(node, cx, term, undefined);
+	return paintFrame(node, cx, term, undefined, undefined);
 }
 
 defineRolePainter("card", "omp.overlay.sessions", paintRename);

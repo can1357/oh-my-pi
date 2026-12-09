@@ -64,6 +64,7 @@ definePainter("menu", (node, cx): Block => {
 	const box = theme.symbols.box;
 	const inner = Math.max(1, cx.width - 4);
 	const border = (text: string): string => theme.fg("border", text);
+	const hovered = cx.hovered(node)?.item;
 	rows.push(border(box.topLeft + box.horizontal.repeat(inner + 2) + box.topRight));
 	for (const item of props.items ?? []) {
 		if (item === "-") {
@@ -78,7 +79,8 @@ definePainter("menu", (node, cx): Block => {
 			continue;
 		}
 		const start = rows.length;
-		for (const line of rowText(theme, item, inner, item.id === props.active))
+		const highlighted = item.id === props.active || (hovered !== undefined && hovered !== "" && hovered === item.id);
+		for (const line of rowText(theme, item, inner, highlighted))
 			rows.push(`${border(box.vertical)} ${line} ${border(box.vertical)}`);
 		if (!item.disabled)
 			hits.push({ row: start, col: 0, width: cx.width, height: rows.length - start, node, item: item.id });

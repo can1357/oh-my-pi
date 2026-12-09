@@ -25,8 +25,16 @@ import type {
 import { mentionScopeStyle } from "../../../autocomplete/mentions/scopes";
 import { mentionStyle } from "../../../autocomplete/mentions/style";
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { bubbleEvent, keypathOf, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	beginScrollbarDrag,
+	PICKER_SCROLLBAR_HIT,
+	scrollbarGeometry,
+	scrollbarOffsetForRow,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
+import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 
 /** Terminal-only layout facts of the popup (its `term` prop). */
 export type PopupTerm = {
@@ -42,6 +50,155 @@ export type PopupItemTerm = { readonly glyph?: string; readonly label: string; r
 const PRIMARY_GAP = 2;
 const MIN_DESCRIPTION = 10;
 const DEFAULT_COLUMN = 32;
+
+const AUTOCOMPLETE_SCROLL = "autocomplete.scroll";
+const AUTOCOMPLETE_SCROLL_REV = "autocomplete.scroll.rev";
+const MENTION_SCROLL = "mention.scroll";
+const MENTION_SCROLL_REV = "mention.scroll.rev";
+const SCOPE_HIT_PREFIX = "\u0000scope:";
+const LEVEL_HIT_PREFIX = "\u0000level:";
+
+interface AutocompleteScrollPin {
+	readonly first: number;
+	readonly selected: string | undefined;
+	readonly signature: string;
+}
+
+interface AutocompleteScrollbarMeta {
+	readonly total: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly first: number;
+	readonly maxFirst: number;
+	readonly offsets: readonly number[];
+	readonly selected: string | undefined;
+	readonly signature: string;
+}
+
+interface MentionScrollPin {
+	readonly start: number;
+	readonly selectedId: string | undefined;
+	readonly signature: string;
+}
+
+interface MentionScrollbarMeta {
+	readonly total: number;
+	readonly start: number;
+	readonly visible: number;
+	readonly height: number;
+	readonly selectedId: string | undefined;
+	readonly signature: string;
+}
+
+const kAutocompleteScrollbarMeta = Symbol("omp.autocomplete.scrollbar-meta");
+const kMentionScrollbarMeta = Symbol("omp.mention.scrollbar-meta");
+
+interface AutocompleteScrollbarHitMeta extends AutocompleteScrollbarMeta {
+	readonly [kAutocompleteScrollbarMeta]: true;
+}
+
+interface MentionScrollbarHitMeta extends MentionScrollbarMeta {
+	readonly [kMentionScrollbarMeta]: true;
+}
+
+function autocompleteScrollbarOf(hit: Hit | undefined): AutocompleteScrollbarMeta | undefined {
+	if (!hit || typeof hit.meta !== "object" || hit.meta === null || !(kAutocompleteScrollbarMeta in hit.meta))
+		return undefined;
+	return hit.meta as AutocompleteScrollbarHitMeta;
+}
+
+function withAutocompleteScrollbar(
+	node: UiNode,
+	hits: readonly Hit[],
+	meta: AutocompleteScrollbarMeta | undefined,
+): Hit[] {
+	if (!meta) return [...hits];
+	const tagged = Object.freeze<AutocompleteScrollbarHitMeta>({ ...meta, [kAutocompleteScrollbarMeta]: true });
+	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+}
+
+function mentionScrollbarOf(hit: Hit | undefined): MentionScrollbarMeta | undefined {
+	if (!hit || typeof hit.meta !== "object" || hit.meta === null || !(kMentionScrollbarMeta in hit.meta))
+		return undefined;
+	return hit.meta as MentionScrollbarHitMeta;
+}
+
+function withMentionScrollbar(node: UiNode, hits: readonly Hit[], meta: MentionScrollbarMeta | undefined): Hit[] {
+	if (!meta) return [...hits];
+	const tagged = Object.freeze<MentionScrollbarHitMeta>({ ...meta, [kMentionScrollbarMeta]: true });
+	return hits.map(hit => (hit.node === node ? { ...hit, meta: tagged } : hit));
+}
+
+const autocompleteDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const expiredAutocompletePins = new WeakSet<AutocompleteScrollPin>();
+const mentionDrags = new WeakMap<UiNode, { readonly grab: number }>();
+const expiredMentionPins = new WeakSet<MentionScrollPin>();
+
+function resolveAutocompleteScrollPin(
+	node: UiNode,
+	pin: AutocompleteScrollPin | null,
+	selected: string | undefined,
+	signature: string,
+	valid = true,
+): number | undefined {
+	if (pin === null || expiredAutocompletePins.has(pin)) return undefined;
+	const rev = nodeState<number>(node, AUTOCOMPLETE_SCROLL_REV, () => 0);
+	if (!valid || pin.selected !== selected || pin.signature !== signature) {
+		expiredAutocompletePins.add(pin);
+		rev.set(rev.peek() + 1);
+		return undefined;
+	}
+	rev();
+	return pin.first;
+}
+
+function resolveMentionScrollPin(
+	node: UiNode,
+	pin: MentionScrollPin | null,
+	selectedId: string | undefined,
+	signature: string,
+	valid = true,
+): number | undefined {
+	if (pin === null || expiredMentionPins.has(pin)) return undefined;
+	const rev = nodeState<number>(node, MENTION_SCROLL_REV, () => 0);
+	if (!valid || pin.selectedId !== selectedId || pin.signature !== signature) {
+		expiredMentionPins.add(pin);
+		rev.set(rev.peek() + 1);
+		return undefined;
+	}
+	rev();
+	return pin.start;
+}
+
+function autocompleteList(node: UiNode): UiNode | undefined {
+	return node
+		.children()
+		.flatMap(child => (child.kind === "list" ? [child] : child.children()))
+		.find(child => child.kind === "list");
+}
+
+function autocompleteScrollbarGeometry(
+	meta: Pick<AutocompleteScrollbarMeta, "offsets" | "first" | "maxFirst" | "visible" | "height">,
+) {
+	const maxOffset = meta.offsets[meta.maxFirst] ?? 0;
+	const current = meta.offsets[meta.first] ?? 0;
+	return scrollbarGeometry(maxOffset + meta.visible, current, meta.visible, meta.height);
+}
+
+function firstItemForRowOffset(offsets: readonly number[], maxFirst: number, rowOffset: number): number {
+	const maxOffset = offsets[maxFirst] ?? 0;
+	if (rowOffset >= maxOffset) return maxFirst;
+	let best = 0;
+	let bestDist = Math.abs(offsets[0]! - rowOffset);
+	for (let i = 1; i <= maxFirst; i++) {
+		const dist = Math.abs(offsets[i]! - rowOffset);
+		if (dist < bestDist) {
+			bestDist = dist;
+			best = i;
+		}
+	}
+	return best;
+}
 
 function plain(text: TspText | undefined): string {
 	if (text === undefined) return "";
@@ -67,6 +224,7 @@ function itemRows(
 	cx: PaintContext,
 	entry: Entry,
 	selected: boolean,
+	hovered: boolean,
 	width: number,
 	column: number,
 	iconColumn: number,
@@ -74,6 +232,8 @@ function itemRows(
 	term: PopupTerm,
 ): string[] {
 	const theme = cx.theme;
+	const band = (lines: string[]): string[] =>
+		hovered && !selected ? lines.map(line => theme.bg("selectedBg", padTo(line, width))) : lines;
 	let prefix = selected ? cursor.marker : cursor.blank;
 	let prefixWidth = cursor.width;
 	if (iconColumn > 0) {
@@ -108,23 +268,24 @@ function itemRows(
 					...lines.slice(1).map(line => theme.fg("accent", `${indent}${line}`)),
 				];
 			}
-			return [
+			return band([
 				`${prefix}${label}${theme.fg("muted", `${spacing}${lines[0] ?? ""}`)}`,
 				...lines.slice(1).map(line => theme.fg("muted", `${indent}${line}`)),
-			];
+			]);
 		}
 	}
 	const label = truncate(entry.label, Math.max(0, width - prefixWidth - 2), "");
-	return [selected ? theme.fg("accent", `${prefix}${label}`) : `${prefix}${label}`];
+	return band([selected ? theme.fg("accent", `${prefix}${label}`) : `${prefix}${label}`]);
 }
 
 function paintPopup(node: UiNode, cx: PaintContext): Block {
 	const term = ((node.props() as { term?: PopupTerm }).term ?? {}) as PopupTerm;
-	const list = node
-		.children()
-		.flatMap(child => (child.kind === "list" ? [child] : child.children()))
-		.find(child => child.kind === "list");
-	if (!list) return EMPTY_BLOCK;
+	const pin = nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null)();
+	const list = autocompleteList(node);
+	if (!list) {
+		resolveAutocompleteScrollPin(node, pin, undefined, "", false);
+		return EMPTY_BLOCK;
+	}
 	const listProps = list.props() as { selected?: string; max?: { lines?: number } };
 	const entries: Entry[] = list.children().map(item => {
 		const p = item.props() as { label?: TspText; detail?: TspText; term?: PopupItemTerm };
@@ -137,7 +298,12 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 			glyphWidth: glyph ? visibleWidth(glyph) : 0,
 		};
 	});
-	if (entries.length === 0) return EMPTY_BLOCK;
+	if (entries.length === 0) {
+		resolveAutocompleteScrollPin(node, pin, listProps.selected, "", false);
+		return EMPTY_BLOCK;
+	}
+	const hoveredItem = cx.hovered(node)?.item;
+	const hoveredKey = hoveredItem && hoveredItem !== PICKER_SCROLLBAR_HIT ? hoveredItem : undefined;
 	const selected = Math.max(
 		0,
 		entries.findIndex(entry => entry.key === listProps.selected),
@@ -157,7 +323,9 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 	const layout = (width: number): string[][] => {
 		// Even on a narrow screen leave space for the cursor, gap, a label cell and the end margin.
 		const iconColumn = Math.min(widestGlyph, Math.max(0, width - cursorWidth - 4));
-		return entries.map((entry, i) => itemRows(cx, entry, i === selected, width, column, iconColumn, cursor, term));
+		return entries.map((entry, i) =>
+			itemRows(cx, entry, i === selected, entry.key === hoveredKey, width, column, iconColumn, cursor, term),
+		);
 	};
 
 	// Extra items guarantee overflow. Otherwise try full width first: making room for
@@ -171,37 +339,174 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 		blocks = layout(rowWidth);
 		total = blocks.reduce((sum, block) => sum + block.length, 0);
 	}
-	if (total <= visible) return { rows: blocks.flat() };
+	if (total <= visible) {
+		resolveAutocompleteScrollPin(node, pin, listProps.selected, "", false);
+		const rows: string[] = [];
+		const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: total, node }];
+		for (let i = 0; i < blocks.length; i++) {
+			const startRow = rows.length;
+			rows.push(...blocks[i]!);
+			if (blocks[i]!.length > 0) {
+				hits.push({
+					row: startRow,
+					col: 0,
+					width: cx.width,
+					height: blocks[i]!.length,
+					node,
+					item: entries[i]!.key,
+				});
+			}
+		}
+		return { rows, hits };
+	}
 
 	// First row of each item, and the item the window opens at: the one holding the row that
 	// centres the selection, moved down while the selected item would still be cut off.
 	const offsets: number[] = [];
 	for (let i = 0, row = 0; i < blocks.length; row += blocks[i]!.length, i++) offsets.push(row);
-	const selectedEnd = offsets[selected]! + blocks[selected]!.length;
-	const centre = Math.max(0, Math.min(offsets[selected]! - Math.floor(visible / 2), total - visible));
+	let maxFirst = blocks.length - 1;
+	while (maxFirst > 0 && total - offsets[maxFirst - 1]! <= visible) maxFirst--;
+	const signature = `${entries.length}\0${entries[0]?.key ?? ""}\0${entries.at(-1)?.key ?? ""}`;
+	const pinnedFirst = resolveAutocompleteScrollPin(node, pin, listProps.selected, signature, cx.width >= 1);
 	let first = 0;
-	while (first < selected && offsets[first + 1]! <= centre) first++;
-	while (first < selected && selectedEnd - offsets[first]! > visible) first++;
+	if (pinnedFirst !== undefined) {
+		first = Math.max(0, Math.min(pinnedFirst, maxFirst));
+	} else {
+		const selectedEnd = offsets[selected]! + blocks[selected]!.length;
+		const centre = Math.max(0, Math.min(offsets[selected]! - Math.floor(visible / 2), total - visible));
+		while (first < selected && offsets[first + 1]! <= centre) first++;
+		while (first < selected && selectedEnd - offsets[first]! > visible) first++;
+	}
 	const rows: string[] = [];
+	const itemHits: Hit[] = [];
 	for (let i = first; i < blocks.length && rows.length < visible; i++) {
+		const startRow = rows.length;
 		for (const row of blocks[i]!) {
 			if (rows.length >= visible) break;
 			rows.push(row);
 		}
+		const height = rows.length - startRow;
+		if (height > 0) {
+			itemHits.push({ row: startRow, col: 0, width: rowWidth, height, node, item: entries[i]!.key });
+		}
 	}
 
-	const thumb = Math.max(1, Math.floor((visible * visible) / total));
-	const at = Math.round(Math.min(1, offsets[first]! / (total - visible)) * (rows.length - thumb));
+	const geom = autocompleteScrollbarGeometry({ offsets, first, maxFirst, visible, height: rows.length });
+	const scrollbarMeta: AutocompleteScrollbarMeta | undefined =
+		cx.width >= 1
+			? {
+					total,
+					visible,
+					height: rows.length,
+					first,
+					maxFirst,
+					offsets,
+					selected: listProps.selected,
+					signature,
+				}
+			: undefined;
+	const hits = withAutocompleteScrollbar(
+		node,
+		[
+			{ row: 0, col: 0, width: cx.width, height: rows.length, node },
+			...itemHits,
+			...(cx.width >= 1
+				? [{ row: 0, col: rowWidth, width: 1, height: rows.length, node, item: PICKER_SCROLLBAR_HIT }]
+				: []),
+		],
+		scrollbarMeta,
+	);
 	return {
 		rows: rows.map((row, i) => {
 			const pad = " ".repeat(Math.max(0, rowWidth - visibleWidth(row)));
-			const bar = i >= at && i < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
+			const bar =
+				i >= geom.top && i < geom.top + geom.thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
 			return `${row}${pad}${bar}`;
 		}),
+		hits,
 	};
 }
 
 defineRolePainter("overlay", "omp.autocomplete", paintPopup);
+
+defineRoleWidget("overlay", "omp.autocomplete", {
+	mouse(node, mouse, at, cx, hit) {
+		const drag = autocompleteDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			const meta = autocompleteScrollbarOf(hit);
+			if (meta) {
+				const geom = autocompleteScrollbarGeometry(meta);
+				const rowOffset = scrollbarOffsetForRow(geom, at.row, drag.grab);
+				const nextFirst = firstItemForRowOffset(meta.offsets, meta.maxFirst, rowOffset);
+				if (nextFirst !== meta.first) {
+					nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
+						first: nextFirst,
+						selected: meta.selected,
+						signature: meta.signature,
+					});
+				}
+			}
+			if (mouse.action === "release") autocompleteDrags.delete(node);
+			return true;
+		}
+		if (mouse.action === "move") return true;
+		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+			const meta = autocompleteScrollbarOf(hit);
+			if (meta) {
+				const delta = mouse.button === "wheel-up" ? -1 : 1;
+				const nextFirst = Math.max(0, Math.min(meta.maxFirst, meta.first + delta));
+				nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
+					first: nextFirst,
+					selected: meta.selected,
+					signature: meta.signature,
+				});
+			}
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left") {
+			if (hit.item === PICKER_SCROLLBAR_HIT) {
+				const meta = autocompleteScrollbarOf(hit);
+				if (!meta) return true;
+				const geom = autocompleteScrollbarGeometry(meta);
+				const { grab, jump } = beginScrollbarDrag(geom, at.row);
+				autocompleteDrags.set(node, { grab });
+				cx.capturePointer?.(() => {
+					autocompleteDrags.delete(node);
+				});
+				if (jump !== undefined) {
+					const nextFirst = firstItemForRowOffset(meta.offsets, meta.maxFirst, jump);
+					if (nextFirst !== meta.first) {
+						nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null).set({
+							first: nextFirst,
+							selected: meta.selected,
+							signature: meta.signature,
+						});
+					}
+				}
+				return true;
+			}
+			if (hit.item !== undefined) {
+				const pin = nodeState<AutocompleteScrollPin | null>(node, AUTOCOMPLETE_SCROLL, () => null);
+				if (pin.peek() !== null) pin.set(null);
+				const list = autocompleteList(node);
+				if (list) {
+					const subPath = pathTo([node], list);
+					if (subPath.length > 0) {
+						const tail = keypathOf(subPath);
+						const key = cx.keypath && tail ? `${cx.keypath}/${tail}` : tail || cx.keypath;
+						if (!bubbleEvent(subPath, { type: "activate", key, item: hit.item })) {
+							bubbleEvent(subPath, { type: "select", key, item: hit.item });
+						}
+					}
+				}
+				return true;
+			}
+			return true;
+		}
+		return false;
+	},
+});
 
 /** Terminal-only display data for the modeless unified mention picker (`omp.mention-picker`). */
 export type MentionPopupTerm = {
@@ -242,57 +547,104 @@ function factText(item: TspPickerItem, colId: string): string {
  * When the strip overflows, the cells drop their labels, then the last cells go.
  */
 function paintMentionScopes(
+	node: UiNode,
 	scopes: readonly TspPickerScope[],
 	active: string | undefined,
+	hovered: string | undefined,
 	cx: PaintContext,
 	indent: string,
-): string {
+): { readonly row: string; readonly hits: Hit[] } {
 	const cell = (scope: TspPickerScope, caption: string): string => {
 		const style = mentionScopeStyle(scope.id);
 		const glyph = (style && cx.theme.symbols.symbol(style.symbol)) || "·";
 		const body = ` ${glyph}${caption ? ` ${caption}` : ""} `;
-		return scope.id === active
-			? cx.theme.bg("selectedBg", cx.theme.style(`${style?.color ?? "accent"} strong`, body))
-			: cx.theme.fg("dim", body);
+		if (scope.id === active) {
+			return cx.theme.bg("selectedBg", cx.theme.style(`${style?.color ?? "accent"} strong`, body));
+		}
+		if (hovered === `${SCOPE_HIT_PREFIX}${scope.id}`) {
+			return cx.theme.bg("selectedBg", cx.theme.fg("text", body));
+		}
+		return cx.theme.fg("dim", body);
 	};
-	const room = cx.width - visibleWidth(indent);
+	const indentWidth = visibleWidth(indent);
+	const room = cx.width - indentWidth;
 	const forms: readonly ((scope: TspPickerScope) => string)[] = [
 		scope => cell(scope, plain(scope.label)),
 		scope => cell(scope, ""),
 	];
-	let cells: string[] = [];
+	let cells: { readonly id: string; readonly text: string }[] = [];
 	for (const form of forms) {
-		cells = scopes.map(form);
-		if (visibleWidth(cells.join("")) <= room) break;
+		cells = scopes.map(scope => ({ id: scope.id, text: form(scope) }));
+		if (visibleWidth(cells.map(entry => entry.text).join("")) <= room) break;
 	}
-	while (cells.length > 0 && visibleWidth(cells.join("")) > room) cells.pop();
-	return `${indent}${cells.join("")}`;
+	while (cells.length > 0 && visibleWidth(cells.map(entry => entry.text).join("")) > room) cells.pop();
+	const hits: Hit[] = [];
+	let col = indentWidth;
+	for (const entry of cells) {
+		const width = visibleWidth(entry.text);
+		if (width > 0) {
+			hits.push({ row: 0, col, width, height: 1, node, item: `${SCOPE_HIT_PREFIX}${entry.id}` });
+			col += width;
+		}
+	}
+	return { row: `${indent}${cells.map(entry => entry.text).join("")}`, hits };
 }
 
-function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number): string {
-	const steps = level.steps
-		.map(step =>
-			step.id === level.value ? cx.theme.fg("accent", `[${step.label}]`) : cx.theme.fg("muted", step.label),
-		)
-		.join(" ");
-	const line = `  ${cx.theme.fg("muted", `${level.label}:`)} ${steps}  ${cx.theme.fg("dim", "⇧←/→")}`;
-	return truncate(line, width, "");
+function renderLevelFooter(
+	node: UiNode,
+	cx: PaintContext,
+	level: TspPickerLevel,
+	width: number,
+	row: number,
+	hovered: string | undefined,
+): { readonly text: string; readonly hits: Hit[] } {
+	const lead = `  ${cx.theme.fg("muted", `${level.label}:`)} `;
+	let col = visibleWidth(lead);
+	const hits: Hit[] = [];
+	const renderedSteps: string[] = [];
+	for (let i = 0; i < level.steps.length; i++) {
+		const step = level.steps[i]!;
+		if (i > 0) col += 1;
+		const hitItem = `${LEVEL_HIT_PREFIX}${step.id}`;
+		const styled =
+			step.id === level.value
+				? cx.theme.fg("accent", `[${step.label}]`)
+				: hovered === hitItem
+					? cx.theme.bg("selectedBg", cx.theme.fg("text", step.label))
+					: cx.theme.fg("muted", step.label);
+		const stepWidth = visibleWidth(styled);
+		if (col < width) {
+			hits.push({ row, col, width: Math.min(stepWidth, width - col), height: 1, node, item: hitItem });
+		}
+		col += stepWidth;
+		renderedSteps.push(styled);
+	}
+	const line = `${lead}${renderedSteps.join(" ")}  ${cx.theme.fg("dim", "⇧←/→")}`;
+	return { text: truncate(line, width, ""), hits };
 }
 
 function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	// Role painter is registered solely on `picker` nodes.
 	const props = node.props() as TspPickerProps & { term?: MentionPopupTerm };
+	const pin = nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null)();
 	const items = props.items ?? [];
 	const term = props.term ?? { maxLines: 10 };
+	const hoveredItem = cx.hovered(node)?.item;
 	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
 	const blank = " ".repeat(visibleWidth(marker));
 	// A cell pads its glyph by one: a column short of the marker, the first glyph sits over the rows'.
-	const strip = props.scopes?.length ? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))] : [];
+	const scopeBar = props.scopes?.length
+		? paintMentionScopes(node, props.scopes, props.scope, hoveredItem, cx, blank.slice(1))
+		: undefined;
+	const strip = scopeBar ? [scopeBar.row] : [];
+	const stripHits = scopeBar ? scopeBar.hits : [];
 	if (items.length === 0) {
+		resolveMentionScrollPin(node, pin, props.selected ?? undefined, "", false);
 		// A scope that lists nothing still shows where Tab is, and says so once its rows are in.
 		if (strip.length === 0) return EMPTY_BLOCK;
 		const empty = props.state === "loading" ? "" : plain(props.empty);
-		return { rows: empty ? [...strip, truncate(`${blank}${cx.theme.fg("dim", empty)}`, cx.width, "")] : strip };
+		const rows = empty ? [...strip, truncate(`${blank}${cx.theme.fg("dim", empty)}`, cx.width, "")] : strip;
+		return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }, ...stripHits] };
 	}
 	const order = props.order ?? items.map(item => item.id);
 	const selectedId = props.selected ?? undefined;
@@ -302,11 +654,12 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	for (const item of items) byId.set(item.id, item);
 
 	const rows: string[] = [...strip];
+	const listTop = rows.length;
 	const listBudget = Math.max(3, term.maxLines - strip.length - (level ? 1 : 0));
 
 	const colGap = 2;
 	const colIds = (props.columns ?? []).map(col => col.id);
-	const contentWidth = Math.max(16, Math.min(cx.width - 1, 108));
+	const contentWidth = cx.width >= 2 ? Math.min(cx.width - 1, 108) : Math.max(0, cx.width);
 
 	// Measure aligned column widths across all visible items so every column lines up vertically.
 	let widestGlyph = 1;
@@ -336,12 +689,18 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 	const tagsCol = widestTags > 0 ? Math.min(18, widestTags) : 0;
 	const tagsTotal = tagsCol > 0 ? colGap + tagsCol : 0;
 
-	const availForMain = Math.max(10, contentWidth - prefixWidth - factsTotal - tagsTotal);
-	const labelCol = Math.min(30, Math.max(10, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
-	const remainingForDetail = availForMain - labelCol - colGap;
+	const availForMain = Math.max(1, contentWidth - prefixWidth - factsTotal - tagsTotal);
+	const tentativeLabelCol = Math.min(30, Math.max(1, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
+	const remainingForDetail = availForMain - tentativeLabelCol - colGap;
 	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? Math.min(48, widestDetail, remainingForDetail) : 0;
+	const labelCol = detailCol > 0 ? tentativeLabelCol : Math.min(30, Math.max(1, Math.min(widestLabel, availForMain)));
 
-	type PaintedEntry = { readonly line: string; readonly isSelected: boolean; readonly isHeader: boolean };
+	type PaintedEntry = {
+		readonly line: string;
+		readonly isSelected: boolean;
+		readonly isHeader: boolean;
+		readonly itemId?: string;
+	};
 	const painted: PaintedEntry[] = [];
 
 	for (const entry of order) {
@@ -358,6 +717,7 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 		const item = byId.get(entry);
 		if (!item) continue;
 		const isSelected = item.id === selectedId;
+		const isHovered = !isSelected && hoveredItem === item.id;
 		const glyph = glyphOf(item);
 		const label = plain(item.label);
 		const detail = plain(item.detail);
@@ -390,40 +750,161 @@ function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
 			trailingCols.length > 0 ? `${" ".repeat(colGap)}${trailingCols.join(" ".repeat(colGap))}`.trimEnd() : "";
 		const lead = isSelected ? cx.theme.fg("accent", marker) : blank;
 		const name = isSelected ? cx.theme.fg("accent", labelCell) : labelCell;
-		const line = `${lead}${cx.theme.style(glyph.s ?? "muted", glyph.t)}${glyphPad}${name}${tail}`;
-		painted.push({ line: truncate(line, contentWidth, ""), isSelected, isHeader: false });
+		const raw = truncate(
+			`${lead}${cx.theme.style(glyph.s ?? "muted", glyph.t)}${glyphPad}${name}${tail}`,
+			contentWidth,
+			"",
+		);
+		const line = isHovered ? cx.theme.bg("selectedBg", padTo(raw, contentWidth)) : raw;
+		painted.push({ line, isSelected, isHeader: false, itemId: item.id });
 	}
 
 	// Window around the selected row, keeping its group header visible when right above it.
 	let selectedIdx = painted.findIndex(entry => entry.isSelected);
 	if (selectedIdx < 0) selectedIdx = 0;
 	const total = painted.length;
+	const signature = `${total}\0${props.scope ?? ""}\0${items[0]?.id ?? ""}\0${items.at(-1)?.id ?? ""}`;
+	const needsBar = total > listBudget && cx.width >= 2;
+	const pinnedStart = resolveMentionScrollPin(node, pin, selectedId, signature, needsBar);
 	let start = 0;
 	if (total > listBudget) {
-		start = Math.max(0, Math.min(selectedIdx - Math.floor(listBudget / 2), total - listBudget));
-		if (start > 0 && painted[start - 1]?.isHeader && selectedIdx === start) start--;
+		if (pinnedStart !== undefined) {
+			start = Math.max(0, Math.min(pinnedStart, total - listBudget));
+		} else {
+			start = Math.max(0, Math.min(selectedIdx - Math.floor(listBudget / 2), total - listBudget));
+			if (start > 0 && painted[start - 1]?.isHeader && selectedIdx === start) start--;
+		}
 	}
 	const slice = painted.slice(start, start + listBudget);
-	const needsBar = total > listBudget;
-	const thumb = needsBar ? Math.max(1, Math.floor((listBudget * listBudget) / total)) : 0;
-	const at = needsBar ? Math.round((start / Math.max(1, total - listBudget)) * (slice.length - thumb)) : 0;
+	const geom = needsBar ? scrollbarGeometry(total, start, listBudget, slice.length) : undefined;
+	const itemHits: Hit[] = [];
+	const rowHitWidth = Math.max(0, needsBar ? contentWidth : cx.width);
 
 	for (let i = 0; i < slice.length; i++) {
-		const line = slice[i]!.line;
-		if (!needsBar) {
+		const entry = slice[i]!;
+		const line = entry.line;
+		if (!entry.isHeader && entry.itemId !== undefined && rowHitWidth > 0) {
+			itemHits.push({ row: listTop + i, col: 0, width: rowHitWidth, height: 1, node, item: entry.itemId });
+		}
+		if (!geom) {
 			rows.push(line);
 		} else {
 			const pad = " ".repeat(Math.max(0, contentWidth - visibleWidth(line)));
-			const bar = i >= at && i < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
+			const bar =
+				i >= geom.top && i < geom.top + geom.thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
 			rows.push(`${line}${pad}${bar}`);
 		}
 	}
 
+	const levelHits: Hit[] = [];
 	if (level) {
-		rows.push(renderLevelFooter(cx, level, cx.width));
+		const footer = renderLevelFooter(node, cx, level, cx.width, rows.length, hoveredItem);
+		rows.push(footer.text);
+		levelHits.push(...footer.hits);
 	}
 
-	return { rows };
+	const scrollbarMeta: MentionScrollbarMeta | undefined = needsBar
+		? {
+				total,
+				start,
+				visible: listBudget,
+				height: slice.length,
+				selectedId,
+				signature,
+			}
+		: undefined;
+
+	const hits = withMentionScrollbar(
+		node,
+		[
+			{ row: 0, col: 0, width: cx.width, height: rows.length, node },
+			...stripHits,
+			...itemHits,
+			...levelHits,
+			...(needsBar
+				? [{ row: listTop, col: contentWidth, width: 1, height: slice.length, node, item: PICKER_SCROLLBAR_HIT }]
+				: []),
+		],
+		scrollbarMeta,
+	);
+	return { rows, hits };
 }
 
 defineRolePainter("picker", "omp.mention-picker", paintMentionPopup);
+
+defineRoleWidget("picker", "omp.mention-picker", {
+	mouse(node, mouse, at, cx, hit) {
+		const drag = mentionDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			const meta = mentionScrollbarOf(hit);
+			if (meta) {
+				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+				const next = scrollbarOffsetForRow(geom, at.row, drag.grab);
+				if (next !== meta.start) {
+					nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null).set({
+						start: next,
+						selectedId: meta.selectedId,
+						signature: meta.signature,
+					});
+				}
+			}
+			if (mouse.action === "release") mentionDrags.delete(node);
+			return true;
+		}
+		if (mouse.action === "move") return true;
+		if (mouse.action === "press" && (mouse.button === "wheel-up" || mouse.button === "wheel-down")) {
+			const meta = mentionScrollbarOf(hit);
+			if (meta) {
+				const delta = mouse.button === "wheel-up" ? -1 : 1;
+				const next = Math.max(0, Math.min(Math.max(0, meta.total - meta.visible), meta.start + delta));
+				nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null).set({
+					start: next,
+					selectedId: meta.selectedId,
+					signature: meta.signature,
+				});
+			}
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left") {
+			if (hit.item === PICKER_SCROLLBAR_HIT) {
+				const meta = mentionScrollbarOf(hit);
+				if (!meta) return true;
+				const geom = scrollbarGeometry(meta.total, meta.start, meta.visible, meta.height);
+				const { grab, jump } = beginScrollbarDrag(geom, at.row);
+				mentionDrags.set(node, { grab });
+				cx.capturePointer?.(() => {
+					mentionDrags.delete(node);
+				});
+				if (jump !== undefined && jump !== meta.start) {
+					nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null).set({
+						start: jump,
+						selectedId: meta.selectedId,
+						signature: meta.signature,
+					});
+				}
+				return true;
+			}
+			if (hit.item?.startsWith(SCOPE_HIT_PREFIX)) {
+				const scopeId = hit.item.slice(SCOPE_HIT_PREFIX.length);
+				cx.emit({ type: "action", key: cx.keypath, act: "scope", value: scopeId, mods: [] });
+				return true;
+			}
+			if (hit.item?.startsWith(LEVEL_HIT_PREFIX)) {
+				const stepId = hit.item.slice(LEVEL_HIT_PREFIX.length);
+				cx.emit({ type: "action", key: cx.keypath, act: "level", value: stepId, mods: [] });
+				return true;
+			}
+			if (hit.item !== undefined) {
+				const pin = nodeState<MentionScrollPin | null>(node, MENTION_SCROLL, () => null);
+				if (pin.peek() !== null) pin.set(null);
+				const props = node.props() as TspPickerProps;
+				if (hit.item === props.selected) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
+				else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
+				return true;
+			}
+			return true;
+		}
+		return false;
+	},
+});

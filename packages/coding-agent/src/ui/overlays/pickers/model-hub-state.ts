@@ -2028,6 +2028,19 @@ export class ModelHubState {
 								if (index === this.#roleIndex) this.#activateRolesRow(row);
 								else this.#selectRole(index);
 							}
+						} else if (window.overflow && line === window.end - window.start) {
+							const hasAbove = window.start > 0;
+							const hasBelow = this.#rolesRows.length > window.end;
+							const page = Math.max(1, window.end - window.start);
+							const splitCol = 2 + sidebar + 3 + 3 + `↑ ${window.start} more`.length + 1;
+							const dir: -1 | 1 = hasAbove && hasBelow ? (event.col < splitCol ? -1 : 1) : hasAbove ? -1 : 1;
+							let target = this.#roleIndex;
+							for (let step = 0; step < page; step++) {
+								const next = this.#stepRoleIndex(target, dir, false);
+								if (next === target) break;
+								target = next;
+							}
+							this.#selectRole(target);
 						}
 					} else if (this.lockedView()) {
 						if (bodyLine === this.lockedLoginLine(entry)) this.#requestLogin(entry);

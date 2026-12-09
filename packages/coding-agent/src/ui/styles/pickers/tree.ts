@@ -14,11 +14,19 @@ import {
 	boxRule,
 	boxTop,
 	definePickerLook,
+	PICKER_HOVER,
+	PICKER_SCROLL,
+	PICKER_SCROLLBAR_HIT,
+	type PickerScrollbarMeta,
+	type PickerScrollPin,
 	type PickerTerm,
+	pickerScrollWindow,
+	resolvePickerScrollPin,
 	scrollbar,
-	scrollWindow,
 	sheetHit,
+	withPickerScrollbar,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -115,7 +123,10 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
 	const body: string[] = [""];
 	const hits: Hit[] = [];
+	let scrollbarMeta: PickerScrollbarMeta | undefined;
 	if (term.label) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query, term.filterLabel);
 		body.push(truncate(theme.style("muted", "Label (empty to remove):"), inner));
 		body.push(caretField(theme, "> ", term.label.text, term.label.cursor, inner));
 		const save = keyLabel(theme, "enter");
@@ -126,6 +137,8 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			),
 		);
 	} else if (term.entries.length === 0) {
+		const pin = nodeState<PickerScrollPin | null>(node, PICKER_SCROLL, () => null)();
+		resolvePickerScrollPin(node, pin, props.selected, 0, false, props.query, term.filterLabel);
 		const muted = (text: string): string => truncate(theme.style("muted", text), inner, theme.symbols.ellipsis);
 		if (term.total === 0) body.push(muted("No entries found"), muted(`(0/0)${term.filterLabel}`));
 		else if (term.field.text.length > 0)
@@ -144,10 +157,21 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		const selectedIndex = term.entries.findIndex(row => row.id === props.selected);
 		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height.
 		const maxRows = Math.max(1, term.maxRows - (helpRows.length - 1));
-		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows);
-		const overflow = term.entries.length > end - start;
-		const rowWidth = overflow ? inner - 1 : inner;
+		const { start, end, pinned } = pickerScrollWindow(
+			node,
+			term.entries.length,
+			selectedIndex,
+			maxRows,
+			props.selected,
+			undefined,
+			inner >= 1,
+			term.filterLabel,
+		);
+		const overflow = term.entries.length > end - start && inner >= 1;
+		const rowWidth = Math.max(0, overflow ? inner - 1 : inner);
 		const bar = overflow ? scrollbar(theme, term.entries.length, start, end - start) : undefined;
+		const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
+		const listTop = head.length + 2 + body.length;
 		// Deep trees keep a content budget (24 cells or half the row): older guide levels scroll off
 		// behind a leading `…`, one offset for the whole window so every row describes one shape.
 		const maxLevels = Math.max(1, Math.floor((inner - Math.max(TREE_MIN_CONTENT, Math.floor(inner / 2)) - 4) / 3));
@@ -182,9 +206,31 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			}
 			// The band goes on before the cut so the ellipsis keeps it.
 			if (selected) line = theme.style("selectedBg", line);
+			else if (hover === row.id)
+				line = theme.bg("selectedBg", padTo(truncate(line, rowWidth, theme.symbols.ellipsis), rowWidth));
 			line = truncate(line, rowWidth, theme.symbols.ellipsis);
-			hits.push({ row: head.length + 2 + body.length, col: 2, width: inner, height: 1, node, item: row.id });
+			if (rowWidth > 0)
+				hits.push({ row: head.length + 2 + body.length, col: 2, width: rowWidth, height: 1, node, item: row.id });
 			body.push(bar ? `${padTo(line, rowWidth)}${bar[i - start]}` : line);
+		}
+		if (overflow) {
+			hits.push({
+				row: listTop,
+				col: 2 + rowWidth,
+				width: 1,
+				height: end - start,
+				node,
+				item: PICKER_SCROLLBAR_HIT,
+			});
+			scrollbarMeta = {
+				total: term.entries.length,
+				start,
+				visible: maxRows,
+				height: end - start,
+				selected: props.selected,
+				pinned,
+				context: term.filterLabel,
+			};
 		}
 	}
 	if (!term.label && term.entries.length > 0 && term.filterLabel)
@@ -197,7 +243,7 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		...body.map(row => boxRow(theme, width, row)),
 		boxBottom(theme, width),
 	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return { rows, hits: withPickerScrollbar(node, [sheetHit(node, width, rows.length), ...hits], scrollbarMeta) };
 }
 
 definePickerLook("omp.tree", paintTree);

@@ -10,6 +10,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { beginScrollbarDrag, scrollbarGeometry, scrollbarOffsetForRow } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -37,7 +38,7 @@ import {
 	hubGeometry,
 	hubSidebarRows,
 } from "./hub-frame";
-import { modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
+import { MODEL_LIST_TOP, modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
 
 /** What the hub's picker carries in `term`. */
 export type ModelHubTerm = {
@@ -487,9 +488,52 @@ function paintHub(node: UiNode, cx: PaintContext) {
 
 defineRolePainter("picker", "omp.model-hub", paintHub);
 
+const hubScrollbarDrags = new WeakMap<UiNode, { readonly grab: number }>();
+
 defineRoleWidget("picker", "omp.model-hub", {
-	mouse(node, mouse, at, _cx, hit) {
+	mouse(node, mouse, at, cx, hit) {
 		const hub = hubOf(node);
+		const total = hub.browser.visible.length;
+		const visible = Math.min(total, hub.browser.maxVisible);
+		const overflow = !hub.rolesView() && !hub.lockedView() && total > visible && visible > 0;
+		// Frame top border (1) + status row (1) + kind tabs row (1) + search + blank (MODEL_LIST_TOP).
+		const listTop = 3 + MODEL_LIST_TOP;
+		const drag = hubScrollbarDrags.get(node);
+		if (drag && (mouse.action === "drag" || mouse.action === "release")) {
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			if (overflow) {
+				const geom = scrollbarGeometry(total, hub.browser.start, visible, visible);
+				const next = scrollbarOffsetForRow(geom, at.row - listTop, drag.grab);
+				if (next !== hub.browser.start) hub.browser.scrollTo(next);
+			}
+			if (mouse.action === "release") hubScrollbarDrags.delete(node);
+			return true;
+		}
+		if (overflow && (mouse.action === "press" || mouse.action === "move")) {
+			const { sidebar, body } = hubGeometry(hit.width, hub.entries);
+			const barCol = 2 + sidebar + 3 + body - 1;
+			const barRow = at.row - listTop;
+			if (body > 0 && at.col === barCol && barRow >= 0 && barRow < visible) {
+				if (mouse.action === "move") {
+					hub.routeMouse({ row: -1, col: -1, button: "none", action: "move" }, hit.width, () => undefined);
+					return true;
+				}
+				if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+					hub.browser.wheel(mouse.button === "wheel-up" ? -1 : 1, null);
+					return true;
+				}
+				if (mouse.button === "left") {
+					const geom = scrollbarGeometry(total, hub.browser.start, visible, visible);
+					const { grab, jump } = beginScrollbarDrag(geom, barRow);
+					hubScrollbarDrags.set(node, { grab });
+					cx.capturePointer?.(() => {
+						hubScrollbarDrags.delete(node);
+					});
+					if (jump !== undefined && jump !== hub.browser.start) hub.browser.scrollTo(jump);
+					return true;
+				}
+			}
+		}
 		const strip = hub.strip;
 		hub.routeMouse({ row: at.row, col: at.col, button: mouse.button, action: mouse.action }, hit.width, col => {
 			if (!strip || strip.kind === "name") return undefined;
@@ -497,5 +541,9 @@ defineRoleWidget("picker", "omp.model-hub", {
 			return ranges.find(range => col >= range.start && col < range.end)?.index;
 		});
 		return true;
+	},
+	leave(node) {
+		const hub = hubOf(node);
+		hub.routeMouse({ row: -1, col: -1, button: "none", action: "move" }, 80, () => undefined);
 	},
 });

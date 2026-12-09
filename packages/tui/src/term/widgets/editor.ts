@@ -31,7 +31,26 @@
  */
 import type { KeyEvent, PasteEvent, TextEdit } from "../../events";
 import type { UiNode } from "../../node";
-import { caretCell, caretOf, type EditorProps, graphemes, lastLayout, offsetAt, rowOf } from "../painters/editor";
+import type { Cell, Hit } from "../paint";
+import {
+	caretCell,
+	caretOf,
+	type EditorProps,
+	fieldCaretRevision,
+	fieldHitRow,
+	type FieldScroll,
+	fieldScrollState,
+	graphemes,
+	lastLayout,
+	lastPaintedField,
+	layoutField,
+	offsetAt,
+	offsetAtRow,
+	type PaintedField,
+	paintedFieldOf,
+	recordPaintedField,
+	rowOf,
+} from "../painters/editor";
 import { type WidgetAction, widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, type Widget, type WidgetContext } from "../widgets";
 import { stripControl } from "../../text/sanitize";
@@ -109,10 +128,114 @@ export function lineEnd(text: string, offset: number): number {
 	return at === -1 ? text.length : at;
 }
 
+const MULTI_CLICK_MS = 500;
+const PATH_JOINERS = "/-+\\~_.";
+const TRAILING_JOINER_TRIM = ".-~";
+let wordSegmenter: Intl.Segmenter | undefined;
+
+/**
+ * Word range `[from, to]` on the logical line holding `offset` (for double-click selection):
+ * uses `Intl.Segmenter` word boundaries so CJK words segment naturally, while keeping
+ * path prefixes and internal joiners (`~/foo/bar`, `/usr/bin`, `./a.ts`, `../a.ts`,
+ * `foo--bar`, `--verbose`, `foo_bar`) together without grabbing trailing sentence punctuation.
+ */
+function wordRangeAt(text: string, offset: number): [number, number] {
+	const ls = lineStart(text, offset);
+	const le = lineEnd(text, offset);
+	if (ls === le) return [ls, le];
+	const line = text.slice(ls, le);
+	const rel = Math.max(0, Math.min(line.length - 1, offset - ls));
+	wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: "word" });
+	const parts = [...wordSegmenter.segment(line)];
+	const isWord = (i: number): boolean => Boolean(parts[i]?.isWordLike);
+	const isJoiner = (i: number): boolean => {
+		const seg = parts[i]?.segment;
+		return seg !== undefined && seg.length === 1 && PATH_JOINERS.includes(seg);
+	};
+	const canJoin = (left: number, right: number): boolean =>
+		(isWord(left) || isJoiner(left)) && (isWord(right) || isJoiner(right)) && (isJoiner(left) || isJoiner(right));
+	const isBlank = (i: number): boolean => {
+		const seg = parts[i]?.segment;
+		return seg !== undefined && /^\s+$/u.test(seg);
+	};
+	let idx = parts.findIndex(p => p.index <= rel && rel < p.index + p.segment.length);
+	if (idx < 0) idx = parts.length - 1;
+	const target = parts[idx]!;
+	if (isBlank(idx)) {
+		let start = idx;
+		let end = idx;
+		while (start > 0 && isBlank(start - 1)) start--;
+		while (end + 1 < parts.length && isBlank(end + 1)) end++;
+		return [ls + parts[start]!.index, ls + parts[end]!.index + parts[end]!.segment.length];
+	}
+	if (isWord(idx) || isJoiner(idx)) {
+		let start = idx;
+		let end = idx;
+		while (start > 0 && canJoin(start - 1, start)) start--;
+		while (end + 1 < parts.length && canJoin(end, end + 1)) end++;
+		let hasWord = false;
+		for (let i = start; i <= end; i++) {
+			if (isWord(i)) {
+				hasWord = true;
+				break;
+			}
+		}
+		if (hasWord) {
+			while (end > start && isJoiner(end) && TRAILING_JOINER_TRIM.includes(parts[end]!.segment)) end--;
+			if (idx > end) return [ls + target.index, ls + target.index + target.segment.length];
+		}
+		return [ls + parts[start]!.index, ls + parts[end]!.index + parts[end]!.segment.length];
+	}
+	return [ls + target.index, ls + target.index + target.segment.length];
+}
+
+/** Word selection at `offset`, keeping atomic `whole` decoration ranges intact. */
+function wordSelectionRange(field: Field, offset: number): [number, number] {
+	const ls = lineStart(field.text, offset);
+	const le = lineEnd(field.text, offset);
+	const probe = le > ls && offset >= le ? le - 1 : offset;
+	const wholes = field.props.term?.decor?.filter(range => range.whole === true && range.from < range.to);
+	if (wholes && wholes.length > 0) {
+		const hit = wholes.find(range => probe >= range.from && probe < range.to);
+		if (hit) return [hit.from, hit.to];
+	}
+	let [from, to] = wordRangeAt(field.text, offset);
+	if (wholes && wholes.length > 0) {
+		for (const range of wholes) {
+			if (range.to <= probe && range.to > from) from = range.to;
+			if (range.from > probe && range.from < to) to = range.from;
+		}
+	}
+	return [from, to];
+}
+
 // ─── Terminal-side state ────────────────────────────────────────────────────
 
 /** What the field looked like after the widget's last action (a mismatch means something else changed it). */
 interface Snapshot {
+	readonly text: string;
+	readonly cursor: number;
+}
+
+interface DragState {
+	readonly unit: "char" | "word" | "line";
+	readonly text: string;
+	readonly originFrom: number;
+	readonly originTo: number;
+	moved: boolean;
+	/** Logical visual row (including split-row hit offsets) and column at press. */
+	readonly pressVisualRow: number;
+	readonly pressAtCol: number;
+	/** Most recent pointer coordinates applied during this drag (avoids re-applying on an in-place release). */
+	lastVisualRow: number;
+	lastAtCol: number;
+}
+
+interface ClickRecord {
+	readonly row: number;
+	readonly col: number;
+	readonly time: number;
+	readonly count: 1 | 2 | 3;
 	readonly text: string;
 	readonly cursor: number;
 }
@@ -127,6 +250,10 @@ interface FieldState {
 	yank: { from: number; to: number; index: number } | null;
 	/** Killed text, newest last. */
 	ring: string[];
+	/** Active pointer drag selection inside this field. */
+	drag: DragState | null;
+	/** Most recent left press for double-click (word) and triple-click (line) detection. */
+	lastClick: ClickRecord | null;
 }
 
 const KILL_RING_LIMIT = 60;
@@ -138,6 +265,8 @@ function fieldState(cx: WidgetContext): FieldState {
 		column: 0,
 		yank: null,
 		ring: [],
+		drag: null,
+		lastClick: null,
 	}))();
 }
 
@@ -199,10 +328,25 @@ function emitEdit(
 	});
 }
 
-function moveTo(field: Field, cursor: number, anchor: number | null): void {
+function moveTo(field: Field, cursor: number, anchor: number | null): number {
 	const target = Math.max(0, Math.min(field.text.length, cursor));
-	if (target !== field.cursor) emitEdit(field, field.cursor, field.cursor, "", target);
-	field.selection.anchor = anchor === target ? null : anchor;
+	const moved = target !== field.cursor;
+	if (moved) emitEdit(field, field.cursor, field.cursor, "", target);
+	const after = field.node.props() as EditorProps;
+	const actual = caretOf(after);
+	const maxOffset = Math.min(field.text.length, (after.text ?? "").length);
+	const clampedAnchor = anchor === null ? null : Math.max(0, Math.min(maxOffset, anchor));
+	if (
+		clampedAnchor === null ||
+		clampedAnchor === actual ||
+		(moved && actual === field.cursor) ||
+		field.cx.handlesEdit === false
+	) {
+		field.selection.anchor = null;
+	} else {
+		field.selection.anchor = clampedAnchor;
+	}
+	return actual;
 }
 
 function replaceSelectionOr(
@@ -425,22 +569,160 @@ function handleKey(field: Field, key: KeyEvent): FieldState["action"] | null {
 	return "other";
 }
 
+function setFieldScroll(node: UiNode, next: FieldScroll): void {
+	const scroll = fieldScrollState(node);
+	const prev = scroll.peek();
+	if (prev.top === next.top && prev.pinRevision === next.pinRevision) return;
+	scroll.set(next);
+}
+
+function currentScrollTop(node: UiNode, painted: PaintedField | undefined, text: string, maxTop: number): number {
+	const stored = fieldScrollState(node).peek();
+	if (painted && painted.text === text && stored === painted.scroll) {
+		return Math.max(0, Math.min(painted.top, maxTop));
+	}
+	return Math.max(0, Math.min(stored.top, maxTop));
+}
+
+function visualRowOf(hit: Hit, at: Cell, visibleRows: number): number {
+	const baseRow = fieldHitRow(hit);
+	if (baseRow === undefined) return at.row;
+	if ((baseRow === 0 && at.row < 0) || (baseRow === visibleRows - 1 && at.row > 0)) return baseRow + at.row;
+	return baseRow;
+}
+
 /** Record what the field holds now (after the program applied the edit), and keep the caret in the scroll window. */
-function settleField(field: Field, action: FieldState["action"]): void {
+function settleField(field: Field, action: FieldState["action"], activePainted?: PaintedField): void {
 	const props = field.node.props() as EditorProps;
 	const state = field.state;
+	const text = props.text ?? "";
+	const cursor = caretOf(props);
 	state.action = action;
 	if (action !== "yank") state.yank = null;
-	state.after = { text: props.text ?? "", cursor: caretOf(props) };
-	const limit = props.maxLines;
+	state.after = { text, cursor };
+	const painted = activePainted ?? lastPaintedField(field.node);
+	const limit = painted && Number.isFinite(painted.limit) ? painted.limit : props.maxLines;
 	if (limit !== undefined && limit > 0) {
-		const scroll = field.cx.state("scroll", () => 0);
-		const rows = lastLayout(field.node);
-		const row = rowOf(rows, caretOf(props));
-		const top = scroll();
-		if (row < top) scroll.set(row);
-		else if (row >= top + limit) scroll.set(row - limit + 1);
+		const rows = painted ? layoutField(field.node, text, painted.wrapWidth) : lastLayout(field.node);
+		const row = rowOf(rows, cursor);
+		const maxTop = Math.max(0, rows.length - limit);
+		let top = currentScrollTop(field.node, painted, text, maxTop);
+		if (row < top) top = row;
+		else if (row >= top + limit) top = row - limit + 1;
+		setFieldScroll(field.node, { top });
+	} else {
+		setFieldScroll(field.node, { top: 0 });
 	}
+}
+
+/** Resolve a pointer cell inside (or dragged past) the field to a document row, text column and offset. */
+function resolvePointer(
+	field: Field,
+	at: Cell,
+	hit: Hit,
+	phase: "press" | "drag" | "release",
+): {
+	readonly rowIndex: number;
+	readonly visualRow: number;
+	readonly textCol: number;
+	readonly offset: number;
+	readonly painted: PaintedField | undefined;
+} {
+	const painted = paintedFieldOf(hit) ?? lastPaintedField(field.node);
+	if (painted) recordPaintedField(field.node, painted);
+	const rows = painted ? layoutField(field.node, field.text, painted.wrapWidth) : lastLayout(field.node);
+	const sameText = painted !== undefined && painted.text === field.text;
+	const limit = painted && Number.isFinite(painted.limit) ? painted.limit : field.props.maxLines;
+	const visibleRows = sameText ? painted.visibleRows : rows.length;
+	const visualRow = visualRowOf(hit, at, visibleRows);
+	const maxTop =
+		limit !== undefined && Number.isFinite(limit) ? Math.max(0, rows.length - limit) : Number.MAX_SAFE_INTEGER;
+	let top = currentScrollTop(field.node, painted, field.text, maxTop);
+	let rowIndex = top + visualRow;
+	if (phase !== "press") {
+		const canScroll =
+			phase === "drag" && field.multiline && limit !== undefined && Number.isFinite(limit) && rows.length > limit;
+		if (visualRow < 0) {
+			if (canScroll && top > 0) {
+				top = Math.max(0, top - 1);
+				setFieldScroll(field.node, { top });
+				rowIndex = top;
+			} else if (top > 0) {
+				rowIndex = top;
+			} else {
+				rowIndex = -1;
+			}
+		} else if (visualRow >= visibleRows) {
+			if (canScroll && top < maxTop) {
+				top = Math.min(maxTop, top + 1);
+				setFieldScroll(field.node, { top });
+				rowIndex = Math.min(rows.length - 1, top + visibleRows - 1);
+			} else if (top + visibleRows < rows.length) {
+				rowIndex = Math.min(rows.length - 1, top + visibleRows - 1);
+			} else {
+				rowIndex = rows.length;
+			}
+		}
+	}
+	const clampedRow = Math.max(0, Math.min(rows.length - 1, rowIndex));
+	const promptWidth = painted?.promptWidth ?? 0;
+	const scrollCol = sameText ? painted.scrollCol : 0;
+	let textCol: number;
+	if (phase !== "press" && rowIndex < 0) textCol = 0;
+	else if (phase !== "press" && rowIndex >= rows.length) textCol = Number.MAX_SAFE_INTEGER;
+	else textCol = Math.max(0, at.col + scrollCol - promptWidth);
+	const labelRow = sameText ? clampedRow - painted.top : -1;
+	const labels =
+		sameText && labelRow >= 0 && labelRow < painted.rowLabels.length ? painted.rowLabels[labelRow] : undefined;
+	const offset = offsetAtRow(field.text, rows[clampedRow]!, textCol, labels);
+	return { rowIndex: clampedRow, visualRow, textCol, offset, painted };
+}
+
+/**
+ * When a char-level drag lands strictly inside an atomic `whole` range, snap to
+ * its far edge relative to `origin` so column-by-column drags stay monotonic.
+ */
+function snapWholeDragOffset(field: Field, offset: number, origin: number): number {
+	const decor = field.props.term?.decor;
+	if (!decor) return offset;
+	for (const range of decor) {
+		if (range.whole !== true || range.from >= range.to) continue;
+		if (range.from < offset && offset < range.to) {
+			if (origin <= range.from) return range.to;
+			if (origin >= range.to) return range.from;
+			return offset;
+		}
+	}
+	return offset;
+}
+
+/** Extend an active drag (char, word, or line unit) to `(rowIndex, textCol, offset)`. */
+function extendDrag(field: Field, drag: DragState, at: Cell, hit: Hit, phase: "drag" | "release"): void {
+	const painted = paintedFieldOf(hit) ?? lastPaintedField(field.node);
+	const visibleRows = painted && painted.text === field.text ? painted.visibleRows : lastLayout(field.node).length;
+	const visualRow = visualRowOf(hit, at, visibleRows);
+	if (visualRow !== drag.pressVisualRow || at.col !== drag.pressAtCol) {
+		drag.moved = true;
+		field.state.lastClick = null;
+	}
+	if (!drag.moved) return;
+	if (phase === "release" && visualRow === drag.lastVisualRow && at.col === drag.lastAtCol) return;
+	drag.lastVisualRow = visualRow;
+	drag.lastAtCol = at.col;
+	const { offset, painted: resolvedPainted } = resolvePointer(field, at, hit, phase);
+	if (drag.unit === "char") {
+		moveTo(field, snapWholeDragOffset(field, offset, drag.originFrom), drag.originFrom);
+	} else if (drag.unit === "word") {
+		const [wFrom, wTo] = wordSelectionRange(field, offset);
+		if (wFrom < drag.originFrom) moveTo(field, wFrom, drag.originTo);
+		else moveTo(field, Math.max(drag.originTo, wTo), drag.originFrom);
+	} else {
+		const lFrom = lineStart(field.text, offset);
+		const lTo = lineEnd(field.text, offset);
+		if (lFrom < drag.originFrom) moveTo(field, lFrom, drag.originTo);
+		else moveTo(field, Math.max(drag.originTo, lTo), drag.originFrom);
+	}
+	settleField(field, "other", resolvedPainted);
 }
 
 /** The behaviour `editor` and `input` share (an `input` has one line: no rows, no new lines). */
@@ -448,6 +730,8 @@ export const fieldWidget: Widget = {
 	key(node, key, cx) {
 		if (key.kind === "release") return false;
 		const field = openField(node, cx);
+		field.state.drag = null;
+		field.state.lastClick = null;
 		const action = handleKey(field, key);
 		if (action === null) return false;
 		settleField(field, action);
@@ -455,6 +739,8 @@ export const fieldWidget: Widget = {
 	},
 	paste(node, paste: PasteEvent, cx) {
 		const field = openField(node, cx);
+		field.state.drag = null;
+		field.state.lastClick = null;
 		if (field.props.readonly === true) return false;
 		// Controls (escapes included) other than tab and newline would reach the terminal as-is.
 		const normalized = stripControl(paste.text.replace(/\r\n?/g, "\n"));
@@ -462,15 +748,143 @@ export const fieldWidget: Widget = {
 		settleField(field, "other");
 		return true;
 	},
-	mouse(node, mouse, at, cx) {
-		if (mouse.button !== "left" || mouse.action !== "press") return false;
+	mouse(node, mouse, at, cx, hit) {
 		const field = openField(node, cx);
+		if (mouse.action === "drag" || mouse.action === "release") {
+			const drag = field.state.drag;
+			if (!drag) return false;
+			if (mouse.button !== "left" && mouse.button !== "none") return false;
+			if (field.text !== drag.text || Boolean(field.props.mode)) {
+				field.state.drag = null;
+				field.state.lastClick = null;
+				field.selection.anchor = null;
+				return false;
+			}
+			extendDrag(field, drag, at, hit, mouse.action);
+			if (mouse.action === "release") {
+				field.state.drag = null;
+				const latest = caretOf(node.props() as EditorProps);
+				const range = field.selection.range(latest);
+				if (range && range.to > range.from && cx.copy && cx.copyOnSelect?.() !== false) {
+					cx.copy(field.text.slice(range.from, range.to));
+				}
+			}
+			return true;
+		}
+		if (mouse.action !== "press") return false;
+		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
+			if (!field.multiline) return false;
+			const painted = paintedFieldOf(hit) ?? lastPaintedField(node);
+			if (painted) recordPaintedField(node, painted);
+			const rows = painted ? layoutField(node, field.text, painted.wrapWidth) : lastLayout(node);
+			const limit = painted && Number.isFinite(painted.limit) ? painted.limit : field.props.maxLines;
+			if (limit === undefined || !Number.isFinite(limit) || rows.length <= limit) return false;
+			const maxTop = rows.length - limit;
+			const current = currentScrollTop(node, painted, field.text, maxTop);
+			const direction = mouse.button === "wheel-up" ? -1 : 1;
+			const step = mouse.mods.includes("alt") ? Math.max(1, limit - 1) : Math.min(3, Math.max(1, limit - 1));
+			const next = Math.max(0, Math.min(maxTop, current + direction * step));
+			setFieldScroll(node, { top: next, pinRevision: fieldCaretRevision(node) });
+			return true;
+		}
+		if (mouse.button !== "left") return false;
+		const shiftOnly = mouse.mods.length === 1 && mouse.mods[0] === "shift";
+		if (mouse.mods.length > 0 && !shiftOnly) return false;
+		if (cx.handlesEdit === false) {
+			field.state.drag = null;
+			field.state.lastClick = null;
+			field.selection.anchor = null;
+			return false;
+		}
 		cx.emit({ type: "focus", key: cx.keypath });
-		const rows = lastLayout(node);
-		const top = field.props.maxLines !== undefined ? (cx.state("scroll", () => 0)() as number) : 0;
-		const row = Math.min(rows.length - 1, at.row + top);
-		moveTo(field, offsetAt(field.text, rows, row, at.col), null);
-		settleField(field, "other");
+		const { rowIndex, visualRow, textCol, offset: target, painted } = resolvePointer(field, at, hit, "press");
+		const modal = Boolean(field.props.mode);
+		if (modal) {
+			field.state.drag = null;
+			field.state.lastClick = null;
+			let clickTarget = target;
+			if (field.props.mode === "NORMAL") {
+				const ls = lineStart(field.text, clickTarget);
+				const le = lineEnd(field.text, clickTarget);
+				if (le > ls && clickTarget >= le) clickTarget = previousBoundary(field.text, le);
+			}
+			moveTo(field, clickTarget, null);
+			settleField(field, "other", painted);
+			return true;
+		}
+		if (shiftOnly) {
+			const anchor = field.selection.anchor ?? field.cursor;
+			field.state.lastClick = null;
+			const landed = moveTo(field, target, anchor);
+			const activeAnchor = field.selection.anchor;
+			const afterText = (node.props() as EditorProps).text ?? "";
+			field.state.drag = {
+				unit: "char",
+				text: afterText,
+				originFrom: activeAnchor ?? landed,
+				originTo: activeAnchor ?? landed,
+				moved: false,
+				pressVisualRow: visualRow,
+				pressAtCol: at.col,
+				lastVisualRow: visualRow,
+				lastAtCol: at.col,
+			};
+			cx.capturePointer?.(() => {
+				field.state.drag = null;
+			});
+			settleField(field, "other", painted);
+			return true;
+		}
+		const now = cx.now ? cx.now() : performance.now();
+		const previous = field.state.lastClick;
+		const repeated =
+			previous !== null &&
+			now - previous.time <= MULTI_CLICK_MS &&
+			previous.row === rowIndex &&
+			previous.col === textCol &&
+			previous.text === field.text &&
+			previous.cursor === field.cursor;
+		const count = (repeated ? (previous.count % 3) + 1 : 1) as 1 | 2 | 3;
+		let landed: number;
+		let unit: DragState["unit"];
+		let originFrom: number;
+		let originTo: number;
+		if (count === 2) {
+			const [from, to] = wordSelectionRange(field, target);
+			landed = moveTo(field, to, from);
+			unit = "word";
+			originFrom = from;
+			originTo = to;
+		} else if (count === 3) {
+			const from = lineStart(field.text, target);
+			const to = lineEnd(field.text, target);
+			landed = moveTo(field, to, from);
+			unit = "line";
+			originFrom = from;
+			originTo = to;
+		} else {
+			landed = moveTo(field, target, null);
+			unit = "char";
+			originFrom = landed;
+			originTo = landed;
+		}
+		const afterText = (node.props() as EditorProps).text ?? "";
+		field.state.drag = {
+			unit,
+			text: afterText,
+			originFrom,
+			originTo,
+			moved: false,
+			pressVisualRow: visualRow,
+			pressAtCol: at.col,
+			lastVisualRow: visualRow,
+			lastAtCol: at.col,
+		};
+		field.state.lastClick = { row: rowIndex, col: textCol, time: now, count, text: afterText, cursor: landed };
+		cx.capturePointer?.(() => {
+			field.state.drag = null;
+		});
+		settleField(field, "other", painted);
 		return true;
 	},
 };

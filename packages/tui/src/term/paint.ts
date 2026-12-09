@@ -36,6 +36,8 @@ export interface Hit {
 	readonly item?: string;
 	/** The action a click runs (buttons). */
 	readonly act?: string;
+	/** Terminal-only painter payload carried with the hit across container offsets. */
+	readonly meta?: unknown;
 }
 
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
@@ -107,7 +109,8 @@ function sameBlock(a: Block, b: Block): boolean {
 					x.row !== y.row ||
 					x.col !== y.col ||
 					x.width !== y.width ||
-					x.height !== y.height)
+					x.height !== y.height ||
+					x.meta !== y.meta)
 			)
 				return false;
 		}

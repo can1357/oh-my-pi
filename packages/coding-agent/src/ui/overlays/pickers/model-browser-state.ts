@@ -423,6 +423,11 @@ export class ModelBrowserState {
 		return this.#maxVisible();
 	}
 
+	/** First visible row index of the current list window. */
+	get start(): number {
+		return this.#start();
+	}
+
 	/** Whether rows lead with a dim `provider/`. */
 	get showProvider(): boolean {
 		return this.#showProvider();
@@ -597,6 +602,11 @@ export class ModelBrowserState {
 			this.#start.set(this.#clampStart(this.#start() + delta));
 			this.#hovered.set(this.#hoverable(row));
 		});
+	}
+
+	/** Scroll the list window directly to `start` (clamped to the valid scroll range). */
+	scrollTo(start: number): void {
+		this.#start.set(this.#clampStart(start));
 	}
 
 	/** Pointer motion over window row `row` (null: off the list). */
