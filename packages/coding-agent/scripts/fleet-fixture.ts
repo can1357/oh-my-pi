@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { createSurface, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
-import type { TspFrame, TspTapeCommand } from "@oh-my-pi/pi-wire";
+import type { TspFrame, TspTapeCommand, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import type { AsyncJob } from "../src/async/job-manager";
 import { fleetMarks } from "../src/modes/fleet-threads";
@@ -23,7 +23,6 @@ import { TrayFeed, type TrayHost, type TrayInput, trayAgentDetail } from "../src
 import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
-import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
 import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
@@ -259,7 +258,6 @@ interface Job {
 	readonly start: number;
 	readonly end?: { readonly at: number; readonly error: string };
 	readonly output: string;
-	readonly widget?: JobWidgetView;
 }
 
 const JOBS: readonly Job[] = [
@@ -277,13 +275,6 @@ const JOBS: readonly Job[] = [
 		command: "cargo bench -p stencil-verb --bench verb",
 		start: 7.7,
 		output: "pass 2: 1,092 req/s · p99 191 ms\npass 3: 1,104 req/s · p99 187 ms",
-		widget: {
-			title: "verb-bench",
-			headline: { text: "1.10k req/s" },
-			blocks: [{ kind: "stat", items: [{ label: "p99", text: "187 ms" }] }],
-			state: "live",
-			updatedAt: NOW,
-		},
 	},
 	{
 		id: "bg_7",
@@ -442,7 +433,6 @@ function inputAt(now: number): TrayInput {
 		},
 		jobs,
 		consumed: () => false,
-		widget: job => JOBS.find(candidate => candidate.id === job.id)?.widget,
 		showAgents: true,
 		canOpen: () => true,
 		reviving: () => false,
@@ -492,15 +482,11 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
  * threads of the agents in `open` (their closer-look tail and their output).
  */
 function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
-	const known = new Map(
-		model.items
-			.peek()
-			.filter(item => item.item !== "done")
-			.map(item => [
-				item.ref,
-				{ kind: item.item === "job" ? ("job" as const) : ("agent" as const), status: item.status },
-			]),
-	);
+	const known = new Map<string, { kind: "agent" | "job"; status: TspTrayStatus }>();
+	for (const item of model.items.peek()) {
+		if (item.item === "agent") known.set(item.ref, { kind: "agent", status: item.status });
+	}
+	for (const job of model.jobs.peek()) known.set(job.ref, { kind: "job", status: job.status });
 	return {
 		status: id => known.get(id)?.status,
 		marks: (text, taken) => fleetMarks(text, known, taken),

@@ -6,7 +6,6 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -23,7 +22,6 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createRoot, isUiNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -69,15 +67,6 @@ function describeDock(mode: InteractiveMode): NativeNode[] {
 		}
 	});
 }
-
-const decode: JobWidgetView = {
-	title: "loadtest · decode",
-	headline: { text: "186 tok/s", label: "decode" },
-	stage: "warming up",
-	blocks: [{ kind: "spark", label: "tok/s", values: [150, 170, 186], min: 0, max: 220, last: "186 tok/s" }],
-	state: "live",
-	updatedAt: 2_000,
-};
 
 const task = { agent: "task", agentSource: "bundled", parentToolCallId: "tool-call", detached: true } as const;
 
@@ -231,8 +220,8 @@ describe("InteractiveMode tray", () => {
 
 	/**
 	 * A running agent mid-call, an agent that settled with its job's result
-	 * still undelivered, a finished agent with no card of its own, a job with a
-	 * widget and a job without one.
+	 * still undelivered, a finished agent with no card of its own, and two
+	 * background jobs (no cards).
 	 */
 	async function seed(): Promise<void> {
 		callStart = Date.now() - 12_000;
@@ -261,14 +250,6 @@ describe("InteractiveMode tray", () => {
 		}
 		manager.register("task", "review", async () => "reviewed", { id: "TrayReview", agentId: "TrayReview" });
 		await manager.getJob("TrayReview")?.promise;
-		manager.widgets = {
-			view: job => (job.id === "bg_1" ? decode : undefined),
-			caption: () => undefined,
-			requestCaption: () => {},
-			subscribe: () => () => {},
-			forget: () => {},
-			dispose: () => {},
-		} satisfies JobWidgetRegistry;
 		manager.register("bash", "loadtest", hold, { id: "bg_1" });
 		manager.register(
 			"bash",
@@ -334,18 +315,17 @@ describe("InteractiveMode tray", () => {
 		expect(mode.hud.pills.trayHost()).toBe(true);
 		// Idle main agent: the caption stands in for the status rows, with no counts.
 		expect(children(described[activity]).map(node => node.p)).toEqual([
-			expect.objectContaining({ role: "omp.tray.caption", text: "1 agent, 2 jobs in the background" }),
+			expect.objectContaining({ role: "omp.tray.caption", text: "1 agent in the background" }),
 		]);
 
 		const cards = children(described[trayAt]);
+		// Agents only: the two background jobs have no cards.
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual([
 			"agent:TrayScan",
-			"job:bg_1",
-			"job:bg_2",
 			"agent:TrayReview",
 			"done:done",
 		]);
-		const [scan, widgetJob, bareJob, review, done] = cards;
+		const [scan, review, done] = cards;
 
 		expect(scan!.p).toMatchObject({
 			role: "omp.tray.card",
@@ -354,12 +334,7 @@ describe("InteractiveMode tray", () => {
 			acted: callStart,
 			aria: "TrayScan, m2, running, Read app.toml, 3 tools",
 		});
-		expect([scan, widgetJob, bareJob].map(outline)).toEqual([
-			"card(head(dot name time tools(text icon)) doing(call) meta(model stats))",
-			// A running job offers its output.
-			"card(head(dot name id time) glance(omp.hud.glance omp.hud.spark stage) acts(button))",
-			"card(head(dot name id time) out acts(button))",
-		]);
+		expect(outline(scan!)).toBe("card(head(dot name time tools(text icon)) doing(call) meta(model stats))");
 		const [head, doing, meta] = children(scan);
 		// Its own name, not its type; the tool count beside the clock.
 		expect(children(head)[1]!.p).toMatchObject({ text: "TrayScan" });
@@ -380,8 +355,6 @@ describe("InteractiveMode tray", () => {
 		expect(children(children(review)[1])[0]!.p).toMatchObject({ spans: [{ t: "Cross-check regressions" }] });
 		expect(done!.p).toMatchObject({ status: "done" });
 		expect(JSON.stringify(children(done)[1]!.p)).toContain("TrayOld");
-
-		expect(children(bareJob)[1]!.p).toMatchObject({ text: "two\nthree", wrap: "none" });
 
 		// Unchanged cards stay put, and `acted` moves only when a new call starts.
 		const first = children(trayOf());
@@ -456,7 +429,7 @@ describe("InteractiveMode tray", () => {
 		expect(closed.p?.peek).toBeUndefined();
 		expect(nodes(closed).some(node => role(node) === "omp.tray.peek")).toBe(false);
 
-		// Opening a job card shows the jobs sheet on it, taking the keyboard.
+		// Opening a job (it has no card: from its line or the Tape) shows the jobs sheet on it, taking the keyboard.
 		spyOn(session, "getAsyncJobTree").mockImplementation(options => asyncJobTree(manager, undefined, options));
 		const show = spyOn(mode, "showJobsSheet");
 		trayAction("tray.open", "bg_2");
@@ -542,7 +515,21 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
 	});
 
-	it("opens the Tape for /hub and moves the keys into the glance for /jobs, only on a tray host", async () => {
+	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {
+		const mode = await open();
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("bash", "loadtest", () => promise, { id: "bg_1" });
+		manager.register("task", "review", hold, { id: "TrayReview", agentId: "TrayReview" });
+		await traySynced();
+		expect(mode.hud.jobs.lines().map(line => [line.id, line.name])).toEqual([["bg_1", "loadtest"]]);
+
+		resolve("done");
+		await manager.getJob("bg_1")?.promise;
+		await traySynced();
+		expect(mode.hud.jobs.lines()).toEqual([]);
+	});
+
+	it("opens the Tape for /hub, only on a tray host", async () => {
 		const mode = await open();
 		await seed();
 		expect(mode.openFleetTape()).toBe(true);
@@ -556,13 +543,9 @@ describe("InteractiveMode tray", () => {
 		hostAction(tapeNode, "fleet.tape", "off");
 		expect(mode.shell.overlays.top()).toBeUndefined();
 
-		expect(mode.focusFleet()).toBe(true);
-		expect(trayOf().p).toMatchObject({ focus: 1 });
-
 		native.set(false);
 		await traySynced();
 		expect(mode.openFleetTape()).toBe(false);
-		expect(mode.focusFleet()).toBe(false);
 	});
 
 	it("sends no tray cards and keeps the pill and the hub off a native tray host; on one, the hub key focuses the tray", async () => {
