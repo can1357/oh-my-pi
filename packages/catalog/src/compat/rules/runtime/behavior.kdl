@@ -342,8 +342,9 @@ behavior {
 	// OpenCode Zen: models.dev declares minimax-m3 with `@ai-sdk/anthropic`, but
 	// the gateway serves it only at /v1/chat/completions (#1617). It omits
 	// muse-spark-1.3-contributor-free entirely, and the gateway's GPT-6 Astra
-	// listing carries no transport metadata; both model lines are served only
-	// at /responses (#10610, #12030). The Muse prefix covers gateway-first
+	// listing carries no transport metadata; Muse Spark, Muse Ember
+	// (opencode.ai/docs/zen/#endpoints, #22339), and GPT-6 Astra are served
+	// only at /responses (#10610, #12030). The Muse prefixes cover gateway-first
 	// revisions; exact ids stay as cache-migration identity.
 	api-routes provider="opencode-zen" {
 		// Paid Argon, Carbon, and Hydrogen are served only on Zen's native Google endpoint (#15977).
@@ -357,7 +358,7 @@ behavior {
 	// OpenCode Go: models.dev's npm hints misroute these (#887, #1617); the
 	// responses pins are gateway-verified (deepseek-v4-flash 2026-08-08;
 	// muse-spark per opencode.ai/docs/go/#endpoints, #8957, #10610;
-	// muse-ember per opencode.ai/docs/zen/#endpoints and /inference/go/v1/models, #22339).
+	// muse-ember per /inference/go/v1/models recommended_api: "responses", #22339).
 	// subq-savant-1.4-free is Responses-only; the chat-completions bridge
 	// rejects an assistant tool_calls item with a 400 input/N/output.
 	api-routes provider="opencode-go" {

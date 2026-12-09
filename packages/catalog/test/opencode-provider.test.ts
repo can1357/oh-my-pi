@@ -106,28 +106,6 @@ test.each([
 	expect(model.compat?.disabledThinking).toBe("disabled");
 });
 
-test.each([
-	["opencode-go", "muse-ember-1.1", GO_V1],
-	["opencode-go", "muse-ember-1.1-free", GO_V1],
-	["opencode-zen", "muse-ember-1.0", ZEN_V1],
-	["opencode-zen", "muse-ember-1.1-free", ZEN_V1],
-	["opencode-go", "muse-ember-1.2", GO_V1],
-] as const)(
-	"%s serves %s with Muse Ember's minimal..max effort ladder on Responses (#22339)",
-	(provider, id, baseUrl) => {
-		const model = buildModel(modelSpec(id, "openai-responses", provider, { baseUrl, contextWindow: 1_048_576 }));
-		expect(model.thinking?.mode).toBe("effort");
-		expect(getSupportedEfforts(model)).toEqual([
-			Effort.Minimal,
-			Effort.Low,
-			Effort.Medium,
-			Effort.High,
-			Effort.XHigh,
-			Effort.Max,
-		]);
-	},
-);
-
 describe("Shared models.dev catalog fallback", () => {
 	const rawModel = (id: string, fields: Partial<ModelsDevModel> = {}) => ({
 		id,
@@ -757,6 +735,29 @@ describe("OpenCode provider discovery", () => {
 		const { options, byId } = await discover(provider, [id]);
 		expect(byId.get(id)).toMatchObject({ api, ...(baseUrl ? { baseUrl } : {}) });
 		if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
+	});
+
+	test("routes Go and Zen Muse Ember discovery to Responses with minimal..max efforts (#22339)", async () => {
+		for (const [provider, id, baseUrl, dropListed] of [
+			["opencode-go", "muse-ember-1.1-free", GO_V1, true],
+			["opencode-go", "muse-ember-1.1", GO_V1, false],
+			["opencode-zen", "muse-ember-1.1-free", ZEN_V1, true],
+			["opencode-go", "muse-ember-1.2", GO_V1, false],
+		] as const) {
+			const { options, byId } = await discover(provider, [id]);
+			const model = buildModel(byId.get(id)!);
+			expect(model).toMatchObject({
+				api: "openai-responses",
+				baseUrl,
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+				},
+			});
+			expect(model.thinking?.unverified).toBeUndefined();
+			if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
+		}
 	});
 
 	test("routes Go Argon and Zen Gemini 4 discovery to native Gemini with thinking levels (#17031, #15977)", async () => {
