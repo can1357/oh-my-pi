@@ -202,6 +202,7 @@ describe("structured subagent policy", () => {
 	const config = (settings: Config): PolicyCase => ({ session: { config: settings } });
 	const tier = (overrides: Config) => config({ "task.agentServiceTierOverrides": overrides });
 	const threshold = (overrides: Config) => config({ "task.agentCompactionThresholdOverrides": overrides });
+	const retention = (overrides: Config) => config({ "task.agentCacheRetentionOverrides": overrides });
 	const ROLES = { request: GPT, override: GPT, definition: GPT };
 	/** The agent selects `model` (default `@definition`); every role alias resolves to GPT. */
 	const roles = (call: Request, settings: Config = {}, model = "@definition"): PolicyCase => ({
@@ -236,6 +237,8 @@ describe("structured subagent policy", () => {
 		["an exact threshold", threshold({ worker: "80%", task: 90000 }), { compactionThresholdOverride: PERCENT_80 }],
 		["no threshold for another case", threshold({ Worker: "80%" }), { compactionThresholdOverride: undefined }],
 		["no threshold from the task key", threshold({ task: 90000 }), { compactionThresholdOverride: undefined }],
+		["an exact cache retention", retention({ worker: "short", task: "none" }), { cacheRetentionOverride: "short" }],
+		["no cache retention for another case", retention({ Worker: "short" }), { cacheRetentionOverride: undefined }],
 		["role: request alias first", roles({ model: "@request" }, override("@override")), { modelRole: "request" }],
 		["role: override alias next", roles({}, override("@override")), { modelRole: "override" }],
 		["no role: concrete override", roles({}, override(GPT)), { modelRole: undefined }],
