@@ -33,12 +33,6 @@ export interface RuleToken {
 	readonly char: string;
 }
 
-/** An opaque ANSI escape sequence. */
-export interface AnsiToken {
-	readonly type: "ansi";
-	readonly raw: string;
-}
-
 export type { Token, Tokens, TokensList };
 
 const RULE = /^ {0,3}([-*_─━═=–—])[ \t]*(?:\1[ \t]*){2,}(?:\n+|$)/;
@@ -173,10 +167,16 @@ const boundedAutolinkExtension: TokenizerAndRendererExtension = {
 	},
 };
 
-/** `~~text~~` with no space inside either delimiter; a single `~` is text. */
+/** `~~text~~` with no space inside either delimiter; a single `~` is text, and a pair inside an escape is neither. */
 function strikeClose(source: string, open: number, end: number): number {
 	if (/\s|~/.test(source[open + 2] ?? " ")) return -1;
-	for (let at = source.indexOf("~~", open + 3); at !== -1 && at + 2 <= end; at = source.indexOf("~~", at + 1)) {
+	for (let at = open + 3; at + 1 < end; at++) {
+		const escape = escapeLength(source, at);
+		if (escape > 0) {
+			at += escape - 1;
+			continue;
+		}
+		if (source[at] !== "~" || source[at + 1] !== "~") continue;
 		if (source[at - 1] === "\\" || /\s/.test(source[at - 1] ?? " ")) continue;
 		if (source[at + 2] === "~") continue;
 		return at;
