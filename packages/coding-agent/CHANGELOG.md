@@ -5,6 +5,7 @@
 ### Added
 
 - OpenTelemetry traces now show the agent's prompt and final reply when content capture is enabled, plus span status and estimated cost. RPC runs honor the launcher's trace context, keep Advisor reviews in the same trace, and flush spans on exit ([#21485](https://github.com/can1357/oh-my-pi/pull/21485) by [@paulodearaujo](https://github.com/paulodearaujo))
+- Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
 
 ### Fixed
 
