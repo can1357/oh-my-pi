@@ -6,8 +6,8 @@
 //! `messages`. The caller picks the transcripts (project, time window,
 //! subagents); this module reads them in parallel.
 //!
-//! A line is classified from its head before any parse: entries other than
-//! `session` and `message`, and message roles a scan does not need, are never
+//! A line is classified from its head before any parse: only session headers,
+//! wanted message roles, and custom messages that may be guest prompts are
 //! decoded. Each file is one blocking job on Tokio's pool; the export settles
 //! a Promise and never holds the JS thread. Capped scans read files newest
 //! first in batches and stop once the next batch is older than every hit they
@@ -842,6 +842,7 @@ struct PairedCalls<'a> {
 enum LineKind {
 	Session,
 	Message,
+	CustomMessage,
 }
 
 /// Entry type at the head of a line, spaced JSON (`{"type": "message"`)
@@ -852,6 +853,8 @@ fn line_kind(line: &[u8]) -> Option<LineKind> {
 	let rest = rest.strip_prefix(b":")?.trim_ascii_start();
 	if rest.starts_with(b"\"message\"") {
 		Some(LineKind::Message)
+	} else if rest.starts_with(b"\"custom_message\"") {
+		Some(LineKind::CustomMessage)
 	} else if rest.starts_with(b"\"session\"") {
 		Some(LineKind::Session)
 	} else {
@@ -888,6 +891,22 @@ fn read_transcript(buf: &[u8], roles: Roles) -> Transcript<'_> {
 				};
 				push_message(entry, roles, &mut transcript.records);
 			},
+			Some(LineKind::CustomMessage) if roles.user => {
+				let Ok(text) = std::str::from_utf8(line) else {
+					continue;
+				};
+				let Ok(entry) = serde_json::from_str::<CustomMessageLine<'_>>(text) else {
+					continue;
+				};
+				if entry.custom_type.0.as_deref() == Some("collab-prompt")
+					&& entry.attribution.0.as_deref() == Some("user")
+					&& let Some(content) = entry.content
+					&& let Ok(content) = serde_json::from_str(content.get())
+				{
+					let at = entry.timestamp.0.as_deref().map_or(0, parse_time);
+					push_user(at, entry.id.0, content, &mut transcript.records);
+				}
+			},
 			Some(LineKind::Session) if transcript.header.is_none() => {
 				let Ok(text) = std::str::from_utf8(line) else {
 					continue;
@@ -904,6 +923,18 @@ fn read_transcript(buf: &[u8], roles: Roles) -> Transcript<'_> {
 	transcript
 }
 
+fn push_user<'a>(
+	at: i64,
+	entry: Option<Cow<'a, str>>,
+	content: Content<'a>,
+	out: &mut Vec<Record<'a>>,
+) {
+	let text = trimmed(join_text(content));
+	if !text.is_empty() {
+		out.push(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
+	}
+}
+
 fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 	let Some(message) = line.message else { return };
 	let Some(role) = message.role.0.as_deref() else {
@@ -915,12 +946,7 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 	let at = line.timestamp.0.as_deref().map_or(0, parse_time);
 	let entry = line.id.0;
 	match role {
-		"user" => {
-			let text = trimmed(join_text(message.content));
-			if !text.is_empty() {
-				out.push(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
-			}
-		},
+		"user" => push_user(at, entry, message.content, out),
 		"assistant" => {
 			let Content::Blocks(blocks) = message.content else {
 				if let Content::Text(text) = message.content {
@@ -1225,6 +1251,22 @@ struct Line<'a> {
 	message:   Option<Message<'a>>,
 }
 
+/// A custom message's attribution and type are checked before decoding its
+/// content.
+#[derive(Deserialize)]
+struct CustomMessageLine<'a> {
+	#[serde(default, borrow)]
+	id:          Str<'a>,
+	#[serde(default, borrow)]
+	timestamp:   Str<'a>,
+	#[serde(default, borrow, rename = "customType")]
+	custom_type: Str<'a>,
+	#[serde(default, borrow)]
+	attribution: Str<'a>,
+	#[serde(default, borrow)]
+	content:     Option<&'a RawValue>,
+}
+
 #[derive(Deserialize)]
 struct Runtime<'a> {
 	#[serde(default, borrow)]
@@ -1389,5 +1431,36 @@ impl<'de: 'a, 'a> Deserialize<'de> for Str<'a> {
 		}
 
 		deserializer.deserialize_any(StrVisitor(PhantomData))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn guest_prompt_does_not_carry_reasoning_from_the_previous_turn() {
+		let transcript = read_transcript(
+			br#"{"type":"message","message":{"role":"assistant","content":"Host reply"}}
+{"type":"custom_message","customType":"notice","attribution":"user","content":"Stay in the host turn"}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"host","name":"read"}]}}
+{"type":"custom_message","customType":"collab-prompt","attribution":"user","content":"Start a guest turn"}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"guest","name":"read"}]}}
+"#,
+			Roles::ALL,
+		);
+		let paired = pair_calls(transcript.records);
+		let calls: Vec<_> = paired
+			.calls
+			.iter()
+			.map(|row| {
+				let output = call_output(0, row, &paired.texts);
+				(output.call_id, output.reasoning)
+			})
+			.collect();
+		assert_eq!(calls, [
+			("host".to_owned(), Some("Host reply".to_owned())),
+			("guest".to_owned(), None),
+		]);
 	}
 }

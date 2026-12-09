@@ -19,11 +19,13 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
 import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { cleanTinyMessage, stripAnsi, truncateTinyMessage } from "../tiny/message-preproc";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
+import { textContent } from "./transcript/transcript-entry";
 
 /** A kind of transcript record. */
 export type TranscriptKind = "user" | "assistant" | "thinking" | "call" | "result";
@@ -214,8 +216,8 @@ export function renderTranscriptRecords(
 
 /**
  * A session's message array, live or loaded read-only, rendered per
- * `options`: user and assistant messages as with the scanner's records, other
- * events (user `!` executions, custom messages, summaries) as one-line notes.
+ * `options`: user and assistant messages as with the scanner's records, collab
+ * guest prompts as user turns, and other events as one-line notes.
  */
 export function renderTranscriptMessages(
 	messages: readonly AgentMessage[],
@@ -256,6 +258,15 @@ export function renderTranscriptMessages(
 				builder.result(at, message.toolName, message.toolCallId, contentToText(message.content), message.isError);
 				break;
 			default: {
+				if (
+					message.role === "custom" &&
+					message.customType === COLLAB_PROMPT_MESSAGE_TYPE &&
+					message.attribution === "user"
+				) {
+					const text = textContent(message.content, "\n").trim();
+					if (text) builder.prompt(at, text);
+					break;
+				}
 				const line = formatHistoryEventLine(message);
 				if (line !== undefined) builder.note(at, line);
 			}
