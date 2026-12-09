@@ -76,7 +76,9 @@ fn mark_hidden(
 		}
 		if let Node::Tag(tag) = &nodes[index] {
 			if (is_hidden(tag, hidden) && !(reveal && is_collapsed_panel(tag)))
-				|| matches!(tag.name(), "script" | "style" | "title" | "svg")
+				|| matches!(tag.name(), "style" | "title" | "svg")
+				|| (tag.name() == "script" && tag.math_script().is_none())
+				|| (hidden != Hidden::All && is_hidden_editor_surface(nodes, tag, range.end))
 			{
 				dropped[index] = true;
 				index = tag.children.end;
@@ -126,6 +128,24 @@ fn mark_hidden(
 		}
 		index += 1;
 	}
+}
+
+/// Alternate editor surfaces that remain mounted while hidden by widget CSS.
+fn is_hidden_editor_surface(nodes: &[Node], tag: &Element, end: usize) -> bool {
+	if !matches!(tag.name(), "pre" | "div") {
+		return false;
+	}
+	let mut classes = tag.attr("class").unwrap_or_default().split_ascii_whitespace();
+	if tag.name() == "div" {
+		// mavon-editor keeps a separate read-only copy mounted, but its
+		// stylesheet shows that copy only after adding the `show` class.
+		return classes.clone().any(|class| class == "v-note-read-model")
+			&& !classes.any(|class| class == "show");
+	}
+	classes.any(|class| class == "auto-textarea-block")
+		&& nodes[tag.children.end..end].iter()
+			.find(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()))
+			.is_some_and(|node| matches!(node, Node::Tag(input) if input.name() == "textarea"))
 }
 
 /// Content a page control expands: a hidden block whose id a control names
