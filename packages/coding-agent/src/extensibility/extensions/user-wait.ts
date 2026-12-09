@@ -35,7 +35,11 @@ export function trackUserWaits(ui: ExtensionUIContext, track: UserWaitTracker): 
 			if (cached?.value === value) return cached.method;
 			const method: Method = Object.hasOwn(DIALOGS, property)
 				? (...args) =>
-						args.some(arg => isRecord(arg) && typeof arg.timeout === "number" && arg.timeout > 0)
+						args.some(
+							arg =>
+								isRecord(arg) &&
+								((typeof arg.timeout === "number" && arg.timeout > 0) || arg.nonBlocking === true),
+						)
 							? value.apply(target, args)
 							: track(() => value.apply(target, args))
 				: value.bind(target);

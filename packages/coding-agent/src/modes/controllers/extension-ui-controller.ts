@@ -128,6 +128,8 @@ const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 /** The local ask shown above the composer (`#mountAsk`). */
 interface MountedAsk {
 	readonly node: UiNode;
+	/** Whether sending a plain composer message cancels/skips this ask. */
+	readonly skippableByComposer: boolean;
 	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
 	cancel(): void;
 	/** The view draws whether it holds the keys (the HTML form's faint state). */
@@ -882,7 +884,13 @@ export class ExtensionUiController {
 	 * agent as the user's and closes the ask, not a command, a shell run or a `/btw` follow-up.
 	 */
 	#draftSkipsAsk(): boolean {
-		if (!this.#ask() || this.ctx.isBtwFocused || this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)
+		if (
+			!this.#ask()?.skippableByComposer ||
+			this.ctx.isBtwFocused ||
+			this.ctx.isBashMode ||
+			this.ctx.isPythonMode ||
+			this.ctx.isBtwMode
+		)
 			return false;
 		const draft = this.ctx.composer.text().trim();
 		return draft.length > 0 && !draft.startsWith("/");
@@ -907,12 +915,13 @@ export class ExtensionUiController {
 		cancel: () => void,
 		setFocused?: (focused: boolean) => void,
 		keyHints?: () => string,
+		skippableByComposer = true,
 	): () => void {
 		this.ctx.closeLinkBrowser();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
+		const ask: MountedAsk = { node: node!, skippableByComposer, cancel, setFocused, keyHints };
 		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
@@ -945,6 +954,7 @@ export class ExtensionUiController {
 	): {
 		title: string | undefined;
 		queued: () => number;
+		skippableByComposer: boolean;
 		blockedPrompt: { readonly kind: DialogKind; readonly msg?: string };
 		onAbandonFor: <T extends HtmlFormResult>(
 			form: HtmlForm,
@@ -952,7 +962,9 @@ export class ExtensionUiController {
 			readResult: () => T,
 		) => () => void;
 	} {
-		const title = sanitizeAskTitle(dialogOptions?.title);
+		const skippableByComposer = !dialogOptions?.nonBlocking;
+		const baseTitle = sanitizeAskTitle(dialogOptions?.title);
+		const title = dialogOptions?.nonBlocking ? (baseTitle ? `${baseTitle} · async` : "Ask · async") : baseTitle;
 		const blockedPrompt: { readonly kind: DialogKind; readonly msg?: string } = {
 			kind: "question",
 			msg: baseBlockedMsg,
@@ -960,6 +972,7 @@ export class ExtensionUiController {
 		return {
 			title,
 			queued: () => this.#dialogQueueCount(),
+			skippableByComposer,
 			blockedPrompt,
 			onAbandonFor: (form, signal, readResult) => () => {
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
@@ -1030,6 +1043,7 @@ export class ExtensionUiController {
 					() => settle(undefined),
 					focused => model.focused.set(focused),
 					() => htmlFormKeyHints(model),
+					chrome.skippableByComposer,
 				);
 				// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
 				const askNode = this.#ask.peek()?.node;
@@ -1102,6 +1116,7 @@ export class ExtensionUiController {
 				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
+				chrome.skippableByComposer,
 			);
 			const reportAbandon = chrome.onAbandonFor(form, signal, () => model.result());
 			return () => {

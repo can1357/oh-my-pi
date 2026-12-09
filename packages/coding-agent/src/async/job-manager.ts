@@ -72,7 +72,7 @@ const DEFAULT_MAX_RUNNING_JOBS = 15;
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
-export type AsyncJobType = "bash" | "task" | "eval" | "extension";
+export type AsyncJobType = "bash" | "task" | "eval" | "extension" | "ask";
 
 export type AsyncJobOrigin = "command" | "shellChild" | "eval";
 export const QUIET_SUCCESS_MS = 1_000;
