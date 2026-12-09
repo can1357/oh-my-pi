@@ -26,6 +26,7 @@
 
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
+- Fixed a focused subagent's finished run leaving its tool and poll/todo cards spinning while the main session kept working, and compaction rows losing their label and elapsed time when you focus away and back ([#22274](https://github.com/can1357/oh-my-pi/pull/22274) by [@asuffield](https://github.com/asuffield))
 - Fixed startup failures and early shutdowns leaving the terminal title, spinner, and OSC 7501 status behind ([#22276](https://github.com/can1357/oh-my-pi/pull/22276) by [@asuffield](https://github.com/asuffield))
 - Fixed `commit.draft()` and `take()` failing with "Maximum call stack size exceeded" when a changed text file adds hundreds of thousands of lines
 - Fixed `commit` drafts over thousands of changed files keeping gigabytes of file text in memory for the rest of the session: older drafts now expire once the session's drafts hold more than 32M characters of file text (the newest draft always stays)

@@ -235,6 +235,7 @@ export class SessionFocusController {
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			this.ctx.unsubscribe?.();
@@ -362,7 +363,19 @@ export class SessionFocusController {
 		this.ctx.eventController.retargetView(target, runOpen);
 		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		}
+		if (!target.isCompacting) {
+			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
+		} else {
+			const tracked = this.ctx.eventController.compactionWorkingSpec(target);
+			if (tracked) {
+				this.ctx.showWorking(tracked.kind, {
+					...tracked.spec,
+					interruptKey: this.ctx.maintenanceInterruptKey(),
+				});
+			}
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
