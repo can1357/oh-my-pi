@@ -5,6 +5,8 @@
 ### Added
 
 - Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
+- Clicking structured fold headers, chevrons/icons, border prefixes, expand hints, or folded summaries for thinking blocks, tool cards, concise tool rows, read groups, diagnostics/notice/skill/hook messages, and `!`/`$` command runs in fullscreen mode (`tui.screen: fullscreen`) now expands or folds them in place while keeping drag and multi-click text selection intact ([#22331](https://github.com/can1357/oh-my-pi/pull/22331) by [@ltlly](https://github.com/ltlly))
+- Added `/perf [days]`: a report of the CPU sampling `dev.perfSampling` records, with the top CPU eaters per thread and the worst event-loop stalls; Tern shows busy meters, an inclusive-vs-self scatter of the hottest functions and a stall-duration histogram
 - Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
 - Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
 - `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`

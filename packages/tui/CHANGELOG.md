@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added release-time click-to-toggle routing and viewport anchoring for collapsible transcript blocks in fullscreen terminal mode ([#22331](https://github.com/can1357/oh-my-pi/pull/22331) by [@ltlly](https://github.com/ltlly))
+
 ### Changed
 
 - JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview
