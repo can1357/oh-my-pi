@@ -4,10 +4,13 @@
 
 ### Added
 
+- Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
 - `generate_image` works with an Antigravity CLI login, after the API-key image providers
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
+- Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
+- Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
 
 ### Changed
 
@@ -22,6 +25,8 @@
 ### Fixed
 
 - Fixed `--session-id` duplicating an existing local session and session creation reusing its id ([#22083](https://github.com/can1357/oh-my-pi/pull/22083) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
+- Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `commit.draft()` and `take()` failing with "Maximum call stack size exceeded" when a changed text file adds hundreds of thousands of lines
 - Fixed `commit` drafts over thousands of changed files keeping gigabytes of file text in memory for the rest of the session: older drafts now expire once the session's drafts hold more than 32M characters of file text (the newest draft always stays)
 - Fixed the terminal title's run indicator, OSC 7501 status and OSC 9;4 progress (Tern's busy dot) following the viewed session instead of the program: the main session's runs and auto-compaction now report while a subagent is focused, a subagent counts only for a run of its own you watch, and progress no longer sticks on after the main session finishes or you leave a running subagent
