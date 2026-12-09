@@ -662,6 +662,76 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				[],
 				undefined,
 			],
+			...[
+				[
+					"ChatGPT mid-reply TLS bad record MAC",
+					"ChatGPT: connection lost mid-reply (codex websocket: failed to get reader: failed to read frame header: local error: tls: bad record MAC)",
+				],
+				["Rust reqwest body read drop", "error reading a body from connection"],
+				["HTTP/2 stream error from peer", "stream error: stream ID 5; INTERNAL_ERROR; received from peer"],
+				[
+					"Go closed network connection",
+					"read tcp 127.0.0.1:9426->127.0.0.1:9050: use of closed network connection",
+				],
+				["Unexpected EOF", "Unexpected EOF"],
+			].flatMap(([label, e]): Row[] => [
+				[
+					`${label} after synthetic tool result`,
+					msg([call()], { errorMessage: e, errorId: 0 }),
+					[call()],
+					[synthetic()],
+					"stream-stall",
+				],
+				[
+					`${label} after real tool result`,
+					msg([call()], { errorMessage: e, errorId: 0 }),
+					[call()],
+					[real()],
+					"stream-stall",
+				],
+			]),
+			[
+				"Codex policy-violation close after real tool result",
+				{
+					errorMessage:
+						"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation)",
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
+			[
+				"Codex wrapped websocket 1008 close after real tool result",
+				{
+					errorMessage: "Codex: connection lost mid-reply (websocket closed (1008))",
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
+			[
+				"Codex policy-violation close with transport reason after real tool result",
+				{
+					errorMessage:
+						'Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation and reason = "connection reset by peer")',
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
+			[
+				"peer HTTP/2 CANCEL stream error after real tool result",
+				{
+					errorMessage: "stream error: stream ID 5; CANCEL; received from peer",
+					errorId: 0,
+				},
+				[call()],
+				[real()],
+				undefined,
+			],
 			["unrelated provider error", gateway("Provider returned 500 boom"), [call()], [real()], undefined],
 		])("%s → %p", (_label, extra, content, tail, expected) => {
 			const message = msg(content, extra);
@@ -796,13 +866,30 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
 		"OpenAI responses stream closed before a terminal response event was received",
 		"The socket connection was closed unexpectedly before the response completed",
+		"ChatGPT: connection lost mid-reply (codex websocket: failed to get reader: failed to read frame header: local error: tls: bad record MAC)",
+		"Transport error reading Codex response body: error decoding response body",
+		"stream error: stream ID 5; INTERNAL_ERROR; received from peer",
+		"read tcp 127.0.0.1:9426->127.0.0.1:9050: use of closed network connection",
+		"Unexpected EOF",
 		// A proxy that cuts the upstream stream substitutes an in-band error frame for the missing terminal event.
 		"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
 	])("resumes committed text after %s", errorMessage => {
 		const message = stalledTextTurn(undefined, errorMessage);
+		message.errorId = 0;
 		const { recovery, continues } = continuationHost(message);
 		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 		expect(continues).toEqual(["stream-stall-continue"]);
+	});
+
+	it("does not resume committed text on a Codex policy-violation close", () => {
+		const message = stalledTextTurn(
+			undefined,
+			"Codex: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusPolicyViolation)",
+		);
+		message.errorId = 0;
+		const { recovery, continues } = continuationHost(message);
+		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(continues).toEqual([]);
 	});
 
 	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {

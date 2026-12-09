@@ -311,6 +311,18 @@ const CODEX_RETRYABLE_EVENT_CODES = new Set([
 	"internal_error",
 	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
 ]);
+const CODEX_TERMINAL_EVENT_CODES = new Set([
+	"content_filter",
+	"cyber_policy",
+	"authentication_error",
+	"permission_error",
+	"unauthorized",
+	"forbidden",
+	"invalid_api_key",
+	"insufficient_quota",
+	"usage_limit_reached",
+	"context_length_exceeded",
+]);
 /**
  * Turn lanes (see `#steeringLaneKey`) that refused a steer, shared across sessions so each new
  * session queues follow-ups instead of losing a response to the same refusal. Entries expire so
@@ -4705,16 +4717,17 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	}
 	const error = event.error ?? event.response?.error;
 	const code = error?.code ?? error?.type ?? event.code;
-	if (code && CODEX_RETRYABLE_EVENT_CODES.has(code.toLowerCase())) {
-		return true;
+	const normalizedCode = code?.toLowerCase();
+	if (normalizedCode) {
+		if (CODEX_TERMINAL_EVENT_CODES.has(normalizedCode)) {
+			return false;
+		}
+		if (CODEX_RETRYABLE_EVENT_CODES.has(normalizedCode)) {
+			return true;
+		}
 	}
 	const message = error?.message ?? event.message ?? event.response?.message;
-	return (
-		!!message &&
-		(CODEX_RETRYABLE_EVENT_MESSAGE.test(message) ||
-			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(message) ||
-			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(message))
-	);
+	return !!message && (CODEX_RETRYABLE_EVENT_MESSAGE.test(message) || AIError.isTransientStreamDropError(message));
 }
 
 export function createCodexProviderStreamError(rawEvent: Record<string, unknown>): CodexProviderStreamError {
