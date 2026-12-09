@@ -15,6 +15,19 @@ export function formatLimitTitle(limit: UsageLimit): string {
 	return limit.label;
 }
 
+/** Window labels that name no period: every limit of their provider shares one, so a title gains nothing. */
+const BARE_WINDOW_LABELS = new Set(["quota window", "allowance"]);
+
+/**
+ * `windowLabel` when a limit titled `label` should show it: not when `label` already names the
+ * window, nor when it names no period (`Quota window`, Google AI Ultra's `Allowance`).
+ */
+export function shownWindowLabel(label: string, windowLabel: string | undefined): string | undefined {
+	if (!windowLabel) return undefined;
+	const window = windowLabel.toLowerCase();
+	return BARE_WINDOW_LABELS.has(window) || label.toLowerCase().includes(window) ? undefined : windowLabel;
+}
+
 function collapseSharedLimits(limits: UsageLimit[]): UsageLimit[] {
 	const seenGroups = new Set<string>();
 	let collapsed: UsageLimit[] | undefined;
