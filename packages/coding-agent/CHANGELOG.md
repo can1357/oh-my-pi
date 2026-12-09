@@ -63,6 +63,7 @@
 - Python programs run by the bash tool no longer see omp's touch-hook module `_omp_pyhook` in `sys.modules` ([#22309](https://github.com/can1357/oh-my-pi/issues/22309))
 - Fixed `/login` hiding the copyable sign-in URL for grouped providers (Kimi Code Global and friends): the dialog now shows the hyperlinked URL itself instead of the `Open sign-in page` label, and a height-capped dialog shows the whole URL or none of it ([#22303](https://github.com/can1357/oh-my-pi/pull/22303) by [@koeria](https://github.com/koeria))
 - Fixed `git worktree add -b` run through Bash or eval showing a Write card and a `/commit` entry for every checked-out file ([#22291](https://github.com/can1357/oh-my-pi/issues/22291))
+- Fixed rapid consecutive pastes interrupting each other: a double Ctrl+V showed `Clipboard paste was empty` and then `Enhanced paste failed: EPERM`, and now the second paste waits for the first ([#22341](https://github.com/can1357/oh-my-pi/pull/22341) by [@brainage04](https://github.com/brainage04))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Pressing Enter on an empty composer again while the interrupt's queued message is being sent no longer cancels it and leaves an extra empty "Interrupted by user" reply
 - The connection line now shows when you open an agent whose request is already waiting or stalled
