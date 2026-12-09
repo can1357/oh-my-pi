@@ -1,8 +1,9 @@
 import * as path from "node:path";
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	directChildKeyName,
 	SessionWriteConflictError,
+	sessionKeyMoves,
 	type SessionStorage,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -396,6 +397,34 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#dropFrame(path, previous.mtimeMs);
 		} catch (err) {
 			this.#failFrame(path, previous.mtimeMs);
+			throw toError(err);
+		}
+	}
+
+	/**
+	 * Move the transcript, then each key below its artifacts directory, one
+	 * {@link rename} at a time. A failed rename moves the keys already moved
+	 * back before it rethrows.
+	 */
+	async renameSessionWithArtifacts(sessionPath: string, nextSessionPath: string): Promise<void> {
+		const moved: [string, string][] = [];
+		try {
+			for (const move of sessionKeyMoves(this.#index.keys(), sessionPath, nextSessionPath)) {
+				await this.rename(...move);
+				moved.push(move);
+			}
+		} catch (err) {
+			for (const [source, destination] of moved.reverse()) {
+				try {
+					await this.rename(destination, source);
+				} catch (rollbackErr) {
+					logger.warn("Failed to move a session key back after a failed session move", {
+						source,
+						destination,
+						error: toError(rollbackErr).message,
+					});
+				}
+			}
 			throw toError(err);
 		}
 	}

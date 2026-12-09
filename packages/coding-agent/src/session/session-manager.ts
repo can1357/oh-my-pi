@@ -3301,12 +3301,20 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
-						try {
-							await fs.promises.rename(oldSessionFile, newSessionFile);
-						} catch (error) {
-							if (!isFsError(error) || error.code !== "EXDEV") throw error;
-							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+						if (this.#storage.renameSessionWithArtifacts) {
+							// A storage that moves sessions keeps keys, not local files: it
+							// moves the transcript with the session's stored rows, the saved
+							// draft among them. The local artifacts directory (`local://`
+							// spills) moves below.
+							await this.#storage.renameSessionWithArtifacts(oldSessionFile, newSessionFile);
+						} else {
+							try {
+								await fs.promises.rename(oldSessionFile, newSessionFile);
+							} catch (error) {
+								if (!isFsError(error) || error.code !== "EXDEV") throw error;
+								if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
+								await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+							}
 						}
 						sessionMoved = true;
 					}
@@ -3338,11 +3346,15 @@ export class SessionManager {
 
 					if (sessionMoved) {
 						try {
-							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+							if (this.#storage.renameSessionWithArtifacts) {
+								await this.#storage.renameSessionWithArtifacts(newSessionFile, oldSessionFile);
+							} else {
+								try {
+									await fs.promises.rename(newSessionFile, oldSessionFile);
+								} catch (error) {
+									if (!isFsError(error) || error.code !== "EXDEV") throw error;
+									await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								}
 							}
 						} catch (rollbackErr) {
 							throw new Error(

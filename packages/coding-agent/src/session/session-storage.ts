@@ -281,6 +281,15 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
+	/**
+	 * Move a session's transcript to `nextSessionPath`, and every key below its
+	 * artifacts directory (the transcript path without `.jsonl`: the saved
+	 * draft, the draft-only marker, subagent transcripts) to the same place
+	 * below the destination's. Optional: a backend whose keys are local files
+	 * omits it, and `SessionManager.moveTo()` renames the file and the
+	 * directory on disk instead.
+	 */
+	renameSessionWithArtifacts?(sessionPath: string, nextSessionPath: string): Promise<void>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1861,6 +1870,30 @@ function memoryFileNotFound(path: string): FsError {
 	return Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
 }
 
+/**
+ * The renames that move the session `sessionPath` to `nextSessionPath`: the
+ * transcript first, then each of `keys` below its artifacts directory at any
+ * depth (the path without `.jsonl`, a separator, then more), compared as
+ * written, to the same place below the destination's artifacts directory.
+ */
+export function sessionKeyMoves(
+	keys: Iterable<string>,
+	sessionPath: string,
+	nextSessionPath: string,
+): [source: string, destination: string][] {
+	const moves: [string, string][] = [[sessionPath, nextSessionPath]];
+	if (!sessionPath.endsWith(".jsonl") || !nextSessionPath.endsWith(".jsonl")) return moves;
+	const from = sessionPath.slice(0, -".jsonl".length);
+	const to = nextSessionPath.slice(0, -".jsonl".length);
+	for (const key of keys) {
+		const separator = key[from.length];
+		if (key.length > from.length + 1 && key.startsWith(from) && (separator === "/" || separator === path.sep)) {
+			moves.push([key, to + key.slice(from.length)]);
+		}
+	}
+	return moves;
+}
+
 export class MemorySessionStorage implements SessionStorage {
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
@@ -1992,6 +2025,16 @@ export class MemorySessionStorage implements SessionStorage {
 		_sessionPath: string,
 		_options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
+		return Promise.resolve();
+	}
+
+	renameSessionWithArtifacts(sessionPath: string, nextSessionPath: string): Promise<void> {
+		if (!this.#files.has(sessionPath)) return Promise.reject(memoryFileNotFound(sessionPath));
+		if (sessionPath === nextSessionPath) return Promise.resolve();
+		for (const [source, destination] of sessionKeyMoves(this.#files.keys(), sessionPath, nextSessionPath)) {
+			this.#files.set(destination, this.#files.get(source)!);
+			this.#files.delete(source);
+		}
 		return Promise.resolve();
 	}
 
