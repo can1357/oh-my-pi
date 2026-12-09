@@ -1026,17 +1026,14 @@ fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<S
 /// Whether host variable `key` is one of `names`. Windows environment lookups
 /// are case-insensitive, as for [`is_git_repo_location_var`]; POSIX names are
 /// case-sensitive.
-#[cfg(windows)]
 fn is_named_env_var(names: &[String], key: &str) -> bool {
-	names.iter().any(|name| key.eq_ignore_ascii_case(name))
-}
-
-/// Whether host variable `key` is one of `names`. Windows environment lookups
-/// are case-insensitive, as for [`is_git_repo_location_var`]; POSIX names are
-/// case-sensitive.
-#[cfg(not(windows))]
-fn is_named_env_var(names: &[String], key: &str) -> bool {
-	names.iter().any(|name| name == key)
+	names.iter().any(|name| {
+		if cfg!(windows) {
+			key.eq_ignore_ascii_case(name)
+		} else {
+			name == key
+		}
+	})
 }
 
 /// The shell's starting environment: the host's without the names of
