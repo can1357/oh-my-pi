@@ -21,6 +21,7 @@
 
 ### Changed
 
+- `/shake` (`/shake elide`), the `shake` compaction method, and Spotlight compaction now also drop thinking blocks from older turns, saving their text to the shake's `local://` spill; the recent protected tail and thinking the provider replays natively are kept, as with `/shake thinking`
 - Bash keeps Python output unbuffered only for the Python program a command starts (`python3`, `uv run`, `pytest` and other Python scripts): other programs, and the processes that program starts, no longer inherit `PYTHONUNBUFFERED`; `unset PYTHONUNBUFFERED` turns it off
 - Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
 - Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
