@@ -300,8 +300,9 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
   again.
 - A model that stops without calling `yield` gets up to three reminders; the
   last one forces the tool where the provider supports it, and a section
-  submitted then ends the run. Reminders start only once the run has ended, so
-  background jobs are not cancelled mid-wait. A provider error, the
+  submitted then ends the run. A reminder starts only once the run has ended:
+  with `async.printWake` on (the default) omp waits for background jobs first;
+  with it off, a run still waiting on jobs gets no reminder. A provider error, the
   `--max-cost` cap, `--max-time`, or a signal ends the run without further
   reminders.
 - The schema and the `--output-schema-mode` are also the defaults of the
