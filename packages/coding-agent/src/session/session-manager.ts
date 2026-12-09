@@ -1281,6 +1281,14 @@ export class SessionManager {
 	 */
 	#landedRewrite: { sessionFile: string; entryCount: number; lastEntry: SessionEntry | undefined } | undefined;
 	/**
+	 * A publish queued by {@link #rewriteAtomically} that has not started
+	 * serializing yet, with the disk epoch it was queued under. A second rewrite
+	 * requested in that window joins it instead of queueing another full-file
+	 * write: the queued task serializes the entries when it runs, so it already
+	 * carries the later in-place changes.
+	 */
+	#queuedRewrite: { readonly token: symbol; readonly epoch: number; readonly done: Promise<void> } | undefined;
+	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
 	 * once rename has landed (source gone). Never recreates a vacated source.
@@ -2072,10 +2080,14 @@ export class SessionManager {
 	async #rewriteAtomically(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		const queued = this.#queuedRewrite;
+		if (queued && queued.epoch === this.#diskEpoch) return queued.done;
 
 		const startEpoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
+		const token = Symbol();
+		const done = this.#scheduleDiskWork(
 			async () => {
+				if (this.#queuedRewrite?.token === token) this.#queuedRewrite = undefined;
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
@@ -2085,6 +2097,15 @@ export class SessionManager {
 			},
 			{ epoch: startEpoch },
 		);
+		this.#queuedRewrite = { token, epoch: startEpoch, done };
+		// `work()` never runs when the scheduler rejects with a prior disk failure,
+		// so drop the entry once the task settles or later rewrites would join a dead promise.
+		void done
+			.finally(() => {
+				if (this.#queuedRewrite?.token === token) this.#queuedRewrite = undefined;
+			})
+			.catch(() => undefined);
+		await done;
 	}
 
 	/**
