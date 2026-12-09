@@ -130,23 +130,30 @@ export interface RecordedEdit {
 /**
  * Chain a file's recorded edits into contiguous {@link Step}s from `head` to `work`, filling the
  * stretches no record explains with {@link PRE}, {@link GAP}, and {@link TAIL} steps. A file
- * with no edits becomes one {@link UNRECORDED} step. Edits up to the latest recorded snapshot
- * equal to `head` are skipped: HEAD already holds them (they were committed meanwhile).
+ * with no edits becomes one {@link UNRECORDED} step. When `headMoved` (a commit changed the file
+ * since its first recorded edit), edits up to the latest recorded snapshot equal to `head` are
+ * skipped: HEAD already holds them. Edits that bring the file back to content it held earlier in an
+ * unbroken run of edits are dropped (a command moving a file aside and back wrote nothing of it).
  */
-export function historySteps(head: readonly string[], edits: readonly RecordedEdit[], work: readonly string[]): Step[] {
+export function historySteps(
+	head: readonly string[],
+	edits: readonly RecordedEdit[],
+	work: readonly string[],
+	headMoved = true,
+): Step[] {
 	const steps: Step[] = [];
 	let current = head;
-	for (let index = firstUncommitted(head, edits); index < edits.length; index++) {
-		const edit = edits[index];
+	const kept = withoutRoundTrips(edits.slice(headMoved ? firstUncommitted(head, edits) : 0));
+	kept.forEach((edit, index) => {
 		if (!linesEqual(current, edit.before)) {
 			steps.push({ actor: index === 0 ? PRE : GAP, before: current, after: edit.before });
 		}
 		if (!linesEqual(edit.before, edit.after))
 			steps.push({ actor: edit.actor, before: edit.before, after: edit.after });
 		current = edit.after;
-	}
+	});
 	if (!linesEqual(current, work)) {
-		steps.push({ actor: edits.length === 0 ? UNRECORDED : TAIL, before: current, after: work });
+		steps.push({ actor: kept.length === 0 ? UNRECORDED : TAIL, before: current, after: work });
 	}
 	return steps;
 }
@@ -158,6 +165,32 @@ function firstUncommitted(head: readonly string[], edits: readonly RecordedEdit[
 		if (linesEqual(edits[index].before, head)) return index;
 	}
 	return 0;
+}
+
+/**
+ * `edits` without each run that returns the file to content it held earlier in the same unbroken
+ * chain (every edit starting from what the previous one left): together those edits changed nothing.
+ */
+function withoutRoundTrips(edits: readonly RecordedEdit[]): RecordedEdit[] {
+	// Length first: `[]` (no file) and `[""]` (an empty one) join alike.
+	const key = (lines: readonly string[]) => `${lines.length}:${lines.join("\n")}`;
+	const kept: RecordedEdit[] = [];
+	// Each content the current chain held → how many edits were kept when it held it.
+	let held = new Map<string, number>();
+	for (const edit of edits) {
+		const previous = kept.at(-1);
+		if (!previous || !linesEqual(previous.after, edit.before)) held = new Map([[key(edit.before), kept.length]]);
+		kept.push(edit);
+		const after = key(edit.after);
+		const back = held.get(after);
+		if (back === undefined) {
+			held.set(after, kept.length);
+			continue;
+		}
+		kept.length = back;
+		for (const [content, count] of held) if (count > back) held.delete(content);
+	}
+	return kept;
 }
 
 /** Changed regions between two line lists, in order (equal runs omitted). */

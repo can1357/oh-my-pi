@@ -7,6 +7,7 @@ import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import {
 	ChangeJournal,
 	type ChangeRecord,
+	type JournalAgent,
 	shellChangeSnapshots,
 } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -29,10 +30,16 @@ async function repoWith(files: Record<string, string>): Promise<string> {
 }
 
 /**
- * Run `script` in the embedded shell at `cwd`, journaling what it reports as agent Main's. The
- * script's last command writes `end`, whose report follows every other.
+ * Run `script` in the embedded shell at `cwd`, journaling what it reports as `agent`'s (Main by
+ * default). The script's last command writes `end`, whose report follows every other.
  */
-async function runJournaled(script: string, cwd: string, journal: ChangeJournal, end: string): Promise<void> {
+async function runJournaled(
+	script: string,
+	cwd: string,
+	journal: ChangeJournal,
+	end: string,
+	agent: JournalAgent = { agent: "Main" },
+): Promise<void> {
 	const done = Promise.withResolvers<void>();
 	const result = await executeBash(script, {
 		cwd,
@@ -41,7 +48,7 @@ async function runJournaled(script: string, cwd: string, journal: ChangeJournal,
 			context: { cwd },
 			tier: "read",
 			onFileChange: change => {
-				journal.recordChange({ agent: "Main", tool: "bash", ...shellChangeSnapshots(change) });
+				journal.recordChange({ ...agent, tool: "bash", ...shellChangeSnapshots(change) });
 				if (change.path === path.join(cwd, end)) done.resolve();
 			},
 		}).shellFilesystem(),
@@ -318,6 +325,85 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
 		const notes = draft.selection().find(change => change.path === "notes.md");
 		expect(notes?.kind === "text" ? notes.after?.text : undefined).toBe("one\n2\nthree\n");
+	});
+
+	it("preselects what a subagent's commands wrote in its parent's draft", async () => {
+		const root = await repoWith({ "thermo.ts": "export const t = 1;\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+
+		await runJournaled(
+			"sed -i 's/1/2/' thermo.ts\ncat > probe.ts <<'EOF'\nexport const probe = true;\nEOF\necho end > zz.end",
+			root,
+			journal,
+			"zz.end",
+			{ agent: "ApplyThermo", parent: "Main" },
+		);
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.selection().map(change => change.path)).toEqual(["probe.ts", "thermo.ts", "zz.end"]);
+		expect(draft.summary()).not.toContain("Unrecorded");
+	});
+
+	it("preselects none of the user's untracked files next to the agent's own", async () => {
+		const root = await repoWith({ "a.ts": "export const a = 1;\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+		await Bun.write(path.join(root, "notes.md"), "user notes\n");
+		await Bun.write(path.join(root, "scratch/todo.md"), "user todo\n");
+
+		await runJournaled("sed -i 's/1/2/' a.ts\necho end > zz.end", root, journal, "zz.end");
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.selection().map(change => change.path)).toEqual(["a.ts", "zz.end"]);
+		expect(draft.summary()).toContain("Unrecorded: 2 path(s)");
+	});
+
+	it("preselects none of the user's work a command moved aside and back", async () => {
+		const root = await repoWith({ "a.ts": "export const a = 1;\n" });
+		const aside = await tempDir("omp-shell-journal-aside-");
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+		// The user's work: an uncommitted line in a tracked file, and an untracked file.
+		await Bun.write(path.join(root, "a.ts"), "export const a = 1;\nexport const user = 1;\n");
+		await Bun.write(path.join(root, "notes.md"), "user notes\n");
+
+		// A rebase helper moves the user's work out of the way and puts it back.
+		await runJournaled(
+			[`mv a.ts notes.md '${aside}/'`, `mv '${aside}/a.ts' '${aside}/notes.md' .`, "echo end > zz.end"].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.selection().map(change => change.path)).toEqual(["zz.end"]);
+	});
+
+	it.skipIf(!Bun.which("node"))("preselects what a Node formatter the agent ran rewrote", async () => {
+		const prettier = path.join(
+			path.dirname(Bun.resolveSync("prettier/package.json", import.meta.dir)),
+			"bin/prettier.cjs",
+		);
+		const root = await repoWith({ "a.ts": "export const a = 1;\n\nexport function f() {\n  return a;\n}\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+
+		await runJournaled(
+			[
+				// The agent's edit, then the formatter that reflows it and a line the agent never touched.
+				"cat > a.ts <<'EOF'\nexport const a = 1;\nexport const b   =   {x:1,y:2}\n\nexport function f() {\n  return a\n    ;\n}\nEOF",
+				`node '${prettier}' --write a.ts >/dev/null`,
+				"echo end > zz.end",
+			].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const formatted =
+			"export const a = 1;\nexport const b = { x: 1, y: 2 };\n\nexport function f() {\n  return a;\n}\n";
+		expect(await Bun.file(path.join(root, "a.ts")).text()).toBe(formatted);
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		const a = draft.selection().find(change => change.path === "a.ts");
+		expect(a?.kind === "text" ? a.after?.text : undefined).toBe(formatted);
+		expect(draft.summary()).not.toContain("Review:");
 	});
 
 	it.skipIf(!Bun.which("python3"))(

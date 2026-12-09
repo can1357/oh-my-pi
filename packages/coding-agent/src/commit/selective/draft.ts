@@ -567,11 +567,10 @@ async function loadFile(
 	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
 	const headBytes =
 		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	// Absent from HEAD too: a commit may have deleted the file since the agent first wrote it.
 	const [snapshots, headMoved] = await Promise.all([
 		journal && records.length > 0 ? journal.snapshots(records) : undefined,
-		head.sha && head.mode && records.length > 0
-			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
-			: false,
+		head.sha && records.length > 0 ? headMovedSince(repo, head.sha, file, records[0].at, head.recent) : false,
 	]);
 	const encoder = new TextEncoder();
 	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
@@ -597,8 +596,8 @@ async function loadFile(
 				before: snapshotLines(snapshot.before),
 				after: snapshotLines(snapshot.after),
 			}));
-			const steps = historySteps(headLines, edits ?? [], workLines);
-			const attribution = attribute(headLines, steps, workLines, headMoved);
+			const steps = historySteps(headLines, edits ?? [], workLines, headMoved);
+			const attribution = attribute(headLines, steps, workLines, head.mode !== null && headMoved);
 			const change: TextFileChange = { ...base, head: headText, work: workText };
 			change.counts = countOps(change, attribution);
 			if (edits !== undefined) change.attribution = attribution;
