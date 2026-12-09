@@ -810,7 +810,11 @@ export class CacheWarmer {
 	#schedule(run: ActiveRun): void {
 		run.extensionOverride = false;
 		const now = Date.now();
-		run.nextWarmAt = now + run.delayMs;
+		// Anchor the refresh to when the entry was written, not to when the
+		// schedule is armed: expiry counts from the entry write (touchedAt), so
+		// rescheduling from `now` (e.g. after a tier change in onResponse) can
+		// push the refresh past the expiry safety margin.
+		run.nextWarmAt = run.entry.touchedAt + run.delayMs;
 		if (run.phase === "idle") {
 			const reason = this.#idleStopReason(run);
 			if (reason) {
