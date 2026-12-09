@@ -39,6 +39,7 @@
 
 ### Fixed
 
+- CPU profiles from `/debug` and `omp debug profile`, and `.cpuprofile` summaries in `read`, show regular expressions as `(regexp)` instead of their source, which could contain secret values from the secrets redaction pattern
 - Eval output no longer splits a printed line around a JSON tree (`print(d, "total")`, `print(a, b)` stay one line of text), values printed by one statement in a loop all show as trees or all as text, and a cell shows more than 16 trees
 - Mentions of another omp instance or a past conversation show its session title, in the draft and the sent message, instead of a bare pid or session id
 - Typing `@` and part of a title finds running omp instances of other projects too, not only this project's
