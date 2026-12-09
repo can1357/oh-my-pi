@@ -4,6 +4,7 @@
 
 ### Added
 
+- Raw stream observers (`onSseEvent`) now receive SSE keep-alive comments as frames with `comment` set
 - Added usage probing for lent logins on this machine, never through the auth broker, shown in usage reports beside the broker's accounts
 - Image models honor `compat.extraBody` from `models.yml`, so provider-specific request fields such as SenseNova's `watermark: false` reach image generation and edit requests ([#22140](https://github.com/can1357/oh-my-pi/pull/22140) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google

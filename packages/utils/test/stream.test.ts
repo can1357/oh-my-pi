@@ -185,6 +185,14 @@ describe("readSseJson", () => {
 		expect(observed[0].raw).toEqual(["event: message", 'data: {"a":1}']);
 	});
 
+	it("reports keep-alive comments to the observer as comment frames, never as events", async () => {
+		const observed: ServerSentEvent[] = [];
+		const stream = streamOf([": keep-alive\n\n", 'data: {"a":1}\n\n', ":\n\n"]);
+		expect(await collect(readSseJson(stream, undefined, event => observed.push(event)))).toEqual([{ a: 1 }]);
+		expect(observed.map(event => event.comment)).toEqual(["keep-alive", undefined, ""]);
+		expect(observed[0]).toMatchObject({ event: null, data: "", raw: [": keep-alive"] });
+	});
+
 	it("flushes a trailing event without the closing blank line", async () => {
 		expect(await collect(readSseJson(streamOf(['data: {"c":3}'])))).toEqual([{ c: 3 }]);
 	});

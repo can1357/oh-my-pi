@@ -98,6 +98,7 @@ import {
 	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	escapeHarmonyControlTokens,
@@ -4427,7 +4428,7 @@ export function openAIRawSseObserver(
 				}
 			} catch {}
 		}
-		onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
+		onSseEvent(rawSseEvent(event), model);
 	};
 }
 

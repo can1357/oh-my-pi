@@ -27,6 +27,7 @@ function reply(): AssistantMessage {
 }
 
 const frame = (event: string | null, data = "{}"): RawSseEvent => ({ event, data, raw: [] });
+const keepAlive: RawSseEvent = { event: null, data: "", raw: [": keep-alive"], comment: "keep-alive" };
 
 /** A monitor with one live request begun at `T`, and its instrumented hooks. */
 function begin(forward: { onSseEvent?: () => void; onProviderRetry?: () => void } = {}) {
@@ -74,7 +75,7 @@ describe("RequestMonitor.finish", () => {
 		at(31_000);
 		hooks.onSseEvent?.(frame("ping"));
 		at(61_000);
-		hooks.onSseEvent?.(frame(null, ""));
+		hooks.onSseEvent?.(keepAlive);
 		at(66_000);
 		hooks.onSseEvent?.(frame("content_block_delta"));
 		const message = reply();
