@@ -2532,6 +2532,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#prewalk.arm(target, thinkingLevel);
 	}
 
+	/** Whether prewalk claims `todo` regardless of `todo.enabled`; read by the tool registry (`ToolSession.prewalkOwnsTodo`). */
+	get prewalkOwnsTodo(): boolean {
+		return this.#prewalk.ownsTodo;
+	}
+
 	/**
 	 * Cancel only this session's pending prewalk without changing the active model or settings, and keep
 	 * `prewalk.auto` from arming again until `/new`.
@@ -2721,6 +2726,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
+			// Like a gating setting change, best-effort; an exact host-provided tool list stays as built.
+			reconcileBuiltinTools: async () => {
+				if (this.restrictToolNames) return;
+				try {
+					await this.reconcileBuiltinTools();
+				} catch (error) {
+					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
+				}
+			},
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
 			getAllToolNames: () => this.getAllToolNames(),
@@ -10772,10 +10786,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
-					nudge => nudge !== undefined,
-				);
-				return nudges.length > 0 ? [...additional, ...nudges] : additional;
+				const hint = this.#autoParallel.apply(plan);
+				this.#prewalk.applyAuto(decision);
+				return hint ? [...additional, hint] : additional;
 			},
 		};
 	}
@@ -11129,10 +11142,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}
-				// Synchronous from here to dispatch, so the arm and its plan nudge travel with this task.
-				const planMessage = this.#prewalk.applyAuto(decision);
-				if (planMessage) {
-					messages.push(planMessage);
+				// Synchronous from here to dispatch, so the arm travels with this task.
+				if (this.#prewalk.applyAuto(decision)) {
 					// The first-turn eager todo reminder was built before this task armed. Like a configured
 					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
