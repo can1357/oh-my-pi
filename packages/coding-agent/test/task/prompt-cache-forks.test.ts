@@ -43,7 +43,6 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		requests.push({ key, sessionId: options?.sessionId, state: options?.providerSessionState, context });
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,

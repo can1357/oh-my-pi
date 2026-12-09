@@ -27,8 +27,12 @@ export interface Run {
 	rank?: SpotlightRank;
 	/** Normalised lines this call's cuts hid; they join {@link ShapeState.hidden} only if the shaped text is kept. */
 	hid: Set<string>;
+	/** Meaningful normalized lines the candidate window/seen cuts hide, for next-call matching. */
+	collapsed: Set<string>;
 	/** Code spans this call folded, per absolute path; they join {@link ShapeState.folded} only if the text is kept. */
 	folds: Map<string, [number, number][]>;
+	/** Previously folded file ranges present in this input, with the 0-based base row corresponding to `first`. */
+	recoveries?: Map<string, { first: number; last: number; row: number }[]>;
 	/** A cut's saved copy, as its footer names it; written only if the shaped text is kept. */
 	copy?: string;
 	/** {@link base} indexed by line text, built on first use. */
@@ -54,68 +58,23 @@ export function bump(run: Run, key: string, by = 1): void {
 	run.stats[key] = (run.stats[key] ?? 0) + by;
 }
 
-/** Most characters of lines per Spotlight request; a longer output is scored in chunks, one request each. */
-const CHUNK_CHARS = 32_000;
-/** Longest item sent: a line's head says what it is, and one huge line must not overflow a request. */
-const ITEM_CHARS = 4_000;
-
-/** A text's non-blank lines and the request-sized batches scoring them takes (see {@link scoreBatches}). */
-export interface ScoreBatches {
-	/** Positions of the non-blank lines, in order. */
-	index: number[];
-	/** One request each, in line order. */
-	batches: ScoreBatch[];
-}
-
-/** One Spotlight request's items: which non-blank lines of {@link ScoreBatches.index} it covers, and their text. */
-export interface ScoreBatch {
-	/** Position in {@link ScoreBatches.index} of the batch's first item. */
-	from: number;
-	/** One past its last position. */
-	to: number;
-	/** The item texts, in line order, each capped at {@link ITEM_CHARS}. */
-	items: string[];
-}
-
-/**
- * Batches the non-blank lines of `lines` into the requests scoring them takes: at most {@link CHUNK_CHARS} characters
- * of items per request, each item capped at {@link ITEM_CHARS}. Scores of different batches are compared as if they
- * came from one request.
- */
-export function scoreBatches(lines: readonly string[]): ScoreBatches {
-	const index: number[] = [];
-	lines.forEach((line, i) => {
-		if (line.trim()) index.push(i);
-	});
-	const spans: [number, number][] = [];
-	let from = 0;
-	let chars = 0;
-	index.forEach((line, k) => {
-		const size = Math.min(lines[line].length, ITEM_CHARS) + 1;
-		if (k > from && chars + size > CHUNK_CHARS) {
-			spans.push([from, k]);
-			from = k;
-			chars = 0;
-		}
-		chars += size;
-	});
-	spans.push([from, index.length]);
+/** A single ranking's items in source order. Align its reply with the original lines, leaving blanks unscored. */
+export function scorableLines(lines: readonly string[]) {
+	const items = lines.filter(line => /\S/.test(line));
 	return {
-		index,
-		batches: spans.map(([a, b]) => ({
-			from: a,
-			to: b,
-			items: index.slice(a, b).map(i => lines[i].slice(0, ITEM_CHARS)),
-		})),
+		items,
+		align(scores: number[]): (number | null)[] {
+			if (items.length === lines.length) return scores;
+			let i = 0;
+			return lines.map(line => (/\S/.test(line) ? scores[i++] : null));
+		},
 	};
 }
 
 /**
- * Spotlight's score per line of `lines` (null for blank lines, which are not sent), or null when any request did not
- * answer or the scorer is score-free (nothing is sent): callers then fall back to a rule that needs no scores. Scores
- * of different chunks are compared as if they came from one request. The scores
- * land on the base lines `origin` names (by default the base lines the scored lines equal; `null` for lines that are
- * none, such as compacted data).
+ * Score the nonblank lines together, or return null for the caller's no-score fallback if the scorer is score-free
+ * or fails. Heat lands on the base lines `origin` names (by default the base lines the scored lines equal; `null`
+ * for lines that are none, such as compacted data).
  */
 export async function scoreLines(
 	run: Run,
@@ -123,25 +82,19 @@ export async function scoreLines(
 	origin?: Origin | null,
 ): Promise<(number | null)[] | null> {
 	if (run.scorer.scoreFree) return null;
-	const { index, batches } = scoreBatches(lines);
-	const scores: (number | null)[] = lines.map(() => null);
-	if (!index.length) return scores;
+	const { items, align } = scorableLines(lines);
+	if (!items.length) return align([]);
 	const started = performance.now();
-	const answers = await Promise.all(batches.map(batch => run.scorer.score(batch.items, run.ctx, run.signal)));
-	bump(run, "spotlightCalls", batches.length);
-	bump(run, "spotlightItems", index.length);
+	const answer = await run.scorer.score(items, run.ctx, run.signal);
+	bump(run, "spotlightCalls");
+	bump(run, "spotlightItems", items.length);
 	bump(run, "spotlightMs", Math.round(performance.now() - started));
-	const failed = answers.filter(a => a === null).length;
-	if (failed) {
-		bump(run, "spotlightFailures", failed);
+	if (answer === null) {
+		bump(run, "spotlightFailures");
 		bump(run, "fallbacks");
 		return null;
 	}
-	batches.forEach((batch, c) => {
-		(answers[c] as number[]).forEach((s, k) => {
-			scores[index[batch.from + k]] = s;
-		});
-	});
+	const scores = align(answer);
 	if (origin !== null) noteHeat(run, scores, origin ?? alignedTo(run, lines));
 	return scores;
 }

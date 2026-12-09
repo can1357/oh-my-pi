@@ -306,6 +306,44 @@ describe("notify delivery", () => {
 		});
 	}
 
+	it("reports only post-publication matches under the surviving shell child's ID", async () => {
+		const match = Promise.withResolvers<{ id: string; lines: string[] }>();
+		const gate = path.join(tempDir.path(), "child-visible");
+		const tool = new BashTool({
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionId: () => tempDir.path(),
+			settings: Settings.isolated(),
+			asyncJobManager: manager,
+			openAsyncNotify: job => batch => match.resolve({ id: job.id, lines: batch.lines }),
+		});
+		const started = await tool.execute("child-notify", {
+			command:
+				"echo 'ERROR launcher'; (until test -e child-visible; do sleep 0.02; done; echo 'ERROR child'; sleep 20) &",
+			notify: "ERROR",
+		});
+		const child = started.details?.backgroundJobs?.[0];
+		if (!child) throw new Error("expected an observable shell child");
+		try {
+			await Bun.write(gate, "");
+			expect(await match.promise).toEqual({ id: child.id, lines: ["ERROR child"] });
+		} finally {
+			manager.cancel(child.id);
+			await manager.getJob(child.id)?.promise;
+		}
+	});
+
+	it("returns a short matching command inline, without a second copy of its output", async () => {
+		const active = createSession();
+		const result = await bashFor(active).execute("inline-match", { command: "echo 'ERROR inline'", notify: "ERROR" });
+		expect(result.details?.async).toBeUndefined();
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("ERROR inline") });
+		expect(active.yieldQueue.has("async-notify")).toBe(false);
+		expect(manager.getAllJobs()).toEqual([]);
+	});
+
 	it("ends a blocked wait with the match and injects it after the wait, the job still running", async () => {
 		manager.register("bash", "build", () => Promise.withResolvers<string>().promise, {
 			id: "build",
@@ -341,21 +379,49 @@ describe("notify delivery", () => {
 
 	it("wakes the idle session with a running command's matching line, and its result follows", async () => {
 		const active = createSession();
-		const started = await bashFor(active).execute("notify-job", {
-			command: "echo starting; echo 'ERROR early'; until [ -e go ]; do sleep 0.05; done; echo finished",
-			notify: "ERROR",
-			timeout: 0,
-		});
-		// `notify` alone starts the command in the background.
+		const steer = new AbortController();
+		const started = await bashFor(active).execute(
+			"notify-job",
+			{
+				command:
+					"echo 'ERROR foreground'; until [ -e promoted ]; do sleep 0.05; done; echo 'ERROR background'; until [ -e go ]; do sleep 0.05; done; echo finished",
+				notify: "ERROR",
+				timeout: 0,
+			},
+			undefined,
+			update => {
+				if (update.content?.some(part => part.type === "text" && part.text.includes("ERROR foreground")))
+					steer.abort();
+			},
+			{
+				sessionManager: active.sessionManager,
+				modelRegistry: active.modelRegistry,
+				model: active.model,
+				isIdle: () => !active.isStreaming,
+				hasQueuedMessages: () => active.queuedMessageCount > 0,
+				abort: () => {
+					void active.abort();
+				},
+				toolCall: {
+					batchId: "notify",
+					index: 0,
+					total: 1,
+					toolCalls: [{ id: "notify-job", name: "bash" }],
+					steeringSignal: steer.signal,
+				},
+			},
+		);
+		expect(steer.signal.aborted).toBe(true);
+		await Bun.write(path.join(tempDir.path(), "promoted"), "");
 		const jobId = started.details?.async?.jobId;
 		if (!jobId) throw new Error("Expected a background job");
 
 		await until(() => notices(active.agent.state.messages).length > 0, "the match to reach the transcript");
 		await active.waitForIdle();
 		const [notice] = notices(active.agent.state.messages);
-		expect(notice.details?.reports).toEqual([report(jobId, ["ERROR early"])]);
+		expect(notice.details?.reports).toEqual([report(jobId, ["ERROR background"])]);
 		// The turn it started showed the model the line.
-		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("ERROR early");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("ERROR background");
 
 		await Bun.write(path.join(tempDir.path(), "go"), "");
 		await manager.waitForOwnerJobs("Main", { excludeSuppressed: true });

@@ -111,7 +111,7 @@ import {
 } from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
-import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,

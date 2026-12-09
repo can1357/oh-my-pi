@@ -52,14 +52,14 @@ function newManager(): AsyncJobManager {
 	return manager;
 }
 
-async function startWorker(): Promise<Probe> {
+async function startWorker(retain?: WorkerPeer["retain"]): Promise<Probe> {
 	const threadId = `w${nextWorker++}` as const;
 	const { worker: spawned, link } = await spawnLinkedWorker(
 		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
 		`main↔${threadId}`,
 	);
 	link.handle("ping", nonce => nonce);
-	const peer: WorkerPeer = { threadId, link };
+	const peer: WorkerPeer = { threadId, link, retain };
 	for (const service of SERVICES) service.installMain?.(peer);
 	let probe: Probe | undefined;
 	await link.call("boot", {
@@ -110,6 +110,37 @@ describe("runtime thread services: async jobs", () => {
 
 		expect(await manager.drainDeliveries({ timeoutMs: 5_000 })).toBe(true);
 		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "all done", status: "completed", isRow: true }]);
+	});
+
+	it("keeps handed-off worker output readable from either thread until eviction", async () => {
+		const manager = newManager();
+		const gone = Promise.withResolvers<void>();
+		let pins = 0;
+		const worker = await startWorker(() => {
+			pins++;
+			return () => {
+				pins--;
+				gone.resolve();
+			};
+		});
+		const reader = await startWorker();
+		const done = Promise.withResolvers<string>();
+		const parent = manager.register("bash", "launch", () => done.promise, { ownerId: "Sub" });
+		manager.transferJobs("Sub", "Main");
+		const id = await worker("registerOutput", manager, parent, manager.getJob(parent)!.generation);
+		if (typeof id !== "string") throw new Error("expected a registered job");
+		const row = manager.getJob(id)!;
+		await row.promise;
+		expect(row).toMatchObject({ origin: "shellChild", ownerId: "Main", holdsRun: false, quietEligible: false });
+		expect(row.resultTail?.lines).toEqual(["from worker"]);
+		expect((await row.outputs?.readLines(0, { from: 1, max: 1 }))?.lines).toEqual(["from worker"]);
+		expect(await reader("firstLine", manager, id)).toEqual(["from worker"]);
+		expect(pins).toBe(1);
+		done.resolve("finished");
+		await manager.waitForAll();
+		manager.evictCompletedJobs({ ownerId: "Main" });
+		await gone.promise;
+		expect(pins).toBe(0);
 	});
 
 	it("returns and consumes a job settled during a worker-homed eval wait", async () => {

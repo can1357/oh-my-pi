@@ -202,7 +202,7 @@ body { margin: 0; }
 	test("a 1920x1080 screenshot passes through an Eval cell at full size, with no second resize", async () => {
 		await withoutBackendOverrides(async () => {
 			const session = browserSession(
-				{ "async.enabled": false },
+				{},
 				{
 					getSessionSpawns: () => null,
 					getEvalSessionId: () => "browser-screenshot-eval",

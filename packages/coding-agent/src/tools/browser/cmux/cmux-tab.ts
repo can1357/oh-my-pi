@@ -60,6 +60,8 @@ import { readStorageInPage } from "../storage-state";
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -113,13 +115,6 @@ import type { CmuxSocketClient } from "./socket-client";
 
 interface PageScreenshotOptions extends ScreenshotOptions {
 	encoding?: "base64" | "binary";
-}
-
-interface ObserveOptions {
-	includeAll?: boolean;
-	viewportOnly?: boolean;
-	selector?: string;
-	compact?: boolean;
 }
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
@@ -859,7 +854,7 @@ export class CmuxTab implements InProcessRunTab {
 		this.#lastUrl = observation.url;
 		this.#lastTitle = observation.title;
 		this.#rememberObservedElements(observation);
-		return observation;
+		return filterObservation(observation, opts?.filter);
 	}
 
 	async ariaSnapshot(

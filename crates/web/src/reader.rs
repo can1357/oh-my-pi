@@ -27,7 +27,7 @@ use crate::{
 	sites,
 	sniff::{self, Kind},
 	strategy::{self, header},
-	wall::{self, BLOCKED_STATUSES, MIN_RENDERED_CHARS, Verdict},
+	wall::{self, BLOCKED_STATUSES, Verdict},
 };
 
 /// Chrome 131's stable release (2024-11-12), in ms since the Unix epoch.
@@ -686,8 +686,9 @@ impl Reader {
 			decode::decode(&response.body, content_type_opt, is_html)
 		};
 		let mut blocked = wall::http(status, &response.headers, &text);
-		let rendered = (ok && is_html && !self.options.raw && blocked.is_none())
-			.then(|| render::render(&text, Some(&page_url), &self.options.render));
+		let rendered = (ok && is_html && !self.options.raw && blocked.is_none()).then(|| {
+			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
+		});
 		if let Some(Rendered { verdict: Verdict::Wall(name), .. }) = &rendered {
 			blocked = Some(name.clone());
 		}
@@ -814,8 +815,9 @@ impl Reader {
 			});
 		}
 		if kind == Kind::Html {
-			let rendered = rendered
-				.unwrap_or_else(|| render::render(&text, Some(&page_url), &self.options.render));
+			let rendered = rendered.unwrap_or_else(|| {
+				render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
+			});
 			return self.html(Html {
 				url: page_url,
 				status,
@@ -870,7 +872,7 @@ impl Reader {
 	}
 
 	/// Queue the probes for a rendered page and start the first.
-	fn html(&mut self, html: Html) -> Step {
+	fn html(&mut self, mut html: Html) -> Step {
 		let mut queue = VecDeque::new();
 		if !self.probed {
 			self.probed = true;
@@ -886,7 +888,7 @@ impl Reader {
 			if self.options.prefer_remote && !self.options.remote.is_empty() {
 				queue.push_back(Probe::Remote(html.url.clone()));
 			}
-			if renders_to_nothing(&html.rendered) {
+			if html.rendered.renders_to_nothing() {
 				// A page-scoped feed stands in only for a page that renders to
 				// nothing.
 				queue.extend(
@@ -902,13 +904,9 @@ impl Reader {
 						.into_iter()
 						.map(Probe::Llms),
 				);
-				if let Some(link) = facts.document_links.first() {
-					queue.push_back(Probe::LinkedDoc(link.clone()));
-				}
-			} else if let Some(link) =
-				strategy::wrapped_document(&html.rendered.content, &facts.document_links)
-			{
-				queue.push_back(Probe::LinkedDoc(link.clone()));
+			}
+			if let Some(link) = html.rendered.linked_document.take() {
+				queue.push_back(Probe::LinkedDoc(link));
 			}
 		}
 		self.next_probe(html, queue)
@@ -1045,7 +1043,7 @@ impl Reader {
 	/// Probes are exhausted: return the rendering, or send a JS shell to the
 	/// browser.
 	fn finish_html(&mut self, html: Html) -> Step {
-		let nothing = renders_to_nothing(&html.rendered);
+		let nothing = html.rendered.renders_to_nothing();
 		let shell =
 			matches!(html.rendered.verdict, Verdict::JsShell) && html.rendered.strategy != "embedded";
 		let browse = shell && self.options.browser && !self.browsed;
@@ -1158,14 +1156,15 @@ impl Reader {
 			let note = format!("The headless browser got HTTP {}", response.status);
 			return self.after_browse(fallback, note, remote);
 		}
-		let rendered = render::render(&text, Some(&page_url), &self.options.render);
+		let rendered =
+			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed);
 		if let Verdict::Wall(name) = &rendered.verdict {
 			let note = format!("The headless browser was also stopped by {name}");
 			return self.after_browse(fallback, note, remote);
 		}
 		// An empty or shell DOM never stands in for the page, even before the
 		// page's own probes ran (a wall's challenge is still navigating).
-		if renders_to_nothing(&rendered) && (self.probed || !matches!(rendered.verdict, Verdict::Ok))
+		if rendered.renders_to_nothing() && (self.probed || !matches!(rendered.verdict, Verdict::Ok))
 		{
 			let note = "The headless browser rendered no more content".to_owned();
 			return self.after_browse(fallback, note, remote);
@@ -1421,15 +1420,6 @@ fn moved(from: &Url, to: &Url) -> bool {
 			.to_ascii_lowercase()
 	};
 	host(from) != host(to) || from.path().trim_end_matches('/') != to.path().trim_end_matches('/')
-}
-
-/// True when a rendering holds nothing a reader can use.
-fn renders_to_nothing(rendered: &Rendered) -> bool {
-	if rendered.strategy == "embedded" {
-		return false;
-	}
-	!matches!(rendered.verdict, Verdict::Ok)
-		|| !strategy::longer_than(&rendered.content, MIN_RENDERED_CHARS)
 }
 
 /// Cheap check before parsing a raw body for a meta refresh.

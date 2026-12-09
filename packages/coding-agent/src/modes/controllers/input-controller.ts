@@ -719,8 +719,9 @@ export class InputController {
 			attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")),
 		);
 		// A `/skill:<name>` of a known skill shows as a chip linking to its SKILL.md; a `^provider/id`
-		// mention of a taggable model as a model chip.
+		// mention of a taggable model as a model chip; an agent or session URL under its name.
 		composer.setRichTextParser({
+			mentionHost: this.ctx.session.mentionHost,
 			resolveSkill: name => this.ctx.skillCommands.get(getSkillSlashCommandName({ name }))?.filePath,
 			resolveModel: selector => this.ctx.session.resolveModelMention(selector),
 			resolveSecret: id => {
@@ -2476,7 +2477,7 @@ export class InputController {
 			return;
 		}
 		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
-		if (this.ctx.viewSession.requests?.live) {
+		if (this.ctx.viewSession.requests.live) {
 			this.restartRequest();
 			return;
 		}

@@ -71,7 +71,6 @@ test("advisor tool availability follows that advisor's grant, not the primary", 
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			settings: Settings.isolated({
 				"launch.enabled": true,
-				"async.enabled": true,
 				"find.enabled": "on",
 				"bashInterceptor.enabled": false,
 			}),

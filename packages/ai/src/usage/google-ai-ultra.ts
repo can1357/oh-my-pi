@@ -55,9 +55,11 @@ function parseQuotaItems(body: unknown): QuotaItem[] {
 function quotaLimit(model: { id: string; name: string }, item: QuotaItem, accountId: string | undefined): UsageLimit {
 	const amount = percentUsageAmount(100 - item.remainingPercentage);
 	const type = item.type?.toLowerCase();
+	// Every plan model is a Gemini: its name past the version tells them apart (`Gemini 3.5 Flash-Lite`: `Flash Lite`).
+	const name = model.name.replace(/^Gemini [\d.]+ /, "").replaceAll("-", " ");
 	return {
 		id: type ? `${model.id}:${type}` : model.id,
-		label: type && type !== "tokens" ? `${model.name} (${type})` : model.name,
+		label: type && type !== "tokens" ? `${name} (${type})` : name,
 		scope: { provider: PROVIDER, ...(accountId ? { accountId } : {}), modelId: model.id, windowId: WINDOW_ID },
 		window: {
 			id: WINDOW_ID,

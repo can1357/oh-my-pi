@@ -325,7 +325,10 @@ async function* readSseFrames<T>(
 ): AsyncGenerator<SseFrame<T>> {
 	// The diagnostic observer is the only reader of `raw`; capture it exactly
 	// when one is attached so the hot path stays allocation-free.
-	for await (const sse of readSseEvents(stream, signal, onEvent ? { captureRaw: true } : undefined)) {
+	const options: ReadSseEventsOptions | undefined = onEvent
+		? { captureRaw: true, onComment: comment => notifySseEventObserver(onEvent, comment) }
+		: undefined;
+	for await (const sse of readSseEvents(stream, signal, options)) {
 		const isTrailing = trailingEvents.has(sse);
 		notifySseEventObserver(onEvent, sse);
 		const data = sse.data;
@@ -426,6 +429,12 @@ export interface ServerSentEvent {
 	raw: readonly string[];
 	id?: string;
 	retry?: number;
+	/**
+	 * Set only on a comment line reported through {@link ReadSseEventsOptions.onComment}
+	 * (a keep-alive such as `: keep-alive`): its text after the colon. `event` is
+	 * null and `data` empty; such a line is never yielded as an event.
+	 */
+	comment?: string;
 }
 
 interface SseEventState {
@@ -441,6 +450,7 @@ interface SseEventState {
 	raw: string[] | null;
 	id?: string;
 	retry?: number;
+	onComment?: (comment: ServerSentEvent) => void;
 }
 
 // Complete lines are decoded in one batch per source chunk. Each batch ends on
@@ -480,6 +490,10 @@ function pushSseLine(line: string, state: SseEventState): ServerSentEvent | null
 	// Comment line: keep in `raw` for diagnostic context, skip parsing.
 	if (line.charCodeAt(0) === 0x3a /* ':' */) {
 		state.raw?.push(line);
+		if (state.onComment) {
+			const comment = line.charCodeAt(1) === 0x20 /* ' ' */ ? line.slice(2) : line.slice(1);
+			state.onComment({ event: null, data: "", raw: [line], comment });
+		}
 		return null;
 	}
 
@@ -545,6 +559,12 @@ export interface ReadSseEventsOptions {
 	 * per line on the token path.
 	 */
 	captureRaw?: boolean;
+	/**
+	 * Called with each comment line (`: keep-alive`), which dispatches no event:
+	 * servers send them to hold an idle stream open, so a diagnostic observer can
+	 * tell a quiet stream from a dead one. The comment is never yielded.
+	 */
+	onComment?: (comment: ServerSentEvent) => void;
 }
 
 export async function* readSseEvents(
@@ -554,7 +574,12 @@ export async function* readSseEvents(
 ): AsyncGenerator<ServerSentEvent> {
 	const lineBuffer = new ConcatSink();
 	const captureRaw = options?.captureRaw === true;
-	const state: SseEventState = { event: null, data: null, raw: captureRaw ? [] : null };
+	const state: SseEventState = {
+		event: null,
+		data: null,
+		raw: captureRaw ? [] : null,
+		onComment: options?.onComment,
+	};
 	const source = abortableSource(stream, signal);
 	try {
 		for await (const chunk of source) {
