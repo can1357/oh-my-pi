@@ -21,6 +21,7 @@ import {
 	type UnitSnapshot,
 } from "../daemon/protocol";
 import { shellProcessCommand } from "../exec/shell-process";
+import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
 import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
@@ -112,6 +113,11 @@ async function writeServiceSeed(scope: UnitScope, name: string, seed: string): P
 
 export function hasLiveOwnedService(session: ToolSession): boolean {
 	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
+}
+
+/** Names already tracked by this session; reading them makes no daemon request. */
+export function liveOwnedServiceNames(session: ToolSession): string[] {
+	return [...serviceState(session).owned.keys()];
 }
 
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {
@@ -278,6 +284,13 @@ async function serviceRef(
 	name: string,
 ): Promise<{ kind: string; scope: UnitScope; key: string }> {
 	return { kind: SERVICE_KIND, scope: await sessionScope(session), key: name };
+}
+
+/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. */
+export async function listRegisteredServicePids(signal: AbortSignal): Promise<number[]> {
+	const client = await untilAborted(signal, daemonClient);
+	const { units } = await client.request({ op: "list", kind: SERVICE_KIND }, signal);
+	return units.flatMap(unit => unit.pids);
 }
 
 export async function listServices(session: ToolSession, signal?: AbortSignal): Promise<UnitSnapshot[]> {
@@ -517,10 +530,15 @@ export async function adoptService(
 	name: string,
 	pid: number,
 	signal?: AbortSignal,
-): Promise<UnitSnapshot> {
+): Promise<{ unit: UnitSnapshot; retiredJobId?: string }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(name)) throw new ToolError(SERVICE_NAME_RULE);
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
+	const retire =
+		session.asyncJobManager &&
+		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+			ownerId: session.getAgentId?.() ?? undefined,
+		});
 	const persist = cfgLaunchPersist.get(session.settings);
 	const { unit } = await request(
 		session,
@@ -537,9 +555,10 @@ export async function adoptService(
 		},
 		signal,
 	);
+	const retiredJobId = retire?.();
 	track(session, unit);
 	trackUnownedLease(session, unit);
-	return unit;
+	return { unit, retiredJobId };
 }
 
 export async function sendService(

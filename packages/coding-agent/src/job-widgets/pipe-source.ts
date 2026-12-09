@@ -42,7 +42,7 @@ export class PipeTextSource implements JobTextSource {
 		// Stage source can span lines (`for …; do …; done`): the label keeps each side on one. The path leads a
 		// file's label, so a long command never cuts it off.
 		this.label = truncate(
-			info.file
+			info.kind === "file"
 				? `file ${shortenPath(info.consumer)} ← ${collapseCommand(info.producer)}`
 				: `${collapseCommand(info.producer)} → ${collapseCommand(info.consumer)}`,
 			MAX_LABEL_CHARS,
@@ -73,6 +73,7 @@ export class PipeTextSources {
 	list(): PipeTextSource[] {
 		const out: PipeTextSource[] = [];
 		for (const info of this.streams.list()) {
+			if (info.kind === "output") continue;
 			let source = this.#sources.get(info.id);
 			if (!source) {
 				source = new PipeTextSource(this.streams, info);

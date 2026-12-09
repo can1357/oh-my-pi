@@ -7,7 +7,9 @@
  * are deterministic.
  */
 import { type JsonValue, judgeQuestions, type NoulQuestion, renderQuestion } from "@oh-my-pi/pi-ai";
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
 import questionFile from "../../prompts/judge/find.json" with { type: "json" };
 import spotlightProbe from "../../prompts/tools/find-spotlight-probe.md" with { type: "text" };
 import spotlightTask from "../../prompts/tools/find-spotlight-task.md" with { type: "text" };
@@ -96,6 +98,57 @@ export function nameBatch(project: string, query: string, entries: readonly File
 
 /** Question id of the single Spotlight question in {@link spotlightNames}. */
 export const SPOTLIGHT_FILES = "files";
+
+/** Per-question rendered context, including the state, chat template and probe. */
+const SPOTLIGHT_CONTEXT_TOKENS = 1_048_576;
+/** Room for the system/tool template and, on the wire, the model and protocol wrappers. */
+const FRAME_HEADROOM = 4096;
+
+/**
+ * Largest lexical prefix that fits one filename ranking. For normal trees a byte per token is
+ * already safe (even 6x JSON escaping stays under 32 MiB), so don't load the tokenizer.
+ * For larger listings count Whiskers' Qwen3 tokens, allowing one newline between paths.
+ */
+export function spotlightNameCount(
+	request: SpotlightRequest,
+	ranked: readonly { node: number }[],
+	entries: readonly FileEntry[],
+): number {
+	const frameBytes = Buffer.byteLength(JSON.stringify(request));
+	let safeBytes = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - frameBytes;
+	for (let i = 0; i < ranked.length; i++) {
+		safeBytes -= Buffer.byteLength(entries[ranked[i]!.node]!.rel) + 1;
+		if (safeBytes < 0) break;
+	}
+	if (safeBytes >= 0) return ranked.length;
+
+	const encoding = Encoding.Qwen3;
+	const stateTokens = countTokens(
+		[request.state.task!, request.state.intent!, request.source, request.questions[SPOTLIGHT_FILES]!],
+		encoding,
+	);
+	let tokens = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - stateTokens;
+	let bytes = MAX_SPOTLIGHT_BODY_BYTES - FRAME_HEADROOM - frameBytes;
+	// Batch the native counts, stopping at the first full budget without encoding the rest of the tree.
+	for (let start = 0; start < ranked.length; start += 256) {
+		const paths: string[] = [];
+		const end = Math.min(ranked.length, start + 256);
+		for (let i = start; i < end; i++) paths.push(entries[ranked[i]!.node]!.rel);
+		const pathTokens = countTokens(paths, encoding) + paths.length;
+		const pathBytes = Buffer.byteLength(JSON.stringify(paths)) - 1; // JSON strings and their separators
+		if (pathTokens > tokens || pathBytes > bytes) {
+			for (let i = 0; i < paths.length; i++) {
+				tokens -= countTokens(paths[i]!, encoding) + 1;
+				bytes -= Buffer.byteLength(JSON.stringify(paths[i]!)) + 1;
+				if (tokens < 0 || bytes < 0) return start + i;
+			}
+		} else {
+			tokens -= pathTokens;
+			bytes -= pathBytes;
+		}
+	}
+	return ranked.length;
+}
 
 /**
  * Spotlight's filename ranking: the candidate paths as a `git ls-files`

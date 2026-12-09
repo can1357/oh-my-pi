@@ -320,6 +320,7 @@ struct Relayed {
 }
 
 impl ExtProc for Relayed {
+	fn take_custody(&mut self) { self.child.take_custody(); }
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}

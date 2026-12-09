@@ -235,6 +235,21 @@ describe("computeProviderWindowStats", () => {
 			makeLimit("copilot:premium", used, { provider: "github-copilot", tier, durationMs: 30 * DAY }),
 		]);
 	const codex = (...limits: UsageLimit[]) => [makeReport("openai-codex", "codex@example.test", limits)];
+	/** A Google AI Ultra account: its share of each Gemini 4 model's untimed allowance, by model name. */
+	const ultra = (email: string, used: Record<string, number>) =>
+		makeReport(
+			"google-ai-ultra",
+			email,
+			Object.entries(used).map(([label, fraction]) => ({
+				...makeLimit(`gemini-4-${label.toLowerCase()}:tokens`, fraction, {
+					label,
+					provider: "google-ai-ultra",
+					modelId: `gemini-4-${label.toLowerCase()}`,
+					windowId: "allowance",
+				}),
+				window: { id: "allowance", label: "Allowance" },
+			})),
+		);
 
 	it.each<[string, UsageReport[], unknown[][], string[]?]>([
 		[
@@ -308,6 +323,16 @@ describe("computeProviderWindowStats", () => {
 				["7d", "spark", 1, 0.1, 0.9],
 			],
 			["5h (Chat) → 0.20/1", "5h (Spark) → 0.80/1"],
+		],
+		[
+			// A model spent on one account is half that model's pool, not a whole account's quota.
+			"meters each Google AI Ultra model's allowance apart",
+			[ultra("a@example.test", { Carbon: 1, Neon: 1 }), ultra("b@example.test", { Carbon: 0, Neon: 1 })],
+			[
+				["Allowance", "gemini-4-carbon", 2, 1, 1],
+				["Allowance", "gemini-4-neon", 2, 2, 0],
+			],
+			["Carbon → 1.00/2 accounts", "Neon → 2.00/2 accounts"],
 		],
 		[
 			"ignores limits without a resolvable fraction",

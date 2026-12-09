@@ -67,6 +67,7 @@ pub mod process;
 pub mod proctree;
 pub mod shell;
 pub mod taps;
+pub mod units;
 
 #[cfg(windows)]
 pub mod windows;
@@ -92,4 +93,4 @@ pub use shell::{
 	MinimizerResult, Shell, ShellExecuteOptions, ShellExecuteResult, ShellOptions, ShellRunOptions,
 	ShellRunResult, StreamSinks, execute_shell, execute_shell_streams,
 };
-pub use taps::{PipeStreamInfo, PipeStreamRead, PipeTaps};
+pub use taps::{PipeStreamInfo, PipeStreamLines, PipeStreamRead, PipeTaps, StreamKind};

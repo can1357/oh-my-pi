@@ -504,6 +504,8 @@ export interface RawSseEvent {
 	event: string | null;
 	data: string;
 	raw: string[];
+	/** Set on a comment frame (an SSE keep-alive such as `: keep-alive`): its text; `event` is null, `data` empty. */
+	comment?: string;
 }
 
 /** Lifecycle fields shared by every Codex compaction implementation. */
@@ -1597,6 +1599,11 @@ export interface AssistantMessage {
 	 */
 	errorFromAgentLoop?: boolean;
 	/**
+	 * True when the run threw this error and nothing marks it as a provider failure (no HTTP status,
+	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
+	 */
+	errorInternal?: boolean;
+	/**
 	 * True when the provider rejected the request because it requires a shorter
 	 * history, even if the request fits the local context window. Routes directly
 	 * to history compaction without retry, fallback-model switch, or context promotion.
@@ -1632,8 +1639,8 @@ export interface AssistantMessage {
 	providerRetries?: ProviderRetry[];
 	/**
 	 * Longest silence of the stream (ms): the widest gap between data frames after the
-	 * first, or from the last one to the end. Stamped by the session at message_end,
-	 * only when it reached the session's notice threshold.
+	 * first, or from the last one (the response headers, when no frame came) to the end.
+	 * Stamped by the session at message_end, only when it reached the session's notice threshold.
 	 */
 	longestSilenceMs?: number;
 }
@@ -1649,6 +1656,12 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when this tool result and its paired toolCall block were collapsed
+	 * out of LLM context together (ms since epoch). Persisted for transcript display,
+	 * omitted from provider requests and token counts.
+	 */
+	collapsedAt?: number;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**
