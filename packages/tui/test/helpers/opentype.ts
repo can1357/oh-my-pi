@@ -13,6 +13,10 @@ export interface FontSpec {
 	readonly useTypoMetrics: boolean;
 	/** Advance of "0" in design units; omitted: the font maps no "0". */
 	readonly zeroAdvance?: number;
+	/** Map "0" through a (3,10) format 12 cmap instead of a (3,1) format 4 one. */
+	readonly cmap12?: boolean;
+	/** One hmtx metric only: "0" (glyph 1) takes the last metric's advance, as monospace fonts often do. */
+	readonly shortHmtx?: boolean;
 }
 
 class Writer {
@@ -45,7 +49,13 @@ function utf16be(text: string): number[] {
 
 function tables(spec: FontSpec): [string, number[]][] {
 	const head = new Writer().pad(18).u16(spec.unitsPerEm).pad(54);
-	const hhea = new Writer().u32(0x00010000).i16(spec.hhea[0]).i16(spec.hhea[1]).i16(spec.hhea[2]).pad(34).u16(2);
+	const hhea = new Writer()
+		.u32(0x00010000)
+		.i16(spec.hhea[0])
+		.i16(spec.hhea[1])
+		.i16(spec.hhea[2])
+		.pad(34)
+		.u16(spec.shortHmtx ? 1 : 2);
 	const os2 = new Writer()
 		.pad(62)
 		.u16(spec.useTypoMetrics ? 0x80 : 0x40)
@@ -88,13 +98,31 @@ function tables(spec: FontSpec): [string, number[]][] {
 	for (const [code] of segments) sub.u16(code);
 	for (const [, delta] of segments) sub.i16(delta);
 	for (const _ of segments) sub.u16(0);
-	const cmap = new Writer().u16(0).u16(1).u16(3).u16(1).u32(12);
-	cmap.bytes.push(...sub.bytes);
-	const hmtx = new Writer()
-		.u16(500)
-		.i16(0)
-		.u16(spec.zeroAdvance ?? 500)
-		.i16(0);
+	const groups = spec.zeroAdvance === undefined ? [] : [[0x30, 0x30, 1]];
+	const sub12 = new Writer()
+		.u16(12)
+		.u16(0)
+		.u32(16 + groups.length * 12)
+		.u32(0)
+		.u32(groups.length);
+	for (const [start, end, glyph] of groups) sub12.u32(start!).u32(end!).u32(glyph!);
+	const cmap = new Writer()
+		.u16(0)
+		.u16(1)
+		.u16(3)
+		.u16(spec.cmap12 ? 10 : 1)
+		.u32(12);
+	cmap.bytes.push(...(spec.cmap12 ? sub12 : sub).bytes);
+	const hmtx = spec.shortHmtx
+		? new Writer()
+				.u16(spec.zeroAdvance ?? 500)
+				.i16(0)
+				.i16(0)
+		: new Writer()
+				.u16(500)
+				.i16(0)
+				.u16(spec.zeroAdvance ?? 500)
+				.i16(0);
 	return [
 		["OS/2", os2.bytes],
 		["cmap", cmap.bytes],

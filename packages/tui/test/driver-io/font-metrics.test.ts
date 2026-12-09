@@ -63,6 +63,13 @@ describe("findCellFontMetrics", () => {
 		expect(metrics?.zeroAdvance).toBe(0.5);
 	});
 
+	it("maps 0 through a format 12 cmap and clamps past the last hmtx metric", async () => {
+		const io = fontIo({
+			"/fonts/TestMono.ttf": buildFont({ ...base, cmap12: true, shortHmtx: true, zeroAdvance: 1100 }),
+		});
+		expect((await find(["Test Mono"], io))?.zeroAdvance).toBeCloseTo(0.55, 9);
+	});
+
 	it("finds a face inside a collection by family name, whatever the file is called", async () => {
 		const io = fontIo({
 			"/fonts/zz.ttc": buildCollection([

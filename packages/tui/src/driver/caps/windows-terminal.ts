@@ -21,6 +21,8 @@ import { consoleOwnerDpi, systemDpiViaInterop } from "./windows-dpi";
 /** WT's default font face and size in points (`DEFAULT_FONT_FACE` / `DEFAULT_FONT_SIZE`). */
 const DEFAULT_FONT_FACE = "Cascadia Mono";
 const DEFAULT_FONT_SIZE_PT = 12;
+/** The face WT falls back to when none of the configured ones is installed. */
+const FALLBACK_FONT_FACE = "Consolas";
 /** Estimated advance width of a monospace font in em, when its file is not found. */
 const ADVANCE_EM = 0.6;
 /** Estimated line height of a font in em, when its file is not found. */
@@ -176,6 +178,15 @@ function resolveLength(value: unknown, fontPx: number, advancePx: number, dpi: n
 	return Number.isFinite(px) && px > 0 ? px : undefined;
 }
 
+/**
+ * WT renders with Consolas when no configured face is installed
+ * (`AtlasEngine::_resolveFontMetrics`), except Cascadia Mono / Code, which WT
+ * ships with itself and so always finds even where Windows lacks them.
+ */
+function withFallbackFace(faces: readonly string[]): readonly string[] {
+	return faces.some(face => /^cascadia (?:mono|code)$/i.test(face)) ? faces : [...faces, FALLBACK_FONT_FACE];
+}
+
 /** The font settings WT renders a profile's cells with. */
 export interface FontConfig {
 	/** `font.face` split at commas: WT uses the first installed family. */
@@ -198,7 +209,10 @@ export function fontConfigFromSettings(
 	const defaults = Array.isArray(root.profiles) ? undefined : asObject(asObject(root.profiles)?.defaults);
 	const profile = findProfile(root, profileId);
 	const id = profileId ?? (typeof profile?.guid === "string" ? profile.guid : undefined);
-	const layers = [profile, defaults, ...(id === undefined ? [] : fragmentLayers(fragments, id))];
+	// WT skips fragments from sources the user disabled (`disabledProfileSources`).
+	const disabled = Array.isArray(root.disabledProfileSources) ? root.disabledProfileSources : [];
+	const enabled = fragments.filter(fragment => !disabled.includes(fragment.source));
+	const layers = [profile, defaults, ...(id === undefined ? [] : fragmentLayers(enabled, id))];
 	const face = fontProperty(layers, "face", "fontFace");
 	const faces = (typeof face === "string" ? face : "")
 		.split(",")
@@ -210,10 +224,7 @@ export function fontConfigFromSettings(
 			? Math.min(100, Math.max(1, size))
 			: DEFAULT_FONT_SIZE_PT;
 	return {
-		// WT falls back to its default face when none of the configured ones is installed.
-		faces: faces.some(f => f.toLowerCase() === DEFAULT_FONT_FACE.toLowerCase())
-			? faces
-			: [...faces, DEFAULT_FONT_FACE],
+		faces: withFallbackFace(faces.length > 0 ? faces : [DEFAULT_FONT_FACE]),
 		sizePt,
 		cellWidth: fontProperty(layers, "cellWidth"),
 		cellHeight: fontProperty(layers, "cellHeight"),
@@ -373,7 +384,9 @@ async function readFragments(
 		try {
 			return await io.readDir(dir);
 		} catch (error) {
-			if (!isEnoent(error))
+			// A missing folder, or a plain file where WT expects a source folder.
+			const code = (error as { code?: unknown } | null)?.code;
+			if (!isEnoent(error) && code !== "ENOTDIR")
 				logger.debug("pi-tui: listing Windows Terminal fragments failed", { dir, error: String(error) });
 			return [];
 		}

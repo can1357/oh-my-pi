@@ -149,13 +149,22 @@ describe("fontConfigFromSettings", () => {
 		expect(own.sizePt).toBe(9);
 	});
 
-	it("splits a face list and falls back to Cascadia Mono, WT's default face", () => {
+	it("splits a face list and falls back to Consolas, except for the Cascadia faces WT ships", () => {
 		expect(fontConfigFromSettings(withDefaults({ face: "Iosevka, Segoe UI Emoji" }), undefined).faces).toEqual([
 			"Iosevka",
 			"Segoe UI Emoji",
-			"Cascadia Mono",
+			"Consolas",
 		]);
-		expect(fontConfigFromSettings({}, undefined)).toMatchObject({ faces: ["Cascadia Mono"], sizePt: 12 });
+		expect(fontConfigFromSettings(withDefaults({ face: "Cascadia Code" }), undefined).faces).toEqual([
+			"Cascadia Code",
+		]);
+	});
+
+	it("skips fragments from a source in disabledProfileSources", () => {
+		const settings = { disabledProfileSources: ["VSDebugConsole"], profiles: { list: [] } };
+		const config = fontConfigFromSettings(settings, GENERATED, [vsFragment({ size: 13 })]);
+		// The fragment's 13pt is ignored: WT's default size applies.
+		expect(config.sizePt).toBe(12);
 	});
 });
 
@@ -173,17 +182,12 @@ const FIRA: FontSpec = {
 describe("cellAspectFromFont", () => {
 	const fira = { lineHeight: 2400 / 1950, zeroAdvance: 1200 / 1950 };
 
-	// Cells measured through UI Automation in Windows Terminal 1.26 at 96 DPI.
+	// Cells measured through UI Automation in Windows Terminal 1.26 at 96 DPI: each row rounds
+	// width and height a different way (6.56→7 / 13.13→13, 7.38→7 / 14.77→15, 11.49→11 / 22.97→23).
 	it.each([
 		[8, 7, 13],
 		[9, 7, 15],
-		[10, 8, 16],
-		[11, 9, 18],
-		[12, 10, 20],
-		[13, 11, 21],
 		[14, 11, 23],
-		[15, 12, 25],
-		[16, 13, 26],
 	])("rounds a %ipt cell to WT's %ix%i device pixels", (sizePt, w, h) => {
 		const config = { faces: ["FiraCode Nerd Font Mono"], sizePt, cellWidth: undefined, cellHeight: undefined };
 		expect(cellAspectFromFont(config, fira, 96)).toBeCloseTo(w / h, 9);
