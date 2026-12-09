@@ -483,9 +483,16 @@ for (const { name, skip, open } of BACKENDS) {
 			await refreshing;
 			const withArtifact = (indexed: IndexedSessionStorage) => ({
 				...indexedSizes(indexed),
+				[third]: indexed.existsSync(third) ? indexed.statSync(third).size : null,
 				[artifact]: indexed.existsSync(artifact) ? indexed.statSync(artifact).size : null,
 			});
-			const durable = { [source]: null, [destination]: null, [peer]: byteLength(peerBody), [artifact]: null };
+			const durable = {
+				[source]: null,
+				[destination]: null,
+				[third]: null,
+				[peer]: byteLength(peerBody),
+				[artifact]: null,
+			};
 			expect(withArtifact(storage)).toEqual(durable);
 			expect(withArtifact(await backend.open())).toEqual(durable);
 		}, 30_000);
