@@ -547,8 +547,9 @@ export function transcriptSessionMessages(
 	maxPerSession: number,
 ): Map<string, TranscriptMessageRecord[]> {
 	const result = new Map<string, TranscriptMessageRecord[]>();
+	if (sessionIds.length === 0 || maxPerSession <= 0) return result;
 	const db = openTranscriptIndex();
-	if (!db || sessionIds.length === 0 || maxPerSession <= 0) return result;
+	if (!db) return result;
 	const headCount = Math.ceil(maxPerSession / 2);
 	const tailCount = Math.floor(maxPerSession / 2);
 	try {
@@ -561,15 +562,15 @@ export function transcriptSessionMessages(
 		m.role,
 		m.at,
 		m.text,
-		row_number() OVER (PARTITION BY f.session_id ORDER BY m.at ASC, m.id ASC) AS asc_rank,
-		row_number() OVER (PARTITION BY f.session_id ORDER BY m.at DESC, m.id DESC) AS desc_rank
+		row_number() OVER (PARTITION BY f.session_id ORDER BY m.at ASC, m.id ASC) AS rn,
+		count(*) OVER (PARTITION BY f.session_id) AS total
 	FROM messages m
 	JOIN files f ON f.id = m.file
 	WHERE f.session_id IN (SELECT value FROM json_each(?1))
 )
 SELECT session_id, role, at, text
 FROM ranked
-WHERE asc_rank <= ?2 OR desc_rank <= ?3
+WHERE rn <= ?2 OR rn > total - ?3
 ORDER BY session_id ASC, at ASC, id ASC`,
 			)
 			.all(JSON.stringify(sessionIds), headCount, tailCount);

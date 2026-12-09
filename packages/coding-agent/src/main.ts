@@ -41,7 +41,7 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
-import type { SessionHistoryMatcher } from "./modes/view-model/overlays/session-selector";
+import type { SessionHistoryMatcher, SessionSemanticSearcher } from "./modes/view-model/overlays/session-selector";
 import type * as BuildService from "./cli/build-service";
 import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
@@ -228,19 +228,13 @@ async function loadSessionPicker(init?: {
 	cwd?: string;
 	hydrateModelCaches?: HydrateStartupModelCaches;
 }): Promise<SessionPicker> {
-	const [
-		{ selectSession },
-		{ HistoryStorage },
-		{ loadPinnedSessionIds, setSessionPinned },
-		{ FileSessionStorage },
-		{ createResumeSemanticSearcher },
-	] = await Promise.all([
-		import("./cli/session-picker"),
-		import("./session/history-storage"),
-		import("./session/session-pins"),
-		import("./session/session-storage"),
-		import("./session/resume-search"),
-	]);
+	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
+		await Promise.all([
+			import("./cli/session-picker"),
+			import("./session/history-storage"),
+			import("./session/session-pins"),
+			import("./session/session-storage"),
+		]);
 	return (sessions, options) => {
 		const storage = new FileSessionStorage();
 		// The picker runs before interactive mode loads the user's keymap, and its pin keys are remappable.
@@ -253,6 +247,24 @@ async function loadSessionPicker(init?: {
 			}
 			return cachedHistoryMatcher;
 		};
+		let cachedSemanticSearch: Promise<SessionSemanticSearcher> | undefined;
+		const semanticSearch: SessionSemanticSearcher | undefined =
+			!init?.foreign && init?.settings && init?.registry
+				? params => {
+						const settings = init.settings!;
+						const registry = init.registry!;
+						cachedSemanticSearch ??= import("./session/resume-search").then(({ createResumeSemanticSearcher }) =>
+							createResumeSemanticSearcher({
+								cwd: init.cwd,
+								settings,
+								registry,
+								beforeSearch: () => init.hydrateModelCaches?.() ?? Promise.resolve(),
+								getHistoryMatcher,
+							}),
+						);
+						return cachedSemanticSearch.then(search => search(params));
+					}
+				: undefined;
 		return selectSession(sessions, options, {
 			loadPinnedIds: loadPinnedSessionIds,
 			loadHistoryMatcher: getHistoryMatcher,
@@ -268,17 +280,7 @@ async function loadSessionPicker(init?: {
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
-						...(init?.settings && init?.registry
-							? {
-									semanticSearch: createResumeSemanticSearcher({
-										cwd: init.cwd,
-										settings: init.settings,
-										registry: init.registry,
-										beforeSearch: () => init.hydrateModelCaches?.() ?? Promise.resolve(),
-										getHistoryMatcher,
-									}),
-								}
-							: {}),
+						...(semanticSearch ? { semanticSearch } : {}),
 					}),
 			loadAllSessions: () => SessionManager.listAllForPicker(storage),
 		});

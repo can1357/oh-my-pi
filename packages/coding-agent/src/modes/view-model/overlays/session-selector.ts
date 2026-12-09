@@ -72,6 +72,14 @@ export type SessionSemanticSearcher = (params: {
 	readonly onProgress: (status: string) => void;
 }) => Promise<SessionSemanticSearchOutcome>;
 
+/** Launch options for pre-populating the session picker search field. */
+export interface SessionSelectorLaunchOptions {
+	/** Initial search query pre-filled when the picker opens. */
+	readonly initialQuery?: string;
+	/** Automatically run semantic search once the picker opens with `initialQuery`. */
+	readonly autoSemanticSearch?: boolean;
+}
+
 function sessionSearchText(session: SessionSelectorEntry): string {
 	const parts = [
 		session.id,

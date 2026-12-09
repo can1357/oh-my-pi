@@ -142,18 +142,12 @@ interface CandidateRecord {
 	readonly recap?: string;
 	readonly cardText: string;
 	readonly excerpts: string[];
-	readonly rawSignals: number;
-	readonly expandedHits: number;
 }
 
 interface ScoredCandidate {
 	readonly candidate: CandidateRecord;
 	readonly cardScore: number;
 	readonly reason?: string;
-}
-
-interface SessionPassage {
-	readonly text: string;
 }
 
 type SmolRunner = (promptText: string, signal: AbortSignal, maxTokens: number) => Promise<string>;
@@ -163,12 +157,27 @@ function sanitizeLine(text: string): string {
 	return flattenLine(sanitizeText(text)).trim();
 }
 
-function sortedRecord<T>(record: Record<string, T>): Record<string, T> {
-	const out: Record<string, T> = {};
-	for (const key of Object.keys(record).sort()) out[key] = record[key]!;
-	return out;
+function throwIfAborted(signal?: AbortSignal): void {
+	if (signal?.aborted) {
+		throw signal.reason ?? new DOMException("Aborted", "AbortError");
+	}
 }
 
+function sessionTitle(session: SessionSelectorEntry): string {
+	return sanitizeLine(session.title ?? "") || sanitizeLine(session.firstMessage) || session.id;
+}
+
+function fallbackExcerpt(candidate: CandidateRecord): string | undefined {
+	return candidate.excerpts[0] ?? (candidate.recap ? truncate(sanitizeLine(candidate.recap), 160) : undefined);
+}
+
+function rankAndSliceHits(
+	entries: Array<{ hit: ResumeSearchHit; modifiedMs: number }>,
+	limit: number,
+): ResumeSearchHit[] {
+	entries.sort((a, b) => b.hit.score - a.hit.score || b.modifiedMs - a.modifiedMs);
+	return entries.slice(0, limit).map(entry => entry.hit);
+}
 function noulScore(outcome: JudgeOutcome, key: string): number | undefined {
 	if (!outcome.ok) return undefined;
 	const value = outcome.result.answers[key]?.noul;
@@ -212,7 +221,10 @@ interface ParsedRerankItem {
 	reason?: string;
 }
 
-function parseRerankResponse(raw: string, validIds: ReadonlySet<string>): ParsedRerankItem[] | undefined {
+function parseRerankResponse(
+	raw: string,
+	validIds: Pick<ReadonlyMap<string, unknown>, "has">,
+): ParsedRerankItem[] | undefined {
 	let parsed: unknown;
 	try {
 		parsed = parseJsonWithRepair<unknown>(stripJsonFence(raw));
@@ -243,10 +255,7 @@ function parseRerankResponse(raw: string, validIds: ReadonlySet<string>): Parsed
 }
 
 async function resolveSmolRunner(options: ResumeSearchOptions): Promise<SmolRunner | undefined> {
-	if (options.completeSmol) {
-		const fn = options.completeSmol;
-		return (promptText, signal) => fn(promptText, signal);
-	}
+	if (options.completeSmol) return options.completeSmol;
 	const { settings, registry, sessionModel, sessionId, usageLedger, costGate } = options;
 	const offline = cfgOffline.get(settings);
 	const activeProvider = sessionModel?.provider;
@@ -317,9 +326,7 @@ async function dispatchJudgeJobs<
 	};
 	const workers = Array.from({ length: Math.min(JUDGE_PARALLEL, jobs.length) }, worker);
 	await Promise.all(workers);
-	if (callerSignal?.aborted) {
-		throw callerSignal.reason ?? new DOMException("Aborted", "AbortError");
-	}
+	throwIfAborted(callerSignal);
 	return combined.aborted;
 }
 
@@ -330,7 +337,7 @@ function buildSessionCard(
 	excerpts: readonly string[],
 ): string {
 	const lines: string[] = [];
-	const title = sanitizeLine(session.title ?? "") || sanitizeLine(session.firstMessage) || session.id;
+	const title = sessionTitle(session);
 	lines.push(`title: ${truncate(title, 120)}`);
 	const ageSeconds = Math.max(1, Math.floor((Date.now() - session.modified.getTime()) / 1000));
 	const meta: string[] = [`date: ${session.modified.toISOString().slice(0, 10)} (${formatAge(ageSeconds)})`];
@@ -389,10 +396,10 @@ function buildPassagesForSession(
 	messages: readonly SimpleMessage[],
 	recap: string | undefined,
 	wordQueries: readonly WordQuery[],
-): SessionPassage[] {
+): string[] {
 	if (messages.length === 0) {
 		if (!recap) return [];
-		return [{ text: truncate(`recap: ${sanitizeLine(recap)}`, PASSAGE_MAX_CHARS) }];
+		return [truncate(`recap: ${sanitizeLine(recap)}`, PASSAGE_MAX_CHARS)];
 	}
 	// Group consecutive user+assistant messages into turn windows.
 	const windows: { text: string; hitCount: number; index: number }[] = [];
@@ -419,48 +426,34 @@ function buildPassagesForSession(
 		windows.push({ text: windowText, hitCount, index: startIdx });
 	}
 
-	const selectedIndices: number[] = [];
-	const selectedSet = new Set<number>();
+	const selectedIndices = new Set<number>();
 	const addIndex = (idx: number) => {
-		if (idx < 0 || idx >= windows.length || selectedSet.has(idx)) return;
-		selectedSet.add(idx);
-		selectedIndices.push(idx);
+		if (idx < 0 || idx >= windows.length || selectedIndices.size >= PASSAGES_PER_SESSION) return;
+		selectedIndices.add(idx);
 	};
 
 	// Prioritize windows matching query / expanded keywords.
-	const rankedHits = [...windows]
-		.filter(w => w.hitCount > 0)
-		.sort((a, b) => b.hitCount - a.hitCount || b.index - a.index);
+	const rankedHits = windows.filter(w => w.hitCount > 0).sort((a, b) => b.hitCount - a.hitCount || b.index - a.index);
 	for (const hit of rankedHits) {
-		if (selectedIndices.length >= PASSAGES_PER_SESSION) break;
+		if (selectedIndices.size >= PASSAGES_PER_SESSION) break;
 		addIndex(hit.index);
 	}
 
 	// Fill remaining slots with opening, middle, and tail windows.
-	if (selectedIndices.length < PASSAGES_PER_SESSION) addIndex(0);
-	if (selectedIndices.length < PASSAGES_PER_SESSION && windows.length > 2) {
-		addIndex(Math.floor(windows.length / 2));
-	}
-	if (selectedIndices.length < PASSAGES_PER_SESSION && windows.length > 1) {
-		addIndex(windows.length - 1);
-	}
-	for (let i = windows.length - 1; i >= 0 && selectedIndices.length < PASSAGES_PER_SESSION; i--) {
-		addIndex(i);
+	for (const idx of [0, Math.floor(windows.length / 2), windows.length - 1]) {
+		addIndex(idx);
 	}
 
-	selectedIndices.sort((a, b) => a - b);
-	return selectedIndices.map((idx, pos) => {
-		let text = windows[idx]!.text;
-		if (pos === 0 && recap) {
-			const header = `recap: ${truncate(sanitizeLine(recap), 220)}\n`;
-			if (header.length + text.length <= PASSAGE_MAX_CHARS) {
-				text = `${header}${text}`;
-			} else {
-				text = truncate(`${header}${text}`, PASSAGE_MAX_CHARS);
+	return [...selectedIndices]
+		.sort((a, b) => a - b)
+		.map((idx, pos) => {
+			const text = windows[idx]!.text;
+			if (pos === 0 && recap) {
+				const header = `recap: ${truncate(sanitizeLine(recap), 220)}\n`;
+				return truncate(`${header}${text}`, PASSAGE_MAX_CHARS);
 			}
-		}
-		return { text };
-	});
+			return text;
+		});
 }
 
 function extractExcerptFromPassage(text: string, wordQueries: readonly WordQuery[]): string {
@@ -476,37 +469,21 @@ function extractExcerptFromPassage(text: string, wordQueries: readonly WordQuery
 	return truncate(sanitizeLine(bodyLines[0] ?? text), 160);
 }
 
-export async function searchResumeSessions(options: ResumeSearchOptions): Promise<ResumeSearchResult> {
-	const query = options.query.trim();
+interface RecallResult {
+	readonly candidates: CandidateRecord[];
+	readonly expandedKeywords: readonly string[];
+	readonly allWordQueries: readonly WordQuery[];
+}
+
+async function recallCandidates(
+	query: string,
+	today: string,
+	useNativeJudge: boolean,
+	smolRunner: SmolRunner | undefined,
+	options: ResumeSearchOptions,
+	combined: AbortSignal,
+): Promise<RecallResult> {
 	const sessions = options.sessions;
-	if (!query || sessions.length === 0) {
-		return { hits: [], backend: "unavailable", expandedKeywords: [], timedOut: false };
-	}
-
-	const limit = Math.max(1, options.limit ?? DEFAULT_LIMIT);
-	const threshold = options.threshold ?? DEFAULT_THRESHOLD;
-	const timeoutMs = Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-	const deadline = AbortSignal.timeout(timeoutMs);
-	const combined = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-
-	const useNativeJudge =
-		options.judge !== undefined || hasNativeJudge(options.settings, options.registry, options.sessionModel);
-	const smolRunner = await resolveSmolRunner(options);
-
-	if (!useNativeJudge && !smolRunner) {
-		return {
-			hits: [],
-			backend: "unavailable",
-			expandedKeywords: [],
-			timedOut: false,
-			notice: "Semantic session search requires a configured judge or smol model with credentials.",
-		};
-	}
-
-	const today = new Date().toISOString().slice(0, 10);
-	options.onProgress?.("Searching session transcripts…");
-
-	// Stage 0: parallel transcript catch-up + optional smol query expansion.
 	const syncPromise = (async () => {
 		if (isTranscriptIndexFresh(TRANSCRIPT_FRESH_MS)) return;
 		try {
@@ -530,11 +507,8 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	})();
 
 	const [, expandedKeywords] = await Promise.all([syncPromise, expandPromise]);
-	if (options.signal?.aborted) {
-		throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
-	}
+	throwIfAborted(options.signal);
 
-	// Local recall over sessions in scope.
 	const scopeIds = new Set(sessions.map(s => s.id));
 	const byId = new Map<string, SessionSelectorEntry[]>();
 	for (const s of sessions) {
@@ -546,24 +520,23 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 		list.push(s);
 	}
 
-	const rawSignalsByPath = new Map<string, number>();
-	const expandedCountByPath = new Map<string, number>();
-	const excerptsByPath = new Map<string, string[]>();
+	const signalsByPath = new Map<string, { raw: number; expanded: number; excerpts: string[] }>();
 	const addSignal = (session: SessionSelectorEntry, isRaw: boolean, excerpt?: string) => {
+		let entry = signalsByPath.get(session.path);
+		if (!entry) {
+			entry = { raw: 0, expanded: 0, excerpts: [] };
+			signalsByPath.set(session.path, entry);
+		}
 		if (isRaw) {
-			rawSignalsByPath.set(session.path, (rawSignalsByPath.get(session.path) ?? 0) + 1);
+			entry.raw++;
 		} else {
-			expandedCountByPath.set(session.path, (expandedCountByPath.get(session.path) ?? 0) + 1);
+			entry.expanded++;
 		}
 		if (excerpt) {
 			const clean = sanitizeLine(excerpt);
-			if (!clean) return;
-			let list = excerptsByPath.get(session.path);
-			if (!list) {
-				list = [];
-				excerptsByPath.set(session.path, list);
+			if (clean && entry.excerpts.length < 3 && !entry.excerpts.includes(clean)) {
+				entry.excerpts.push(clean);
 			}
-			if (list.length < 3 && !list.includes(clean)) list.push(clean);
 		}
 	};
 
@@ -638,17 +611,20 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 
 	// When no expanded keywords were generated and raw query is multi-word with sparse matches,
 	// probe individual meaningful tokens so descriptive queries still find FTS5 passages.
-	if (expandedWordQueries.length === 0 && rawSignalsByPath.size < 5) {
-		const singleTokens = query
-			.split(/\s+/)
-			.map(t => t.trim())
-			.filter(t => t.length >= 3);
-		if (singleTokens.length > 1) {
-			for (const token of singleTokens.slice(0, 6)) {
-				const wq = wordQuery(token);
-				if (wq) {
-					runWordRecall(wq, false);
-					allWordQueries.push(wq);
+	if (expandedWordQueries.length === 0) {
+		let rawCount = 0;
+		for (const entry of signalsByPath.values()) {
+			if (entry.raw > 0) rawCount++;
+		}
+		if (rawCount < 5) {
+			const singleTokens = query.split(/\s+/).filter(t => t.length >= 3);
+			if (singleTokens.length > 1) {
+				for (const token of singleTokens.slice(0, 6)) {
+					const wq = wordQuery(token);
+					if (wq) {
+						runWordRecall(wq, false);
+						allWordQueries.push(wq);
+					}
 				}
 			}
 		}
@@ -665,32 +641,19 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 		chosenSessions.push(session);
 	};
 
-	// Reserve newest sessions in scope.
 	for (const session of sessions.slice(0, recentReserve)) {
 		pushSession(session);
 	}
 
-	// Raw-query hits sorted by signal count desc, then recency desc.
-	const rawCandidates = sessions
-		.filter(s => (rawSignalsByPath.get(s.path) ?? 0) > 0 && !chosenPaths.has(s.path))
-		.sort(
-			(a, b) =>
-				(rawSignalsByPath.get(b.path) ?? 0) - (rawSignalsByPath.get(a.path) ?? 0) ||
-				b.modified.getTime() - a.modified.getTime(),
-		);
-	for (const s of rawCandidates) pushSession(s);
+	const pushRankedBy = (scoreOf: (path: string) => number) => {
+		const ranked = sessions
+			.filter(s => !chosenPaths.has(s.path) && scoreOf(s.path) > 0)
+			.sort((a, b) => scoreOf(b.path) - scoreOf(a.path) || b.modified.getTime() - a.modified.getTime());
+		for (const s of ranked) pushSession(s);
+	};
+	pushRankedBy(p => signalsByPath.get(p)?.raw ?? 0);
+	pushRankedBy(p => signalsByPath.get(p)?.expanded ?? 0);
 
-	// Expanded-keyword hits sorted by distinct keyword hit count desc, then recency desc.
-	const expandedCandidates = sessions
-		.filter(s => (expandedCountByPath.get(s.path) ?? 0) > 0 && !chosenPaths.has(s.path))
-		.sort(
-			(a, b) =>
-				(expandedCountByPath.get(b.path) ?? 0) - (expandedCountByPath.get(a.path) ?? 0) ||
-				b.modified.getTime() - a.modified.getTime(),
-		);
-	for (const s of expandedCandidates) pushSession(s);
-
-	// Fill any remaining slots with newest sessions.
 	for (const s of sessions) {
 		if (chosenSessions.length >= candidateCap) break;
 		pushSession(s);
@@ -699,28 +662,117 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	const candidates: CandidateRecord[] = chosenSessions.map((session, idx) => {
 		const cardId = `s${String(idx).padStart(3, "0")}`;
 		const recap = recapsById.get(session.id);
-		const excerpts = excerptsByPath.get(session.path) ?? [];
+		const excerpts = signalsByPath.get(session.path)?.excerpts ?? [];
 		return {
 			session,
 			cardId,
 			recap,
 			cardText: buildSessionCard(session, options.cwd, recap, excerpts),
 			excerpts,
-			rawSignals: rawSignalsByPath.get(session.path) ?? 0,
-			expandedHits: expandedCountByPath.get(session.path) ?? 0,
 		};
 	});
 
-	// Stage 1: Score session cards.
-	options.onProgress?.(`Scoring ${candidates.length} sessions…`);
+	return { candidates, expandedKeywords, allWordQueries };
+}
 
-	let activeBackend: "judge" | "smol" = useNativeJudge ? "judge" : "smol";
-	let activeJudge: Judge | undefined;
-	const stage1Scored: ScoredCandidate[] = [];
-	let firstStage1Error: string | undefined;
+type Stage1Result =
+	| {
+			readonly ok: true;
+			readonly backend: "judge";
+			readonly judge: Judge;
+			readonly scored: ScoredCandidate[];
+	  }
+	| {
+			readonly ok: true;
+			readonly backend: "smol";
+			readonly scored: ScoredCandidate[];
+	  }
+	| {
+			readonly ok: false;
+			readonly result: ResumeSearchResult;
+	  };
 
+async function scoreStage1Smol(
+	candidates: readonly CandidateRecord[],
+	query: string,
+	today: string,
+	smolRunner: SmolRunner,
+	expandedKeywords: readonly string[],
+	callerSignal: AbortSignal | undefined,
+	combined: AbortSignal,
+	deadline: AbortSignal,
+): Promise<Stage1Result> {
+	const candById = new Map(candidates.map(c => [c.cardId, c]));
+	const rendered = prompt.render(rerankPromptTemplate, {
+		mode: "cards",
+		query,
+		today,
+		maxResults: STAGE2_SURVIVORS_SMOL,
+		candidates: candidates.map(c => ({ id: c.cardId, text: c.cardText })),
+	});
+	try {
+		const reply = await smolRunner(rendered, combined, RERANK_MAX_TOKENS);
+		const parsed = parseRerankResponse(reply, candById);
+		if (!parsed) {
+			return {
+				ok: false,
+				result: {
+					hits: [],
+					backend: "unavailable",
+					expandedKeywords,
+					timedOut: false,
+					notice: "Semantic session search received an invalid response from the smol model.",
+				},
+			};
+		}
+		const scored: ScoredCandidate[] = [];
+		for (const item of parsed) {
+			const candidate = candById.get(item.id);
+			if (candidate) {
+				scored.push({ candidate, cardScore: item.score, reason: item.reason });
+			}
+		}
+		return { ok: true, backend: "smol", scored };
+	} catch (error) {
+		if (callerSignal?.aborted) throw error;
+		if (deadline.aborted) {
+			return {
+				ok: false,
+				result: {
+					hits: [],
+					backend: "smol",
+					expandedKeywords,
+					timedOut: true,
+					notice: "Semantic session search timed out while scoring session summaries.",
+				},
+			};
+		}
+		return {
+			ok: false,
+			result: {
+				hits: [],
+				backend: "unavailable",
+				expandedKeywords,
+				timedOut: false,
+				notice: `Semantic session search failed: ${error instanceof Error ? error.message : String(error)}`,
+			},
+		};
+	}
+}
+
+async function scoreStage1Cards(
+	candidates: readonly CandidateRecord[],
+	query: string,
+	today: string,
+	useNativeJudge: boolean,
+	smolRunner: SmolRunner | undefined,
+	expandedKeywords: readonly string[],
+	options: ResumeSearchOptions,
+	combined: AbortSignal,
+	deadline: AbortSignal,
+): Promise<Stage1Result> {
 	if (useNativeJudge) {
-		activeJudge =
+		const activeJudge =
 			options.judge ??
 			resolveJudge({
 				settings: options.settings,
@@ -750,15 +802,16 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 				request: {
 					state: {
 						query,
-						sessions: sortedRecord(sessionsRecord),
+						sessions: sessionsRecord,
 						today,
 					},
-					questions: sortedRecord(questionsRecord),
+					questions: questionsRecord,
 				},
 			});
 		}
 
 		let succeededBatches = 0;
+		let firstStage1Error: string | undefined;
 		const scoresByCardId = new Map<string, number>();
 		const timedOutStage1 = await dispatchJudgeJobs(
 			activeJudge,
@@ -778,19 +831,32 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 			},
 		);
 
-		if (succeededBatches === 0) {
-			if (timedOutStage1) {
-				return {
+		if (succeededBatches > 0) {
+			const scored: ScoredCandidate[] = [];
+			for (const cand of candidates) {
+				const score = scoresByCardId.get(cand.cardId);
+				if (score !== undefined) {
+					scored.push({ candidate: cand, cardScore: score });
+				}
+			}
+			return { ok: true, backend: "judge", judge: activeJudge, scored };
+		}
+		if (timedOutStage1) {
+			return {
+				ok: false,
+				result: {
 					hits: [],
 					backend: "judge",
 					expandedKeywords,
 					timedOut: true,
 					notice: "Semantic session search timed out while scoring session summaries.",
-				};
-			}
-			// Native judge failed on every batch — fall back to smol if available.
-			if (!smolRunner) {
-				return {
+				},
+			};
+		}
+		if (!smolRunner) {
+			return {
+				ok: false,
+				result: {
 					hits: [],
 					backend: "unavailable",
 					expandedKeywords,
@@ -798,119 +864,315 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 					notice: firstStage1Error
 						? `Semantic session search failed: ${firstStage1Error}`
 						: "Semantic session search failed.",
-				};
-			}
-			activeBackend = "smol";
-		} else {
-			for (const cand of candidates) {
-				const score = scoresByCardId.get(cand.cardId);
-				if (score !== undefined) {
-					stage1Scored.push({ candidate: cand, cardScore: score });
-				}
-			}
+				},
+			};
 		}
 	}
 
-	if (activeBackend === "smol") {
-		if (!smolRunner) {
-			return {
-				hits: [],
-				backend: "unavailable",
-				expandedKeywords,
-				timedOut: false,
-				notice: "Semantic session search requires a configured judge or smol model with credentials.",
-			};
+	return scoreStage1Smol(candidates, query, today, smolRunner!, expandedKeywords, options.signal, combined, deadline);
+}
+
+async function loadSurvivorPassages(
+	survivors: readonly ScoredCandidate[],
+	allWordQueries: readonly WordQuery[],
+): Promise<Map<string, string[]>> {
+	const survivorIds = [...new Set(survivors.map(s => s.candidate.session.id))];
+	const indexedMessages = transcriptSessionMessages(survivorIds, 40);
+	const passagesByCardId = new Map<string, string[]>();
+
+	await Promise.all(
+		survivors.map(async survivor => {
+			const sid = survivor.candidate.session.id;
+			const indexed = indexedMessages.get(sid);
+			const msgs: readonly SimpleMessage[] =
+				indexed && indexed.length > 0 ? indexed : await readFallbackJsonlMessages(survivor.candidate.session.path);
+			passagesByCardId.set(
+				survivor.candidate.cardId,
+				buildPassagesForSession(msgs, survivor.candidate.recap, allWordQueries),
+			);
+		}),
+	);
+	return passagesByCardId;
+}
+
+async function verifyStage2Judge(
+	activeJudge: Judge,
+	survivors: readonly ScoredCandidate[],
+	passagesByCardId: ReadonlyMap<string, string[]>,
+	allWordQueries: readonly WordQuery[],
+	query: string,
+	today: string,
+	limit: number,
+	threshold: number,
+	expandedKeywords: readonly string[],
+	callerSignal: AbortSignal | undefined,
+	combined: AbortSignal,
+): Promise<ResumeSearchResult | undefined> {
+	interface PassageEntry {
+		readonly survivor: ScoredCandidate;
+		readonly passage: string;
+		readonly key: string;
+	}
+
+	// Pack passages across survivors into byte-bounded batches.
+	const verifyBatches: PassageEntry[][] = [];
+	let currentBatch: PassageEntry[] = [];
+	let currentBytes = 0;
+
+	const flushBatch = () => {
+		if (currentBatch.length > 0) {
+			verifyBatches.push(currentBatch);
+			currentBatch = [];
+			currentBytes = 0;
 		}
-		const candById = new Map(candidates.map(c => [c.cardId, c]));
-		const rendered = prompt.render(rerankPromptTemplate, {
-			mode: "cards",
-			query,
-			today,
-			maxResults: STAGE2_SURVIVORS_SMOL,
-			candidates: candidates.map(c => ({ id: c.cardId, text: c.cardText })),
+	};
+
+	for (const survivor of survivors) {
+		const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
+		for (const passage of passages) {
+			const size = Buffer.byteLength(passage, "utf8");
+			if (
+				currentBatch.length >= VERIFY_BATCH_MAX ||
+				(currentBatch.length > 0 && currentBytes + size > VERIFY_STATE_BYTES)
+			) {
+				flushBatch();
+			}
+			const key = `p${String(currentBatch.length).padStart(2, "0")}`;
+			currentBatch.push({ survivor, passage, key });
+			currentBytes += size;
+		}
+	}
+	flushBatch();
+
+	if (verifyBatches.length === 0) return undefined;
+
+	const verifyJobs = verifyBatches.map(batch => {
+		const passagesRecord: Record<string, { session: string; title: string; text: string }> = {};
+		const questionsRecord: Record<string, NoulQuestion> = {};
+		for (const item of batch) {
+			const s = item.survivor.candidate.session;
+			passagesRecord[item.key] = {
+				session: item.survivor.candidate.cardId,
+				title: truncate(sessionTitle(s), 100),
+				text: item.passage,
+			};
+			questionsRecord[item.key] = renderQuestion(QUESTIONS.passage, { key: item.key, query });
+		}
+		return {
+			batch,
+			request: {
+				state: {
+					passages: passagesRecord,
+					query,
+					today,
+				},
+				questions: questionsRecord,
+			},
+		};
+	});
+
+	const bestByCardId = new Map<string, { score: number; excerpt: string }>();
+	const timedOutVerify = await dispatchJudgeJobs(activeJudge, verifyJobs, combined, callerSignal, (job, outcome) => {
+		if (!outcome.ok) return;
+		for (const item of job.batch) {
+			const pScore = noulScore(outcome, item.key);
+			if (pScore === undefined) continue;
+			const cardId = item.survivor.candidate.cardId;
+			const prev = bestByCardId.get(cardId);
+			if (!prev || pScore > prev.score) {
+				bestByCardId.set(cardId, {
+					score: pScore,
+					excerpt: extractExcerptFromPassage(item.passage, allWordQueries),
+				});
+			}
+		}
+	});
+
+	const entries: Array<{ hit: ResumeSearchHit; modifiedMs: number }> = [];
+	for (const survivor of survivors) {
+		const cardId = survivor.candidate.cardId;
+		const verified = bestByCardId.get(cardId);
+		const finalScore = verified
+			? CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * verified.score
+			: survivor.cardScore;
+		if (finalScore < threshold) continue;
+		entries.push({
+			hit: {
+				path: survivor.candidate.session.path,
+				id: survivor.candidate.session.id,
+				score: finalScore,
+				excerpt: verified?.excerpt ?? fallbackExcerpt(survivor.candidate),
+				reason: survivor.reason,
+				backend: "judge",
+			},
+			modifiedMs: survivor.candidate.session.modified.getTime(),
 		});
-		try {
-			const reply = await smolRunner(rendered, combined, RERANK_MAX_TOKENS);
-			const parsed = parseRerankResponse(reply, new Set(candById.keys()));
-			if (!parsed) {
-				return {
-					hits: [],
-					backend: "unavailable",
-					expandedKeywords,
-					timedOut: false,
-					notice: "Semantic session search received an invalid response from the smol model.",
-				};
-			}
-			for (const item of parsed) {
-				const candidate = candById.get(item.id);
-				if (candidate) {
-					stage1Scored.push({ candidate, cardScore: item.score, reason: item.reason });
-				}
-			}
-		} catch (error) {
-			if (options.signal?.aborted) throw error;
-			if (deadline.aborted) {
-				return {
-					hits: [],
-					backend: "smol",
-					expandedKeywords,
-					timedOut: true,
-					notice: "Semantic session search timed out while scoring session summaries.",
-				};
-			}
-			return {
-				hits: [],
-				backend: "unavailable",
-				expandedKeywords,
-				timedOut: false,
-				notice: `Semantic session search failed: ${error instanceof Error ? error.message : String(error)}`,
-			};
-		}
 	}
 
-	// Select Stage 2 survivors.
-	stage1Scored.sort(
+	return {
+		hits: rankAndSliceHits(entries, limit),
+		backend: "judge",
+		expandedKeywords,
+		timedOut: timedOutVerify,
+		notice: timedOutVerify
+			? "Search timed out during transcript verification; some results show summary scores."
+			: undefined,
+	};
+}
+
+async function verifyStage2Smol(
+	smolRunner: SmolRunner,
+	survivors: readonly ScoredCandidate[],
+	passagesByCardId: ReadonlyMap<string, string[]>,
+	allWordQueries: readonly WordQuery[],
+	query: string,
+	today: string,
+	limit: number,
+	threshold: number,
+	expandedKeywords: readonly string[],
+	callerSignal: AbortSignal | undefined,
+	combined: AbortSignal,
+	deadline: AbortSignal,
+	stage1Fallback: (timedOut: boolean, notice?: string) => ResumeSearchResult,
+): Promise<ResumeSearchResult> {
+	const survivorById = new Map(survivors.map(s => [s.candidate.cardId, s]));
+	const rerankCandidates = survivors.map(survivor => {
+		const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
+		const body = [
+			`title: ${truncate(sessionTitle(survivor.candidate.session), 100)}`,
+			...(survivor.candidate.recap ? [`recap: ${truncate(sanitizeLine(survivor.candidate.recap), 180)}`] : []),
+			...passages.map((p, i) => `passage ${i + 1}:\n${p}`),
+		].join("\n");
+		return { id: survivor.candidate.cardId, text: body };
+	});
+	const rendered = prompt.render(rerankPromptTemplate, {
+		mode: "passages",
+		query,
+		today,
+		maxResults: limit,
+		candidates: rerankCandidates,
+	});
+	try {
+		const reply = await smolRunner(rendered, combined, RERANK_MAX_TOKENS);
+		const parsed = parseRerankResponse(reply, survivorById);
+		if (!parsed) {
+			return stage1Fallback(false);
+		}
+		const stage2ById = new Map(parsed.map(item => [item.id, item]));
+		const entries: Array<{ hit: ResumeSearchHit; modifiedMs: number }> = [];
+		for (const survivor of survivors) {
+			const s2 = stage2ById.get(survivor.candidate.cardId);
+			const finalScore = s2 ? CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * s2.score : survivor.cardScore;
+			if (finalScore < threshold) continue;
+			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
+			const excerpt =
+				passages.length > 0
+					? extractExcerptFromPassage(passages[0]!, allWordQueries)
+					: fallbackExcerpt(survivor.candidate);
+			entries.push({
+				hit: {
+					path: survivor.candidate.session.path,
+					id: survivor.candidate.session.id,
+					score: finalScore,
+					excerpt,
+					reason: s2?.reason ?? survivor.reason,
+					backend: "smol",
+				},
+				modifiedMs: survivor.candidate.session.modified.getTime(),
+			});
+		}
+		return { hits: rankAndSliceHits(entries, limit), backend: "smol", expandedKeywords, timedOut: false };
+	} catch (error) {
+		if (callerSignal?.aborted) throw error;
+		return stage1Fallback(
+			deadline.aborted,
+			deadline.aborted ? "Search timed out during transcript verification; showing summary matches." : undefined,
+		);
+	}
+}
+
+export async function searchResumeSessions(options: ResumeSearchOptions): Promise<ResumeSearchResult> {
+	const query = options.query.trim();
+	if (!query || options.sessions.length === 0) {
+		return { hits: [], backend: "unavailable", expandedKeywords: [], timedOut: false };
+	}
+
+	const limit = Math.max(1, options.limit ?? DEFAULT_LIMIT);
+	const threshold = options.threshold ?? DEFAULT_THRESHOLD;
+	const timeoutMs = Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+	const deadline = AbortSignal.timeout(timeoutMs);
+	const combined = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+
+	const useNativeJudge =
+		options.judge !== undefined || hasNativeJudge(options.settings, options.registry, options.sessionModel);
+	const smolRunner = await resolveSmolRunner(options);
+	if (!useNativeJudge && !smolRunner) {
+		return {
+			hits: [],
+			backend: "unavailable",
+			expandedKeywords: [],
+			timedOut: false,
+			notice: "Semantic session search requires a configured judge or smol model with credentials.",
+		};
+	}
+
+	const today = new Date().toISOString().slice(0, 10);
+	options.onProgress?.("Searching session transcripts…");
+	const { candidates, expandedKeywords, allWordQueries } = await recallCandidates(
+		query,
+		today,
+		useNativeJudge,
+		smolRunner,
+		options,
+		combined,
+	);
+
+	options.onProgress?.(`Scoring ${candidates.length} sessions…`);
+	const stage1 = await scoreStage1Cards(
+		candidates,
+		query,
+		today,
+		useNativeJudge,
+		smolRunner,
+		expandedKeywords,
+		options,
+		combined,
+		deadline,
+	);
+	if (!stage1.ok) return stage1.result;
+
+	stage1.scored.sort(
 		(a, b) =>
 			b.cardScore - a.cardScore || b.candidate.session.modified.getTime() - a.candidate.session.modified.getTime(),
 	);
-	const survivorCap = activeBackend === "judge" ? STAGE2_SURVIVORS_JUDGE : STAGE2_SURVIVORS_SMOL;
-	const survivors = stage1Scored.filter(s => s.cardScore >= STAGE1_CUTOFF).slice(0, survivorCap);
-	if (survivors.length < STAGE1_FLOOR_MIN) {
-		const seen = new Set(survivors.map(s => s.candidate.cardId));
-		for (const item of stage1Scored) {
-			if (survivors.length >= STAGE1_FLOOR_MIN || survivors.length >= survivorCap) break;
-			if (seen.has(item.candidate.cardId)) continue;
-			if (item.cardScore >= STAGE1_FLOOR_CUTOFF) {
-				survivors.push(item);
-				seen.add(item.candidate.cardId);
-			}
-		}
-	}
+	const survivorCap = stage1.backend === "judge" ? STAGE2_SURVIVORS_JUDGE : STAGE2_SURVIVORS_SMOL;
+	const aboveCutoff = stage1.scored.filter(s => s.cardScore >= STAGE1_CUTOFF);
+	const survivors =
+		aboveCutoff.length >= STAGE1_FLOOR_MIN
+			? aboveCutoff.slice(0, survivorCap)
+			: stage1.scored
+					.filter(s => s.cardScore >= STAGE1_FLOOR_CUTOFF)
+					.slice(0, Math.min(STAGE1_FLOOR_MIN, survivorCap));
 
 	if (survivors.length === 0) {
-		return { hits: [], backend: activeBackend, expandedKeywords, timedOut: false };
+		return { hits: [], backend: stage1.backend, expandedKeywords, timedOut: false };
 	}
 
 	const mapStage1FallbackHits = (timedOut: boolean, notice?: string): ResumeSearchResult => {
-		const hits: ResumeSearchHit[] = survivors
+		const entries = survivors
 			.filter(s => s.cardScore >= threshold)
-			.sort(
-				(a, b) =>
-					b.cardScore - a.cardScore ||
-					b.candidate.session.modified.getTime() - a.candidate.session.modified.getTime(),
-			)
-			.slice(0, limit)
 			.map(s => ({
-				path: s.candidate.session.path,
-				id: s.candidate.session.id,
-				score: s.cardScore,
-				excerpt:
-					s.candidate.excerpts[0] ??
-					(s.candidate.recap ? truncate(sanitizeLine(s.candidate.recap), 160) : undefined),
-				reason: s.reason,
-				backend: activeBackend,
+				hit: {
+					path: s.candidate.session.path,
+					id: s.candidate.session.id,
+					score: s.cardScore,
+					excerpt: fallbackExcerpt(s.candidate),
+					reason: s.reason,
+					backend: stage1.backend,
+				},
+				modifiedMs: s.candidate.session.modified.getTime(),
 			}));
-		return { hits, backend: activeBackend, expandedKeywords, timedOut, notice };
+		return { hits: rankAndSliceHits(entries, limit), backend: stage1.backend, expandedKeywords, timedOut, notice };
 	};
 
 	if (deadline.aborted) {
@@ -920,31 +1182,9 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 		);
 	}
 
-	// Stage 2: Extract deeper transcript passages for survivors.
 	options.onProgress?.(`Verifying top ${survivors.length} sessions…`);
-
-	const survivorIds = [...new Set(survivors.map(s => s.candidate.session.id))];
-	const indexedMessages = transcriptSessionMessages(survivorIds, 40);
-	const passagesByCardId = new Map<string, SessionPassage[]>();
-
-	await Promise.all(
-		survivors.map(async survivor => {
-			const sid = survivor.candidate.session.id;
-			const indexed = indexedMessages.get(sid);
-			const msgs: SimpleMessage[] =
-				indexed && indexed.length > 0
-					? indexed.map(m => ({ role: m.role, text: m.text }))
-					: await readFallbackJsonlMessages(survivor.candidate.session.path);
-			passagesByCardId.set(
-				survivor.candidate.cardId,
-				buildPassagesForSession(msgs, survivor.candidate.recap, allWordQueries),
-			);
-		}),
-	);
-
-	if (options.signal?.aborted) {
-		throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
-	}
+	const passagesByCardId = await loadSurvivorPassages(survivors, allWordQueries);
+	throwIfAborted(options.signal);
 	if (deadline.aborted) {
 		return mapStage1FallbackHits(
 			true,
@@ -952,188 +1192,38 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 		);
 	}
 
-	if (activeBackend === "judge" && activeJudge) {
-		interface PassageEntry {
-			readonly survivor: ScoredCandidate;
-			readonly passage: SessionPassage;
-			readonly key: string;
-		}
-
-		// Pack passages across survivors into byte-bounded batches.
-		const verifyBatches: PassageEntry[][] = [];
-		let currentBatch: PassageEntry[] = [];
-		let currentBytes = 0;
-
-		const flushBatch = () => {
-			if (currentBatch.length > 0) {
-				verifyBatches.push(currentBatch);
-				currentBatch = [];
-				currentBytes = 0;
-			}
-		};
-
-		for (const survivor of survivors) {
-			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
-			for (const passage of passages) {
-				const size = Buffer.byteLength(passage.text, "utf8");
-				if (
-					currentBatch.length >= VERIFY_BATCH_MAX ||
-					(currentBatch.length > 0 && currentBytes + size > VERIFY_STATE_BYTES)
-				) {
-					flushBatch();
-				}
-				const key = `p${String(currentBatch.length).padStart(2, "0")}`;
-				currentBatch.push({ survivor, passage, key });
-				currentBytes += size;
-			}
-		}
-		flushBatch();
-
-		const bestByCardId = new Map<string, { score: number; excerpt: string }>();
-		if (verifyBatches.length > 0) {
-			const verifyJobs = verifyBatches.map(batch => {
-				const passagesRecord: Record<string, { session: string; title: string; text: string }> = {};
-				const questionsRecord: Record<string, NoulQuestion> = {};
-				for (const item of batch) {
-					const s = item.survivor.candidate.session;
-					passagesRecord[item.key] = {
-						session: item.survivor.candidate.cardId,
-						title: truncate(sanitizeLine(s.title ?? s.firstMessage) || s.id, 100),
-						text: item.passage.text,
-					};
-					questionsRecord[item.key] = renderQuestion(QUESTIONS.passage, { key: item.key, query });
-				}
-				return {
-					batch,
-					request: {
-						state: {
-							passages: sortedRecord(passagesRecord),
-							query,
-							today,
-						},
-						questions: sortedRecord(questionsRecord),
-					},
-				};
-			});
-
-			const timedOutVerify = await dispatchJudgeJobs(
-				activeJudge,
-				verifyJobs,
-				combined,
-				options.signal,
-				(job, outcome) => {
-					if (!outcome.ok) return;
-					for (const item of job.batch) {
-						const pScore = noulScore(outcome, item.key);
-						if (pScore === undefined) continue;
-						const cardId = item.survivor.candidate.cardId;
-						const prev = bestByCardId.get(cardId);
-						if (!prev || pScore > prev.score) {
-							bestByCardId.set(cardId, {
-								score: pScore,
-								excerpt: extractExcerptFromPassage(item.passage.text, allWordQueries),
-							});
-						}
-					}
-				},
-			);
-
-			const hits: ResumeSearchHit[] = [];
-			for (const survivor of survivors) {
-				const cardId = survivor.candidate.cardId;
-				const verified = bestByCardId.get(cardId);
-				const finalScore = verified
-					? CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * verified.score
-					: survivor.cardScore;
-				if (finalScore < threshold) continue;
-				const fallbackExcerpt =
-					survivor.candidate.excerpts[0] ??
-					(survivor.candidate.recap ? truncate(sanitizeLine(survivor.candidate.recap), 160) : undefined);
-				hits.push({
-					path: survivor.candidate.session.path,
-					id: survivor.candidate.session.id,
-					score: finalScore,
-					excerpt: verified?.excerpt ?? fallbackExcerpt,
-					reason: survivor.reason,
-					backend: "judge",
-				});
-			}
-			const byModified = new Map(
-				survivors.map(s => [s.candidate.session.path, s.candidate.session.modified.getTime()]),
-			);
-			hits.sort((a, b) => b.score - a.score || (byModified.get(b.path) ?? 0) - (byModified.get(a.path) ?? 0));
-			return {
-				hits: hits.slice(0, limit),
-				backend: "judge",
-				expandedKeywords,
-				timedOut: timedOutVerify,
-				notice: timedOutVerify
-					? "Search timed out during transcript verification; some results show summary scores."
-					: undefined,
-			};
-		}
-	}
-
-	// Stage 2 smol verification.
-	if (activeBackend === "smol" && smolRunner) {
-		const rerankCandidates = survivors.map(survivor => {
-			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
-			const title = sanitizeLine(survivor.candidate.session.title ?? survivor.candidate.session.firstMessage);
-			const body = [
-				`title: ${truncate(title || survivor.candidate.session.id, 100)}`,
-				...(survivor.candidate.recap ? [`recap: ${truncate(sanitizeLine(survivor.candidate.recap), 180)}`] : []),
-				...passages.map((p, i) => `passage ${i + 1}:\n${p.text}`),
-			].join("\n");
-			return { id: survivor.candidate.cardId, text: body };
-		});
-		const rendered = prompt.render(rerankPromptTemplate, {
-			mode: "passages",
+	if (stage1.backend === "judge") {
+		const verified = await verifyStage2Judge(
+			stage1.judge,
+			survivors,
+			passagesByCardId,
+			allWordQueries,
 			query,
 			today,
-			maxResults: limit,
-			candidates: rerankCandidates,
-		});
-		try {
-			const reply = await smolRunner(rendered, combined, RERANK_MAX_TOKENS);
-			const parsed = parseRerankResponse(reply, new Set(survivors.map(s => s.candidate.cardId)));
-			if (!parsed) {
-				return mapStage1FallbackHits(false);
-			}
-			const stage2ById = new Map(parsed.map(item => [item.id, item]));
-			const hits: ResumeSearchHit[] = [];
-			for (const survivor of survivors) {
-				const s2 = stage2ById.get(survivor.candidate.cardId);
-				const finalScore = s2 ? CARD_WEIGHT * survivor.cardScore + PASSAGE_WEIGHT * s2.score : survivor.cardScore;
-				if (finalScore < threshold) continue;
-				const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
-				const excerpt =
-					passages.length > 0
-						? extractExcerptFromPassage(passages[0]!.text, allWordQueries)
-						: survivor.candidate.excerpts[0];
-				hits.push({
-					path: survivor.candidate.session.path,
-					id: survivor.candidate.session.id,
-					score: finalScore,
-					excerpt,
-					reason: s2?.reason ?? survivor.reason,
-					backend: "smol",
-				});
-			}
-			const byModified = new Map(
-				survivors.map(s => [s.candidate.session.path, s.candidate.session.modified.getTime()]),
-			);
-			hits.sort((a, b) => b.score - a.score || (byModified.get(b.path) ?? 0) - (byModified.get(a.path) ?? 0));
-			return { hits: hits.slice(0, limit), backend: "smol", expandedKeywords, timedOut: false };
-		} catch (error) {
-			if (options.signal?.aborted) throw error;
-			return mapStage1FallbackHits(
-				deadline.aborted,
-				deadline.aborted ? "Search timed out during transcript verification; showing summary matches." : undefined,
-			);
-		}
+			limit,
+			threshold,
+			expandedKeywords,
+			options.signal,
+			combined,
+		);
+		return verified ?? mapStage1FallbackHits(false);
 	}
 
-	return mapStage1FallbackHits(false);
+	return verifyStage2Smol(
+		smolRunner!,
+		survivors,
+		passagesByCardId,
+		allWordQueries,
+		query,
+		today,
+		limit,
+		threshold,
+		expandedKeywords,
+		options.signal,
+		combined,
+		deadline,
+		mapStage1FallbackHits,
+	);
 }
 
 export interface ResumeSemanticSearcherOptions extends Omit<

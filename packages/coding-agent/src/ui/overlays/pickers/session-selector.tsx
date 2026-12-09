@@ -42,6 +42,7 @@ import {
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
+	type SessionSelectorLaunchOptions,
 	type SessionSemanticMatch,
 	type SessionSemanticSearcher,
 } from "../../../modes/view-model/overlays/session-selector";
@@ -64,7 +65,7 @@ import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import { actionKbd, confirmKbd, formatKeyHint, formatKeyHints, interruptKbd, kbdOf } from "../../keys/hints";
 import { pickerAction } from "./select-sheet";
 
-export interface SessionSelectorProps {
+export interface SessionSelectorProps extends SessionSelectorLaunchOptions {
 	readonly sessions: readonly SessionSelectorEntry[];
 	onSelect(session: SessionSelectorEntry): void;
 	onCancel(): void;
@@ -87,10 +88,6 @@ export interface SessionSelectorProps {
 	readonly historyMatcher?: SessionHistoryMatcher;
 	/** Optional semantic search runner invoked on keybinding or autoSemanticSearch. */
 	readonly semanticSearch?: SessionSemanticSearcher;
-	/** Initial search query pre-filled when the picker opens. */
-	readonly initialQuery?: string;
-	/** Automatically run semantic search once the picker opens with `initialQuery`. */
-	readonly autoSemanticSearch?: boolean;
 	readonly currentSessionPath?: string;
 	readonly pinnedIds?: ReadonlySet<string>;
 	/** The folder named in the search placeholder (default: the project directory's name). */
@@ -143,6 +140,10 @@ const SINGLE_ASCII = /^[\x00-\x7f]$/;
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
 	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
+}
+
+function formatMatchScore(hit: SessionSemanticMatch): string {
+	return `${Math.round(hit.score * 100)}%`;
 }
 
 /** Query edits that delete backward: a session-delete key that is one of these edits a typed query. */
@@ -243,16 +244,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const history = signal<
 		{ query: string; scope: "folder" | "all"; excerpts: ReadonlyMap<string, string> } | undefined
 	>(undefined);
-	const semantic = signal<
-		| {
-				query: string;
-				scope: "folder" | "all";
-				hits: readonly SessionSemanticMatch[];
-				byPath: ReadonlyMap<string, SessionSemanticMatch>;
-				backend: "judge" | "smol";
-		  }
-		| undefined
-	>(undefined);
+	const semantic = signal<ReadonlyMap<string, SessionSemanticMatch> | undefined>(undefined);
 	const semanticRunning = signal(false);
 	let semanticAbort: AbortController | undefined;
 	const abortSemantic = (): void => {
@@ -260,6 +252,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		semanticAbort = undefined;
 	};
 	onCleanup(abortSemantic);
+	const clearSemantic = (): void => {
+		abortSemantic();
+		semanticRunning.set(false);
+		semantic.set(undefined);
+	};
 	let settleTimer: Timer | undefined;
 	let fuzzyTimer: Timer | undefined;
 	let settleCancelledForSelection = false;
@@ -287,7 +284,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					target.set(sessions);
 					if (scope() !== listingScope) return;
 					fuzzy.set(undefined);
-					if (!settleCancelledForSelection) scheduleSettle(query());
+					if (!settleCancelledForSelection && !semantic() && !semanticRunning()) scheduleSettle(query());
 				});
 			},
 			() => {},
@@ -312,10 +309,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const query = structural(() => search().text.trim());
 	const folderIds = structural(() => new Set(folderSessions().map(session => session.id)));
 	const matches = structural(() => (query() ? new SessionSearch(all(), query()) : undefined));
-	const activeSemantic = structural(() => {
-		const sem = semantic();
-		return sem && sem.query === query() && sem.scope === scope() ? sem : undefined;
-	});
 	const fuzzy = signal<{ search: SessionSearch<SessionSelectorEntry>; rows: SessionSelectorEntry[] } | undefined>(
 		undefined,
 	);
@@ -338,6 +331,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				),
 	);
 	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
+	// Only build a full path index when a displayed fork row actually needs its parent's label.
+	const byPath = structural(() => {
+		let index: Map<string, SessionSelectorEntry> | undefined;
+		const list = all();
+		return (file: string): SessionSelectorEntry | undefined => {
+			index ??= new Map(list.map(session => [session.path, session]));
+			return index.get(file);
+		};
+	});
 	const familyHeadings = structural(() => {
 		const view = families();
 		const out = new Map<string, { count: number; newest: SessionSelectorEntry }>();
@@ -355,12 +357,12 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return out;
 	});
 	const visible = structural(() => {
-		const sem = activeSemantic();
+		const sem = semantic();
 		if (sem) {
-			const byEntryPath = new Map(all().map(session => [session.path, session]));
+			const lookup = byPath();
 			const ordered: SessionSelectorEntry[] = [];
-			for (const hit of sem.hits) {
-				const entry = byEntryPath.get(hit.path);
+			for (const hit of sem.values()) {
+				const entry = lookup(hit.path);
 				if (entry) ordered.push(entry);
 			}
 			return ordered;
@@ -511,8 +513,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				},
 			});
 			if (controller.signal.aborted || !alive || query() !== q || scope() !== runScope) return;
-			const backend = outcome.backend;
-			if (backend === "unavailable") {
+			if (outcome.backend === "unavailable") {
 				batch(() => {
 					semanticRunning.set(false);
 					showError(new Error(outcome.notice ?? "Semantic search is unavailable"));
@@ -522,13 +523,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const byPathMap = new Map(outcome.hits.map(hit => [hit.path, hit]));
 			batch(() => {
 				semanticRunning.set(false);
-				semantic.set({
-					query: q,
-					scope: runScope,
-					hits: outcome.hits,
-					byPath: byPathMap,
-					backend,
-				});
+				semantic.set(byPathMap);
 				message.set(outcome.notice ? { kind: "info", text: outcome.notice } : undefined);
 				resetWindow(0);
 				selectedPath.set(outcome.hits[0]?.path ?? null);
@@ -544,17 +539,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 	};
 
-	if (props.autoSemanticSearch && initialSearchText.trim() && props.semanticSearch) {
-		const initialTrimmed = initialSearchText.trim();
+	const initialTrimmed = initialSearchText.trim();
+	if (props.autoSemanticSearch && initialTrimmed && props.semanticSearch) {
 		void (async () => {
 			if (props.completeSessions) {
 				await Promise.race([props.completeSessions.catch(() => {}), Bun.sleep(1500)]);
 			}
-			if (alive && query() === initialTrimmed && !confirmDelete() && !rename()) {
+			if (alive && query() === initialTrimmed) {
 				await runSemanticSearch();
 			}
 		})();
-	} else if (initialSearchText.trim()) {
+	} else if (initialTrimmed) {
 		scheduleSettle(initialSearchText);
 	}
 
@@ -580,12 +575,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const setQuery = (line: LineState): void => {
 		const before = !!query();
 		const changed = line.text !== search().text;
-		if (changed) abortSemantic();
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
-			semanticRunning.set(false);
-			semantic.set(undefined);
+			clearSemantic();
 			message.set(undefined);
 			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
@@ -709,12 +702,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const switchScope = (next: "folder" | "all"): void => {
 		const prevSelected = selected()?.path;
 		cancelSettle();
-		abortSemantic();
 		settleCancelledForSelection = false;
 		batch(() => {
 			scope.set(next);
-			semanticRunning.set(false);
-			semantic.set(undefined);
+			clearSemantic();
 			if (message()?.kind !== "error") message.set(undefined);
 			fuzzy.set(undefined);
 			const activeQuery = query();
@@ -865,15 +856,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return true;
 	};
 
-	// Only build a full path index when a displayed fork row actually needs its parent's label.
-	const byPath = structural(() => {
-		let index: Map<string, SessionSelectorEntry> | undefined;
-		const list = all();
-		return (file: string): SessionSelectorEntry | undefined => {
-			index ??= new Map(list.map(session => [session.path, session]));
-			return index.get(file);
-		};
-	});
 	const parentLabel = (file: string): string => {
 		const parent = byPath()(file);
 		return parent ? sessionLabel(parent) : (file.split("/").pop() ?? file).replace(/\.jsonl$/, "");
@@ -890,20 +872,21 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (pos < text.length) spans.push({ t: text.slice(pos) });
 		return spans;
 	};
+	/** One line of transcript text, as excerpts reach a row. */
+	const line = (text: string): string => flattenLine(sanitizeText(text));
 	const passageFor = structural(() => {
-		const sem = activeSemantic();
+		const sem = semantic();
 		if (sem) {
 			const plan = matches();
 			const tokens = plan?.tokens ?? [];
 			return (row: SessionSelectorEntry, _label?: string): Passage | undefined => {
-				const hit = sem.byPath.get(row.path);
+				const hit = sem.get(row.path);
 				if (!hit) return undefined;
 				const parts: string[] = [];
-				if (hit.reason) parts.push(flattenLine(sanitizeText(hit.reason)));
-				if (hit.excerpt) {
-					const cleanExcerpt = flattenLine(sanitizeText(hit.excerpt));
-					if (cleanExcerpt && !parts.includes(cleanExcerpt)) parts.push(cleanExcerpt);
-				}
+				const cleanReason = hit.reason ? line(hit.reason) : "";
+				if (cleanReason) parts.push(cleanReason);
+				const cleanExcerpt = hit.excerpt ? line(hit.excerpt) : "";
+				if (cleanExcerpt && !parts.includes(cleanExcerpt)) parts.push(cleanExcerpt);
 				const combined = parts.join(" · ").trim();
 				if (!combined) return undefined;
 				const text = truncateToWidth(combined, TRUNCATE_LENGTHS.LINE);
@@ -985,8 +968,6 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			spans: [{ t: prompt }, { t: EXCHANGE_SEPARATOR, s: "dim" }, { t: reply, s: "dim" }],
 		};
 	};
-	/** One line of transcript text, as excerpts reach a row. */
-	const line = (text: string): string => flattenLine(sanitizeText(text));
 	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
 		conversationLeafText(row.leaf, row.siblings, row.copies);
 	/** The first row of each unfolded family in the list, which carries the family's heading. */
@@ -1016,7 +997,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const pinned = pins();
 		const lookupPassage = passageFor();
 		const view = families();
-		const sem = activeSemantic();
+		const sem = semantic();
 		return nativeRows().map(session => {
 			const tree = view?.treeRows.get(session.path);
 			const leaf = tree ? leafText(tree) : undefined;
@@ -1049,8 +1030,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					title: `Forked from “${parentLabel(session.parentSessionPath)}”`,
 				});
 			const shape = view?.shapes.get(session.path);
-			const semHit = sem?.byPath.get(session.path);
-			if (semHit) badges.push({ text: `${Math.round(semHit.score * 100)}%`, tone: "accent" });
+			const semHit = sem?.get(session.path);
+			if (semHit) badges.push({ text: formatMatchScore(semHit), tone: "accent" });
 			return {
 				id: session.path,
 				label,
@@ -1361,7 +1342,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const dialog = rename();
 		const pinned = pins();
 		const view = families();
-		const sem = activeSemantic();
+		const sem = semantic();
 		const baseTitle =
 			props.title ??
 			`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`;
@@ -1394,6 +1375,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const folder = withFolder ? sessionFolder(session) : "";
 				// The passage follows the folder, its hits moved along with it.
 				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
+				const semHit = sem?.get(session.path);
 				return {
 					id: session.path,
 					title,
@@ -1404,10 +1386,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					size: formatBytes(session.size),
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
-					matchScore: (() => {
-						const semHit = sem?.byPath.get(session.path);
-						return semHit ? `${Math.round(semHit.score * 100)}%` : undefined;
-					})(),
+					matchScore: semHit ? formatMatchScore(semHit) : undefined,
 					status: session.status,
 					model: session.model ?? "",
 					fork:

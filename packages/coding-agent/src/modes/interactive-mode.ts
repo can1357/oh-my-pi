@@ -23,6 +23,7 @@ import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
+import type { SessionSelectorLaunchOptions } from "./view-model/overlays/session-selector";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
@@ -7723,10 +7724,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showThinkingSelector();
 	}
 
-	showSessionSelector(
-		source?: ForeignSessionSource,
-		options?: { initialQuery?: string; autoSemanticSearch?: boolean },
-	): void {
+	showSessionSelector(source?: ForeignSessionSource, options?: SessionSelectorLaunchOptions): void {
 		void this.#selectorController.showSessionSelector(source, options);
 	}
 

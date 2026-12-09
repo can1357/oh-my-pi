@@ -171,6 +171,7 @@ const PARSE_DEPS: ParseDeps = {
 /** String flags rejecting a missing or flag-looking value, with their error. */
 const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
+	"--search": "--search requires a non-empty query.",
 	"--preset": "--preset requires a preset name.",
 };
 

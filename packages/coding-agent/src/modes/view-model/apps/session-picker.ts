@@ -1,7 +1,13 @@
-import { type SessionListing, type SessionSelectorEntry } from "../overlays/session-selector";
+import {
+	type SessionListing,
+	type SessionSelectorEntry,
+	type SessionSelectorLaunchOptions,
+} from "../overlays/session-selector";
 
 /** Presentation and capability controls for the standalone session picker. */
-export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
+export interface SessionPickerOptions<
+	T extends SessionSelectorEntry = SessionSelectorEntry,
+> extends SessionSelectorLaunchOptions {
 	/** Complete listing replacing the preliminary `sessions` once it settles. */
 	completeSessions?: Promise<T[]>;
 	allSessions?: SessionListing<T>;
@@ -14,6 +20,4 @@ export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSe
 	allowGlobalScope?: boolean;
 	historySearch?: boolean;
 	pinnedIds?: ReadonlySet<string>;
-	initialQuery?: string;
-	autoSemanticSearch?: boolean;
 }

@@ -217,6 +217,8 @@ describe("--search", () => {
 			search: "oauth bug",
 		});
 		expect(() => parseArgs(["--search", "   "])).toThrow(CliUsageError);
+		expect(parseArgs(["--search"]).invalidFlagValues).toContain("--search requires a non-empty query.");
+		expect(parseArgs(["--search", "--resume"]).invalidFlagValues).toContain("--search requires a non-empty query.");
 		expect(restartArgv(["--resume", "--search", "oauth bug", "--model", "gpt-5"])).toEqual(["--model", "gpt-5"]);
 	});
 

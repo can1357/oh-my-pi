@@ -53,6 +53,7 @@ import type {
 	ResumeSessionOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
+import type { SessionSelectorLaunchOptions } from "../view-model/overlays/session-selector";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
@@ -2103,10 +2104,7 @@ export class SelectorController {
 		}
 	}
 
-	async showSessionSelector(
-		source?: ForeignSessionSource,
-		options?: { initialQuery?: string; autoSemanticSearch?: boolean },
-	): Promise<void> {
+	async showSessionSelector(source?: ForeignSessionSource, options?: SessionSelectorLaunchOptions): Promise<void> {
 		let sessions: SessionInfo[];
 		let onSelectSession: (session: SessionInfo) => Promise<boolean>;
 		let selectorOptions: Omit<SessionSelectorProps, "sessions" | "onSelect" | "onCancel" | "onExit">;
