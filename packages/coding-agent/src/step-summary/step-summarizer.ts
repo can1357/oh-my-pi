@@ -14,7 +14,7 @@
  * requests may be in flight at once, and a step that finds them taken gets no model caption. Any
  * failure, timeout, or missing model yields no caption: the row stays as it was.
  */
-import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, SimpleStreamOptions, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -26,6 +26,8 @@ import stepSummaryUserPrompt from "../prompts/system/step-summary-user.md" with 
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { CostCapError, type CostGateApi } from "../session/cost-gate";
+import { isUserInvokedSkillPrompt, isUserTurnInitiator } from "../session/transcript/messages";
+import { textContent } from "../session/transcript/transcript-entry";
 import { splitPathAndSel } from "../tools/details/read";
 import { normalizeCaption, safeHead, STEP_CAPTION_MAX_WIDTH } from "../utils/caption";
 import { completeSideRequest, SideRequestError } from "../utils/side-request";
@@ -68,21 +70,56 @@ export interface StepSummaryInput {
 	request?: string;
 }
 
+/**
+ * The operator request the run of `step` serves, read from the session's own `messages` so no view's
+ * history matters: the latest operator prompt before the step. Agent-attributed `user` messages (advisor
+ * redirects) and prompts without text are skipped. `undefined` when the run has no operator text of its
+ * own: it started from a synthetic developer prompt (auto-continue, `/goal`, an approved plan) or a
+ * `/skill:` invocation (its text is the skill body, not the operator's words), or an earlier run's final
+ * reply lies between the step and that prompt, so a caption never describes an earlier task.
+ */
+export function stepRequestFromMessages(messages: readonly AgentMessage[], step: AssistantMessage): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		switch (message.role) {
+			case "user": {
+				if (message.attribution === "agent") break;
+				const text = textContent(message.content, "\n");
+				if (text.trim()) return text;
+				break;
+			}
+			case "custom": {
+				if (!isUserTurnInitiator(message)) break;
+				if (isUserInvokedSkillPrompt(message)) return undefined;
+				// A collab peer's prompt is its own request.
+				const text = textContent(message.content, "\n");
+				return text.trim() ? text : undefined;
+			}
+			case "developer":
+				if (message.synthetic) return undefined;
+				break;
+			case "assistant":
+				if (message.timestamp !== step.timestamp && message.stopReason !== "toolUse") return undefined;
+				break;
+		}
+	}
+	return undefined;
+}
+
 export interface StepSummarizerDeps {
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId: string;
 	/** The session model's provider: with `models.offline` on, captions go to that provider or nowhere. */
 	getSessionProvider?: () => string | undefined;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/** The session's secret obfuscator, read per request so toggles apply. */
 	obfuscator?: () => SecretObfuscator | undefined;
 	/** The session's cost gate: a capped session sends no captions, and each reply's cost is charged to it. */
 	costGate?: () => CostGateApi | undefined;
 	telemetry?: () => AgentTelemetryConfig | undefined;
 	/**
-	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies
-	 * `providers.maxInFlightRequests` and the session's stream hooks, since captions run beside its stream.
+	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies the
+	 * session's provider metadata, `providers.maxInFlightRequests` and stream hooks, since captions run beside its stream.
 	 * A caption on the session's provider then shares that provider's slots with the conversation: under a cap
 	 * the agent's next request can queue behind a caption, for as long as the caption's own timeout allows.
 	 */
@@ -423,7 +460,6 @@ export class StepSummarizer {
 						costGate: this.#deps.costGate,
 						// Offline mode keeps side requests on the session's provider, like the session's own stream.
 						getSessionProvider: this.#deps.getSessionProvider,
-						metadataResolver: this.#deps.metadataResolver,
 						// The session's side-request plumbing applies its in-flight cap and stream hooks.
 						prepareStreamOptions: this.#deps.prepareStreamOptions,
 						// An on-device model bills nothing and its failure may never have reached the worker,

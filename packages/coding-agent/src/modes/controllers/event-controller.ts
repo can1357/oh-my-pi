@@ -54,6 +54,7 @@ import {
 	STEP_SUMMARY_CUSTOM_TYPE,
 	type StepSummaryEntryData,
 	StepSummarizer,
+	stepRequestFromMessages,
 } from "../../step-summary/step-summarizer";
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
@@ -506,13 +507,6 @@ export class EventController {
 	readonly #stepSummarizerHooked = new WeakSet<AgentSession>();
 	/** Captioners of standalone usage rows awaiting their step's caption, by assistant-message timestamp; drained at `turn_end`. */
 	#uncaptionedUsageRows = new Map<number, (summary: string) => void>();
-	/**
-	 * The operator request the current run serves and the session it was sent in: step captions are written
-	 * against it. Agent-attributed `user` messages never set it; it is dropped when the run settles and when
-	 * a prompt without operator text (synthetic developer, `/skill:`) starts fresh work, so a caption never
-	 * describes an earlier task.
-	 */
-	#stepRequest: { owner: AgentViewSession; text: string } | undefined = undefined;
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
 	constructor(private ctx: InteractiveModeContext) {
@@ -673,7 +667,6 @@ export class EventController {
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
 		this.#disposeStepSummarizers();
-		this.#stepRequest = undefined;
 		this.#uncaptionedUsageRows.clear();
 	}
 
@@ -1690,7 +1683,6 @@ export class EventController {
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
 		// Captions in flight stay with their own sessions and persist there; only the rows they would draw on are gone.
-		this.#stepRequest = undefined;
 		this.#uncaptionedUsageRows.clear();
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedErrorMessage = undefined;
@@ -1913,9 +1905,6 @@ export class EventController {
 			if (event.message.role === "custom" && isUserTurnInitiator(event.message)) {
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
-				// A collab peer's prompt is its own request; a `/skill:` prompt's text is the skill body, not the operator's words.
-				const request = isUserInvokedSkillPrompt(event.message) ? "" : textContent(event.message.content, "\n");
-				this.#stepRequest = request.trim() ? { owner: this.ctx.viewSession, text: request } : undefined;
 			}
 			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
 			if (
@@ -2008,8 +1997,6 @@ export class EventController {
 				if (event.message.userInitiated) this.#turnStartedAt = event.message.timestamp;
 				else this.#turnStartedAt = undefined;
 				this.#turnUsage.reset();
-				// Neither carries operator text: captions go without a request rather than an earlier one.
-				this.#stepRequest = undefined;
 			}
 		} else if (event.message.role === "fileMention") {
 			this.#resetReadGroup();
@@ -2273,7 +2260,6 @@ export class EventController {
 					registry: owner.modelRegistry,
 					sessionId: owner.sessionId,
 					getSessionProvider: () => owner.model?.provider,
-					metadataResolver: provider => owner.agent.metadataForProvider(provider),
 					obfuscator: () => owner.obfuscator,
 					costGate: () => owner.costGate,
 					telemetry: () => owner.agent.telemetry,
@@ -2292,7 +2278,8 @@ export class EventController {
 		const { summarizer } = entry;
 		const sessionManager = owner.sessionManager;
 		const sessionFile = sessionManager.getSessionFile();
-		const request = this.#stepRequest?.owner === owner ? this.#stepRequest.text : undefined;
+		// Read from the owner's own messages: the focus moves that rebuilt this view's transcript never touch them.
+		const request = stepRequestFromMessages(owner.messages, message);
 		void (async () => {
 			await owner.settleInFlightMessagePersistence();
 			if (sessionManager.getSessionFile() !== sessionFile) return;
@@ -2569,11 +2556,6 @@ export class EventController {
 			}
 		}
 		if (event.message.role === "user") {
-			const request = textContent(event.message.content, "\n");
-			// An agent-attributed `user` message (advisor redirect) is not the operator's request.
-			if (event.message.attribution !== "agent" && request.trim() && this.ctx.viewSession) {
-				this.#stepRequest = { owner: this.ctx.viewSession, text: request };
-			}
 			// Live steering stays listed until the agent appends it, which follows
 			// message_start: drop its Steering chip now.
 			this.ctx.updatePendingMessagesDisplay();
@@ -3311,8 +3293,6 @@ export class EventController {
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
-		// The settled run's request is done: the next run captions against its own prompt, or none.
-		this.#stepRequest = undefined;
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");

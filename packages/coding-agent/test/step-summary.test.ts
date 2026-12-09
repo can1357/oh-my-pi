@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,14 +10,17 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import {
 	buildStepDigest,
 	localStepSummary,
 	normalizeStepSummary,
 	STEP_SUMMARY_CUSTOM_TYPE,
+	stepRequestFromMessages,
 	stepSummariesFromEntries,
 	StepSummarizer,
 } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
 	return {
@@ -347,6 +351,58 @@ describe("stepSummariesFromEntries", () => {
 			{ type: "message", data: { messageTimestamp: 14, summary: "not custom" } },
 		]);
 		expect([...summaries]).toEqual([[10, "Ran the tests"]]);
+	});
+});
+
+describe("stepRequestFromMessages", () => {
+	const step = { ...assistant([]), timestamp: 100 };
+	const user = (content: string, attribution?: "agent"): AgentMessage => ({
+		role: "user",
+		content,
+		timestamp: 1,
+		...(attribution ? { attribution } : {}),
+	});
+	const finalReply = { ...assistant([{ type: "text", text: "Done" }]), stopReason: "stop" as const, timestamp: 50 };
+
+	it("is the latest operator prompt, ignoring agent-attributed and blank ones", () => {
+		const messages = [
+			user("Fix the flaky parser test"),
+			user("Advisor: look at the lexer instead", "agent"),
+			user("   "),
+			{ ...assistant([]), timestamp: 60 },
+			result("a", "ok"),
+			step,
+		];
+		expect(stepRequestFromMessages(messages, step)).toBe("Fix the flaky parser test");
+		expect(stepRequestFromMessages([user("First"), finalReply, user("Second"), step], step)).toBe("Second");
+	});
+
+	it("is undefined once a synthetic prompt or an earlier run's reply sits between the prompt and the step", () => {
+		const synthetic = {
+			role: "developer",
+			content: "Execute the approved plan",
+			synthetic: true,
+			timestamp: 2,
+		} as AgentMessage;
+		expect(stepRequestFromMessages([user("Plan it"), synthetic, step], step)).toBeUndefined();
+		// An earlier run's reply ends the scan: its prompt is not this run's request.
+		expect(stepRequestFromMessages([user("Fix the parser"), finalReply, step], step)).toBeUndefined();
+		expect(stepRequestFromMessages([step], step)).toBeUndefined();
+	});
+
+	it("takes a collab peer's prompt as the request but not a /skill prompt's body", () => {
+		const prompt = (customType: string, content: string): AgentMessage => ({
+			role: "custom",
+			customType,
+			content,
+			display: true,
+			attribution: "user",
+			timestamp: 3,
+		});
+		const peer = prompt(COLLAB_PROMPT_MESSAGE_TYPE, "Peer asks for a retry");
+		const skill = prompt(SKILL_PROMPT_MESSAGE_TYPE, "Skill body text");
+		expect(stepRequestFromMessages([user("Earlier"), peer, step], step)).toBe("Peer asks for a retry");
+		expect(stepRequestFromMessages([user("Earlier"), skill, step], step)).toBeUndefined();
 	});
 });
 
