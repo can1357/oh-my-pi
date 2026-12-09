@@ -393,4 +393,53 @@ describe("searchResumeSessions", () => {
 		expect(result.backend).toBe("judge");
 		expect(result.hits[0]?.id).toBe("s-0");
 	});
+
+	it("excludes Stage 1 survivors omitted from Stage 2 smol response", async () => {
+		const rejectedPath = path.join(root, "s-rejected.jsonl");
+		writeSessionFile(rejectedPath, "s-rejected", "/repo", [
+			{ role: "user", text: "OAuth gateway config" },
+			{ role: "assistant", text: "Updated OAuth gateway routes." },
+		]);
+		const verifiedPath = path.join(root, "s-verified.jsonl");
+		writeSessionFile(verifiedPath, "s-verified", "/repo", [
+			{ role: "user", text: "OAuth PKCE callback race" },
+			{ role: "assistant", text: "Fixed PKCE token refresh race." },
+		]);
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("s-rejected", rejectedPath, {
+				title: "OAuth gateway",
+				firstMessage: "OAuth gateway config",
+				modified: new Date("2026-11-02T02:00:00.000Z"),
+			}),
+			makeEntry("s-verified", verifiedPath, {
+				title: "OAuth PKCE callback",
+				firstMessage: "OAuth PKCE callback race",
+				modified: new Date("2026-11-02T01:00:00.000Z"),
+			}),
+		];
+
+		const result = await searchResumeSessions({
+			query: "oauth pkce",
+			sessions,
+			cwd: "/repo",
+			settings,
+			registry,
+			completeSmol: async promptText => {
+				if (!promptText.includes("s000")) {
+					return JSON.stringify(["oauth", "pkce"]);
+				}
+				if (!promptText.includes("passage 1:")) {
+					return JSON.stringify([
+						{ id: "s000", score: 0.95, reason: "Card match" },
+						{ id: "s001", score: 0.5, reason: "Card match" },
+					]);
+				}
+				return JSON.stringify([{ id: "s001", score: 0.8, reason: "Passage match" }]);
+			},
+		});
+
+		expect(result.backend).toBe("smol");
+		expect(result.hits.map(hit => hit.id)).toEqual(["s-verified"]);
+	});
 });

@@ -103,7 +103,7 @@
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
 ### Added
 
-- Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365)).
+- Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 

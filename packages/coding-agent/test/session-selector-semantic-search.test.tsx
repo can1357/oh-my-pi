@@ -199,4 +199,33 @@ describe("SessionSelector semantic search", () => {
 		expect(pickerOrder(layer)).toEqual(["s2"]);
 		expect(layer.text(120)).toContain("88%");
 	});
+
+	it("short-circuits Alt+S and autoSemanticSearch when sessions is empty without calling semanticSearch", async () => {
+		let calls = 0;
+		const layer = mountLayer(() =>
+			SessionSelector({
+				sessions: [],
+				onSelect: () => {},
+				onCancel: () => {},
+				initialQuery: "oauth",
+				autoSemanticSearch: true,
+				semanticSearch: async () => {
+					calls++;
+					return { backend: "unavailable", hits: [], notice: "Semantic search is unavailable" };
+				},
+			}),
+		);
+		open.push(layer);
+
+		await Bun.sleep(15);
+		expect(calls).toBe(0);
+		expect(layer.text(120)).not.toContain("unavailable");
+		expect(layer.text(120)).not.toContain("Error:");
+
+		layer.press("alt+s");
+		await Bun.sleep(10);
+		expect(calls).toBe(0);
+		expect(layer.text(120)).not.toContain("unavailable");
+		expect(layer.text(120)).not.toContain("Error:");
+	});
 });

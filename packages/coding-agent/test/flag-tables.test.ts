@@ -231,6 +231,7 @@ describe("--search", () => {
 			["--restore"],
 			["--from-claude"],
 			["--from-codex"],
+			["--session-id", "abc"],
 			["--no-session"],
 			["--goal", "ship"],
 		]) {
