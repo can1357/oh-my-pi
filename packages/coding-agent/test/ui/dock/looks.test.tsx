@@ -219,7 +219,7 @@ describe("job lines", () => {
 		expect([ids(observed.shown), observed.more]).toEqual([["watch", "lint"], 1]);
 	});
 
-	test("under a working row each job hangs on a hook, its clock at the right; a click opens its sheet", () => {
+	test("under a working row the jobs hang as a tree, clocks at the right; a click opens a job's sheet", () => {
 		const built = model("working", [
 			job("bg_1", { startTime: NOW - 47_300, intent: "Final pi gates", progressText: "No type errors" }),
 			job("bg_2", { queued: true }),
@@ -227,9 +227,9 @@ describe("job lines", () => {
 		]);
 		const { rows, block } = paint(() => <JobLines model={built} />);
 		expect(rows).toHaveLength(3);
-		expect(rows[0]).toMatch(/^ {2}└ ⟳ Final pi gates ▸ No type errors {2,}47\.3s$/);
-		expect(rows[1]).toMatch(/^ {2}└ ⏳ bg_2 ▸ queued {2,}1\.0s$/);
-		expect(rows[2]).toBe("    +1 more");
+		expect(rows[0]).toMatch(/^ {2}├─ ⟳ Final pi gates ▸ No type errors {2,}47\.3s$/);
+		expect(rows[1]).toMatch(/^ {2}├─ ⏳ bg_2 ▸ queued {2,}1\.0s$/);
+		expect(rows[2]).toBe("  └─ +1 more");
 		// Both clocks end in the same cell.
 		expect(visibleWidth(rows[0]!)).toBe(visibleWidth(rows[1]!));
 		expect(block.hits?.map(hit => [hit.row, hit.act])).toEqual([
@@ -252,7 +252,7 @@ describe("job lines", () => {
 		expect(opened).toEqual(["bg_1", "bg_2", undefined]);
 	});
 
-	test("without a working row above the hook goes; with nothing above a blank row leads", () => {
+	test("without a working row above the tree goes; with nothing above a blank row leads", () => {
 		const sources = [job("bg_1", { progressText: "ok" })];
 		expect(paint(() => <JobLines model={model("other", sources)} />).rows).toEqual([
 			expect.stringMatching(/^ {2}⟳ bg_1 ▸ ok {2,}1\.0s$/),
@@ -268,7 +268,7 @@ describe("job lines", () => {
 			job("bg_1", { startTime: NOW - 47_300, intent: "Final pi gates", progressText: "No type errors" }),
 		]);
 		const [row] = paint(() => <JobLines model={built} />, 24).rows;
-		expect(row).toMatch(/^ {2}└ ⟳ Final pi …\s+47\.3s$/);
+		expect(row).toMatch(/^ {2}└─ ⟳ Final pi…\s+47\.3s$/);
 		expect(visibleWidth(row!)).toBeLessThanOrEqual(24);
 	});
 

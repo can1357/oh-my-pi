@@ -2188,6 +2188,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#trayShown();
 			untrack(() => this.#syncTrayHost());
 		});
+		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
+		this.#effect(() => {
+			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
+		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
 			const homed = this.shell.native() && this.shell.host?.checkoutShown() === true;

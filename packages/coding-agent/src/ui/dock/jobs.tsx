@@ -7,12 +7,13 @@
  * it has run. At most {@link JOB_LINES_SHOWN} lines show, then a `+N more`
  * count ({@link jobLinesLayout}).
  *
- * - Natively (role `omp.hud.jobs`): an `omp.hud.job` row per job — a hook
- *   while a working row stands above, the state glyph (pulsing while it
- *   runs), the name, the dim tail, an elapsed clock — then the
- *   `omp.hud.job.more` count.
+ * - Natively (role `omp.hud.jobs`): an `omp.hud.job` row per job — an empty
+ *   `omp.hud.job.hook` while a working row stands above (the host draws the
+ *   tree's branch in it), an empty state dot (`omp.hud.job.dot`, or
+ *   `omp.hud.job.dot.queued`; the host draws it), the name, the dim tail, an
+ *   elapsed clock — then the `omp.hud.job.more` count, the tree's last row.
  * - In a text terminal (`src/ui/styles/dock/jobs.ts`): the same rows one cell
- *   in, the clock docked right.
+ *   in as a tree (`├─`, `└─`), the clock docked right.
  *
  * A click on a line sends `jobs.open=<id>`, on the count `jobs.open`: the jobs
  * sheet, on that job.
@@ -26,7 +27,7 @@ import { previewLine, shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils
 import { replaceTabs } from "../../utils/text-width";
 import "../styles/dock";
 import { jobWidgetGlance } from "../tools/jobs/widget";
-import { TRAY_GLYPHS, trayKey } from "./tray";
+import { trayKey } from "./tray";
 
 /** Lines shown before the rest are counted. */
 export const JOB_LINES_SHOWN = 2;
@@ -63,8 +64,13 @@ export class JobLinesModel {
 	readonly lines = signal<readonly JobLine[]>([]);
 	/** The main session is the one in view: its jobs hang under its own working row, not another agent's. */
 	readonly inView = signal(true);
-	/** The lines to draw: none while another agent's chat is in view (reactive). */
-	readonly visible: Accessor<readonly JobLine[]> = () => (this.inView() ? this.lines() : NO_LINES);
+	/**
+	 * The host can draw the lines: a text terminal always, a native host while it lists the `jobs`
+	 * feature (one that predates them, or has such a window attached, would draw unstyled rows).
+	 */
+	readonly hosted = signal(true);
+	/** The lines to draw: none while another agent's chat is in view or the host cannot draw them (reactive). */
+	readonly visible: Accessor<readonly JobLine[]> = () => (this.inView() && this.hosted() ? this.lines() : NO_LINES);
 	/** What the status slot draws right above the lines now (reactive). */
 	readonly above: Accessor<JobLinesAbove>;
 	/** A click on a line (its job's id) or on the count (none). */
@@ -178,23 +184,14 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 						aria={[line.name, line.tail].filter(Boolean).join(", ")}
 						actions={{ click: `jobs.open=${line.id}` }}
 					>
-						{hangs && <text key="hook" role="omp.hud.job.hook" spans={[{ t: "└", s: "dim" }]} wrap="none" />}
-						{/* It pulses while the job runs and holds still while it is queued. */}
-						<text
-							key="dot"
-							role="omp.hud.job.dot"
-							spans={[
-								line.queued
-									? { t: TRAY_GLYPHS.queued, s: "muted" }
-									: { t: TRAY_GLYPHS.running, s: "accent", fx: "pulse" },
-							]}
-							wrap="none"
-						/>
+						{/* The host draws both: the tree's branch to this line, and the job's state dot. */}
+						{hangs && <text key="hook" role="omp.hud.job.hook" spans={[]} />}
+						<text key="dot" role={line.queued ? "omp.hud.job.dot.queued" : "omp.hud.job.dot"} spans={[]} />
 						<text key="name" role="omp.hud.job.name" text={line.name} wrap="none" truncate="end" shrink={1} />
 						<text
 							key="tail"
 							role="omp.hud.job.tail"
-							spans={line.tail === "" ? [] : [{ t: `▸ ${line.tail}`, s: "dim" }]}
+							spans={line.tail === "" ? [] : [{ t: line.tail, s: "dim" }]}
 							wrap="none"
 							truncate="end"
 							grow={1}
@@ -204,7 +201,8 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 					</row>
 				))}
 				{more > 0 && (
-					<row key="more" role="omp.hud.job.more" actions={{ click: "jobs.open" }}>
+					<row key="more" role="omp.hud.job.more" gap="xs" align="center" actions={{ click: "jobs.open" }}>
+						{hangs && <text key="hook" role="omp.hud.job.hook" spans={[]} />}
 						<text spans={[{ t: `+${more} more`, s: "dim" }]} wrap="none" />
 					</row>
 				)}
