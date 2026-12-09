@@ -7,7 +7,7 @@ import { tokenUsage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
-import { searchResumeSessions } from "@oh-my-pi/pi-coding-agent/session/resume-search";
+import { createResumeSemanticSearcher, searchResumeSessions } from "@oh-my-pi/pi-coding-agent/session/resume-search";
 import type { ModelUsageLedger } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { closeSessionIndex, recordSessionRecap } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { closeTranscriptIndex, syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
@@ -469,6 +469,7 @@ describe("searchResumeSessions", () => {
 			};
 			if (state.sessions) {
 				expect(state.sessions[key]).toContain("excerpts:");
+				expect(state.sessions[key]).toContain("zephyrus-token-42");
 				return 0.85;
 			}
 			const passageText = state.passages?.[key]?.text ?? "";
@@ -601,5 +602,162 @@ describe("searchResumeSessions", () => {
 				expect(entry.completion).toBeUndefined();
 			}
 		}
+	});
+
+	it("prevents out-of-scope transcript files with a duplicate sessionId from leaking excerpts into Stage 1 cards", async () => {
+		const inScopePath = path.join(bucket, "2026-11-05T00-00-00-000Z_dup.jsonl");
+		const otherBucket = path.join(getSessionsDir(), "--other-repo--");
+		fs.mkdirSync(otherBucket, { recursive: true });
+		const outOfScopePath = path.join(otherBucket, "2026-11-05T00-00-00-000Z_dup.jsonl");
+
+		writeSessionFile(inScopePath, "dup-session-id", "/repo", [
+			{ role: "user", text: "In-scope session discussing normal refactoring" },
+		]);
+		writeSessionFile(outOfScopePath, "dup-session-id", "/other-repo", [
+			{ role: "user", text: "Out-of-scope secret-leak-quasar-99 discussion" },
+		]);
+		expect((await syncTranscriptIndex()).outcome).toBe("synced");
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("dup-session-id", inScopePath, {
+				cwd: "/repo",
+				title: "In-scope refactoring",
+				firstMessage: "In-scope session discussing normal refactoring",
+				modified: new Date("2026-11-05T00:00:00.000Z"),
+			}),
+		];
+
+		const seenCards: string[] = [];
+		const judge = new FakeJudge((request, key) => {
+			const state = request.state as { sessions?: Record<string, string> };
+			if (state.sessions) {
+				seenCards.push(state.sessions[key] ?? "");
+				return 0.05;
+			}
+			return 0.05;
+		});
+
+		await searchResumeSessions({
+			query: "secret-leak-quasar-99",
+			sessions,
+			cwd: "/repo",
+			settings,
+			registry,
+			judge,
+		});
+
+		expect(seenCards).toHaveLength(1);
+		expect(seenCards[0]).not.toContain("secret-leak-quasar-99");
+	});
+
+	it("falls back to newest sessionId recap when no exact cwd recap exists and prefers exact cwd when present", async () => {
+		const relocatedPath = path.join(bucket, "2026-11-06T00-00-00-000Z_relocated.jsonl");
+		const exactPath = path.join(bucket, "2026-11-06T01-00-00-000Z_exact.jsonl");
+		writeSessionFile(relocatedPath, "s-relocated", "/repo/new-location", [
+			{ role: "user", text: "Work on relocated session" },
+		]);
+		writeSessionFile(exactPath, "s-exact", "/repo/exact", [{ role: "user", text: "Work on exact session" }]);
+
+		recordSessionRecap("s-relocated", "/repo/old-location", "Recap from old location");
+		recordSessionRecap("s-exact", "/repo/exact", "Recap from matching cwd");
+		recordSessionRecap("s-exact", "/repo/other", "Newer recap from different cwd");
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("s-relocated", relocatedPath, {
+				cwd: "/repo/new-location",
+				title: "Relocated",
+				firstMessage: "Work on relocated session",
+			}),
+			makeEntry("s-exact", exactPath, {
+				cwd: "/repo/exact",
+				title: "Exact",
+				firstMessage: "Work on exact session",
+			}),
+		];
+
+		const cards: string[] = [];
+		const judge = new FakeJudge((request, key) => {
+			const state = request.state as { sessions?: Record<string, string> };
+			if (state.sessions) {
+				cards.push(state.sessions[key] ?? "");
+			}
+			return 0.05;
+		});
+
+		await searchResumeSessions({
+			query: "session",
+			sessions,
+			settings,
+			registry,
+			judge,
+		});
+
+		expect(cards.some(card => card.includes("recap: Recap from old location"))).toBe(true);
+		expect(cards.some(card => card.includes("recap: Recap from matching cwd"))).toBe(true);
+	});
+
+	it("reserves Stage 1 card budget for matching excerpts even with long title, folder, and recap", async () => {
+		const longPath = path.join(bucket, "2026-11-07T00-00-00-000Z_s-longcard.jsonl");
+		writeSessionFile(longPath, "s-longcard", "/repo/very/deep/nested/workspace/folder/path/with/many/segments/here", [
+			{ role: "user", text: "Initial setup" },
+			{ role: "assistant", text: "Resolved exotic-card-budget-token-77 in scheduler." },
+		]);
+		expect((await syncTranscriptIndex()).outcome).toBe("synced");
+		recordSessionRecap(
+			"s-longcard",
+			"/repo/very/deep/nested/workspace/folder/path/with/many/segments/here",
+			"R".repeat(250),
+		);
+
+		const sessions: SessionSelectorEntry[] = [
+			makeEntry("s-longcard", longPath, {
+				cwd: "/repo/very/deep/nested/workspace/folder/path/with/many/segments/here",
+				title: "T".repeat(150),
+				firstMessage: "F".repeat(200),
+				lastPrompt: "L".repeat(150),
+			}),
+		];
+
+		const cards: string[] = [];
+		const judge = new FakeJudge((request, key) => {
+			const state = request.state as { sessions?: Record<string, string> };
+			if (state.sessions) {
+				cards.push(state.sessions[key] ?? "");
+			}
+			return 0.05;
+		});
+
+		await searchResumeSessions({
+			query: "exotic-card-budget-token-77",
+			sessions,
+			settings,
+			registry,
+			judge,
+		});
+
+		expect(cards).toHaveLength(1);
+		expect(cards[0]!.length).toBeLessThanOrEqual(520);
+		expect(cards[0]).toContain("excerpts:");
+		expect(cards[0]).toContain("exotic-card-budget-token-77");
+	});
+
+	it("returns timed-out unavailable result when beforeSearch exceeds timeoutMs", async () => {
+		const searcher = createResumeSemanticSearcher({
+			settings,
+			registry,
+			timeoutMs: 100,
+			beforeSearch: () => new Promise<void>(() => {}),
+		});
+		const controller = new AbortController();
+		const result = await searcher({
+			query: "anything",
+			sessions: [makeEntry("s1", path.join(bucket, "s1.jsonl"))],
+			scope: "folder",
+			signal: controller.signal,
+			onProgress: () => {},
+		});
+		expect(result.backend).toBe("unavailable");
+		expect(result.hits).toEqual([]);
+		expect(result.notice).toBe("Search timed out while preparing models.");
 	});
 });

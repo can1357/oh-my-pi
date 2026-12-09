@@ -427,6 +427,28 @@ WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR f.cwd = ?2)
 }
 
 /**
+ * Subset of `paths` that have a user or assistant message matching `words`.
+ * Empty when the index is unavailable.
+ */
+export function transcriptSessionPaths(words: WordQuery, paths: readonly string[]): Set<string> {
+	const db = openTranscriptIndex();
+	if (!db || paths.length === 0) return new Set();
+	try {
+		const rows = db
+			.query<{ path: string }, [string, string]>(`
+SELECT DISTINCT f.path FROM messages_fts
+JOIN messages m ON m.id = messages_fts.rowid
+JOIN files f ON f.id = m.file
+WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))`)
+			.all(words.match, JSON.stringify(paths));
+		return new Set(rows.map(row => row.path));
+	} catch (error) {
+		logger.debug("Transcript index query failed", { error: String(error) });
+		return new Set();
+	}
+}
+
+/**
  * One indexed transcript file per session of `ids`, within the project `cwd`
  * when given. Sessions the index has not reached are missing. Empty when the
  * index is unavailable.
@@ -537,6 +559,53 @@ ORDER BY m.at DESC, m.id DESC`)
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });
 		return [];
+	}
+}
+
+/**
+ * The newest `maxPerPath` excerpt snippets matching `words` for each of `paths`,
+ * newest first per path, keyed by `f.path`. Empty when the index is unavailable.
+ */
+export function transcriptMatchesByPaths(
+	query: WordQuery,
+	paths: readonly string[],
+	maxPerPath = 2,
+): Map<string, string[]> {
+	const result = new Map<string, string[]>();
+	const db = openTranscriptIndex();
+	if (!db || paths.length === 0 || maxPerPath <= 0) return result;
+	try {
+		const ids = db
+			.query<{ id: number }, [string, string, number]>(`
+SELECT id FROM (
+	SELECT m.id, row_number() OVER (PARTITION BY f.path ORDER BY m.at DESC, m.id DESC) AS rank
+	FROM messages_fts
+	JOIN messages m ON m.id = messages_fts.rowid
+	JOIN files f ON f.id = m.file
+	WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))
+) WHERE rank <= ?3`)
+			.all(query.match, JSON.stringify(paths), maxPerPath)
+			.map(row => row.id);
+		if (ids.length === 0) return result;
+		const rows = db
+			.query<{ path: string; text: string }, [string]>(`
+SELECT f.path, m.text
+FROM messages m JOIN files f ON f.id = m.file
+WHERE m.id IN (SELECT value FROM json_each(?1))
+ORDER BY m.at DESC, m.id DESC`)
+			.all(JSON.stringify(ids));
+		for (const row of rows) {
+			let list = result.get(row.path);
+			if (!list) {
+				list = [];
+				result.set(row.path, list);
+			}
+			list.push(matchingExcerpt(row.text, query));
+		}
+		return result;
+	} catch (error) {
+		logger.debug("Transcript index query failed", { error: String(error) });
+		return new Map();
 	}
 }
 
