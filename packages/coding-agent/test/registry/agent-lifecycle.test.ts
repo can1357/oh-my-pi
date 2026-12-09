@@ -280,7 +280,7 @@ describe("AgentLifecycleManager", () => {
 		try {
 			expect(await lifecycle.release(id, ref, { tombstone: true })).toBe(true);
 			expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
-			expect(await Bun.file(`${sessionFile}.tombstone`).exists()).toBe(true);
+			expect(await tombstoneExists(sessionFile)).toBe(true);
 		} finally {
 			gate.resolve();
 			await revivalSettled;
