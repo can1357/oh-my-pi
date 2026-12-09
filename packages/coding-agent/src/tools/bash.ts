@@ -102,7 +102,7 @@ import { formatOutputNotice } from "./output-meta-format";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory } from "./path-utils";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
-import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
+import { rewriteGitWorktreeAddWithTargets } from "./bash-worktree-rewrite";
 import {
 	bashApprovalDialect,
 	clauseMutatesShellState,
@@ -1060,7 +1060,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	/**
 	 * Resolve effective session & operator policies for a leading-`cd` target:
-	 * - Trusted targets (`workspace`, `session-trusted`) resolve `cfgBashPatterns`
+	 * - Trusted targets (`workspace`, `session-worktree`, `session-trusted`) resolve `cfgBashPatterns`
 	 *   at `realTarget` (canonicalized) so rules scoped only to `session.cwd` do not follow elsewhere.
 	 * - Untrusted targets only admit operator `path`-scoped allow rules while enforcing merged
 	 *   target-scoped `deny`/`prompt` restrictions.
@@ -2079,6 +2079,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onApprovalPrompt?: () => void;
 		/** A tool command waits on a user's verdict while the call still waits on the run; returns its release. */
 		onAwaitingVerdict?: () => () => void;
+		cdTrust?: SessionBashCdTrust;
+		startCwd?: string;
+		trustGeneration?: number;
+		rewrittenWorktreeTargets?: readonly string[];
 	}): ManagedBashJobHandle {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
@@ -2200,6 +2204,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const commandSignal = toolCommandSignal(runSignal);
 				const wallTimeStart = performance.now();
+				const cdTrust = options.cdTrust ?? this.#cdTrust();
+				const startCwd = options.startCwd;
+				const trustGeneration = options.trustGeneration ?? cdTrust.generation;
 				let result: BashResult | undefined;
 				try {
 					result = await executeBash(options.command, {
@@ -2226,6 +2233,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
+						onCreatedWorktrees: paths => {
+							if (startCwd) {
+								cdTrust.registerCreatedWorktrees(startCwd, paths, trustGeneration);
+							}
+						},
 						// Bound to the job's own signal: the job outlives the call that started it.
 						filesystem: this.#urlFilesystem(
 							runSignal,
@@ -2290,6 +2302,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						// The result that follows carries the job's last output, matches included.
 						notifier?.stop();
 					});
+					if (!result.cancelled && result.exitCode === 0 && startCwd && options.rewrittenWorktreeTargets?.length) {
+						cdTrust.registerCreatedWorktrees(startCwd, options.rewrittenWorktreeTargets, trustGeneration);
+					}
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
 					const rawResult = await this.#buildCompletedResult(result, options.timeoutSec, {
@@ -2432,7 +2447,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// change while the call waits must not move it into the new session's
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
+		const startCwd = this.session.cwd;
 		const cdTrust = this.#cdTrust();
+		const trustGeneration = cdTrust.generation;
 		const sessionEnv = this.#sessionEnv(toolCallId);
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
@@ -2536,11 +2553,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			command = repaired;
 		}
 
+		let rewrittenWorktreeTargets: string[] = [];
+		let pendingWorktreeTargets: Array<{ cwd?: string; path: string }> = [];
 		if (cfgWorktreeClone.get(this.session.settings)) {
-			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
-			if (rewritten !== command) {
+			const rewritten = rewriteGitWorktreeAddWithTargets(command, resolveCliEntryCmd());
+			if (rewritten.command !== command) {
 				pendingNotices.push("[ran as `omp worktree add`: CoW clone without .git or untracked .env]");
-				command = rewritten;
+				command = rewritten.command;
+				pendingWorktreeTargets = rewritten.targets;
 			}
 		}
 
@@ -2631,6 +2651,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					ino: resolvedLstat.ino,
 				};
 			}
+		}
+		if (pendingWorktreeTargets.length > 0 && virtualCwd === undefined) {
+			rewrittenWorktreeTargets = pendingWorktreeTargets.map(target =>
+				target.cwd ? path.resolve(commandCwd, target.cwd, target.path) : path.resolve(commandCwd, target.path),
+			);
 		}
 
 		if (name !== undefined) {
@@ -2747,6 +2772,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
 				onAwaitingVerdict: () => verdictHold.acquire(),
+				cdTrust,
+				startCwd,
+				trustGeneration,
+				rewrittenWorktreeTargets,
 			});
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
@@ -3207,6 +3236,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
+					onCreatedWorktrees: paths => {
+						if (startCwd) {
+							cdTrust.registerCreatedWorktrees(startCwd, paths, trustGeneration);
+						}
+					},
 					filesystem: this.#urlFilesystem(
 						signal,
 						{
@@ -3253,6 +3287,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
 				}).finally(commandSignal.end);
 		const wallTimeMs = performance.now() - wallTimeStart;
+		if (!result.cancelled && result.exitCode === 0 && startCwd && rewrittenWorktreeTargets.length > 0) {
+			cdTrust.registerCreatedWorktrees(startCwd, rewrittenWorktreeTargets, trustGeneration);
+		}
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
 			// or a user/system abort. Timeouts are handled by #buildCompletedResult

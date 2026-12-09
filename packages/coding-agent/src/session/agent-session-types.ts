@@ -494,6 +494,8 @@ export interface AgentSessionConfig {
 	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
 	 */
 	showsTitle?: boolean;
+	/** Register a worktree created by `/wt` so leading `cd &&` approval hoisting trusts it for this session. */
+	onRegisterSessionWorktree?: (worktreePath: string, options?: { allowNonLinked?: boolean }) => void;
 }
 
 /** Options for AgentSession.prompt(). */

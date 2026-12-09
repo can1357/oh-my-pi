@@ -1891,6 +1891,7 @@ export class CommandController {
 			}
 			if (!(await this.#relocateSession(worktree.path))) return false;
 			created = worktree;
+			this.ctx.session.registerSessionWorktree(worktree.path, { allowNonLinked: Boolean(worktree.ovnfs) });
 			const cleanup = worktree.keptChanges
 				? await cleanSourceCheckoutIfConfigured(cwd, this.ctx.settings)
 				: { cleaned: false, errorMessage: undefined };
