@@ -114,10 +114,32 @@ test.each([
 	"API_KEY=$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
 	"0123456789abcdef0123456789abcdef",
 	"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+	"blob:sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+	"db-prod-01.internal.example.com:5432",
+	"db-prod-01.internal.example.com.:5432",
+	"1.2.3-rc.1+build.202312061430",
+	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg==",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
 	"为什么我的Docker容器启动之后马上就退出了",
 ])("ignores non-secret input %s", text => {
 	expect(detectPastedSecrets(text)).toEqual([]);
+});
+
+test.each([
+	"token:0123456789abcdef0123456789abcdef",
+	"sha256:0123456789abcdef0123456789abcdef",
+	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg=",
+])("keeps unrelated labels and malformed digests protected: %s", value => {
+	expect(detectPastedSecrets(value)).toEqual([expect.objectContaining({ kind: "high-entropy", value })]);
+});
+
+test("exempts a labelled digest only as a standalone token, not as an assignment value", () => {
+	const digest = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+	expect(detectPastedSecrets(digest)).toEqual([]);
+	expect(detectPastedSecrets(`API_TOKEN=${digest}`).map(({ kind, value }) => [kind, value])).toEqual([
+		["env-assignment", digest],
+	]);
 });
 
 test("rejects values repasted as names, even after normalization", () => {

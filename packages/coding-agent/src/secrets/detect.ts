@@ -1,3 +1,5 @@
+import { parseBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
+import { SEMVER_RE } from "../utils/semver";
 import { normalizeSecretId } from "./id";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 
@@ -27,11 +29,18 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
+/** Content digest labels must identify the algorithm and its exact hex length. */
+const LABELLED_DIGEST_RE =
+	/^(?:md5:[a-f0-9]{32}|sha1:[a-f0-9]{40}|sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128})$/i;
+/** A DNS name with a port, including an optional root dot. */
+const HOST_PORT_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.?:\d{1,5}$/i;
+/** SRI hashes have algorithm-specific encoded lengths and padding. */
+const INTEGRITY_RE =
+	/^(?:sha1-[A-Za-z0-9+/]{27}=?|sha256-[A-Za-z0-9+/]{43}=?|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}(?:==)?)$/;
 /**
  * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
- * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
- * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p`. Short mixed-case groups and digits between
- * letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * mixed-case word of 4+ letters, each optionally ending in a number; a number; or a tag like 1080p.
+ * Short mixed-case groups and digits between letters stay suspicious: grouped recovery codes and generated keys use that shape.
  */
 const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}[a-zA-Z])$/;
 // A readable name has at least one part with lowercase words in it.
@@ -108,6 +117,11 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
+		LABELLED_DIGEST_RE.test(value) ||
+		parseBlobRef(value) !== null ||
+		HOST_PORT_RE.test(value) ||
+		SEMVER_RE.test(value) ||
+		INTEGRITY_RE.test(value) ||
 		// An `@` file mention is as readable as the name it mentions.
 		isReadableName(value.startsWith("@") ? value.slice(1) : value)
 	) {
