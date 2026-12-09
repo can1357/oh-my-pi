@@ -9,32 +9,25 @@
  * step (thinking, calls with their purposes, the head of each result, the
  * request it serves, and the last few captions) rather than the conversation,
  * so a caption costs a few hundred input tokens whatever the session's context
- * size. The model comes from the `tiny` role. Any failure, timeout, or missing
- * model yields no caption: the row stays as it was.
+ * size. The model comes from the `tiny` role, tried down its fallback chain. Any failure, timeout, or
+ * missing model yields no caption: the row stays as it was.
  */
-import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type {
-	AssistantMessage,
-	SimpleStreamOptions,
-	TextContent,
-	ToolResultMessage,
-	UserMessage,
-} from "@oh-my-pi/pi-ai";
+import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, SimpleStreamOptions, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
-import { resolveSideRequestTinyModel } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import stepSummaryPrompt from "../prompts/system/step-summary.md" with { type: "text" };
 import stepSummaryUserPrompt from "../prompts/system/step-summary-user.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
-import type { CostGateApi } from "../session/cost-gate";
+import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import { splitPathAndSel } from "../tools/details/read";
-import { shortenEmbeddedPaths } from "../utils/render-utils";
+import { normalizeCaption, safeHead } from "../utils/caption";
+import { completeSideRequest, SideRequestError } from "../utils/side-request";
 
 const SYSTEM_PROMPT = prompt.render(stepSummaryPrompt);
 
@@ -106,38 +99,60 @@ export interface StepSummarizerDeps {
  */
 const READ_FACTOR = 4;
 
-/** The first `n` UTF-16 units of `text`, one fewer when the cut would split a surrogate pair. */
-function head(text: string, n: number): string {
-	if (text.length <= n) return text;
-	const code = text.charCodeAt(n - 1);
-	return text.slice(0, code >= 0xd800 && code <= 0xdbff ? n - 1 : n);
-}
+/** Hides secrets in text; the identity when the session has none. */
+type Mask = (text: string) => string;
+const keep: Mask = text => text;
 
-/** `text` on one line, cut to `max` characters with an ellipsis; reads at most `max * READ_FACTOR` of it. */
-function clip(text: string, max: number): string {
-	const window = max * READ_FACTOR;
-	const cut = text.length > window;
-	const flat = (cut ? head(text, window) : text).replace(/\s+/g, " ").trim();
-	return !cut && flat.length <= max ? flat : `${head(flat, max - 1)}…`;
-}
-
-/** {@link clip} of `parts` joined by `separator`, reading parts only until the window is full. */
-function clipParts(parts: Iterable<string>, separator: string, max: number): string {
-	const limit = max * READ_FACTOR + 1;
-	let out = "";
-	for (const part of parts) {
-		out += head(part, limit - out.length) + separator;
-		if (out.length >= limit) break;
+/**
+ * The first `n` units of `text` to read. A cut that falls inside a word drops the word's stub when it began
+ * in the window's second half (a longer run is more than any cap keeps), so the secret-hiding `mask` never
+ * sees half a secret that sits at the edge of the window.
+ */
+function readHead(text: string, n: number): string {
+	const window = safeHead(text, n);
+	if (window.length === text.length || /\s/.test(text[window.length]!)) return window;
+	for (let i = window.length; i > window.length >> 1; i--) {
+		if (/\s/.test(window[i - 1]!)) return window.slice(0, i);
 	}
-	return clip(out, max);
+	return window;
+}
+
+/** `text` on one line, cut to `max` characters with an ellipsis; `cut` when `text` is itself the head of more. */
+function oneLine(text: string, max: number, cut: boolean): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	return !cut && flat.length <= max ? flat : `${safeHead(flat, max - 1)}…`;
+}
+
+/** `text` masked, then on one line, cut to `max` characters with an ellipsis; reads at most `max * READ_FACTOR` of it. */
+function clip(text: string, max: number, mask: Mask = keep): string {
+	const window = max * READ_FACTOR;
+	return oneLine(mask(readHead(text, window)), max, text.length > window);
+}
+
+/** {@link clip} of `parts` joined by `separator`, masking each and reading parts only until the window is full. */
+function clipParts(parts: Iterable<string>, separator: string, max: number, mask: Mask): string {
+	let room = max * READ_FACTOR + 1;
+	let out = "";
+	let cut = false;
+	for (const part of parts) {
+		const window = readHead(part, room);
+		out += mask(window) + separator;
+		room -= window.length + separator.length;
+		if (window.length < part.length || room <= 0) {
+			cut = true;
+			break;
+		}
+	}
+	return oneLine(out, max, cut);
 }
 
 /**
  * {@link clip} of the compact JSON of `value`, serializing only until the window is full: later array items
  * and object members are never read, and a long string is cut before it is escaped. Members `JSON.stringify`
- * drops are dropped here too; a cycle prints as `"[circular]"`.
+ * drops are dropped here too; a cycle prints as `"[circular]"`. Strings, keys, and numbers are masked before
+ * they are written.
  */
-function clipJson(value: unknown, max: number): string {
+function clipJson(value: unknown, max: number, mask: Mask): string {
 	const limit = max * READ_FACTOR + 1;
 	let out = "";
 	const open = new Set<object>();
@@ -151,13 +166,14 @@ function clipJson(value: unknown, max: number): string {
 	};
 	// Each writer returns whether the window has room for more.
 	const write = (chunk: string): boolean => {
-		out += head(chunk, limit - out.length);
+		out += safeHead(chunk, limit - out.length);
 		return out.length < limit;
 	};
 	const visit = (node: unknown): boolean => {
-		if (typeof node === "string") return write(JSON.stringify(head(node, limit - out.length)));
-		if (typeof node === "number") return write(Number.isFinite(node) ? String(node) : "null");
-		if (typeof node === "boolean" || typeof node === "bigint") return write(String(node));
+		if (typeof node === "string") return write(JSON.stringify(mask(readHead(node, limit - out.length))));
+		if (typeof node === "number") return write(Number.isFinite(node) ? mask(String(node)) : "null");
+		if (typeof node === "bigint") return write(mask(String(node)));
+		if (typeof node === "boolean") return write(String(node));
 		if (node === null || typeof node !== "object") return write("null");
 		if (open.has(node)) return write('"[circular]"');
 		open.add(node);
@@ -175,7 +191,8 @@ function clipJson(value: unknown, max: number): string {
 				if (!Object.hasOwn(node, key)) continue;
 				const item: unknown = (node as Record<string, unknown>)[key];
 				if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
-				more = (first || write(",")) && write(`${JSON.stringify(head(key, limit - out.length))}:`) && visit(item);
+				const name = JSON.stringify(mask(readHead(key, limit - out.length)));
+				more = (first || write(",")) && write(`${name}:`) && visit(item);
 				first = false;
 				if (!more) break;
 			}
@@ -185,7 +202,7 @@ function clipJson(value: unknown, max: number): string {
 		return more;
 	};
 	visit(value ?? {});
-	return clip(out, max);
+	return oneLine(out, max, out.length > max * READ_FACTOR);
 }
 
 /** Text of each content block, `[image]` for an image; lazy so blocks past the budget are never read. */
@@ -230,15 +247,23 @@ interface DigestCall {
  * called no tools (its reply text already says what it did). Every field is
  * read only as far as its cap, and calls past the digest cap are not read.
  * The fields are clipped here; `step-summary-user.md` lays them out.
+ *
+ * `mask` hides secrets in text bound for the model. It runs on each field's
+ * raw head before the field is flattened and cut, so a secret the cut would
+ * have split is replaced whole rather than sent in part.
  */
-export function buildStepDigest(input: StepSummaryInput, recent: readonly string[] = []): string | undefined {
+export function buildStepDigest(
+	input: StepSummaryInput,
+	recent: readonly string[] = [],
+	mask: (text: string) => string = keep,
+): string | undefined {
 	const content = input.message.content;
 	if (!content.some(block => block.type === "toolCall")) return undefined;
-	const request = input.request ? clip(input.request, REQUEST_CHARS) : "";
+	const request = input.request ? clip(input.request, REQUEST_CHARS, mask) : "";
 	// The summarizer passes its last RECENT_SUMMARIES captions; clip anyway since the export takes any list.
-	const earlier = recent.slice(-RECENT_SUMMARIES).map(caption => clip(caption, MAX_SUMMARY_CHARS));
-	const thinking = clipParts(blockTexts(content, "thinking"), " ", THINKING_CHARS);
-	const said = clipParts(blockTexts(content, "text"), " ", TEXT_CHARS);
+	const earlier = recent.slice(-RECENT_SUMMARIES).map(caption => clip(caption, MAX_SUMMARY_CHARS, mask));
+	const thinking = clipParts(blockTexts(content, "thinking"), " ", THINKING_CHARS, mask);
+	const said = clipParts(blockTexts(content, "text"), " ", TEXT_CHARS, mask);
 	// Field characters gathered so far: once they fill the digest, later calls are not read.
 	let size = request.length + thinking.length + said.length;
 	for (const caption of earlier) size += caption.length;
@@ -251,10 +276,10 @@ export function buildStepDigest(input: StepSummaryInput, recent: readonly string
 		const result = results.get(call.id);
 		const entry: DigestCall = {
 			n: calls.length + 1,
-			name: call.name,
-			intent: call.intent ? clip(call.intent, 120) : "",
-			args: clipJson(call.arguments, ARGS_CHARS),
-			result: result ? clipParts(resultParts(result), "\n", RESULT_CHARS) : "",
+			name: clip(call.name, 120, mask),
+			intent: call.intent ? clip(call.intent, 120, mask) : "",
+			args: clipJson(call.arguments, ARGS_CHARS, mask),
+			result: result ? clipParts(resultParts(result), "\n", RESULT_CHARS, mask) : "",
 			isError: result?.isError === true,
 			missing: !result,
 		};
@@ -262,7 +287,7 @@ export function buildStepDigest(input: StepSummaryInput, recent: readonly string
 		size += entry.name.length + entry.intent.length + entry.args.length + entry.result.length;
 	}
 	const digest = prompt.render(stepSummaryUserPrompt, { request, earlier, thinking, said, calls }).trimEnd();
-	return digest.length <= DIGEST_CHARS ? digest : `${head(digest, DIGEST_CHARS - 1)}…`;
+	return digest.length <= DIGEST_CHARS ? digest : `${safeHead(digest, DIGEST_CHARS - 1)}…`;
 }
 
 function countOf(details: unknown, key: string): number | undefined {
@@ -329,7 +354,7 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
 	const parts = [...searches];
 	if (read.length > 0) parts.push(`Read ${listNames(read)}`);
 	const caption = parts.map((part, index) => (index === 0 ? part : part[0]!.toLowerCase() + part.slice(1))).join("; ");
-	return caption.length <= MAX_SUMMARY_CHARS ? caption : `${caption.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
+	return caption.length <= MAX_SUMMARY_CHARS ? caption : `${safeHead(caption, MAX_SUMMARY_CHARS - 1)}…`;
 }
 
 /**
@@ -337,31 +362,17 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
  * `undefined` when nothing is left.
  */
 export function normalizeStepSummary(reply: string): string | undefined {
-	const line = reply
-		.split("\n")
-		.map(part => part.trim())
-		.find(part => part.length > 0);
-	if (!line) return undefined;
 	// Emphasis and code marks go first so the label, quote, and period checks see bare text;
 	// `_` stays because captions name snake_case identifiers.
-	const cleaned = line
-		.replace(/[*`]/g, "")
-		.replace(/^[->#\s]+/, "")
-		.replace(/^(?:summary|caption)\s*:\s*/i, "")
-		.replace(/[.\s]+$/, "")
-		.replace(/^["'“‘]+|["'”’]+$/g, "")
-		.replace(/[.\s]+$/, "")
-		.trim();
-	if (!cleaned) return undefined;
-	const caption = shortenEmbeddedPaths(cleaned);
-	return caption.length <= MAX_SUMMARY_CHARS ? caption : `${caption.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
+	return normalizeCaption(reply.replace(/[*`]/g, ""), MAX_SUMMARY_CHARS);
 }
 
 /** Per-session caption service. One instance per event controller; {@link dispose} cancels requests in flight. */
 export class StepSummarizer {
 	readonly #deps: StepSummarizerDeps;
 	readonly #abort = new AbortController();
-	readonly #recent: string[] = [];
+	/** Finished captions, each with the timestamp of the step it describes, earliest step first. */
+	readonly #recent: { at: number; caption: string }[] = [];
 	#reportedUnavailable = false;
 
 	constructor(deps: StepSummarizerDeps) {
@@ -375,73 +386,78 @@ export class StepSummarizer {
 	 */
 	async summarize(input: StepSummaryInput, onUsage?: (reply: AssistantMessage) => void): Promise<string | undefined> {
 		if (this.#abort.signal.aborted) return undefined;
+		const at = input.message.timestamp;
 		const local = localStepSummary(input);
-		if (local) return this.#remember(local);
-		const digest = buildStepDigest(input, this.#recent);
+		if (local) {
+			this.#remember(at, local);
+			return local;
+		}
+		const obfuscator = this.#deps.obfuscator?.();
+		// Each digest field is masked as it is read, before any cut can split a secret in two.
+		const mask = obfuscator?.obfuscates() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+		// Captions of steps before this one, whatever order their requests finished in.
+		const earlier = this.#recent.filter(entry => entry.at < at).map(entry => entry.caption);
+		const digest = buildStepDigest(input, earlier, mask);
 		if (!digest) return undefined;
-		const { settings, registry } = this.#deps;
-		// Credentials resolve under the session's own id so captions use its sticky or pinned account,
-		// matching the metadata sent with them.
-		const sessionId = this.#deps.sessionId;
-		let modelLabel: string | undefined;
+		const { settings, registry, sessionId } = this.#deps;
 		try {
-			// Offline mode keeps side requests on the session's provider, like the session's own stream.
-			const model = resolveSideRequestTinyModel(settings, registry, this.#deps.getSessionProvider?.());
-			if (!model) return undefined;
-			modelLabel = `${model.provider}/${model.id}`;
 			const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(TIMEOUT_MS)]);
-			const apiKey = await registry.getApiKey(model, sessionId, { signal });
-			if (!apiKey || signal.aborted) return undefined;
-			// Captions run outside the session's metered stream, so they pass its cost gate here.
-			const costGate = this.#deps.costGate?.();
-			if (costGate?.check()) return undefined;
-			const obfuscator = this.#deps.obfuscator?.();
-			const message: UserMessage = {
-				role: "user",
-				content: obfuscator?.obfuscate(digest) ?? digest,
-				timestamp: Date.now(),
-			};
-			// The system prompt is the reusable prefix; a step's digest never repeats.
-			markPerCallContextMessage(message);
-			const options: SimpleStreamOptions = {
-				apiKey: registry.resolver(model, sessionId),
-				// A dedicated routing id keeps caption traffic out of the foreground conversation's provider state.
-				sessionId: `${sessionId}-step-summary`,
-				maxTokens: MAX_TOKENS,
-				disableReasoning: true,
-				temperature: 0,
-				metadata: this.#deps.metadataResolver?.(model.provider),
-				signal,
-			};
 			// The digest carries the user's request and tool output, so it follows the session's
 			// credential redaction policy like its conversation requests.
 			const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
-				instrumentedCompleteSimple(
-					model,
-					{ systemPrompt: [SYSTEM_PROMPT], messages: [message] },
-					// The session's side-request plumbing applies its in-flight cap and stream hooks.
-					this.#deps.prepareStreamOptions?.(options, model.provider) ?? options,
-					{ telemetry: resolveTelemetry(this.#deps.telemetry?.(), sessionId), oneshotKind: "step_summary" },
+				completeSideRequest(
+					{
+						settings,
+						modelRegistry: registry,
+						// Credentials resolve under the session's own id so captions use its sticky or pinned account,
+						// matching the metadata sent with them.
+						sessionId: () => sessionId,
+						telemetry: this.#deps.telemetry,
+						// Captions run outside the session's metered stream, so they pass its cost gate there.
+						costGate: this.#deps.costGate,
+						// Offline mode keeps side requests on the session's provider, like the session's own stream.
+						getSessionProvider: this.#deps.getSessionProvider,
+						metadataResolver: this.#deps.metadataResolver,
+						// The session's side-request plumbing applies its in-flight cap and stream hooks.
+						prepareStreamOptions: this.#deps.prepareStreamOptions,
+						// An on-device model bills nothing and its failure may never have reached the worker,
+						// so only a caption it produced is journaled.
+						onUsage: (reply, _prompt, model) => {
+							if (model.api !== "local-inference" || reply.stopReason === "stop") onUsage?.(reply);
+						},
+					},
+					{
+						role: "tiny",
+						systemPrompt: SYSTEM_PROMPT,
+						// The system prompt is the reusable prefix; a step's digest never repeats.
+						prompt: digest,
+						maxTokens: MAX_TOKENS,
+						temperature: 0,
+						// A dedicated routing id keeps caption traffic out of the foreground conversation's provider state.
+						routingSessionId: `${sessionId}-step-summary`,
+						oneshotKind: "step_summary",
+					},
+					signal,
 				),
 			);
-			costGate?.record(response.usage.cost.total);
-			// An on-device model bills nothing and its failure may never have reached the worker,
-			// so only a caption it produced is journaled.
-			if (model.api !== "local-inference" || response.stopReason === "stop") onUsage?.(response);
-			if (response.stopReason === "error" || response.stopReason === "aborted") {
-				logger.debug("step-summary: request failed", { model: model.id, error: response.errorMessage });
-				if (response.stopReason === "error") this.#reportIfUnavailable(response, modelLabel, response.errorMessage);
-				return undefined;
-			}
+			if (!response) return undefined;
 			const reply = replyText(response.content);
-			const summary = normalizeStepSummary(obfuscator ? obfuscator.deobfuscate(reply) : reply);
-			if (!summary) return undefined;
-			return this.#remember(summary);
+			// Kept as the model wrote it, secrets still hidden: a restored secret cut to the caption cap would
+			// leave part of it in the next step's digest, where no mask matches it.
+			const written = normalizeStepSummary(reply);
+			if (!written) return undefined;
+			this.#remember(at, written);
+			return normalizeStepSummary(obfuscator ? obfuscator.deobfuscate(reply) : reply);
 		} catch (error) {
-			if (!this.#abort.signal.aborted) {
-				const message = error instanceof Error ? error.message : String(error);
-				logger.debug("step-summary: request threw", { error: message });
-				this.#reportIfUnavailable(error, modelLabel, message);
+			if (this.#abort.signal.aborted || error instanceof CostCapError) return undefined;
+			const detail = error instanceof Error ? error.message : String(error);
+			logger.debug("step-summary: request failed", { error: detail });
+			if (error instanceof SideRequestError) {
+				if (error.response.stopReason === "error") {
+					this.#reportIfUnavailable(error.response, `${error.model.provider}/${error.model.id}`, detail);
+				}
+			} else {
+				this.#reportIfUnavailable(error, undefined, detail);
 			}
 			return undefined;
 		}
@@ -458,11 +474,10 @@ export class StepSummarizer {
 		);
 	}
 
-	/** Keep a caption as context for the next ones, newest last. */
-	#remember(summary: string): string {
-		this.#recent.push(summary);
+	/** Keep a caption as context for the steps after its own; the newest few are kept. */
+	#remember(at: number, caption: string): void {
+		this.#recent.splice(this.#recent.findLastIndex(entry => entry.at <= at) + 1, 0, { at, caption });
 		if (this.#recent.length > RECENT_SUMMARIES) this.#recent.shift();
-		return summary;
 	}
 
 	dispose(): void {

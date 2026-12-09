@@ -4,7 +4,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { STEP_SUMMARY_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { STEP_SUMMARY_MARKER } from "../src/ui/overlays/panels/usage-row";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -90,5 +93,48 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		expect(blocks.at(-1)).toContain(USAGE_TS_LABEL);
 		expect(blocks.at(-1)).toContain(USAGE_LABEL);
 		expect(blocks.at(-1)).not.toContain("done");
+	});
+});
+
+describe("UiHelpers.renderSessionContext step captions", () => {
+	const bashTurn: AgentMessage[] = [
+		assistant([{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun check" } }]),
+		{
+			role: "toolResult",
+			toolCallId: "b1",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			timestamp: USAGE_TS,
+			isError: false,
+		},
+	];
+
+	/** The usage row of `bashTurn` rebuilt from a session that stored a caption for the turn stamped `USAGE_TS`. */
+	function rebuiltUsageRow(stepSummaries: boolean): string | undefined {
+		const sessionManager = SessionManager.inMemory(process.cwd());
+		sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, {
+			messageTimestamp: USAGE_TS,
+			summary: "Ran the build checks",
+		});
+		const ctx = createInteractiveModeContext({
+			sessionManager,
+			settings: Settings.isolated({ "display.showTokenUsage": true, "display.stepSummaries": stepSummaries }),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
+		helpers.renderSessionContext({ messages: bashTurn } as SessionContext);
+		return blockTexts(ctx).find(text => text.includes(USAGE_LABEL));
+	}
+
+	it("shows the caption stored for a step on its rebuilt usage row", () => {
+		const row = rebuiltUsageRow(true);
+		expect(row).toContain(`${STEP_SUMMARY_MARKER} Ran the build checks`);
+		expect(row).toContain(USAGE_TS_LABEL);
+	});
+
+	it("leaves the usage row bare while display.stepSummaries is off", () => {
+		const row = rebuiltUsageRow(false);
+		expect(row).toContain(USAGE_TS_LABEL);
+		expect(row).not.toContain("Ran the build checks");
 	});
 });

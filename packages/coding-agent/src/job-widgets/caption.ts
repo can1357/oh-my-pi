@@ -4,12 +4,13 @@
  * model writes it once per job, from the command and the intent it was
  * started with; it never sees the job's output.
  */
-import { shortenEmbeddedPaths } from "../utils/render-utils";
-import { prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
+import { prompt, truncate } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import systemPrompt from "../prompts/system/job-caption-system.md" with { type: "text" };
 import userPrompt from "../prompts/system/job-caption-user.md" with { type: "text" };
-import { completeWidgetRequest, type ModelJobWidgetAuthorOptions, redactWidgetSample } from "./author";
+import { normalizeCaption } from "../utils/caption";
+import { completeSideRequest } from "../utils/side-request";
+import { type ModelJobWidgetAuthorOptions, redactWidgetSample } from "./author";
 import type { JobWidgetBrief } from "./types";
 
 /**
@@ -46,18 +47,7 @@ export function needsJobCaption(command: string): boolean {
 
 /** The caption in a model reply: its first non-empty line as plain text with home paths shortened, unquoted, without list markers or a final period. */
 export function normalizeJobCaption(reply: string): string | undefined {
-	const line = reply
-		.split("\n")
-		.map(text => text.trim())
-		.find(text => text.length > 0);
-	if (!line) return undefined;
-	const caption = sanitizeText(line)
-		.replace(/^(?:[-*•]\s+|caption:\s*)/i, "")
-		.replace(/^["'`“”]+|["'`“”]+$/g, "")
-		.replace(/\s+/g, " ")
-		.replace(/\.$/, "")
-		.trim();
-	return caption ? truncate(shortenEmbeddedPaths(caption), MAX_CAPTION_CHARS) : undefined;
+	return normalizeCaption(reply, MAX_CAPTION_CHARS);
 }
 
 /** A {@link JobCaptionWriter} backed by the `widget` model role. */
@@ -65,9 +55,10 @@ export function createModelJobCaptionWriter(options: ModelJobWidgetAuthorOptions
 	return async ({ command, intent, timeoutSec }, signal) => {
 		const obfuscate = options.obfuscate?.();
 		const redact = (text: string): string => redactWidgetSample(text, obfuscate);
-		const response = await completeWidgetRequest(
+		const response = await completeSideRequest(
 			options,
 			{
+				role: "widget",
 				systemPrompt,
 				prompt: prompt.render(userPrompt, {
 					intent: intent ? truncate(redact(intent), MAX_INTENT_CHARS) : undefined,

@@ -497,9 +497,7 @@ export class UiHelpers {
 		let pendingReadUsageCallIds: string[] | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
 		let turnStartedAt: number | undefined;
-		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
-			? stepSummariesFromEntries(ctx.viewSession.sessionManager.getEntries())
-			: undefined;
+		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings) ? stepSummariesFromEntries(entries) : undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
