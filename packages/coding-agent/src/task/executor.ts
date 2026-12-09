@@ -183,6 +183,7 @@ import {
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
 	cfgTaskAgentIdleTtlMs,
+	cfgTaskMaxIdleAgents,
 	cfgTaskMaxRuntimeMs,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
@@ -4520,6 +4521,8 @@ export async function finalizeSubagentLifecycle(args: {
 	keepAlive: boolean;
 	isolated: boolean;
 	agentIdleTtlMs: number;
+	/** Cap on finished subagents kept idle with a live session; <= 0 disables. */
+	maxIdleAgents: number;
 	reviveSession: AgentReviver | null;
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
@@ -4624,6 +4627,7 @@ export async function finalizeSubagentLifecycle(args: {
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
+			maxIdleAgents: args.maxIdleAgents,
 			revive: args.reviveSession ?? undefined,
 			onRelease: args.onRelease,
 		},
@@ -5488,6 +5492,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// TTL before an adopted idle subagent is parked by the lifecycle manager.
 	// <= 0 disables parking (the session stays live until process teardown).
 	const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0);
+	// Beyond this many idle live subagents, the longest-idle are parked at once. <= 0 disables.
+	const maxIdleAgents = Math.trunc(Number(cfgTaskMaxIdleAgents.get(settings)) || 0);
 	const pendingJobs = pendingJobsPolicy(settings, options.parentAgentId, worktree !== undefined);
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
@@ -6460,6 +6466,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					keepAlive: options.keepAlive !== false,
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
+					maxIdleAgents,
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,

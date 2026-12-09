@@ -179,7 +179,8 @@ Every subagent is a separate model session, so parallel work multiplies requests
 | `task.maxConcurrency` | `32` | How many subagents run at once. Extra ones queue. `0` is unlimited. |
 | `task.softRequestBudget` | `200` | Requests a subagent may make before omp asks it to wrap up. At 1.5 times the budget, omp stops it and takes its partial findings. `0` disables the guard. `scout` and `sonic` are capped at 100. |
 | `task.maxRuntimeMs` | `0` | Wall-clock limit per subagent in milliseconds. `0` means no limit. |
-| `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` keeps idle agents live until exit. |
+| `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` turns the timer off; `task.maxIdleAgents` still applies. |
+| `task.maxIdleAgents` | `16` | How many finished subagents stay in memory at once. Past this, the ones idle longest are parked right away, before their idle timer runs out. `0` removes the limit. |
 | `task.maxRecursionDepth` | `1` | Generations of subagents allowed. |
 | `task.eager` | `default` | How strongly the main agent is pushed to delegate: `default`, `preferred`, or `always`. |
 

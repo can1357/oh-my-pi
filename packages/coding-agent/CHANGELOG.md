@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `task.maxIdleAgents` (default 16): at most this many finished subagents stay live in memory; beyond it, the ones idle longest are parked to disk right away and revive when messaged, so long sessions with hundreds of subagents no longer run out of memory. `0` removes the limit
 - Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
 - Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
 - Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
