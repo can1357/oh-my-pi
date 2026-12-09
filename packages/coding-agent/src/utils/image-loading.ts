@@ -25,6 +25,13 @@ import { decodeStillImageJpeg, VideoError, videoMimeForPath } from "./video";
  */
 const MAX_VIDEO_INPUT_BYTES = 7_500_000;
 
+/**
+ * Videos one request may inline. Every turn rebuilds the provider messages, and
+ * a video costs the same bytes each time, so the boundary stops reading files
+ * past this count; later videos keep their contact-sheet preview.
+ */
+const MAX_VIDEO_INPUTS_PER_REQUEST = 4;
+
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
 const SVG_IMAGE_MAX_EDGE_PX = 2048;
 const MODEL_BOUNDARY_IMAGE_CACHE_MAX_SIZE = 64 * 1024 * 1024;
@@ -261,6 +268,15 @@ export interface NormalizeModelContextImagesOptions {
 	resize?: ImageResizeOptions;
 	/** Inverse of `images.noAutoResize`. When false, images keep their size except WebP for models that cannot decode it. */
 	autoResize: boolean;
+	/** Base for a relative attachment source path; callers pass the session cwd. */
+	cwd?: string;
+	/**
+	 * Read video bytes into the payload now. Admission callers leave this off:
+	 * the persisted message keeps only the source path, because session
+	 * persistence truncates large base64 and corrupts a stored video. The
+	 * provider boundary reads the file per request instead.
+	 */
+	videoBytes?: boolean;
 }
 
 /**
@@ -274,36 +290,61 @@ function webpConversionResize(autoResize: boolean, resize?: ImageResizeOptions):
 }
 
 /**
- * Attach the native video a preview block stands for, when the target model
- * declares `video` input. Providers without video input keep the contact-sheet
- * image, and an oversized or unreadable file stays a preview too; the hidden
- * video-attachment notice still gives the model the file path.
+ * Persist the source a video preview block stands for, without its bytes.
+ * Session persistence truncates base64 past its size cap, so storing the video
+ * here would corrupt it on resume; only the path and MIME type ride the
+ * message, and {@link loadVideoBytes} reads the file when a request needs it.
  *
- * Runs once at admission: the payload rides the persisted user message, so a
- * later replay onto the same model re-sends the video without another read.
+ * Tagging is unconditional: a session that switches to a video model later
+ * must still find the earlier attachments.
  */
-async function attachModelBoundaryVideo(image: ImageContent, model: Model | undefined): Promise<ImageContent> {
-	if (!model?.input.includes("video") || image.video) return image;
+async function attachVideoSource(image: ImageContent, cwd: string | undefined): Promise<ImageContent> {
+	if (image.video) return image;
 	const source = imageAttachmentSource(image);
 	if (source?.kind !== "video") return image;
 	try {
-		const resolved = await resolveReadPath(source.path, process.cwd());
-		const file = Bun.file(resolved);
-		const stat = await file.stat();
+		const resolved =
+			path.isAbsolute(source.path) || cwd === undefined ? source.path : await resolveReadPath(source.path, cwd);
 		const mimeType = videoMimeForPath(resolved);
-		if (!mimeType || stat.size === 0 || stat.size > MAX_VIDEO_INPUT_BYTES) {
+		if (!mimeType) {
 			logger.warn("Video attachment kept as preview frames", {
 				path: resolved,
-				bytes: stat.size,
-				limit: MAX_VIDEO_INPUT_BYTES,
-				reason: mimeType ? "size" : "unsupported-container",
+				reason: "unsupported-container",
 			});
 			return image;
 		}
-		const data = Buffer.from(await file.arrayBuffer()).toBase64();
-		return { ...image, video: { data, mimeType } };
+		return { ...image, video: { path: resolved, mimeType } };
 	} catch (error) {
-		logger.warn("Video attachment could not be loaded for native input", { path: source.path, err: error });
+		logger.warn("Video attachment source could not be resolved", { path: source.path, err: error });
+		return image;
+	}
+}
+
+/**
+ * Read a video attachment's bytes for the request that carries it, when the
+ * target model declares `video` input. Providers without video input, an
+ * oversized or unreadable file, and a request past its video allowance keep
+ * the contact-sheet preview; the hidden video-attachment notice still gives
+ * the model the file path.
+ */
+async function loadVideoBytes(image: ImageContent, model: Model | undefined): Promise<ImageContent> {
+	const video = image.video;
+	if (!model?.input.includes("video") || !video?.path || video.data || video.url) return image;
+	try {
+		const file = Bun.file(video.path);
+		const stat = await file.stat();
+		if (stat.size === 0 || stat.size > MAX_VIDEO_INPUT_BYTES) {
+			logger.warn("Video attachment kept as preview frames", {
+				path: video.path,
+				bytes: stat.size,
+				limit: MAX_VIDEO_INPUT_BYTES,
+				reason: "size",
+			});
+			return image;
+		}
+		return { ...image, video: { ...video, data: (await file.bytes()).toBase64() } };
+	} catch (error) {
+		logger.warn("Video attachment could not be loaded for native input", { path: video.path, err: error });
 		return image;
 	}
 }
@@ -345,16 +386,21 @@ export async function normalizeModelContextImages(
 			// Preserve existing caller behavior for decode/resize failures: keep the
 			// user's image block rather than dropping it from the turn.
 		}
-		// A video-backed preview carries the media a model with `video` input reads.
-		normalized.push(await attachModelBoundaryVideo(entry, options.model));
+		// Keep the video's source on the persisted block; only the provider
+		// boundary reads its bytes, so a resumed session never replays a
+		// truncated payload.
+		entry = await attachVideoSource(entry, options.cwd);
+		if (options.videoBytes) entry = await loadVideoBytes(entry, options.model);
+		normalized.push(entry);
 	}
 	return normalized;
 }
 
 /**
- * Rewrites historical/resumed WebP blocks in the ephemeral provider request.
- * Persisted session messages remain untouched, while STB-backed local servers
- * never receive a format they cannot decode.
+ * Rewrites historical/resumed blocks in the ephemeral provider request.
+ * Persisted session messages remain untouched: STB-backed local servers never
+ * receive a WebP they cannot decode, and a video attachment's bytes are read
+ * from its source path here rather than replayed from the session.
  * `autoResize` is the inverse of `images.noAutoResize`: false keeps the re-encoded WebP at full size, as admission does.
  */
 export async function normalizeModelContextMessages(
@@ -362,7 +408,10 @@ export async function normalizeModelContextMessages(
 	model: Model | undefined,
 	autoResize: boolean,
 ): Promise<Message[]> {
-	if (!modelLacksWebpSupport(model)) return messages;
+	const convertWebP = modelLacksWebpSupport(model);
+	const supportsVideo = model?.input.includes("video") === true;
+	if (!convertWebP && !supportsVideo) return messages;
+	let videoAllowance = MAX_VIDEO_INPUTS_PER_REQUEST;
 	let output: Message[] | undefined;
 	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
 		const message = messages[messageIndex]!;
@@ -372,25 +421,46 @@ export async function normalizeModelContextMessages(
 			: undefined;
 		const providerPayloadChanged = hasNativePayload && normalizedProviderPayload !== message.providerPayload;
 		let content: Array<(typeof message.content)[number]> | undefined;
+		let contentChanged = false;
+		let imageChanged = false;
 		if (typeof message.content !== "string") {
 			for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
 				const part = message.content[partIndex]!;
-				if (part.type !== "image" || !isWebPImage(part)) {
-					content?.push(part);
-					continue;
+				let next = part;
+				if (part.type === "image") {
+					if (convertWebP && isWebPImage(part)) {
+						next =
+							(await memoizedStbImageNormalization(part, webpConversionResize(autoResize))) ??
+							createUndecodableStbImageOmission();
+						imageChanged = true;
+					} else if (
+						supportsVideo &&
+						videoAllowance > 0 &&
+						part.video?.path &&
+						!part.video.data &&
+						!part.video.url
+					) {
+						const loaded = await loadVideoBytes(part, model);
+						if (loaded !== part) {
+							next = loaded;
+							videoAllowance--;
+						}
+					}
 				}
-				content ??= message.content.slice(0, partIndex);
-				const normalized = await memoizedStbImageNormalization(part, webpConversionResize(autoResize));
-				content.push(normalized ?? createUndecodableStbImageOmission());
+				if (next !== part) {
+					content ??= message.content.slice(0, partIndex);
+					contentChanged = true;
+				}
+				content?.push(next);
 			}
 		}
-		if (!content && !providerPayloadChanged) continue;
+		if (!contentChanged && !providerPayloadChanged) continue;
 		output ??= messages.slice();
 		const normalizedMessage = { ...message, ...(content ? { content } : {}) } as Message;
 		if (normalizedMessage.role === "user" || normalizedMessage.role === "developer") {
 			if (providerPayloadChanged) {
 				normalizedMessage.providerPayload = normalizedProviderPayload;
-			} else if (content) {
+			} else if (imageChanged) {
 				// Native Responses history takes precedence over message content. If an
 				// image changed but no matching native image was found, discard the opaque
 				// replay payload rather than risk resending stale bytes.

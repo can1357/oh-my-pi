@@ -40,31 +40,17 @@ provider "qianwenai" {
 	thinking-format "qwen"
 	thinking-mode "effort"
 	supports-developer-role #false
-	class "qwen" {
-		revision ">=3.6 <3.8" {
-			thinking-efforts "minimal" "low" "medium" "high"
-		}
-		revision ">=3.8 <3.9" {
-			supports-reasoning-effort #true
-		}
-	}
-	// Qwen4 steers thinking depth through OpenAI `reasoning_effort` and
-	// replays reasoning_content across turns (preserve_thinking defaults on).
+	// The seeds carry input, costs, limits and the low/high/xhigh ladder. Qwen4
+	// steers thinking depth through OpenAI `reasoning_effort` and replays
+	// reasoning_content across turns (preserve_thinking defaults on).
 	models "qwen4-max" "qwen4-35b-a3b" {
 		thinking-upgrade-neutral #true
-		supports-reasoning-effort #true
 		replay-reasoning-content #true
-		input-modalities "text" "image" "video"
 		when-thinking {
 			thinking-format "openai"
 			extra-body {
 				enable_thinking #true
 			}
 		}
-	}
-	// Both models serve the low/high/xhigh ladder from a high default.
-	models "qwen4-max" "qwen4-35b-a3b" {
-		thinking-efforts "low" "high" "xhigh"
-		thinking-default-level "high"
 	}
 }

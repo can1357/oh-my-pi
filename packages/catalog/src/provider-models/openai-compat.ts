@@ -125,8 +125,12 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown): InputModality[] {
+	const input: InputModality[] = ["text"];
+	if (!Array.isArray(value)) return input;
+	if (value.includes("image")) input.push("image");
+	if (value.includes("video")) input.push("video");
+	return input;
 }
 
 /**
@@ -2375,7 +2379,7 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const input: InputModality[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]

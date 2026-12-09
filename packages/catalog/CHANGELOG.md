@@ -10,6 +10,9 @@
 - Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
 - Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
 - Added Google Search grounding to Google AI Ultra plan models
+- Added the `qianwenai` provider for 千问AI平台 (Alibaba Cloud Model Studio's China platform, `https://maas.qianwenaiapi.com/compatible-mode/v1`): `/login qianwenai` or `QIANWENAI_API_KEY`, with Qwen4-Max and Qwen4-35B-A3B seeds (text, image and video input; `low`/`high`/`xhigh` effort from a `high` default) and live `/models` discovery ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
+- Added `video` as a model input modality, with Qwen4 rows on QwenCloud Token Plan and 千问AI平台 declaring text, image and video input ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
+- OpenRouter's Qwen4 rows (`qwen/qwen4-max`, `qwen/qwen4-35b-a3b`) now report the video input their `architecture.input_modalities` advertises ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
 
 ### Changed
 
@@ -30,14 +33,6 @@
 - Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
 - Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
 
-- Added the `qianwenai` provider for 千问AI平台 (Alibaba Cloud Model Studio's China platform, `https://maas.qianwenaiapi.com/compatible-mode/v1`): `/login qianwenai` or `QIANWENAI_API_KEY`, with Qwen4-Max and Qwen4-35B-A3B seeds (text, image and video input; `low`/`high`/`xhigh` effort from a `high` default) and live `/models` discovery ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
-- OpenRouter's Qwen4 rows (`qwen/qwen4-max`, `qwen/qwen4-35b-a3b`) now declare video input, matching their advertised `input_modalities` ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
-- Model input modalities now include `video`, and Qwen4-Max rows on QwenCloud Token Plan declare text, image and video input, matching the published Model Studio contract ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore))
-- Added the `lithosai` provider for LithosAI's hosted inference engine (`https://api.lithosai.cloud/v1`). The organization-scoped `/v1/models` roster is discovered at runtime and keyed on both the credential and the endpoint, so no rows are frozen into the catalog ([#14206](https://github.com/can1357/oh-my-pi/pull/14206) by [@iacore](https://github.com/iacore))
-- Added Verda Inference provider: `/login verda` or `VERDA_INFERENCE_API_KEY`, with Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017 ([#19496](https://github.com/can1357/oh-my-pi/pull/19496) by [@EzgiTastan](https://github.com/EzgiTastan))
-- Local text counts now use Google’s published tokenizers for supported Gemini 2.0–3.5 models, Gemma 3 270M/1B/4B/12B/27B, and Gemma 4 E4B.
-- Gemini 4 Argon, Hydrogen, Carbon and Neon (and their effort variants) now count tokens with the local `gemini4` tokenizer, reconstructed from billed usage. `-fast` variants keep the existing fallback.
-- Local text counts for Xiaomi MiMo V2.x, MiniMax M1–M3.x, Meta Muse Spark, Wonder, Ember and Glimmer, and Llama 4 now use the models' published tokenizers instead of the OpenAI fallback.
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

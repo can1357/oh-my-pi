@@ -7,16 +7,6 @@ class "qwen" {
 		"together" "venice" "wafer-serverless" "zenmux" {
 		thinking-efforts "minimal" "low" "medium" "high"
 	}
-	// Qwen4's chat template accepts only low/high/xhigh and raises on `medium`
-	// (see llama.cpp.kdl's revision >= 4 ladder); hosted Qwen4 rows keep their
-	// own upstream ladders until models.json is regenerated, so no override here.
-	// OpenRouter's `/api/v1/models` `architecture.input_modalities` lists
-	// "video" for qwen/qwen4-max and qwen/qwen4-35b-a3b.
-	on "openrouter" {
-		revision ">=4" {
-			input-modalities "text" "image" "video"
-		}
-	}
 	on "aimlapi" "coreweave" "venice" "zenmux" {
 		// residue: the dated 235B thinking SKU cannot disable reasoning; the
 		// old range selector leaned on size-token misparses (3.235) and is

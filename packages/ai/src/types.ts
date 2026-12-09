@@ -1151,10 +1151,16 @@ export interface ProviderFileReference {
 
 /** Native video carried by an {@link ImageContent} preview block. */
 export interface VideoPayload {
-	/** Base64-encoded video bytes. */
+	/** Base64-encoded video bytes, read at the provider boundary. */
 	data?: string;
 	/** Remote URL serving the same bytes; providers that fetch media may prefer it. */
 	url?: string;
+	/**
+	 * Local file the attachment previews. Persisted instead of `data`, because
+	 * session persistence truncates large base64; the provider boundary reads
+	 * the file per request so a resumed session sends intact bytes.
+	 */
+	path?: string;
 	/** Video MIME type, e.g. `video/mp4`. */
 	mimeType: string;
 }

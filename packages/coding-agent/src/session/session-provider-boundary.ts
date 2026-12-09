@@ -310,7 +310,11 @@ export class SessionProviderBoundary {
 	 * attached-file messages pass it, so every other caller keeps the default cap.
 	 */
 	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
+		return normalizeModelContextImages(images, {
+			model: this.#host.model(),
+			autoResize,
+			cwd: this.#host.sessionManager.getCwd(),
+		});
 	}
 
 	/**
