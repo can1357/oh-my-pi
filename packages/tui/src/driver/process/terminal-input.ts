@@ -14,7 +14,7 @@ import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader 
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
-import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
+import { cellAspectOverride, rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
 import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
@@ -360,7 +360,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
-		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
+		this.#windowsTerminal = detected.identity.id === "windowsTerminal" && cellAspectOverride(env) === null;
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);

@@ -1051,6 +1051,18 @@ describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
 		expect(h.input.capabilities.cellAspect).toBe(0.6);
 	});
 
+	it("uses PI_TUI_CELL_ASPECT over Windows Terminal's settings, which it never reads", async () => {
+		const wt = settingsReader();
+		const env = { ...WT.env, PI_TUI_CELL_ASPECT: " 0.7 " };
+		const h = await started({ env, platform: "linux", windowsTerminalCell: wt.read });
+		expect(h.input.capabilities.cellAspect).toBe(0.7);
+		resize(h.stdout, 120, 40);
+		h.clock.advance(1000);
+		expect(wt.reads).toHaveLength(0);
+		const ignored = await started({ env: { PI_TUI_CELL_ASPECT: "wide" }, platform: "linux" });
+		expect(ignored.input.capabilities.cellAspect).toBeNull();
+	});
+
 	it.each([
 		["a plain terminal", {}],
 		["Windows Terminal over SSH", { WT_SESSION: "x", SSH_CONNECTION: "a 1 b 22" }],

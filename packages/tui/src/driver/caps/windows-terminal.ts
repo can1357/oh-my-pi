@@ -1,27 +1,36 @@
 /**
- * Windows Terminal's displayed text-cell shape, read from its settings file.
+ * Windows Terminal's displayed text-cell shape, from its settings and fonts.
  *
  * WT answers `CSI 16 t` / `CSI 14 t` with SIXEL's fixed virtual 10x20 cell and
- * its renderer stretches every 10x20 SIXEL cell into the font's real cell. When
- * a profile reshapes the cell (`font.cellWidth` / `font.cellHeight`) images
- * laid out in 10x20 cells display squashed, and no VT query reports the font
- * cell. The settings file is the only source. WT rounds the cell to device
- * pixels at a DPI we cannot know, so the ratio returned here is an estimate.
+ * its renderer stretches every 10x20 SIXEL cell into the font's real cell, so
+ * images laid out in 10x20 cells display squashed whenever the real cell is
+ * not 1:2. No VT query reports the real cell. It is rebuilt here the way WT's
+ * Atlas renderer builds it: the profile's font (settings.json, its defaults
+ * and JSON fragments), that font's metrics from the installed font file, the
+ * `cellWidth` / `cellHeight` overrides, and on native Windows the DPI of the
+ * window WT rounds the cell to device pixels at.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { Env } from "../mux/detect";
 import { isWsl } from "./env";
+import { type CellFontMetrics, type FontIo, findCellFontMetrics } from "./font-metrics";
+import { consoleOwnerDpi, systemDpiViaInterop } from "./windows-dpi";
 
-/** WT's default font size in points. */
+/** WT's default font face and size in points (`DEFAULT_FONT_FACE` / `DEFAULT_FONT_SIZE`). */
+const DEFAULT_FONT_FACE = "Cascadia Mono";
 const DEFAULT_FONT_SIZE_PT = 12;
-/** Estimated advance width of a monospace font, in em. */
+/** Estimated advance width of a monospace font in em, when its file is not found. */
 const ADVANCE_EM = 0.6;
-/** Estimated line height of a font, in em. */
+/** Estimated line height of a font in em, when its file is not found. */
 const LINE_HEIGHT_EM = 1.2;
-/** DIP per point. */
-const DIP_PER_PT = 4 / 3;
+/** The DPI WT's sizes are relative to (DIP). */
+const BASE_DPI = 96;
+/** `RUNTIME_GENERATED_PROFILE_NAMESPACE_GUID`, in network byte order. */
+const PROFILE_NAMESPACE = Uint8Array.from([
+	0xf6, 0x5d, 0xdb, 0x7e, 0x70, 0x6b, 0x44, 0x99, 0x8a, 0x50, 0x40, 0x31, 0x3c, 0xaf, 0x51, 0x0a,
+]);
 
 const PACKAGE_DIRS = [
 	"Microsoft.WindowsTerminal_8wekyb3d8bbwe",
@@ -57,6 +66,61 @@ function findProfile(settings: Json, profileId: string | undefined): Json | unde
 	);
 }
 
+/** WT's `Utils::CreateV5Uuid`: SHA-1 over the namespace and the UTF-16LE name. */
+function v5Uuid(namespace: Uint8Array, name: string): Uint8Array {
+	const hasher = new Bun.CryptoHasher("sha1");
+	hasher.update(namespace);
+	hasher.update(Buffer.from(name, "utf16le"));
+	const bytes = hasher.digest().subarray(0, 16);
+	bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+	bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+	return bytes;
+}
+
+function formatGuid(bytes: Uint8Array): string {
+	const hex = Buffer.from(bytes).toString("hex");
+	return `{${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}}`;
+}
+
+/** A fragment file's profiles, tagged with the fragment source (its folder name). */
+export interface Fragment {
+	readonly source: string;
+	readonly settings: unknown;
+}
+
+/**
+ * The GUID WT gives a fragment profile: its own `guid`, else one generated from
+ * the fragment source and profile name (`Profile::_GenerateGuidForProfile`).
+ */
+function fragmentProfileGuid(profile: Json, source: string): string | undefined {
+	if (typeof profile.guid === "string") return profile.guid;
+	if (typeof profile.name !== "string") return undefined;
+	return formatGuid(v5Uuid(v5Uuid(PROFILE_NAMESPACE, source), profile.name));
+}
+
+/**
+ * The fragment layers under a profile, most important first. WT parents a
+ * profile with `profiles.defaults` first, then fragments that `updates` it,
+ * then the fragment that defines it (`SettingsLoader::FinalizeLayering`), so a
+ * fragment's font only shows through keys the user's defaults leave unset.
+ */
+function fragmentLayers(fragments: readonly Fragment[], profileId: string): Json[] {
+	const updates: Json[] = [];
+	const defines: Json[] = [];
+	for (const fragment of fragments) {
+		for (const entry of profileList(asObject(fragment.settings) ?? {})) {
+			const profile = asObject(entry);
+			if (profile === undefined) continue;
+			if (sameGuid(profile.updates, profileId)) updates.push(profile);
+			else if (profile.updates === undefined) {
+				const guid = fragmentProfileGuid(profile, fragment.source);
+				if (guid !== undefined && sameGuid(guid, profileId)) defines.push(profile);
+			}
+		}
+	}
+	return [...updates.reverse(), ...defines];
+}
+
 /**
  * Resolves a font property across profile then defaults. Mirrors WT's
  * `FontConfig::LayerJson`: a layer with a `font` object reads only
@@ -74,11 +138,14 @@ function fontProperty(layers: readonly (Json | undefined)[], key: string, legacy
 
 const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(.*)$/;
 
-/** Mirrors WT's `CSSLengthPercentage::FromString`; returns DIP or undefined when unset. */
-function resolveLength(value: unknown, em: number): number | undefined {
-	let dip: number;
+/**
+ * Mirrors WT's `CSSLengthPercentage` (`FromString` + `Resolve`): a length in
+ * device pixels, or undefined when unset or invalid.
+ */
+function resolveLength(value: unknown, fontPx: number, advancePx: number, dpi: number): number | undefined {
+	let px: number;
 	if (typeof value === "number") {
-		dip = value * em;
+		px = value * fontPx;
 	} else if (typeof value === "string") {
 		// `wcstof` skips leading whitespace only; any trailing text makes the suffix invalid.
 		const match = LENGTH_RE.exec(value.trimStart());
@@ -86,19 +153,19 @@ function resolveLength(value: unknown, em: number): number | undefined {
 		const n = Number.parseFloat(match[1]);
 		switch (match[2]) {
 			case "":
-				dip = n * em;
+				px = n * fontPx;
 				break;
 			case "%":
-				dip = (n / 100) * em;
+				px = (n / 100) * fontPx;
 				break;
 			case "px":
-				dip = n;
+				px = (n / BASE_DPI) * dpi;
 				break;
 			case "pt":
-				dip = n * DIP_PER_PT;
+				px = (n / 72) * dpi;
 				break;
 			case "ch":
-				dip = n * ADVANCE_EM * em;
+				px = n * advancePx;
 				break;
 			default:
 				return undefined;
@@ -106,41 +173,100 @@ function resolveLength(value: unknown, em: number): number | undefined {
 	} else {
 		return undefined;
 	}
-	return Number.isFinite(dip) && dip > 0 ? dip : undefined;
+	return Number.isFinite(px) && px > 0 ? px : undefined;
+}
+
+/** The font settings WT renders a profile's cells with. */
+export interface FontConfig {
+	/** `font.face` split at commas: WT uses the first installed family. */
+	readonly faces: readonly string[];
+	readonly sizePt: number;
+	readonly cellWidth: unknown;
+	readonly cellHeight: unknown;
 }
 
 /**
- * Displayed width/height of a text cell for `profileId` (or the default
- * profile), or null when the profile does not reshape the cell.
+ * The font config of `profileId` (or the default profile), layered as WT does:
+ * the profile, `profiles.defaults`, then the fragments that update or define it.
  */
-export function cellAspectFromSettings(settings: unknown, profileId: string | undefined): number | null {
-	const root = asObject(settings);
-	if (root === undefined) return null;
+export function fontConfigFromSettings(
+	settings: unknown,
+	profileId: string | undefined,
+	fragments: readonly Fragment[] = [],
+): FontConfig {
+	const root = asObject(settings) ?? {};
 	const defaults = Array.isArray(root.profiles) ? undefined : asObject(asObject(root.profiles)?.defaults);
-	const layers = [findProfile(root, profileId), defaults];
+	const profile = findProfile(root, profileId);
+	const id = profileId ?? (typeof profile?.guid === "string" ? profile.guid : undefined);
+	const layers = [profile, defaults, ...(id === undefined ? [] : fragmentLayers(fragments, id))];
+	const face = fontProperty(layers, "face", "fontFace");
+	const faces = (typeof face === "string" ? face : "")
+		.split(",")
+		.map(f => f.trim())
+		.filter(Boolean);
 	const size = fontProperty(layers, "size", "fontSize");
-	const sizePt = typeof size === "number" && Number.isFinite(size) && size > 0 ? size : DEFAULT_FONT_SIZE_PT;
-	const em = sizePt * DIP_PER_PT;
-	const width = resolveLength(fontProperty(layers, "cellWidth"), em);
-	const height = resolveLength(fontProperty(layers, "cellHeight"), em);
-	if (width === undefined && height === undefined) return null;
-	return (width ?? ADVANCE_EM * em) / (height ?? LINE_HEIGHT_EM * em);
+	const sizePt =
+		typeof size === "number" && Number.isFinite(size) && size > 0
+			? Math.min(100, Math.max(1, size))
+			: DEFAULT_FONT_SIZE_PT;
+	return {
+		// WT falls back to its default face when none of the configured ones is installed.
+		faces: faces.some(f => f.toLowerCase() === DEFAULT_FONT_FACE.toLowerCase())
+			? faces
+			: [...faces, DEFAULT_FONT_FACE],
+		sizePt,
+		cellWidth: fontProperty(layers, "cellWidth"),
+		cellHeight: fontProperty(layers, "cellHeight"),
+	};
 }
 
-/** Filesystem access used to locate settings; injectable for tests. */
-export interface WtSettingsIo {
+/**
+ * Displayed cell width/height the way WT's Atlas renderer sizes it
+ * (`AtlasEngine::_resolveFontMetrics`). With `dpi` both sides round to device
+ * pixels as WT's do; without it the unrounded ratio is the best estimate.
+ * Null when neither the font's metrics nor a cell override is known.
+ */
+export function cellAspectFromFont(
+	config: FontConfig,
+	metrics: CellFontMetrics | null,
+	dpi: number | null,
+): number | null {
+	const fontPx = (config.sizePt * (dpi ?? BASE_DPI)) / 72;
+	const advancePx = (metrics?.zeroAdvance ?? ADVANCE_EM) * fontPx;
+	const lineHeightPx = (metrics?.lineHeight ?? LINE_HEIGHT_EM) * fontPx;
+	const width = resolveLength(config.cellWidth, fontPx, advancePx, dpi ?? BASE_DPI);
+	const height = resolveLength(config.cellHeight, fontPx, advancePx, dpi ?? BASE_DPI);
+	if (metrics === null && width === undefined && height === undefined) return null;
+	if (dpi === null) return (width ?? advancePx) / (height ?? lineHeightPx);
+	return Math.max(1, Math.round(width ?? advancePx)) / Math.max(1, Math.round(height ?? lineHeightPx));
+}
+
+/** Filesystem and window access used to locate settings and fonts; injectable for tests. */
+export interface WtSettingsIo extends FontIo {
 	/** Reads a UTF-8 file; rejects with ENOENT when missing. */
 	readText(file: string): Promise<string>;
-	/** Lists directory entry names. */
-	readDir(dir: string): Promise<string[]>;
 	/** Modification time in ms. */
 	mtimeMs(file: string): Promise<number>;
+	/**
+	 * DPI WT renders this console at: the hosting window's on native Windows
+	 * (`windowsDir` unused), the system DPI through `<windowsDir>\System32\reg.exe`
+	 * under WSL. Null when unknown.
+	 */
+	windowDpi(native: boolean, windowsDir: string): Promise<number | null>;
 }
 
 const realIo: WtSettingsIo = {
 	readText: file => Bun.file(file).text(),
 	readDir: dir => fs.readdir(dir),
+	readBytes: async (file, offset, length) =>
+		new Uint8Array(
+			await Bun.file(file)
+				.slice(offset, offset + length)
+				.arrayBuffer(),
+		),
 	mtimeMs: async file => (await fs.stat(file)).mtimeMs,
+	windowDpi: async (native, windowsDir) =>
+		native ? consoleOwnerDpi() : systemDpiViaInterop(path.posix.join(windowsDir, "System32", "reg.exe")),
 };
 
 function decodeMountField(field: string): string {
@@ -237,6 +363,61 @@ interface ParsedSettings {
 	mtimeMs: number;
 }
 
+/** Reads every fragment under the `Fragments` roots: `<root>/<source>/*.json`, as WT loads them. */
+async function readFragments(
+	roots: readonly string[],
+	io: WtSettingsIo,
+	join: (...parts: string[]) => string,
+): Promise<Fragment[]> {
+	const listDir = async (dir: string): Promise<string[]> => {
+		try {
+			return await io.readDir(dir);
+		} catch (error) {
+			if (!isEnoent(error))
+				logger.debug("pi-tui: listing Windows Terminal fragments failed", { dir, error: String(error) });
+			return [];
+		}
+	};
+	const fragments: Fragment[] = [];
+	for (const root of roots) {
+		for (const source of await listDir(root)) {
+			const dir = join(root, source);
+			for (const name of await listDir(dir)) {
+				if (!name.toLowerCase().endsWith(".json")) continue;
+				try {
+					fragments.push({ source, settings: Bun.JSON5.parse(await io.readText(join(dir, name))) });
+				} catch (error) {
+					logger.debug("pi-tui: reading a Windows Terminal fragment failed", { dir, name, error: String(error) });
+				}
+			}
+		}
+	}
+	return fragments;
+}
+
+/** Font lookups per io (per process in production): settings re-reads after resizes reuse them. */
+const fontMetricsCache = new WeakMap<FontIo, Map<string, Promise<CellFontMetrics | null>>>();
+
+function cachedFontMetrics(
+	faces: readonly string[],
+	dirs: readonly string[],
+	io: FontIo,
+	join: (...parts: string[]) => string,
+): Promise<CellFontMetrics | null> {
+	let cache = fontMetricsCache.get(io);
+	if (cache === undefined) {
+		cache = new Map();
+		fontMetricsCache.set(io, cache);
+	}
+	const key = `${faces.join(",")}\0${dirs.join("\0")}`;
+	let lookup = cache.get(key);
+	if (lookup === undefined) {
+		lookup = findCellFontMetrics(faces, dirs, io, join);
+		cache.set(key, lookup);
+	}
+	return lookup;
+}
+
 interface Candidate {
 	file: string;
 	/** LocalAppData directory the file belongs to. */
@@ -256,8 +437,9 @@ async function readSettings(file: string, io: WtSettingsIo): Promise<ParsedSetti
 }
 
 /**
- * Displayed cell width/height of the running Windows Terminal profile, read
- * from WT's settings.json. Null when unknown or the cell is not reshaped.
+ * Displayed cell width/height of the running Windows Terminal profile, from
+ * WT's settings, fragments and the profile's installed font. Null when no
+ * settings are found, or neither the font nor a cell override is known.
  */
 export async function windowsTerminalCellAspect(
 	env: Env,
@@ -286,11 +468,11 @@ export async function windowsTerminalCellAspect(
 				parsed: await readSettings(candidate.file, io),
 			})),
 		);
-		const parsed: ParsedSettings[] = [];
+		const parsed: (ParsedSettings & { local: string })[] = [];
 		const accounts = new Set<string>();
 		for (const entry of read) {
 			if (entry.parsed === null) continue;
-			parsed.push(entry.parsed);
+			parsed.push({ ...entry.parsed, local: entry.local });
 			accounts.add(entry.local);
 		}
 		if (parsed.length === 0) return null;
@@ -307,7 +489,29 @@ export async function windowsTerminalCellAspect(
 				: parsed.filter(entry => profileList(entry.settings).some(p => sameGuid(asObject(p)?.guid, profileId)));
 		const pool = matching.length > 0 ? matching : parsed;
 		const chosen = pool.reduce((best, entry) => (entry.mtimeMs > best.mtimeMs ? entry : best));
-		return cellAspectFromSettings(chosen.settings, profileId);
+		const native = platform === "win32";
+		const join = native ? path.win32.join : path.posix.join;
+		const drive = native ? "" : await driveMount("C", io);
+		const windowsDir = native ? (env.WINDIR ?? env.SystemRoot ?? "C:\\Windows") : join(drive, "Windows");
+		const programData = native
+			? (env.ProgramData ?? env.PROGRAMDATA ?? "C:\\ProgramData")
+			: join(drive, "ProgramData");
+		const fragments = await readFragments(
+			[
+				join(chosen.local, "Microsoft", "Windows Terminal", "Fragments"),
+				join(programData, "Microsoft", "Windows Terminal", "Fragments"),
+			],
+			io,
+			join,
+		);
+		const config = fontConfigFromSettings(chosen.settings, profileId, fragments);
+		const metrics = await cachedFontMetrics(
+			config.faces,
+			[join(windowsDir, "Fonts"), join(chosen.local, "Microsoft", "Windows", "Fonts")],
+			io,
+			join,
+		);
+		return cellAspectFromFont(config, metrics, await io.windowDpi(native, windowsDir));
 	} catch (error) {
 		logger.debug("pi-tui: resolving Windows Terminal cell aspect failed", { error: String(error) });
 		return null;

@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed images and charts in Windows Terminal looking slightly squashed or stretched with fonts whose cells are not 1:2 (e.g. Cascadia Mono); set `PI_TUI_CELL_ASPECT` to the cell's width/height where it cannot be detected
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 

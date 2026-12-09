@@ -156,6 +156,16 @@ export interface EnvCapabilityContext extends ImageContext {
 	readonly id: TerminalId;
 }
 
+/**
+ * `PI_TUI_CELL_ASPECT`: the displayed text cell's width/height, for terminals
+ * whose cell shape cannot be read (e.g. a portable Windows Terminal or a zoomed
+ * one). Wins over anything detected. Null when unset or not a positive number.
+ */
+export function cellAspectOverride(env: Env): number | null {
+	const value = Number(env.PI_TUI_CELL_ASPECT?.trim() || Number.NaN);
+	return Number.isFinite(value) && value > 0 ? value : null;
+}
+
 /** The capabilities `env` implies before any probe reply. */
 export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): TerminalCapabilities {
 	const { id } = context;
@@ -184,7 +194,7 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		background: null,
 		dark: darkFromColorFgBg(env) ?? true,
 		cell: null,
-		cellAspect: null,
+		cellAspect: cellAspectOverride(env),
 		multiplexer,
 		tsp: false,
 		emoji: emojiSupportFor(id, env),
