@@ -9,6 +9,7 @@ import {
 	isTranscriptIndexFresh,
 	syncTranscriptIndex,
 	transcriptSessionIds,
+	transcriptSessionMessages,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { getConfigRootDir, getSessionsDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 

@@ -14,4 +14,6 @@ export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSe
 	allowGlobalScope?: boolean;
 	historySearch?: boolean;
 	pinnedIds?: ReadonlySet<string>;
+	initialQuery?: string;
+	autoSemanticSearch?: boolean;
 }

@@ -6,6 +6,7 @@ import {
 	validateGoalLaunch,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSearchLaunch,
 	validateToolNames,
 } from "../src/cli/args";
 import {
@@ -203,6 +204,39 @@ describe("--restore", () => {
 		expect(() => validateRestorePrompt(parseArgs([...args, "keep going"]))).toThrow(CliUsageError);
 		validateRestoreLaunch(parseArgs(args), true);
 		validateRestorePrompt(parseArgs(["--resume", "a", "keep going"]));
+	});
+});
+
+describe("--search", () => {
+	it("parses --search with and without --resume and drops it on restart", () => {
+		expect(parseArgs(["--resume", "--search", "oauth bug"])).toMatchObject({
+			resume: true,
+			search: "oauth bug",
+		});
+		expect(parseArgs(["--search", "oauth bug"])).toMatchObject({
+			search: "oauth bug",
+		});
+		expect(() => parseArgs(["--search", "   "])).toThrow(CliUsageError);
+		expect(restartArgv(["--resume", "--search", "oauth bug", "--model", "gpt-5"])).toEqual(["--model", "gpt-5"]);
+	});
+
+	it("validates interactive terminal and conflicting session flags", () => {
+		expect(() => validateSearchLaunch(parseArgs(["--search", "oauth bug"]), false)).toThrow(CliUsageError);
+		for (const conflict of [
+			["--resume", "sid"],
+			["--continue"],
+			["--fork", "sid"],
+			["--restore"],
+			["--from-claude"],
+			["--from-codex"],
+			["--no-session"],
+			["--goal", "ship"],
+		]) {
+			expect(() => validateSearchLaunch(parseArgs(["--search", "oauth bug", ...conflict]), true)).toThrow(
+				CliUsageError,
+			);
+		}
+		validateSearchLaunch(parseArgs(["--resume", "--search", "oauth bug"]), true);
 	});
 });
 

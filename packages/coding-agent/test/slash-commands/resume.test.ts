@@ -83,6 +83,21 @@ describe("/resume slash command", () => {
 		expect(h.showError).not.toHaveBeenCalled();
 	});
 
+	it("opens semantic search for /resume ?<query> and opens plain picker for bare /resume ?", async () => {
+		const hQuery = await resume(" ?oauth bug");
+		expect(hQuery.showSessionSelector).toHaveBeenCalledTimes(1);
+		expect(hQuery.showSessionSelector).toHaveBeenCalledWith(undefined, {
+			initialQuery: "oauth bug",
+			autoSemanticSearch: true,
+		});
+		expect(hQuery.handleResumeSession).not.toHaveBeenCalled();
+
+		const hBare = await resume(" ?");
+		expect(hBare.showSessionSelector).toHaveBeenCalledTimes(1);
+		expect(hBare.showSessionSelector).toHaveBeenCalledWith(undefined, undefined);
+		expect(hBare.showError).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		["the current cwd", async () => [await writeSession(sessionId("019ed676")), tempDir, tempDir]],
 		[

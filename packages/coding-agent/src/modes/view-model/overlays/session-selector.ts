@@ -48,6 +48,30 @@ export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<Conv
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
 
+/** One semantic search hit returned to the session picker. */
+export interface SessionSemanticMatch {
+	readonly path: string;
+	readonly score: number;
+	readonly excerpt?: string;
+	readonly reason?: string;
+}
+
+/** Outcome of a semantic search invocation from the session picker. */
+export interface SessionSemanticSearchOutcome {
+	readonly hits: readonly SessionSemanticMatch[];
+	readonly backend: "judge" | "smol" | "unavailable";
+	readonly notice?: string;
+}
+
+/** Semantic session search callback wired by the picker host. */
+export type SessionSemanticSearcher = (params: {
+	readonly query: string;
+	readonly sessions: readonly SessionSelectorEntry[];
+	readonly scope: "folder" | "all";
+	readonly signal: AbortSignal;
+	readonly onProgress: (status: string) => void;
+}) => Promise<SessionSemanticSearchOutcome>;
+
 function sessionSearchText(session: SessionSelectorEntry): string {
 	const parts = [
 		session.id,

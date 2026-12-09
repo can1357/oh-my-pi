@@ -7723,8 +7723,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showThinkingSelector();
 	}
 
-	showSessionSelector(source?: ForeignSessionSource): void {
-		void this.#selectorController.showSessionSelector(source);
+	showSessionSelector(
+		source?: ForeignSessionSource,
+		options?: { initialQuery?: string; autoSemanticSearch?: boolean },
+	): void {
+		void this.#selectorController.showSessionSelector(source, options);
 	}
 
 	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
