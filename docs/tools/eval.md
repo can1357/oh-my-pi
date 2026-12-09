@@ -163,7 +163,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 
 - `print(...)` (Python) / `print(...)` and `console.*` (JS)
 - `read(path, offset?, limit?)`, `write(path, content)`, `env(...)`, `output(...)`
-- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`)
+- `tool.<name>(args)` for a normal session tool call (async in both runtimes: `await tool.read({...})`). In JS eval cells, `tool.<name>(args, { signal })` takes an `AbortSignal`: aborting it cancels just that call on the host (a running `bash` command is killed), while the cell and its other calls carry on. The call then settles the way the tool does when aborted: a killed `bash` command rejects with its own error, not the signal's `reason`, and a tool that returns normally resolves. A signal that is already aborted rejects with its `reason` without starting the call. Cells run by the browser tab, in-process browser and computer runtimes honor only that already-aborted check; aborting later does not cancel their host call.
 - `@tool` / `tool(fn, {...})` to define kernel-local tools for subagents (`eval.tools.enabled`, default off)
 - `judge(...)`, `judge_batch(...)` (Python) / `judgeBatch(...)` (JS), `completion(...)`
 - `wait(...)` for agent/completion handles
