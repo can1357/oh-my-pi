@@ -279,7 +279,12 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+} from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -609,6 +614,7 @@ import {
 	type SessionClaimHandle,
 	SessionManager,
 } from "./session-manager";
+import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
@@ -9468,6 +9474,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.getSessionFile();
 	}
 
+	get activeRepoRoot(): string | undefined {
+		return this.#evalToolSession?.getActiveRepoRoot?.();
+	}
+
 	/** Current session ID */
 	get sessionId(): string {
 		return this.#activeProviderSessionId();
@@ -17539,6 +17549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
 		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
+			storage: this.sessionManager.getStorage(),
 			shouldContinue: () => this.sessionFile === root,
 		})
 			.catch(error => {
@@ -18358,17 +18369,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
 		}
 		const sessionFile = this.sessionManager.getSessionFile();
+		const storage = customSessionStorage(this.sessionManager.getStorage());
 		let subSessions: Record<string, SubSession> = {};
 		let subagentError: string | undefined;
 		try {
-			if (sessionFile) subSessions = await collectSubSessions(sessionFile);
+			if (sessionFile) subSessions = await collectSubSessions(sessionFile, { storage });
 		} catch (error) {
 			subagentError = error instanceof Error ? error.message : String(error);
 			logger.warn("Failed to collect subagent transcripts for dump", { sessionFile, error: subagentError });
 		}
 		const liveByFile = new Map<string, AgentRef>();
 		for (const ref of AgentRegistry.global().list()) {
-			if (ref.session && ref.sessionFile) liveByFile.set(path.resolve(ref.sessionFile), ref);
+			if (ref.session && ref.sessionFile && agentTranscriptStorage(ref) === storage) {
+				liveByFile.set(path.resolve(ref.sessionFile), ref);
+			}
 		}
 		const subagentRoot = sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -6) : undefined;
 		let subagentCount = 0;

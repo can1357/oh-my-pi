@@ -467,11 +467,14 @@ sessions in deleted worktrees; this setting only narrows the current-folder list
 
 When a session starts outside any repository and exactly one direct child
 directory is a git checkout, `omp` adopts that checkout as the active repo: the
-status line shows `cwd ↳ child`, git branch/status/PR lookups run there, and the
-system prompt and advisor are told about it. Run
+status line shows `cwd ↳ child` and uses the child's branch, status, and pull
+requests. The system prompt and advisor are told about it. `git://` reads and
+completion and unqualified `issue://`, `pr://`, and `mr://` reads use the same
+checkout until the system prompt is rebuilt.
+Relative file paths and explicitly named targets are unchanged. Run
 `omp config set git.childRepoDiscovery false` (or turn off **Discover Child
 Repository** in `/settings`) to skip the scan: child directories are not probed
-and the session keeps its own cwd. Sessions started inside a checkout,
+and repository lookups use the session cwd. Sessions started inside a checkout,
 subdirectory, or linked worktree keep normal git detection either way. An
 explicit `/review` with no target still lists child checkouts to pick from.
 

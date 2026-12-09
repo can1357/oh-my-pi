@@ -17,13 +17,14 @@
 
 use std::{fmt::Write as _, mem, ops::Range};
 
-use unicode_width::UnicodeWidthStr;
 use url::Url;
 
 use crate::{
 	dom::{Element, Node},
 	select::Selection,
 };
+
+use super::math;
 
 /// Render the selected nodes as Markdown.
 ///
@@ -33,11 +34,10 @@ use crate::{
 /// (spacers, tracking pixels, file names, separator bars, an alt that repeats
 /// the text right after it) is omitted, an image URL over 512 bytes keeps only
 /// its alt text, and `images = false` omits images entirely. A `pre` that
-/// links somewhere and holds neither code markup nor diff or mail lines is a
-/// preformatted document (RFCs, man pages): its lines become hard-broken
-/// paragraph lines that keep their links. Subtrees flagged in
-/// `selection.dropped` are skipped; `script`, `style`, `head`, `title` and
-/// `template` (except declarative shadow roots) never contribute text.
+/// links somewhere and holds neither code markup nor diff or mail lines is
+/// written as safe HTML to preserve both links and source layout. Subtrees
+/// flagged in `selection.dropped` are skipped. Scripts contribute only when
+/// they carry TeX source; styles, metadata and inert templates are omitted.
 #[must_use]
 pub fn write(nodes: &[Node], selection: &Selection, base: Option<&Url>, images: bool) -> String {
 	let root = selection.root.start..selection.root.end.min(nodes.len());
@@ -79,9 +79,6 @@ pub fn write(nodes: &[Node], selection: &Selection, base: Option<&Url>, images: 
 
 /// Longest image URL worth writing; longer ones embed their payload.
 const IMAGE_URL_MAX_LEN: usize = 512;
-
-/// Longest name cell of a property table (`c2coff`, `timeout (ms)`).
-const PROPERTY_NAME_MAX_CHARS: usize = 80;
 
 /// Width or height, in CSS pixels, below which an image is an icon, avatar
 /// or rule.
@@ -173,10 +170,11 @@ struct Mark {
 struct Shape<'a> {
 	rows:    Vec<Vec<&'a Element>>,
 	caption: Option<&'a Element>,
-	/// Any `th` cell.
 	header:  bool,
-	/// Nested tables, block-level cell content, or content outside cells.
+	/// Malformed structure with content outside cells.
 	layout:  bool,
+	/// Block content that can't be represented inside a pipe-table cell.
+	complex: bool,
 }
 
 struct Writer<'a> {
@@ -462,7 +460,45 @@ impl<'a> Writer<'a> {
 		true
 	}
 
-	fn text(&mut self, text: &str) {
+	fn text(&mut self, mut text: &str) {
+		while !self.plain
+			&& let Some((start, tex, end, display)) = math::delimited(text)
+		{
+			self.prose(&text[..start]);
+			self.formula(tex, display);
+			text = &text[end..];
+		}
+		self.prose(text);
+	}
+
+	fn formula(&mut self, tex: &str, display: bool) {
+		if display && self.inline_only == 0 && !self.in_heading {
+			// A display equation embedded in prose starts its own block.
+			self.flush();
+			self.gap();
+			self.line(&["$$"]);
+			for line in tex.lines() {
+				self.line(&[line]);
+			}
+			self.line(&["$$"]);
+			self.gap();
+		} else {
+			self.before_content();
+			let delimiter = if display { "$$" } else { "$" };
+			self.inline.push_str(delimiter);
+			for (index, line) in tex.lines().enumerate() {
+				if index != 0 {
+					self.inline.push(' ');
+				}
+				self.inline.push_str(line.trim());
+			}
+			self.inline.push_str(delimiter);
+			self.last_char = Some('$');
+			self.after_image = false;
+		}
+	}
+
+	fn prose(&mut self, text: &str) {
 		let mut chars = text.char_indices().peekable();
 		while let Some((at, ch)) = chars.next() {
 			if is_ws(ch) {
@@ -562,6 +598,17 @@ impl<'a> Writer<'a> {
 				},
 				Node::Tag(el) => el,
 			};
+			// MathJax 2 keeps its inert source script after the visual output.
+			// Only suppress frames whose matching source is still in this selection.
+			if let Some(id) = mathjax_frame(self.nodes, el)
+				&& siblings.clone().find_map(|node| match node {
+					Node::Text(text) if text.chars().all(is_ws) => None,
+					Node::Tag(script) => Some(script.math_script().is_some() && script.attr("id") == Some(id)),
+					_ => Some(false),
+				}) == Some(true)
+			{
+				continue;
+			}
 			if self.inline_only == 0
 				&& next_is_pre(siblings.clone())
 				&& let Some(label) = chrome_label(self.nodes, self.dropped, el)
@@ -593,6 +640,9 @@ impl<'a> Writer<'a> {
 	fn element(&mut self, el: &'a Element) {
 		if is_skipped(el) || is_gutter(el) {
 			return;
+		}
+		if let Some(formula) = math::source(self.nodes, el) {
+			return self.formula(&formula.tex, formula.display);
 		}
 		if let Some(email) = el.attr("data-cfemail").and_then(cf_email) {
 			return self.text(&email);
@@ -1056,7 +1106,16 @@ impl<'a> Writer<'a> {
 			self.before_content();
 			if self.plain {
 				self.inline.push_str(&code);
+			} else if matches!(el.name(), "kbd" | "tt") {
+				let name = el.name();
+				let _ = write!(self.inline, "<{name}>");
+				push_html(&mut self.inline, &code, false, false);
+				let _ = write!(self.inline, "</{name}>");
 			} else {
+				// Adjacent backtick runs form one delimiter, not two code spans.
+				if self.inline.ends_with('`') {
+					self.inline.push(' ');
+				}
 				let ticks = longest_run(&code, '`') + 1;
 				let pad = code.starts_with('`') || code.ends_with('`');
 				push_repeated(&mut self.inline, '`', ticks);
@@ -1127,34 +1186,97 @@ impl<'a> Writer<'a> {
 	/// A language-labelled ARIA table with one code cell per row represents
 	/// source lines rather than a data table. Keep each row, including blanks.
 	fn source_table(&mut self, el: &'a Element) -> bool {
-		if !el
-			.attr("role")
-			.is_some_and(|role| role.trim().eq_ignore_ascii_case("table"))
-		{
-			return false;
-		}
-		let Some(lang) = el
-			.attr("data-markdown-slug")
-			.map(str::trim)
-			.filter(|lang| is_lang(lang))
-		else {
-			return false;
-		};
 		let mut code = String::new();
-		let mut rows = 0;
-		if !self.source_rows(el.children.clone(), &mut code, &mut rows) || rows == 0 {
-			return false;
+		let lang;
+		if el.name() == "table" {
+			let mut rows = Vec::new();
+			let Some(language) = self.source_cells(el.children.clone(), &mut rows) else {
+				return false;
+			};
+			lang = language.or_else(|| code_lang(el, true)).or_else(|| self.lang.clone());
+			for (index, cell) in rows.iter().enumerate() {
+				if index != 0 {
+					code.push('\n');
+				}
+				let start = code.len();
+				self.code_text(cell.children.clone(), &mut code, false);
+				if code[start..].ends_with('\n') {
+					code.pop();
+				}
+			}
+		} else {
+			if !role_is(el, "table") {
+				return false;
+			}
+			let Some(language) = el.attr("data-markdown-slug").map(str::trim).filter(|lang| is_lang(lang)) else {
+				return false;
+			};
+			lang = Some(language.to_owned());
+			let mut rows = 0;
+			if !self.source_rows(el.children.clone(), &mut code, &mut rows) || rows == 0 {
+				return false;
+			}
+			code.pop();
 		}
-		let fence = "`".repeat(longest_run(&code, '`').max(2) + 1);
-		self.flush();
-		self.gap();
-		self.line(&[&fence, lang]);
-		for line in code.split_terminator('\n') {
-			self.line(&[line]);
-		}
-		self.line(&[&fence]);
-		self.gap();
+		self.fenced_code(&code, lang.as_deref().unwrap_or_default());
 		true
+	}
+
+	/// An HTML source viewer has one explicitly marked code cell per row and
+	/// only line-number gutters beside it, as in GitHub and Pygments.
+	fn source_cells(
+		&self,
+		range: Range<usize>,
+		cells: &mut Vec<&'a Element>,
+	) -> Option<Option<String>> {
+		let first = cells.len();
+		let mut lang = None;
+		for node in self.siblings(range) {
+			let row = match node {
+				Node::Text(text) if text.chars().all(is_ws) => continue,
+				Node::Tag(row) => row,
+				_ => return None,
+			};
+			if matches!(row.name(), "thead" | "tbody" | "tfoot") {
+				lang = self.source_cells(row.children.clone(), cells)?.or(lang);
+				continue;
+			}
+			if row.name() != "tr" {
+				return None;
+			}
+			let mut code = None;
+			let mut gutter = false;
+			let mut needs_gutter = false;
+			for node in self.siblings(row.children.clone()) {
+				match node {
+					Node::Text(text) if text.chars().all(is_ws) => {},
+					Node::Tag(cell) if cell.name() == "td" && is_gutter(cell) => gutter = true,
+					Node::Tag(cell) if cell.name() == "td" && code.is_none()
+						&& ["blob-code", "code", "rouge-code", "lines"].iter().any(|name| has_class(cell, name)) =>
+					{
+						let pre = self.descendants(cell.children.clone()).find_map(|node| match node {
+							Node::Tag(child) if child.name() == "pre" => Some(child),
+							_ => None,
+						});
+						needs_gutter = has_class(cell, "lines") || (has_class(cell, "code") && pre.is_none());
+						code = Some(pre.unwrap_or(cell));
+						lang = lang.or_else(|| pre.and_then(|pre| code_lang(pre, true)))
+							.or_else(|| code_lang(cell, false));
+					},
+					Node::Tag(cell) if cell.name() == "td"
+						&& self.descendants(cell.children.clone()).all(|node| match node {
+							Node::Text(text) => text.chars().all(is_ws),
+							Node::Tag(tag) => tag.name() == "pre",
+						}) => {},
+					_ => return None,
+				}
+			}
+			if needs_gutter && !gutter {
+				return None;
+			}
+			cells.push(code?);
+		}
+		(cells.len() > first).then_some(lang)
 	}
 
 	/// Row groups may be wrapped in unlabelled structural divs, including
@@ -1252,20 +1374,29 @@ impl<'a> Writer<'a> {
 		if lang.is_none() && !looks_like_code(&code) && self.is_linked_document(el) {
 			return self.preformatted_document(el);
 		}
+		// HTML ignores one opening newline in a pre. The remaining leading
+		// blank lines, indentation and trailing spaces belong to the source.
+		let body = if matches!(self.nodes.get(el.children.start), Some(Node::Text(text)) if text.starts_with('\n')) {
+			code.strip_prefix('\n').unwrap_or(&code)
+		} else {
+			&code
+		};
+		let body = body.strip_suffix('\n').unwrap_or(body);
+		if !body.trim().is_empty() {
+			self.fenced_code(body, lang.as_deref().unwrap_or_default());
+		}
+	}
+
+	fn fenced_code(&mut self, body: &str, lang: &str) {
+		let fence = "`".repeat(longest_run(body, '`').max(2) + 1);
 		self.flush();
 		self.gap();
-		let first = code.find(|ch: char| !is_ws(ch));
-		if let Some(first) = first {
-			let start = code[..first].rfind('\n').map_or(0, |newline| newline + 1);
-			let body = code[start..].trim_end();
-			let fence = "`".repeat(longest_run(body, '`').max(2) + 1);
-			self.line(&[fence.as_str(), lang.as_deref().unwrap_or_default()]);
-			for line in body.split('\n') {
-				self.line(&[line]);
-			}
-			self.line(&[fence.as_str()]);
-			self.gap();
+		self.line(&[&fence, lang]);
+		for line in body.split('\n') {
+			self.line(&[line]);
 		}
+		self.line(&[&fence]);
+		self.gap();
 	}
 
 	/// Whether a `pre` links somewhere and holds no code markup.
@@ -1289,92 +1420,103 @@ impl<'a> Writer<'a> {
 		linked
 	}
 
-	/// Write a preformatted document line by line: each line ends in a hard
-	/// break, leading spaces become no-break spaces (indentation that
-	/// CommonMark would otherwise strip or read as code), links stay links and
-	/// blank lines separate paragraphs.
 	fn preformatted_document(&mut self, el: &'a Element) {
-		let mut text = String::new();
-		let mut column = 0;
-		self.document_text(el.children.clone(), &mut text, &mut column);
+		let mut html = String::from("<pre>");
+		self.html_content(el.children.clone(), &mut html, true, true);
+		html.push_str("</pre>");
+		self.html_block(&html);
+	}
+
+	fn html_block(&mut self, html: &str) {
 		self.flush();
 		self.gap();
-		let mut paragraph = Vec::new();
-		for line in text.split('\n') {
-			let line = line.trim_end_matches(is_ws);
-			if line.is_empty() {
-				self.document_paragraph(&mut paragraph);
-				continue;
-			}
-			let body = line.trim_start_matches(' ');
-			let mut out = String::with_capacity(line.len() * 2);
-			for _ in body.len()..line.len() {
-				out.push('\u{a0}');
-			}
-			out.push_str(body);
-			paragraph.push(out);
-		}
-		self.document_paragraph(&mut paragraph);
-	}
-
-	fn document_paragraph(&mut self, lines: &mut Vec<String>) {
-		if lines.is_empty() {
-			return;
-		}
-		let last = lines.len() - 1;
-		for (index, mut line) in lines.drain(..).enumerate() {
-			if index < last {
-				line.push('\\');
-			}
-			self.paragraph_line(&line);
+		for line in html.lines() {
+			self.line(&[line]);
 		}
 		self.gap();
 	}
 
-	/// Inline Markdown of preformatted content with its line breaks: text is
-	/// escaped, tabs expand to 8-column stops and links keep their targets.
-	fn document_text(&self, range: Range<usize>, out: &mut String, column: &mut usize) {
+	/// Preserve structures not representable in Markdown with inert HTML.
+	/// Copy only reader content, never arbitrary attributes or raw markup.
+	fn html_content(&self, range: Range<usize>, out: &mut String, pre: bool, pre_block: bool) {
 		for node in self.siblings(range) {
-			match node {
-				Node::Text(text) => push_document_text(out, text, column),
-				Node::Tag(el) if is_skipped(el) => {},
-				Node::Tag(el) if el.name() == "br" => {
-					out.push('\n');
-					*column = 0;
-				},
-				Node::Tag(el) if el.name() == "a" => {
-					let Some(target) = el.attr("href").and_then(|href| self.target(href)) else {
-						self.document_text(el.children.clone(), out, column);
-						continue;
-					};
-					let mut label = String::new();
-					self.document_text(el.children.clone(), &mut label, column);
-					if label.trim_matches(is_ws).is_empty() {
-						out.push_str(&label);
+			let tag = match node {
+				Node::Text(text) => {
+					if pre {
+						push_html(out, text, true, pre_block);
 					} else {
-						out.push('[');
-						out.push_str(&label);
-						out.push_str("](");
-						push_destination(out, &target);
-						out.push(')');
+						push_html_prose(out, text);
+					}
+					continue;
+				},
+				Node::Tag(tag) if is_skipped(tag) || is_gutter(tag) => continue,
+				Node::Tag(tag) => tag,
+			};
+			if !pre && let Some(formula) = math::source(self.nodes, tag) {
+				push_html_formula(out, &formula.tex, formula.display);
+				continue;
+			}
+			let name = tag.name();
+			match name {
+				"br" if pre_block => out.push('\n'),
+				"br" | "hr" => {
+					let _ = write!(out, "<{name}>");
+				},
+				"a" => {
+					let target = tag.attr("href").and_then(|href| self.target(href));
+					if let Some(target) = &target {
+						out.push_str("<a href=\"");
+						push_html(out, target, false, false);
+						out.push_str("\">");
+					}
+					self.html_content(tag.children.clone(), out, pre, pre_block);
+					if target.is_some() {
+						out.push_str("</a>");
 					}
 				},
-				Node::Tag(el) if el.name() == "img" => {
-					let alt = el.attr("alt").unwrap_or_default().trim_matches(is_ws);
-					push_document_text(out, alt, column);
+				"img" => {
+					let alt = tag.attr("alt").map(str::trim).filter(|alt| !is_decorative_alt(alt));
+					if self.images && let Some(alt) = alt {
+						if let Some(src) = self.image_src(tag) {
+							out.push_str("<img src=\"");
+							push_html(out, &src, false, false);
+							out.push_str("\" alt=\"");
+							push_html(out, alt, false, false);
+							out.push_str("\">");
+						} else {
+							push_html(out, alt, pre, pre_block);
+						}
+					}
 				},
-				Node::Tag(el) if is_block(el.name()) => {
-					if !out.is_empty() && !out.ends_with('\n') {
+				"table" | "thead" | "tbody" | "tfoot" | "caption" | "tr" | "td" | "th"
+				| "p" | "div" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "blockquote"
+				| "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i"
+				| "del" | "s" | "sub" | "sup" | "q" | "code" | "kbd" | "tt" | "samp" | "pre" if !pre_block => {
+					let _ = write!(out, "<{name}");
+					if matches!(name, "td" | "th") {
+						for key in ["colspan", "rowspan"] {
+							if let Some(value) = cell_span(tag, key) {
+								let _ = write!(out, " {key}=\"{value}\"");
+							}
+						}
+						if let Some(scope @ ("row" | "col" | "rowgroup" | "colgroup")) = tag.attr("scope") {
+							let _ = write!(out, " scope=\"{scope}\"");
+						}
+					}
+					out.push('>');
+					self.html_content(tag.children.clone(), out, pre || name == "pre", false);
+					let _ = write!(out, "</{name}>");
+				},
+				_ if pre_block && is_block(name) => {
+					if !out.ends_with(['>', '\n']) {
 						out.push('\n');
-						*column = 0;
 					}
-					self.document_text(el.children.clone(), out, column);
-					if !out.is_empty() && !out.ends_with('\n') {
+					self.html_content(tag.children.clone(), out, pre, pre_block);
+					if !out.ends_with('\n') {
 						out.push('\n');
-						*column = 0;
 					}
 				},
-				Node::Tag(el) => self.document_text(el.children.clone(), out, column),
+				_ => self.html_content(tag.children.clone(), out, pre, pre_block),
 			}
 		}
 	}
@@ -1623,103 +1765,58 @@ impl<'a> Writer<'a> {
 		let mut shape = Shape::default();
 		self.scan_table(el.children.clone(), &mut shape);
 		shape.rows.retain(|row| !row.is_empty());
-		self.flush();
-		self.gap();
 		let rows = &shape.rows;
-		let width = |row: &[&Element]| row.iter().map(|cell| span(cell, "colspan")).sum::<usize>();
+		let width = |row: &[&Element]| -> usize {
+			row.iter().map(|cell| cell_span(cell, "colspan").unwrap_or(1)).sum()
+		};
 		let columns = rows.iter().map(|row| width(row)).max().unwrap_or(0);
-		let full = |row: &[&Element]| {
-			columns >= 2
-				&& row.len() == 1
-				&& (span(row[0], "colspan") >= columns
-					|| row[0]
-						.attr("colspan")
-						.is_some_and(|value| value.trim().ends_with('%')))
+		let full_width = |row: &[&Element]| {
+			columns > 1 && row.len() == 1 && row[0].name() == "td"
+				&& (width(row) == columns
+					|| row[0].attr("colspan").is_some_and(|span| span.trim().ends_with('%')))
 		};
-		let header_row = |row: &[&Element]| row.iter().all(|cell| cell.name() == "th");
-		let start = rows.iter().position(|row| !full(row) || header_row(row));
-		if shape.layout
-			&& let Some(first) = rows.iter().position(|row| !full(row))
-			&& self.is_property_table(&rows[first..])
-		{
-			for row in &rows[..first] {
-				self.row_blocks(row);
-			}
-			for row in &rows[first..] {
-				self.term(row[0]);
-				self.item(row[1], Marker::Colon, true);
-			}
-			self.flush();
-			self.gap();
-			return;
+		let is_grid = role_is(el, "grid") || role_is(el, "treegrid");
+		let layout = shape.layout
+			|| role_is(el, "presentation") || role_is(el, "none")
+			|| (!shape.header && shape.caption.is_none() && !role_is(el, "table")
+				&& !is_grid && (rows.len() < 2 || (columns < 2 && !shape.complex))
+				&& !rows.iter().flatten().any(|cell| cell_span(cell, "rowspan").is_some_and(|span| span != 1)));
+		if rows.is_empty() || layout {
+			return self.block(el);
 		}
-		let (Some(start), false) = (start, shape.layout) else {
-			self.content(el);
-			self.flush();
-			self.gap();
-			return;
-		};
-		let end = rows
-			.iter()
-			.rposition(|row| !full(row))
-			.map_or(start, |last| last.max(start))
-			+ 1;
+		let start = rows.iter().position(|row| !full_width(row)).unwrap_or(0);
+		let end = rows.iter().rposition(|row| !full_width(row)).map_or(rows.len(), |index| index + 1);
 		let body = &rows[start..end];
-		// Column spans become empty cells; only row spans need a grid.
-		let spans = body.iter().flatten().any(|cell| span(cell, "rowspan") > 1);
-		let ragged = body.iter().any(|row| !full(row) && width(row) != columns);
-		if !(shape.header || (body.len() >= 2 && columns >= 2 && !spans && !ragged)) {
-			self.content(el);
-			self.flush();
-			self.gap();
-			return;
+		// In interactive grids, a single full-width status cell is an empty
+		// state/template, not a row of data.
+		if is_grid && body.len() == 1 && end < rows.len() {
+			return self.block(el);
 		}
-		for row in &rows[..start] {
-			self.row_blocks(row);
-		}
-		if let Some(caption) = shape.caption {
-			self.block(caption);
-		}
-		if spans || ragged {
-			self.grid(body);
-		} else {
-			self.pipe_table(body, columns);
-		}
+		let pipe = self.prefix.is_empty() && !shape.complex
+			&& body.first().is_some_and(|row| row.iter().all(|cell| cell.name() == row[0].name()))
+			&& body.iter().all(|row| row.len() == columns
+				&& row.iter().all(|cell| cell_span(cell, "colspan").is_none_or(|span| span == 1)
+					&& cell_span(cell, "rowspan").is_none_or(|span| span == 1)))
+			&& body.iter().skip(1).flatten().all(|cell| cell.name() == "td");
 		self.flush();
 		self.gap();
-		for row in &rows[end..] {
-			self.row_blocks(row);
-		}
-	}
-
-	/// Whether rows form a property table: at least two rows of exactly two
-	/// cells, a short inline name and a description that may hold blocks
-	/// (but no nested table). Such a table is written as definitions.
-	fn is_property_table(&self, rows: &[Vec<&'a Element>]) -> bool {
-		rows.len() >= 2
-			&& rows.iter().all(|row| {
-				let [name, description] = row.as_slice() else {
-					return false;
-				};
-				let mut text = String::new();
-				self.collect_text(name.children.clone(), &mut text, false);
-				let text = text.trim_matches(is_ws);
-				span(name, "colspan") == 1
-					&& span(description, "colspan") == 1
-					&& span(name, "rowspan") == 1
-					&& span(description, "rowspan") == 1
-					&& !text.is_empty()
-					&& text.chars().count() <= PROPERTY_NAME_MAX_CHARS
-					&& !self.block_content(name)
-					&& !self
-						.descendants(description.children.clone())
-						.any(|node| matches!(node, Node::Tag(tag) if tag.name() == "table"))
-			})
-	}
-
-	fn row_blocks(&mut self, row: &[&'a Element]) {
-		for &cell in row {
-			self.block(cell);
+		if pipe {
+			if let Some(caption) = shape.caption {
+				self.block(caption);
+			}
+			for cell in rows[..start].iter().flatten() {
+				self.block(cell);
+			}
+			self.pipe_table(body, columns);
+			self.gap();
+			for cell in rows[end..].iter().flatten() {
+				self.block(cell);
+			}
+		} else {
+			let mut html = String::from("<table>");
+			self.html_content(el.children.clone(), &mut html, false, false);
+			html.push_str("</table>");
+			self.html_block(&html);
 		}
 	}
 
@@ -1751,7 +1848,7 @@ impl<'a> Writer<'a> {
 				Node::Tag(el) => match el.name() {
 					"td" | "th" => {
 						shape.header |= el.name() == "th";
-						shape.layout |= self.block_content(el);
+						shape.complex |= self.block_content(el);
 						row.push(el);
 					},
 					"tr" | "table" | "caption" => shape.layout = true,
@@ -1783,15 +1880,12 @@ impl<'a> Writer<'a> {
 		false
 	}
 
-	/// Render a cell's content on one line: Markdown for a pipe table, plain
-	/// text for a grid.
-	fn cell(&mut self, cell: &'a Element, plain: bool) -> String {
-		let outer_plain = mem::replace(&mut self.plain, plain);
-		let outer_cell = mem::replace(&mut self.in_cell, !plain);
+	/// Render a cell's content on one line, with HTML breaks where needed.
+	fn cell(&mut self, cell: &'a Element) -> String {
+		let outer_cell = mem::replace(&mut self.in_cell, true);
 		self.inline_only += 1;
 		self.content(cell);
 		self.inline_only -= 1;
-		self.plain = outer_plain;
 		self.in_cell = outer_cell;
 		self.reset_inline();
 		let text = mem::take(&mut self.inline);
@@ -1803,48 +1897,14 @@ impl<'a> Writer<'a> {
 		}
 	}
 
-	/// Write rows as a pipe table `columns` wide: a spanning cell is followed
-	/// by empty cells, and short rows are padded.
+	/// Write a rectangular table with a single semantic header row.
 	fn pipe_table(&mut self, rows: &[Vec<&'a Element>], columns: usize) {
-		let mut cells: Vec<Vec<String>> = Vec::with_capacity(rows.len());
-		for (index, row) in rows.iter().enumerate() {
-			let mut texts = Vec::with_capacity(columns);
-			for &cell in row {
-				texts.push(self.cell(cell, false));
-				texts.extend((1..span(cell, "colspan")).map(|_| String::new()));
-			}
-			texts.resize(columns.max(texts.len()), String::new());
-			if index == 0 || texts.iter().any(|text| !text.is_empty()) {
-				cells.push(texts);
-			}
-		}
-		if cells.iter().flatten().all(String::is_empty) {
-			return;
-		}
-		// A column empty in every row (icons, row controls) is dropped.
-		let width = cells.iter().map(Vec::len).max().unwrap_or(0);
-		let empty: Vec<bool> = (0..width)
-			.map(|column| {
-				cells
-					.iter()
-					.all(|row| row.get(column).is_none_or(String::is_empty))
-			})
-			.collect();
-		if empty.contains(&true) {
-			for row in &mut cells {
-				let mut column = 0;
-				row.retain(|_| {
-					column += 1;
-					!empty[column - 1]
-				});
-			}
-		}
 		let mut line = String::new();
-		for (index, row) in cells.iter().enumerate() {
+		for (index, row) in rows.iter().enumerate() {
 			line.clear();
 			for cell in row {
 				line.push_str("| ");
-				for ch in cell.chars() {
+				for ch in self.cell(cell).chars() {
 					if ch == '|' {
 						line.push('\\');
 					}
@@ -1856,95 +1916,13 @@ impl<'a> Writer<'a> {
 			self.line(&[line.as_str()]);
 			if index == 0 {
 				line.clear();
-				for _ in row {
+				for _ in 0..columns {
 					line.push_str("| --- ");
 				}
 				line.push('|');
 				self.line(&[line.as_str()]);
 			}
 		}
-	}
-
-	/// Lay out a table with spanning cells as aligned plain text in a fence.
-	fn grid(&mut self, rows: &[Vec<&'a Element>]) {
-		// Each slot holds its text and how many columns it spans; 0 marks a
-		// slot covered by a column span to its left.
-		let mut grid: Vec<Vec<(String, usize)>> = Vec::with_capacity(rows.len());
-		let mut pending: Vec<usize> = Vec::new();
-		for row in rows {
-			let mut slots = Vec::new();
-			let mut column = 0;
-			for &cell in row {
-				while pending.get(column).is_some_and(|&left| left > 0) {
-					pending[column] -= 1;
-					slots.push((String::new(), 1));
-					column += 1;
-				}
-				let colspan = span(cell, "colspan").min(1000);
-				let rowspan = span(cell, "rowspan").min(65534);
-				slots.push((self.cell(cell, true), colspan));
-				slots.extend((1..colspan).map(|_| (String::new(), 0)));
-				if pending.len() < column + colspan {
-					pending.resize(column + colspan, 0);
-				}
-				pending[column..column + colspan].fill(rowspan - 1);
-				column += colspan;
-			}
-			while column < pending.len() {
-				pending[column] = pending[column].saturating_sub(1);
-				slots.push((String::new(), 1));
-				column += 1;
-			}
-			grid.push(slots);
-		}
-		if grid.iter().flatten().all(|(text, _)| text.is_empty()) {
-			return;
-		}
-		let columns = grid.iter().map(Vec::len).max().unwrap_or(0);
-		let mut widths = vec![0; columns];
-		for slots in &grid {
-			for (column, (text, span)) in slots.iter().enumerate() {
-				if *span == 1 {
-					widths[column] = widths[column].max(text.width());
-				}
-			}
-		}
-		let header = rows[0].iter().all(|cell| cell.name() == "th");
-		let fence = "`".repeat(
-			grid
-				.iter()
-				.flatten()
-				.map(|(text, _)| longest_run(text, '`'))
-				.max()
-				.unwrap_or(0)
-				.max(2)
-				+ 1,
-		);
-		self.line(&[fence.as_str()]);
-		let mut line = String::new();
-		for (index, slots) in grid.iter().enumerate() {
-			line.clear();
-			let mut column = 0;
-			while column < slots.len() {
-				let (text, span) = &slots[column];
-				let span = (*span).max(1);
-				let end = (column + span).min(columns);
-				let width = widths[column..end].iter().sum::<usize>() + 2 * (end - column - 1);
-				line.push_str(text);
-				push_repeated(&mut line, ' ', width.saturating_sub(text.width()) + 2);
-				column += span;
-			}
-			self.line(&[line.trim_end_matches(' ')]);
-			if index == 0 && header {
-				line.clear();
-				for &width in &widths {
-					push_repeated(&mut line, '-', width);
-					line.push_str("  ");
-				}
-				self.line(&[line.trim_end_matches(' ')]);
-			}
-		}
-		self.line(&[fence.as_str()]);
 	}
 }
 
@@ -2553,6 +2531,9 @@ pub(super) fn is_gutter(el: &Element) -> bool {
 				"line-numbers-rows",
 				"lineno",
 				"linenos",
+				"blob-num",
+				"linenumbers",
+				"rouge-gutter",
 			]
 			.iter()
 			.any(|name| {
@@ -2807,7 +2788,8 @@ const fn script_char(ch: char, sup: bool) -> Option<char> {
 /// Elements whose content is never page text.
 fn is_skipped(el: &Element) -> bool {
 	match el.name() {
-		"script" | "style" | "head" | "title" | "svg" | "iframe" | "frame" | "frameset" | "input"
+		"script" => el.math_script().is_none(),
+		"style" | "head" | "title" | "svg" | "iframe" | "frame" | "frameset" | "input"
 		| "datalist" | "map" => true,
 		// Declarative shadow roots are rendered content; other templates are
 		// inert.
@@ -2889,37 +2871,40 @@ fn has_scheme(href: &str, scheme: &str) -> bool {
 	})
 }
 
-/// Append preformatted text escaped for a Markdown paragraph, keeping line
-/// breaks and expanding tabs.
-fn push_document_text(out: &mut String, text: &str, column: &mut usize) {
-	let mut chars = text.char_indices().peekable();
-	while let Some((at, ch)) = chars.next() {
+fn push_html_prose(out: &mut String, mut text: &str) {
+	while let Some((start, tex, end, display)) = math::delimited(text) {
+		push_html(out, &text[..start], false, false);
+		push_html_formula(out, tex, display);
+		text = &text[end..];
+	}
+	push_html(out, text, false, false);
+}
+
+fn push_html_formula(out: &mut String, tex: &str, display: bool) {
+	let delimiter = if display { "$$" } else { "$" };
+	out.push_str(delimiter);
+	push_html(out, tex, false, false);
+	out.push_str(delimiter);
+}
+
+/// Escape text or an attribute in a preserved HTML block.
+fn push_html(out: &mut String, text: &str, pre: bool, pre_block: bool) {
+	for ch in text.chars() {
 		match ch {
-			'\n' => {
-				out.push('\n');
-				*column = 0;
-				continue;
-			},
-			'\r' => {
-				if chars.peek().is_none_or(|&(_, next)| next != '\n') {
-					out.push('\n');
-					*column = 0;
+			'&' => out.push_str("&amp;"),
+			'<' => out.push_str("&lt;"),
+			'>' => out.push_str("&gt;"),
+			'"' => out.push_str("&quot;"),
+			'\n' if pre_block => out.push('\n'),
+			'\n' if pre => out.push_str("&#10;"),
+			'\n' | '\r' | '\t' if !pre => {
+				if !out.ends_with(' ') {
+					out.push(' ');
 				}
-				continue;
 			},
-			'\t' => {
-				let spaces = 8 - *column % 8;
-				push_repeated(out, ' ', spaces);
-				*column += spaces;
-				continue;
-			},
-			ch if is_invisible(ch) => continue,
-			'\\' | '`' | '*' | '_' | '[' | ']' | '<' | '~' => out.push('\\'),
-			'&' if entity_like(&text[at + 1..]) => out.push('\\'),
+			ch if !is_invisible(ch) => out.push(ch),
 			_ => {},
 		}
-		out.push(ch);
-		*column += 1;
 	}
 }
 
@@ -2980,12 +2965,30 @@ fn push_repeated(out: &mut String, ch: char, count: usize) {
 	out.extend(std::iter::repeat_n(ch, count));
 }
 
-fn span(cell: &Element, attr: &str) -> usize {
-	cell
-		.attr(attr)
-		.and_then(|value| value.trim().parse::<usize>().ok())
-		.filter(|&n| n > 0)
-		.unwrap_or(1)
+fn cell_span(cell: &Element, attr: &str) -> Option<usize> {
+	let span = cell.attr(attr)?.trim().parse::<usize>().ok()?;
+	Some(if attr == "rowspan" { span.min(65534) } else { span.clamp(1, 1000) })
+}
+
+fn role_is(el: &Element, role: &str) -> bool {
+	el.attr("role").is_some_and(|value| value.trim().eq_ignore_ascii_case(role))
+}
+
+fn mathjax_frame<'a>(nodes: &'a [Node], el: &'a Element) -> Option<&'a str> {
+	let frame_id = |tag: &'a Element| {
+		tag.attr("id")
+			.and_then(|id| id.strip_suffix("-Frame"))
+			.filter(|id| id.starts_with("MathJax-Element-"))
+	};
+	frame_id(el).or_else(|| {
+		if !has_class(el, "MathJax_Display") {
+			return None;
+		}
+		nodes[el.children.clone()].iter().find_map(|node| match node {
+			Node::Tag(tag) => frame_id(tag),
+			Node::Text(_) => None,
+		})
+	})
 }
 
 #[cfg(test)]
@@ -3113,7 +3116,7 @@ mod tests {
 			    table>"),
 			"| Name | Qty |\n| --- | --- |\n| a\\|b | **1** |\n",
 		);
-		// Data rows without header cells still form a table.
+		// Older data tables often mark their header row with `td` instead.
 		assert_eq!(
 			md("<table><tr><td>Brand</td><td>Wakefit</td></tr><tr><td>Country</td><td>India</td></\
 			    tr></table>"),
@@ -3122,36 +3125,49 @@ mod tests {
 	}
 
 	#[test]
-	fn header_span_and_full_width_rows_keep_a_pipe_table() {
+	fn header_span_and_full_width_rows_keep_cell_boundaries() {
 		assert_eq!(
 			md("<table><tr><th \
 			    colspan=\"2\">Parameters</th></tr><tr><td><p><code>a</code></p></td><td><p>A \
 			    thing.</p></td></tr><tr><td>b</td><td>B</td></tr><tr><td><a \
 			    href=\"javascript:x\"><img src=\"/i.png\"></a></td><td></td></tr><tr><td \
 			    colspan=\"100%\"><p>See more.</p></td></tr></table>"),
-			"| Parameters |  |\n| --- | --- |\n| `a` | A thing. |\n| b | B |\n\nSee more.\n",
+			"<table><tr><th colspan=\"2\">Parameters</th></tr><tr><td><p><code>a</code></p></td>\
+			 <td><p>A thing.</p></td></tr><tr><td>b</td><td>B</td></tr><tr><td></td><td></td></tr>\
+			 <tr><td><p>See more.</p></td></tr></table>\n",
 		);
 	}
 
 	#[test]
 	fn layout_table_flattens_to_blocks() {
 		assert_eq!(
-			md("<table><tr><td><p>One</p><p>Two</p></td><td>Three</td></tr></table>"),
+			md("<table role=\"presentation\"><tr><td><p>One</p><p>Two</p></td><td>Three</td></tr></table>"),
 			"One\n\nTwo\n\nThree\n",
 		);
 		assert_eq!(
-			md("<table><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></\
+			md("<table role=\"table\"><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></\
 			    td></tr></table>"),
-			"Outer\n\n| A |\n| --- |\n| 1 |\n",
+			"<table><tr><td>Outer</td><td><table><tr><th>A</th></tr><tr><td>1</td></tr></table></td></tr></table>\n",
 		);
 	}
 
 	#[test]
-	fn spanning_table_is_a_text_grid() {
+	fn single_column_block_rows_keep_their_grouping() {
+		assert_eq!(
+			md("<table><tr><td><p>First entry.</p><p>Details.</p></td></tr>\
+				<tr><td><p>Second entry.</p></td></tr></table>"),
+			"<table><tr><td><p>First entry.</p><p>Details.</p></td></tr>\
+			 <tr><td><p>Second entry.</p></td></tr></table>\n",
+		);
+	}
+
+	#[test]
+	fn row_spans_are_preserved_without_inventing_cells() {
 		assert_eq!(
 			md("<table><tr><th>A</th><th>B</th></tr><tr><td \
 			    rowspan=\"2\">x</td><td>1</td></tr><tr><td>22</td></tr></table>"),
-			"```\nA  B\n-  --\nx  1\n   22\n```\n",
+			"<table><tr><th>A</th><th>B</th></tr><tr><td rowspan=\"2\">x</td><td>1</td></tr>\
+			 <tr><td>22</td></tr></table>\n",
 		);
 	}
 
@@ -3169,6 +3185,90 @@ mod tests {
 	#[test]
 	fn separator_paragraphs_are_dropped() {
 		assert_eq!(md("<p>Lauren</p><p>|</p><p>April</p><p>“</p>"), "Lauren\n\nApril\n");
+	}
+
+	#[test]
+	fn latex_delimiters_preserve_source_but_leave_code_and_currency_alone() {
+		assert_eq!(
+			md(r#"<p>At \(a_i &lt; b\), pay $5 or $10.</p>
+				<p>\[\frac{a}{b} + c_{t}\]</p><p><code>\(a\)</code> and $$x^2$$.</p>"#),
+			"At $a_i < b$, pay $5 or $10.\n\n$$\n\\frac{a}{b} + c_{t}\n$$\n\n`\\(a\\)` and\
+			 \n\n$$\nx^2\n$$\n\n.\n",
+		);
+	}
+
+	#[test]
+	fn generated_math_prefers_equation_source_and_does_not_repeat_the_styling_markup() {
+		assert_eq!(
+			md(r#"<span class="katex"><span class="katex-mathml"><math alttext="description"><semantics><mi>wrong</mi>
+				<annotation encoding="application/x-tex">x_i &lt; y</annotation></semantics></math></span>
+				<span class="katex-html">duplicate</span></span>
+				<div class="MathJax_Display"><span id="MathJax-Element-1-Frame">duplicate</span></div>
+				<script type="math/tex; mode=display" id="MathJax-Element-1">\sqrt{x}</script>
+				<mjx-container><mjx-assistive-mml aria-hidden="true"><math><mfrac><msup><mi>x</mi>
+				<mn>2</mn></msup><mn>3</mn></mfrac></math></mjx-assistive-mml></mjx-container>
+				<span data-latex="\alpha + 1">duplicate</span>
+				<img src="/cgi-bin/mimetex.cgi?x_1%20%2B%202">"#),
+			"$x_i < y$\n\n$$\n\\sqrt{x}\n$$\n\n$\\frac{x^{2}}{3}$ $\\alpha + 1$ $x_1 + 2$\n",
+		);
+	}
+
+	#[test]
+	fn keyboard_shortcuts_remain_keyboard_markup_and_code_spans_do_not_merge() {
+		assert_eq!(
+			md("<p>Press <kbd>Ctrl</kbd> and compare <code>a</code><code>b</code> in <tt>fixed width</tt>.</p>"),
+			"Press <kbd>Ctrl</kbd> and compare `a` `b` in <tt>fixed width</tt>.\n",
+		);
+	}
+
+	#[test]
+	fn an_empty_treegrid_shows_its_status_as_prose() {
+		assert_eq!(
+			md("<table role='treegrid'><thead><tr><th>Name</th><th>Size</th></tr></thead>\
+				<tbody><tr><td colspan='2'><p>No folders yet.</p><p>Create a folder to start.</p>\
+				</td></tr></tbody></table>"),
+			"Name\n\nSize\n\nNo folders yet.\n\nCreate a folder to start.\n",
+		);
+	}
+
+	#[test]
+	fn pipe_table_preserves_cell_breaks() {
+		assert_eq!(
+			md("<table><thead><tr><th>Name</th></tr></thead><tbody><tr><td>a<br>b</td></tr></tbody></table>"),
+			"| Name |\n| --- |\n| a<br>b |\n",
+		);
+	}
+
+	#[test]
+	fn html_source_viewer_keeps_indentation_and_ignores_gutters() {
+		assert_eq!(
+			md("<table class='language-rust'><tbody><tr><td class='blob-num'>1</td><td class='blob-code'>\
+			    <span>let a</span> = &quot;*&lt;&gt;&quot;;  </td></tr><tr><td class='blob-num'>2</td>\
+			    <td class='blob-code'></td></tr><tr><td class='blob-num'>3</td><td class='blob-code'>\
+			    \x20  call(a);</td></tr></tbody></table>"),
+			"```rust\nlet a = \"*<>\";  \n\n   call(a);\n```\n",
+		);
+	}
+
+	#[test]
+	fn cgit_source_viewer_ignores_line_numbers_and_the_spacer_cell() {
+		assert_eq!(
+			md("<table class='blob'><tr><td class='linenumbers'><pre>1\\n2</pre></td>\
+			    <td><pre> </pre></td><td class='lines'><pre class='language-rust'>let a = 1;\n\
+			    \x20  use_a(a);</pre></td></tr></table>"),
+			"```rust\nlet a = 1;\n   use_a(a);\n```\n",
+		);
+	}
+
+	#[test]
+	fn complex_tables_escape_markup_and_omit_event_handlers() {
+		assert_eq!(
+			md("<table><tr><th colspan='2' onclick='x()'>Columns</th></tr><tr>\
+			    <td><a href='javascript:x()' title='ignore'>&lt;/td&gt;</a><br>next</td>\
+			    <td rowspan='0'>\\(x\\) costs $5.</td></tr></table>"),
+			"<table><tr><th colspan=\"2\">Columns</th></tr><tr><td>&lt;/td&gt;<br>next</td>\
+			 <td rowspan=\"0\">$x$ costs $5.</td></tr></table>\n",
+		);
 	}
 
 	#[test]
@@ -3309,7 +3409,7 @@ mod tests {
 	fn emphasis_that_cannot_flank_is_unwrapped() {
 		assert_eq!(
 			md("<p>with <b><tt>SF.</tt></b>Multiple and foo<b>(x)</b> and <b>ok.</b> end</p>"),
-			"with `SF.`Multiple and foo(x) and **ok.** end\n",
+			"with <tt>SF.</tt>Multiple and foo(x) and **ok.** end\n",
 		);
 	}
 
@@ -3373,7 +3473,7 @@ mod tests {
 	fn linked_preformatted_document_keeps_lines_and_links() {
 		assert_eq!(
 			md("<pre>Title\n   1.  See <a href=\"#s2\">Section 2</a> *now*\n\nNext</pre>"),
-			"Title\\\n\u{a0}\u{a0}\u{a0}1.  See [Section 2](#s2) \\*now\\*\n\nNext\n",
+			"<pre>Title\n   1.  See <a href=\"#s2\">Section 2</a> *now*\n\nNext</pre>\n",
 		);
 		// Code with links stays a code block.
 		assert_eq!(
@@ -3460,25 +3560,28 @@ mod tests {
 	}
 
 	#[test]
-	fn column_spans_and_empty_columns_keep_a_pipe_table() {
+	fn column_spans_do_not_remove_empty_columns() {
 		assert_eq!(
 			md("<table><thead><tr><th></th><th>Filename</th><th>Size</th></tr></\
 			    thead><tr><td><svg></svg></td><td colspan=\"2\"><a \
 			    href=\"/up\">../</a></td></tr><tr><td><svg></svg></td><td>a.svg</td><td>7 \
 			    kB</td></tr></table>"),
-			"| Filename | Size |\n| --- | --- |\n| [../](/up) |  |\n| a.svg | 7 kB |\n",
+			"<table><thead><tr><th></th><th>Filename</th><th>Size</th></tr></thead><tr><td></td>\
+			 <td colspan=\"2\"><a href=\"/up\">../</a></td></tr><tr><td></td><td>a.svg</td>\
+			 <td>7 kB</td></tr></table>\n",
 		);
 	}
 
 	#[test]
-	fn property_tables_become_definitions() {
+	fn property_tables_keep_block_content_with_its_cell() {
 		assert_eq!(
 			md("<table class=\"properties\"><tr><th colspan=\"2\">Parameters</th></tr><tr><td><code>\
 			    c2coff</code></td><td><p><code>string</code></p><p>Enables search.</p></td></\
 			    tr><tr><td><code>cx</code></td><td><p><code>string</code></p><p>The ID.</p></td></\
 			    tr></table>"),
-			"Parameters\n\n**`c2coff`**\n: `string`\n\n  Enables search.\n\n**`cx`**\n: \
-			 `string`\n\n  The ID.\n",
+			"<table><tr><th colspan=\"2\">Parameters</th></tr><tr><td><code>c2coff</code></td>\
+			 <td><p><code>string</code></p><p>Enables search.</p></td></tr><tr><td><code>cx</code>\
+			 </td><td><p><code>string</code></p><p>The ID.</p></td></tr></table>\n",
 		);
 	}
 

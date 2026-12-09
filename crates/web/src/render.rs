@@ -553,6 +553,40 @@ fn visible_in(nodes: &[dom::Node], root: Range<usize>, dropped: &[bool]) -> Stri
 mod tests {
 	use super::*;
 
+	#[test]
+	fn source_listing_keeps_rows_that_its_own_controls_reveal() {
+		let rendered = render(
+			"<pre><code>first\n<a href='#' onclick=\"show(document.getElementById('rest'))\">+</a>\
+			 <span id='rest' style='display:none'>\n    second</span><span hidden>decorative</span>\
+			 <button aria-controls='accessible duplicate'>More</button>\
+			 <span id='accessible' hidden>\n    third</span>\
+			 <span id='duplicate' aria-hidden='true'>duplicate</span>\
+			 </code></pre><pre><span id='rest' hidden>unrelated</span>last</pre>",
+			None,
+			&Options { mode: Mode::Full, ..Options::default() },
+		);
+		assert_eq!(rendered.content, "```\nfirst\n+\n    second\n    third\n```\n\n```\nlast\n```\n");
+	}
+
+	#[test]
+	fn hidden_editor_surfaces_are_not_source_blocks() {
+		for hidden in [Hidden::Drop, Hidden::Reachable] {
+			let rendered = render(
+				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n\
+				 <textarea>editable copy</textarea></div><pre>visible sample</pre>\
+				 <div class='v-note-read-model'><pre>inactive copy</pre></div>\
+				 <div class='v-show-content-html' style='display:none'>&lt;code&gt;alternate source&lt;/code&gt;</div>\
+				 <div class='v-note-read-model show'><pre>active read view</pre></div>",
+				None,
+				&Options { mode: Mode::Full, hidden, ..Options::default() },
+			);
+			assert_eq!(
+				rendered.content,
+				"editable copy\n\n```\nvisible sample\n```\n\n```\nactive read view\n```\n",
+			);
+		}
+	}
+
 	fn page() -> String {
 		let prose: String = (0..8).fold(String::new(), |mut prose, i| {
 			let _ = write!(

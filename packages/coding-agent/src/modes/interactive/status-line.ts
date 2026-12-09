@@ -936,8 +936,7 @@ export class SessionStatusLine implements StatusLineModel {
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
-		const previous = this.#vcs.peek();
-		if (JSON.stringify(previous) !== JSON.stringify(next)) this.#vcs.set(next);
+		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
 		const pr = next.pr ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;
