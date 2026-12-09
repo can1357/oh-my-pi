@@ -20,6 +20,7 @@
 ### Fixed
 
 - SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
+- The free SubQ Savant 1.4 on OpenCode Go now offers its published `low`, `high` and `max` reasoning efforts with `high` as the default, so asking for `max` no longer silently runs a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev))
 
 ## [19.4.9] - 2026-12-08
 
