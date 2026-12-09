@@ -634,6 +634,9 @@ function detectOpenAICompat(
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
+		// URL-keyed like the watchdog above so custom providers on Z.ai hosts are covered. KDL rules override it.
+		zaiPreservedThinking:
+			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
 		rejectRootObjectUnion: false,
