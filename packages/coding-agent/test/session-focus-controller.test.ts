@@ -85,6 +85,7 @@ function makeHarness(
 			markViewIdle() {},
 			retargetView: (target: unknown, runOpen: boolean) => log.retarget.push([target, runOpen]),
 			showAsyncWait: () => counts.asyncWait++,
+			restoreAdvisorWait() {},
 			compactionWorkingSpec: () => undefined,
 			clearStaleAutoCompactionSpec() {},
 			watchCompactionRows() {},
