@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { $flag, logger, postmortem, prompt, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -23,6 +23,11 @@ import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
+import printYieldReminderTemplate from "../prompts/system/print-yield-reminder.md" with { type: "text" };
+import { finalizeSubprocessOutput } from "../task/executor";
+import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
+import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
+import { buildNamedToolChoice } from "../utils/tool-choice";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
 	formatPersistenceDurabilityFailure,
@@ -58,6 +63,13 @@ export interface PrintModeOptions {
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
 	deadline?: number;
+	/**
+	 * `--output-schema`: the run must end in a `yield` whose data matches this schema. Text mode then prints
+	 * only that JSON on stdout; a run without a valid result exits 1.
+	 */
+	outputSchema?: unknown;
+	/** `--output-schema-mode`: `strict` fails a result that violates the schema; `permissive` accepts it with a warning. */
+	outputSchemaMode?: StructuredSubagentSchemaMode;
 }
 
 /** Matches the longest built-in provider request deadline while bounding tool-loop stalls. */
@@ -68,6 +80,9 @@ export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
+
+/** Reminders sent to a model that stopped without yielding; the last one forces the `yield` tool. */
+const MAX_YIELD_REMINDERS = 3;
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -399,8 +414,31 @@ async function runPrintModeCore(
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
 	});
 
+	// With an output schema the run's result is its terminal `yield`: collect every accepted one.
+	const schemaRun = options.outputSchema !== undefined;
+	const yieldItems: YieldItem[] = [];
+	let yielded = false;
+	const yieldHandler = schemaRun ? subprocessToolRegistry.getHandler("yield") : undefined;
+
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
+		if (yieldHandler && event.type === "tool_execution_end" && event.toolName === "yield") {
+			const item = yieldHandler.extractData?.({
+				toolName: event.toolName,
+				toolCallId: event.toolCallId,
+				args: {},
+				result: event.result,
+				isError: event.isError,
+			}) as YieldItem | undefined;
+			if (item) {
+				yieldItems.push(item);
+				// An incremental section does not end the run unless it is the forced final yield or completes it.
+				const incremental = Array.isArray(item.type) && item.type.length > 0;
+				if (!incremental || item.complete === true || item.status === "aborted" || session.forcedFinalYield) {
+					yielded = true;
+				}
+			}
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -597,6 +635,47 @@ async function runPrintModeCore(
 	// includes and only dispose cancels: skip it so teardown can run.
 	if (!asyncWaitExpired) await session.waitForIdle();
 
+	// A top-level model often ends with prose instead of the `yield` the schema run needs. Remind it up
+	// to MAX_YIELD_REMINDERS times, forcing the tool on the last one. A provider error, abort, cost cap,
+	// the `--max-time` deadline or signal teardown ends the ladder: another prompt would hit the same wall.
+	if (schemaRun && admittedAgentTurn && !strictMCPFailure && !asyncWaitExpired) {
+		const yieldToolChoice = buildNamedToolChoice("yield", session.model);
+		for (let attempt = 1; attempt <= MAX_YIELD_REMINDERS && !yielded; attempt++) {
+			if (signalTeardownActive()) break;
+			if (options.deadline !== undefined && Date.now() >= options.deadline) {
+				writeStderrLine("Error: --max-time reached before the model called yield.");
+				break;
+			}
+			const last = session.getLastAssistantMessage();
+			if (!last || last.stopReason === "error" || last.stopReason === "aborted") break;
+			if (session.costCapRefusal !== costCapRefusalBeforeTurn) break;
+			const final = attempt === MAX_YIELD_REMINDERS;
+			const reminder = prompt.render(printYieldReminderTemplate, {
+				attempt,
+				maxAttempts: MAX_YIELD_REMINDERS,
+				final,
+			});
+			// The last chance: the next accepted yield ends the run even when it is an incremental section.
+			if (final) session.forcedFinalYield = true;
+			try {
+				await session.prompt(reminder, {
+					attribution: "agent",
+					synthetic: true,
+					runCommands: false,
+					...(final && yieldToolChoice ? { toolChoice: yieldToolChoice } : {}),
+				});
+				await session.waitForIdle();
+			} catch (error) {
+				writeStderrLine(
+					`Error: yield reminder failed: ${singleLine(error instanceof Error ? error.message : String(error))}`,
+				);
+				break;
+			} finally {
+				session.forcedFinalYield = false;
+			}
+		}
+	}
+
 	// Read via the session accessor, not the raw state tail: a classifier
 	// refusal is pruned from active context at settle, and an aborted turn
 	// can trail synthetic tool results — both would hide the terminal
@@ -619,10 +698,42 @@ async function runPrintModeCore(
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
 
+	// An output-schema run delivers its result from the `yield`, never from the assistant's prose.
+	let schemaFailed = false;
+	if (schemaRun && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+		const finalized = finalizeSubprocessOutput({
+			rawOutput: "",
+			exitCode: 0,
+			stderr: "",
+			doneAborted: false,
+			signalAborted: signalTeardownActive(),
+			yieldItems,
+			outputSchema: options.outputSchema,
+			outputSchemaMode: options.outputSchemaMode,
+			outputSchemaSource: "caller",
+		});
+		if (!finalized.hasYield) {
+			schemaFailed = true;
+			writeStderrLine("Error: the model finished without calling yield; no result was produced.");
+		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
+			schemaFailed = true;
+			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
+		} else {
+			const structured = finalized.structuredOutput;
+			if (mode === "text") stdout.writeLine(`${JSON.stringify(structured?.data)}\n`);
+			if (structured?.status === "invalid") {
+				writeStderrLine(
+					`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
+				);
+			}
+		}
+		session.setTextOutputCommitted(true);
+	}
+
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
-	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (!schemaRun && mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
@@ -698,6 +809,8 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired || schemaFailed) {
+		return 1;
+	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

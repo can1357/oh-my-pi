@@ -153,6 +153,8 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
 | `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
+| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema). A value starting with `{` is inline JSON; anything else is a file path. Adds the `yield` tool, also under `--no-tools`. See [structured output](#structured-output---output-schema). |
+| `--output-schema-mode <mode>` | With `--output-schema`: `permissive` (default) accepts a result that still fails the schema after the yield tool's retries and warns on stderr; `strict` fails the run instead.                      |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
@@ -261,6 +263,42 @@ messages arrive in `message_end`, and opaque provider replay payloads are omitte
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+
+#### Structured output (`--output-schema`)
+
+`--output-schema <json|path>` turns a headless run into a function that returns
+validated JSON. The model must finish with the `yield` tool, and its `data` is
+checked against the schema (JTD or JSON Schema). A value that starts with `{` is
+read as inline JSON; any other value is a path to a schema file. The flag works
+with `-p`, piped stdin, and `--mode text` or `--mode json`; interactive, `rpc`,
+`rpc-ui`, and `acp` launches are refused with a usage error. `--no-tools` still
+applies and leaves exactly `yield`; `--extension` stays rejected with it.
+
+```sh
+omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
+omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schema-mode strict "Is the build green?"
+```
+
+- In text mode stdout carries only the validated JSON and a newline. The
+  assistant's prose is not printed; diagnostics go to stderr.
+- In `--mode json` the event stream is unchanged. The result is the `data` of
+  the `yield` `tool_execution_end` event.
+- The yield tool asks the model to correct a result that fails the schema up to
+  three times. After that `permissive` mode accepts the data and warns on
+  stderr; `strict` mode fails the run.
+- A model that stops without calling `yield` gets up to three reminders; the
+  last one forces the tool where the provider supports it. A provider error,
+  `--max-time`, or a signal ends the run without further reminders.
+- The schema is also the default schema of `task` subagents the run starts.
+
+Exit status:
+
+| Status | Meaning |
+| ------ | ------- |
+| `0` | A result was printed (a permissive override still exits `0`, with a stderr warning). |
+| `1` | No valid result: strict schema violation, no `yield`, an aborted `yield`, or a terminal turn failure. |
+| `2` | Usage error, including an unreadable or invalid schema and a non-headless launch. |
+| `3` | `--max-cost` stopped the run. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
