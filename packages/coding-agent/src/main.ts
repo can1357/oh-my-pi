@@ -31,6 +31,7 @@ import {
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSearchLaunch,
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
@@ -40,6 +41,7 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
+import type { SessionHistoryMatcher } from "./modes/view-model/overlays/session-selector";
 import type * as BuildService from "./cli/build-service";
 import type * as AutoUpdate from "./cli/auto-update";
 import type * as UpdateCli from "./cli/update-cli";
@@ -229,24 +231,41 @@ type SessionPicker = (
 ) => Promise<SessionInfo | null>;
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
-	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
-		await Promise.all([
-			import("./cli/session-picker"),
-			import("./session/history-storage"),
-			import("./session/session-pins"),
-			import("./session/session-storage"),
-		]);
+async function loadSessionPicker(init?: {
+	foreign?: boolean;
+	settings?: Settings;
+	registry?: ModelRegistry;
+	cwd?: string;
+	hydrateModelCaches?: HydrateStartupModelCaches;
+}): Promise<SessionPicker> {
+	const [
+		{ selectSession },
+		{ HistoryStorage },
+		{ loadPinnedSessionIds, setSessionPinned },
+		{ FileSessionStorage },
+		{ searchResumeSessions },
+	] = await Promise.all([
+		import("./cli/session-picker"),
+		import("./session/history-storage"),
+		import("./session/session-pins"),
+		import("./session/session-storage"),
+		import("./session/resume-search"),
+	]);
 	return (sessions, options) => {
 		const storage = new FileSessionStorage();
 		// The picker runs before interactive mode loads the user's keymap, and its pin keys are remappable.
 		KeybindingsManager.create();
+		let cachedHistoryMatcher: SessionHistoryMatcher | undefined;
+		const getHistoryMatcher = (): SessionHistoryMatcher => {
+			if (!cachedHistoryMatcher) {
+				const history = HistoryStorage.open();
+				cachedHistoryMatcher = (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
+			}
+			return cachedHistoryMatcher;
+		};
 		return selectSession(sessions, options, {
 			loadPinnedIds: loadPinnedSessionIds,
-			loadHistoryMatcher: () => {
-				const history = HistoryStorage.open();
-				return (query, sessionIds) => history.matchingSessionExcerpts(query, 200, sessionIds);
-			},
+			loadHistoryMatcher: getHistoryMatcher,
 			deleteSession: async session => {
 				await storage.deleteSessionWithArtifacts(session.path);
 				return true;
@@ -260,6 +279,34 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
 						loadAllSessions: () => SessionManager.listAllForPicker(storage),
+						...(init?.settings && init?.registry
+							? {
+									semanticSearch: async ({ query, sessions: scopeSessions, scope, signal, onProgress }) => {
+										await init.hydrateModelCaches?.();
+										let historyMatcher: SessionHistoryMatcher | undefined;
+										try {
+											historyMatcher = getHistoryMatcher();
+										} catch {
+											historyMatcher = undefined;
+										}
+										const result = await searchResumeSessions({
+											query,
+											sessions: scopeSessions,
+											cwd: scope === "folder" ? init.cwd : undefined,
+											settings: init.settings!,
+											registry: init.registry!,
+											historyMatcher,
+											signal,
+											onProgress,
+										});
+										return {
+											hits: result.hits,
+											backend: result.backend,
+											notice: result.notice,
+										};
+									},
+								}
+							: {}),
 					}),
 		});
 	};
@@ -1910,6 +1957,7 @@ export async function runRootCommand(
 		// before --fork or an import writes anything. An extension that registers the flag owns it: once extensions
 		// load, that takes the run out of schema mode (or, for the mode flag alone, back to the default mode).
 		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
+		validateSearchLaunch(parsedArgs, isInteractive);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -2035,6 +2083,9 @@ export async function runRootCommand(
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
 		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
+		if (parsedArgs.search !== undefined && parsedArgs.resume === undefined) {
+			parsedArgs.resume = true;
+		}
 
 		const explicitSessionSelection = Boolean(
 			parsedArgs.continue ||
@@ -2164,7 +2215,14 @@ export async function runRootCommand(
 			}
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
+			const selectSessionImpl =
+				deps.selectSession ??
+				(await loadSessionPicker({
+					settings: settingsInstance,
+					registry: modelRegistry,
+					cwd,
+					hydrateModelCaches: hydrateLaunchModelCaches,
+				}));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,

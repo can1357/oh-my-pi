@@ -124,6 +124,14 @@ export interface TranscriptMatch {
 	/** The message cut around the hit, whitespace collapsed. */
 	snippet: string;
 }
+/** A message record retrieved from the transcript index. */
+export interface TranscriptMessageRecord {
+	readonly sessionId: string;
+	readonly role: TranscriptRole;
+	/** Unix milliseconds. */
+	readonly at: number;
+	readonly text: string;
+}
 
 interface IndexHandle {
 	identity: SqliteFileIdentity;
@@ -528,4 +536,58 @@ ORDER BY m.at DESC, m.id DESC`)
 		logger.debug("Transcript index query failed", { error: String(error) });
 		return [];
 	}
+}
+
+/**
+ * Bounded chronological messages (head and tail window) for each of `sessionIds`,
+ * ordered oldest-first per session. Empty map when the index is unavailable.
+ */
+export function transcriptSessionMessages(
+	sessionIds: readonly string[],
+	maxPerSession: number,
+): Map<string, TranscriptMessageRecord[]> {
+	const result = new Map<string, TranscriptMessageRecord[]>();
+	const db = openTranscriptIndex();
+	if (!db || sessionIds.length === 0 || maxPerSession <= 0) return result;
+	const headCount = Math.ceil(maxPerSession / 2);
+	const tailCount = Math.floor(maxPerSession / 2);
+	try {
+		const rows = db
+			.query<{ session_id: string; role: TranscriptRole; at: number; text: string }, [string, number, number]>(
+				`WITH ranked AS (
+	SELECT
+		f.session_id,
+		m.id,
+		m.role,
+		m.at,
+		m.text,
+		row_number() OVER (PARTITION BY f.session_id ORDER BY m.at ASC, m.id ASC) AS asc_rank,
+		row_number() OVER (PARTITION BY f.session_id ORDER BY m.at DESC, m.id DESC) AS desc_rank
+	FROM messages m
+	JOIN files f ON f.id = m.file
+	WHERE f.session_id IN (SELECT value FROM json_each(?1))
+)
+SELECT session_id, role, at, text
+FROM ranked
+WHERE asc_rank <= ?2 OR desc_rank <= ?3
+ORDER BY session_id ASC, at ASC, id ASC`,
+			)
+			.all(JSON.stringify(sessionIds), headCount, tailCount);
+		for (const row of rows) {
+			let list = result.get(row.session_id);
+			if (!list) {
+				list = [];
+				result.set(row.session_id, list);
+			}
+			list.push({
+				sessionId: row.session_id,
+				role: row.role,
+				at: row.at,
+				text: row.text,
+			});
+		}
+	} catch (error) {
+		logger.debug("Transcript session messages query failed", { error: String(error) });
+	}
+	return result;
 }

@@ -13,4 +13,6 @@ export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSe
 	onRename?: (session: T, title: string) => Promise<string | null>;
 	historySearch?: boolean;
 	pinnedIds?: ReadonlySet<string>;
+	initialQuery?: string;
+	autoSemanticSearch?: boolean;
 }

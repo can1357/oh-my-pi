@@ -1,0 +1,8 @@
+{
+	"card": {
+		"instructions": "Is session {{key}} likely the session the user wants to resume for the query \"{{query}}\"? Judge from its title, folder, date, recap, prompts, and excerpts in `sessions`; apply `criteria.card`."
+	},
+	"passage": {
+		"instructions": "Does transcript passage {{key}} contain discussion, debugging, or implementation matching the user's resume search \"{{query}}\"? Apply `criteria.passage`."
+	}
+}

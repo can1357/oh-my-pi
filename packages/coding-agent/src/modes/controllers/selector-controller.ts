@@ -80,6 +80,7 @@ import {
 	type SessionInfo,
 } from "../../session/session-listing";
 import { sessionLeafCounts } from "../../session/conversation-tree";
+import { searchResumeSessions } from "../../session/resume-search";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -2167,7 +2168,10 @@ export class SelectorController {
 		}
 	}
 
-	async showSessionSelector(source?: ForeignSessionSource): Promise<void> {
+	async showSessionSelector(
+		source?: ForeignSessionSource,
+		options?: { initialQuery?: string; autoSemanticSearch?: boolean },
+	): Promise<void> {
 		let sessions: SessionInfo[];
 		let onSelectSession: (session: SessionInfo) => Promise<boolean>;
 		let selectorOptions: Omit<SessionSelectorProps, "sessions" | "onSelect" | "onCancel" | "onExit">;
@@ -2286,6 +2290,29 @@ export class SelectorController {
 					this.ctx.applySessionPin(session.id, pinned);
 				},
 				historyMatcher,
+				initialQuery: options?.initialQuery,
+				autoSemanticSearch: options?.autoSemanticSearch,
+				semanticSearch: async ({ query, sessions: scopeSessions, scope, signal, onProgress }) => {
+					const result = await searchResumeSessions({
+						query,
+						sessions: scopeSessions,
+						cwd: scope === "folder" ? this.ctx.sessionManager.getCwd() : undefined,
+						settings: this.ctx.settings,
+						registry: this.ctx.session.modelRegistry,
+						sessionModel: this.ctx.session.model,
+						sessionId: this.ctx.sessionManager.getSessionId(),
+						usageLedger: this.ctx.sessionManager,
+						costGate: this.ctx.session.costGate,
+						historyMatcher,
+						signal,
+						onProgress,
+					});
+					return {
+						hits: result.hits,
+						backend: result.backend,
+						notice: result.notice,
+					};
+				},
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
