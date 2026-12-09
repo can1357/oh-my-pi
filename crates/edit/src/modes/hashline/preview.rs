@@ -175,7 +175,7 @@ fn preview_section(
 		}
 		let parsed = target.parse()?;
 		if target.file_hash.is_none() {
-			return Err(mismatch(target, &read.canonical, &read.text, "", store));
+			return Err(mismatch(target, &read.canonical, &read.text, "", store).settle(store, false));
 		}
 		// A `REM` section holds only bodyless `CUT`s, which still fill registers.
 		let applied = apply_with_recovery(
@@ -186,7 +186,8 @@ fn preview_section(
 			clipboard,
 			store,
 			None,
-		)?;
+		)
+		.map_err(|unstaged| unstaged.settle(store, false))?;
 		result.op = Some(if matches!(parsed.file_op, Some(FileOp::Rem)) {
 			EngineFileOp::Delete
 		} else {

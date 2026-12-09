@@ -183,7 +183,7 @@ fn rejection_lead(details: &MismatchDetails) -> String {
 	}
 }
 
-/// A tag reply's wording for a reply that joins other files' replies.
+/// A tag reply's wording for a reply that joins other replies.
 ///
 /// The rows the edit anchors on, and the header to resend under; the rows
 /// around them are left to the caller's check that the session already
@@ -350,9 +350,9 @@ pub fn tag_from_other_file_error(
 	)
 }
 
-/// Construct a tag rejection from mismatch details.
-pub fn mismatch_error(details: &MismatchDetails) -> EditError {
-	let reason = if details.hash_recognized {
+/// Which check refused the edit behind `details`.
+pub const fn mismatch_rejection(details: &MismatchDetails) -> Rejection {
+	if details.hash_recognized {
 		Rejection::StaleTag
 	} else if details.expected_file_hash.is_empty() {
 		Rejection::MissingTag
@@ -360,6 +360,5 @@ pub fn mismatch_error(details: &MismatchDetails) -> EditError {
 		Rejection::UnknownTag
 	} else {
 		Rejection::OtherFileTag
-	};
-	EditError::rejected(reason, format_mismatch_message(details))
+	}
 }

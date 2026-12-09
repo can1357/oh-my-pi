@@ -19,7 +19,8 @@ use super::{
 	},
 	mismatch::{
 		MismatchDetails, compact_mismatch_message, format_header_only_message,
-		mismatch_context_lines, mismatch_error, tag_from_other_file_error, tag_path_missing_error,
+		format_mismatch_message, mismatch_context_lines, mismatch_rejection,
+		tag_from_other_file_error, tag_path_missing_error,
 	},
 	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
@@ -28,7 +29,7 @@ use super::{
 use crate::{
 	diff_string::{BlockContextSource, generate_diff_string},
 	engine::{FileOp as EngineFileOp, HeaderKind, Location, Resolved, StagedFile},
-	error::{CompactReply, EditError, Rejection},
+	error::{EditError, Rejection},
 	files::FileSource,
 	store::{Clipboard, EditStore, Snapshot, file_hash, payload_hash},
 };
@@ -97,13 +98,15 @@ fn has_anchor_scoped_edit(edits: &[Edit]) -> bool {
 	})
 }
 
+/// A tag reply for `section`: its header names `expected`, which is not the
+/// tag of `normalized`. Nothing is recorded until the reply settles.
 pub(crate) fn mismatch(
 	section: &PatchSection,
 	canonical: &Location,
 	normalized: &str,
 	expected: &str,
 	store: &EditStore,
-) -> EditError {
+) -> TagReply {
 	let actual = file_hash(normalized);
 	let file_lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
 	let authored_anchors = section.collect_anchor_lines().unwrap_or_default();
@@ -162,9 +165,8 @@ pub(crate) fn mismatch(
 	// file the tag was actually for and the model doesn't follow a wrong-tree
 	// suggestion.
 	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
-	// Whether the session displayed the rows this edit changes, read before
-	// the reply records them: once recorded, they would vouch for themselves.
-	// The wording itself decides whether that is all the reply would say.
+	// Whether the session already displayed the rows this edit changes: then
+	// the reply's short wording is all a joined reply needs.
 	let compact = edited_lines_seen(store, canonical, normalized, section);
 	// A tag this path issued but no longer retains gets the stale-tag reply
 	// only when no other read file holds it. Otherwise the tag may have been
@@ -176,9 +178,8 @@ pub(crate) fn mismatch(
 	// The reply hands back the current tag. Its full wording prints the rows
 	// around each anchor, minus the withheld authored numbers: a shift of one
 	// or two keeps them inside the printed window. Its short wording prints
-	// the anchors alone, and the rows count as seen only once printed. The
-	// walk records what both wordings print; the rows only the full one prints
-	// travel with the reply until its wording is final.
+	// the anchors alone. Rows count as seen only once printed, so the reply
+	// records the file when its wording is final, with exactly those.
 	let surrounding_rows = mismatch_context_lines(
 		&anchor_lines,
 		changed_anchors.iter().chain(&removed_anchors),
@@ -206,18 +207,86 @@ pub(crate) fn mismatch(
 	let compact = compact
 		.then(|| compact_mismatch_message(&details))
 		.flatten();
-	let printed = if compact.is_some() {
-		anchors
-	} else {
-		surrounding_rows.clone()
-	};
-	let tag = record_reply_provenance(store, canonical, normalized, || printed);
-	mismatch_error(&details).with_compact(compact.map(|message| CompactReply {
-		message,
-		path: canonical.clone(),
-		tag,
-		surrounding_rows,
-	}))
+	TagReply { path: canonical.clone(), compact, anchors, surrounding_rows, details }
+}
+
+/// A tag reply, built during the walk over the sections and settled once
+/// that walk is over.
+pub(crate) struct TagReply {
+	/// The file the reply answers.
+	path:             Location,
+	/// The rows the edit changes, in range: what the short wording prints.
+	anchors:          Vec<u32>,
+	/// Those rows and the rows around them: what the full wording prints.
+	surrounding_rows: Vec<u32>,
+	/// The short wording, when the session already displayed the edited rows.
+	compact:          Option<String>,
+	details:          MismatchDetails,
+}
+
+impl TagReply {
+	/// The reply as its caller gets it. Alone, it keeps the rows around the
+	/// edited ones; `joined` with other replies, only the rows the edit changes
+	/// when the session already displayed them. The file is recorded with
+	/// exactly the rows the wording printed, so that a resend under the tag it
+	/// hands back passes the seen-line guard for those rows and no others.
+	pub(crate) fn settle(self, store: &EditStore, joined: bool) -> EditError {
+		let short = joined && self.compact.is_some();
+		let printed = if short {
+			self.anchors
+		} else {
+			self.surrounding_rows
+		};
+		record_reply_provenance(store, &self.path, &self.details.file_lines.join("\n"), || printed);
+		let message = match self.compact {
+			Some(compact) if short => compact,
+			_ => format_mismatch_message(&self.details),
+		};
+		EditError::rejected(mismatch_rejection(&self.details), message)
+	}
+}
+
+/// Why a section did not stage.
+pub(crate) enum Unstaged {
+	/// A tag reply. It hands back the file's current tag, which no caller held
+	/// when it wrote the call, so a later section under that tag did not paste
+	/// it from this file: the store hears of the tag only once the walk is
+	/// over, or that section would be refused as another file's.
+	Tag(Box<TagReply>),
+	/// A failure as raised, with the file whose current tag its reply hands
+	/// back, recorded once the walk is over for the same reason.
+	Error { error: EditError, provenance: Option<PendingProvenance> },
+	/// A second section for a file an earlier section claimed.
+	Duplicate(EditError),
+}
+
+impl From<EditError> for Unstaged {
+	fn from(error: EditError) -> Self {
+		Self::Error { error, provenance: None }
+	}
+}
+
+impl From<TagReply> for Unstaged {
+	fn from(reply: TagReply) -> Self {
+		Self::Tag(Box::new(reply))
+	}
+}
+
+impl Unstaged {
+	/// The failure as the caller gets it, its reply having recorded the file
+	/// whose current tag that reply hands back.
+	pub(crate) fn settle(self, store: &EditStore, joined: bool) -> EditError {
+		match self {
+			Self::Tag(reply) => reply.settle(store, joined),
+			Self::Error { error, provenance } => {
+				if let Some(provenance) = provenance {
+					provenance.record(store);
+				}
+				error
+			},
+			Self::Duplicate(error) => error,
+		}
+	}
 }
 
 /// Whether the session already displayed every line `section` edits in
@@ -586,7 +655,7 @@ fn assert_seen_lines(
 	text: &str,
 	current: Option<&str>,
 	max_columns: usize,
-) -> Result<(), EditError> {
+) -> Result<(), Unstaged> {
 	let Some(snapshot) = store.by_content(canonical, text) else {
 		// No retained read (restart, store eviction): the tag still matches the
 		// file, but which rows were displayed whole is unknown. Lines within
@@ -596,10 +665,13 @@ fn assert_seen_lines(
 		if wide.is_empty() {
 			return Ok(());
 		}
-		return Err(EditError::rejected(
-			Rejection::UnseenLines,
-			unverified_wide_lines_message(section.path.as_str(), &wide),
-		));
+		return Err(
+			EditError::rejected(
+				Rejection::UnseenLines,
+				unverified_wide_lines_message(section.path.as_str(), &wide),
+			)
+			.into(),
+		);
 	};
 	let Some(seen) = snapshot.seen_lines else {
 		return Ok(());
@@ -648,10 +720,13 @@ fn assert_seen_lines(
 					section, &unseen, &guarded, expected, canonical, store, text, current, true,
 				));
 			}
-			return Err(EditError::rejected(
-				Rejection::UnseenLines,
-				wide_unseen_lines_message(section.path.as_str(), &unseen),
-			));
+			return Err(
+				EditError::rejected(
+					Rejection::UnseenLines,
+					wide_unseen_lines_message(section.path.as_str(), &unseen),
+				)
+				.into(),
+			);
 		}
 	}
 	for &line in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
@@ -677,16 +752,19 @@ fn assert_seen_lines(
 			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
 		);
 	}
-	Err(EditError::rejected(
-		Rejection::UnseenLines,
-		unseen_lines_message(
-			section.path.as_str(),
-			&unseen,
-			expected,
-			&UnseenLinesReveal { lines: revealed, truncated },
-			cut,
-		),
-	))
+	Err(
+		EditError::rejected(
+			Rejection::UnseenLines,
+			unseen_lines_message(
+				section.path.as_str(),
+				&unseen,
+				expected,
+				&UnseenLinesReveal { lines: revealed, truncated },
+				cut,
+			),
+		)
+		.into(),
+	)
 }
 
 /// The guard's read-first reply under a stale tag.
@@ -700,6 +778,7 @@ fn assert_seen_lines(
 /// `guarded` anchors: the earlier read displayed them, and a line the map
 /// carries over holds the same text. Without them the edit reissued after the
 /// requested read meets the guard again on an anchor nobody can read away.
+/// The live snapshot waits for the end of the walk, like a tag reply's.
 fn stale_unseen_rejection(
 	section: &PatchSection,
 	unseen: &[u32],
@@ -710,31 +789,36 @@ fn stale_unseen_rejection(
 	text: &str,
 	current: &str,
 	raw: bool,
-) -> EditError {
+) -> Unstaged {
 	let map = current_line_map(text, current);
 	let Some(live) = unseen
 		.iter()
 		.map(|line| map.get(line).copied())
 		.collect::<Option<Vec<u32>>>()
 	else {
-		return mismatch(section, canonical, current, expected, store);
+		return mismatch(section, canonical, current, expected, store).into();
 	};
 	let unseen_set: BTreeSet<u32> = unseen.iter().copied().collect();
-	let live_tag = record_reply_provenance(store, canonical, current, || {
-		guarded
-			.iter()
-			.filter(|line| !unseen_set.contains(line))
-			.filter_map(|line| map.get(line).copied())
-			.collect()
-	});
-	EditError::rejected(
-		Rejection::UnseenLines,
-		stale_unseen_lines_message(section.path.as_str(), unseen, expected, &live, &live_tag, raw),
-	)
+	let live_tag = file_hash(current);
+	Unstaged::Error {
+		error:      EditError::rejected(
+			Rejection::UnseenLines,
+			stale_unseen_lines_message(section.path.as_str(), unseen, expected, &live, &live_tag, raw),
+		),
+		provenance: Some(PendingProvenance {
+			path: canonical.clone(),
+			text: current.to_owned(),
+			rows: guarded
+				.iter()
+				.filter(|line| !unseen_set.contains(line))
+				.filter_map(|line| map.get(line).copied())
+				.collect(),
+		}),
+	}
 }
 
 /// Records `text`, whose tag a rejection hands back, with the rows that reply
-/// `displayed` in full; returns the tag.
+/// `displayed` in full.
 ///
 /// Content no snapshot holds starts from those rows (recording it with no seen
 /// set would let the guard accept every line), and a read's seen set gains
@@ -747,16 +831,31 @@ fn record_reply_provenance(
 	canonical: &Location,
 	text: &str,
 	displayed: impl FnOnce() -> Vec<u32>,
-) -> String {
+) {
 	let restricted = store
 		.by_content(canonical, text)
 		.is_none_or(|snapshot| snapshot.seen_lines.is_some_and(|seen| !seen.is_empty()));
 	if !restricted {
-		return store.record(canonical, text, None);
+		store.record(canonical, text, None);
+		return;
 	}
 	let mut lines = displayed();
 	lines.push(0);
-	store.record(canonical, text, Some(&lines))
+	store.record(canonical, text, Some(&lines));
+}
+
+/// The file a read-first reply hands back the current tag of, with the rows
+/// to record for it once the walk is over.
+pub(crate) struct PendingProvenance {
+	path: Location,
+	text: String,
+	rows: Vec<u32>,
+}
+
+impl PendingProvenance {
+	fn record(self, store: &EditStore) {
+		record_reply_provenance(store, &self.path, &self.text, || self.rows);
+	}
 }
 
 /// `seen_line_guard` enables the displayed-line guard with its column cap
@@ -769,7 +868,7 @@ pub(crate) fn apply_with_recovery(
 	clipboard: &mut Clipboard,
 	store: &EditStore,
 	seen_line_guard: Option<usize>,
-) -> Result<ApplyResult, EditError> {
+) -> Result<ApplyResult, Unstaged> {
 	let expected = section.file_hash.as_deref().unwrap_or_default();
 	let live_matches = file_hash(normalized).eq_ignore_ascii_case(expected);
 	// Tags hash content only, so a file identical to one this session read (a
@@ -779,12 +878,10 @@ pub(crate) fn apply_with_recovery(
 	if live_matches && !store.has_hash(canonical, expected) {
 		let origins = tag_origin_paths(store, canonical, expected);
 		if !origins.is_empty() {
-			return Err(tag_from_other_file_error(
-				&section.path,
-				&canonical.display(),
-				expected,
-				&origins,
-			));
+			return Err(
+				tag_from_other_file_error(&section.path, &canonical.display(), expected, &origins)
+					.into(),
+			);
 		}
 	}
 	let stored = store.by_hash(canonical, expected);
@@ -796,7 +893,7 @@ pub(crate) fn apply_with_recovery(
 		} else if let Some(snapshot) = &stored {
 			&snapshot.text
 		} else {
-			return Err(mismatch(section, canonical, normalized, expected, store));
+			return Err(mismatch(section, canonical, normalized, expected, store).into());
 		};
 		resolve_block_edits(
 			edits,
@@ -836,7 +933,7 @@ pub(crate) fn apply_with_recovery(
 	// A bare `MV`/`REM` has no content edit to stand on; the tag is its only
 	// evidence the caller saw this file.
 	if resolved.is_empty() {
-		return Err(mismatch(section, canonical, normalized, expected, store));
+		return Err(mismatch(section, canonical, normalized, expected, store).into());
 	}
 	if !has_anchor_scoped_edit(&resolved) {
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
@@ -880,7 +977,7 @@ pub(crate) fn apply_with_recovery(
 			block_resolutions:  Vec::new(),
 		});
 	}
-	Err(mismatch(section, canonical, normalized, expected, store))
+	Err(mismatch(section, canonical, normalized, expected, store).into())
 }
 
 fn format_block_resolution(resolution: &BlockResolution) -> String {
@@ -956,17 +1053,17 @@ fn undecodable_delete_staged(
 	mut warnings: Vec<String>,
 	canonical_paths: &mut HashMap<Location, String>,
 	clipboard: &Clipboard,
-) -> Result<StagedFile, EditError> {
+) -> Result<StagedFile, Unstaged> {
 	if section.path != original_path {
 		warnings.push(path_recovered_from_tag_message(original_path, &section.path, tag));
 	}
 	if let Some(previous) =
 		canonical_paths.insert(resolved.location.canonical_key(), original_path.to_owned())
 	{
-		return Err(EditError::apply(format!(
+		return Err(Unstaged::Duplicate(EditError::apply(format!(
 			"Multiple hashline sections resolve to the same file ({previous} and {original_path}). \
 			 Merge their ops under one header before applying."
-		)));
+		))));
 	}
 	let mut item =
 		StagedFile::new(section.path.clone(), resolved.location.clone(), EngineFileOp::Delete);
@@ -988,9 +1085,13 @@ const TAG_REJECTIONS: &[Rejection] =
 /// still checked, so one reply reveals the unseen lines of every file and
 /// answers every file whose header tag is missing, stale, unknown or issued
 /// for another file.
-/// When that reply answers several files, a tag reply keeps only the rows its
+/// When that reply joins other replies, a tag reply keeps only the rows its
 /// edit changes when the session already displayed them; alone, it keeps the
 /// rows around them.
+/// The store hears of the tags these replies hand back only once the walk is
+/// over: no caller held one when it wrote the call, so a later section under
+/// it is not refused as another file's. A second section for a file an
+/// earlier one claimed is named in the reply as well.
 /// A reply that revealed lines keeps the `unseen_lines` kind, since it may
 /// have recorded provenance too; otherwise the reply takes the kind of the
 /// first rejection. It also carries any other rejection a later section gets.
@@ -1008,7 +1109,7 @@ pub fn stage_patch(
 	let mut clipboard = store.start_clipboard_batch();
 	let mut staged = Vec::with_capacity(patch.sections.len());
 	let mut canonical_paths = HashMap::<Location, String>::new();
-	let mut replies: Vec<(String, Option<Box<CompactReply>>)> = Vec::new();
+	let mut replies: Vec<Unstaged> = Vec::new();
 	let mut rejection_kinds = Vec::new();
 	for original in &patch.sections {
 		match stage_section(
@@ -1020,23 +1121,31 @@ pub fn stage_patch(
 			&mut canonical_paths,
 		) {
 			Ok(item) => staged.push(item),
-			Err(EditError::Rejected { reason, message, compact })
-				if TAG_REJECTIONS.contains(&reason) =>
+			Err(Unstaged::Tag(reply)) => {
+				rejection_kinds.push(mismatch_rejection(&reply.details));
+				replies.push(Unstaged::Tag(reply));
+			},
+			Err(Unstaged::Duplicate(error)) if replies.is_empty() => return Err(error),
+			// A second section for a file an earlier section claimed is named
+			// beside the other replies: left for the resend to report, it would
+			// cost the round trip this reply exists to save.
+			Err(duplicate @ Unstaged::Duplicate(_)) => replies.push(duplicate),
+			Err(Unstaged::Error { error: err @ EditError::Rejected { reason, .. }, provenance })
+				if TAG_REJECTIONS.contains(&reason) || reason == Rejection::UnseenLines =>
 			{
-				replies.push((message, compact));
+				replies.push(Unstaged::Error { error: err, provenance });
 				rejection_kinds.push(reason);
 			},
-			Err(EditError::Rejected { reason: Rejection::UnseenLines, message, .. }) => {
-				replies.push((message, None));
-				rejection_kinds.push(Rejection::UnseenLines);
-			},
-			Err(err) if replies.is_empty() => return Err(err),
+			Err(Unstaged::Error { error, .. }) if replies.is_empty() => return Err(error),
 			// Unseen-line and tag replies name their file; `InFile` would
 			// repeat its atomicity trailer once per file.
-			Err(err @ EditError::Rejected { .. }) => {
-				replies.push((format!("[{}]: {err}", original.path), None));
+			Err(Unstaged::Error { error: err @ EditError::Rejected { .. }, .. }) => {
+				replies.push(Unstaged::Error {
+					error:      EditError::apply(format!("[{}]: {err}", original.path)),
+					provenance: None,
+				});
 			},
-			Err(_) => {},
+			Err(Unstaged::Error { .. }) => {},
 		}
 	}
 	if !replies.is_empty() {
@@ -1045,24 +1154,13 @@ pub fn stage_patch(
 		} else {
 			rejection_kinds[0]
 		};
-		// Alone, a reply keeps the rows around its anchors, so they count as
-		// seen. Joined with other files', a tag reply keeps only the rows its
-		// edit changes when the session already displayed them.
+		// Alone, a reply keeps the rows around the rows its edit changes, so
+		// they count as seen. Joined with other replies, a tag reply keeps only
+		// the edited rows when the session already displayed them.
 		let joined = replies.len() > 1;
-		if !joined {
-			for compact in replies.iter().filter_map(|(_, compact)| compact.as_deref()) {
-				store.record_seen_lines(&compact.path, &compact.tag, &compact.surrounding_rows);
-			}
-		}
 		let message = replies
 			.into_iter()
-			.map(|(full, compact)| {
-				if joined {
-					compact.map_or(full, |compact| compact.message)
-				} else {
-					full
-				}
-			})
+			.map(|reply| reply.settle(store, joined).to_string())
 			.collect::<Vec<_>>()
 			.join("\n\n");
 		return Err(EditError::rejected(kind, message));
@@ -1099,7 +1197,7 @@ fn stage_section(
 	store: &EditStore,
 	clipboard: &mut Clipboard,
 	canonical_paths: &mut HashMap<Location, String>,
-) -> Result<StagedFile, EditError> {
+) -> Result<StagedFile, Unstaged> {
 	let parsed = parse_with_range_diagnostics(original, files)?;
 	let tag = original.file_hash.as_deref();
 	let initial = files.resolve(&original.path, false)?;
@@ -1113,7 +1211,7 @@ fn stage_section(
 	let read = match files.try_read(resolved) {
 		Ok(read) => read,
 		Err(err) if err.is_invalid_utf8() && undecodable_delete.is_some() => None,
-		Err(err) => return Err(err),
+		Err(err) => return Err(err.into()),
 	};
 	let Some(read) = read else {
 		if let Some(tag) = undecodable_delete
@@ -1129,27 +1227,36 @@ fn stage_section(
 				&clipboard.fork(),
 			);
 		}
-		return Err(EditError::rejected(
-			Rejection::FileNotFound,
-			format!("File not found: {}. Use the write tool to create new files.", section.path),
-		));
+		return Err(
+			EditError::rejected(
+				Rejection::FileNotFound,
+				format!("File not found: {}. Use the write tool to create new files.", section.path),
+			)
+			.into(),
+		);
 	};
-	// A section with no tag (missing, or a placeholder like `#AUTO`) never
-	// applies; like an unknown tag, it gets the current tag and context.
-	let Some(tag) = tag else {
-		return Err(mismatch(section, &read.canonical, &read.text, "", store));
-	};
+	// The file is claimed before its tag is checked: two sections that spell
+	// one file differently cannot apply beside each other whatever their tags
+	// say, and a reply that answered both would suggest two resends, the
+	// second of which is refused here.
 	if let Some(previous) = canonical_paths.insert(read.canonical.clone(), original.path.clone()) {
-		return Err(EditError::apply(format!(
+		return Err(Unstaged::Duplicate(EditError::apply(format!(
 			"Multiple hashline sections resolve to the same file ({previous} and {}). Merge their \
 			 ops under one header before applying.",
 			original.path
-		)));
+		))));
 	}
+	// A section with no tag (missing, or a placeholder like `#AUTO`) never
+	// applies; like an unknown tag, it gets the current tag and context.
+	let Some(tag) = tag else {
+		return Err(mismatch(section, &read.canonical, &read.text, "", store).into());
+	};
 	if let Some(FileOp::Move { dest }) = &parsed.file_op {
 		let destination = files.resolve(dest, false)?;
 		if destination.location.canonical_key() == read.canonical {
-			return Err(EditError::apply(format!("MV destination is the same as {}.", section.path)));
+			return Err(
+				EditError::apply(format!("MV destination is the same as {}.", section.path)).into(),
+			);
 		}
 	}
 	let edits = parsed.edits.as_slice();
@@ -2096,37 +2203,138 @@ mod lifecycle {
 		assert_eq!((ctx.text("case-a.ts"), ctx.text("case-b.ts")), before);
 	}
 
-	/// A reply that refuses several files gives each file only the row its edit
-	/// changes and the header to resend under, when the session already
-	/// displayed that row: the rows around it would repeat what a read showed.
+	/// A tag one section's reply hands back was never issued when the caller
+	/// wrote the call, so a later section under it did not paste that tag from
+	/// the file the reply names. `b.ts` gets the unknown-tag reply with a
+	/// resend hint in either section order: only once the walk recorded that
+	/// tag for `a.ts` would it say the tag was issued for another file.
 	#[tokio::test]
-	async fn joined_tag_replies_keep_only_the_rows_they_edit() {
-		let ctx = Lifecycle::new("one.ts", 30);
-		ctx.write_text("two.ts", &ctx.text("one.ts").replace("let ", "var "));
-		let one = ctx.read("one.ts", &all_seen(30));
-		let two = ctx.read("two.ts", &all_seen(30));
-		let before = (ctx.text("one.ts"), ctx.text("two.ts"));
+	async fn reply_tag_does_not_turn_a_later_section_into_an_other_file_tag() {
+		for (first, second) in [("[a.ts#?]", "[b.ts#<t>]"), ("[b.ts#<t>]", "[a.ts#?]")] {
+			let ctx = Lifecycle::new("a.ts", 30);
+			ctx.write_text("b.ts", &ctx.text("a.ts").replace("let ", "var "));
+			// A tag the store never issued: the hash of a.ts as it stands.
+			let t = crate::store::file_hash(&ctx.text("a.ts"));
+			let b = crate::store::file_hash(&ctx.text("b.ts"));
+			let before = (ctx.text("a.ts"), ctx.text("b.ts"));
+			let err = ctx
+				.edit_err(&format!(
+					"{first}\nPUT 1.=1:\n+A\n{}\nPUT 2.=2:\n+B\n",
+					second.replace("<t>", &t)
+				))
+				.await
+				.unwrap_err();
+			let reply = err.to_string();
+			assert!(reply.contains(&format!("resend the edit under #{b}")), "b.ts: {reply}");
+			assert!(!reply.contains("was issued in this session for"), "b.ts: {reply}");
+			assert_eq!((ctx.text("a.ts"), ctx.text("b.ts")), before);
+		}
+	}
+
+	/// The tag a read-first reply hands back for a file changed since its read
+	/// is not evidence against a later section either: a file with the same
+	/// content under that tag is not refused as another file's, in either
+	/// section order.
+	#[tokio::test]
+	async fn stale_unseen_reply_tag_does_not_turn_a_later_section_into_an_other_file_tag() {
+		for (first, second) in [
+			("[long.ts#<stale>]\nCUT 10.=55\n", "[copy.ts#<live>]\nPUT 1.=1:\n+X\n"),
+			("[copy.ts#<live>]\nPUT 1.=1:\n+X\n", "[long.ts#<stale>]\nCUT 10.=55\n"),
+		] {
+			let ctx = Lifecycle::new("long.ts", 60);
+			let stale = ctx.read("long.ts", &(1..=5).collect::<Vec<_>>());
+			// Two lines appear above the cut from outside the session, which
+			// shifts it; more lines are unseen than one reply reveals, so the
+			// read-first reply hands back the live tag, which nothing recorded
+			// before.
+			ctx.write_text("long.ts", &format!("// ins a\n// ins b\n{}", ctx.text("long.ts")));
+			ctx.write_text("copy.ts", &ctx.text("long.ts"));
+			let live = crate::store::file_hash(&ctx.text("long.ts"));
+			let before = (ctx.text("long.ts"), ctx.text("copy.ts"));
+			let patch = format!("{first}{second}")
+				.replace("<stale>", &stale)
+				.replace("<live>", &live);
+			let reply = ctx.edit_err(&patch).await.unwrap_err().to_string();
+			assert!(reply.contains("long.ts"), "{reply}");
+			assert!(!reply.contains("copy.ts"), "{reply}");
+			assert_eq!((ctx.text("long.ts"), ctx.text("copy.ts")), before);
+		}
+	}
+
+	/// Headers that spell one file differently, as `a.ts` and `./a.ts`, get one
+	/// reply for that file: its current tag once and a note to merge both
+	/// sections' ops under one header. Two suggested resends could not apply:
+	/// the resend of the second is refused as another section for that file,
+	/// whether it carried a placeholder or the file's current tag.
+	#[tokio::test]
+	async fn alias_headers_get_one_reply_for_their_file() {
+		for alias in ["[./a.ts#?]", "[./a.ts#<tag>]"] {
+			let ctx = Lifecycle::new("a.ts", 30);
+			let tag = ctx.read("a.ts", &all_seen(30));
+			let before = ctx.text("a.ts");
+			let err = ctx
+				.edit_err(&format!(
+					"[a.ts#?]\nPUT 1.=1:\n+A\n{}\nPUT 2.=2:\n+B\n",
+					alias.replace("<tag>", &tag)
+				))
+				.await
+				.unwrap_err();
+			let reply = err.to_string();
+			assert_eq!(reply.matches("Edit rejected").count(), 1, "{reply}");
+			assert!(
+				reply.contains(&format!("the header needs this file's current tag, #{tag}.")),
+				"{reply}"
+			);
+			assert!(
+				reply.contains(
+					"Multiple hashline sections resolve to the same file (a.ts and ./a.ts). Merge \
+					 their ops under one header"
+				),
+				"{reply}"
+			);
+			assert_eq!(ctx.text("a.ts"), before);
+			// What the reply asks for applies.
+			ctx.edit(&format!("[a.ts#{tag}]\nPUT 1.=1:\n+A\nPUT 2.=2:\n+B\n"))
+				.await
+				.unwrap();
+			assert_eq!(ctx.text("a.ts").lines().take(2).collect::<Vec<_>>(), ["A", "B"]);
+		}
+	}
+
+	/// A second section for a file an earlier section claimed is named in the
+	/// reply beside another file's refusal: left for the resend to report, it
+	/// would cost the round trip this reply exists to save.
+	#[tokio::test]
+	async fn alias_duplicate_joins_another_files_reply() {
+		let ctx = Lifecycle::new("a.ts", 30);
+		ctx.write_text("b.ts", &ctx.text("a.ts").replace("let ", "var "));
+		let a = ctx.read("a.ts", &all_seen(30));
+		let b = ctx.read("b.ts", &all_seen(30));
+		let before = (ctx.text("a.ts"), ctx.text("b.ts"));
 		let err = ctx
-			.edit_err(
-				"[one.ts#?]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#?]\nPUT 5.=5:\n+var v0005 = 50;\n",
-			)
+			.edit_err(&format!(
+				"[b.ts#?]\nPUT 1.=1:\n+B\n[a.ts#{a}]\nPUT 1.=1:\n+A\n[./a.ts#{a}]\nPUT 2.=2:\n+C\n"
+			))
 			.await
 			.unwrap_err();
-		assert_eq!(
-			err.to_string(),
-			format!(
-				"Edit rejected for one.ts: the header needs this file's current tag, #{one}.\n*20:let \
-				 v0020 = 20;\nResend under [one.ts#{one}] if this is the row you meant.\n\nEdit \
-				 rejected for two.ts: the header needs this file's current tag, #{two}.\n*5:var v0005 \
-				 = 5;\nResend under [two.ts#{two}] if this is the row you meant."
-			)
+		let reply = err.to_string();
+		assert!(reply.contains(&format!("Resend under [b.ts#{b}]")), "{reply}");
+		assert!(
+			reply.contains("Multiple hashline sections resolve to the same file (a.ts and ./a.ts)"),
+			"{reply}"
 		);
-		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
+		assert_eq!((ctx.text("a.ts"), ctx.text("b.ts")), before);
+		// What the reply asks for applies.
+		ctx.edit(&format!("[b.ts#{b}]\nPUT 1.=1:\n+B\n[a.ts#{a}]\nPUT 1.=1:\n+A\nPUT 2.=2:\n+C\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("b.ts").lines().next(), Some("B"));
+		assert_eq!(ctx.text("a.ts").lines().take(2).collect::<Vec<_>>(), ["A", "C"]);
 	}
 
 	/// The block a joined reply gives a file whose edited rows the session
-	/// already displayed. The wording itself is pinned by
-	/// [`joined_tag_replies_keep_only_the_rows_they_edit`].
+	/// already displayed. Tests that join one with another file's full reply
+	/// build on it to check what stands beside what.
 	fn compact_block(file: &str, tag: &str, rows: &[&str]) -> String {
 		let shown = if rows.len() == 1 {
 			"this is the row"
@@ -2141,8 +2349,9 @@ mod lifecycle {
 	}
 
 	/// A row the session saw without its neighbours, as a search hit shows it,
-	/// is enough: the neighbours go, and the identical resend under the header
-	/// the reply names applies without another round trip.
+	/// is enough: the joined reply names the header to resend under and the
+	/// edited row alone, without the rows around it, and the resend under that
+	/// header applies without another round trip.
 	#[tokio::test]
 	async fn edited_rows_seen_alone_compact_and_admit_the_resend() {
 		let ctx = Lifecycle::new("one.ts", 30);
@@ -2155,14 +2364,19 @@ mod lifecycle {
 			)
 			.await
 			.unwrap_err();
-		assert_eq!(
-			err.to_string(),
-			format!(
-				"{}\n\n{}",
-				compact_block("one.ts", &one, &["*20:let v0020 = 20;"]),
-				compact_block("two.ts", &two, &["*5:var v0005 = 5;"])
-			)
-		);
+		let reply = err.to_string();
+		for (file, tag, row) in
+			[("one.ts", &one, "*20:let v0020 = 20;"), ("two.ts", &two, "*5:var v0005 = 5;")]
+		{
+			assert!(
+				reply.contains(&format!("Resend under [{file}#{tag}]")),
+				"{file} names no header to resend under: {reply}"
+			);
+			assert!(reply.contains(row), "{file} does not show its edited row: {reply}");
+		}
+		for neighbour in ["let v0019 = 19;", "let v0021 = 21;", "var v0004 = 4;", "var v0006 = 6;"] {
+			assert!(!reply.contains(neighbour), "neighbour {neighbour} printed: {reply}");
+		}
 		ctx.edit(&format!(
 			"[one.ts#{one}]\nPUT 20.=20:\n+let v0020 = 200;\n[two.ts#{two}]\nPUT 5.=5:\n+var v0005 = \
 			 50;\n"
