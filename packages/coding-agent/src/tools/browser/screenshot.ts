@@ -84,8 +84,10 @@ export function validatePageScreenshotOptions(
 	backend: string,
 	extraOption?: string,
 ): void {
-	for (const key in opts) {
-		if (key !== extraOption && !PAGE_SCREENSHOT_OPTION_KEYS.some(option => option === key)) {
+	for (const [key, value] of Object.entries(opts)) {
+		// Puppeteer treats an option set to undefined as omitted.
+		if (value === undefined || key === extraOption) continue;
+		if (!PAGE_SCREENSHOT_OPTION_KEYS.some(option => option === key)) {
 			throw new ToolError(
 				`page.screenshot() option ${JSON.stringify(key)} is not supported on the ${backend} backend`,
 			);
