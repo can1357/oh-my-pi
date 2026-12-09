@@ -362,10 +362,18 @@ describe("InteractiveMode loop auto-submit", () => {
 			mode.finishPendingSubmission(input);
 		}
 
-		// Only an untouched restored stash is special; ordinary user edits are
-		// cleared by loop auto-submit as before.
+		// Only an untouched restored stash lets loop auto-submit proceed; once the
+		// user edits the draft, loop auto-submit holds until the composer is cleared.
 		sendKey(mode.composer.node, mode.composer.field, key("x"));
-		pendingInput = mode.getUserInput();
+		let settled = false;
+		pendingInput = mode.getUserInput().then(result => {
+			settled = true;
+			return result;
+		});
+		vi.advanceTimersByTime(800);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		mode.composer.setText("");
 		vi.advanceTimersByTime(800);
 		expect((await pendingInput).text).toBe("repeat this");
 		expect(mode.composer.text()).toBe("");

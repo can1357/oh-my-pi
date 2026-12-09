@@ -2918,7 +2918,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.onInputCallback || !this.goalModeEnabled || this.goalModePaused) return false;
 		if (this.#pendingSubmittedInput) return false;
 		const hasRestoredStash = this.#inputController.isRestoredStashDraft();
-		if ((this.#composerHasDraft() || this.composer.pendingImages.length > 0) && !hasRestoredStash) return false;
+		if (this.#composerHasDraft() || (this.composer.pendingImages.length > 0 && !hasRestoredStash)) return false;
 		const state = this.session.getGoalModeState();
 		return state?.enabled === true && state.goal.status === "active";
 	}
@@ -2982,7 +2982,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Image chips show in the text; a deleted chip's leftover `pendingImages` slot does not count.
 	 */
 	#composerHasDraft(): boolean {
-		return this.composer.text().trim().length > 0;
+		return this.composer.text().trim().length > 0 && !this.#inputController.isRestoredStashDraft();
 	}
 
 	/** A loop iteration also holds while the user is composing: its submission would replace the draft. */
