@@ -65,10 +65,7 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				hasUI: false,
 				getSessionFile: () => null,
 				getSessionSpawns: () => "*",
-				settings: Settings.isolated({
-					"async.enabled": true,
-					"task.maxConcurrency": 1,
-				}),
+				settings: Settings.isolated({ "task.maxConcurrency": 1 }),
 				asyncJobManager: manager,
 			} as unknown as ToolSession);
 			const firstRes = await tool.execute("call-1", {
