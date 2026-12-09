@@ -25,6 +25,7 @@
 - Fixed `omp -p` with an Anthropic model exiting 1 with an uncaught `TimeoutError` about 10 seconds after start, and the Anthropic connection prewarm not leaving a reusable connection behind ([#22218](https://github.com/can1357/oh-my-pi/issues/22218))
 - Behind an auth broker, extension providers show their own quota in usage reports while a retry-after block is active, instead of a bare "Usage limit · exhausted" row ([#22144](https://github.com/can1357/oh-my-pi/pull/22144) by [@1zun4](https://github.com/1zun4))
 - Fixed Cursor sessions exposing unfiltered IDE tools in direct mode, burning turns on `GetDynamicTools` for `pi-agent` tools, replaying bare tool names for `pi-agent` calls in rebuilt history, and reusing stale pre-compaction relay or conversation state ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
+- Fixed `AnthropicInbandScanner` leaking the buffered tail of a truncated `<invoke>` block on `flush()`, and consolidated JSON Schema `"number"` type checks to reject non-finite values (`NaN`/`Infinity`) ([#22102](https://github.com/can1357/oh-my-pi/pull/22102) by [@diegocabello](https://github.com/diegocabello))
 
 ## [19.4.9] - 2026-12-08
 

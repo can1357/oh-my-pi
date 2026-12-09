@@ -131,7 +131,8 @@ export function matchesJsonSchemaTypes(value: unknown, types: readonly string[])
 	return types.some(type => matchesJsonSchemaType(value, type));
 }
 
-function matchesJsonSchemaType(value: unknown, type: string): boolean {
+/** Whether `value` satisfies a single JSON-Schema `type` keyword; `integer` is a refinement of `number`. */
+export function matchesJsonSchemaType(value: unknown, type: string, unknownTypeMatches = false): boolean {
 	switch (type) {
 		case "string":
 			return typeof value === "string";
@@ -148,7 +149,7 @@ function matchesJsonSchemaType(value: unknown, type: string): boolean {
 		case "null":
 			return value === null;
 		default:
-			return false;
+			return unknownTypeMatches;
 	}
 }
 
