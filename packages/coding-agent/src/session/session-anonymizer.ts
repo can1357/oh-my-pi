@@ -969,7 +969,7 @@ const SUBCOMMANDS: Record<string, true> = {
 };
 
 /** Prefix programs after which a new command name follows. */
-const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "xargs", "do", "then", "else"]);
+const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "setsid", "xargs", "do", "then", "else"]);
 
 /** Programs whose `-N` is a count selector (`head -3`, `git log -3`). */
 const NUMERIC_FLAG_PROGRAMS = new Set(["head", "tail", "git", "jj"]);

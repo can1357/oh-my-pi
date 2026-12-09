@@ -37,6 +37,7 @@ import type { SessionManager } from "./session-manager";
 import { cfgPrewalkAuto, cfgPrewalkAutoTarget, cfgPrewalkEscalateTimeoutMs, PREWALK_INITIAL_TARGET } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
 const PREWALK_CHECKLIST_MESSAGE_TYPE = "prewalk-checklist";
+const MAX_PREWALK_CONTINUE_NUDGES = 2;
 
 /** Hidden plan steering is consumed within the live run and must not reappear after a context rebuild. */
 export function isPrewalkPlanNudge(message: AgentMessage): boolean {
@@ -167,6 +168,7 @@ export class PrewalkCoordinator {
 	#prewalk: Prewalk | undefined;
 	#planInjected = false;
 	#continuePending = false;
+	#continueNudgesSent = 0;
 	#todoSeen = false;
 	#ownsTodo: boolean;
 	#planYolo: PlanYolo | undefined;
@@ -241,6 +243,7 @@ export class PrewalkCoordinator {
 		this.#autoArm = undefined;
 		this.#planInjected = false;
 		this.#continuePending = false;
+		this.#continueNudgesSent = 0;
 		this.#todoSeen = false;
 	}
 
@@ -331,6 +334,8 @@ export class PrewalkCoordinator {
 	async beginAutoTask(task: AgentMessage): Promise<void> {
 		const handoff = this.#handoff;
 		if (handoff?.escalation?.task === task) return;
+		this.#continuePending = false;
+		this.#continueNudgesSent = 0;
 		if (this.#autoArm && this.#autoArm === this.#prewalk) {
 			this.#scrubPlanNudge(undefined, true);
 			this.#clearPrewalkState();
@@ -524,13 +529,22 @@ export class PrewalkCoordinator {
 			this.#disarmNoop(prewalk);
 			return;
 		}
-		if (context.toolResults.some(result => result.toolName === "todo" && !result.isError)) this.#todoSeen = true;
+		const todoSucceeded = context.toolResults.some(result => result.toolName === "todo" && !result.isError);
+		if (todoSucceeded) this.#todoSeen = true;
 
 		const hasToolResults = context.toolResults.length > 0;
 		if (this.#planInjected && hasToolResults) {
-			this.#continuePending = true;
+			// Only the first nudge is free; later ones need a todo turn (the plan → todo →
+			// prose → write flow), so read-only turns cannot re-arm continuation forever.
+			if (
+				this.#continueNudgesSent === 0 ||
+				(todoSucceeded && this.#continueNudgesSent < MAX_PREWALK_CONTINUE_NUDGES)
+			) {
+				this.#continuePending = true;
+			}
 		} else if (this.#continuePending) {
 			this.#continuePending = false;
+			this.#continueNudgesSent++;
 			this.#host.agent.steer({
 				role: "custom",
 				customType: PREWALK_CONTINUE_MESSAGE_TYPE,
