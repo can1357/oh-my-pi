@@ -5,8 +5,10 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { ShellFsOp } from "@oh-my-pi/pi-natives";
 
 let tempDir: string;
 let localRoot: string;
@@ -156,7 +158,7 @@ describe("bash internal URLs through the shell filesystem", () => {
 	});
 });
 
-describe("bash writes to handler-written URLs", () => {
+describe("bash proc:// and other handler-written URLs", () => {
 	let manager: AsyncJobManager;
 
 	beforeEach(() => {
@@ -165,11 +167,47 @@ describe("bash writes to handler-written URLs", () => {
 			...session,
 			getSessionId: () => tempDir,
 			asyncJobManager: manager,
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false }),
+			settings: Settings.isolated({
+				"bash.autoBackground.enabled": false,
+				"bashInterceptor.enabled": false,
+				"launch.enabled": false,
+			}),
 		} as unknown as ToolSession;
 	});
 
 	afterEach(() => manager.dispose());
+
+	it("lists and recursively searches a background job's retained streams", async () => {
+		const started = await new BashTool(session).execute("bg", {
+			command: "printf 'pipe-needle\\n' | wc -l; printf 'file-needle\\n' > capture.log",
+			async: true,
+		});
+		const id = started.details?.async?.jobId;
+		if (!id) throw new Error("expected a background job");
+		await manager.waitForAll();
+
+		const streams = `proc://${id}/streams`;
+		const found = await run(`rg -nH needle ${streams}`);
+		expect(found.text).toContain(`${streams}/1:1:pipe-needle`);
+		expect(found.text).toContain(`${streams}/2:1:file-needle`);
+		expect(found.isError).toBeUndefined();
+
+		const listed = await run(`ls -1 ${streams}`);
+		expect(listed.text.trim().split("\n")).toEqual(["1", "2"]);
+		expect(listed.isError).toBeUndefined();
+		const root = await run("ls -1 proc://");
+		expect(root.text.trim()).toBe(id);
+		expect(root.isError).toBeUndefined();
+
+		const filesystem = new InternalUrlFilesystem({ context: { session, cwd: tempDir }, tier: "read" });
+		const listingError = async (jobId: string) =>
+			(await filesystem.handle({ op: ShellFsOp.ReadDir, path: `proc://${jobId}/streams` })).error?.message;
+		expect(await listingError("not-a-job")).toBe("Background job not found: not-a-job");
+		const noStreams = manager.register("eval", "not a bash job", async () => "done");
+		expect(await listingError(noStreams)).toContain("has no streams: only bash jobs");
+		manager.evictCompletedJobs();
+		expect(await listingError(id)).toContain("No streams kept:");
+	});
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
 		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true, timeout: 0 });

@@ -1,7 +1,5 @@
-import { collapseCommand } from "../cli/ps-model";
-import { formatDuration } from "@oh-my-pi/pi-utils";
-import type { UnitSnapshot } from "../daemon/daemon-types";
-import { formatBytes, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
+import { type PipeStreams, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { formatBytes, formatDuration, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
 import {
 	agentStaleNote,
@@ -13,6 +11,8 @@ import {
 	settledJobIds,
 	snapshotJobs,
 } from "../async/job-control";
+import { collapseCommand } from "../cli/ps-model";
+import type { UnitSnapshot } from "../daemon/daemon-types";
 import {
 	findService,
 	listServicesTolerant,
@@ -123,20 +123,7 @@ function textResource(
 	};
 }
 
-/**
- * `proc://<id>/streams[/<n>]`: the bytes crossing a bash job's pipes, which a
- * later stage (`| tail`, `| grep`) may still be holding back from the job's own
- * output, and the files its commands redirect their output into (`> log`),
- * which never reach it. A stream read is decoded, carriage-return progress
- * becomes lines, and control sequences are stripped, as for the job's output.
- */
-async function streamsResource(
-	url: InternalUrl,
-	session: ToolSession,
-	id: string,
-	stream: number | undefined,
-	signal: AbortSignal | undefined,
-): Promise<InternalResource> {
+async function jobStreams(session: ToolSession, id: string, signal: AbortSignal | undefined): Promise<PipeStreams> {
 	const job = ownerJobs(session).find(item => item.id === id);
 	if (!job) {
 		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
@@ -154,7 +141,26 @@ async function streamsResource(
 		throw new Error(
 			`proc://${id} has no streams: only bash jobs record their \`|\` stages and redirected files. Read proc://${id} for its output.`,
 		);
+	return streams;
+}
+
+/**
+ * `proc://<id>/streams[/<n>]`: the bytes crossing a bash job's pipes, which a
+ * later stage (`| tail`, `| grep`) may still be holding back from the job's own
+ * output, and the files its commands redirect their output into (`> log`),
+ * which never reach it. A stream read is decoded, carriage-return progress
+ * becomes lines, and control sequences are stripped, as for the job's output.
+ */
+async function streamsResource(
+	url: InternalUrl,
+	session: ToolSession,
+	id: string,
+	stream: number | undefined,
+	context: ResolveContext | undefined,
+): Promise<InternalResource> {
+	const streams = await jobStreams(session, id, context?.signal);
 	if (stream === undefined) {
+		if (context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const rows = streams.list().map(info => {
 			// Stage source spans lines (`for …; do …; done`); a row shows each on one line. A file's path stays whole.
 			const producer = truncate(collapseCommand(info.producer), 80);
@@ -218,13 +224,35 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
 	}
 
+	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
+		const session = context?.session;
+		if (!session) throw new Error("proc:// requires a tool session");
+		const procTarget = target(url);
+		const { id } = procTarget;
+		if (procTarget.action === "streams" && procTarget.stream === undefined) {
+			const streams = await jobStreams(session, id, context?.signal);
+			return streams.list().map(info => ({ name: String(info.id), fileType: ShellFsFileType.File }));
+		}
+		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
+
+		const names = new Set<string>();
+		for (const job of ownerJobs(session)) names.add(job.id);
+		for (const agent of runningAgentsOutsideJobs(session)) names.add(agent.id);
+		if (cfgLaunchEnabled.get(session.settings)) {
+			const { services } = await listServicesTolerant(session, context?.signal);
+			for (const service of services) names.add(service.key);
+		}
+		return Array.from(names, name => ({ name, fileType: ShellFsFileType.File }));
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const session = context?.session;
 		if (!session) throw new Error("proc:// requires a tool session");
 		const procTarget = target(url);
 		const { id } = procTarget;
-		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context?.signal);
+		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
+		if (!id && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
 		const jobs = ownerJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)
