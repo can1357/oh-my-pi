@@ -13,6 +13,7 @@
 - Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of the monthly allowance is left and when it resets
 - Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
 - Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
+- Providers can declare which conversations they compact server-side and request history compaction after a rejected request.
 
 ### Changed
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed local conversation compaction interrupting active sessions with stateful providers such as Antigravity ACP.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

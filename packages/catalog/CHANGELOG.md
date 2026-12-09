@@ -10,6 +10,7 @@
 - Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
 - Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
 - Added Google Search grounding to Google AI Ultra plan models
+- Usage reports can distinguish server-measured context occupancy from local estimates.
 
 ### Changed
 

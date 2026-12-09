@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -21,6 +23,7 @@ import {
 	type PromptCacheChange,
 	resolveBridgeCompactionThreshold,
 } from "../src/session/cache-warmer";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const SHORT_DELAY_MS = 4.5 * 60_000; // 90% of the 300s short tier
 const LONG_DELAY_MS = 54 * 60_000; // 90% of the 3600s long tier
@@ -736,8 +739,9 @@ describe("cache warmer rent and buy-out", () => {
 		delete process.env.PI_CACHE_RETENTION;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.useRealTimers();
+		await disposeTestSessions();
 	});
 
 	test("pre-warms where the endpoint takes max_tokens 0 and replays for the session once it refuses", async () => {
@@ -878,5 +882,85 @@ describe("cache warmer rent and buy-out", () => {
 		await advance(240_000);
 		expect(compactions).toEqual([compactAt]);
 		expect(h.replays).toHaveLength(0);
+	});
+
+	test.each([
+		{ label: "declines after silent compaction despite high billing", contextTokens: 20_000, input: 400_000 },
+		{ label: "admits at zero billing based on server pressure", contextTokens: 700_000, input: 0 },
+	])("server-managed bridge $label", async ({ contextTokens, input }) => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input, contextTokens, contextTokensSource: "server" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		const compactions: number[] = [];
+		const estimates: number[] = [];
+		const pressure: number[] = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => {
+				const tokens = session.lastPromptTokens();
+				pressure.push(tokens);
+				return tokens;
+			},
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				estimate: tokens => {
+					estimates.push(tokens);
+					return { summaryTokens: 5_000, keptTokens: 20_000 };
+				},
+			}),
+		});
+		const prompt = session.prompt("Continue");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			vi.useFakeTimers();
+			start(h, {}, model);
+			expect(h.warmer.status.decision?.economicsAvailable).toBe(true);
+			await advance(240_000);
+			expect(pressure).toContain(contextTokens);
+
+			if (input > 0) {
+				expect(estimates).toEqual([]);
+				expect(compactions).toEqual([]);
+			} else {
+				expect(estimates).toContain(700_000);
+				expect(compactions).toHaveLength(1);
+				expect(h.warmer.status.decision?.compactCost).toBeCloseTo(0.354, 9);
+			}
+		} finally {
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
 	});
 });

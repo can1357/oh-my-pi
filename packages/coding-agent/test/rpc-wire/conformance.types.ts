@@ -289,7 +289,8 @@ export type State = Assert<
 		model: OutboundSubset<Model, Wire.ModelInfo>;
 		modelCost: OutboundSubset<Model["cost"], Wire.ModelCost>;
 		thinkingConfig: OutboundSubset<NonNullable<Model["thinking"]>, Wire.ThinkingConfig>;
-		usage: Outbound<Usage, Wire.Usage>;
+		// OMP uses the occupancy source internally; open RPC usage records do not declare it.
+		usage: Outbound<Omit<Usage, "contextTokensSource">, Wire.Usage>;
 		image: Outbound<ImageContent, Wire.ImageContent>;
 	}>
 >;
