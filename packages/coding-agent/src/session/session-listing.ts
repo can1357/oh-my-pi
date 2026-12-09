@@ -29,7 +29,7 @@ import {
 	resolveSessionLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDirAsync } from "./session-paths";
+import { computeDefaultSessionDirAsync, sessionDirNamesForCwd } from "./session-paths";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -621,11 +621,11 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
-/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
-async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionOrigin | undefined> {
+/** Session header from its 4 KB prefix alone; undefined when the prefix holds no session header or cannot be read. */
+async function readSessionListHeader(file: string, storage: SessionStorage): Promise<SessionListHeader | undefined> {
 	try {
 		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
+		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
 	} catch {
 		return undefined;
 	}
@@ -1903,7 +1903,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
 		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
-		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
+		if (query.origin !== undefined && (await readSessionListHeader(file, storage))?.origin !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
@@ -2038,20 +2038,60 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
- * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * True when a saved session in `dir` carries exactly `sessionId`: a file named for it, else any file whose header
+ * names it, whatever its name (`current.jsonl`, or a generated name recording another id). A longer header id that
+ * only begins with `sessionId` is another session. Header reads use the listing worker limit and stop on a match.
+ */
+async function directoryHoldsSessionId(dir: string, sessionId: string, storage: SessionStorage): Promise<boolean> {
+	if (storage.listFilesSync(dir, `*_${sessionId}.jsonl`).length > 0) return true;
+	const files = storage.listFilesSync(dir, "*.jsonl");
+	const cache = getSessionScanCache(storage);
+	const workerCount = Math.min(files.length, getSessionListWorkerCount(files.length));
+	let found = false;
+	await Promise.all(
+		Array.from({ length: workerCount }, async (_, worker) => {
+			for (let i = worker; i < files.length && !found; i += workerCount) {
+				const file = files[i];
+				const cacheKey = `s\0${file}`;
+				let cached: SessionScanCacheEntry | undefined;
+				if (cache.has(cacheKey)) {
+					try {
+						cached = validScanEntry(cache, cacheKey, storage.statSync(file));
+					} catch {
+						continue;
+					}
+				}
+				const id = cached ? cached.info?.id : (await readSessionListHeader(file, storage))?.id;
+				if (id === sessionId) found = true;
+			}
+		}),
+	);
+	return found;
+}
+
+/**
+ * Decide whether to resume an exact caller-chosen id or create it. Check the local directories before scanning
  * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
 export async function resolveExplicitSessionId(
 	sessionId: string,
-	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	options: { sessionDir?: string; cwd?: string; resume: "never" | "local" | "global" },
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	const { sessionDir, resume } = options;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+	const { sessionDir, cwd, resume } = options;
+	const sessionDirs = sessionDir === undefined ? [] : [sessionDir];
+	if (sessionDir === undefined && cwd !== undefined) {
+		const sessionsRoot = getSessionsDir();
+		for (const name of sessionDirNamesForCwd(cwd)) sessionDirs.push(path.join(sessionsRoot, name));
+	}
+	for (const dir of sessionDirs) {
+		if (!(await directoryHoldsSessionId(dir, sessionId, storage))) continue;
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+	}
+	if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";

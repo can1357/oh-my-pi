@@ -136,7 +136,6 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
-import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -998,11 +997,19 @@ function sessionNotFound(sessionArg: string): SessionResolutionError {
 const SESSION_ID_HINT =
 	"--session-id opens the session carrying a lowercase UUID, or starts one under it; `--fork` and `--no-session` only start one.";
 
+// A startup decision belongs to this parse and is consumed by createSessionManager, not a later launch.
+const sessionIdDecisions = new WeakMap<
+	Args,
+	Pick<Args, "sessionId" | "sessionDir" | "fork" | "noSession" | "continue" | "resume" | "restore"> & {
+		cwd: string;
+	}
+>();
+
 /**
  * Makes `--session-id <id>` naming a saved session a `--resume <id>`, so the launch opens that session as `--resume`
  * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
  * to start a new session under it, as it always does with `--fork` and `--no-session`. Runs before startup reads
- * which session the launch selects; repeated calls change nothing.
+ * which session the launch selects; unchanged inputs reuse that decision until createSessionManager consumes it.
  * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
  *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
  *   or a running process before its first write already carries it.
@@ -1016,14 +1023,42 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 			SESSION_ID_HINT,
 		);
 	}
+	const previous = sessionIdDecisions.get(parsed);
+	if (
+		previous &&
+		previous.sessionId === sessionId &&
+		previous.sessionDir === parsed.sessionDir &&
+		previous.fork === parsed.fork &&
+		previous.noSession === parsed.noSession &&
+		previous.continue === parsed.continue &&
+		previous.resume === parsed.resume &&
+		previous.restore === parsed.restore &&
+		previous.cwd === cwd
+	) {
+		return;
+	}
+	sessionIdDecisions.delete(parsed);
+	const inputs = {
+		sessionId,
+		sessionDir: parsed.sessionDir,
+		fork: parsed.fork,
+		noSession: parsed.noSession,
+		continue: parsed.continue,
+		resume: parsed.resume,
+		restore: parsed.restore,
+		cwd,
+	};
 	try {
 		const action = await resolveExplicitSessionId(sessionId, {
-			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
+			sessionDir: parsed.sessionDir,
+			cwd,
 			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
 		});
 		if (action === "resume") {
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
+		} else {
+			sessionIdDecisions.set(parsed, inputs);
 		}
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
@@ -1309,7 +1344,11 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
-	await normalizeSessionIdArg(parsed, cwd);
+	try {
+		await normalizeSessionIdArg(parsed, cwd);
+	} finally {
+		sessionIdDecisions.delete(parsed);
+	}
 	const { sessionDir, sessionId } = parsed;
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");

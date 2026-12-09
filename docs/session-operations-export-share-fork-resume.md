@@ -469,6 +469,34 @@ fails with `Session "<path>" not found.`; an existing empty file or malformed
 non-empty headers fail closed without modifying the file, unless the file was
 replaced under a session that went on in a sibling (see above).
 
+## CLI `--session-id <uuid>`
+
+`--session-id <uuid>` uses the same local-first resume selection as
+`--resume <value>` for a saved id.
+In the local session directory, a file counts as a saved session of the id when
+its name records the id, or when its header carries exactly that id under any
+name: `current.jsonl`, or a generated name that records another id. A header id
+that only begins with the UUID is another session. A saved id is reopened rather
+than creating a second session under it, and `--fork`, `--no-session` and RPC
+`new_session` refuse it. A local match takes precedence over a generated-name
+copy in another project; other projects are still checked by filename only.
+Without `--session-dir`, this check reads the project's current and legacy session
+directories without migrating them. Malformed ids are rejected before directory
+discovery, and an id refused as already in use leaves those directories unchanged.
+An accepted persistent launch still migrates legacy sessions through the normal
+resume or creation path; `--no-session` checks the same candidates but migrates nothing.
+
+For a fresh id, a cold collision check must read every local session header,
+including generated filenames that name another id. It reads only the bounded
+header prefixes, with the same worker limit as session listings, and needs no
+modification-time ordering. Valid status-scan cache entries, including negative
+results, avoid rereading unchanged files; their size and modification time are
+checked before reuse.
+
+Startup checks a fresh id once: session creation reuses that decision only while
+the parsed session-selection inputs and working directory are unchanged.
+Direct `createSessionManager` callers still perform the check themselves.
+
 ## CLI `--restore`
 
 `--restore [value]` selects and opens its session exactly as `--resume [value]`
