@@ -46,7 +46,7 @@
 
 ### Fixed
 
-- `getRecentSessions`, the resume picker and file and memory session lists now use the loaded identity and current title, retain compaction recaps for never-titled sessions, and omit files with a missing or rejected header, including zero-byte files the title index still names.
+- `getRecentSessions`, the resume picker and file and memory session lists now use the loaded identity and current title, retain compaction recaps for never-titled sessions, and omit files with a missing or rejected header, including zero-byte files the title index still names ([#22358](https://github.com/can1357/oh-my-pi/pull/22358) by [@sjawhar](https://github.com/sjawhar)).
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Dropping a video into an `ask` free-text field inserts its path instead of freezing the form.
