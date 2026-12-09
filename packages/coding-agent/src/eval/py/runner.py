@@ -242,6 +242,10 @@ _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None
         default=None,
     )
 )
+# Per run: the small views each print site sent, or -1 once it sent a full-size one.
+_CURRENT_VIEW_SITES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "omp_view_sites", default=None
+)
 
 
 _STATE = _RunnerState()
@@ -1231,15 +1235,25 @@ def __omp_shell(cmd: str) -> _ShellResult:
 #
 # `print` and the trailing-expression echo write plain text to stdout, which is
 # all the model sees. Images additionally go out as `image` frames (model and
-# user); data frames, Markdown objects, large structures and strings holding a
-# JSON object or array go out as `view` frames carrying the exact text they
-# printed, which the host shows in place of that text.
+# user); data frames, Markdown objects, structures and strings holding a JSON
+# object or array go out as `view` frames carrying the exact text they printed,
+# which the host shows in place of that text.
+#
+# A view replaces a span of a line, so a print keeps only a view that ends its
+# line alone (a label may lead it); one beside another view or before more text
+# would tear the line apart. Each view names the print statement (`site`) that
+# printed it. A short one-line structure is `small`: the host shows it only
+# beside a full-size view of the same site, so a loop's values render alike.
 
 
 _REAL_PRINT = builtins.print
 _PLAIN_TEXT_TYPES = frozenset({str, int, float, complex, bool, bytes, type(None)})
-# Structured values and JSON text get a JSON view only when their text is long or multi-line.
+# Structured values and JSON text printed on one line this short are small views.
 _JSON_VIEW_MIN_CHARS = 80
+# Small views a print site sends before it sends a full-size one; past that its values stay text.
+_SMALL_VIEWS_PER_SITE = 64
+# Blank to the end of the line: what may follow a view a print keeps.
+_LINE_END_RE = re.compile(r"[ \t]*\r?\n")
 # The host drops views whose JSON exceeds 32 KiB; don't build hopeless ones.
 _JSON_VIEW_MAX_CHARS = 32 * 1024
 _MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
@@ -1258,13 +1272,18 @@ def _flush_stdout_proxy(rid: str) -> None:
         stream.flush_rid(rid)
 
 
-def _emit_view(text: str, view: dict) -> None:
+def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
     """Emit a view of ``text``, which the cell already printed to stdout."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
     _flush_stdout_proxy(rid)
-    _emit({"type": "view", "id": rid, "text": text, "view": view})
+    frame = {"type": "view", "id": rid, "text": text, "view": view}
+    if site is not None:
+        frame["site"] = site
+    if small:
+        frame["small"] = True
+    _emit(frame)
 
 
 def _emit_image(image: dict) -> None:
@@ -1406,20 +1425,16 @@ def _json_view(value: Any, text: str) -> dict | None:
     value_type = type(value)
     if value_type.__repr__ is not base.__repr__ or value_type.__str__ is not base.__str__:
         return None
-    if not _json_view_sized(text):
+    if len(text) > _JSON_VIEW_MAX_CHARS:
         return None
     return {"kind": "json", "value": _json_safe(value)}
 
 
 def _json_text_view(value: str, text: str) -> dict | None:
     """JSON view of a string holding a JSON object or array; ``text`` is what it printed as."""
-    if not _json_view_sized(text) or not _JSON_TEXT_START_RE.match(value):
+    if len(text) > _JSON_VIEW_MAX_CHARS or not _JSON_TEXT_START_RE.match(value):
         return None
     return {"kind": "json", "value": _json_safe(json.loads(value))}
-
-
-def _json_view_sized(text: str) -> bool:
-    return (len(text) > _JSON_VIEW_MIN_CHARS or "\n" in text) and len(text) <= _JSON_VIEW_MAX_CHARS
 
 
 def _module_instance(value: Any, module: Any, name: str) -> bool:
@@ -1713,12 +1728,44 @@ def _rich_value(value: Any, to_text: Callable[[Any], str]) -> tuple[str, list[tu
     return text, [] if view is None else [("view", view)]
 
 
-def _emit_rich(text: str, parts: list[tuple[str, dict]]) -> None:
+def _emit_rich(text: str, parts: list[tuple[str, dict]], site: str | None = None) -> None:
+    """Emit ``text``'s images and views; small views only from a ``site`` within its allowance."""
+    sites = _CURRENT_VIEW_SITES.get()
     for kind, payload in parts:
         if kind == "image":
             _emit_image(payload)
+            continue
+        small = payload["kind"] == "json" and len(text) <= _JSON_VIEW_MIN_CHARS and "\n" not in text
+        if site is not None and sites is not None:
+            if not small:
+                sites[site] = -1
+            else:
+                sent = sites.get(site, 0)
+                if sent >= _SMALL_VIEWS_PER_SITE:
+                    continue
+                if sent >= 0:
+                    sites[site] = sent + 1
+        elif small:
+            continue
+        _emit_view(text, payload, site, small)
+
+
+def _whole_line_views(rendered: list[tuple[str, list[tuple[str, dict]]]], sep: str, end: str) -> list[bool]:
+    """Whether each printed argument keeps its view: only one ending its line alone, a label before it."""
+    line = sep.join(text for text, _ in rendered) + end
+    keep: list[bool] = []
+    start = 0
+    last_view_stop = -1
+    for text, parts in rendered:
+        stop = start + len(text)
+        if any(kind == "view" for kind, _ in parts):
+            line_start = line.rfind("\n", 0, start) + 1
+            keep.append(last_view_stop < line_start and _LINE_END_RE.match(line, stop) is not None)
+            last_view_stop = stop
         else:
-            _emit_view(text, payload)
+            keep.append(False)
+        start = stop + len(sep)
+    return keep
 
 
 def _is_cell_stdout(stream: Any) -> bool:
@@ -1742,8 +1789,11 @@ def _rich_print(
         return
     rendered = [_rich_value(arg, str) for arg in args]
     _REAL_PRINT(*(text for text, _ in rendered), sep=sep, end=end, file=file, flush=flush)
-    for text, parts in rendered:
-        _emit_rich(text, parts)
+    keep = _whole_line_views(rendered, " " if sep is None else sep, "\n" if end is None else end)
+    caller = sys._getframe(1)
+    site = f"{caller.f_code.co_filename}:{caller.f_lineno}"
+    for (text, parts), whole in zip(rendered, keep):
+        _emit_rich(text, parts if whole else [part for part in parts if part[0] == "image"], site)
 
 
 builtins.print = _rich_print
@@ -2797,6 +2847,7 @@ async def _handle_request_async(req: dict) -> None:
     rid = str(req.get("id"))
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
+    view_sites_token = _CURRENT_VIEW_SITES.set({})
     _STATE.capture_rid = rid
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
@@ -2905,6 +2956,7 @@ async def _handle_request_async(req: dict) -> None:
         _flush_stream_proxies(rid)
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
+        _CURRENT_VIEW_SITES.reset(view_sites_token)
 
 
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:

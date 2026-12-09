@@ -25,11 +25,16 @@ import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
 import type { JsStatusEvent } from "./types";
 
+/** The run's print sites (see {@link admitView}), kept on its hooks. */
+const kViewSites: unique symbol = Symbol("eval.viewSites");
+
 /**
  * Per-run callbacks. Runtime globals resolve these from AsyncLocalStorage so
  * overlapping async cells can route output/tool calls back to their own run.
  */
 export interface RuntimeHooks {
+	/** The small views each print site sent this run, or -1 once it sent a full-size one. */
+	[kViewSites]?: Map<string, number>;
 	onText(chunk: string): void;
 	onDisplay(output: EvalDisplayOutput): void;
 	callTool(name: string, args: unknown): Promise<unknown>;
@@ -537,7 +542,7 @@ export class JsRuntime {
 			},
 			__omp_log__: (level: string, ...args: unknown[]) => {
 				const hooks = this.#activeHooks("log");
-				if (hooks) logConsoleArgs(level, args, hooks);
+				if (hooks) logConsoleArgs(level, args, hooks, callSite);
 			},
 			__omp_table__: (...args: unknown[]) => {
 				const hooks = this.#activeHooks("table");
@@ -770,8 +775,12 @@ function chunkToString(chunk: unknown, encoding?: BufferEncoding): string {
 	return String(chunk);
 }
 
-/** Inspect text or JSON text longer than this (or spanning lines) also gets a JSON tree view. */
+/** Inspect text or JSON text printed on one line this short is a small view (see `EvalDisplayOutput`). */
 const JSON_VIEW_MIN_CHARS = 80;
+/** Small views a print site sends before it sends a full-size one; past that its values stay text. */
+const SMALL_VIEWS_PER_SITE = 64;
+/** Blank to the end of the line: what may follow a view a print keeps. */
+const LINE_END = /[ \t]*\r?\n/y;
 /** The host drops views whose JSON exceeds 32 KiB; longer JSON text is not parsed for one. */
 const JSON_TEXT_VIEW_MAX_CHARS = 32 * 1024;
 const JSON_TEXT_START = /^\s*[[{]/;
@@ -798,12 +807,17 @@ function toJsonValue(value: unknown): unknown {
 	}
 }
 
-/** A JSON view of a printed string holding a JSON object or array, when long or multi-line. */
+/** A JSON view of `text`, printed for `value`; small when `text` is short and on one line. */
+function jsonView(text: string, value: unknown): EvalDisplayOutput {
+	const small = text.length <= JSON_VIEW_MIN_CHARS && !text.includes("\n");
+	return { type: "view", text, view: { kind: "json", value }, ...(small ? { small } : {}) };
+}
+
+/** A JSON view of a printed string holding a JSON object or array. */
 function jsonTextView(text: string): EvalDisplayOutput | undefined {
-	if (text.length <= JSON_VIEW_MIN_CHARS && !text.includes("\n")) return undefined;
 	if (text.length > JSON_TEXT_VIEW_MAX_CHARS || !JSON_TEXT_START.test(text)) return undefined;
 	try {
-		return { type: "view", text, view: { kind: "json", value: JSON.parse(text) } };
+		return jsonView(text, JSON.parse(text));
 	} catch {
 		return undefined;
 	}
@@ -824,29 +838,63 @@ function formatConsoleArg(arg: unknown): ConsolePiece {
 		}
 	}
 	const text = util.inspect(arg, { depth: 6, colors: false, breakLength: 120 });
-	if (
-		arg !== null &&
-		typeof arg === "object" &&
-		isPlainStructure(arg) &&
-		(text.length > JSON_VIEW_MIN_CHARS || text.includes("\n"))
-	) {
+	if (arg !== null && typeof arg === "object" && isPlainStructure(arg)) {
 		const value = toJsonValue(arg);
-		if (value !== undefined) return { text, output: { type: "view", text, view: { kind: "json", value } } };
+		if (value !== undefined) return { text, output: jsonView(text, value) };
 	}
 	return { text };
 }
 
 /**
- * Prints `args` as one console line (space-joined, `[warn]`/`[error]` prefixed), then emits
- * each argument's image or JSON view. A view's `text` is exactly its argument's piece of the line.
+ * Whether a print site may send a view now: a full-size one always, a small one once the site
+ * sent a full-size view or while it has sent fewer than {@link SMALL_VIEWS_PER_SITE} small ones.
  */
-function logConsoleArgs(level: string, args: unknown[], hooks: RuntimeHooks): void {
+function admitView(hooks: RuntimeHooks, site: string, small: boolean): boolean {
+	const sites = (hooks[kViewSites] ??= new Map());
+	if (!small) {
+		sites.set(site, -1);
+		return true;
+	}
+	const sent = sites.get(site) ?? 0;
+	if (sent >= SMALL_VIEWS_PER_SITE) return false;
+	if (sent >= 0) sites.set(site, sent + 1);
+	return true;
+}
+
+/** The calling statement of a console call, from its stack: every call from one statement shares it. */
+function callSite(): string {
+	return Bun.hash(new Error().stack ?? "").toString(36);
+}
+
+/**
+ * Prints `args` as one console line (space-joined, `[warn]`/`[error]` prefixed), then emits
+ * each argument's image, and the JSON view of an argument ending its line alone (a label may
+ * lead it): a view beside another or before more text would tear the line apart. A view's
+ * `text` is exactly its argument's piece of the line; its `site` names the calling statement.
+ * Without `site` (the final-value echo), small views stay text.
+ */
+function logConsoleArgs(level: string, args: unknown[], hooks: RuntimeHooks, site?: () => string): void {
 	const pieces = args.map(formatConsoleArg);
 	const prefix = level === "error" ? "[error] " : level === "warn" ? "[warn] " : "";
-	const text = `${prefix}${pieces.map(piece => piece.text).join(" ")}`;
-	hooks.onText(text.endsWith("\n") ? text : `${text}\n`);
+	const joined = `${prefix}${pieces.map(piece => piece.text).join(" ")}`;
+	const line = joined.endsWith("\n") ? joined : `${joined}\n`;
+	hooks.onText(line);
+	let printSite: string | undefined;
+	let start = prefix.length;
+	let lastViewStop = -1;
 	for (const piece of pieces) {
-		if (piece.output) hooks.onDisplay(piece.output);
+		const stop = start + piece.text.length;
+		const output = piece.output;
+		if (output?.type === "view") {
+			LINE_END.lastIndex = stop;
+			const whole = lastViewStop < line.lastIndexOf("\n", start - 1) + 1 && LINE_END.test(line);
+			lastViewStop = stop;
+			if (whole && site) {
+				printSite ??= site();
+				if (admitView(hooks, printSite, output.small === true)) hooks.onDisplay({ ...output, site: printSite });
+			} else if (whole && !output.small) hooks.onDisplay(output);
+		} else if (output) hooks.onDisplay(output);
+		start = stop + 1;
 	}
 }
 
