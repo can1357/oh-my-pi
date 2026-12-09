@@ -518,6 +518,75 @@ describe("agentLoop with AgentMessage", () => {
 		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
 	});
 
+	it.each<{ name: string; setup: () => LoopSetup; continuesTurn: boolean }>([
+		{
+			name: "a completed tool batch",
+			setup: () => ({ tools: [echoTool()], responses: [{ content: [call("echo", { value: "x" })] }, DONE] }),
+			continuesTurn: false,
+		},
+		{
+			name: "a pause_turn re-sample",
+			setup: () => ({ responses: [{ content: ["Scanning first."], stopDetails: { type: "pause_turn" } }, DONE] }),
+			continuesTurn: true,
+		},
+		{
+			name: "a pause_turn reply whose tool call ran",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [
+					{ content: [call("echo", { value: "x" })], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+					DONE,
+				],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the rest of a tool call cut at the output limit",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [{ content: [call("echo", { value: "x" })], stopReason: "length" }, DONE],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the nudge after a tool call leaked as DSML text",
+			setup: () => ({
+				mock: deepseek([{ content: [`Checking the build.\n${strayDsml}`] }, DONE]),
+				convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the forced call of a soft tool requirement",
+			setup: () => {
+				const executed: string[] = [];
+				const reminder = createUserMessage("resolve the pending preview");
+				return {
+					tools: [echoTool(executed)],
+					responses: [{ content: [call("other")] }, { content: [call("echo", { value: "x" })] }, DONE],
+					getToolChoice: () =>
+						executed.length === 0
+							? { soft: true as const, id: "preview-1", toolName: "echo", reminder: [reminder] }
+							: undefined,
+				};
+			},
+			continuesTurn: true,
+		},
+	])(
+		"tells the turn-end hook whether the next request continues the turn after $name",
+		async ({ setup, continuesTurn }) => {
+			const ends: Array<{ willContinue: boolean | undefined; continuesTurn: boolean | undefined }> = [];
+			await runLoop({
+				...setup(),
+				onTurnEnd: (_messages, _signal, context) => {
+					ends.push({ willContinue: context?.willContinue, continuesTurn: context?.continuesTurn });
+				},
+			});
+
+			expect(ends[0]).toEqual({ willContinue: true, continuesTurn });
+		},
+	);
+
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
 		// Mitigation only engages for openai-codex.
 		const mock = createMockModel({
