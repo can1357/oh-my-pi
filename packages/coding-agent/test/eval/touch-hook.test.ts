@@ -275,6 +275,16 @@ fs.closeSync(fs.openSync("loose/plain/inside", "w"));`;
 	}
 
 	for (const runtime of ["python3", "python2.7"]) {
+		it.skipIf(!Bun.which(runtime))(`${runtime}: hides the hook module and still reports writes`, async () => {
+			const code = String.raw`import gc, sys
+assert "_omp_pyhook" not in sys.modules, sys.modules["_omp_pyhook"]
+gc.collect()
+with open(u"\u00e9.txt", "wb") as f: f.write(b"after")`;
+			const { cwd, frames, after } = await runHook(runtime, "-c", code);
+			expect(frames).toEqual([{ body: touchFrame(cwd, targetName), connection: 1, before: "before" }]);
+			expect(after).toBe("after");
+		});
+
 		it.skipIf(!Bun.which(runtime))(`${runtime}: retries an interrupted write on a fresh connection`, async () => {
 			const code = String.raw`p = u"\u00e9.txt"
 try:
