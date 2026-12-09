@@ -48,14 +48,12 @@ function textResult(text: string, details: Record<string, unknown>, isError?: tr
 	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
 }
 
-function isClaimedSkillName(name: string): boolean {
-	let safeName: string;
+function validSkillName(name: string): string | undefined {
 	try {
-		safeName = sanitizeSkillName(name);
+		return sanitizeSkillName(name);
 	} catch {
-		return false;
+		return undefined;
 	}
-	return isNameClaimedByAuthoredSkill(safeName);
 }
 
 /**
@@ -82,6 +80,9 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	readonly loadMode = "essential" as const;
 	readonly summary = "Capture a reusable lesson to memory (and optionally a managed skill)";
 
+	/** Lesson of the last call whose skill was held back; repeating it to retry the skill must not store it again. */
+	#heldLesson: string | undefined;
+
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): LearnTool | null {
@@ -91,12 +92,18 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	}
 
 	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
-		const memoryMessage = await this.#storeLesson(toolCallId, params);
+		const key = JSON.stringify([params.memory, params.context ?? null, params.scope ?? null]);
+		const repeated = this.#heldLesson === key;
+		this.#heldLesson = undefined;
+		const memoryMessage = repeated ? "Lesson already stored" : await this.#storeLesson(toolCallId, params);
 		const skill = params.skill;
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
+		// Invalid names skip both checks so writeManagedSkill reports the real error.
+		const safeName = validSkillName(skill.name);
 		// A managed skill resolves below an authored one of the same name, so minting it would never surface.
-		if (skill.action === "create" && isClaimedSkillName(skill.name)) {
+		if (skill.action === "create" && safeName !== undefined && isNameClaimedByAuthoredSkill(safeName)) {
+			this.#heldLesson = key;
 			return textResult(
 				`${memoryMessage}. Did not create managed skill "${skill.name}": an authored skill of that name already exists, and managed skills cannot override authored ones. Choose a different name.`,
 				{ skill: null, shadowed: true },
@@ -104,13 +111,14 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			);
 		}
 		const { distinct, ...write } = skill;
-		if (write.action === "create" && distinct !== true) {
+		if (write.action === "create" && distinct !== true && safeName !== undefined) {
 			const similar = await findSimilarManagedSkills(
-				write.name.trim().toLowerCase(),
+				safeName,
 				write.description,
 				cfgAutolearnSimilarSkillThreshold.get(this.session.settings),
 			);
 			if (similar.length > 0) {
+				this.#heldLesson = key;
 				return textResult(
 					renderSimilarSkillsHeld(write.name, similar, memoryMessage),
 					{ skill: null, similar: similar.map(entry => entry.name) },

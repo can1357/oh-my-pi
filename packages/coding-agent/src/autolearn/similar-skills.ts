@@ -15,31 +15,31 @@ export const MAX_SIMILAR_SKILLS = 5;
 /** Pair score at which `/skills learned --similar` groups two skills. Higher than the create gate: a review list must stay readable. */
 export const SIMILAR_GROUP_THRESHOLD = 0.45;
 
-const STOP_WORDS: Record<string, true> = {
-	use: true,
-	when: true,
-	the: true,
-	and: true,
-	for: true,
-	with: true,
-	via: true,
-	from: true,
-	into: true,
-	this: true,
-	that: true,
-	are: true,
-	not: true,
-	its: true,
-	your: true,
-	you: true,
-};
+const STOP_WORDS = new Set([
+	"use",
+	"when",
+	"the",
+	"and",
+	"for",
+	"with",
+	"via",
+	"from",
+	"into",
+	"this",
+	"that",
+	"are",
+	"not",
+	"its",
+	"your",
+	"you",
+]);
 
 /** Diacritic-folded words of three or more characters, minus filler words. */
 function words(text: string): Set<string> {
 	const folded = text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/đ/g, "d");
 	const out = new Set<string>();
 	for (const word of folded.split(/[^a-z0-9]+/)) {
-		if (word.length >= 3 && !STOP_WORDS[word]) out.add(word);
+		if (word.length >= 3 && !STOP_WORDS.has(word)) out.add(word);
 	}
 	return out;
 }

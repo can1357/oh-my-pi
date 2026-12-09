@@ -233,6 +233,32 @@ describe("learn execute", () => {
 		expect(await skillFile("worker-host-stderr").exists()).toBe(false);
 	});
 
+	it("does not store the lesson again when the held create is retried with distinct", async () => {
+		await new LearnTool(learnSession()).execute("l-retry-1", lesson);
+		const tool = new LearnTool(learnSession());
+		const held = {
+			memory: "Read the host stderr first.",
+			skill: { action: "create", name: "worker-host-stderr", description: "Debug worker host stderr", body: "# B" },
+		} as const;
+		await tool.execute("l-retry-2", held);
+		const result = await tool.execute("l-retry-3", { ...held, skill: { ...held.skill, distinct: true } });
+		expect(remembered).toEqual([lesson.memory, held.memory]);
+		expect(result.isError).toBeUndefined();
+		expect(await skillFile("worker-host-stderr").exists()).toBe(true);
+		await tool.execute("l-retry-4", { memory: held.memory });
+		expect(remembered).toEqual([lesson.memory, held.memory, held.memory]);
+	});
+
+	it("reports the name error instead of similar skills for an invalid create name", async () => {
+		await new LearnTool(learnSession()).execute("l-bad-1", lesson);
+		await expect(
+			new LearnTool(learnSession()).execute("l-bad-2", {
+				memory: "Read the host stderr first.",
+				skill: { action: "create", name: "Worker Host!", description: skill.description, body: "# C" },
+			}),
+		).rejects.toThrow("Invalid skill name");
+	});
+
 	it("reports both committed writes when refreshing session skills fails", async () => {
 		const session = learnSession();
 		session.refreshSkills = async () => {

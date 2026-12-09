@@ -28,6 +28,12 @@ describe("rankSimilarSkills", () => {
 		expect(rankSimilarSkills("crm-undo", undo.description, [undo], 0)).toEqual([]);
 	});
 
+	it("keeps words that are Object.prototype keys", () => {
+		const ctor = entry("ts-constructor-overloads", "Typed constructor overload signatures");
+		const similar = rankSimilarSkills("constructor-patterns", "Constructor injection patterns", [ctor], 0.2);
+		expect(similar.map(skill => skill.name)).toEqual([ctor.name]);
+	});
+
 	it("returns the best matches first, capped", () => {
 		const many = Array.from({ length: MAX_SIMILAR_SKILLS + 2 }, (_, i) =>
 			entry(`deploy-staging-${i}`, `Deploy the app to staging, variant ${"x".repeat(i + 3)}`),
