@@ -608,6 +608,7 @@ export class SessionPublisher {
 			pendingToolResults: toWireData([...session.agent.getPendingToolResults()]),
 			runToolCallIds: [...session.runToolCallIds],
 			systemPrompt: previous && reuse("systemPrompt") ? previous.systemPrompt : [...sources.systemPrompt],
+			activeRepoRoot: session.activeRepoRoot,
 			skills: previous && reuse("skills") ? previous.skills : toWireData([...session.skills]),
 			rules: previous && reuse("rules") ? previous.rules : sources.rules && toWireData(sources.rules),
 			// Mid-run its transcript fallback rebuilds the display context on every flush; main reads it only idle.

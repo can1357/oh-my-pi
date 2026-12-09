@@ -305,6 +305,8 @@ export interface ResolveContext {
 	linePage?: { selector: ParsedSelector; maxLines: number; numbered: boolean };
 	/** Working directory of the calling session. */
 	cwd?: string;
+	/** Session-selected child checkout for implicit repository URLs; absence means use `cwd`. */
+	activeRepoRoot?: string;
 	/**
 	 * Calling session's session file. Handlers that resolve agent ids which may
 	 * be parked (`history://<id>`, `agent://<id>`) refresh the caller's

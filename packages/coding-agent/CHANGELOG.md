@@ -83,6 +83,7 @@
 - Menus and prompts you open yourself (the large-paste and secret-paste menus, `/cleanse`, `/local`, `/goal`, `/modelpreset`, `/secrets`, the `/tree` summary choice) no longer mark the session as waiting on you in the terminal title or the terminal's program status, so terminals and desktop pets stop alerting when you paste
 - Resuming a session file stored under a named profile (`--resume ~/.omp/profiles/<name>/…`) now opens it in that profile; a conflicting `--profile` is refused ([#22120](https://github.com/can1357/oh-my-pi/issues/22120))
 - A custom `SYSTEM.md` is separated from the sections omp appends (skills, rules, secret placeholders) by a blank line instead of running into them ([#22208](https://github.com/can1357/oh-my-pi/issues/22208))
+- `git://` reads and completions and unqualified `issue://`, `pr://` and `mr://` reads use the session's active child checkout ([#22318](https://github.com/can1357/oh-my-pi/pull/22318) by [@alphastorm](https://github.com/alphastorm))
 - A tool command's approval prompt no longer lets its `bash` timeout run out while you decide, and a prompt left by a cancelled or finished run closes instead of running the tool when answered later ([#22214](https://github.com/can1357/oh-my-pi/issues/22214))
 - Selective commits (`commit.draft()`) work in reftable repositories ([#22238](https://github.com/can1357/oh-my-pi/issues/22238))
 - `/settings` and `/model` show changes immediately when your main config file is also listed in `PI_CONFIG_FILES` or `--config` ([#22221](https://github.com/can1357/oh-my-pi/issues/22221)).
