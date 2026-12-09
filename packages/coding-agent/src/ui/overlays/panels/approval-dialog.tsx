@@ -18,6 +18,7 @@ import {
 	type JSXNode,
 	type KeyEvent,
 	type PasteEvent,
+	nativeRendering,
 	onCleanup,
 	type ScrollRequest,
 	signal,
@@ -28,7 +29,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
-import "../../styles/panels/approval-dialog";
+import { approvalRowsClip } from "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appApproveKeys,
@@ -56,6 +57,8 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** Terminal columns the dialog spans, to tell which collapsed rows it cuts; without them any row may be cut. */
+	readonly columns?: Accessor<number>;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -124,12 +127,20 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const openedAt = now();
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
-	// Details that add nothing to the summary (an edit's `File:` row) are not expandable, so the
-	// expand key stays the transcript's and reveals the call's diff there (#11638).
-	const fullLines = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
-	const full = fullLines === undefined || fullLines.join("\n") === summary.slice(1).join("\n") ? undefined : fullLines;
+	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	const rows = summary.slice(1);
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
+	// Details reveal something when they add rows or wrap a row the summary cuts at the edge (a long
+	// command; any row while the width is unknown). Otherwise (an edit's `File:` row that fits) the
+	// expand key stays the transcript's, which grows the call's diff there (#11638).
+	const adds = full !== undefined && full.join("\n") !== rows.join("\n");
+	const expandable = (): boolean => {
+		if (full === undefined) return false;
+		if (adds || expanded()) return true;
+		const columns = options.columns?.();
+		return columns === undefined || nativeRendering() || approvalRowsClip(columns, rows);
+	};
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -193,7 +204,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		);
 	};
 	const toggle = () => {
-		if (!full) return;
+		if (!untrack(expandable)) return;
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
@@ -228,7 +239,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
-				expandable: full !== undefined,
+				expandable: expandable(),
 				expanded: expanded(),
 				offset: offset(),
 			})}
@@ -240,7 +251,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!full) return false;
+					if (!untrack(expandable)) return false;
 					toggle();
 					return true;
 				}
@@ -352,14 +363,18 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				{options.timeout !== undefined && <elapsed format="short" age={-options.timeout} />}
 				<spacer grow={1} />
-				{full && (
-					<ActionButton
-						id="expand"
-						label={() => (expanded() ? "Less" : "Details")}
-						title={() => `${expanded() ? "Summarize" : "Show every detail of"} this call  ${keyTitle(expandKey)}`}
-						keys={kbdOf(expandKey)}
-					/>
-				)}
+				{() =>
+					expandable() && (
+						<ActionButton
+							id="expand"
+							label={() => (expanded() ? "Less" : "Details")}
+							title={() =>
+								`${expanded() ? "Summarize" : "Show every detail of"} this call  ${keyTitle(expandKey)}`
+							}
+							keys={kbdOf(expandKey)}
+						/>
+					)
+				}
 				<ActionButton
 					id="deny"
 					label="Deny"

@@ -679,6 +679,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										columns: () => this.ctx.shell.size().columns,
 										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,

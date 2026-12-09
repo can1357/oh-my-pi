@@ -7,7 +7,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
@@ -15,6 +15,16 @@ import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
 
 const DETAIL_ROWS = 8;
+
+/**
+ * Whether a dialog `width` cells wide cuts any of the collapsed detail `rows` (one line each, ending
+ * in `…` at the edge), as the painter below lays them out: inside the box, less a scrollbar cell
+ * once they scroll.
+ */
+export function approvalRowsClip(width: number, rows: readonly string[]): boolean {
+	const inner = width - 4 - (rows.length > DETAIL_ROWS ? 1 : 0);
+	return rows.some(row => visibleWidth(row) > inner);
+}
 
 interface ApprovalTerm {
 	readonly title: string;
