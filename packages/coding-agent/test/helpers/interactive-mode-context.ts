@@ -307,12 +307,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		composer: frame.composer,
 		hud: frame.hud,
 		statusLine,
-		eventController: {
-			setManualCompactionSpec: vi.fn(),
-			clearManualCompactionSpec: vi.fn(),
-			compactionWorkingSpec: vi.fn(() => undefined),
-			clearStaleAutoCompactionSpec: vi.fn(),
-		},
 		interceptInput: vi.fn((handler: InputInterceptor) => register(input.interceptors, handler)),
 		addGlobalKeyHandler: vi.fn((handler: (key: KeyEvent) => boolean) => register(input.globalKeys, handler)),
 		suspend: <R>(run: () => Promise<R>) => run(),
