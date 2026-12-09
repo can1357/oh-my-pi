@@ -4,12 +4,14 @@
  * console output here is intentional user-facing output.
  */
 
+import { Settings } from "../config/settings";
 import { installRelayInChrome, resolveChromeInstallTarget } from "../tools/browser/relay/chrome";
 import {
 	browserRunsWith,
-	defaultChromiumBrowser,
 	findUnpackedInstalls,
 	readUnpackedInstall,
+	relayBrowserName,
+	relayChromiumBrowser,
 	startBrowser,
 	stopBrowser,
 } from "../tools/browser/relay/chromium-profiles";
@@ -17,6 +19,7 @@ import { defaultRelayExtensionDir, extensionIdForPath } from "../tools/browser/r
 import { installRelayExtension, registeredRelayExtensionIds, syncRelayInstalls } from "../tools/browser/relay/installs";
 import { runNativeHost } from "../tools/browser/relay/native-host";
 import { registerRelayNativeHost } from "../tools/browser/relay/native-host-manifest";
+import { cfgBrowserRelayBrowser, type RelayBrowserPreference } from "../tools/browser/settings";
 
 /** Subcommands supported by `omp browser-relay`. */
 export const BROWSER_RELAY_ACTIONS = ["install", "sync", "chill", "native-host"] as const;
@@ -70,14 +73,21 @@ async function runSync(): Promise<void> {
 	if (failed) process.exitCode = 1;
 }
 
+/** Why no browser was selected: none is installed, or not the one `browser.relayBrowser` names. */
+function missingBrowserMessage(preference: RelayBrowserPreference): string {
+	if (preference === "auto") return "No supported Chromium browser was found.";
+	return `${relayBrowserName(preference)} is not installed (browser.relayBrowser is "${preference}").`;
+}
+
 /**
- * Restarts Chrome with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up rather than
- * kill a browser held open by a "Leave site?" dialog.
+ * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up
+ * rather than kill a browser held open by a "Leave site?" dialog.
  */
 async function runChill(): Promise<void> {
-	const browser = await defaultChromiumBrowser();
+	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
+	const browser = await relayChromiumBrowser(preference);
 	if (!browser) {
-		console.error("No supported Chromium browser was found.");
+		console.error(missingBrowserMessage(preference));
 		process.exitCode = 1;
 		return;
 	}
@@ -105,12 +115,14 @@ async function runChill(): Promise<void> {
 }
 
 async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
+	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
 	const dir = await installRelayExtension(args.dir ?? defaultRelayExtensionDir());
 	await registerRelayNativeHost(await registeredRelayExtensionIds());
 	console.log(`Installed the omp extension to ${dir}`);
 	const extensionId = extensionIdForPath(dir);
 	const requestedProfile = args.chrome === false ? undefined : args.profile;
-	const target = requestedProfile === undefined ? undefined : await resolveChromeInstallTarget(requestedProfile);
+	const target =
+		requestedProfile === undefined ? undefined : await resolveChromeInstallTarget(preference, requestedProfile);
 	const targetLabel =
 		requestedProfile === undefined
 			? undefined
@@ -125,12 +137,12 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 
 	if (args.chrome !== false && !profiles.some(profile => profile.loaded)) {
 		try {
-			const installTarget = requestedProfile === undefined ? await resolveChromeInstallTarget() : target;
+			const installTarget = requestedProfile === undefined ? await resolveChromeInstallTarget(preference) : target;
 			if (installTarget) {
 				const restarted = await installRelayInChrome(dir, installTarget);
 				console.log(
 					`Registered in ${installTarget.browser.name} (${installTarget.profileDir})` +
-						`${restarted ? "; Chrome was restarted" : ""}.`,
+						`${restarted ? `; ${installTarget.browser.name} was restarted` : ""}.`,
 				);
 				const deadline = Date.now() + 8_000;
 				for (;;) {
@@ -141,8 +153,10 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 				if (targetLabel && !profiles.some(profile => profile.loaded)) {
 					console.error(`Could not detect the extension in ${targetLabel} after registration.`);
 				}
-			} else if (targetLabel) {
-				console.error(`Could not register the extension in ${targetLabel}: no supported browser was found.`);
+			} else if (targetLabel || preference !== "auto") {
+				console.error(
+					`Could not register the extension${targetLabel ? ` in ${targetLabel}` : ""}: ${missingBrowserMessage(preference)}`,
+				);
 			}
 		} catch (error) {
 			console.error(
