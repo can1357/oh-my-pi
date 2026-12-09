@@ -41,7 +41,7 @@ import {
 
 export type AskDialogHostOptions = Pick<
 	ExtensionUIDialogOptions,
-	"signal" | "timeout" | "acceptImages" | "onAbandon" | "title"
+	"signal" | "timeout" | "acceptImages" | "onAbandon" | "title" | "nonBlocking"
 >;
 
 /** Narrow form-presentation surface shared by live `AskTool`, `/tree` `#reanswerAsk`, and bridged subagents. */
@@ -158,6 +158,7 @@ async function promptWithTimeout<T>(
 	};
 	const dialogOptions: ExtensionUIDialogOptions = {
 		title: baseOptions?.title,
+		nonBlocking: baseOptions?.nonBlocking,
 		timeout,
 		signal: dialogSignal,
 		onTimeout: () => {
@@ -329,7 +330,7 @@ async function askText(
 				ui.editor(
 					title,
 					prefill,
-					{ signal, title: baseOptions?.title },
+					{ signal, title: baseOptions?.title, nonBlocking: baseOptions?.nonBlocking },
 					field.multiline ? undefined : { promptStyle: true },
 				),
 			);

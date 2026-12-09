@@ -126,4 +126,17 @@ describe("trackUserWaits", () => {
 		await ui.select("b", []);
 		expect(calls).toEqual(["first", "second"]);
 	});
+
+	it("bypasses trackUserWaits when nonBlocking is true", async () => {
+		const tracked: string[] = [];
+		const surface = { formDialog: async () => ({ data: { a: "1" } }) };
+		const ui = trackUserWaits(surface as unknown as ExtensionUIContext, dialog => {
+			tracked.push("tracked");
+			return dialog();
+		});
+		await ui.formDialog?.("<form></form>", { nonBlocking: true });
+		expect(tracked).toEqual([]);
+		await ui.formDialog?.("<form></form>", {});
+		expect(tracked).toEqual(["tracked"]);
+	});
 });

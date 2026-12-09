@@ -207,6 +207,28 @@ describe("composer under a waiting ask", () => {
 		abort3.abort();
 		await third;
 	});
+
+	it("keeps Main's composer independent when an ask is nonBlocking", async () => {
+		const abort = new AbortController();
+		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, {
+			signal: abort.signal,
+			title: "DB Choice",
+			nonBlocking: true,
+		});
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		await h.term.settle();
+		expect(h.term.screen().some(row => row.includes("DB Choice · async"))).toBe(true);
+
+		h.mode.composer.setText("continue working on other files");
+		expect([shows("omp.composer.skip"), shows("omp.composer.send"), shows("omp.composer.mode")]).toEqual([
+			false,
+			true,
+			false,
+		]);
+		expect(h.term.screen().some(row => row.includes("Sending your message skips"))).toBe(false);
+		abort.abort();
+		await form;
+	});
 });
 
 describe("settings over a waiting prompt in inline mode", () => {

@@ -25,12 +25,17 @@ import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachmen
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 import type { AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { AbortError } from "@oh-my-pi/pi-utils/abortable";
+import { formatAsyncJobLabel } from "../async/job-manager";
+import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "../extensibility/extensions";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { askTimeoutMs } from "../modes/settings";
 import { createUiAskDialogHost, linkUserSteeringSignal } from "./ask-host";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
+import askAsyncDispatchedTemplate from "../prompts/tools/ask-async-dispatched.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
@@ -49,9 +54,14 @@ const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
 
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
+const ASK_CANCELLED_NON_ABORTING =
+	"Ask cancelled by the user (no answer given). Do not re-open this form unless the user asks.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
 const askSchema = arkType({
 	html: arkType("string").describe("one HTML <form>"),
+	"async?": arkType("boolean").describe("dispatch without blocking; answers arrive via background job result"),
+	"timeout?": arkType("number").describe("auto-submit timeout in seconds (async defaults to no timeout)"),
+	"title?": arkType("string").describe("short heading shown on the form card"),
 });
 
 export type AskParams = typeof askSchema.infer;
@@ -211,16 +221,14 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		return blocks;
 	}
 
-	async #formatAnsweredResult(
+	#formatAnsweredResult(
 		form: HtmlForm,
 		answered: ExtensionFormDialogResult,
-		signal: AbortSignal | undefined,
-	): Promise<{
+	): {
 		text: string;
 		details: AskToolDetails;
 		answerImages: ImageContent[];
-		imageBlocks: Array<TextContent | ImageContent>;
-	}> {
+	} {
 		const notes = answered.notes?.length ? answered.notes : undefined;
 		// Each note and each free-text answer numbers its markers from 1; shift them so `[Image #N]`
 		// indexes every result image, in the order the images ride along in `content`.
@@ -253,8 +261,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			json: JSON.stringify(data, null, 2),
 			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
-		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { text, details, answerImages, imageBlocks };
+		return { text, details, answerImages };
 	}
 
 	async execute(
@@ -307,8 +314,102 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			};
 		}
 
+		const isAsync = params.async === true;
+		const title =
+			typeof params.title === "string" ? flattenLine(sanitizeText(params.title)).trim() || undefined : undefined;
+		if (
+			params.timeout !== undefined &&
+			(typeof params.timeout !== "number" ||
+				!Number.isFinite(params.timeout) ||
+				params.timeout < 1 ||
+				Math.round(params.timeout * 1000) > 2_147_483_647)
+		) {
+			throw new ToolError("timeout must be between 1 and 2147483 seconds.");
+		}
+
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeoutMs = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
+		const timeoutMs = planModeEnabled
+			? undefined
+			: params.timeout !== undefined
+				? Math.round(params.timeout * 1000)
+				: isAsync
+					? undefined
+					: askTimeoutMs(this.session.settings);
+		const notifyAndSpeak = (): void => {
+			host.notifyAsk();
+			// Speak the questions aloud before surfacing them. Ask vocalizes in every
+			// mode — it's the assistant addressing the user — gated only by speech.enabled
+			// (the vocalizer re-checks the setting and no-ops when disabled).
+			if (cfgSpeechEnabled.get(this.session.settings)) {
+				vocalizer.speak(
+					[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
+				);
+			}
+		};
+		const isTimedOutUnanswered = (answered: ExtensionFormDialogResult): boolean =>
+			Boolean(answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined));
+
+		if (isAsync) {
+			const manager = this.session.asyncJobManager;
+			if (!manager) {
+				throw new ToolError("Async job manager unavailable for this session.");
+			}
+			const firstQuestion =
+				named.length > 0
+					? (questions.get(named[0]!) ?? named[0]!.name)
+					: cards[0]
+						? cardQuestion(cards[0])
+						: undefined;
+			const label = formatAsyncJobLabel(title ?? firstQuestion ?? "ask");
+			const ownerId = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
+			const jobId = manager.register(
+				"ask",
+				label,
+				async ctx => {
+					notifyAndSpeak();
+					const answered = await host.presentForm(html, {
+						signal: ctx.signal,
+						timeout: timeoutMs,
+						acceptImages: true,
+						title,
+						nonBlocking: true,
+					});
+					if (ctx.signal.aborted) {
+						throw new AbortError(ctx.signal);
+					}
+					if (!answered) {
+						return ASK_CANCELLED_NON_ABORTING;
+					}
+					if (isTimedOutUnanswered(answered)) {
+						return ASK_TIMED_OUT_UNANSWERED;
+					}
+					const formatted = this.#formatAnsweredResult(form, answered);
+					let text = formatted.text;
+					if (formatted.answerImages.length > 0) {
+						const imageBlocks = await this.#answerImageBlocks(formatted.answerImages, ctx.signal);
+						const textNotes = imageBlocks
+							.filter((block): block is TextContent => block.type === "text")
+							.map(block => block.text);
+						if (textNotes.length > 0) {
+							text = `${text}\n\n${textNotes.join("\n\n")}`;
+						}
+						await ctx.reportProgress(text, { images: formatted.answerImages });
+					}
+					return text;
+				},
+				{ ownerId, slug: "ask", intent: title ?? label },
+			);
+			return {
+				content: [
+					{
+						type: "text",
+						text: prompt.render(askAsyncDispatchedTemplate, { jobId }),
+					},
+				],
+				details: { answers: [], asyncJobId: jobId },
+			};
+		}
+
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
@@ -330,23 +431,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				}),
 			);
 		};
-		const cancelAsk = (): never => {
+		const cancelAsk = (): AgentToolResult<AskToolDetails> => {
 			if (steering.userSteered()) throw abortError();
 			context?.abort();
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
 
-		// Send notification if waiting and not suppressed
-		host.notifyAsk();
-
-		// Speak the questions aloud before surfacing them. Ask vocalizes in every
-		// mode — it's the assistant addressing the user — gated only by speech.enabled
-		// (the vocalizer re-checks the setting and no-ops when disabled).
-		if (cfgSpeechEnabled.get(this.session.settings)) {
-			vocalizer.speak(
-				[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
-			);
-		}
+		notifyAndSpeak();
 
 		let answered: ExtensionFormDialogResult | undefined;
 		try {
@@ -354,6 +445,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				timeout: timeoutMs,
 				signal: steering.signal,
 				acceptImages: true,
+				title,
 				onAbandon: partial => {
 					given = partial;
 				},
@@ -366,16 +458,17 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 		if (!answered) return cancelAsk();
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
-		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
+		if (isTimedOutUnanswered(answered)) {
 			return {
 				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
 				details: { answers: [], timedOut: true },
 			};
 		}
 
-		const formatted = await this.#formatAnsweredResult(form, answered, signal);
+		const formatted = this.#formatAnsweredResult(form, answered);
+		const imageBlocks = await this.#answerImageBlocks(formatted.answerImages, signal);
 		return {
-			content: [{ type: "text", text: formatted.text }, ...formatted.imageBlocks],
+			content: [{ type: "text", text: formatted.text }, ...imageBlocks],
 			details: formatted.details,
 		};
 	}

@@ -16,6 +16,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { createUiAskDialogHost, linkUserSteeringSignal } from "@oh-my-pi/pi-coding-agent/tools/ask-host";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -894,5 +895,211 @@ describe("AskTool fallback title and interruption", () => {
 		expect(seenTitles[0]).toStartWith("Deploy Target\n\n");
 		expect(seenTitles[1]).toStartWith("Deploy Target\n\n");
 		expect(abandoned).toEqual({ data: { db: "PostgreSQL" } });
+	});
+});
+
+describe("AskTool async mode", () => {
+	const image = { type: "image" as const, data: TINY_PNG_BASE64, mimeType: "image/png" };
+
+	it("dispatches immediately and delivers submitted JSON, notes, and pasted images", async () => {
+		const deliveries: { text: string; images?: unknown[] }[] = [];
+		const delivered = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", (_jobId, text, job) => {
+			deliveries.push({ text, images: job?.latestDetails?.images });
+			delivered.resolve();
+		});
+		const deferred = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		let seenOptions: ExtensionUIDialogOptions | undefined;
+		const tool = new AskTool(
+			createSession({
+				asyncJobManager: manager,
+				settings: Settings.isolated({ "ask.notify": "off", "ask.timeout": 45 }),
+			}),
+		);
+		const result = await tool.execute(
+			"ask-async-1",
+			{ html: DB_FORM, async: true, title: "DB Choice" },
+			undefined,
+			undefined,
+			createContext({
+				formDialog: (_html, options) => {
+					seenOptions = options;
+					return deferred.promise;
+				},
+			}),
+		);
+		const jobId = result.details?.asyncJobId;
+		expect(jobId).toBeDefined();
+		expect(text(result)).toContain(`proc://${jobId}`);
+		expect(seenOptions?.timeout).toBeUndefined();
+		expect(seenOptions?.title).toBe("DB Choice");
+		expect(seenOptions?.nonBlocking).toBe(true);
+
+		deferred.resolve({
+			data: { store: "redis", ttl: 7 },
+			notes: [
+				{
+					name: "store",
+					question: "Session store",
+					option: "Redis",
+					value: "redis",
+					text: "needs [Image #1]",
+					images: [image],
+				},
+			],
+		});
+		await manager.getJob(jobId!)?.promise;
+		await delivered.promise;
+		expect(deliveries).toHaveLength(1);
+		expect(deliveries[0]!.text).toContain('"store": "redis"');
+		expect(deliveries[0]!.text).toContain("needs [Image #1]");
+		expect(deliveries[0]!.images).toEqual([image]);
+	});
+
+	it("settles only the ask job on user cancel without aborting the session", async () => {
+		const deliveries: string[] = [];
+		const delivered = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", (_jobId, text) => {
+			deliveries.push(text);
+			delivered.resolve();
+		});
+		const abort = vi.fn();
+		const deferred = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		const tool = new AskTool(createSession({ asyncJobManager: manager }));
+		const result = await tool.execute(
+			"ask-async-cancel",
+			{ html: DB_FORM, async: true },
+			undefined,
+			undefined,
+			createContext({ formDialog: () => deferred.promise, abort }),
+		);
+		const jobId = result.details!.asyncJobId!;
+		deferred.resolve(undefined);
+		await manager.getJob(jobId)?.promise;
+		await delivered.promise;
+		expect(abort).not.toHaveBeenCalled();
+		expect(deliveries).toEqual([
+			"Ask cancelled by the user (no answer given). Do not re-open this form unless the user asks.",
+		]);
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+	});
+
+	it("aborts dialog signal and suppresses delivery when cancelled via proc://<id>/kill", async () => {
+		const deliveries: string[] = [];
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", (_jobId, text) => {
+			deliveries.push(text);
+		});
+		let dialogSignal: AbortSignal | undefined;
+		const deferred = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		const tool = new AskTool(createSession({ asyncJobManager: manager }));
+		const result = await tool.execute(
+			"ask-async-kill",
+			{ html: DB_FORM, async: true },
+			undefined,
+			undefined,
+			createContext({
+				formDialog: (_html, options) => {
+					dialogSignal = options?.signal;
+					return deferred.promise;
+				},
+			}),
+		);
+		const jobId = result.details!.asyncJobId!;
+		expect(manager.cancel(jobId)).toBe(true);
+		expect(dialogSignal?.aborted).toBe(true);
+		await manager.getJob(jobId)?.promise;
+		await Promise.resolve();
+		expect(manager.getJob(jobId)?.status).toBe("cancelled");
+		expect(deliveries).toEqual([]);
+	});
+
+	it("honors explicit timeout in seconds and rejects invalid HTML synchronously", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		let seenTimeout: number | undefined;
+		const deferred = Promise.withResolvers<ExtensionFormDialogResult | undefined>();
+		const tool = new AskTool(createSession({ asyncJobManager: manager }));
+		const invalid = await tool.execute(
+			"ask-async-invalid",
+			{ html: "<form><p>No controls</p></form>", async: true },
+			undefined,
+			undefined,
+			createContext({ formDialog: async () => undefined }),
+		);
+		expect(text(invalid)).toContain("no named controls");
+		expect(invalid.details?.asyncJobId).toBeUndefined();
+		expect(manager.getRunningJobs()).toHaveLength(0);
+
+		const valid = await tool.execute(
+			"ask-async-timeout",
+			{ html: DB_FORM, async: true, timeout: 30 },
+			undefined,
+			undefined,
+			createContext({
+				formDialog: (_html, options) => {
+					seenTimeout = options?.timeout;
+					return deferred.promise;
+				},
+			}),
+		);
+		expect(seenTimeout).toBe(30_000);
+		manager.cancel(valid.details!.asyncJobId!);
+		await manager.getJob(valid.details!.asyncJobId!)?.promise;
+	});
+
+	it("rejects timeouts below 1 second with ToolError without registering an async job", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { store: "sqlite" } }));
+		const tool = new AskTool(createSession({ asyncJobManager: manager }));
+
+		await expect(
+			tool.execute(
+				"ask-subsecond-timeout",
+				{ html: DB_FORM, async: true, timeout: 0.0004 },
+				undefined,
+				undefined,
+				createContext({ formDialog }),
+			),
+		).rejects.toThrow(ToolError);
+		expect(formDialog).not.toHaveBeenCalled();
+		expect(manager.getRunningJobs()).toHaveLength(0);
+	});
+
+	it("rejects timeouts above the 32-bit timer maximum and disables explicit timeout in plan mode", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		let seenTimeout: number | undefined = 123;
+		const formDialog = vi.fn<FormDialog>(async (_html, opts) => {
+			seenTimeout = opts?.timeout;
+			return { data: { store: "sqlite" } };
+		});
+		const tool = new AskTool(
+			createSession({
+				asyncJobManager: manager,
+				getPlanModeState: () => ({ enabled: true, planFilePath: "local://plan.md" }),
+			}),
+		);
+
+		await expect(
+			tool.execute(
+				"ask-overflow-timeout",
+				{ html: DB_FORM, async: true, timeout: 2_147_484 },
+				undefined,
+				undefined,
+				createContext({ formDialog }),
+			),
+		).rejects.toThrow(ToolError);
+		expect(formDialog).not.toHaveBeenCalled();
+
+		const dispatched = await tool.execute(
+			"ask-plan-timeout",
+			{ html: DB_FORM, async: true, timeout: 30 },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		await manager.getJob(dispatched.details!.asyncJobId!)?.promise;
+		expect(seenTimeout).toBeUndefined();
 	});
 });
