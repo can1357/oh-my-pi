@@ -365,6 +365,8 @@ export interface AgentPromptOptions {
 export interface AgentContinueOptions {
 	/** Opaque owner token recorded on `AgentState.runOwner` for this continuation. */
 	owner?: unknown;
+	/** Drain the queue without making a model call on its own when nothing is delivered. */
+	queuedOnly?: boolean;
 }
 
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
@@ -1859,18 +1861,16 @@ export class Agent {
 		return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 	}
 
-	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 	/**
 	 * Retry the current context or start a turn with queued input. Set `queuedOnly`
 	 * to drain the queue without making a model call on its own when nothing is delivered.
 	 */
-	continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }): Promise<void> {
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
 		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
 	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
-	async #continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}

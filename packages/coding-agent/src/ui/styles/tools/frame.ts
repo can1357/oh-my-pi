@@ -182,6 +182,7 @@ export function statusGlyph(node: UiNode, cx: PaintContext): string {
 
 /** Ms a running tool has been running at the terminal clock (its `age` when no start time is known). */
 export function runningMs(props: ToolProps, cx: PaintContext): number {
+	if (!isActive(props)) return props.took ?? 0;
 	const startedAt = props.term?.startedAt;
 	return startedAt === undefined ? (props.age ?? 0) : Math.max(0, cx.now() - startedAt);
 }

@@ -68,7 +68,7 @@ describe("self-hosted uploader wire contracts", () => {
 	});
 
 	it("does not corrupt FTP command stdin or mis-map the remote path to its public URL", async () => {
-		await using dir = TempDir.createSync("@omp-ftp-uploader-");
+		await using dir = TempDir.createSync("omp-ftp-uploader-");
 		const temp = dir.path();
 		const argsFile = path.join(temp, "args");
 		const bodyFile = path.join(temp, "body");
@@ -119,7 +119,7 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 	});
 
 	it("kills a stalled FTP upload command once its timeout elapses", async () => {
-		await using dir = TempDir.createSync("@omp-ftp-stall-");
+		await using dir = TempDir.createSync("omp-ftp-stall-");
 		const temp = dir.path();
 		const executable = await compileFakeExecutable(
 			temp,
@@ -145,7 +145,7 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 	});
 
 	it("does not mis-map an encoded shared-folder path or write outside its configured subtree", async () => {
-		await using dir = TempDir.createSync("@omp-shared-uploader-");
+		await using dir = TempDir.createSync("omp-shared-uploader-");
 		const root = dir.path();
 		const uploader = requiredUploader(
 			createSelfHostedUploader(

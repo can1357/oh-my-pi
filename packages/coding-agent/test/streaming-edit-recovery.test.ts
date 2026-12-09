@@ -56,7 +56,6 @@ function createHarness() {
 		continueAgent: async () => {
 			continueCount++;
 		},
-		discardAssistantTurn() {},
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }

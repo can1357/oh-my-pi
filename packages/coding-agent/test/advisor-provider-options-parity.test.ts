@@ -51,7 +51,7 @@ describe("AgentSession advisor provider-options parity", () => {
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		// Isolated discovery cache keeps the bundled catalog authoritative.
-		cacheDir = TempDir.createSync("@pi-advisor-parity-cache-");
+		cacheDir = TempDir.createSync("pi-advisor-parity-cache-");
 		modelRegistry = new ModelRegistry(authStorage, cacheDir.join("models.yml"), {
 			cacheDbPath: cacheDir.join("models.db"),
 		});
@@ -65,7 +65,7 @@ describe("AgentSession advisor provider-options parity", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-advisor-parity-");
+		tempDir = TempDir.createSync("pi-advisor-parity-");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 	});
 

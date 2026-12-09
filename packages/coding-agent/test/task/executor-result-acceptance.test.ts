@@ -233,7 +233,7 @@ describe("runSubprocess result acceptance", () => {
 
 	beforeEach(() => {
 		resetGlobals();
-		tempDir = TempDir.createSync("@omp-agent-result-");
+		tempDir = TempDir.createSync("omp-agent-result-");
 		artifactsDir = tempDir.path();
 	});
 

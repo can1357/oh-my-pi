@@ -145,6 +145,8 @@ interface PendingReplies {
 	stalled: string[];
 	/** Agents asked whose turn ended without an answer, or that are gone. */
 	stopped: string[];
+	/** Agents asked that an extension runs elsewhere: they cannot message back; their turn results go to their owner. */
+	elsewhere: string[];
 }
 
 /**
@@ -162,7 +164,7 @@ interface PendingReplies {
  */
 function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
-	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [] };
+	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
@@ -175,6 +177,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 			continue;
 		}
 		const ref = registry.get(to);
+		if (ref?.runsElsewhere) {
+			replies.elsewhere.push(to);
+			continue;
+		}
 		const session = ref?.session;
 		const via = session ? registry.awaits.blockedVia(to, senderId, sentAt) : undefined;
 		if (!ref || !session) replies.stopped.push(to);
@@ -255,6 +261,9 @@ function noReplyText(replies: PendingReplies): string {
 	}
 	if (replies.stopped.length > 0) {
 		return `${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`;
+	}
+	if (replies.elsewhere.length > 0) {
+		return `${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`;
 	}
 	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
 }
@@ -469,15 +478,18 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (jobs.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
-				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [] };
+				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: flagged so the loop guard keeps counting
 				// across it, unless an interrupt (news for the model) landed meanwhile,
 				// the text names an agent asked that can no longer answer, or an agent
 				// waited on is stalled (only the caller's message wakes it).
-				const askedStuck = [...replies.blocked.map(({ id }) => id), ...replies.onUser, ...replies.stopped].some(
-					id => id !== replies.parent,
-				);
+				const askedStuck = [
+					...replies.blocked.map(({ id }) => id),
+					...replies.onUser,
+					...replies.stopped,
+					...replies.elsewhere,
+				].some(id => id !== replies.parent);
 				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
 				// Jobs whose rows are gone read as missing; say where their results went.
 				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])

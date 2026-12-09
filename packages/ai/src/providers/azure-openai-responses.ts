@@ -24,6 +24,7 @@ import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { mapToOpenAIResponsesToolChoice } from "../utils/tool-choice";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	applyOpenAIReasoningEffortFallback,
 	createOpenAIReasoningEffortFallbackKey,
@@ -110,7 +111,7 @@ const streamAzureOpenAIResponsesOnce = (
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
-			let params = buildParams(requestModel, context, options, deploymentName);
+			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
@@ -151,6 +152,7 @@ const streamAzureOpenAIResponsesOnce = (
 						body: params,
 						signal: requestSignal,
 						fetch: options?.fetch,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the first-event watchdog aborts `requestSignal`, so retries
 						// cannot extend the caller's deadline.
@@ -328,7 +330,8 @@ function buildAzureResponsesRequest(
 	};
 }
 
-function buildParams(
+/** Build a normal Azure Responses turn body; remote compaction reuses it to share the turn's cached prefix. */
+export function buildAzureResponsesParams(
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options: AzureOpenAIResponsesOptions | undefined,

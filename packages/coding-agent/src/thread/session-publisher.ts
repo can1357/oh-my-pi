@@ -208,6 +208,7 @@ export class SessionPublisher {
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
+	readonly #unsubscribeSpeculationState: () => void;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -240,6 +241,7 @@ export class SessionPublisher {
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
+		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -288,6 +290,7 @@ export class SessionPublisher {
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
+		this.#unsubscribeSpeculationState();
 		this.#bridge.remote.notify("closed", this.#key);
 	}
 
@@ -532,6 +535,7 @@ export class SessionPublisher {
 			contextUsageRevision: session.contextUsageRevision,
 			contextUsage: toWireData(session.getContextUsage()),
 			isRetrying: session.isRetrying,
+			isRetryRequestInFlight: session.isRetryRequestInFlight,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
 			hasInterruptibleInput: session.hasInterruptibleInput,

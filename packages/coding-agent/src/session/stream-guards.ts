@@ -51,7 +51,6 @@ export interface StreamGuardsHost {
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
 	/** Continues with the owner captured for the current post-prompt task. */
 	continueAgent(signal?: AbortSignal): Promise<void>;
-	discardAssistantTurn(message: AssistantMessage): void;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -227,66 +226,5 @@ export class LoopGuards {
 			details,
 			"agent",
 		);
-	}
-
-	#geminiHeaderGuardArmed(): boolean {
-		const model = this.#host.model();
-		return (
-			this.#headerReminderSequence !== this.#host.promptSequence() &&
-			cfgModelLoopGuardEnabled.get(this.#host.settings) === true &&
-			cfgModelLoopGuardToolCallReminder.get(this.#host.settings) === true &&
-			model !== undefined &&
-			model.identity.class === "gemini"
-		);
-	}
-
-	#interruptGeminiHeaderRunaway(headerCount: number, targetTimestamp: number): void {
-		const model = this.#host.model();
-		logger.warn("Gemini reasoning-header runaway; interrupting to require a tool call", {
-			model: model?.id,
-			provider: model?.provider,
-			headers: headerCount,
-		});
-		this.#host.emitNotice(
-			"warning",
-			`Interrupted ${headerCount} planning headers with no tool call; reminded the model to issue one.`,
-			"loop-guard",
-		);
-		this.#headerReminderSequence = this.#host.promptSequence();
-		this.#host.agent.abort(GEMINI_HEADER_INTERRUPT_REASON);
-		const generation = this.#host.promptGeneration();
-		this.#host.schedulePostPromptTask(async signal => {
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
-			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
-			const aborted = this.#host.agent.state.messages.findLast(
-				(message): message is AssistantMessage =>
-					message.role === "assistant" && message.timestamp === targetTimestamp,
-			);
-			if (aborted) this.#host.discardAssistantTurn(aborted);
-			const content = prompt.render(geminiToolReminderTemplate, { count: headerCount });
-			const details = { headers: headerCount };
-			this.#host.agent.appendMessage({
-				role: "custom",
-				customType: GEMINI_TOOL_REMINDER_TYPE,
-				content,
-				display: false,
-				details,
-				attribution: "agent",
-				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(
-				GEMINI_TOOL_REMINDER_TYPE,
-				content,
-				false,
-				details,
-				"agent",
-			);
-			try {
-				await this.#host.continueAgent(signal);
-			} catch (error) {
-				logger.warn("gemini tool-call reminder continue failed", { error: String(error) });
-			}
-		});
 	}
 }

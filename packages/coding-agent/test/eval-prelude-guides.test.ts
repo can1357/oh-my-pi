@@ -27,7 +27,7 @@ describe("Eval first-call guide messages", () => {
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
 	beforeAll(async () => {
-		temp = TempDir.createSync("@eval-prelude-guides-");
+		temp = TempDir.createSync("eval-prelude-guides-");
 		dir = temp.path();
 		authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");

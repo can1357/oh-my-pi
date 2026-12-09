@@ -1,0 +1,199 @@
+---
+group: Agents & collaboration
+slug: collab
+title: Collab & streaming
+lede: Let teammates join your live session, broadcast your terminal to viewers, or record a session to replay later.
+---
+
+omp has three ways to show a session to other people. They differ in who can act and what leaves your machine.
+
+| You want to | Use |
+|---|---|
+| Work on one session together. Teammates can prompt and interrupt. | `/collab` |
+| Let people follow a session without touching it. | `/collab view` |
+| Broadcast your terminal to an audience, with chat. | `omp stream` |
+| Capture a session and replay or publish it later. | `/record`, then `omp play` or `omp clip` |
+
+To send a snapshot of a conversation instead of a live view, use `/share`. See [Sessions](/docs/sessions).
+
+## Share a live session
+
+In the session you want to share, run:
+
+```text
+/collab
+```
+
+omp prints two ways to join, plus a QR code for the browser link:
+
+```text
+Collab session started!
+ • Join from another terminal: omp join "mgAYTZwEnpRQtca0CTgn-Q.gdJUbTovD94ofDaa8YvhY0-ty16w4fn8PgB6PLnoA30"
+ • or any web browser: my.omp.sh/#mgAYTZwEnpRQtca0CTgn-Q.gdJUbTovD94ofDaa8YvhY0-ty16w4fn8PgB6PLnoA30
+```
+
+Send one of them to your teammate. They can join three ways:
+
+- **From a shell:** `omp join "<link>"`
+- **From a running omp session:** `/join <link>`
+- **From a browser:** open the web link. No omp install is needed.
+
+A guest in omp sees the same session in their own terminal, with live output, tool calls, and the status line. The agent and every tool still run on your machine. When the guest runs `/leave`, or you stop sharing, their previous session comes back.
+
+To stop, run `/collab stop`.
+
+## Choose what guests can do
+
+The link decides the access level.
+
+| Link from | Guests can |
+|---|---|
+| `/collab` | Read the whole session, send prompts, interrupt the agent with `Esc`, answer questions the agent asks, and steer, kill, or revive your subagents in the Agent Hub. |
+| `/collab view` | Read everything live, including subagent transcripts. They cannot prompt, interrupt, or control agents. |
+
+A guest's prompt appears in everyone's transcript with their name. Set yours with `collab.displayName`; the default is your OS username.
+
+Guests cannot change the model, compact, resume, or run shell commands on your machine. Those stay with the host. A guest who tries to act on a view-only link sees **This collab link is read-only**.
+
+Running `/collab` while a view-only room is active replaces it with a full-control room. Guests on the old link need the new one.
+
+## Collab commands
+
+| Command | What it does |
+|---|---|
+| `/collab` | Start sharing with full control, or show the current link again. |
+| `/collab view` | Start read-only sharing, or print the read-only link for the current room. |
+| `/collab <relay>` | Start sharing through a specific relay. |
+| `/collab status` | Show the link and who is connected. |
+| `/collab list` | List every omp session on this machine that is sharing. No links are shown. |
+| `/collab stop` | Stop sharing. |
+| `/join <link>` | Join a shared session as a guest. |
+| `/leave` | Leave as a guest, or stop sharing as the host. |
+
+A link belongs to one session. If you run `/new`, `/resume`, or `/fork`, the room closes and guests are disconnected. They never see a different session through an old link.
+
+## Share every session automatically
+
+Set `collab.autoStart` to host each interactive session as it starts, without running `/collab`:
+
+| Value | Effect |
+|---|---|
+| `off` (default) | Share only when you run `/collab`. |
+| `view` | Host every session. Only read-only links can be handed out. |
+| `control` | Host every session. Links that can prompt the session can be handed out. |
+
+To get a link for an auto-started session, run `/collab` in it, or ask for one from another terminal:
+
+```sh
+omp collab list
+omp collab link <instanceId>
+omp collab link <instanceId> --view
+```
+
+`omp collab list` shows each sharing session with its instance ID, PID, directory, and model. `omp collab link` prints the browser link for one of them; `--view` asks for a read-only link. Both accept `--json`.
+
+## Livestream your terminal
+
+`omp stream` broadcasts your omp sessions to a public page at `live.omp.sh/<username>`, with a chat column. Viewers see what your terminal shows. They cannot type into the session.
+
+Streaming needs a Stencil account, which is invite-only. Sign in once: run `/login` in omp and choose **Stencil (invite only)**. Your Stencil username is your channel.
+
+1. In your project directory, start the stream:
+
+   ```sh
+   omp stream --title "Refactoring the parser"
+   ```
+
+2. In another terminal, start `omp` in the same directory. Each interactive session started while the stream runs joins it as its own pane. Its status line shows **● LIVE** and the viewer count.
+
+3. Press `Ctrl+C` in the stream terminal to go offline.
+
+Sessions that were already running when you started `omp stream` are not attached. Restart them.
+
+The stream terminal is a chat console. Type a message and press `Enter` to chat as the channel owner. `/title <text>` changes the title, and `/quit` stops the stream.
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--title <text>` | Directory name | Stream title, up to 120 characters. |
+| `--server <url>` | `stream.serverUrl` | Stream server to use. |
+| `--no-tui` | off | Use a plain line log instead of the full-screen console. |
+
+## Record and replay a session
+
+Run `/record` in any interactive session to start capturing the screen. The status line shows **● REC**. Run `/record` again to stop. omp prints where the file was saved:
+
+```text
+Saved 4m12s recording to /tmp/omp-recordings/2026-09-22T10-00-00-1a2b3c4d.ompcast · replay: omp play · share: omp clip
+```
+
+Recordings are saved in an `omp-recordings` folder inside your system's temporary directory. Recording needs no account and works alongside a live stream.
+
+Replay it in your terminal:
+
+```sh
+omp play                      # newest recording
+omp play <file> -s 2 -i 1     # 2x speed, pauses capped at 1 second
+```
+
+During playback, `Space` pauses and resumes. `q`, `Esc`, or `Ctrl+C` quits.
+
+Publish a recording as a clip on `live.omp.sh`:
+
+```sh
+omp clip -t "Streaming the lexer" -d "Rewrote the tokenizer live"
+```
+
+`omp clip` uploads the newest recording, or the file you name, and prints the clip's page. It needs the same Stencil sign-in as `omp stream`.
+
+## Privacy
+
+**Collab.** Session data is encrypted on your machine before it is sent. The relay passes messages between you and your guests but cannot read them. The key is part of the link, so the link is the only thing protecting the session:
+
+- Anyone with a full link can read the session and drive your agent, which runs tools on your machine. Share it like a password.
+- Anyone with a view-only link can read everything in the session, including file contents the agent displays.
+- Guests receive the earlier conversation when they join, not only what happens next.
+- Advisor transcripts are not sent to guests.
+
+**Streaming and recording.** Viewers get the rendered screen, not the session data. Before a row leaves the session, omp masks secrets with `••••••`:
+
+- values of environment variables with secret-looking names, and every value in the directory's `.env` file;
+- entries in `.omp/secrets.yml` and `~/.omp/agent/secrets.yml`;
+- common credential formats, such as provider API keys, JWTs, and private key blocks;
+- anything matching a pattern you add to `stream.redactPatterns`.
+
+> **Warning:** Redaction only catches secrets omp can recognize. A token in an unusual format that omp has never seen is shown. A stream is public, and a row that has been sent cannot be recalled. Chat messages you type in the stream console are not redacted.
+
+Everything else on screen is visible to viewers: your prompts, file contents, command output, and paths. Recordings are redacted the same way when they are captured, so a clip uploads exactly what the recording file holds.
+
+See [What leaves your machine](/docs/privacy).
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `collab.relayUrl` | `wss://my.omp.sh` | Relay used by `/collab` when you do not pass one. |
+| `collab.webUrl` | empty | Browser page used in `/collab` links. Empty derives it from the relay. |
+| `collab.displayName` | OS username | Name shown to other participants. |
+| `collab.autoStart` | `off` | Hosts every interactive session: `off`, `view`, or `control`. |
+| `stream.serverUrl` | `https://live.omp.sh` | Server used by `omp stream` and `omp clip`. |
+| `stream.redactPatterns` | empty | Extra regular expressions to mask in streams and recordings. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| **This collab link is read-only** | You joined with a view-only link. Ask the host to run `/collab` and send the full link. |
+| **Collab ended: …** | The relay closed the room or the connection fell too far behind. Run `/collab` again and send guests the new link. With `collab.autoStart` on, omp hosts a replacement room by itself. |
+| A guest's link stopped working. | The host switched sessions or stopped sharing. Links do not carry over to another session. |
+| `omp collab link` fails with `stale_generation`. | The session started a new room since you listed it. Run `omp collab list` again. |
+| **stream: a stencil.so account is required: run omp and use /login → Stencil, or set STENCIL_API_KEY** | Sign in with `/login` and choose **Stencil (invite only)**. |
+| A session does not appear on the stream. | It was started before `omp stream`, or in a different directory. Restart it in the stream's directory. |
+| **no recordings in …; start one with /record** | `omp play` and `omp clip` found nothing to use. Record a session first, or pass a file path. |
+| **omp play needs an interactive terminal** | Run `omp play` directly in a terminal, not through a pipe. |
+
+## Related
+
+- [Sessions](/docs/sessions): share a finished conversation as a link or export it
+- [What leaves your machine](/docs/privacy): the full picture of what omp sends and where
+- [Subagents](/docs/subagents): the Agent Hub that collab guests can use
+- [CLI reference](/docs/cli): every flag for `omp join`, `omp collab`, `omp stream`, `omp play`, and `omp clip`

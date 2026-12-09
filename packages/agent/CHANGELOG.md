@@ -2,9 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added optional run-owner tokens to `prompt()` and `continue()` and exposed the active run's token as `AgentState.runOwner`, so hosts can attribute continuations to their originating dispatch ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.4.9] - 2026-12-08
+
 ### Fixed
 
-- Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))
+- Fixed an issue where background job completions and other notifications could be lost if a queued follow-up failed to load just before the agent stopped ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed V2 remote compaction for GPT-6.2 Sol and Azure OpenAI so it reuses the prompt cache from normal conversation turns ([#22097](https://github.com/can1357/oh-my-pi/pull/22097) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -124,7 +137,6 @@
 
 ### Added
 
-- Added optional run-owner tokens to `prompt()` and `continue()` and exposed the active run's token as `AgentState.runOwner`, so hosts can attribute continuations to their originating dispatch ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
 - `CustomMessage` and `custom_message` entries accept `excludeFromContext`: such a message is never sent to the model, and compaction and branch summaries skip it ([#19550](https://github.com/can1357/oh-my-pi/pull/19550) by [@materemias](https://github.com/materemias))
 - `Agent.continue()` delivers a queued steer or follow-up when only messages flagged `excludeFromContext` trail the last assistant reply; `isExcludedFromContext()`, `lastContextIndex()` and `lastContextMessage()` are exported ([#19550](https://github.com/can1357/oh-my-pi/pull/19550) by [@materemias](https://github.com/materemias))
 - `Agent.setStandbyTools()` and `AgentContext.standbyTools` name inactive tools that may activate later; they reach the provider as `inactiveTools` until a request declares tools ([#19826](https://github.com/can1357/oh-my-pi/issues/19826))

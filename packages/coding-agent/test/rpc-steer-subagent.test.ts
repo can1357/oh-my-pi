@@ -26,7 +26,7 @@ describe("handleRpcSteerSubagent", () => {
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		sent = [];
-		tmp = TempDir.createSync("@omp-rpc-steer-");
+		tmp = TempDir.createSync("omp-rpc-steer-");
 		sessionDir = tmp.path();
 		ownSessionFile = path.join(sessionDir, "SubagentA.jsonl");
 		eventBus = new EventBus();
