@@ -177,7 +177,11 @@ describe("login dialog", () => {
 		// show no URL at all rather than a truncated one a selection would copy.
 		const budget = signal(8);
 		const view = signInScene.mount({ ...sceneContext(host, undefined), maxLines: budget });
-		const term = createTestTerminal(() => ({ layer: view.body }), { columns: 80, rows: 24, theme: loadThemeSync("dark") });
+		const term = createTestTerminal(() => ({ layer: view.body }), {
+			columns: 80,
+			rows: 24,
+			theme: loadThemeSync("dark"),
+		});
 		const focus = () => term.focus(view.focusTarget?.(term.surface.layer()[0]!) ?? null);
 		try {
 			focus();
