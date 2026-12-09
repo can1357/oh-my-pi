@@ -48,6 +48,7 @@ export interface SessionStorageBackend {
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	remove(paths: string[]): Promise<void>;
+	removeDirectory?(paths: string[], directoryPrefix: string): Promise<void>;
 	move(src: string, dst: string, mtimeMs: number): Promise<void>;
 }
 
@@ -75,6 +76,13 @@ interface EnqueueOptions {
 	 * superseding title update over a failed one).
 	 */
 	abortOnPredecessorFailure?: boolean;
+}
+
+/** A directory delete in flight: ops touching only undeclared children of `prefix` wait for `released`. */
+interface DirectoryDeleteGate {
+	prefix: string;
+	declared: Set<string>;
+	released: Promise<void>;
 }
 
 /** Optimistic index entry a queued append installed, kept for failure rollback. */
@@ -112,6 +120,12 @@ function uniquePaths(paths: readonly string[]): string[] {
 	}
 	return out;
 }
+
+/** Whether `path` lies under the gate's directory without being a path its delete declared. */
+function isUndeclaredChild(gate: DirectoryDeleteGate, path: string): boolean {
+	return path.startsWith(gate.prefix) && !gate.declared.has(path);
+}
+
 function titleUpdateForIndex(entry: IndexEntry): SessionTitleUpdate | undefined {
 	if (!entry.titleUpdatedAt) return undefined;
 	return { title: entry.title, source: entry.titleSource, updatedAt: entry.titleUpdatedAt };
@@ -129,6 +143,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
+	readonly #directoryDeleteGates = new Set<DirectoryDeleteGate>();
 	/**
 	 * Live optimistic index frames per path, oldest first. Every synchronous
 	 * index update whose backend op is still queued pushes a frame; settlement
@@ -361,8 +376,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async rename(src: string, dst: string): Promise<void> {
-		await this.#awaitPath(src);
-		await this.#awaitPath(dst);
+		// A mixed rename must not install a tail on a declared path while its
+		// undeclared destination waits for the delete that needs that tail.
+		while (true) {
+			await this.#awaitPath(src);
+			await this.#awaitPath(dst);
+			const gate = this.#mixedGate(src, dst);
+			if (!gate) break;
+			await gate.released;
+		}
 		const entry = this.#index.get(src);
 		if (!entry) throw enoent(src);
 		if (src === dst) {
@@ -424,47 +446,58 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (key.startsWith(prefix)) paths.push(key);
 		}
 
-		for (const path of paths) await this.#awaitPath(path);
-
-		const previous = new Map<string, IndexEntry>();
-		for (const path of paths) {
-			const entry = this.#index.get(path);
-			if (entry) previous.set(path, entry);
-			this.#index.delete(path);
-		}
-		for (const [path, entry] of previous) {
-			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
-		}
-
-		let removeError: Error | undefined;
+		const hasRemoveDirectory = this.#backend.removeDirectory !== undefined;
+		const releaseGate = hasRemoveDirectory ? this.#holdDirectory(prefix, paths) : undefined;
 		try {
-			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
-		} catch (err) {
-			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-			removeError = toError(err);
-			// A backend that removes the transcript before artifacts or metadata
-			// (SQL deletes one path at a time; Redis deletes file keys before
-			// metadata) can fail with the transcript already gone. A later retry
-			// cannot read its id back, so purge with the captured content once the
-			// backend confirms the transcript is gone.
-			let transcriptGone = false;
+			for (const path of paths) await this.#awaitPath(path);
+
+			const previous = new Map<string, IndexEntry>();
+			for (const path of paths) {
+				const entry = this.#index.get(path);
+				if (entry) previous.set(path, entry);
+				this.#index.delete(path);
+			}
+			for (const [path, entry] of previous) {
+				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+			}
+
+			let removeError: Error | undefined;
 			try {
-				transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
-			} catch {}
-			if (!transcriptGone) throw removeError;
-		}
+				await this.#enqueuePaths(
+					paths,
+					() => (hasRemoveDirectory ? this.#backend.removeDirectory!(paths, prefix) : this.#backend.remove(paths)),
+					{ trackDrain: false },
+				);
+				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			} catch (err) {
+				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+				removeError = toError(err);
+				// A backend that removes the transcript before artifacts or metadata
+				// (SQL deletes one path at a time; Redis deletes file keys before
+				// metadata) can fail with the transcript already gone. A later retry
+				// cannot read its id back, so purge with the captured content once the
+				// backend confirms the transcript is gone.
+				let transcriptGone = false;
+				try {
+					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+				} catch {}
+				if (!transcriptGone) throw removeError;
+			}
+			releaseGate?.();
 
-		// Best-effort: a busy dashboard store never fails the delete itself.
-		try {
-			purgeDeletedSessionRows(sessionPath, {
-				content,
-				historyDbPath: options?.historyDbPath,
-				statsDbPath: options?.statsDbPath,
-				recapJournalPath: options?.recapJournalPath,
-			});
-		} catch {}
-		if (removeError) throw removeError;
+			// Best-effort: a busy dashboard store never fails the delete itself.
+			try {
+				purgeDeletedSessionRows(sessionPath, {
+					content,
+					historyDbPath: options?.historyDbPath,
+					statsDbPath: options?.statsDbPath,
+					recapJournalPath: options?.recapJournalPath,
+				});
+			} catch {}
+			if (removeError) throw removeError;
+		} finally {
+			releaseGate?.();
+		}
 	}
 
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
@@ -643,18 +676,49 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
+	/** A delete gate that declares one of `src` and `dst` and holds the other as an undeclared child. */
+	#mixedGate(src: string, dst: string): DirectoryDeleteGate | undefined {
+		for (const gate of this.#directoryDeleteGates) {
+			if (
+				(gate.declared.has(src) && isUndeclaredChild(gate, dst)) ||
+				(gate.declared.has(dst) && isUndeclaredChild(gate, src))
+			) {
+				return gate;
+			}
+		}
+		return undefined;
+	}
+
+	/** Gate the undeclared children of `prefix` behind a directory delete; the returned release is idempotent. */
+	#holdDirectory(prefix: string, paths: readonly string[]): () => void {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const gate: DirectoryDeleteGate = { prefix, declared: new Set(paths), released: promise };
+		this.#directoryDeleteGates.add(gate);
+		return () => {
+			this.#directoryDeleteGates.delete(gate);
+			resolve();
+		};
+	}
+
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const previous: Promise<void>[] = [];
+		for (const gate of this.#directoryDeleteGates) {
+			if (unique.some(path => isUndeclaredChild(gate, path)) && !unique.some(path => gate.declared.has(path))) {
+				previous.push(gate.released);
+			}
+		}
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
 		// token (backend.append) chains on the uncaught pending op so it
 		// fail-fasts behind a failed op instead of landing on a body the
 		// backend never accepted. Absolute publishes carry their own backend
 		// validation and chain on the caught tail, so a superseding publish
 		// still runs to converge (e.g. a newer title update over a failed one).
-		const previous = unique.map(
-			path =>
+		for (const path of unique) {
+			previous.push(
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
-		);
+			);
+		}
 		const operation = Promise.all(previous).then(task);
 		const tracked = operation.catch(err => {
 			const error = toError(err);

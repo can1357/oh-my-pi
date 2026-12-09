@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added an opt-in Redis session index with scan fallback, bounded metadata read pages and race-safe indexed deletes, including renamed-`EVAL` fallback and Redis 6 replication support. Count-unaware writers cannot share a counted prefix. Count-aware and count-unaware index-maintaining writers may share disabled or uncounted prefixes. Before enabling, upgrade every writer to the counted format, grant index access, and restart writers or drain pre-grant work. Disable/enable to rebuild after upgrading count-unaware writers. Disable and restart every writer before reducing access ([#22198](https://github.com/can1357/oh-my-pi/pull/22198) by [@sjawhar](https://github.com/sjawhar)).
 - Added `task.maxIdleAgents` to limit how many finished subagents stay in memory. The default is 16; older idle agents are parked and restored when messaged. Set it to `0` to remove the limit.
 - RPC sessions emit `advisor_catchup_start` with advisor names and `advisor_catchup_end` when a turn boundary waits for advisor review.
 - Enable `dev.perfSampling` (off by default) to capture CPU hotspots and event-loop stalls during agent runs. Use `/perf [days]` to inspect the results, with charts in Tern.

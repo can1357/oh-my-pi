@@ -697,6 +697,73 @@ Implementations and adapters:
 - `MemorySessionStorage`: map/chunk-backed in-memory storage for non-persistent sessions and tests
 - `IndexedSessionStorage`: shared local index plus ordered remote publication used by Redis/SQL-backed storage
 
+`RedisSessionStorage` keeps each session file in `<prefix>file:<path>`, with its mtime and title in `<prefix>meta` and `<prefix>title`. Its optional path index is **off by default**. Opening a store never enables it: disabled prefixes use the existing `SCAN` and `STRLEN` reads and write only the original file and metadata keys. Older and newer writers can share a disabled prefix, including users limited to those original keys or denied `GET`.
+
+On a disabled prefix each operation sends at most **one command that an older build does not send**, apart from a move or a delete when Redis refuses or does not recognize `EVAL` itself (below): a whole listing reads the marker `<prefix>path-index` with one `GETRANGE`; a write, append, title update, move or delete checks the marker inside its script, with every key declared. If Redis refuses the declared index keys before running the script, or the script reports that the user may not `GET` the marker, the store sends the original operation. The refused attempt is the one extra client command. A store that last found the prefix filling or done, from that read or from a script that maintained the index, instead writes nothing and fails with a `NOPERM` error that names the prefix and says to restart the writer: from the refusal alone it cannot tell a disabled prefix from an enabled one whose writer lost its grants, and writing only the original keys would leave the index without that change. No refusal is remembered, so an ACL grant takes effect on the next operation; an operation already refused still writes only the original keys, which is why enabling follows the order below. Transport errors, malformed index data and script errors never mean that the index is off, and the store never retries them.
+
+A move or a delete therefore sends a script (`OMP_MOVE` or `OMP_REMOVE`) where older builds sent `RENAME` or `DEL`; with the marker absent the script runs that same command, and the metadata updates that follow are unchanged. Choosing `RENAME` or `DEL` from an earlier read of the marker would let an enabling step that completes in between leave the index listing a moved or deleted path, or missing the new one. A custom client passed as `client` must forward these two scripts through `send`, as it already forwards the write, append and title-update scripts.
+
+On a **counted, done, complete** path index, `deleteSessionWithArtifacts` also discovers peer-added or peer-renamed children under the session's artifacts directory. Its `OMP_REMOVE` script checks that the marker count equals both `ZCARD` and `HLEN`, then uses `ZRANGEBYLEX` to read only that directory's paths: O(directory), not O(database). If any discovered path was not declared, the script returns the discovered undeclared paths without writing anything. The client declares their file keys and retries. The successful script deletes the transcript, declared artifacts and discovered children atomically, including their metadata, size rows and exact marker-count adjustment. There are at most **six script attempts** (the first plus five retries). If all six return discovery because the directory keeps changing, deletion fails with an error naming the directory and stating that nothing was deleted.
+
+Without a done, complete, counted index — including a disabled, filling, uncounted or incomplete prefix — directory deletion removes **only the captured paths**. A concurrent peer rename into the directory can still leave a child behind, as in upstream. `OMP_REMOVE` never runs `SCAN`, and it does not run `ZRANGEBYLEX` in these states. Within the same store, writes to newly introduced children wait until directory deletion finishes, even when deletion fails, so a successful child publish is not silently removed behind the local index. A rename mixing a captured path with a new child waits and rechecks both paths before changing the local index.
+
+A read-only discovery reply records that the writer observed an active index. If Redis refuses index access on a later attempt, the writer fails with `indexAccessLost` and does not replay native deletion. A dispatch-time unknown or denied `EVAL` still permits native `DEL` followed by metadata `HDEL` on an unmarked prefix under the rules below. An error raised inside Lua, including `WRONGTYPE`, propagates without retrying or replaying the mutation natively.
+
+A user denied `EVAL`, or a server where `EVAL` has been renamed away, cannot run these scripts, so it cannot maintain an index, and the precondition below forbids enabling the index while it writes the prefix. Older builds moved and deleted in these cases with `RENAME` and `DEL`, and the store still does on a prefix with no marker: after the refused script, a store that has not found the prefix filling or done reads the marker with one `GETRANGE`. When the marker is absent, or Redis refuses that read as it refuses a user limited to the original keys or denied `GETRANGE`, the store sends `RENAME` or `DEL` and the same metadata updates, as it sends the original operation for a refused index key. That choice comes from a read before the command, which is safe only because of the precondition. When the marker is filling or done, or the store last found it so, the move or delete writes nothing and fails with the error above. Writes, appends and title updates still fail with Redis's `EVAL` refusal. An unknown-command, ACL or missing-source error from inside a script never selects the native fallback.
+
+An operator may enable the index for **one prefix** only after **every writer** of that prefix runs this counted-index format and its Redis user may read and write the index keys and run the storage scripts. Upgrade every index writer before a disable/enable rebuild, too. The precondition holds for every operation that can still write the prefix, not only for every writer process: an operation whose Redis user was refused the index keys when it began writes only the original keys, even if the keys are granted while it runs. Enable in this order:
+
+1. Grant the index keys (`<prefix>path-index`, `<prefix>paths` and `<prefix>sizes`) to every writer's Redis user. Give each reader the grants listed below.
+2. Restart every writer process of the prefix, or wait until each has finished every operation it began before the grant.
+3. Only then run the enabling step.
+
+The precondition holds throughout filling and while the counted index is enabled. A count-unaware writer cannot share a counted prefix, even if it maintains the path set and size hash. Count-aware and count-unaware index-maintaining builds may share disabled or uncounted prefixes; builds without index support may write only disabled prefixes.
+
+For example, a counted prefix holds seven paths. If its path set and size hash are lost and a count-unaware writer then creates seven different files, both collections again contain seven rows. The unchanged expected count of seven would accept that index, hiding all seven original files. A count-aware writer increments the count for each actual addition, so the expected count becomes fourteen and the discrepancy remains. This is why every index writer must be upgraded before rebuilding; it is not an additional enabling check.
+
+```typescript
+await RedisSessionStorage.enablePathIndex({ client: redis, prefix: "omp:sessions:" });
+```
+
+The enabling step marks the prefix filling with a stable fill token and an expected count of zero before scanning its existing file keys in batches. From that point, all current writers maintain `<prefix>paths` (a sorted set) and `<prefix>sizes` (a hash of byte sizes) in the same script as each file mutation. Each script adjusts the marker count by its actual sorted-set additions and removals, including overwrites, self-moves and fill batches. It never resets the count from either collection. Readers continue scanning until the enabling step marks the fill done. Errors propagate; rerun the enabling step to finish an interrupted fill. Merely opening another writer does not finish it. The fill matches `<prefix>file:` literally, so the index holds only this prefix's keys even when the prefix contains `*`, `?`, `[`, `]` or `\`.
+
+While a marker is present, a fallback scan uses that same literal prefix, including after collection loss. A listing with no marker matches the prefix literally too.
+
+After completion, a listing walks the path set in **pages of at most 500 paths**, in Redis's UTF-8 byte order. Each read script uses `ZRANGEBYLEX` after the last returned path, **exclusively**, and `HMGET` for only those paths' sizes, mtimes and titles. The fixed 500-path bound reuses the existing batch scale to limit each script's work, including metadata reads, so writers can run between pages. It is not a public option and does not change `scanCount`. A short page ends the walk; an exact multiple of 500 requires a final empty page, which sends no `HMGET`. A genuinely empty counted prefix returns empty without a scan or a report.
+
+**Every page** atomically reads the marker, checks that it is done and counted, and compares its expected count with **one `ZCARD`** of `<prefix>paths` and **one `HLEN`** of `<prefix>sizes` before returning any rows. A mismatch discards all accumulated indexed rows and metadata, selects the unchanged whole file scan, and reports the prefix and the disable-then-enable rebuild. It does not clear the filling/enabled state that makes a writer refuse writes after losing index access. Missing-size `STRLEN` reads start only after the entire page walk succeeds. Malformed or non-progressing adapter replies fail rather than publish a partial index.
+
+Each path present throughout the listing appears once; a path absent throughout does not appear. Concurrent writes may change which transient paths or metadata the pages observe: the whole listing is **not a single-instant snapshot**. The reader does not pin a mutation revision or fill token, retry the walk, or treat a final count as a revision. Each page checks the current count and marker, so a store opened before a disable does not continue trusting a cleared index.
+
+A marker without a count always selects the scan; neither a reader, a mutation nor a resumed fill guesses its count. Only disable followed by enable creates the counted format. Upgrade every index writer before that rebuild. Keep the prefix's original and index keys free of eviction and expiry: the count does not replace that operator requirement, detect loss of the marker itself or recover lost file content.
+
+The store runs the read-only index script with `EVAL_RO`, and with `EVAL` on Redis 6, which has no `EVAL_RO`, or for a user that Redis refuses `EVAL_RO`. A store that finds `EVAL_RO` missing keeps using `EVAL`. A refusal costs **one `EVAL_RO` attempt per listing**: that listing's remaining pages use `EVAL`, and the next listing, including a refresh of the same store, tries `EVAL_RO` again, so a later grant takes effect without reopening the store. A read-only user uses the completed index with one of these grants and no write command:
+
+- Redis 6: `~<prefix>*` (or the original keys plus the three index keys), `+@read`, `+@connection`, `+select` and `+eval`. Redis 6 files `SELECT` under `@keyspace`, and Bun's client sends it on connect.
+- Redis 7 and later: `%R~<prefix>*`, `+@read`, `+@connection` and `+eval_ro`. A user granted `~<prefix>*` and `+eval` instead also uses the index; `EVAL` does not run with the read-only `%R~` selector.
+
+A writer needs the same read grants to use the index when it lists. A user that Redis refuses the marker, both script commands or an index key lists with the scan, as on a disabled prefix. Enabling does not change the minimum supported Redis version. On Redis Cluster the prefix must share one hash slot (a hash tag such as `{omp}:sessions:`), as the existing multi-key scripts already require.
+
+Redis 6 has no script ACL dry-run API. Before an enabled mutation, the storage uses actual-key, non-mutating validation probes for the index and metadata commands, including the counted marker's `SET` before any file or index change is published. Expected HSET/ZADD/SET argument-validation errors can therefore appear in Redis commandstats even when the storage operation succeeds. Other probe errors are not accepted as success. Probes that remove a field or member first find an unused name, so they reserve no file path and require no compensating-write grants.
+
+Mutation and fill scripts switch to effects replication before any `HGETALL` fallback. This supports Redis 6 with `lua-replicate-commands=no`: a writer denied `HGET` keeps using its existing `HGETALL` grant. The index-listing script remains read-only.
+
+Before a count-unaware writer writes a counted prefix again, disable the index and await the result. Builds without index support must also disable an uncounted index before writing:
+
+```typescript
+await RedisSessionStorage.disablePathIndex({ client: redis, prefix: "omp:sessions:" });
+```
+
+Disabling cancels prior in-flight fills, prevents them from changing the index or marking it done, and makes each store's next listing use the legacy scan. Reenabling rebuilds the counted set and hash from the current file keys rather than trusting the old index. Fill ownership and concurrent-enable idempotence use the stable token, not the changing count. No file-path name is reserved by this feature.
+
+To take the index keys back from a writer's Redis user, reverse that order:
+
+1. Run the disabling step above and await it.
+2. Restart every writer process of the prefix while its Redis user still holds the index keys.
+3. Only then narrow each writer's Redis user to the original keys.
+
+Waiting for a writer's operations to finish is not enough here: a writer keeps what it last read of the prefix between operations, so a writer that read the prefix as filling or enabled and is narrowed without a restart writes nothing and fails with the error above.
+
 `SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
 
 ### Manual storage maintenance
