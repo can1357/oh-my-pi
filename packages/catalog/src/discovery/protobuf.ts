@@ -635,7 +635,32 @@ function requireBoolean(value: unknown): boolean {
 
 function requireBytes(value: unknown): Uint8Array {
 	if (value instanceof Uint8Array) return value;
+	// A JSON round-trip of a bytes field (any hook or SDK/RPC embedding that
+	// serializes the outgoing payload) turns `Uint8Array` into a plain object:
+	// `{}` when empty, `{ "0": n, ... }` when populated. Rebuild it instead of
+	// failing the whole protobuf encode with "Expected Uint8Array".
+	if (isJsonRoundTrippedBytes(value)) return jsonBytesToUint8Array(value);
 	throw new Error("Expected Uint8Array");
+}
+
+function isJsonRoundTrippedBytes(value: unknown): value is Record<string, number> {
+	if (!isRecord(value)) return false;
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		if (!/^\d+$/.test(key)) return false;
+		const byte = (value as Record<string, unknown>)[key];
+		if (typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255) return false;
+	}
+	return true;
+}
+
+function jsonBytesToUint8Array(value: Record<string, number>): Uint8Array {
+	const out = new Uint8Array(Object.keys(value).length);
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		out[Number(key)] = value[key];
+	}
+	return out;
 }
 
 function requireNumber(value: unknown): number {
