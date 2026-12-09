@@ -253,6 +253,36 @@ describe("EventController reconcileMainRun and resetMainRun", () => {
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
 	});
 
+	it("turns progress on for a snapshot reporting compaction the guest never saw start", () => {
+		const { ctx, controller } = subscribedController();
+		cfgTerminalShowProgress.set(ctx.settings, true);
+		const progress = vi.spyOn(ctx, "setTerminalProgress");
+
+		// Joined during the host's idle auto-compaction: no auto_compaction_start was mirrored.
+		controller.reconcileMainRun(false, { isCompacting: true });
+		expect(progress).toHaveBeenLastCalledWith(true);
+
+		controller.reconcileMainRun(false, { isCompacting: false });
+		expect(progress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("keeps a settled snapshot's row cleanup behind an older retry start still queued", async () => {
+		const { ctx, controller, emit, settled } = subscribedController();
+		const blocker = Promise.withResolvers<void>();
+		const blocked = controller.runSerialized(() => blocker.promise);
+
+		emit(AGENT_START);
+		emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 100, errorMessage: "rate limit" });
+		// The host's settled snapshot arrives while the mirrored start still waits its turn.
+		const reconciled = controller.reconcileHostViewActivity(true, { isRetrying: false, isCompacting: false });
+		blocker.resolve();
+		await blocked;
+		await reconciled;
+		await settled();
+
+		expect(ctx.working).not.toBe("retry");
+	});
+
 	it("reconcileMainRun(false, { isRetrying: false }) clears #mainRetryPending after a missed auto_retry_end", async () => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const { controller, emit, settled } = subscribedController();

@@ -25,6 +25,7 @@ import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
+import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
@@ -98,13 +99,7 @@ interface PendingSnapshot {
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
 	clearWorking: InteractiveModeContext["clearWorking"];
-	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun">;
-}
-
-/** Host-side flags that suppress clearing the matching guest working row. */
-export interface GuestIdleHostFlags {
-	readonly isCompacting?: boolean;
-	readonly isRetrying?: boolean;
+	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun" | "reconcileHostViewActivity">;
 }
 
 /**
@@ -122,14 +117,21 @@ export interface GuestIdleHostFlags {
 export function reconcileGuestIdleHostState(
 	ctx: GuestIdleReconcilerCtx,
 	isStreaming: boolean,
-	flags?: GuestIdleHostFlags,
+	activity: GuestHostActivity = {},
 ): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
 	ctx.clearWorking("turn");
-	if (flags?.isRetrying === false) ctx.clearWorking("retry");
-	if (flags?.isCompacting === false) ctx.clearWorking("compaction");
-	ctx.eventController.reconcileMainRun(false, { isCompacting: flags?.isCompacting, isRetrying: flags?.isRetrying });
+	ctx.eventController.reconcileMainRun(false, activity);
+	reconcileHostViewRows(ctx, false, activity);
+}
+
+/** Retry/compaction rows settle behind the mirrored events already queued; see `reconcileHostViewActivity`. */
+function reconcileHostViewRows(ctx: GuestIdleReconcilerCtx, running: boolean, activity: GuestHostActivity): void {
+	if (activity.isCompacting !== false && activity.isRetrying !== false) return;
+	ctx.eventController.reconcileHostViewActivity(running, activity).catch(err => {
+		logger.warn("collab guest activity reconcile failed", { error: String(err) });
+	});
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
@@ -146,20 +148,16 @@ export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerC
 export function reconcileGuestSnapshotHostState(
 	ctx: GuestSnapshotActivityReconcilerCtx,
 	isStreaming: boolean,
-	flags?: GuestIdleHostFlags,
+	activity: GuestHostActivity = {},
 ): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
-		if (flags?.isRetrying === false) ctx.clearWorking("retry");
-		if (flags?.isCompacting === false) ctx.clearWorking("compaction");
 		ctx.ensureWorkingRow();
-		ctx.eventController.reconcileMainRun(true, {
-			isCompacting: flags?.isCompacting,
-			isRetrying: flags?.isRetrying,
-		});
+		ctx.eventController.reconcileMainRun(true, activity);
+		reconcileHostViewRows(ctx, true, activity);
 		return;
 	}
-	reconcileGuestIdleHostState(ctx, false, flags);
+	reconcileGuestIdleHostState(ctx, false, activity);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
