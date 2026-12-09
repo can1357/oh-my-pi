@@ -1174,7 +1174,10 @@ decorations, a submit transform and the shape. They replace the removed
 `setWidget` shows a widget above or below the editor (`placement: "aboveEditor" |
 "belowEditor"`): string arrays show up to 10 content lines plus a truncation notice;
 a factory `(ui, theme) => …` returns pi-tui nodes or a rows object. Pass `undefined`
-to remove a widget; setting a key again replaces it in place.
+to remove a widget; setting a key again replaces it in place. Widgets and
+`onTerminalInput` listeners belong to the conversation: `/new`, `/resume` and
+`ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
+`session_switch` handler. Forks and branches keep them.
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).
