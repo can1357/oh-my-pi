@@ -1,0 +1,178 @@
+---
+group: Reference & help
+slug: tools
+title: Built-in tools
+lede: See what each built-in tool lets omp do, whether it is on, and how to turn it on or off.
+---
+
+A tool is one action omp can take: read a file, run a command, search the web, start a subagent. You do not call tools yourself. You describe the outcome, and omp picks the tools.
+
+This page covers the tools that ship with omp. MCP servers, extensions, and plugins add more; see [Ways to extend omp](/docs/extend).
+
+## See which tools are active
+
+Run this in a session:
+
+```text
+/tools
+```
+
+It lists the tools omp can use right now. The list depends on your settings, the launch flags, installed programs, and connected MCP servers.
+
+## Turn a tool on or off
+
+| You want to | Do this |
+|---|---|
+| Change a tool for good | Open `/settings`, go to **Tools**, and use the switches under **Available Tools**. Or set the key from the tables below: `omp config set github.enabled true`. |
+| Limit one session to a few tools | Start with `omp --tools read,grep,glob`. A tool that is off in settings stays off. |
+| Run with built-in tools only | Add `--no-tools`. Only the tools named in `--tools` load: no MCP servers, language servers, extensions, custom tools, or memory. |
+| Keep a tool but be asked first | Set `tools.approval.<tool>` to `prompt`, or `deny` to block it. See [Tool approvals](/docs/approvals). |
+
+Turning a tool on does not skip approvals. Whether omp asks before using a tool is a separate setting, `tools.approvalMode`.
+
+## Files and search
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `read` | Read files, directories, web pages, PDFs and office documents, archives, images, and SQLite databases. | On | Always available. `fetch.enabled` controls reading URLs (on). |
+| `glob` | Find files by name pattern. | On | `glob.enabled` |
+| `grep` | Search file contents with a regular expression. | On | `grep.enabled` |
+| `find` | Find code by describing what it does, in plain language. | Auto | `find.enabled`: `auto`, `on`, or `off`. `auto` turns it on when a suitable judge model is available. |
+| `ast_grep` | Search code by syntax shape instead of text. | Off | `astGrep.enabled` |
+
+See [Files & shell](/docs/files).
+
+## Editing
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `edit` | Change existing files in place. | On | `edit.mode: none` removes it. |
+| `write` | Create or overwrite files. | On | Always available. |
+| `ast_edit` | Rewrite code by syntax pattern across files. | On | `astEdit.enabled` |
+
+See [Editing code](/docs/editing).
+
+## Running code
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `bash` | Run shell commands: builds, tests, git, and one-off programs. | On | `bash.enabled` |
+| `eval` | Run Python or JavaScript in a kernel that keeps its state between calls. | On | `eval.py` and `eval.js` |
+| `lsp` | Ask language servers for definitions, references, diagnostics, and renames. | On | `lsp.enabled`, or `--no-lsp` for one run |
+| `debug` | Run a program under a debugger: breakpoints, stepping, and variables. | On | `debug.enabled` |
+
+See [Files & shell](/docs/files) and [Code intelligence & debugging](/docs/code-intelligence).
+
+### Capabilities inside `eval`
+
+Three capabilities are not separate tools. omp reaches them through `eval`, so they need `eval` to be on.
+
+| Capability | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| Browser | Open pages, click, fill forms, and take screenshots in a real browser. | On | `browser.enabled` |
+| Desktop control | See the screen and operate apps with the mouse and keyboard. | Off | `computer.enabled`, or `/computer` for one session |
+| Binary analysis | Inspect compiled programs through IDA, Ghidra, or Binary Ninja. | Auto | `disassembler.backend`: `auto`, `ghidra`, `ida`, `binja`, or `none` |
+
+See [Web & browser](/docs/web) and [Desktop control](/docs/computer).
+
+## Web
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `web_search` | Search the web and return results with sources. | On | `web_search.enabled` |
+
+Reading a known URL is part of `read`. See [Web & browser](/docs/web).
+
+## Delegation and background work
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `task` | Start subagents that work in parallel and report back. | On | `task.maxRecursionDepth` (default `1`): the main session can start subagents; subagents cannot start their own. |
+| `wait` | Wait for a job result or a message. If the wait window elapses, show any new complete output lines from running jobs. | On | — |
+| `todo` | Keep a visible task list for multi-step work. | On | `todo.enabled` |
+| `ask` | Ask you a question with choices when it cannot decide alone. Interactive sessions only. | On | `ask.enabled` |
+
+See [Subagents](/docs/subagents).
+
+## GitHub and GitLab
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `github` | View repositories and files, search issues, pull requests, and code, create, update, check out, and push pull requests, and watch Actions runs. Uses the `gh` command-line tool. | Off | `github.enabled` |
+| `gitlab` | Read and act on projects, issues, merge requests, and pipelines. Uses the `glab` command-line tool. | Off | `gitlab.enabled` |
+
+See [GitHub & GitLab](/docs/github).
+
+## Context
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `checkpoint` | Mark a point in the conversation before exploratory work. | Off | `checkpoint.enabled` |
+| `rewind` | Return the conversation to a checkpoint and keep only a short report of what happened after it. It does not undo file changes. | Off | `checkpoint.enabled` |
+| `context_notes` | Read or replace the session's persistent notes. Experimental. | Off | `compaction.experimentalContextManagement` |
+| `new_context` | Ask for a fresh context window after the current turn. Experimental. | Off | `compaction.experimentalContextManagement` |
+
+See [Context & compaction](/docs/context).
+
+## Memory and learning
+
+Memory is off until you pick a backend with `memory.backend`.
+
+| Tool | What it lets omp do | Available when |
+|---|---|---|
+| `recall` | Search long-term memory. | `memory.backend` is `hindsight` or `mnemopi` |
+| `retain` | Store a fact in long-term memory. | `memory.backend` is `hindsight` or `mnemopi` |
+| `reflect` | Answer a question from what memory holds. | `memory.backend` is `hindsight` or `mnemopi` |
+| `memory_edit` | Edit or forget stored memories. | `memory.backend` is `mnemopi` |
+| `learn` | Save a reusable lesson. | `autolearn.enabled` is on and `memory.backend` is `local`, `hindsight`, or `mnemopi` |
+| `manage_skill` | Create, update, or delete skills that omp maintains itself. | `autolearn.enabled` is on |
+
+See [Memory](/docs/memory) and [Skills](/docs/skills).
+
+## Security and media
+
+| Tool | What it lets omp do | Default | Setting |
+|---|---|---|---|
+| `security_scan` | Run security scans on the project. | Off | `security.enabled` |
+| `generate_image` | Create or edit images from a description. | Off | `generate_image.enabled` |
+| `tts` | Turn text into a speech audio file. | Off | `speechgen.enabled` |
+
+See [Security scans](/docs/security) and [Voice](/docs/voice).
+
+## Tools run as commands
+
+With `tools.commands` on (the default), omp keeps the most-used tools loaded and runs the rarely used ones as shell commands. This saves context on every request. It changes how a tool is called, not what is allowed: approvals apply the same way.
+
+Two things follow from this:
+
+- A rarely used tool, such as `github` or `debug`, shows up in the transcript as a shell command.
+- These tools need `bash` to be on. With `bash` off, omp loads them the regular way.
+
+Set `tools.commands` to `false` to load every enabled tool directly.
+
+## Add more tools
+
+| Source | How it works |
+|---|---|
+| MCP servers | A connected server adds its own tools. See [MCP servers](/docs/mcp). |
+| Extensions and plugins | Code you install can register tools. See [Plugins & marketplaces](/docs/plugins) and [Authoring extensions](/docs/extension-authoring). |
+| SDK, RPC, and editors | A host application can supply tools for its sessions. See [SDK](/docs/sdk). |
+
+## Fix a missing tool
+
+| Symptom | Fix |
+|---|---|
+| A tool is not in `/tools` | Check its setting in the tables above. Check that you did not start with `--tools` or `--no-tools`. |
+| `find` is missing | With `find.enabled` on `auto`, it appears only when a suitable judge model is available. Set `find.enabled` to `on` to always enable it with whatever model the `judge` role uses. See [Models & roles](/docs/roles). |
+| `github` or `gitlab` fails | Install and sign in to `gh` or `glab` first. |
+| `lsp` or `debug` does nothing for a language | The language server or debug adapter for that language is not installed. See [Code intelligence & debugging](/docs/code-intelligence). |
+| A subagent cannot start subagents | That is the default. Raise `task.maxRecursionDepth`. |
+| Memory tools are missing | Set `memory.backend`. See [Memory](/docs/memory). |
+| omp asks before every tool call | That is the approval mode, not the tool switch. See [Tool approvals](/docs/approvals). |
+
+## Related
+
+- [Tool approvals](/docs/approvals): choose what runs on its own and what asks first
+- [Settings](/docs/settings): where the keys on this page live
+- [Ways to extend omp](/docs/extend): add tools of your own
+- [How omp works](/docs/how-it-works): how tools fit into a turn

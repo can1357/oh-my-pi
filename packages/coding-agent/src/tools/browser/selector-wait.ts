@@ -4,6 +4,17 @@ import type { ElementHandle } from "puppeteer-core";
 import { isNavigatedContextError } from "./navigation";
 import { untilAbortedOrReleased } from "./op-timeouts";
 
+/**
+ * Hint appended to a selector op's fail-fast timeout, given the selector's current
+ * match count: a missing element (consent wall, wrong page) reads differently from
+ * a present-but-unactionable one. Shared by the Chromium and WebKit/Tern backends.
+ */
+export function formatSelectorMatchHint(count: number): string {
+	return count === 0
+		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
+		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
+}
+
 export interface SelectorWaitOptions {
 	timeout?: number;
 	state?: "attached" | "detached" | "visible" | "hidden";

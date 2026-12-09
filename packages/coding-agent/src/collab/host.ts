@@ -81,6 +81,11 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	manual_compaction_end: true,
+	manual_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -303,6 +308,9 @@ export class CollabHost {
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
+	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
+	#compactionEndSeen = false;
+	#retryEndSeen = false;
 	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
 	#unnotified = new Set<number>();
 	#resyncRetry: Timer | null = null;
@@ -734,6 +742,8 @@ export class CollabHost {
 		this.#registryUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
+		this.#compactionEndSeen = false;
+		this.#retryEndSeen = false;
 		this.#unnotified.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
@@ -1408,6 +1418,8 @@ export class CollabHost {
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
@@ -1425,6 +1437,17 @@ export class CollabHost {
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		// A new start supersedes an unsettled end: its own end settles the guest, and the
+		// snapshot stays unchanged meanwhile, so polling for the flag to fall would only spin.
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			this.#compactionEndSeen = false;
+		} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			this.#compactionEndSeen = true;
+		} else if (event.type === "auto_retry_start") {
+			this.#retryEndSeen = false;
+		} else if (event.type === "auto_retry_end") {
+			this.#retryEndSeen = true;
+		}
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {
 			this.#streamingInterval = setInterval(() => this.#scheduleStateBroadcast(), STREAMING_STATE_INTERVAL_MS);
@@ -1602,11 +1625,24 @@ export class CollabHost {
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
 			const state = this.#buildState();
+			// An observed end whose flag has fallen is sent even when it matches the last broadcast:
+			// a start and end inside one window never changed the snapshot, and a guest that saw the
+			// start but lost the end has only this settled frame to clear its row.
+			const compactionSettled = this.#compactionEndSeen && !state.isCompacting;
+			const retrySettled = this.#retryEndSeen && !state.isRetrying;
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			// A dropped `state` is retried and never becomes the dedupe baseline.
-			if (this.#broadcast({ t: "state", state }, true)) this.#lastStateJson = json;
-			else this.#scheduleStateBroadcast();
+			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
+				// A dropped `state` is retried and never becomes the dedupe baseline.
+				if (!this.#broadcast({ t: "state", state }, true)) {
+					this.#scheduleStateBroadcast();
+					return;
+				}
+				this.#lastStateJson = json;
+				if (compactionSettled) this.#compactionEndSeen = false;
+				if (retrySettled) this.#retryEndSeen = false;
+			}
+			// The end event can precede its flag falling: poll until the settled snapshot goes out.
+			if (this.#compactionEndSeen || this.#retryEndSeen) this.#scheduleStateBroadcast();
 		}, STATE_DEBOUNCE_MS);
 	}
 

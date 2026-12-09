@@ -396,6 +396,7 @@ function jobAt(job: Job, now: number): AsyncJob {
 	const ended = job.end && at(job.end.at) <= now ? job.end : undefined;
 	return {
 		id: job.id,
+		generation: 1,
 		type: "bash",
 		status: ended ? "failed" : "running",
 		startTime: at(job.start),
@@ -414,6 +415,7 @@ function agentJobAt(agent: Agent, now: number): AsyncJob {
 	const ended = agent.end && at(agent.end.at) <= now ? agent.end : undefined;
 	return {
 		id: agent.id,
+		generation: 1,
 		type: "task",
 		status: ended ? ended.status : "running",
 		startTime: at(agent.start),

@@ -112,7 +112,7 @@ import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
-import type { CompactMode } from "../../session/compact-modes";
+import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
@@ -1238,6 +1238,8 @@ export interface ToolRenderResultOptions {
 	expanded: boolean;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
+	/** Whether the tool call was cancelled */
+	cancelled?: boolean;
 	/** Current spinner frame index for animated elements (optional) */
 	spinnerFrame?: number;
 }
@@ -2610,11 +2612,13 @@ export interface ExtensionAPI {
  * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
  * over a built-in provider without redefining its models: they replace its
  * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. Removed again when the extension unloads.
+ * fetch, and set KDL rule directives for its models. `credentials` lends its
+ * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
+ * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

@@ -165,7 +165,7 @@ class FakeModelServer {
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
-			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
+			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -241,7 +241,6 @@ beforeEach(async () => {
 		"todo.enabled": false,
 		"todo.reminders": false,
 		"advisor.enabled": false,
-		"async.enabled": true,
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });

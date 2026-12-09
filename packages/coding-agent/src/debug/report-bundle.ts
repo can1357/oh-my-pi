@@ -23,6 +23,7 @@ import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
+import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
 
@@ -64,8 +65,8 @@ export interface ReportBundleOptions {
 	memoryStats?: MemoryStats;
 	/** Work profile (for work scheduling reports) */
 	workProfile?: WorkProfile;
-	/** Raw provider SSE diagnostics captured by the session buffer */
-	rawSseText?: string;
+	/** Every agent of the process with its latest request and raw SSE capture (`snapshotAgents` in `./agents`) */
+	agents?: readonly AgentDebugSnapshot[];
 }
 
 export interface ReportBundleResult {
@@ -92,7 +93,9 @@ export interface DebugLogSource {
  * - env.json: Sanitized environment variables
  * - config.json: Resolved settings
  * - profile.cpuprofile: CPU profile (performance report only)
- * - raw-sse.txt: Recent raw provider SSE diagnostics (when captured)
+ * - agents.md: Every agent (main, subagents, advisors): status, model, activity, and its latest
+ *   provider request's phase, timing, retries and headers
+ * - raw-sse/<agent>.txt: Each agent's recent raw provider SSE diagnostics (when captured)
  * - profile.md: Markdown CPU profile (performance report only)
  * - memory.json: Numeric process and heap statistics (memory report only)
  * - work.folded: Work profile folded stacks (work report only)
@@ -124,10 +127,16 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		files.push("config.json");
 	}
 
-	// Recent raw provider SSE diagnostics
-	if (options.rawSseText && options.rawSseText.trim().length > 0) {
-		data["raw-sse.txt"] = options.rawSseText;
-		files.push("raw-sse.txt");
+	// Every agent's state, latest request and raw provider SSE capture
+	if (options.agents && options.agents.length > 0) {
+		data["agents.md"] = formatAgentSnapshots(options.agents);
+		files.push("agents.md");
+		for (const agent of options.agents) {
+			if (agent.rawSse === undefined) continue;
+			const name = `raw-sse/${rawSseFileName(agent.id)}`;
+			data[name] = agent.rawSse;
+			files.push(name);
+		}
 	}
 
 	// Session file

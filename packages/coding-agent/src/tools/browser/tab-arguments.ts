@@ -1,5 +1,42 @@
+import { types } from "node:util";
 import { ToolError } from "../tool-errors";
 import type { ReadableExtractOptions, ReadableFormat } from "./readable";
+import type { Observation } from "./tab-protocol";
+
+export interface ObserveOptions {
+	includeAll?: boolean;
+	viewportOnly?: boolean;
+	selector?: string;
+	compact?: boolean;
+	filter?: string | RegExp;
+}
+
+/** Filter the finished observation, after paths and the id registry have been assigned. */
+export function filterObservation(observation: Observation, filter?: string | RegExp): Observation {
+	if (filter === undefined) return observation;
+	const total = observation.elements.length;
+	if (typeof filter === "string") {
+		const match = filter.toLowerCase();
+		observation.elements = observation.elements.filter(
+			({ role, name, path, value }) =>
+				role.toLowerCase().includes(match) ||
+				(name?.toLowerCase().includes(match) ?? false) ||
+				(path?.toLowerCase().includes(match) ?? false) ||
+				(value !== undefined && String(value).toLowerCase().includes(match)),
+		);
+		observation.filter = { label: JSON.stringify(filter), total };
+	} else {
+		if (!types.isRegExp(filter)) throw new ToolError("tab.observe() filter must be a string or RegExp");
+		// Treat each entry independently without modifying the caller's regexp, even for g/y.
+		const match = new RegExp(filter);
+		observation.elements = observation.elements.filter(({ role, name, path }) => {
+			match.lastIndex = 0;
+			return match.test(`${role} ${name} ${path ?? ""}`);
+		});
+		observation.filter = { label: String(match), total };
+	}
+	return observation;
+}
 
 /** `tab.press(key, {selector})`; a `press(selector, key)` call (a string second argument) means the same. */
 export function pressArgs<S>(

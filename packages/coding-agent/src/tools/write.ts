@@ -397,6 +397,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const router = InternalUrlRouter.instance();
 		return router.writeTier(unwrapHashlineHeaderPath(rawPath), stringArg(args, "content"), this.session);
 	};
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` write needs none) (#22180). */
+	readonly effect = "write";
 	readonly formatApprovalDetails = (args: unknown): string[] => [
 		`Path: ${truncateForPrompt(stringArg(args, "path") ?? "(missing)")}`,
 		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,

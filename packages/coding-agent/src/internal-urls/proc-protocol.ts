@@ -3,6 +3,11 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { UnitSnapshot } from "../daemon/daemon-types";
 import { formatBytes, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
+import { jobOutputSources, type JobOutputSource, jobStreamUri } from "../async/job-output";
+import { resolveTailSelector } from "../tools/read-selector";
+import { formatSingleLine } from "../tools/details/read";
+import type { LineRange } from "../tools/line-ranges";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHeadBytes } from "../tools/streaming-output";
 import {
 	agentStaleNote,
 	cancelAgentRegistration,
@@ -130,13 +135,84 @@ function textResource(
  * which never reach it. A stream read is decoded, carriage-return progress
  * becomes lines, and control sequences are stripped, as for the job's output.
  */
+async function streamPage(
+	url: InternalUrl,
+	source: JobOutputSource,
+	context?: ResolveContext,
+): Promise<InternalResource> {
+	const options = context?.linePage;
+	const selector = resolveTailSelector(options?.selector ?? { kind: "none" }, source.lines);
+	const ranges: readonly LineRange[] =
+		selector.kind === "lines" ? selector.ranges : [{ startLine: source.firstKeptLine, endLine: undefined }];
+	let linesLeft = options?.maxLines ?? DEFAULT_MAX_LINES;
+	let bytesLeft = DEFAULT_MAX_BYTES;
+	let firstKept = source.firstKeptLine;
+	const rows: string[] = [];
+	const notes: string[] = [];
+	let nextLine: number | undefined;
+	if (source.binary) notes.push(`Binary output omitted: ${source.uri}`);
+	else {
+		for (const { startLine, endLine } of ranges) {
+			let from = Math.max(startLine, firstKept);
+			const end = Math.min(endLine ?? source.lines, source.lines);
+			while (from <= end && linesLeft > 0 && bytesLeft > 0) {
+				context?.signal?.throwIfAborted();
+				// Don't materialize a large file (or thousands of huge lines) for one display page.
+				const page = await source.readLines(from, Math.min(end - from + 1, linesLeft, 16));
+				if (!page) throw new Error(`Stream no longer available: ${source.uri}`);
+				firstKept = Math.max(firstKept, page.firstKeptLine);
+				if (page.binary) {
+					rows.length = 0;
+					notes.push(`Binary output omitted: ${source.uri}`);
+					break;
+				}
+				if (!page.lines.length) break;
+				from = page.from;
+				for (const line of page.lines) {
+					if (from > end) break;
+					const row = formatSingleLine(from, line, false, options?.numbered === true);
+					const bytes = Buffer.byteLength(row) + Number(rows.length > 0);
+					if (bytes > bytesLeft) {
+						if (!rows.length) {
+							rows.push(truncateHeadBytes(row, bytesLeft).text);
+							notes.push(`Line ${from} clipped to the read byte limit.`);
+							from++;
+						}
+						bytesLeft = 0;
+						break;
+					}
+					rows.push(row);
+					if (page.clipped.includes(from)) notes.push(`Line ${from} clipped in capture.`);
+					linesLeft--;
+					bytesLeft -= bytes;
+					from++;
+				}
+			}
+			if (from <= end && (!linesLeft || !bytesLeft)) {
+				nextLine = from;
+				break;
+			}
+		}
+	}
+	if (firstKept > 1) notes.unshift(`lines 1–${firstKept - 1} are no longer kept`);
+	if (nextLine !== undefined) notes.push(`Continue at ${source.uri}:${nextLine}- (${source.lines} complete lines).`);
+	if (!rows.length && !notes.length)
+		notes.push(`No complete lines in the requested range (${source.lines} complete lines).`);
+	// A lone empty complete line is data, not an empty stream.
+	const content = rows.at(-1) === "" ? `${rows.join("\n")}\n` : rows.join("\n");
+	if (options) return { ...textResource(url, content), notes, linePage: { totalLines: source.lines } };
+	// Non-read consumers don't render sideband notes; keep them after, never before, retained content.
+	return textResource(url, notes.length ? [content, ...notes].filter(Boolean).join("\n") : content);
+}
+
 async function streamsResource(
 	url: InternalUrl,
 	session: ToolSession,
 	id: string,
 	stream: number | undefined,
-	signal: AbortSignal | undefined,
+	context?: ResolveContext,
 ): Promise<InternalResource> {
+	const signal = context?.signal;
 	const job = ownerJobs(session).find(item => item.id === id);
 	if (!job) {
 		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
@@ -149,6 +225,33 @@ async function streamsResource(
 		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		throw new Error(evicted ? `No streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`);
 	}
+	if (job.outputs) {
+		const sources = await jobOutputSources(job);
+		let result: InternalResource;
+		if (stream === undefined) {
+			const rows = sources.map(source => {
+				const continuation =
+					source.replacedBy === undefined ? "" : `; continued at ${jobStreamUri(id, source.replacedBy)}`;
+				return `${source.uri} ${source.kind} ${source.open ? "open" : "closed"} ${source.lines} lines, ${formatBytes(source.bytes)} — ${source.label}${continuation}`;
+			});
+			result = textResource(url, rows.join("\n") || `${id} has no output streams.`, undefined, true);
+		} else {
+			const source = sources.find(item => item.id === stream);
+			if (!source)
+				throw new Error(`Stream not found: proc://${id}/streams/${stream}. List them with proc://${id}/streams.`);
+			result = await streamPage(url, source, context);
+		}
+		// In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row.
+		const current = session.asyncJobManager?.getJob(id);
+		if (
+			!current ||
+			current.generation !== job.generation ||
+			current.ownerId !== (session.getAgentId?.() ?? undefined)
+		) {
+			throw new Error(`Stream no longer owned or retained: proc://${id}/streams`);
+		}
+		return result;
+	}
 	const streams = job.process?.streams;
 	if (!streams)
 		throw new Error(
@@ -158,8 +261,8 @@ async function streamsResource(
 		const rows = streams.list().map(info => {
 			// Stage source spans lines (`for …; do …; done`); a row shows each on one line. A file's path stays whole.
 			const producer = truncate(collapseCommand(info.producer), 80);
-			const consumer = info.file ? info.consumer : truncate(collapseCommand(info.consumer), 80);
-			const state = info.file ? "file" : info.open ? "open" : "closed";
+			const consumer = info.kind === "file" ? info.consumer : truncate(collapseCommand(info.consumer), 80);
+			const state = info.kind === "file" ? "file" : info.open ? "open" : "closed";
 			return `proc://${id}/streams/${info.id} ${state} ${formatBytes(info.total)} — ${producer} → ${consumer}`;
 		});
 		return textResource(
@@ -223,7 +326,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (!session) throw new Error("proc:// requires a tool session");
 		const procTarget = target(url);
 		const { id } = procTarget;
-		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context?.signal);
+		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
 		const jobs = ownerJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.

@@ -2852,6 +2852,39 @@
 				"sessionId"
 			]
 		},
+		"PublishedShellJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"token": {
+					"type": "integer"
+				},
+				"label": {
+					"type": "string"
+				},
+				"observeOnly": {
+					"type": "boolean"
+				},
+				"streams": {
+					"type": "boolean"
+				},
+				"pid": {
+					"type": "integer"
+				},
+				"deadlineAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"id",
+				"token",
+				"label",
+				"observeOnly",
+				"streams"
+			]
+		},
 		"BashResult": {
 			"type": "object",
 			"properties": {
@@ -2875,6 +2908,13 @@
 				},
 				"outputBytes": {
 					"type": "integer"
+				},
+				"backgroundJobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PublishedShellJob"
+					},
+					"description": "Jobs the command left running, independent of its own exit code."
 				},
 				"exitCode": {
 					"type": "integer"
@@ -3941,6 +3981,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"
