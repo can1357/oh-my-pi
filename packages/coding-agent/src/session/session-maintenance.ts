@@ -81,14 +81,14 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
-import { SpotlightClient } from "../spotlight/client";
-import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
+import { createSpotlightClient } from "../spotlight/access";
+import type { SpotlightClient } from "../spotlight/client";
+import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
-import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
@@ -119,7 +119,6 @@ import {
 	formatShakeSummary,
 	type HandoffGenerationOptions,
 	isCompactionMethodUsable,
-	isSpotlightUnavailableCause,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
@@ -830,6 +829,8 @@ export class SessionMaintenance {
 	#incompleteRecoveryAttempts = 0;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
+	/** The {@link probeSpotlightAccess} request in flight. */
+	#spotlightProbe: Promise<void> | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1317,26 +1318,14 @@ export class SessionMaintenance {
 						);
 			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
 			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
-			const settings = this.#host.settings;
-			const url = cfgSpotlightUrl.get(settings);
 			let ownedClient: SpotlightClient | undefined;
-			const client =
-				opts.spotlightClient ??
-				(ownedClient = new SpotlightClient({
-					url,
-					model: cfgSpotlightModel.get(settings),
-					timeoutMs: 30_000,
-					credential: new StencilCredential(this.#host.modelRegistry.authStorage),
-					allowRequest: () =>
-						(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-						(url === DEFAULT_SPOTLIGHT_URL && this.#model?.provider === "stencil"),
-				}));
+			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
 			try {
 				ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
 					client,
 					query: opts.query,
 					boundaryIndex,
-					thinking: cfgSpotlightThinking.get(settings),
+					thinking: cfgSpotlightThinking.get(this.#host.settings),
 					signal: opts.signal,
 				});
 			} finally {
@@ -1465,6 +1454,31 @@ export class SessionMaintenance {
 					}
 				: {}),
 		};
+	}
+
+	/**
+	 * A Spotlight client on the session's Stencil credential and model provider; the caller closes it. Ranks contextual
+	 * compaction and backs {@link probeSpotlightAccess}.
+	 */
+	#spotlightClient(): SpotlightClient {
+		return createSpotlightClient(this.#host.settings, {
+			sessionProvider: () => this.#model?.provider,
+			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
+			timeoutMs: 30_000,
+		});
+	}
+
+	/**
+	 * Settles, in the background and at most once at a time, whether Spotlight serves the session's Stencil account
+	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` while that is unknown.
+	 */
+	probeSpotlightAccess(): void {
+		if (this.#spotlightProbe) return;
+		const client = this.#spotlightClient();
+		this.#spotlightProbe = client.probeAccess().finally(() => {
+			client.close();
+			this.#spotlightProbe = undefined;
+		});
 	}
 
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
@@ -8051,11 +8065,8 @@ export class SessionMaintenance {
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
-			const spotlightUnavailable =
-				action === "spotlight" &&
-				result.usedSpotlight === false &&
-				isSpotlightUnavailableCause(result.spotlightFallbackCause);
 			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
+			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
 			const shouldFallBack =
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||

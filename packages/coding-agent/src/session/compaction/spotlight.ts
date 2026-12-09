@@ -27,22 +27,10 @@ import {
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
-import { cfgNoSpotlight, cfgOffline } from "../../config/auxiliary-model-policy";
-import type { Settings } from "../../config/settings";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
-import {
-	isSpotlightAccessDenied,
-	SpotlightError,
-	type SpotlightReply,
-	type SpotlightRequest,
-} from "../../spotlight/client";
-import { cfgSpotlightUrl } from "../../spotlight/settings";
+import { SpotlightError, type SpotlightReply, type SpotlightRequest } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
-import { peekStencilAuth } from "../../stencil/credential";
-import type { AuthStorage } from "../auth-storage";
-import type { CompactionDriver } from "./types";
 
 /** Default target token budget for Spotlight contextual compaction. */
 export const DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS = 64_000;
@@ -75,54 +63,6 @@ const STATE_PROBE = compactStateProbe.trimEnd();
 
 const HIGH_SIGNAL_LINE =
 	/(?:^|\s)(?:error|fail(?:ed|ure)?|panic|exception|traceback|warn(?:ing)?)\b|^(?:@@\s|---\s|\+\+\+\s|#{1,3}\s|(?:export\s+)?(?:function|class|interface|type)\s|(?:pub\s+)?(?:fn|struct|impl|enum)\s|def\s)/i;
-
-/** Unified {@link CompactionDriver} descriptor for Spotlight contextual compaction (`spotlight`). */
-export const spotlightCompactionDriver: CompactionDriver = {
-	method: "spotlight",
-	requiresWarmPrefix: false,
-	canRun: ({ spotlightAvailable }) => spotlightAvailable !== false,
-};
-
-/**
- * Whether `cause` from a failed Spotlight ranking means the user lacks Stencil
- * auth, Spotlight privileges, or policy permission (as opposed to a transient
- * network/timeout failure).
- */
-export function isSpotlightUnavailableCause(cause: string | undefined): boolean {
-	return (
-		cause === "no_credential" ||
-		cause === "waitlisted" ||
-		cause === "forbidden" ||
-		cause === "policy" ||
-		cause === "http_401" ||
-		cause === "http_403"
-	);
-}
-
-/**
- * Whether Spotlight compaction can run for this session without hitting the network:
- * permitted by `models.noSpotlight` / `models.offline` policy, backed by a Stencil
- * credential (`STENCIL_API_KEY`, `authStorage`, or Tern), and not currently under
- * a 403 `waitlisted`/`forbidden` denial for that account.
- */
-export function isSpotlightCompactionAvailable(
-	settings: Settings,
-	authStorage?: AuthStorage,
-	sessionProvider?: string,
-	env: Record<string, string | undefined> = process.env,
-): boolean {
-	const url = cfgSpotlightUrl.get(settings);
-	const allowed =
-		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(url === DEFAULT_SPOTLIGHT_URL && sessionProvider === "stencil");
-	if (!allowed) return false;
-	const auth = peekStencilAuth(authStorage, env);
-	if (auth.status === "missing") return false;
-	if (auth.status === "present" && auth.token && isSpotlightAccessDenied(url, auth.token)) {
-		return false;
-	}
-	return true;
-}
 
 /** Minimal Spotlight ranking interface (satisfied by {@link SpotlightClient} and test doubles). */
 export interface SpotlightRanker {

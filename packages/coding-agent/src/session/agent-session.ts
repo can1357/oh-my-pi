@@ -592,13 +592,13 @@ import {
 } from "./session-entries";
 import {
 	type CompactionMethod,
-	isSpotlightCompactionAvailable,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
 	type ShakeResult,
 	type SpotlightRanker,
 } from "./compaction";
+import { spotlightSessionAccess } from "../spotlight/access";
 import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
 import {
 	COMPACTION_CHECK_NONE,
@@ -9243,11 +9243,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether Spotlight compaction is available for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
-		return isSpotlightCompactionAvailable(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		return (
+			spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider) !== "unavailable"
+		);
+	}
+
+	/**
+	 * Whether `/compact` offers its `spotlight` mode: only once Spotlight is known to serve this session's Stencil
+	 * account. An account not known yet gets one background probe whose answer settles it for the next ask.
+	 */
+	offersSpotlightCompaction(): boolean {
+		const access = spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		if (access === "unknown") this.#maintenance.probeSpotlightAccess();
+		return access === "granted";
 	}
 
 	/** Trigger idle compaction through the automatic maintenance flow. */
