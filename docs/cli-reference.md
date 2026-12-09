@@ -276,7 +276,8 @@ with `-p`, piped stdin, and `--mode text` or `--mode json`; interactive, `rpc`,
 `rpc-ui`, and `acp` launches are refused with a usage error. `--no-tools` still
 applies: the run keeps the tools named in `--tools` (none without it) plus
 `yield`; `--extension` stays rejected with it. While the `yield` tool is
-required the `todo` tool is not offered. A relative schema path is read from the
+required the `todo` tool is not offered, unless prewalk is armed (`--prewalk`,
+`prewalk.enabled`): prewalk claims `todo` for its plan. A relative schema path is read from the
 directory you launched omp in, even with `--cwd`.
 
 ```sh
@@ -301,8 +302,9 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
 - A model that stops without calling `yield` gets up to three reminders; the
   last one forces the tool where the provider supports it, and a section
   submitted then ends the run. A reminder starts only once the run has ended:
-  with `async.printWake` on (the default) omp waits for background jobs first;
-  with it off, a run still waiting on jobs gets no reminder. A provider error, the
+  with `async.printWake` on (the default) omp waits for jobs that hold the run
+  (ordinary backgrounded calls and subagents; `cmd &`/`nohup` jobs never do) first; with it off, a run still waiting on jobs gets no
+  reminder. A provider error, the
   `--max-cost` cap, `--max-time`, or a signal ends the run without further
   reminders.
 - The schema and the `--output-schema-mode` are also the defaults of the
