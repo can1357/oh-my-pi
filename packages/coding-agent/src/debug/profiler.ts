@@ -37,10 +37,14 @@ interface CpuProfileData {
 	endTime?: number;
 }
 
-/** Inspector sampling interval in microseconds. */
-const SAMPLING_INTERVAL_US = 100;
-/** Longest gap between two samples still counted as running JS. */
-const MAX_RUNNING_GAP_US = 10 * SAMPLING_INTERVAL_US;
+/** Inspector sampling interval of debug profiles, in microseconds. */
+const DEBUG_SAMPLING_INTERVAL_US = 100;
+
+/** A running inspector profile of the calling thread. */
+export interface InspectorProfileSession {
+	/** Stop profiling; idle stretches come back charged to an `(idle)` node. */
+	stop(): Promise<Profiler.Profile>;
+}
 
 /**
  * Charge the idle stretches of `profile` to an `(idle)` node, in place.
@@ -49,9 +53,9 @@ const MAX_RUNNING_GAP_US = 10 * SAMPLING_INTERVAL_US;
  * the gap before the sample that ends an idle stretch reads as that sample's
  * time (or, in viewers that charge a delta to the sample opening it, the one
  * before). Two `(idle)` samples now bound every gap longer than
- * {@link MAX_RUNNING_GAP_US}, so either convention charges the gap to idle.
+ * `maxRunningGapUs`, so either convention charges the gap to idle.
  */
-function markIdleGaps(profile: Profiler.Profile): void {
+function markIdleGaps(profile: Profiler.Profile, intervalUs: number, maxRunningGapUs: number): void {
 	const { samples, timeDeltas } = profile;
 	const root = profile.nodes[0];
 	if (!samples || !timeDeltas || !root) return;
@@ -61,9 +65,9 @@ function markIdleGaps(profile: Profiler.Profile): void {
 	let idleHits = 0;
 	for (let i = 0; i < samples.length; i++) {
 		const delta = timeDeltas[i] ?? 0;
-		if (delta > MAX_RUNNING_GAP_US) {
+		if (delta > maxRunningGapUs) {
 			outSamples.push(idleId, idleId, samples[i]!);
-			outDeltas.push(SAMPLING_INTERVAL_US, delta - 2 * SAMPLING_INTERVAL_US, SAMPLING_INTERVAL_US);
+			outDeltas.push(intervalUs, delta - 2 * intervalUs, intervalUs);
 			idleHits += 2;
 		} else {
 			outSamples.push(samples[i]!);
@@ -171,6 +175,27 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 		v8.setFlagsFromString("--allow-natives-syntax");
 	} catch {}
 
+	// Default CDP interval is 1ms, which mis-attributes await-resumption samples
+	// to the line after `await` (one sparse sample inherits the entire wait). 100µs
+	// scatters samples enough to keep CPU vs. async-wait attribution honest.
+	const session = await startInspectorProfile(DEBUG_SAMPLING_INTERVAL_US, 10 * DEBUG_SAMPLING_INTERVAL_US);
+	return {
+		async stop(): Promise<CpuProfile> {
+			const data = JSON.stringify(await session.stop(), null, 2);
+			return { data, markdown: formatProfileAsMarkdown(data) };
+		},
+	};
+}
+
+/**
+ * Profile this thread's VM through the inspector, sampling every `intervalUs`.
+ * Gaps between samples longer than `maxRunningGapUs` count as idle (see {@link markIdleGaps}).
+ */
+export async function startInspectorProfile(
+	intervalUs: number,
+	maxRunningGapUs: number,
+): Promise<InspectorProfileSession> {
+	// Lazy: keeps node:inspector out of every graph that imports this module but never profiles.
 	const { Session } = await import("node:inspector/promises");
 	const session = new Session();
 	session.connect();
@@ -180,10 +205,7 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 	const release = holdLoopSampling();
 	try {
 		await session.post("Profiler.enable");
-		// Default CDP interval is 1ms, which mis-attributes await-resumption samples
-		// to the line after `await` (one sparse sample inherits the entire wait). 100µs
-		// scatters samples enough to keep CPU vs. async-wait attribution honest.
-		await session.post("Profiler.setSamplingInterval", { interval: SAMPLING_INTERVAL_US });
+		await session.post("Profiler.setSamplingInterval", { interval: intervalUs });
 		await session.post("Profiler.start");
 	} catch (err) {
 		session.disconnect();
@@ -192,17 +214,16 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 	}
 
 	return {
-		async stop(): Promise<CpuProfile> {
-			const result = await session.post("Profiler.stop");
-			await session.post("Profiler.disable");
-			session.disconnect();
-			release();
-
-			markIdleGaps(result.profile);
-			const data = JSON.stringify(result.profile, null, 2);
-			const markdown = formatProfileAsMarkdown(data);
-
-			return { data, markdown };
+		async stop(): Promise<Profiler.Profile> {
+			try {
+				const { profile } = await session.post("Profiler.stop");
+				await session.post("Profiler.disable");
+				markIdleGaps(profile, intervalUs, maxRunningGapUs);
+				return profile;
+			} finally {
+				session.disconnect();
+				release();
+			}
 		},
 	};
 }

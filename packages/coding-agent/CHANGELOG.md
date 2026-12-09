@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `/perf [days]`: a report of the CPU sampling `dev.perfSampling` records, with the top CPU eaters per thread and the worst event-loop stalls; Tern shows busy meters, an inclusive-vs-self scatter of the hottest functions and a stall-duration histogram
+- Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
 - `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
 - `tab.goto` resolves a relative address against the page currently shown
 - Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
