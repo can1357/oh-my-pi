@@ -177,6 +177,12 @@ describe("Hindsight conversation tags", () => {
 		expect(items[0].tags).toEqual(["project:pi", "source:chat", "harness:omp"]);
 	});
 
+	it("preserves the original tags when no conversation tags are configured", async () => {
+		const { items, retain } = retainHarness(SESSION_START, Settings.isolated(), ["project:pi"]);
+		await retain();
+		expect(items[0].tags).toEqual(["project:pi"]);
+	});
+
 	it("uses configured tags without a project tag and skips invalid entries", async () => {
 		const settings = Settings.isolated({ "hindsight.conversationTags": ["harness:omp", 42, " "] });
 		const { items, retain } = retainHarness(SESSION_START, settings);
