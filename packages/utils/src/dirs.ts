@@ -739,6 +739,22 @@ export function getActiveProfile(): string | undefined {
 	return activeProfile;
 }
 
+/**
+ * The named profile whose config root holds `filePath` (`~/.omp/profiles/<name>/…`); undefined for the
+ * default profile's files, paths outside the config root, and directory names that are no valid profile.
+ */
+export function profileOwningPath(filePath: string): string | undefined {
+	const relative = path.relative(path.join(getBaseConfigRoot(), "profiles"), path.resolve(filePath));
+	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+	const segments = relative.split(path.sep);
+	if (segments.length < 2) return undefined;
+	try {
+		return normalizeProfileName(segments[0]);
+	} catch {
+		return undefined;
+	}
+}
+
 /** Resolve the config root that backs a profile without activating it. */
 export function getProfileRootDir(profile: string | undefined): string {
 	return getProfileConfigRoot(normalizeProfileName(profile));
@@ -1148,6 +1164,14 @@ export function getHistoryDbPath(agentDir?: string): string {
 /** Get the path to transcripts.db (full-text index of session transcripts). */
 export function getTranscriptIndexDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "transcripts.db", "data");
+}
+
+/**
+ * Get the CPU sampling directory (~/.omp/agent/perf; XDG default: $XDG_STATE_HOME/omp/perf): the
+ * per-process sampling WALs `dev.perfSampling` writes and the `perf.db` the daemon drains them into.
+ */
+export function getPerfDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "perf", "state");
 }
 
 /** Get the path to models.db (model cache database). */

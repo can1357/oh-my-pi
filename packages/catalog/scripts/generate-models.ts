@@ -804,7 +804,9 @@ function canonicalizeModelCompat(model: ModelSpec<Api>): void {
  * previous snapshot (or a copied reference row) are dropped so `buildModel`
  * reapplies only the current KDL policy. A tokenizer the row's own id resolves
  * is policy output too; a copied one survives only for ids policy cannot
- * classify (e.g. GitLab Duo aliases of Claude models).
+ * classify (e.g. GitLab Duo aliases of Claude models). Per-account discovery
+ * tags (`accountAccess`) are keyed by the generating machine's account ids and
+ * describe only its accounts, so they never reach the bundle.
  */
 export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	const spec = { ...model };
@@ -812,6 +814,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.accountAccess;
 	return buildModel(spec);
 }
 

@@ -251,10 +251,11 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					"paste annotations action",
 				),
 			);
+			// A file note references the file by path:line instead of embedding it (#22158).
 			await visible(
-				'.sf-card[data-role="omp.composer.chip"]',
-				node => node.text?.includes("Feedback on") === true,
-				"annotation feedback pasted into the composer",
+				".sf-editor",
+				node => node.text?.includes(`sample-source.ts:2 — ${annotationNote}`) === true,
+				"path:line annotation feedback pasted into the composer",
 			);
 		});
 	},

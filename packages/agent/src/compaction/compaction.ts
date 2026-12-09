@@ -164,7 +164,7 @@ export interface CompactionResult<T = unknown> {
 
 export interface CompactionSettings {
 	enabled: boolean;
-	strategy?: "context-full" | "handoff" | "shake" | "snapcompact" | "off";
+	strategy?: "context-full" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact" | "off";
 	thresholdPercent?: number;
 	thresholdTokens?: number;
 	/**

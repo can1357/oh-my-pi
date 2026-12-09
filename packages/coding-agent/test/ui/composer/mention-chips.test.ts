@@ -14,7 +14,7 @@ describe("structured mention tokens", () => {
 	it("atomizes every mention scheme, keeping trailing punctuation outside the chip", () => {
 		const host: MentionChipHost = {
 			localAgentLabel: id => (id === "Scout" ? "Scout" : undefined),
-			peerLabel: (pid, id) => (pid === 4812 ? (id ? `auth-refactor/${id}` : "auth-refactor") : undefined),
+			peerTitle: pid => (pid === 4812 ? "auth-refactor" : undefined),
 			sessionTitle: id => (id === "sess-1234abcd" ? "Refactor mention selector" : undefined),
 		};
 		const expected = [
@@ -41,7 +41,7 @@ describe("structured mention tokens", () => {
 	});
 
 	it("retains distinct peer addresses even when their display names coincide", () => {
-		const host = { peerLabel: () => "same-title/Worker" };
+		const host = { peerTitle: () => "same-title" };
 		expect(chips("Compare agent://1001/Worker and agent://2002/Worker ", host)).toEqual([
 			["agent://1001/Worker", `${g("peer")} same-title/Worker`],
 			["agent://2002/Worker", `${g("peer")} same-title/Worker`],

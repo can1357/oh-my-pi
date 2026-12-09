@@ -124,15 +124,26 @@ describe("mr:// diff family", () => {
 	});
 
 	it("resolves the short form against the project glab reports for the session cwd", async () => {
-		const jsonSpy = vi
-			.spyOn(gitlab, "json")
-			.mockResolvedValue({ web_url: "https://gitlab.example.com/acme/platform/api" });
+		const repoDir = path.join(tempDir, "repo");
+		vi.spyOn(gitlab, "json").mockImplementation(async (cwd, args) => {
+			if (args[0] === "repo") {
+				if (cwd !== repoDir) throw new Error("not a git repository");
+				return { web_url: "https://git.own.example/acme/platform/api" } as never;
+			}
+			return { sha: "head-a", diff_refs: { base_sha: "base-a", head_sha: "head-a" } } as never;
+		});
 		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 
-		const resource = await InternalUrlRouter.instance().resolve("mr://7/diff", { cwd: tempDir });
+		const router = InternalUrlRouter.instance();
+		const direct = await router.resolve("mr://7/diff", { cwd: repoDir });
+		expect(direct.content).toContain("# Merge Request Diff: git.own.example/acme/platform/api!7 (2 files)");
 
-		expect(resource.content).toContain("# Merge Request Diff: gitlab.example.com/acme/platform/api!7 (2 files)");
-		expect(jsonSpy.mock.calls[0]![1]).toEqual(["repo", "view", "-F", "json"]);
+		const context = { cwd: tempDir, activeRepoRoot: repoDir };
+		await expect(router.resolve("mr://git.own.example/acme/platform/api/7/diff", context)).rejects.toThrow(
+			/Refusing to send GitLab token environment variables/,
+		);
+		const fromWrapper = await router.resolve("mr://7/diff", context);
+		expect(fromWrapper.content).toBe(direct.content);
 	});
 
 	it("rejects URLs without a group/project pair, invalid host, or plain host", async () => {

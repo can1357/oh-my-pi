@@ -6,6 +6,27 @@
 
 - Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models and Routers (`auto`, `auto:eea`, `@workspace/router`) discovered from `https://api.stav.ai/v1/models` ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
 - Added the `context-window-fallback` catalog rule, which seeds `contextWindow` only when the row reports none, and `selector-colon-literal`, which keeps an unknown `:suffix` on a host whose ids carry literal colon parts from falling back to the base id ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.
+- Added Nano Banana 3 image generation through Google (`google/gemini-nano-banana-3`), OpenRouter (`openrouter/google/gemini-nano-banana-3`), and Antigravity CLI (`antigravity-cli/gemini-nano-banana-3`).
+- Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go catalog.
+
+### Changed
+
+- The `/login` menu now lists Google first, with Google AI Ultra sign-in ahead of Gemini API key setup.
+- Nano Banana 3 replaces Nano Banana Pro as the default Gemini image model, including for OpenCode Go’s `gemini-4-argon` and `gemini-4-argon-contributor` models.
+- Restored 2048-pixel snapcompact frames for Devin’s Gemini 4 Carbon and Hydrogen, matching other Gemini 4 models.
+
+### Fixed
+
+- Muse Ember 1.1 can now recover from reworded thinking loops before exhausting its output budget ([#22357](https://github.com/can1357/oh-my-pi/pull/22357) by [@kaiserproger](https://github.com/kaiserproger))
+- Muse Ember models on OpenCode Go and Zen now use the Responses API with the `minimal` to `max` reasoning effort ladder, preventing early stops on multi-turn tool calls ([#22339](https://github.com/can1357/oh-my-pi/pull/22339) by [@beefsack](https://github.com/beefsack))
+- Fixed HTTP 400 validation errors on tool calls from OpenCode Go’s SubQ Savant 1.4 by switching it to the Responses API ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash)).
+- The free SubQ Savant 1.4 model on OpenCode Go now supports `low`, `high`, and `max` reasoning effort, with `high` as the default. Selecting `max` no longer silently uses a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed
