@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the hardware cursor disappearing when a focused dialog forwards edits to a terminal editor ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

@@ -2736,7 +2736,7 @@ export class Composer {
 			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
 			const glyph = this.#caretGlyph();
 			const terminal = this.#caret() === "terminal" && glyph === undefined;
-			const caretFocus = this.#terminalCaretOwner();
+			const caretFocus = terminal ? this.#terminalCaretOwner() : undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {

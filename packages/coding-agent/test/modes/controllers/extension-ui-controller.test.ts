@@ -624,17 +624,18 @@ describe("ExtensionUiController tool approval", () => {
 			h.term.type("ab");
 			const row = h.term.screen().findIndex(line => line.includes("ab"));
 			const start = h.term.screen()[row]!.indexOf("ab");
-			expect(h.term.cursor()).toEqual({ row, col: start + 2 });
+			expect(h.term.cursor()).toEqual(caret === "terminal" ? { row, col: start + 2 } : null);
 			expect(h.term.screen()[row]!.includes("ab▏")).toBe(caret === "drawn");
 			h.press("left");
-			expect(h.term.cursor()).toEqual({ row, col: start + 1 });
+			expect(h.term.cursor()).toEqual(caret === "terminal" ? { row, col: start + 1 } : null);
 			expect(h.term.rows()[row]!.includes("\x1b[7mb\x1b[27m")).toBe(caret === "drawn");
 			h.term.type("x");
 			h.press("enter");
 			if (keys === "strict") {
 				expect(h.steering()).toEqual([]);
 				expect(h.composer.text()).toBe("axb");
-				expect(h.term.cursor()).toEqual({ row, col: start + 2 });
+				expect(h.term.cursor()).toBeNull();
+				expect(h.term.rows()[row]).toContain("ax\x1b[7mb\x1b[27m");
 				h.press("ctrl+q");
 				expect(await pending).toBe("once");
 			} else {
