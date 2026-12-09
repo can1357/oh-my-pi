@@ -1,8 +1,9 @@
 /**
  * Terminal look of the job lines (`col` `omp.hud.jobs`): one row per job, one
- * cell in — under a working row a dim hook, then the running mark in accent
- * (the pending mark, muted, while the job is queued), the name, its dim
- * `▸ tail`, and its clock dim at the right edge — then a dim `+N more`. With
+ * cell in — under a working row a dim tree branch (`├─`, the last row's
+ * `└─`), then the running mark in accent (the pending mark, muted, while the
+ * job is queued), the name, its dim `▸ tail`, and its clock dim at the right
+ * edge — then a dim `+N more`, the tree's last row when there is one. With
  * nothing drawn above, a blank row leads. Every row is cut to the width. A
  * click on a job's row sends `jobs.open=<id>`, on the count `jobs.open`.
  */
@@ -45,20 +46,24 @@ function paintJobs(node: UiNode, cx: PaintContext): Block {
 	const { shown, more } = jobLinesLayout(lines);
 	const above = model.above();
 	const paddingX = terminalPaddingX();
-	// One cell in: the hook stands under the working row's key.
+	// One cell in: the tree stands under the working row's key.
 	const pad = " ".repeat(paddingX + 1);
 	const content = Math.max(0, cx.width - 2 * paddingX - 1);
-	const lead = above === "working" ? `${theme.fg("dim", theme.symbols.symbol("tree.hook"))} ` : "";
+	const rowCount = shown.length + (more > 0 ? 1 : 0);
+	const lead = (row: number): string =>
+		above === "working"
+			? `${theme.fg("dim", theme.symbols.symbol(row === rowCount - 1 ? "tree.last" : "tree.branch"))} `
+			: "";
 	const now = cx.now();
 	const rows: string[] = above === "none" ? [""] : [];
 	const hits: Hit[] = [];
-	for (const line of shown) {
+	for (const [index, line] of shown.entries()) {
 		hits.push({ row: rows.length, col: 0, width: cx.width, height: 1, node, act: `jobs.open=${line.id}` });
-		rows.push(`${pad}${jobRow(theme, line, lead, content, now)}`);
+		rows.push(`${pad}${jobRow(theme, line, lead(index), content, now)}`);
 	}
 	if (more > 0) {
 		hits.push({ row: rows.length, col: 0, width: cx.width, height: 1, node, act: "jobs.open" });
-		rows.push(`${pad}${truncate(theme.fg("dim", `${" ".repeat(visibleWidth(lead))}+${more} more`), content)}`);
+		rows.push(`${pad}${truncate(`${lead(rowCount - 1)}${theme.fg("dim", `+${more} more`)}`, content)}`);
 	}
 	return { rows, hits };
 }

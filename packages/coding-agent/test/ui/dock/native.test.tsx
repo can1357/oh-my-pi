@@ -480,12 +480,8 @@ describe("job lines", () => {
 			status: "running",
 		},
 		c: [
-			{ k: "text", key: "hook", p: { role: "omp.hud.job.hook", spans: [{ s: "dim", t: "└" }], wrap: "none" } },
-			{
-				k: "text",
-				key: "dot",
-				p: { role: "omp.hud.job.dot", spans: [{ fx: "pulse", s: "accent", t: "●" }], wrap: "none" },
-			},
+			{ k: "text", key: "hook", p: { role: "omp.hud.job.hook", spans: [] } },
+			{ k: "text", key: "dot", p: { role: "omp.hud.job.dot", spans: [] } },
 			{
 				k: "text",
 				key: "name",
@@ -498,7 +494,7 @@ describe("job lines", () => {
 					grow: 1,
 					role: "omp.hud.job.tail",
 					shrink: 1,
-					spans: [{ s: "dim", t: `▸ ${id} tail` }],
+					spans: [{ s: "dim", t: `${id} tail` }],
 					truncate: "end",
 					wrap: "none",
 				},
@@ -520,8 +516,11 @@ describe("job lines", () => {
 					{
 						k: "row",
 						key: "more",
-						p: { actions: { click: "jobs.open" }, role: "omp.hud.job.more" },
-						c: [{ k: "text", p: { spans: [{ s: "dim", t: "+1 more" }], wrap: "none" } }],
+						p: { actions: { click: "jobs.open" }, align: "center", gap: "xs", role: "omp.hud.job.more" },
+						c: [
+							{ k: "text", key: "hook", p: { role: "omp.hud.job.hook", spans: [] } },
+							{ k: "text", p: { spans: [{ s: "dim", t: "+1 more" }], wrap: "none" } },
+						],
 					},
 				],
 			},
@@ -529,13 +528,27 @@ describe("job lines", () => {
 		);
 	});
 
-	test("a queued job's dot holds still, and with no working row above nothing hooks the line", () => {
+	test("a host that cannot draw job lines gets none, and gets them back when it can", () => {
+		const model = new JobLinesModel(() => "working");
+		model.lines.set([line("a")]);
+		const root = createRoot(dispose => ({
+			dispose,
+			nodes: resolveChildren(<JobLines model={model} now={() => NOW} />),
+		}));
+		model.hosted.set(false);
+		expect(root.nodes()).toEqual([]);
+		model.hosted.set(true);
+		expect(root.nodes()).toHaveLength(1);
+		root.dispose();
+	});
+
+	test("a queued job's dot has its own role, and with no working row above nothing branches to the line", () => {
 		const model = new JobLinesModel(() => "none");
 		model.lines.set([line("a", { queued: true })]);
 		const [queued] = described(() => <JobLines model={model} now={() => NOW} />).c ?? [];
 		expect(queued?.p?.status).toBe("queued");
 		expect(queued?.c?.map(node => node.key)).toEqual(["dot", "name", "tail", "time"]);
-		expect(queued?.c?.[0]?.p?.spans).toEqual([{ s: "muted", t: "○" }]);
+		expect(queued?.c?.[0]?.p?.role).toBe("omp.hud.job.dot.queued");
 	});
 });
 

@@ -24,7 +24,17 @@ import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
 import { Composer } from "../src/ui/composer/composer";
-import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
+import {
+	isActive,
+	JobLines,
+	JobLinesModel,
+	jobLines,
+	StatusHud,
+	StatusHudModel,
+	Tape,
+	Tray,
+	TrayModel,
+} from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
@@ -564,6 +574,33 @@ function assistant(model: TrayModel, text: string): JSXNode {
 	});
 }
 
+/**
+ * The activity line while main waits on its jobs, and under it the job lines: the scenario's
+ * running jobs and one more, so two lines show and the third is counted. `idle` ends the turn: the
+ * working row leaves and the lines stand alone.
+ */
+function waitingDock(): { readonly dock: () => JSXNode; readonly idle: () => void } {
+	const status = new StatusHudModel();
+	status.row.set({
+		kind: "working",
+		spec: { label: "Wait for the build and the lint", startedAt: NOW - 38_000, interruptKey: "escape" },
+	});
+	const running = JOBS.filter(job => !job.end).map(job => jobAt(job, NOW));
+	const lint: AsyncJob = {
+		...jobAt({ id: "bg_9", label: "Lint the stylesheets", command: "just lint", start: 9.6, output: "" }, NOW),
+		queued: true,
+	};
+	const jobs = new JobLinesModel(() => (status.current()?.kind === "working" ? "working" : "none"));
+	jobs.lines.set(jobLines([...running, lint], () => undefined));
+	return {
+		dock: () => [
+			jsx(StatusHud, { key: "status", model: status, now: () => NOW }),
+			jsx(JobLines, { key: "jobs", model: jobs, now: () => NOW }),
+		],
+		idle: () => status.row.set(undefined),
+	};
+}
+
 /** One logged message, as Tern's fixtures record them. */
 interface Line {
 	readonly t: number;
@@ -628,9 +665,21 @@ async function record(fixture: Fixture, steps: readonly (() => void)[] = []): Pr
 	return lines;
 }
 
-/** The theme message omp's sessions open with (Tern colors the document by it). */
-function themeLine(): Line | undefined {
-	const source = "/work/stencil/crates/tern/goldens/fixtures/omp-tray.jsonl";
+/** `lines` and one more frame: the keyboard in the tray (⌘.), its first card ringed. */
+function focusTray(lines: readonly Line[]): Line[] {
+	const last = lines.findLast(line => line.verb === "f")?.body as TspFrame | undefined;
+	if (!last) throw new Error("no frame to focus the tray after");
+	const s = last.s + 1;
+	return [
+		...lines,
+		{ t: NOW, dir: "out", verb: "f", body: { sf: last.sf, s, ops: [["set", "dock/0", { focus: 1 }]] } },
+		{ t: NOW, dir: "in", verb: "e", params: {}, body: { ev: "ack", sf: last.sf, s } },
+	];
+}
+
+/** The theme message omp's sessions open with (Tern colors the document by it), from `omp-tray.jsonl` in `dir`. */
+function themeLine(dir: string): Line | undefined {
+	const source = path.join(dir, "omp-tray.jsonl");
 	if (!fs.existsSync(source)) return undefined;
 	for (const raw of fs.readFileSync(source, "utf8").split("\n")) {
 		if (!raw.trim()) continue;
@@ -641,7 +690,7 @@ function themeLine(): Line | undefined {
 }
 
 function write(dir: string, name: string, lines: readonly Line[]): string {
-	const theme = themeLine();
+	const theme = themeLine(dir);
 	const out = theme
 		? [lines[0]!, { ...theme, body: { ...(theme.body as object), sf: "s:1" } }, ...lines.slice(1)]
 		: lines;
@@ -654,11 +703,15 @@ async function main(): Promise<void> {
 	const dir = process.argv[2] ?? "/tmp/fleet/fixtures";
 	fs.mkdirSync(dir, { recursive: true });
 	const written: string[] = [];
-	written.push(write(dir, "fleet-glance", await record(scenario())));
+	written.push(write(dir, "fleet-glance", focusTray(await record(scenario()))));
 	const tape = scenario();
 	written.push(write(dir, "fleet-tape", await record(tape, [() => tape.feed.act("fleet.tape", "on")])));
 	written.push(
-		write(dir, "fleet-thread", await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"]))))),
+		write(
+			dir,
+			"fleet-thread-omp",
+			await record(scenario(model => taskCard(model, new Set(["UxPhone", "UxDialogs"])))),
+		),
 	);
 	written.push(write(dir, "fleet-mention", await record(scenario(model => assistant(model, MENTION)))));
 	written.push(
@@ -752,6 +805,8 @@ async function main(): Promise<void> {
 			),
 		),
 	);
+	const waiting = waitingDock();
+	written.push(write(dir, "fleet-jobs", await record(scenario(undefined, waiting.dock), [waiting.idle])));
 	for (const file of written) console.log(file);
 }
 
