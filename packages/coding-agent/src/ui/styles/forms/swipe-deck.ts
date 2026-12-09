@@ -11,7 +11,8 @@
  * pictures. Hidden (alt+h) it is one line.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -19,7 +20,7 @@ import { hexToRgb } from "@oh-my-pi/pi-utils/color";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import type { Decision, SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
 import { actionKey, formatKeyHint } from "../../keys/hints";
-import { defineAskCardLook } from "../panels/ask-dialog";
+import { defineAskCardLook, defineAskCardMouse } from "../panels/ask-dialog";
 import { boxRows, termOf } from "../panels/common";
 import { CardCanvas, type Face, type Pose, type Surface } from "./card-raster";
 import { blockLines, hiddenAskRow, styled } from "./html-form";
@@ -48,6 +49,8 @@ export type SwipeDeckLook = {
 	readonly skipNotice?: string;
 	/** Countdown left (ms), when one runs. */
 	readonly remaining?: number;
+	/** Restarts the idle countdown on pointer input. */
+	readonly onInteract?: () => void;
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -74,14 +77,27 @@ const COLOR: Record<Verdict, string> = { yes: "success", no: "error", skip: "mut
 /** Glyph of each verdict, as its button shows it. */
 const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "↑" };
 
+interface DeckKeyAction {
+	readonly label: string;
+	readonly act: string;
+}
+
 /** The keys deciding the top card (sending once every card is decided) and undoing the last verdict. */
-function deckKeys(model: SwipeDeckModel): string[] {
+function deckKeyActions(model: SwipeDeckModel): DeckKeyAction[] {
 	const top = model.cards[model.current()];
-	const keys = top
-		? [`${formatKeyHint("left")} ${top.no}`, `${formatKeyHint("right")} ${top.yes}`, `${formatKeyHint("up")} skip`]
-		: [`${formatKeyHint("enter")} send`];
-	if (model.current() > 0) keys.push(`${formatKeyHint("backspace")} undo`);
+	const keys: DeckKeyAction[] = top
+		? [
+				{ label: `${formatKeyHint("left")} ${top.no}`, act: "no" },
+				{ label: `${formatKeyHint("right")} ${top.yes}`, act: "yes" },
+				{ label: `${formatKeyHint("up")} skip`, act: "skip" },
+			]
+		: [{ label: `${formatKeyHint("enter")} send`, act: "submit" }];
+	if (model.current() > 0) keys.push({ label: `${formatKeyHint("backspace")} undo`, act: "undo" });
 	return keys;
+}
+
+function deckKeys(model: SwipeDeckModel): string[] {
+	return deckKeyActions(model).map(entry => entry.label);
 }
 
 /**
@@ -331,16 +347,48 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 		const left = model.cards.length - index;
 		const summary =
 			left === 0 ? "every card decided" : `${model.questions[index]}${left > 1 ? ` (+${left - 1} more)` : ""}`;
-		return { rows: [hiddenAskRow(cx, head, flattenLine(summary))] };
+		return {
+			rows: [hiddenAskRow(cx, head, flattenLine(summary))],
+			hits: [{ row: 0, col: 0, width: cx.width, height: 1, node, item: "unhide" }],
+		};
 	}
 	const inner = cx.width - 4;
 	// At most HEIGHT_RATIO of the terminal, and no taller than the rows the rest of the dock leaves.
 	const limit = Math.max(1, Math.min(Math.floor(terminalRows * HEIGHT_RATIO), cx.height ?? Infinity) - CHROME_ROWS);
 	const pictureRows = pictureRowLimit(terminalRows);
+	const hoveredAct = cx.hovered(node)?.act;
+	const actions = deckKeyActions(model);
+	const plainKeys = actions.map(entry => entry.label).join(" · ");
+	const keysTruncated = truncate(plainKeys, inner, "…");
+	const keysFits = visibleWidth(plainKeys) <= inner;
+	const keysPad = Math.max(0, Math.floor((inner - visibleWidth(keysTruncated)) / 2));
+	const maxKeysCol = keysFits ? inner : Math.max(0, inner - visibleWidth("…"));
+	const keySpans: { readonly col: number; readonly width: number; readonly act: string }[] = [];
+	let keyCol = keysPad;
+	actions.forEach((entry, i) => {
+		if (i > 0) keyCol += 3;
+		const w = visibleWidth(entry.label);
+		if (keyCol + w <= maxKeysCol) keySpans.push({ col: keyCol, width: w, act: entry.act });
+		keyCol += w;
+	});
+	const hoveredKeyVisible = hoveredAct !== undefined && keySpans.some(span => span.act === hoveredAct);
+	const keysRowText = hoveredKeyVisible
+		? `${" ".repeat(keysPad)}${truncate(
+				actions
+					.map(entry =>
+						hoveredAct === entry.act
+							? theme.bg("selectedBg", theme.fg("accent", entry.label))
+							: theme.fg("dim", entry.label),
+					)
+					.join(theme.fg("dim", " · ")),
+				inner,
+				"…",
+			)}`
+		: center(theme.fg("dim", keysTruncated), inner);
 	const above = [lastVerdictRow(theme, model, inner)];
 	const below = [
 		pipRow(theme, model, inner),
-		center(theme.fg("dim", truncate(deckKeys(model).join(" · "), inner, "…")), inner),
+		keysRowText,
 		...(look.skipNotice
 			? wrap(theme.fg("warning", `${theme.symbols.symbol("status.warning")} ${flattenLine(look.skipNotice)}`), inner)
 			: []),
@@ -374,7 +422,46 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 			: intro.length < introRoom
 				? [...intro, ""]
 				: [...intro.slice(0, introRoom - 2), theme.fg("dim", "…"), ""];
-	return { rows: boxRows(theme, head, [...shown, ...above, ...deck, ...below], cx.width) };
+	const body = [...shown, ...above, ...deck, ...below];
+	const rows = boxRows(theme, head, body, cx.width);
+	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: rows.length, node }];
+	const keysBoxRow = 1 + shown.length + above.length + deck.length + 1;
+	for (const span of keySpans) {
+		hits.push({
+			row: keysBoxRow,
+			col: 2 + span.col,
+			width: span.width,
+			height: 1,
+			node,
+			act: span.act,
+		});
+	}
+	return { rows, hits };
 }
 
 defineAskCardLook("omp.swipe-deck", paintSwipeDeck);
+
+defineAskCardMouse("omp.swipe-deck", (node, mouse, _at, cx, hit) => {
+	const look = termOf<SwipeDeckLook>(node);
+	const model = look.model;
+	if (!model) return true;
+	if (wheelStep(mouse) !== 0) {
+		look.onInteract?.();
+		return true;
+	}
+	if (mouse.action === "press" && mouse.button === "left") {
+		look.onInteract?.();
+		if (hit.item === "unhide") {
+			model.hidden.set(false);
+			model.claimKeys();
+			return true;
+		}
+		if (hit.act) {
+			cx.emit({ type: "action", key: cx.keypath, act: hit.act, mods: mouse.mods });
+			return true;
+		}
+		model.claimKeys();
+		return true;
+	}
+	return true;
+});

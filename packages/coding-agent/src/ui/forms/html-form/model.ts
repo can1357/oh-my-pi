@@ -189,13 +189,26 @@ export class HtmlFormModel {
 	readonly hidden = signal(false);
 	/** Rows the card is scrolled past where the highlight anchors it: positive up, negative down. */
 	readonly scroll = signal(0);
+	/** Whether the current scroll came from pointer wheel (clamped by the whole column instead of the field gap). */
+	freeScroll = false;
 	/**
 	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
 	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
 	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
+		| {
+				active: Active;
+				row: number;
+				offset: number;
+				anchor: number;
+				above: number;
+				below: number;
+				maxAbove: number;
+				maxBelow: number;
+				upReveal: number;
+				downReveal: number;
+		  }
 		| undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
@@ -565,6 +578,7 @@ export class HtmlFormModel {
 			this.active.set(index);
 			this.row.set(row);
 			this.dropdown.set(undefined);
+			this.#resetScroll();
 			// Leaving the Submit row forgets the button picked on it: back on it, Enter submits again.
 			this.pressed.set(undefined);
 		});
@@ -830,6 +844,11 @@ export class HtmlFormModel {
 
 	// ─── Keys ───────────────────────────────────────────────────────────────
 
+	#resetScroll(): void {
+		this.freeScroll = false;
+		this.scroll.set(0);
+	}
+
 	/**
 	 * A key while the form holds focus; true when the form took it. Keys it does not bind return
 	 * false so app-wide shortcuts (Alt+L display reset, Ctrl+T, Ctrl+R, …) reach the shell's global
@@ -843,7 +862,9 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const minScroll = here ? -(this.freeScroll ? here.maxBelow : here.below) : 0;
+		const maxScroll = here ? (this.freeScroll ? here.maxAbove : here.above) : 0;
+		const shown = here ? Math.max(minScroll, Math.min(scroll, maxScroll)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -860,7 +881,7 @@ export class HtmlFormModel {
 		}
 		this.#keepScroll = false;
 		const handled = this.#key(routed);
-		if (!this.#keepScroll) this.scroll.set(0);
+		if (!this.#keepScroll) this.#resetScroll();
 		return handled;
 	}
 
@@ -1210,7 +1231,9 @@ export class HtmlFormModel {
 		this.#splice(target, cursor, cursor, flat, cursor + flat.length);
 		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
 		const active = this.#activeBox();
-		if (active && boxKey(active) === boxKey(target)) this.scroll.set(0);
+		if (active && boxKey(active) === boxKey(target)) {
+			this.#resetScroll();
+		}
 	}
 
 	/**
@@ -1273,20 +1296,93 @@ export class HtmlFormModel {
 		}
 	}
 
+	/** Give keyboard focus to the form card (used by terminal pointer clicks). */
+	claimKeys(): void {
+		this.#callbacks.claimKeys?.();
+	}
+
+	/** Scroll the terminal card body by `delta` rows, or step an open dropdown. */
+	wheel(delta: number, maxOffset: number): void {
+		if (untrack(this.hidden) || untrack(this.note)) return;
+		const dropdown = untrack(this.dropdown);
+		if (dropdown !== undefined) {
+			const active = untrack(this.active);
+			if (typeof active !== "number") return;
+			const options = this.rows(active);
+			if (options.length === 0) return;
+			const at = options.indexOf(dropdown);
+			const next = Math.max(0, Math.min(options.length - 1, (at < 0 ? 0 : at) + (delta > 0 ? 1 : -1)));
+			this.dropdown.set(options[next]);
+			return;
+		}
+		if (maxOffset <= 0) return;
+		const painted = this.painted;
+		const anchor = painted?.anchor ?? 0;
+		const current = painted?.offset ?? 0;
+		const nextOffset = Math.max(0, Math.min(current + delta, maxOffset));
+		if (nextOffset === current) return;
+		this.freeScroll = true;
+		this.scroll.set(anchor - nextOffset);
+	}
+
+	/** Toggle a `<select>` dropdown open or closed from a pointer click on its trigger row. */
+	toggleDropdown(field: number): void {
+		this.#callbacks.claimKeys?.();
+		const target = this.fields[field];
+		if (!target || !isDropdown(target) || untrack(this.note)) return;
+		const options = this.rows(field);
+		if (options.length === 0) return;
+		batch(() => {
+			if (untrack(this.active) !== field) this.open(field);
+			if (untrack(this.dropdown) !== undefined) {
+				this.dropdown.set(undefined);
+			} else {
+				this.#resetScroll();
+				const chosen = [...untrack(() => this.answer(field)).checked][0] ?? options[0]!;
+				this.dropdown.set(chosen);
+			}
+		});
+	}
+
+	/** Pick an option from an open `<select>` dropdown and close it. */
+	pickDropdown(field: number, option: number): void {
+		this.#callbacks.claimKeys?.();
+		const target = this.fields[field];
+		if (target?.kind !== "choice" || !isDropdown(target) || untrack(this.note)) return;
+		if (target.options[option]?.disabled !== false) return;
+		batch(() => {
+			if (untrack(this.active) !== field) this.open(field);
+			this.pick(field, option);
+			this.row.set(option);
+			this.dropdown.set(undefined);
+		});
+	}
+
 	/** A checkbox toggles on select only, not again on the following activation. */
-	select(field: number, item: string, activate: boolean): void {
+	select(field: number, item: string | number, activate: boolean): void {
 		this.#callbacks.claimKeys?.();
 		const target = this.fields[field];
 		if (target?.kind !== "choice" || untrack(this.note)) return;
-		const option = /^o(\d+)$/.exec(item);
-		const index = option ? Number(option[1]) : OTHER_ROW;
-		if (index === OTHER_ROW ? item !== "other" || !target.other : target.options[index]?.disabled !== false) return;
+		const index =
+			typeof item === "number"
+				? item
+				: item === "other"
+					? OTHER_ROW
+					: /^o(\d+)$/.test(item)
+						? Number(item.slice(1))
+						: Number.NaN;
+		if (!Number.isInteger(index)) return;
+		if (index === OTHER_ROW ? !target.other : target.options[index]?.disabled !== false) return;
 		batch(() => {
 			if (untrack(this.active) !== field) this.open(field);
 			this.row.set(index);
 			if (index === OTHER_ROW) {
+				this.#resetScroll();
 				if (!target.multi) this.chooseOther(field);
-			} else if (!target.multi || !activate) this.pick(field, index);
+			} else {
+				if (this.freeScroll) this.#resetScroll();
+				if (!target.multi || !activate) this.pick(field, index);
+			}
 		});
 	}
 }

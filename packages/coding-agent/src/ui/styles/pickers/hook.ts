@@ -7,16 +7,31 @@
  * and for the card variant (role `omp.overlay.hook-select`).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { boxBottom, boxRow, boxTop, definePickerLook, type PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { defineRolePainter, type Block, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	boxBottom,
+	boxRow,
+	boxTop,
+	definePickerLook,
+	pickerItems,
+	type PickerTerm,
+	sheetHit,
+} from "@oh-my-pi/pi-tui/term/painters/picker";
+import { defineRoleWidget, wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
+import { pickerWidget } from "@oh-my-pi/pi-tui/term/widgets/picker";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { findNode } from "../../node-tree";
+import { fillRow } from "../messages/fill";
 import { bindingGlyph, selectNavGlyphs } from "../panels/common";
 import { hangingWrap } from "../tools/frame";
 import { caretField, inlineMarkdown } from "./common";
 
 /** One visible option. */
 export interface HookLookOption {
+	/** Stable item key (`String(originalIndex)`), used for mouse hit routing. */
+	readonly id?: string;
 	readonly label: string;
 	readonly description?: string;
 	readonly disabled: boolean;
@@ -26,6 +41,7 @@ export interface HookLookOption {
 /** The look's term facts (on the picker or the card). */
 export type HookLookTerm = PickerTerm & {
 	readonly look: "omp.hook";
+	readonly role?: "omp.hook";
 	/** The heading (first title line, with the countdown's seconds). */
 	readonly title: string;
 	readonly details: readonly string[];
@@ -46,6 +62,10 @@ export type HookLookTerm = PickerTerm & {
 	readonly searchable: boolean;
 	readonly query: { readonly text: string; readonly cursor: number };
 	readonly help?: string;
+	/** Wheel step for card-mounted selectors (moves cursor without confirming). */
+	readonly onWheel?: (delta: number) => void;
+	/** Pointer selection of a slider segment index. */
+	readonly onSliderSelect?: (index: number) => void;
 };
 
 /** Segment colors by position (the status line's chip palette). */
@@ -153,8 +173,13 @@ function menuWindow(counts: readonly number[], selected: number, budget: number)
 	return { start, end };
 }
 
-function listRows(theme: Theme, term: HookLookTerm, width: number): { text: string; highlight: boolean }[] {
-	const rows: { text: string; highlight: boolean }[] = [];
+function listRows(
+	theme: Theme,
+	term: HookLookTerm,
+	width: number,
+	hoveredItem?: string,
+): { text: string; highlight: boolean; itemId?: string }[] {
+	const rows: { text: string; highlight: boolean; itemId?: string }[] = [];
 	const options = term.options;
 	const count = (option: HookLookOption, selected: boolean, mode: number | "full"): number =>
 		optionLines(theme, option, selected, mode, width).reduce(
@@ -175,9 +200,14 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 	for (let i = start; i < end; i++) {
 		const option = options[i]!;
 		const selected = i === term.cursor;
+		const hovered = !option.disabled && option.id !== undefined && option.id === hoveredItem;
 		const mode = compact ? (selected ? descRows : 0) : "full";
 		for (const text of optionLines(theme, option, selected, mode, width))
-			rows.push({ text, highlight: selected && !option.disabled });
+			rows.push({
+				text,
+				highlight: (selected || hovered) && !option.disabled,
+				itemId: option.disabled ? undefined : option.id,
+			});
 	}
 	if (options.length === 0) rows.push({ text: theme.style("dim", "  No matching options"), highlight: false });
 	const searching = term.query.text.length > 0;
@@ -197,26 +227,78 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 	return rows;
 }
 
-/** The panel at `width`. */
-export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, height?: number): string[] {
+interface HookSliderSpan {
+	readonly start: number;
+	readonly width: number;
+	readonly item: string;
+}
+
+function sliderHitSpans(theme: Theme, slider: NonNullable<HookLookTerm["slider"]>, width: number): HookSliderSpan[] {
+	const { segments, index } = slider;
+	const symbols = theme.symbols;
+	const leftCap = symbols.symbol("sep.powerlineRight");
+	const rightCap = symbols.symbol("sep.powerlineLeft");
+	const separator = ` ${symbols.symbol("sep.powerlineThin")} `;
+	const caption = slider.caption ? `${slider.caption}  ` : "";
+	let col = visibleWidth(caption);
+	const spans: HookSliderSpan[] = [];
+	if (col < width) spans.push({ start: col, width: 1, item: "slider:prev" });
+	col += 3; // "◂  "
+	segments.forEach((segment, i) => {
+		if (i > 0) col += i === index || i - 1 === index ? 2 : visibleWidth(separator);
+		const text = i === index ? `${leftCap} ${segment.label} ${rightCap}` : segment.label;
+		const w = visibleWidth(text);
+		if (col < width) spans.push({ start: col, width: Math.min(w, width - col), item: `slider:${i}` });
+		col += w;
+	});
+	col += 2; // "  "
+	if (col < width) spans.push({ start: col, width: 1, item: "slider:next" });
+	return col + 1 <= width ? spans : [];
+}
+
+function renderHookPanel(
+	theme: Theme,
+	width: number,
+	term: HookLookTerm,
+	hoveredItem?: string,
+	height?: number,
+): {
+	rows: string[];
+	itemHits: { row: number; height: number; item: string }[];
+	sliderHits: { row: number; col: number; width: number; item: string }[];
+} {
 	const inner = Math.max(1, width - 4);
 	const body: string[] = [""];
-	if (term.slider) body.push(...sliderRows(theme, term.slider, inner), "");
-	const rows = listRows(theme, term, inner);
-	const band = (text: string, highlight: boolean): string => (highlight ? theme.style("selectedBg", text) : text);
+	const sliderHits: { bodyIndex: number; col: number; width: number; item: string }[] = [];
+	if (term.slider) {
+		const sliderBodyIndex = body.length;
+		const sRows = sliderRows(theme, term.slider, inner);
+		body.push(...sRows, "");
+		for (const span of sliderHitSpans(theme, term.slider, inner)) {
+			sliderHits.push({ bodyIndex: sliderBodyIndex, col: 2 + span.start, width: span.width, item: span.item });
+		}
+	}
+	const rows = listRows(theme, term, inner, hoveredItem);
+	const band = (text: string, highlight: boolean): string =>
+		highlight ? fillRow(theme, "selectedBg", text, 0) : text;
+	const rowOwners: (string | undefined)[] = [];
+	const pushBody = (line: string, owner: string | undefined) => {
+		rowOwners[body.length] = owner;
+		body.push(line);
+	};
 	if (term.outline) {
 		const rule = theme.style("border", theme.symbols.box.horizontal.repeat(inner));
 		const v = theme.style("border", theme.symbols.box.vertical);
 		body.push(rule);
 		for (const row of rows)
 			for (const line of lineRows(row.text, inner, true))
-				body.push(`${v}${band(padTo(line, inner - 2), row.highlight)}${v}`);
+				pushBody(`${v}${band(padTo(line, inner - 2), row.highlight)}${v}`, row.itemId);
 		body.push(rule);
 	} else {
 		for (const row of rows)
 			for (const line of lineRows(row.text, inner, false)) {
 				const padded = ` ${padTo(line, inner - 2)} `;
-				body.push(row.highlight ? band(padded, true) : ` ${line}`);
+				pushBody(row.highlight ? band(padded, true) : ` ${line}`, row.itemId);
 			}
 	}
 	body.push("");
@@ -238,15 +320,96 @@ export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, 
 	} else {
 		for (const line of term.details) details.push(...wrap(theme.style("accent", line), inner));
 	}
+	const detailsShift = details.length + 1;
 	body.splice(1, 0, ...details, "");
-	return [boxTop(theme, width, term.title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
+	const framed = [
+		boxTop(theme, width, term.title),
+		...body.map(row => boxRow(theme, width, row)),
+		boxBottom(theme, width),
+	];
+	const itemHits: { row: number; height: number; item: string }[] = [];
+	for (let r = 0; r < rowOwners.length;) {
+		const id = rowOwners[r];
+		if (id === undefined) {
+			r++;
+			continue;
+		}
+		let end = r + 1;
+		while (end < rowOwners.length && rowOwners[end] === id) end++;
+		itemHits.push({ row: 1 + r + detailsShift, height: end - r, item: id });
+		r = end;
+	}
+	return {
+		rows: framed,
+		itemHits,
+		sliderHits: sliderHits.map(hit => ({
+			row: 1 + hit.bodyIndex + detailsShift,
+			col: hit.col,
+			width: hit.width,
+			item: hit.item,
+		})),
+	};
+}
+
+/** The panel at `width`. */
+export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, height?: number): string[] {
+	return renderHookPanel(theme, width, term, undefined, height).rows;
 }
 
 function paintHook(node: UiNode, cx: PaintContext): Block {
 	const term = (node.props() as { term?: HookLookTerm }).term;
 	if (!term || cx.width < 4) return { rows: [] };
-	return { rows: paintHookPanel(cx.theme, cx.width, term, cx.height), fittable: term.detailWindow !== undefined };
+	const listNode = node.kind === "card" ? findNode(node, child => child.kind === "list") : undefined;
+	const targetNode = listNode ?? node;
+	const hoveredItem = cx.hovered(targetNode)?.item;
+	const { rows, itemHits, sliderHits } = renderHookPanel(cx.theme, cx.width, term, hoveredItem, cx.height);
+	const hits: Hit[] = [
+		sheetHit(node, cx.width, rows.length),
+		...sliderHits.map(hit => ({ row: hit.row, col: hit.col, width: hit.width, height: 1, node, item: hit.item })),
+		...itemHits.map(hit => ({
+			row: hit.row,
+			col: 1,
+			width: cx.width - 2,
+			height: hit.height,
+			node: targetNode,
+			item: hit.item,
+		})),
+	];
+	return { rows, hits, fittable: term.detailWindow !== undefined };
 }
 
 definePickerLook("omp.hook", paintHook);
+defineRoleWidget("picker", "omp.hook", {
+	key: pickerWidget.key,
+	mouse(node, mouse, at, cx, hit) {
+		if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
+			const props = node.props() as TspPickerProps;
+			if (pickerItems(props).get(hit.item)?.disabled) return true;
+		}
+		pickerWidget.mouse?.(node, mouse, at, cx, hit);
+		return true;
+	},
+});
 defineRolePainter("card", "omp.overlay.hook-select", paintHook);
+defineRoleWidget("card", "omp.overlay.hook-select", {
+	mouse(node, mouse, _at, _cx, hit) {
+		const term = (node.props() as { term?: HookLookTerm }).term;
+		if (!term) return true;
+		const step = wheelStep(mouse, 1);
+		if (step !== 0) {
+			term.onWheel?.(step);
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left" && hit.item?.startsWith("slider:") && term.slider) {
+			const spec = hit.item.slice(7);
+			if (spec === "prev") term.onSliderSelect?.(term.slider.index - 1);
+			else if (spec === "next") term.onSliderSelect?.(term.slider.index + 1);
+			else {
+				const idx = Number(spec);
+				if (Number.isInteger(idx)) term.onSliderSelect?.(idx);
+			}
+			return true;
+		}
+		return true;
+	},
+});

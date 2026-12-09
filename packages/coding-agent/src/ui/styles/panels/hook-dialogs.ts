@@ -10,6 +10,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspEditorProps, TspInputProps } from "@oh-my-pi/pi-wire";
 import { type ComposerChromeContext, composerRowLines, composerShape } from "../composer/shapes";
@@ -37,7 +38,18 @@ defineRolePainter("col", "omp.overlay.hook-input", (node, cx): Block => {
 		`${bindingGlyph("tui.input.submit", "enter", theme)} submit  ${interruptGlyph(theme)} cancel`,
 	);
 	const title = termOf<{ title: string }>(node).title ?? "";
-	return { rows: boxRows(theme, title, ["", field, "", ...wrap(hints, inner), ""], cx.width) };
+	const rows = boxRows(theme, title, ["", field, "", ...wrap(hints, inner), ""], cx.width);
+	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
+});
+
+defineRoleWidget("col", "omp.overlay.hook-input", {
+	mouse(node, mouse, _at, cx) {
+		if (mouse.action === "press" && mouse.button === "left") {
+			const input = findNode(node, child => child.kind === "input");
+			cx.focus(input ?? node);
+		}
+		return true;
+	},
 });
 
 /**
@@ -118,5 +130,16 @@ defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {
 		? `${keyLabel(theme, "enter")} or ${keyLabel(theme, followUp[0]!)} submit  ${tail}`
 		: `${keyLabels(theme, followUp)} submit  ${tail}`;
 	content.push("", ...wrap(theme.fg("dim", hint), inner), "");
-	return { rows: boxRows(theme, term.title ?? "", content, cx.width) };
+	const rows = boxRows(theme, term.title ?? "", content, cx.width);
+	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
+});
+
+defineRoleWidget("col", "omp.overlay.hook-editor", {
+	mouse(node, mouse, _at, cx) {
+		if (mouse.action === "press" && mouse.button === "left") {
+			const editor = findNode(node, child => child.kind === "editor");
+			cx.focus(editor ?? node);
+		}
+		return true;
+	},
 });

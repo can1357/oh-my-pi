@@ -296,10 +296,17 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				props.selectionMarker && index < markable
 					? { kind: props.selectionMarker, checked: checked.has(index) }
 					: undefined;
-			return { label: option.label, description: option.description, disabled: disabled.has(index), marker };
+			return {
+				id: String(index),
+				label: option.label,
+				description: option.description,
+				disabled: disabled.has(index),
+				marker,
+			};
 		});
 		return {
 			look: "omp.hook",
+			role: "omp.hook",
 			title: heading$(),
 			details,
 			detailWindow: details.length ? detailWindow : undefined,
@@ -312,6 +319,14 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			searchable,
 			query: search(),
 			help: props.helpText,
+			onWheel: delta => {
+				resetCountdown();
+				cursor.set(menuMove(visible().length, cursor(), delta, isDisabled));
+			},
+			onSliderSelect: index => {
+				resetCountdown();
+				moveSlider(index - sliderIndex());
+			},
 		};
 	};
 

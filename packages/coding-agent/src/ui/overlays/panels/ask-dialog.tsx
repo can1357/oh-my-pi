@@ -216,6 +216,8 @@ export class AskDialogModel {
 	hidden = false;
 	/** PgUp/PgDn paging of the terminal body (rows, the painter clamps). */
 	pageOffset: number | undefined;
+	/** Keep the highlighted cursor in view on paint (cleared on wheel, restored on navigation). */
+	followCursor = true;
 	/** Where the terminal body was last scrolled (it moves as little as it can). */
 	scrollOffset = 0;
 	/** Seconds left on the countdown, if any. */
@@ -250,6 +252,10 @@ export class AskDialogModel {
 
 	get current(): number {
 		return clamp(this.open, 0, Math.max(0, this.questions.length - 1));
+	}
+
+	get promptActive(): boolean {
+		return this.#promptActive;
 	}
 
 	answered(index: number): boolean {
@@ -310,15 +316,56 @@ export class AskDialogModel {
 		this.touch();
 	}
 
+	#anchorScroll(pageOffset?: number): void {
+		this.followCursor = true;
+		this.pageOffset = pageOffset;
+	}
+
 	openAt(index: number, row?: "first" | "last"): void {
 		const question = this.questions[index];
 		const state = this.states[index];
 		if (!question || !state) return;
 		if (row) state.cursor = row === "first" ? 0 : this.rows(question).length - 1;
-		this.pageOffset = undefined;
+		this.#anchorScroll();
 		if (this.open === index) return;
 		this.open = index;
 		this.reveal += 1;
+	}
+
+	/** Scroll the terminal body by `delta` rows, clamped to `[0, maxOffset]`. */
+	wheel(delta: number, maxOffset: number): void {
+		if (this.closed || this.#promptActive || this.hidden || maxOffset <= 0) return;
+		this.resetCountdown();
+		this.followCursor = false;
+		this.pageOffset = undefined;
+		this.scrollOffset = clamp(this.scrollOffset + delta, 0, maxOffset);
+		this.touch();
+	}
+
+	/** Unhide the collapsed card from a pointer click. */
+	unhide(): void {
+		if (this.closed || this.#promptActive) return;
+		this.hidden = false;
+		this.options.claimKeys?.();
+		this.resetCountdown();
+		this.touch();
+	}
+
+	/** Toggle expanded question headers and option descriptions from a pointer click. */
+	toggleExpand(): void {
+		if (this.closed || this.#promptActive) return;
+		if (this.hidden || (!this.expanded && !this.revealable)) return;
+		this.options.claimKeys?.();
+		this.resetCountdown();
+		this.#anchorScroll();
+		this.expanded = !this.expanded;
+		this.touch();
+	}
+
+	/** Claim keyboard focus on a pointer click while the ask is active. */
+	claimKeys(): void {
+		if (this.closed || this.#promptActive) return;
+		this.options.claimKeys?.();
 	}
 
 	pick(questionIndex: number, optionIndex: number): void {
@@ -382,6 +429,7 @@ export class AskDialogModel {
 		if (id === "ctrl+o") {
 			// Without anything to reveal the key stays the transcript's tool-output toggle (#7837).
 			if (this.hidden || (!this.expanded && !this.revealable)) return false;
+			this.#anchorScroll();
 			this.expanded = !this.expanded;
 			this.touch();
 			return true;
@@ -403,19 +451,19 @@ export class AskDialogModel {
 		switch (nav) {
 			case "pageDown":
 			case "pageUp":
-				this.pageOffset = (this.pageOffset ?? 0) + (nav === "pageDown" ? 1 : -1);
+				this.#anchorScroll((this.pageOffset ?? 0) + (nav === "pageDown" ? 1 : -1));
 				this.touch();
 				return true;
 			case "up":
 				if (state.cursor > 0) state.cursor -= 1;
 				else if (index > 0) this.openAt(index - 1, "last");
-				this.pageOffset = undefined;
+				this.#anchorScroll();
 				this.touch();
 				return true;
 			case "down":
 				if (state.cursor < last) state.cursor += 1;
 				else if (index + 1 < this.questions.length) this.openAt(index + 1, "first");
-				this.pageOffset = undefined;
+				this.#anchorScroll();
 				this.touch();
 				return true;
 			case "tab":
@@ -437,6 +485,7 @@ export class AskDialogModel {
 		if (!row) return false;
 		if (text === "n" || text === "N") {
 			void this.#promptNote(row);
+			this.touch();
 			return true;
 		}
 		const enter = nav === "enter" || id === "ctrl+j";
@@ -480,7 +529,7 @@ export class AskDialogModel {
 		if (at < 0) return;
 		this.resetCountdown();
 		state.cursor = at;
-		this.pageOffset = undefined;
+		this.#anchorScroll();
 		const toggles = kind === "select" && question.multi === true && rows[at]!.kind === "option";
 		this.commit(rows[at]!, !toggles);
 		this.touch();
@@ -494,7 +543,7 @@ export class AskDialogModel {
 			const at = this.rows(question).findIndex(row => row.key === rowKey);
 			if (at < 0) return;
 			this.states[this.current]!.cursor = at;
-			this.pageOffset = undefined;
+			this.#anchorScroll();
 		}
 		const question = this.questions[this.current];
 		const state = this.states[this.current];

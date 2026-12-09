@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Terminal pickers now skip disabled items on mouse wheel scroll (while keeping disabled items keyboard-reachable and selectable on single click without activating), suppress hover highlights on disabled rows, and carry `Hit` scroll bounds and `wheelStep` helpers for dock widgets ([#22330](https://github.com/can1357/oh-my-pi/pull/22330) by [@ltlly](https://github.com/ltlly))
 - Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
 ## [19.4.9] - 2026-12-08

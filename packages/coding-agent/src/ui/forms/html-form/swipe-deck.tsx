@@ -230,6 +230,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
 		remaining: remaining(),
+		onInteract: restart,
 	});
 	return (
 		<col

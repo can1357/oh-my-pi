@@ -1244,16 +1244,27 @@ export class PlanReviewModel {
 			return true;
 		} else if (event.action === "move" || event.action === "drag") {
 			const option = frame.optionRows.get(row);
-			this.hovered = option !== undefined && !this.isDisabled(option) ? option : undefined;
+			const next = option !== undefined && !this.isDisabled(option) ? option : undefined;
+			if (next === this.hovered) return true;
+			this.hovered = next;
 		} else if (event.button === "left" && event.action === "press") {
 			const option = frame.optionRows.get(row);
 			const tocPos = frame.tocRows.get(row);
+			const sliderSpan =
+				frame.sliderHits && frame.sliderHits.row === row
+					? frame.sliderHits.spans.find(span => col >= span.start && col < span.end)
+					: undefined;
 			if (option !== undefined) {
 				if (!this.isDisabled(option)) {
 					this.focus = "actions";
 					this.selected = option;
 					this.#runEntry(option);
 				}
+			} else if (sliderSpan !== undefined) {
+				this.focus = "actions";
+				if (sliderSpan.target === "prev") this.#moveSlider(-1);
+				else if (sliderSpan.target === "next") this.#moveSlider(1);
+				else this.#moveSlider(sliderSpan.target - this.sliderIndex);
 			} else if (tocPos !== undefined && col < frame.sidebarClickCols) {
 				this.focus = "toc";
 				this.tocCursor = tocPos;

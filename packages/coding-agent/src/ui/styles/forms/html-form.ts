@@ -12,8 +12,9 @@
  * highlighted row in view and moving as little as it can. Collapsed (alt+h)
  * the card is one line.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Block, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { wheelStep } from "@oh-my-pi/pi-tui/term/widgets";
 import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
@@ -30,9 +31,17 @@ import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
-import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
+import {
+	ACTION_ACT,
+	type Active,
+	CANCEL_ENTRY,
+	type HtmlFormModel,
+	isDropdown,
+	OTHER_ROW,
+} from "../../forms/html-form/model";
 import type { LineState } from "../../overlays/settings/line-edit";
-import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
+import { fillRow } from "../messages/fill";
+import { defineAskCardLook, defineAskCardMouse, pillChipsLine, type PillHitSpan } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey, formatKeyHint, formatKeyHints } from "../../keys/hints";
@@ -50,6 +59,8 @@ export type HtmlFormLook = {
 	readonly remaining?: number;
 	/** The terminal's cursor marks the caret (`showHardwareCursor`): editors draw none of their own. */
 	readonly terminalCursor?: boolean;
+	/** Restarts the idle countdown on pointer input. */
+	readonly onInteract?: () => void;
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -132,11 +143,32 @@ interface View {
 	readonly focused: boolean;
 	/** Whether editors draw their caret; off while the terminal's own cursor marks it (`showHardwareCursor`). */
 	readonly drawCaret: boolean;
+	readonly hoveredItem?: string;
+	readonly hoveredAct?: string;
+}
+
+type FormHitTarget =
+	| { readonly kind: "unhide" }
+	| { readonly kind: "dropdown-box" }
+	| { readonly kind: "dropdown"; readonly field: number; readonly option: number }
+	| { readonly kind: "dropdown-toggle"; readonly field: number }
+	| { readonly kind: "choice"; readonly field: number; readonly row: number }
+	| { readonly kind: "text"; readonly field: number };
+
+interface FormColumnHit {
+	readonly start: number;
+	readonly end: number;
+	readonly col?: number;
+	readonly width?: number;
+	readonly item?: string;
+	readonly act?: string;
+	readonly target?: FormHitTarget;
 }
 
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
 interface Column {
 	readonly lines: string[];
+	readonly hits: FormColumnHit[];
 	readonly fields: Map<number, { start: number; end: number }>;
 	/** First row of the open group. */
 	groupStart: number;
@@ -412,7 +444,15 @@ function codeLines(theme: Theme, text: string, width: number): string[] {
 
 // ─── Folded fields ──────────────────────────────────────────────────────────
 
-function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: number): string[] {
+function foldLines(
+	theme: Theme,
+	model: HtmlFormModel,
+	index: number,
+	width: number,
+	view?: View,
+	outHits?: FormColumnHit[],
+	baseLine = 0,
+): string[] {
 	const field = model.field(index);
 	const error = model.error(index);
 	const mark = error
@@ -421,9 +461,15 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 			? theme.fg("success", "✓")
 			: theme.fg("dim", "○");
 	const inner = Math.max(1, width - 2);
-	const lines = wrap(theme.fg("text", model.question(index)), inner).map(
-		(line, i) => `${i === 0 ? `${mark} ` : "  "}${line}`,
-	);
+	const openAct = `open:${index}`;
+	const reachable = model.reachable(index);
+	const hoveredOpen = reachable && view?.hoveredAct === openAct;
+	const lines = wrap(theme.fg(hoveredOpen ? "accent" : "text", model.question(index)), inner).map((line, i) => {
+		const raw = `${i === 0 ? `${mark} ` : "  "}${line}`;
+		return hoveredOpen ? fillRow(theme, "selectedBg", truncate(raw, width, ""), width) : raw;
+	});
+	const headEnd = baseLine + lines.length;
+	if (reachable) outHits?.push({ start: baseLine, end: headEnd, act: openAct });
 	const answer = model.answer(index);
 	if (field.kind === "text") {
 		const text =
@@ -431,19 +477,43 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 				? "•".repeat([...answer.text.text].length)
 				: flattenLine(chipText(theme, answer.text.text, answer.document));
 		const shown = text ? theme.fg("muted", text) : theme.fg("dim", field.placeholder || "type your answer");
+		const summaryRow = baseLine + lines.length;
 		lines.push(`  ${truncate(shown, inner, "…")}`);
+		if (reachable) outHits?.push({ start: summaryRow, end: summaryRow + 1, act: openAct });
 	} else {
 		const { pills, note, noteDocument } = model.foldChoice(index);
 		const shown =
 			answer.otherChosen && answer.document?.atoms.length
 				? pills.map(pill =>
-						pill.act === `open:${index}`
+						pill.act === openAct
 							? { ...pill, label: `Other: ${flattenLine(chipText(theme, answer.other.text, answer.document))}` }
 							: pill,
 					)
 				: pills;
 		const suffix = noteDocument?.atoms.length ? flattenLine(chipText(theme, noteDocument.text, noteDocument)) : note;
-		lines.push(`  ${truncate(pillChipsLine(theme, shown, suffix), inner, "…")}`);
+		const pillSpans: PillHitSpan[] = [];
+		const summaryRow = baseLine + lines.length;
+		const rendered = pillChipsLine(theme, shown, suffix, {
+			hovered: view?.hoveredAct,
+			moreAct: openAct,
+			spans: pillSpans,
+		});
+		const maxPillCol = visibleWidth(rendered) > inner ? Math.max(0, inner - visibleWidth("…")) : inner;
+		lines.push(`  ${truncate(rendered, inner, "…")}`);
+		if (reachable) {
+			outHits?.push({ start: summaryRow, end: summaryRow + 1, act: openAct });
+			for (const span of pillSpans) {
+				if (span.start + span.width <= maxPillCol) {
+					outHits?.push({
+						start: summaryRow,
+						end: summaryRow + 1,
+						col: 2 + span.start,
+						width: span.width,
+						act: span.act,
+					});
+				}
+			}
+		}
 	}
 	if (error) for (const row of wrap(theme.fg("error", error), inner)) lines.push(`  ${row}`);
 	return lines;
@@ -484,6 +554,9 @@ function optionRows(
 	const rows = model.rows(index);
 	const lines = column.lines;
 	for (const row of rows) {
+		const rowStart = lines.length;
+		const itemKey = row === OTHER_ROW ? `choice:${index}:other` : `choice:${index}:${row}`;
+		const hovered = view.hoveredItem === itemKey;
 		const selected = view.focused && view.row === row;
 		if (selected) column.focusStart = lines.length;
 		/** The row after the Other box's caret, kept in view while it is edited. */
@@ -495,7 +568,7 @@ function optionRows(
 			// Chosen only counts once something is typed.
 			const on = checked && answer.other.text.trim() !== "";
 			const glyph = field.multi ? (on ? "☑" : "☐") : on ? "◉" : "○";
-			const label = theme.fg(selected ? "accent" : on ? "muted" : "text", "Other: ");
+			const label = theme.fg(selected || hovered ? "accent" : on ? "muted" : "text", "Other: ");
 			const head = `${cursor}${theme.fg(on ? "success" : "dim", glyph)} ${label}`;
 			if (editing) {
 				// Too narrow after the label: the answer goes under it, indented like a note.
@@ -536,7 +609,7 @@ function optionRows(
 					? theme.fg("success", "  ✎ note")
 					: theme.fg("dim", "  ✎ draft");
 			// Long labels wrap under themselves.
-			const color = selected ? "accent" : checked ? "muted" : "text";
+			const color = selected || hovered ? "accent" : checked ? "muted" : "text";
 			const flat = option.label.map(span => ({ text: span.text.replaceAll("\n", " "), style: span.style }));
 			const wrapped = wrap(styled(theme, flat, color), Math.max(1, width - 4 - visibleWidth(marker)));
 			wrapped.forEach((part, i) => {
@@ -544,6 +617,18 @@ function optionRows(
 				lines.push(truncate(`${head}${part}${i === wrapped.length - 1 ? marker : ""}`, width, "…"));
 			});
 		}
+		const rowEnd = lines.length;
+		if (hovered) {
+			for (let r = rowStart; r < rowEnd; r++) {
+				lines[r] = fillRow(theme, "selectedBg", truncate(lines[r]!, width, ""), width);
+			}
+		}
+		column.hits.push({
+			start: rowStart,
+			end: rowEnd,
+			item: itemKey,
+			target: { kind: "choice", field: index, row },
+		});
 		if (selected) column.focusEnd = caretEnd ?? lines.length;
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
@@ -563,7 +648,8 @@ function dropdownRows(
 	view: View,
 	width: number,
 	space: number,
-): string[] {
+	at: number,
+): { rows: string[]; hits: FormColumnHit[] } {
 	const chosen = [...model.answer(index).checked][0];
 	const answer = model.answer(index);
 	const labelOf = (i: number): string => flattenLine(spansText(field.options[i]!.label));
@@ -585,18 +671,42 @@ function dropdownRows(
 			`${left}${arrow ? `─${arrow}${"─".repeat(Math.max(0, boxWidth - 4))}` : "─".repeat(Math.max(0, boxWidth - 2))}${right}`,
 		);
 	const out = [`  ${edge("╭", up ? "↑" : "", "╮")}`];
+	const hits: FormColumnHit[] = [];
 	for (let i = start; i < start + visible; i++) {
+		const itemKey = `dropdown:${index}:${i}`;
+		const disabled = field.options[i]!.disabled;
+		const hovered = !disabled && view.hoveredItem === itemKey;
 		const selected = i === highlight;
 		const pointer = selected ? "❯ " : "  ";
 		const tick = i === chosen ? theme.fg("success", "✓") : " ";
 		const room = Math.max(1, inside - 4);
 		const marker = markerOf(i);
 		const text = truncate(labelOf(i), Math.max(1, room - visibleWidth(marker)), "…");
-		const body = `${theme.fg(selected ? "accent" : field.options[i]!.disabled ? "dim" : "text", `${pointer}${text}`)}${theme.fg(answer.checked.has(i) ? "success" : "dim", marker)}${" ".repeat(Math.max(0, room - visibleWidth(text) - visibleWidth(marker)))}`;
-		out.push(`  ${theme.fg("accent", "│ ")}${body} ${tick}${theme.fg("accent", " │")}`);
+		const innerBody = `${theme.fg(selected || hovered ? "accent" : disabled ? "dim" : "text", `${pointer}${text}`)}${theme.fg(answer.checked.has(i) ? "success" : "dim", marker)}${" ".repeat(Math.max(0, room - visibleWidth(text) - visibleWidth(marker)))}`;
+		const cell = hovered ? fillRow(theme, "selectedBg", `${innerBody} ${tick}`, 0) : `${innerBody} ${tick}`;
+		const rowLine = at + out.length;
+		out.push(`  ${theme.fg("accent", "│ ")}${cell}${theme.fg("accent", " │")}`);
+		if (!disabled) {
+			hits.push({
+				start: rowLine,
+				end: rowLine + 1,
+				col: 2,
+				width: boxWidth,
+				item: itemKey,
+				target: { kind: "dropdown", field: index, option: i },
+			});
+		}
 	}
 	out.push(`  ${edge("╰", down ? "↓" : "", "╯")}`);
-	return out;
+	hits.unshift({
+		start: at,
+		end: at + out.length,
+		col: 2,
+		width: boxWidth,
+		item: "dropdown-box",
+		target: { kind: "dropdown-box" },
+	});
+	return { rows: out, hits };
 }
 
 /** Text columns past the editor gutter, leaving one cell for the caret at row end. */
@@ -639,7 +749,16 @@ function openFieldLines(
 		const room = Math.max(1, width - 4 - 4 - counter.length);
 		const shown = truncate(flattenLine(spansText(field.options[chosen]!.label)), room, "…");
 		const value = `${theme.fg("accent", "‹ ")}${theme.fg("accent", shown)}${theme.fg("accent", " ›")}${theme.fg("dim", counter)}`;
-		lines.push(truncate(`  ${bar} ${value}`, width, "…"));
+		const triggerItem = `dropdown-toggle:${index}`;
+		const triggerLine = truncate(`  ${bar} ${value}`, width, "…");
+		const triggerRow = lines.length;
+		lines.push(view.hoveredItem === triggerItem ? fillRow(theme, "selectedBg", triggerLine, width) : triggerLine);
+		column.hits.push({
+			start: triggerRow,
+			end: triggerRow + 1,
+			item: triggerItem,
+			target: { kind: "dropdown-toggle", field: index },
+		});
 		column.focusEnd = lines.length;
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
@@ -651,6 +770,7 @@ function openFieldLines(
 		} else if (view.dropdown !== undefined) column.overlay = { at: lines.length, rows: [] };
 	} else {
 		lines.push(...labelLines(theme, field, view, width));
+		const textStart = lines.length;
 		const answer = model.answer(index);
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		if (field.multiline) {
@@ -716,6 +836,12 @@ function openFieldLines(
 				for (const row of box.rows) lines.push(head + row);
 			}
 		}
+		column.hits.push({
+			start: textStart,
+			end: lines.length,
+			item: `text:${index}`,
+			target: { kind: "text", field: index },
+		});
 		if (error) lines.push(clip(`    ${theme.fg("error", error)}`, width));
 	}
 	if (field.kind === "choice" && error)
@@ -735,7 +861,15 @@ function buildColumn(
 	const theme = cx.theme;
 	const model = look.model;
 	const { intro, groups } = model.layout;
-	const column: Column = { lines: [], fields: new Map(), groupStart: 0, groupEnd: 0, focusStart: 0, focusEnd: 0 };
+	const column: Column = {
+		lines: [],
+		hits: [],
+		fields: new Map(),
+		groupStart: 0,
+		groupEnd: 0,
+		focusStart: 0,
+		focusEnd: 0,
+	};
 	const lines = column.lines;
 	const focused = typeof view.active === "number" ? model.field(view.active) : undefined;
 	/** A blank row under the rows before the next ones (none when `tight`). */
@@ -773,7 +907,7 @@ function buildColumn(
 				const index = model.form.fields.indexOf(block.field);
 				const start = lines.length;
 				if (block.field === focused) openFieldLines(theme, model, index, view, width, column, layouts);
-				else lines.push(...foldLines(theme, model, index, width));
+				else lines.push(...foldLines(theme, model, index, width, view, column.hits, lines.length));
 				column.fields.set(index, { start, end: lines.length });
 			}
 		}
@@ -783,7 +917,7 @@ function buildColumn(
 		if (typeof view.active !== "number" || !group.fields.includes(view.active)) {
 			for (const index of group.fields) {
 				part();
-				lines.push(...foldLines(theme, model, index, width));
+				lines.push(...foldLines(theme, model, index, width, view, column.hits, lines.length));
 			}
 			continue;
 		}
@@ -801,12 +935,36 @@ function buildColumn(
 	// Submit, then a form's actions and Cancel in ←/→ order; the one Enter presses is highlighted while focused.
 	const pressed = model.pressed();
 	const entries = model.actions.length > 0 ? [undefined, ...model.actions, CANCEL_ENTRY] : [undefined];
-	const buttons = entries
-		.map(entry => {
-			const label = entry?.label ?? "Submit";
-			return submitFocused && entry === pressed
+	const buttonsRow = lines.length;
+	const buttonEntries = entries.map(entry => {
+		const label = entry?.label ?? "Submit";
+		const act = entry === CANCEL_ENTRY ? "cancel" : entry ? `${ACTION_ACT}${entry.id}` : "submit";
+		const hovered = !view.note && view.hoveredAct === act;
+		const styledBtn =
+			submitFocused && entry === pressed
 				? theme.style("strong", theme.fg("accent", `❯ ${label}`))
-				: theme.fg("muted", `  ${label}`);
+				: theme.fg(hovered ? "accent" : "muted", `  ${label}`);
+		return { act, hovered, styledBtn, width: visibleWidth(styledBtn) };
+	});
+	const fullButtonsWidth = buttonEntries.reduce((sum, entry, idx) => sum + (idx > 0 ? 2 : 0) + entry.width, 0);
+	const fullRowWidth = fullButtonsWidth + visibleWidth(fix);
+	const maxBtnCol = fullRowWidth > width ? Math.max(0, width - visibleWidth("…")) : width;
+	let btnCol = 0;
+	const buttons = buttonEntries
+		.map((entry, idx) => {
+			if (idx > 0) btnCol += 2;
+			const visible = !view.note && btnCol + entry.width <= maxBtnCol;
+			if (visible) {
+				column.hits.push({
+					start: buttonsRow,
+					end: buttonsRow + 1,
+					col: btnCol,
+					width: entry.width,
+					act: entry.act,
+				});
+			}
+			btnCol += entry.width;
+			return visible && entry.hovered ? fillRow(theme, "selectedBg", entry.styledBtn, 0) : entry.styledBtn;
 		})
 		.join("  ");
 	lines.push(truncate(`${buttons}${fix}`, width, "…"));
@@ -869,13 +1027,14 @@ function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 
 /** The tallest column any field could open (each opened as it would be now). */
 function tallest(cx: PaintContext, look: HtmlFormLook, width: number, current: View, layouts: TextareaLayouts): number {
-	let max = buildColumn(cx, look, current, width, layouts).lines.length;
-	const views: View[] = [{ ...current, active: "submit", dropdown: undefined, note: undefined }];
+	const plain: View = { ...current, hoveredItem: undefined, hoveredAct: undefined };
+	let max = buildColumn(cx, look, plain, width, layouts).lines.length;
+	const views: View[] = [{ ...plain, active: "submit", dropdown: undefined, note: undefined }];
 	look.model.fields.forEach((_, index) => {
 		const rows = look.model.rows(index);
 		// An Other answer wraps only while it is edited, so measure the field with it open.
 		const row = rows.includes(OTHER_ROW) ? OTHER_ROW : (rows[0] ?? 0);
-		views.push({ ...current, active: index, row, dropdown: undefined, note: undefined });
+		views.push({ ...plain, active: index, row, dropdown: undefined, note: undefined });
 	});
 	for (const view of views) max = Math.max(max, buildColumn(cx, look, view, width, layouts).lines.length);
 	return max;
@@ -898,10 +1057,31 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		const question = active === "submit" ? model.question(0) : model.question(active);
 		return {
 			rows: [hiddenAskRow(cx, title(look), `${flattenLine(question)}${total > 1 ? ` (+${total - 1} more)` : ""}`)],
+			hits: [
+				{
+					row: 0,
+					col: 0,
+					width: cx.width,
+					height: 1,
+					node,
+					item: "unhide",
+					data: { kind: "unhide" } satisfies FormHitTarget,
+				},
+			],
 		};
 	}
 	const inner = cx.width - 4;
-	const view = currentView(model, !look.terminalCursor);
+	const hover = cx.hovered(node);
+	const baseView = currentView(model, !look.terminalCursor);
+	const dropdownHoverItem =
+		hover?.item !== undefined && (hover.item.startsWith("dropdown:") || hover.item.startsWith("dropdown-toggle:"))
+			? hover.item
+			: undefined;
+	const view: View = {
+		...baseView,
+		hoveredItem: baseView.note ? undefined : baseView.dropdown !== undefined ? dropdownHoverItem : hover?.item,
+		hoveredAct: baseView.note || baseView.dropdown !== undefined ? undefined : hover?.act,
+	};
 	const skip = look.skipNotice
 		? wrap(theme.fg("warning", `${theme.symbols.symbol("status.warning")} ${flattenLine(look.skipNotice)}`), inner)
 		: [];
@@ -928,27 +1108,29 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	model.wrapWidth = editorWrapWidth(overflow ? inner - 1 : inner);
 	const lines = column.lines;
 	// Only the picker waits for the viewport height; a note's rows were already written in buildColumn.
+	const overlayHits: FormColumnHit[] = [];
 	if (column.overlay && !view.note && view.dropdown !== undefined && typeof view.active === "number") {
 		const at = column.overlay.at;
 		const space = Math.max(3, rows - at);
 		const field = model.field(view.active) as ChoiceField;
-		const picker = dropdownRows(theme, model, view.active, field, view, inner, space);
-		picker.forEach((row, i) => {
+		const picker = dropdownRows(theme, model, view.active, field, view, overflow ? inner - 1 : inner, space, at);
+		picker.rows.forEach((row, i) => {
 			lines[at + i] = row;
 		});
+		overlayHits.push(...picker.hits);
 	}
 	const maxOffset = Math.max(0, lines.length - rows);
 	// Anchor the open group's top when it fits with the highlight; else the highlight on top
 	// (a note under it: the note on the bottom), then scroll toward the neighbouring fields or group edges.
-	let offset =
+	let anchor =
 		column.focusEnd - column.groupStart <= rows
 			? column.groupStart
 			: column.focusEnd - column.focusStart <= 1
 				? column.focusStart
 				: column.focusEnd - rows;
 	// The open box's caret row stays in view, so the terminal cursor (and an IME's text) lands in it.
-	if (column.caret) offset = Math.min(Math.max(offset, column.caret.line - rows + 1), column.caret.line);
-	offset = Math.max(0, Math.min(offset, maxOffset));
+	if (column.caret) anchor = Math.min(Math.max(anchor, column.caret.line - rows + 1), column.caret.line);
+	anchor = Math.max(0, Math.min(anchor, maxOffset));
 	let boundaryUp = column.groupStart;
 	let boundaryDown = column.groupEnd;
 	const active = view.active;
@@ -960,15 +1142,27 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		if (previous !== undefined) boundaryUp = column.fields.get(previous)?.end ?? boundaryUp;
 		if (next !== undefined) boundaryDown = column.fields.get(next)?.start ?? boundaryDown;
 	}
+	const above = Math.max(0, anchor - boundaryUp);
+	const below = Math.max(0, Math.min(boundaryDown, lines.length) - (anchor + rows));
+	const maxAbove = anchor;
+	const maxBelow = maxOffset - anchor;
+	const upReveal = anchor + rows - column.focusEnd;
+	const downReveal = column.focusStart - anchor;
+	const clampUp = model.freeScroll ? maxAbove : above;
+	const clampDown = model.freeScroll ? maxBelow : below;
+	const offset = anchor - Math.max(-clampDown, Math.min(model.scroll(), clampUp));
 	model.painted = {
 		active: view.active,
 		row: view.row,
-		above: Math.max(0, offset - boundaryUp),
-		below: Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows)),
-		upReveal: offset + rows - column.focusEnd,
-		downReveal: column.focusStart - offset,
+		offset,
+		anchor,
+		above,
+		below,
+		maxAbove,
+		maxBelow,
+		upReveal,
+		downReveal,
 	};
-	offset -= Math.max(-model.painted.below, Math.min(model.scroll(), model.painted.above));
 	const content: string[] = [];
 	const scrolls = lines.length > rows;
 	const thumb = scrolls ? Math.max(1, Math.floor((rows * rows) / lines.length)) : 0;
@@ -992,8 +1186,39 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		caret && caretAt >= 0 && caretAt < rows
 			? { row: 1 + caretAt, col: 2 + Math.min(caret.col, inner - 1 - Number(scrolls)) }
 			: undefined;
+	const box = boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width);
+	const hitWidth = scrolls ? inner - 1 : inner;
+	const hits: Hit[] = [{ row: 0, col: 0, width: cx.width, height: box.length, node, maxOffset }];
+	const visibleHits = view.note
+		? []
+		: view.dropdown !== undefined
+			? [...column.hits.filter(entry => entry.target?.kind === "dropdown-toggle"), ...overlayHits]
+			: column.hits;
+	for (const entry of visibleHits) {
+		const start = Math.max(entry.start, offset);
+		const end = Math.min(entry.end, offset + rows);
+		if (start >= end) continue;
+		const row = 1 + (start - offset);
+		const height = end - start;
+		const col = entry.col === undefined ? 2 : 2 + entry.col;
+		const width =
+			entry.width === undefined ? hitWidth : Math.min(entry.width, Math.max(0, hitWidth - (entry.col ?? 0)));
+		if (width <= 0) continue;
+		hits.push({
+			row,
+			col,
+			width,
+			height,
+			node,
+			maxOffset,
+			...(entry.item === undefined ? {} : { item: entry.item }),
+			...(entry.act === undefined ? {} : { act: entry.act }),
+			...(entry.target === undefined ? {} : { data: entry.target }),
+		});
+	}
 	return {
-		rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width),
+		rows: box,
+		hits,
 		...(cursor ? { cursor } : {}),
 	};
 }
@@ -1009,3 +1234,57 @@ export function hiddenAskRow(cx: PaintContext, title: string, summary: string): 
 }
 
 defineAskCardLook("omp.html-form", paintHtmlForm);
+
+defineAskCardMouse("omp.html-form", (node, mouse, _at, cx, hit) => {
+	const look = (node.props() as { term?: HtmlFormLook }).term;
+	const model = look?.model;
+	if (!model) return true;
+	const step = wheelStep(mouse);
+	if (step !== 0) {
+		look.onInteract?.();
+		model.wheel(step, hit.maxOffset ?? 0);
+		return true;
+	}
+	if (mouse.action === "press" && mouse.button === "left") {
+		look.onInteract?.();
+		const target = hit.data as FormHitTarget | undefined;
+		if (target?.kind === "unhide") {
+			model.hidden.set(false);
+			model.claimKeys();
+			return true;
+		}
+		if (target?.kind === "dropdown-box") {
+			model.claimKeys();
+			return true;
+		}
+		if (target?.kind === "dropdown") {
+			model.pickDropdown(target.field, target.option);
+			return true;
+		}
+		if (target?.kind === "dropdown-toggle") {
+			model.toggleDropdown(target.field);
+			return true;
+		}
+		if (untrack(model.dropdown) !== undefined) {
+			model.dropdown.set(undefined);
+			model.claimKeys();
+			return true;
+		}
+		if (target?.kind === "choice") {
+			model.select(target.field, target.row, false);
+			return true;
+		}
+		if (target?.kind === "text") {
+			model.claimKeys();
+			if (untrack(model.active) !== target.field) model.open(target.field);
+			return true;
+		}
+		if (hit.act) {
+			cx.emit({ type: "action", key: cx.keypath, act: hit.act, mods: mouse.mods });
+			return true;
+		}
+		model.claimKeys();
+		return true;
+	}
+	return true;
+});
