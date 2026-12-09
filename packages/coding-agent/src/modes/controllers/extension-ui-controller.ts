@@ -49,6 +49,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -194,7 +195,8 @@ function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormD
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
 export class ExtensionUiController {
-	#extensionTerminalInputUnsubscribers = new Set<() => void>();
+	#extensionTerminalInputEntries = new Set<{ active: boolean; unsubscribe: () => void }>();
+	#unsubscribeBeforeSessionSwitch?: () => void;
 	#composerShapeDisposers: Array<() => void> = [];
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
@@ -298,6 +300,7 @@ export class ExtensionUiController {
 				},
 				vimState: () => this.#vimState(),
 				onVimChange: listener => {
+					const entry = { active: true, unsubscribe: () => {} };
 					const dispose = createRoot(disposeRoot => {
 						let initial = true;
 						effect(() => {
@@ -306,6 +309,7 @@ export class ExtensionUiController {
 								initial = false;
 								return;
 							}
+							if (!entry.active) return;
 							// A throwing extension listener must never abort the keystroke that changed the state.
 							untrack(() => {
 								try {
@@ -318,12 +322,14 @@ export class ExtensionUiController {
 						return disposeRoot;
 					});
 					// Torn down with the extension input listeners (session switch, shutdown), or by the caller.
-					const unsubscribe = (): void => {
-						this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
-						dispose();
+					entry.unsubscribe = dispose;
+					this.#extensionTerminalInputEntries.add(entry);
+					return (): void => {
+						entry.active = false;
+						if (this.#extensionTerminalInputEntries.delete(entry)) {
+							entry.unsubscribe();
+						}
 					};
-					this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
-					return unsubscribe;
 				},
 			},
 			get theme() {
@@ -362,6 +368,10 @@ export class ExtensionUiController {
 				{ signal },
 			);
 		});
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
+			this.#stageSessionSwitchTeardown(),
+		);
 
 		const extensionRunner = this.ctx.session.extensionRunner;
 		this.#syncExtensionComposerShapes();
@@ -427,15 +437,14 @@ export class ExtensionUiController {
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
-				this.ctx.clearTransientSessionUi();
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
 				if (!(await session.newSession({ parentSession: options?.parentSession }))) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
 				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
@@ -445,6 +454,9 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
@@ -467,7 +479,6 @@ export class ExtensionUiController {
 			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
-				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
 				const result = await session.switchSession(sessionPath, {
 					onModelFallback: warning => {
@@ -475,6 +486,9 @@ export class ExtensionUiController {
 					},
 				});
 				if (!result) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await this.#reloadTranscript();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
@@ -1708,7 +1722,9 @@ export class ExtensionUiController {
 	 * (decoded again, it continues to the older listeners and the focused view; empty drops it).
 	 */
 	addExtensionTerminalInputListener(handler: TerminalInputHandler): () => void {
+		const entry = { active: true, unsubscribe: () => {} };
 		const unsubscribe = this.ctx.interceptInput(event => {
+			if (!entry.active) return false;
 			const data =
 				event.type === "key"
 					? event.key.raw
@@ -1723,20 +1739,65 @@ export class ExtensionUiController {
 				kitty: this.ctx.shell.host?.driver.capabilities.kittyKeyboard,
 			});
 		});
-		this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
+		entry.unsubscribe = unsubscribe;
+		this.#extensionTerminalInputEntries.add(entry);
 		return () => {
-			unsubscribe();
-			this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+			entry.active = false;
+			if (this.#extensionTerminalInputEntries.delete(entry)) {
+				entry.unsubscribe();
+			}
 		};
+	}
+
+	disposeSessionSwitchSubscription(): void {
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = undefined;
 	}
 
 	clearHookWidgets(): void {
 		this.ctx.hud.widgets.clear();
 	}
 
+	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
+	#stageSessionSwitchTeardown(): SessionUiTeardown {
+		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
+		for (const entry of outgoingListeners) {
+			entry.active = false;
+		}
+		const outgoingWidgets = this.ctx.hud.widgets.snapshot();
+		this.ctx.hud.widgets.clear();
+		return {
+			commit: () => {
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.delete(entry)) {
+						entry.unsubscribe();
+					}
+				}
+			},
+			rollback: () => {
+				for (const entry of Array.from(this.#extensionTerminalInputEntries)) {
+					if (!outgoingListeners.has(entry)) {
+						entry.active = false;
+						this.#extensionTerminalInputEntries.delete(entry);
+						entry.unsubscribe();
+					}
+				}
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.has(entry)) {
+						entry.active = true;
+					}
+				}
+				this.ctx.hud.widgets.restore(outgoingWidgets);
+			},
+		};
+	}
+
 	clearExtensionTerminalInputListeners(): void {
-		for (const unsubscribe of this.#extensionTerminalInputUnsubscribers) unsubscribe();
-		this.#extensionTerminalInputUnsubscribers.clear();
+		for (const entry of this.#extensionTerminalInputEntries) {
+			entry.active = false;
+			entry.unsubscribe();
+		}
+		this.#extensionTerminalInputEntries.clear();
 	}
 
 	showExtensionError(extensionPath: string, error: string): void {
