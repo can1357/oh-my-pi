@@ -20,7 +20,7 @@ describe("dotenvFileNames", () => {
 describe("dotenvDefinesKey", () => {
 	let dir: TempDir;
 	beforeEach(() => {
-		dir = TempDir.createSync("@omp-launch-env-");
+		dir = TempDir.createSync("omp-launch-env-");
 	});
 	afterEach(async () => {
 		await dir.remove();
@@ -116,7 +116,7 @@ describe("bunEnvFiles", () => {
 	});
 
 	it("makes an empty --env-file flag skip the autoloaded files, as Bun does", async () => {
-		using dir = TempDir.createSync("@omp-launch-env-empty-");
+		using dir = TempDir.createSync("omp-launch-env-empty-");
 		await Bun.write(path.join(dir.path(), ".env"), "WANTED=1\n");
 		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", [])).toBe(true);
 		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", ["--env-file="])).toBe(false);

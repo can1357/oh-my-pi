@@ -317,7 +317,7 @@ describe("OSC 7577 program resume reporting", () => {
 			let dir: TempDir;
 			const cwd = process.cwd();
 			beforeEach(() => {
-				dir = TempDir.createSync("@omp-resume-fallback-");
+				dir = TempDir.createSync("omp-resume-fallback-");
 				process.chdir(dir.path());
 			});
 			afterEach(async () => {
@@ -372,7 +372,7 @@ describe("OSC 7577 program resume reporting", () => {
 			const value = JSON.stringify(["tern-kata", "--"]);
 			let dir: TempDir;
 			beforeEach(() => {
-				dir = TempDir.createSync("@omp-resume-prefix-");
+				dir = TempDir.createSync("omp-resume-prefix-");
 			});
 			afterEach(async () => {
 				await dir.remove();
