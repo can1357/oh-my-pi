@@ -96,7 +96,6 @@ import { type AgentSession, type AgentSessionEvent, type Prewalk, type PromptOpt
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
-import { isAsyncResultInjection } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
@@ -149,6 +148,7 @@ import {
 	endsRunOnYield,
 	PromptDispatchError,
 	remindUntilYield,
+	supersedesYield,
 } from "./yield-driver";
 import {
 	type AgentDefinition,
@@ -2336,18 +2336,19 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
-				// An async-result follow-up injected after a recorded yield
-				// supersedes that yield: its payload predates the job outcome the
-				// model is now being shown. Un-latch so the quiescence barrier's
-				// reminder ladder demands a fresh yield. Guarded on the run signal:
-				// once the run is completing, late injections must not destabilize
-				// the settled classification.
+				// An async result of a job that holds the run, injected after a
+				// recorded yield, supersedes that yield: its payload predates the job
+				// outcome the model is now being shown. Un-latch so the quiescence
+				// barrier's reminder ladder demands a fresh yield. A delivery made only
+				// of passive jobs (`cmd &`) never wakes the run and is just noted.
+				// Guarded on the run signal: once the run is completing, late
+				// injections must not destabilize the settled classification.
 				// Workpool items are final once accepted (`yield` refuses a resubmission),
 				// so there is no fresh yield to demand.
 				if (
 					yieldCalled &&
 					!abortSignal.aborted &&
-					isAsyncResultInjection(event.message) &&
+					supersedesYield(event.message) &&
 					!activeSession?.getWorkPoolYieldItems().length
 				) {
 					yieldCalled = false;
