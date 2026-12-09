@@ -101,6 +101,7 @@ import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
+import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
@@ -7820,6 +7821,7 @@ export class SessionMaintenance {
 			tokenizer: this.#tokenizer,
 			smolModel,
 			apiKey,
+			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
 			keepBoundaryId: latestCompaction?.firstKeptEntryId,
 			query,
 			targetTokens,
