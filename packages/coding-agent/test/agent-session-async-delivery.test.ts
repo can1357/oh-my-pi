@@ -11,6 +11,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as autoBackground from "@oh-my-pi/pi-coding-agent/async/auto-background";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { collectElapsedTails, tailCursors } from "@oh-my-pi/pi-coding-agent/async/wait-output";
@@ -528,8 +529,10 @@ describe("AgentSession owner-routed async delivery", () => {
 		);
 		// ~109 KB: well past the sink's inline budget, so its body elides the middle.
 		const expected = `${Array.from({ length: 20_000 }, (_, index) => index + 1).join("\n")}\n`;
+		// Promote at once without the 1s floor timeout, which would also be the run's whole deadline.
+		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
 		try {
-			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 1 });
+			const started = await bash.execute("raw-followup", { command: "seq 1 20000; exit 3", timeout: 60 });
 			const jobId = started.details?.async?.jobId;
 			if (!jobId) throw new Error("Expected background job");
 			await settleOwnedJobs(manager);
@@ -545,6 +548,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			if (!linkedPath) throw new Error("Expected linked artifact on disk");
 			expect(await Bun.file(linkedPath).text()).toBe(expected);
 		} finally {
+			promote.mockRestore();
 			await session.dispose();
 			await store.close();
 		}

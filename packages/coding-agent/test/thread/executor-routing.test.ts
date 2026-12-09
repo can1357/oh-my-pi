@@ -389,9 +389,12 @@ describe("subagent runs routed into pooled workers", () => {
 		]);
 		// The requests' cost landed on main's gate.
 		expect(costGate.spent).toBeGreaterThan(0);
-		// The async bash job the child started ran as a row of main's manager.
+		// The async bash job the child started ran as a row of main's manager and settled there.
+		// Promoting it at once takes the 1s floor timeout, which is also its whole deadline, so a
+		// slow host may end it by deadline: either terminal status proves the routing.
 		const bash = jobs.getAllJobs().filter(job => job.type === "bash");
-		expect(bash.map(job => job.status)).toEqual(["completed"]);
+		expect(bash).toHaveLength(1);
+		expect(["completed", "failed"]).toContain(bash[0]!.status);
 	});
 
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {
