@@ -40,6 +40,7 @@
 - Tool command `--help` now lists map parameters as `<JSON_OBJECT>` flags, and those flags accept a JSON object ([#22307](https://github.com/can1357/oh-my-pi/issues/22307))
 - Python programs run by the bash tool no longer see omp's touch-hook module `_omp_pyhook` in `sys.modules` ([#22309](https://github.com/can1357/oh-my-pi/issues/22309))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
+- Pressing Enter on an empty composer again while the interrupt's queued message is being sent no longer cancels it and leaves an extra empty "Interrupted by user" reply
 - The connection line now shows when you open an agent whose request is already waiting or stalled
 - A reply whose stream answered and then sent nothing now keeps its "stream silent" note
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
