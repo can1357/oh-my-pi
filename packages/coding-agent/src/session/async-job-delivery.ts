@@ -9,7 +9,6 @@
  * This replaces the old single hardwired `onJobComplete` closure that routed
  * every completion — regardless of owner — into the first top-level session.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -33,14 +32,6 @@ import { truncateMiddle } from "../tools/streaming-output";
  * yield: a result injected after the yield supersedes that yield's payload.
  */
 export const ASYNC_RESULT_MESSAGE_TYPE = "async-result";
-
-/**
- * True when `message` is the session-injected async-result follow-up ({@link ASYNC_RESULT_MESSAGE_TYPE}): the
- * transcript-ordered signal that a background job outcome landed after whatever the model said before it.
- */
-export function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
-	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
-}
 
 /** Result payloads longer than this spill to an artifact with an inline preview. */
 export const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
