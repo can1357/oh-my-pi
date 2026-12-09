@@ -115,7 +115,7 @@
 - `omp size-bench` gives models that reason despite disabled reasoning enough room to answer and marks truncated non-answers as unscored.
 - Anthropic remote compaction preserves retained tool results in summaries when an extension adds messages through a `context` hook ([#22308](https://github.com/can1357/oh-my-pi/issues/22308)).
 - `edit.autoRepair` no longer overwrites concurrent saves. Auto-repair and magic edits also omit prompt and reply contents from `model_usage.completion` entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
-- Ctrl+O on an edit's approval prompt reaches the transcript's tool-output expansion, growing the pending edit's preview, instead of toggling the prompt's own details, when those would show nothing the prompt does not already show in full; a row the prompt cuts at its edge, such as a long one-line command, still expands in place ([#11638](https://github.com/can1357/oh-my-pi/issues/11638)).
+- In the terminal, Ctrl+O on an approval prompt that already shows every detail (such as an edit's file name) expands the transcript's tool output, so a pending edit's diff preview grows, instead of toggling the prompt's details ([#22375](https://github.com/can1357/oh-my-pi/pull/22375) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
 
 ## [19.4.9] - 2026-12-08
 

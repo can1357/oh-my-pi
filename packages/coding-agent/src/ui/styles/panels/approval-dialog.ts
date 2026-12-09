@@ -16,16 +16,6 @@ import { expandKeyLabel } from "../../keys/hints";
 
 const DETAIL_ROWS = 8;
 
-/**
- * Whether a dialog `width` cells wide cuts any of the collapsed detail `rows` (one line each, ending
- * in `…` at the edge), as the painter below lays them out: inside the box, less a scrollbar cell
- * once they scroll.
- */
-export function approvalRowsClip(width: number, rows: readonly string[]): boolean {
-	const inner = width - 4 - (rows.length > DETAIL_ROWS ? 1 : 0);
-	return rows.some(row => visibleWidth(row) > inner);
-}
-
 interface ApprovalTerm {
 	readonly title: string;
 	readonly drafting: boolean;
@@ -33,6 +23,10 @@ interface ApprovalTerm {
 	/** Only a click, the approve keys and cancel answer; Enter never sends the draft. */
 	readonly strict: boolean;
 	readonly expandable: boolean;
+	/** The full details add rows to the summary. */
+	readonly adds: boolean;
+	/** Whether a collapsed row was cut where the terminal last painted it; the painter sets it. */
+	readonly clip: { cut?: boolean };
 	readonly expanded: boolean;
 	readonly offset: number;
 }
@@ -52,6 +46,9 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
+	// A row wider than the box ends in `…`: only Ctrl+O reveals the rest, so the dialog keeps the key.
+	const cut = lines.some(line => visibleWidth(line) > (lines.length > DETAIL_ROWS ? inner - 1 : inner));
+	if (term.clip && !term.expanded) term.clip.cut = cut;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)
@@ -94,7 +91,8 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 					approve,
 					deny,
 				];
-	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
+	if (term.expandable && (term.expanded || term.adds || cut))
+		hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
 	// A draft holds the keys: no scrolling, and typing already steers.
 	if (!term.drafting) {
 		if (lines.length > DETAIL_ROWS)

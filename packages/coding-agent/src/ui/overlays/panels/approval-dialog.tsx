@@ -4,7 +4,9 @@
  * rest as scrolling details, command segments tinted by whether a rule
  * allowed them), the choices (remember across sessions, per-grant scopes,
  * once, for the session, deny), and Deny/Approve buttons; `Details` swaps in
- * the full prompt when there is one.
+ * the full prompt when there is one. When the prompt already shows every
+ * detail whole (nothing added, no row cut where the terminal painted it),
+ * the expand key stays the transcript's tool-output toggle.
  *
  * Enter and the approve keys are ignored for {@link APPROVE_ARM_MS} after the
  * prompt opens, so a key already in flight cannot answer it. With a draft
@@ -18,7 +20,6 @@ import {
 	type JSXNode,
 	type KeyEvent,
 	type PasteEvent,
-	nativeRendering,
 	onCleanup,
 	type ScrollRequest,
 	signal,
@@ -29,7 +30,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
-import { approvalRowsClip } from "../../styles/panels/approval-dialog";
+import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appApproveKeys,
@@ -57,8 +58,6 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
-	/** Terminal columns the dialog spans, to tell which collapsed rows it cuts; without them any row may be cut. */
-	readonly columns?: Accessor<number>;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -131,16 +130,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const rows = summary.slice(1);
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
-	// Details reveal something when they add rows or wrap a row the summary cuts at the edge (a long
-	// command; any row while the width is unknown). Otherwise (an edit's `File:` row that fits) the
-	// expand key stays the transcript's, which grows the call's diff there (#11638).
+	// Ctrl+O reveals something when the full details add rows, or wrap a row the terminal cut where it last
+	// painted the box (a long command; unpainted, under the native renderer, any row may be cut). Otherwise
+	// (an edit's `File:` row that fits) it stays the transcript's, which grows the call's diff there (#11638).
 	const adds = full !== undefined && full.join("\n") !== rows.join("\n");
-	const expandable = (): boolean => {
-		if (full === undefined) return false;
-		if (adds || expanded()) return true;
-		const columns = options.columns?.();
-		return columns === undefined || nativeRendering() || approvalRowsClip(columns, rows);
-	};
+	const clip: { cut?: boolean } = {};
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -204,11 +198,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		);
 	};
 	const toggle = () => {
-		if (!untrack(expandable)) return;
+		if (!full) return;
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const details = (): string[] => (expanded() && full ? full : rows);
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
 	let timer: Timer | undefined;
@@ -239,7 +233,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
-				expandable: expandable(),
+				expandable: full !== undefined,
+				adds,
+				clip,
 				expanded: expanded(),
 				offset: offset(),
 			})}
@@ -251,7 +247,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!untrack(expandable)) return false;
+					if (!full || (!untrack(expanded) && !adds && clip.cut === false)) return false;
 					toggle();
 					return true;
 				}
@@ -363,18 +359,14 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				{options.timeout !== undefined && <elapsed format="short" age={-options.timeout} />}
 				<spacer grow={1} />
-				{() =>
-					expandable() && (
-						<ActionButton
-							id="expand"
-							label={() => (expanded() ? "Less" : "Details")}
-							title={() =>
-								`${expanded() ? "Summarize" : "Show every detail of"} this call  ${keyTitle(expandKey)}`
-							}
-							keys={kbdOf(expandKey)}
-						/>
-					)
-				}
+				{full && (
+					<ActionButton
+						id="expand"
+						label={() => (expanded() ? "Less" : "Details")}
+						title={() => `${expanded() ? "Summarize" : "Show every detail of"} this call  ${keyTitle(expandKey)}`}
+						keys={kbdOf(expandKey)}
+					/>
+				)}
 				<ActionButton
 					id="deny"
 					label="Deny"
