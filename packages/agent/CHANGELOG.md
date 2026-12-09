@@ -29,6 +29,7 @@
 ### Fixed
 
 - Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+- `onTurnEnd` hooks receive `continuesTurn`, true when the next request is the rest of the same turn (after a `pause_turn` reply, also one whose tool calls ran; the continuation of a tool call cut at the output limit; a soft tool requirement's forced call; or the nudge after a leaked tool call)
 
 ## [19.4.9] - 2026-12-08
 

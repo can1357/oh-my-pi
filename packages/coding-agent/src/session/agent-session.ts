@@ -3092,6 +3092,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#loopGuards.recordTurn(messages, context);
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
+			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
+			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
+			// a new turn: mid-run maintenance below then fits the history to the restored window before
+			// that turn's request. Not when the next request continues this turn (after a `pause_turn`
+			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
+			// continuation. An abort cancels the check's wait and leaves the model as it is.
+			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);

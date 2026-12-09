@@ -857,6 +857,7 @@ async function emitTurnEnd(
 		toolResults,
 		additionalMessages: [],
 		willContinue: false,
+		continuesTurn: false,
 		...context,
 	});
 }
@@ -1801,6 +1802,10 @@ async function runLoopBody(
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
+				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
+				// tool requirement, the continuation of a tool call cut at the output limit, a `pause_turn`
+				// reply (with or without tool calls that ran), or the nudge after a tool call leaked as text.
+				let continuesTurn = false;
 				if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
 					// A soft-required tool is pending but the model called something else
@@ -1843,6 +1848,7 @@ async function runLoopBody(
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
 					const executionResult = await executeToolCalls(
 						currentContext,
@@ -1896,6 +1902,7 @@ async function runLoopBody(
 					}
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						continuesTurn = true;
 					}
 				}
 
@@ -1908,6 +1915,8 @@ async function runLoopBody(
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
+					// The calls ran, but a paused reply leaves its turn open: the next request continues it.
+					if (hasMoreToolCalls && message.stopDetails?.type === "pause_turn") continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1921,6 +1930,7 @@ async function runLoopBody(
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1940,12 +1950,14 @@ async function runLoopBody(
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				}
 
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
+					continuesTurn,
 				});
 				turnOpen = false;
 
