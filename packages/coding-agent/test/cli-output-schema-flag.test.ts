@@ -6,7 +6,7 @@ import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -25,10 +25,18 @@ describe("--output-schema value resolution", () => {
 	});
 
 	it("reads inline JSON when the value starts with { and a file path otherwise", async () => {
-		expect(await resolveOutputSchema(`  ${JSON.stringify(SCHEMA)}\n`)).toEqual(SCHEMA);
+		expect(await resolveOutputSchema(`  ${JSON.stringify(SCHEMA)}\n`, tempDir.path())).toEqual(SCHEMA);
 		const file = tempDir.join("schema.json");
 		await Bun.write(file, JSON.stringify(SCHEMA));
-		expect(await resolveOutputSchema(file)).toEqual(SCHEMA);
+		expect(await resolveOutputSchema(file, tempDir.path())).toEqual(SCHEMA);
+	});
+
+	it("reads a relative schema path from the given launch directory, not the process directory", async () => {
+		await Bun.write(tempDir.join("relative-schema.json"), JSON.stringify(SCHEMA));
+		expect(await resolveOutputSchema("relative-schema.json", tempDir.path())).toEqual(SCHEMA);
+		await expect(resolveOutputSchema("relative-schema.json", tempDir.join("elsewhere"))).rejects.toThrow(
+			"file not found",
+		);
 	});
 
 	it.each([
@@ -37,6 +45,11 @@ describe("--output-schema value resolution", () => {
 		["a file that is not JSON", () => "NOT_JSON_FILE", "--output-schema: invalid JSON"],
 		["a schema no result can satisfy", () => '{"type":"nonsense"}', "--output-schema: invalid output schema"],
 		["a schema that constrains nothing", () => "TRUE_FILE", "does not constrain"],
+		[
+			"a schema with a $ref the yield tool cannot resolve",
+			() => '{"type":"object","properties":{"a":{"$ref":"#/$defs/missing"}}}',
+			"$ref that cannot be resolved",
+		],
 	])("reports %s as a usage error", async (_name, value, message) => {
 		let input = value();
 		if (input === "NOT_JSON_FILE" || input === "TRUE_FILE") {
@@ -44,12 +57,9 @@ describe("--output-schema value resolution", () => {
 			await Bun.write(file, input === "TRUE_FILE" ? "true" : "plain text");
 			input = file;
 		}
-		const error = await resolveOutputSchema(input).then(
-			() => undefined,
-			(caught: unknown) => caught,
-		);
-		expect(error).toBeInstanceOf(CliUsageError);
-		expect((error as CliUsageError).message).toContain(message);
+		const outcome = resolveOutputSchema(input, tempDir.path());
+		await expect(outcome).rejects.toBeInstanceOf(CliUsageError);
+		await expect(outcome).rejects.toThrow(message);
 	});
 });
 
@@ -77,32 +87,25 @@ describe("--output-schema launch shape", () => {
 describe("--output-schema session options", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
-	let session: AgentSession | undefined;
+	const sessions: AgentSession[] = [];
 	beforeAll(async () => {
 		tempDir = await TempDir.create("cli-output-schema-session-");
 		authStorage = createInMemoryAuthStorage();
 	});
 	afterAll(async () => {
-		await session?.dispose();
+		for (const session of sessions) await session.dispose();
 		authStorage.close();
 		await tempDir.remove();
 	});
 
-	it("makes --no-tools leave exactly the yield tool", async () => {
+	async function openSession(
+		...argv: string[]
+	): Promise<{ options: CreateAgentSessionOptions; session: AgentSession }> {
 		const settings = Settings.isolated();
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const args = parseArgs([
-			"--no-tools",
-			"--output-schema",
-			JSON.stringify(SCHEMA),
-			"--output-schema-mode",
-			"strict",
-			"-p",
-			"hi",
-		]);
 		const options = await buildSessionOptions(
-			args,
+			parseArgs([...argv, "--output-schema", JSON.stringify(SCHEMA), "--output-schema-mode", "strict", "-p", "hi"]),
 			[],
 			sessionManager,
 			modelRegistry,
@@ -111,8 +114,7 @@ describe("--output-schema session options", () => {
 			undefined,
 			SCHEMA,
 		);
-		expect(options).toMatchObject({ outputSchema: SCHEMA, outputSchemaMode: "strict", requireYieldTool: true });
-		({ session } = await createAgentSession({
+		const { session } = await createAgentSession({
 			...options,
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -127,8 +129,24 @@ describe("--output-schema session options", () => {
 			slashCommands: [],
 			rules: [],
 			skipPythonPreflight: true,
-		}));
+		});
+		sessions.push(session);
+		return { options, session };
+	}
+
+	it("makes --no-tools leave exactly the yield tool", async () => {
+		const { options, session } = await openSession("--no-tools");
+		expect(options).toMatchObject({ outputSchema: SCHEMA, outputSchemaMode: "strict", requireYieldTool: true });
 		expect(session.getEnabledToolNames()).toEqual(["yield"]);
+	});
+
+	it.each([
+		["--tools read", ["--tools", "read"]],
+		["--no-tools --tools read", ["--no-tools", "--tools", "read"]],
+	])("adds yield to the tools %s names", async (_name, argv) => {
+		const { session } = await openSession(...argv);
+		expect(session.getEnabledToolNames()).toContain("yield");
+		expect(session.getEnabledToolNames()).toContain("read");
 	});
 
 	it("leaves the session options untouched without the flag", async () => {

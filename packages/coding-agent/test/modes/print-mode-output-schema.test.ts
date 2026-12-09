@@ -14,6 +14,17 @@ import * as telemetryExport from "../../src/telemetry-export";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
 
 const SCHEMA = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
+const SECTIONS_SCHEMA = {
+	type: "object",
+	properties: { a: { type: "string" }, b: { type: "string" } },
+	required: ["a", "b"],
+};
+
+interface PrintedEvent {
+	type: string;
+	toolName?: string;
+	result?: { details?: { data?: unknown } };
+}
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
 
@@ -21,6 +32,12 @@ const yieldCall = (data: unknown): MockResponse => ({
 	content: [{ type: "toolCall", name: "yield", arguments: { data } }],
 });
 const prose = (text: string): MockResponse => ({ content: [text], stopReason: "stop" });
+const yieldSection = (label: string, data: unknown): MockResponse => ({
+	content: [{ type: "toolCall", name: "yield", arguments: { type: [label], data } }],
+});
+const yieldRaw = (args: Record<string, unknown>): MockResponse => ({
+	content: [{ type: "toolCall", name: "yield", arguments: args }],
+});
 
 describe("print mode with an output schema", () => {
 	let tempDir: TempDir;
@@ -57,7 +74,11 @@ describe("print mode with an output schema", () => {
 		vi.restoreAllMocks();
 	});
 
-	async function open(mock: MockModel, mode: "strict" | "permissive" | undefined): Promise<AgentSession> {
+	async function open(
+		mock: MockModel,
+		mode: "strict" | "permissive" | undefined,
+		extra: { schema?: unknown; deadline?: number; maxCost?: number } = {},
+	): Promise<AgentSession> {
 		const { session } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd: tempDir.path(),
@@ -65,26 +86,46 @@ describe("print mode with an output schema", () => {
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({ "retry.enabled": false, "compaction.enabled": false }),
+			settings: Settings.isolated({
+				"retry.enabled": false,
+				"compaction.enabled": false,
+				...(extra.maxCost === undefined ? {} : { "session.maxCost": extra.maxCost }),
+			}),
 			model: mock.model,
 			toolNames: [],
 			restrictToolNames: true,
-			outputSchema: SCHEMA,
+			outputSchema: extra.schema ?? SCHEMA,
 			outputSchemaMode: mode,
 			requireYieldTool: true,
+			deadline: extra.deadline,
 		});
 		return session;
 	}
 
 	async function run(
 		mock: MockModel,
-		options: { mode?: "text" | "json"; schemaMode?: "strict" | "permissive"; deadline?: number } = {},
+		options: {
+			mode?: "text" | "json";
+			schemaMode?: "strict" | "permissive";
+			deadline?: number;
+			/** Also arm the session's own deadline, as the CLI does. */
+			sessionDeadline?: boolean;
+			schema?: unknown;
+			messages?: string[];
+			maxCost?: number;
+		} = {},
 	): Promise<number> {
-		const session = await open(mock, options.schemaMode);
+		const schema = options.schema ?? SCHEMA;
+		const session = await open(mock, options.schemaMode, {
+			schema,
+			deadline: options.sessionDeadline ? options.deadline : undefined,
+			maxCost: options.maxCost,
+		});
 		return runPrintMode(session, {
 			mode: options.mode ?? "text",
 			initialMessage: "answer with the schema",
-			outputSchema: SCHEMA,
+			messages: options.messages,
+			outputSchema: schema,
 			outputSchemaMode: options.schemaMode,
 			deadline: options.deadline,
 		});
@@ -113,9 +154,7 @@ describe("print mode with an output schema", () => {
 			.join("")
 			.split("\n")
 			.filter(line => line.length > 0)
-			.map(
-				line => JSON.parse(line) as { type: string; toolName?: string; result?: { details?: { data?: unknown } } },
-			);
+			.map((line): PrintedEvent => JSON.parse(line));
 		const yielded = events.find(event => event.type === "tool_execution_end" && event.toolName === "yield");
 		expect(yielded?.result?.details?.data).toEqual({ answer: "42" });
 		expect(events.some(event => event.type === "structured_output")).toBe(false);
@@ -166,5 +205,89 @@ describe("print mode with an output schema", () => {
 		expect(await run(mock, { deadline: Date.now() + 20 })).toBe(1);
 		expect(mock.calls).toHaveLength(1);
 		expect(stderr.join("")).toContain("--max-time");
+	});
+
+	it("exits 1 with the model's reason when it aborts through yield", async () => {
+		const mock = createMockModel({ responses: [yieldRaw({ error: "cannot classify this input" })] });
+		expect(await run(mock)).toBe(1);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("cannot classify this input");
+	});
+
+	it("assembles incremental sections and ends the ladder on the terminal finalize", async () => {
+		const mock = createMockModel({
+			responses: [
+				yieldSection("a", "1"),
+				prose("section a sent"),
+				yieldSection("b", "2"),
+				prose("section b sent"),
+				yieldRaw({ type: "result" }),
+			],
+		});
+		expect(await run(mock, { schema: SECTIONS_SCHEMA })).toBe(0);
+		expect(stdout.join("")).toBe('{"a":"1","b":"2"}\n');
+		expect(mock.calls).toHaveLength(5);
+	});
+
+	it("ends the run on a section yielded by the forced last reminder", async () => {
+		const mock = createMockModel({
+			responses: [prose("one"), prose("two"), prose("three"), yieldSection("answer", "forced"), prose("extra")],
+		});
+		expect(await run(mock)).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"forced"}\n');
+		// The pinned tool choice would keep the model submitting sections: no turn follows the forced one.
+		expect(mock.calls).toHaveLength(4);
+		expect(stderr.join("")).not.toContain("finished without calling yield");
+	});
+
+	it("stops reminding when the session deadline passes during a reminder turn", async () => {
+		const mock = createMockModel({
+			responses: [prose("first")],
+			handler: () => ({ ...prose("too slow"), delayMs: 10_000 }),
+		});
+		expect(await run(mock, { deadline: Date.now() + 1000, sessionDeadline: true })).toBe(1);
+		expect(mock.calls).toHaveLength(2);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("--max-time");
+	});
+
+	it("abandons a reminder that outlives --max-time instead of waiting for it", async () => {
+		const mock = createMockModel({
+			responses: [prose("first")],
+			handler: () => ({ ...prose("too slow"), delayMs: 10_000 }),
+		});
+		const started = Date.now();
+		expect(await run(mock, { deadline: started + 600 })).toBe(1);
+		expect(Date.now() - started).toBeLessThan(5000);
+		expect(mock.calls).toHaveLength(2);
+		expect(stderr.join("")).toContain("--max-time");
+	});
+
+	it("exits 3 when the cost cap refuses a reminder", async () => {
+		const costly = (): MockResponse => ({ ...prose("no yield"), usage: { cost: { total: 0.6 } } });
+		const mock = createMockModel({ handler: costly });
+		expect(await run(mock, { maxCost: 1 })).toBe(3);
+		expect(mock.calls).toHaveLength(2);
+		expect(stdout.join("")).toBe("");
+	});
+
+	it("prints the last prompt's yield and never an earlier prompt's", async () => {
+		const mock = createMockModel({
+			responses: [yieldCall({ answer: "first" }), prose("second prompt, no tool"), yieldCall({ answer: "second" })],
+		});
+		expect(await run(mock, { messages: ["second question"] })).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"second"}\n');
+		expect(mock.calls).toHaveLength(3);
+	});
+
+	it("fails a later prompt that never yields instead of printing the earlier prompt's yield", async () => {
+		const mock = createMockModel({
+			responses: [yieldCall({ answer: "first" })],
+			handler: () => prose("second prompt, still no tool"),
+		});
+		expect(await run(mock, { messages: ["second question"] })).toBe(1);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("without calling yield");
+		expect(mock.calls).toHaveLength(5);
 	});
 });

@@ -8,7 +8,16 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, prompt, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import {
+	$flag,
+	errorMessage,
+	isRecord,
+	logger,
+	postmortem,
+	prompt,
+	sanitizeText,
+	stringifyJsonLine,
+} from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -24,9 +33,10 @@ import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/pa
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import printYieldReminderTemplate from "../prompts/system/print-yield-reminder.md" with { type: "text" };
-import { finalizeSubprocessOutput } from "../task/executor";
+import { finalizeSubprocessOutput, isAsyncResultInjection } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
+import { resetYieldTurnState } from "../tools/yield";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
@@ -83,6 +93,11 @@ export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
 
 /** Reminders sent to a model that stopped without yielding; the last one forces the `yield` tool. */
 const MAX_YIELD_REMINDERS = 3;
+
+/** Whether `value` is the item the `yield` handler extracts from a successful or aborted call. */
+function isYieldItem(value: unknown): value is YieldItem {
+	return isRecord(value) && (value.status === "success" || value.status === "aborted");
+}
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -402,10 +417,25 @@ async function runPrintModeCore(
 	const schemaRun = options.outputSchema !== undefined;
 	const yieldItems: YieldItem[] = [];
 	let yielded = false;
+	// The run was aborted on purpose after a forced final section yield delivered the result.
+	let yieldAbortSent = false;
 	const yieldHandler = schemaRun ? subprocessToolRegistry.getHandler("yield") : undefined;
+	/** Forget the recorded result: a new prompt, or a background result that supersedes it, demands a fresh yield. */
+	const resetYieldState = (): void => {
+		if (!schemaRun) return;
+		yieldItems.length = 0;
+		yielded = false;
+		yieldAbortSent = false;
+		resetYieldTurnState(session.getToolByName("yield"));
+	};
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
+		if (yieldHandler && event.type === "message_start" && yielded && isAsyncResultInjection(event.message)) {
+			// A background result arriving after a recorded yield supersedes it, as in the task executor:
+			// the model must yield again, and the ladder demands it if it does not.
+			resetYieldState();
+		}
 		if (yieldHandler && event.type === "tool_execution_end" && event.toolName === "yield") {
 			const item = yieldHandler.extractData?.({
 				toolName: event.toolName,
@@ -413,13 +443,17 @@ async function runPrintModeCore(
 				args: {},
 				result: event.result,
 				isError: event.isError,
-			}) as YieldItem | undefined;
-			if (item) {
+			});
+			if (isYieldItem(item)) {
 				yieldItems.push(item);
-				// An incremental section does not end the run unless it is the forced final yield or completes it.
 				const incremental = Array.isArray(item.type) && item.type.length > 0;
-				if (!incremental || item.complete === true || item.status === "aborted" || session.forcedFinalYield) {
-					yielded = true;
+				const forcedFinal = session.forcedFinalYield;
+				// An incremental section does not end the run unless it is the forced final yield or completes it.
+				if (!incremental || item.complete === true || item.status === "aborted" || forcedFinal) yielded = true;
+				if (incremental && forcedFinal && item.complete !== true) {
+					// The pinned tool choice would keep the model submitting sections: end the run, as the executor does.
+					yieldAbortSent = true;
+					session.abort().catch(error => logger.debug("Print yield abort failed", { error: errorMessage(error) }));
 				}
 			}
 		}
@@ -517,6 +551,7 @@ async function runPrintModeCore(
 			reportStrictFailure();
 			return false;
 		}
+		resetYieldState();
 		writeTextWorkingIndicator();
 		if (mode === "text") session.setTextOutputCommitted(false);
 		return true;
@@ -581,35 +616,96 @@ async function runPrintModeCore(
 	// so the wait races it; reaching it cancels the jobs and any pending retry
 	// (dispose below) and fails the run. Signal teardown disposes the session, which
 	// ends the wait.
-	let asyncWaitExpired = false;
-	if (admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings)) {
-		const { deadline } = options;
-		const deadlineReached = Promise.withResolvers<true>();
-		// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
-		// is valid: wait in bounded slices and recheck the absolute deadline after each one.
-		let deadlineTimer: NodeJS.Timeout | undefined;
-		const armDeadline = (): void => {
-			if (deadline === undefined) return;
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) deadlineReached.resolve(true);
-			else deadlineTimer = setTimeout(armDeadline, Math.min(remaining, MAX_TIMER_MS));
-		};
-		armDeadline();
-		// Dispose cancels the jobs and retry recovery; an abandoned wait then resolves or rejects unobserved.
-		const expires = async (work: Promise<void>): Promise<boolean> => {
-			if (!(await Promise.race([work.then(() => false), deadlineReached.promise]))) return false;
-			work.catch(() => {});
-			return true;
-		};
-		try {
-			// A run that ended just as the deadline fired is complete: its answer stands.
-			asyncWaitExpired = (await expires(session.waitForRunEnd())) && session.isRunActive;
-		} finally {
-			clearTimeout(deadlineTimer);
-		}
-		if (asyncWaitExpired) {
+	let deadlineExpired = false;
+	const printWake = admittedAgentTurn && !strictMCPFailure && cfgAsyncPrintWake.get(session.settings);
+	// A schema run also spends reminder turns, which the same deadline must be able to stop.
+	const remindsForYield = schemaRun && admittedAgentTurn && !strictMCPFailure;
+	const deadlineReached = Promise.withResolvers<true>();
+	// setTimeout overflows past 2^31-1 ms and fires in ~1 ms (#12375), and `--max-time 600h`
+	// is valid: wait in bounded slices and recheck the absolute deadline after each one.
+	let deadlineTimer: NodeJS.Timeout | undefined;
+	const armDeadline = (): void => {
+		if (options.deadline === undefined) return;
+		const remaining = options.deadline - Date.now();
+		if (remaining <= 0) deadlineReached.resolve(true);
+		else deadlineTimer = setTimeout(armDeadline, Math.min(remaining, MAX_TIMER_MS));
+	};
+	// Dispose cancels the jobs and retry recovery; an abandoned wait then resolves or rejects unobserved.
+	const expires = async (work: Promise<void>): Promise<boolean> => {
+		if (!(await Promise.race([work.then(() => false), deadlineReached.promise]))) return false;
+		work.catch(() => {});
+		return true;
+	};
+	/** Wait for the run to end, background wakes included, within the deadline. */
+	const settleRun = async (): Promise<void> => {
+		if (!printWake) return;
+		// A run that ended just as the deadline fired is complete: its answer stands.
+		deadlineExpired = (await expires(session.waitForRunEnd())) && session.isRunActive;
+		if (deadlineExpired) {
 			writeStderrLine("Error: --max-time reached before the run ended; any running jobs were cancelled.");
 		}
+	};
+	try {
+		if (printWake || remindsForYield) armDeadline();
+		await settleRun();
+
+		// A top-level model often ends with prose instead of the `yield` the schema run needs. Remind it up
+		// to MAX_YIELD_REMINDERS times, forcing the tool on the last one, as the task executor does. Every
+		// reminder starts only once the run has ended, and the last one is followed by the same wait, so no
+		// job a reminder turn started is cancelled unseen. A provider error, the cost cap, the `--max-time`
+		// deadline or signal teardown ends the ladder: another prompt would hit the same wall.
+		if (remindsForYield) {
+			const yieldToolChoice = buildNamedToolChoice("yield", session.model);
+			let attempt = 0;
+			while (!yielded && !deadlineExpired && attempt < MAX_YIELD_REMINDERS) {
+				if (signalTeardownActive()) break;
+				if (options.deadline !== undefined && Date.now() >= options.deadline) {
+					deadlineExpired = true;
+					writeStderrLine("Error: --max-time reached before the model called yield.");
+					break;
+				}
+				const last = session.getLastAssistantMessage();
+				if (!last || last.stopReason === "error") break;
+				if (session.costCapRefusal !== costCapRefusalBeforeTurn) break;
+				attempt++;
+				const final = attempt === MAX_YIELD_REMINDERS;
+				const reminder = prompt.render(printYieldReminderTemplate, {
+					attempt,
+					maxAttempts: MAX_YIELD_REMINDERS,
+					final,
+				});
+				// The last chance: the next accepted yield ends the run even when it is an incremental section.
+				if (final) session.forcedFinalYield = true;
+				let failed = false;
+				const turn = (async (): Promise<void> => {
+					try {
+						await session.prompt(reminder, {
+							attribution: "agent",
+							synthetic: true,
+							runCommands: false,
+							...(final && yieldToolChoice ? { toolChoice: yieldToolChoice } : {}),
+						});
+						await session.waitForIdle();
+					} catch (error) {
+						failed = true;
+						if (!signalTeardownActive()) {
+							writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
+						}
+					} finally {
+						session.forcedFinalYield = false;
+					}
+				})();
+				if ((await expires(turn)) && !(yielded && !session.isRunActive)) {
+					deadlineExpired = true;
+					writeStderrLine("Error: --max-time reached before the model called yield.");
+					break;
+				}
+				if (failed) break;
+				await settleRun();
+			}
+		}
+	} finally {
+		clearTimeout(deadlineTimer);
 	}
 
 	// From this point onward a late blocker must be recorded without starting a
@@ -617,48 +713,7 @@ async function runPrintModeCore(
 	session.prepareForHeadlessAdvisorDrain();
 	// Past --max-time a follow-up turn can still sit in retry backoff, which this wait
 	// includes and only dispose cancels: skip it so teardown can run.
-	if (!asyncWaitExpired) await session.waitForIdle();
-
-	// A top-level model often ends with prose instead of the `yield` the schema run needs. Remind it up
-	// to MAX_YIELD_REMINDERS times, forcing the tool on the last one. A provider error, abort, cost cap,
-	// the `--max-time` deadline or signal teardown ends the ladder: another prompt would hit the same wall.
-	if (schemaRun && admittedAgentTurn && !strictMCPFailure && !asyncWaitExpired) {
-		const yieldToolChoice = buildNamedToolChoice("yield", session.model);
-		for (let attempt = 1; attempt <= MAX_YIELD_REMINDERS && !yielded; attempt++) {
-			if (signalTeardownActive()) break;
-			if (options.deadline !== undefined && Date.now() >= options.deadline) {
-				writeStderrLine("Error: --max-time reached before the model called yield.");
-				break;
-			}
-			const last = session.getLastAssistantMessage();
-			if (!last || last.stopReason === "error" || last.stopReason === "aborted") break;
-			if (session.costCapRefusal !== costCapRefusalBeforeTurn) break;
-			const final = attempt === MAX_YIELD_REMINDERS;
-			const reminder = prompt.render(printYieldReminderTemplate, {
-				attempt,
-				maxAttempts: MAX_YIELD_REMINDERS,
-				final,
-			});
-			// The last chance: the next accepted yield ends the run even when it is an incremental section.
-			if (final) session.forcedFinalYield = true;
-			try {
-				await session.prompt(reminder, {
-					attribution: "agent",
-					synthetic: true,
-					runCommands: false,
-					...(final && yieldToolChoice ? { toolChoice: yieldToolChoice } : {}),
-				});
-				await session.waitForIdle();
-			} catch (error) {
-				writeStderrLine(
-					`Error: yield reminder failed: ${singleLine(error instanceof Error ? error.message : String(error))}`,
-				);
-				break;
-			} finally {
-				session.forcedFinalYield = false;
-			}
-		}
-	}
+	if (!deadlineExpired) await session.waitForIdle();
 
 	// Read via the session accessor, not the raw state tail: a classifier
 	// refusal is pruned from active context at settle, and an aborted turn
@@ -680,11 +735,22 @@ async function runPrintModeCore(
 		assistantMsg !== undefined &&
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
+		// The abort that ended a forced final section yield delivered the result; it is not a failure.
+		!(yieldAbortSent && yielded) &&
 		!signalTeardownActive();
 
 	// An output-schema run delivers its result from the `yield`, never from the assistant's prose.
 	let schemaFailed = false;
-	if (schemaRun && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (schemaRun && !terminalFailure && !strictMCPFailure && !deadlineExpired && !costCapped) {
+		// The base path's note for a run that stopped normally but carries an error message.
+		if (
+			mode === "text" &&
+			assistantMsg?.errorMessage &&
+			assistantMsg.stopReason !== "error" &&
+			assistantMsg.stopReason !== "aborted"
+		) {
+			process.stderr.write(`${sanitizeText(assistantMsg.errorMessage)}\n`);
+		}
 		const finalized = finalizeSubprocessOutput({
 			rawOutput: "",
 			exitCode: 0,
@@ -698,7 +764,10 @@ async function runPrintModeCore(
 		});
 		if (!finalized.hasYield) {
 			schemaFailed = true;
-			writeStderrLine("Error: the model finished without calling yield; no result was produced.");
+			// A signal ended the run before it could yield: postmortem owns that exit, not this diagnostic.
+			if (!signalTeardownActive()) {
+				writeStderrLine("Error: the model finished without calling yield; no result was produced.");
+			}
 		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
 			schemaFailed = true;
 			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
@@ -717,7 +786,7 @@ async function runPrintModeCore(
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
-	if (!schemaRun && mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (!schemaRun && mode === "text" && !terminalFailure && !strictMCPFailure && !deadlineExpired && !costCapped) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
@@ -741,12 +810,12 @@ async function runPrintModeCore(
 
 	// A turn-fatal exit cannot hold automation for the full normal drain budget. A run
 	// past --max-time skips the drain entirely: its jobs are still live until dispose.
-	if (!strictMCPFailure && !asyncWaitExpired) {
+	if (!strictMCPFailure && !deadlineExpired) {
 		// Print mode's drain budget covers a fallback-chain switch; the reviewer's
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
+			terminalFailure || costCapped || schemaFailed
 				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
 				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
@@ -789,7 +858,7 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired || schemaFailed) {
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || deadlineExpired || schemaFailed) {
 		return 1;
 	}
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
