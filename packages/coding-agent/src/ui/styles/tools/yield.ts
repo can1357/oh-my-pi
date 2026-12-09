@@ -1,13 +1,12 @@
 /** `yield`: a status box with the error, the data (JSON tree or Markdown source) and a note. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { boxTint, liveMark, nodePlain, nodeStyle, styledLines, tintBox } from "./agent-common";
-import { bracketed, expandHint, moreLinesHint } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
+import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, expandHint, moreLinesHint } from "./frame";
 import { defineToolLook, isExpanded, type ToolProps, toolProps } from "./look";
 
 /** Markdown source lines a collapsed box shows. */
@@ -24,13 +23,6 @@ export function statusHead(cx: PaintContext, props: ToolProps, mark = liveMark(c
 	return head;
 }
 
-/** Rows of a JSON tree, an expand hint (collapsed) or `…` (expanded) when cut. */
-export function jsonRows(theme: Theme, value: unknown, expanded: boolean): string[] {
-	const tree = jsonTreeRows(theme, value, expanded ? EXPANDED_TREE : COLLAPSED_TREE);
-	if (tree.truncated) tree.rows.push(expanded ? theme.fg("dim", "…") : expandHint(theme));
-	return tree.rows;
-}
-
 /** Body lines of a status box's children (wrapped later by the box). */
 export function statusBodyLines(node: UiNode, cx: PaintContext, expanded: boolean): string[] {
 	const theme = cx.theme;
@@ -39,9 +31,12 @@ export function statusBodyLines(node: UiNode, cx: PaintContext, expanded: boolea
 	for (const child of node.children()) {
 		const props = child.props() as { value?: unknown; text?: string };
 		switch (child.kind) {
-			case "json":
-				lines.push(...jsonRows(theme, props.value, expanded));
+			case "json": {
+				const tree = jsonRows(theme, props.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
+				lines.push(...tree.rows);
+				if (tree.cut) lines.push(expanded ? theme.fg("dim", "…") : expandHint(theme));
 				break;
+			}
 			case "md": {
 				const source = displayLines((props.text ?? "").trimEnd());
 				const shown = expanded ? source : source.slice(0, TEXT_ROWS_COLLAPSED);
