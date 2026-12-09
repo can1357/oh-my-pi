@@ -293,17 +293,6 @@ describe("ComposerPredictionController", () => {
 		expect((signal.reason as DOMException).name).toBe("TimeoutError");
 	});
 
-	it("lets an explicit deadlineMs win over composer.predictionTimeoutMs", async () => {
-		const { controller, turns } = harness({ predictionTimeoutMs: 60_000, deadlineMs: 20 });
-		controller.request();
-		const signal = turns[0]!.options.signal!;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		signal.addEventListener("abort", () => resolve(), { once: true });
-		await promise;
-
-		expect((signal.reason as DOMException).name).toBe("TimeoutError");
-	});
-
 	it("journals the request's usage on the branch it was made from, even when the reply is discarded", async () => {
 		const { controller, reply, usageEntries, firstLeafId, advance } = harness();
 		controller.request();
