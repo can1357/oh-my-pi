@@ -286,8 +286,10 @@ export interface SessionStorage {
 	 * {@link rename} does, and every key below its artifacts directory (the
 	 * transcript path without `.jsonl`: the saved draft, the draft-only marker,
 	 * subagent transcripts) to the same place below the destination's. A key
-	 * whose destination already holds one stays at the source, as a file-storage
-	 * merge leaves a name taken on both sides. Resolves with the renames it
+	 * whose destination this storage's index already holds stays at the
+	 * source, as a file-storage merge leaves a name taken on both sides; a
+	 * destination key another process wrote after this storage loaded its
+	 * index is replaced, as {@link rename} replaces. Resolves with the renames it
 	 * made, the transcript's first, so the caller can move them back. When a
 	 * rename fails, it tries to move back those it made; a failed rollback
 	 * reports both paths. Optional: a backend whose keys are local files omits
@@ -1902,7 +1904,9 @@ export function sessionKeyMoves(
  * Move the session `sessionPath` of `storage`, whose keys are `keys`, to
  * `nextSessionPath` with one {@link SessionStorage.rename} per key, the
  * transcript first ({@link sessionKeyMoves}). A key other than the transcript
- * whose destination `storage` already holds stays at the source. Resolves
+ * whose destination `storage.existsSync()` reports (for an indexed storage, a
+ * key its index holds) stays at the source; any other destination key is
+ * replaced by the rename. Resolves
  * with the renames it made. When one fails, tries to move those back
  * ({@link undoSessionKeyMoves}); a failed rollback reports the paths left moved.
  */

@@ -412,6 +412,64 @@ for (const { name, open, indexed } of STORES) {
 				expect(error?.message).toContain(`${newFile} -> ${oldFile}: backend down`);
 			});
 
+			it("keeps the manager on the moved transcript when the rollback cannot move it back, and the next write extends it", async () => {
+				const { manager, oldFile, newFile } = await sessionWithRows();
+				store.hook.failWhen = n => (n >= 3 ? new Error("backend down") : undefined);
+				await expect(manager.moveTo(cwdB, dirB)).rejects.toThrow("Failed to move session file and rollback: ");
+				// The backend is back; the session keeps working.
+				store.hook.failWhen = () => undefined;
+				manager.appendMessage({ role: "user", content: "after failed move", timestamp: 9 });
+				await manager.flush();
+				const managerFile = manager.getSessionFile();
+				const consumedDraft = await manager.consumeDraft();
+				await manager.close();
+
+				const fresh = await store.reopen();
+				const reopened = await SessionManager.open(newFile, dirB, fresh);
+				managers.push(reopened);
+				const entries = reopened.getEntries();
+				expect({
+					managerFile,
+					consumedDraft,
+					oldTranscript: fresh.existsSync(oldFile),
+					holds: [hasUserMessage(entries, "hello"), hasUserMessage(entries, "after failed move")],
+				}).toEqual({
+					managerFile: newFile,
+					consumedDraft: "unsent reply",
+					oldTranscript: false,
+					holds: [true, true],
+				});
+			});
+
+			it("keeps an entry made while the keys move in the moved transcript when moveTo's undo then fails", async () => {
+				const manager = await sessionWithDraft();
+				const oldFile = manager.getSessionFile()!;
+				const oldArtifacts = artifactsOf(oldFile);
+				await Bun.write(path.join(oldArtifacts, "local", "1.log"), "saved output");
+				// The transcript's and the draft's moves succeed; the local artifacts cannot move, and the
+				// backend fails the undo's moves of the draft and the transcript.
+				store.hook.failWhen = n => (n >= 3 ? new Error("backend down") : undefined);
+				await withArtifactsRenameDenied(oldArtifacts, () =>
+					expect(
+						moveParked(manager, () =>
+							manager.appendMessage({ role: "user", content: "during move", timestamp: 2 }),
+						),
+					).rejects.toThrow("Failed to move session file and rollback: "),
+				);
+				store.hook.failWhen = () => undefined;
+				const newFile = manager.getSessionFile()!;
+				await manager.close();
+
+				const fresh = await store.reopen();
+				const reopened = await SessionManager.open(newFile, dirB, fresh);
+				managers.push(reopened);
+				expect({
+					managerMoved: newFile !== oldFile,
+					oldTranscript: fresh.existsSync(oldFile),
+					holds: hasUserMessage(reopened.getEntries(), "during move"),
+				}).toEqual({ managerMoved: true, oldTranscript: false, holds: true });
+			});
+
 			const WINDOW_WRITES: ReadonlyArray<{
 				write: string;
 				run: (manager: SessionManager) => unknown;
