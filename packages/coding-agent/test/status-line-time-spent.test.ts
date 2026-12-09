@@ -2,7 +2,7 @@
  * `time_spent` status segment: how long the agent has actively worked this
  * session (not wall-clock). The status line accumulates only across
  * markActivityStart/markActivityEnd windows; an open window counts up live,
- * and `resetActiveTime` zeroes the meter for `/clear` and fresh sessions.
+ * and a new session zeroes the meter.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { disposeStatusLines, segmentText, statusFacts, statusLine, statusSession } from "./helpers/session-status-line";
@@ -97,12 +97,12 @@ describe("status line active-time accounting", () => {
 		expect(activeMs()).toBe(7_000);
 	});
 
-	it("resetActiveTime zeroes the total and drops an in-flight window for /clear", () => {
+	it("zeros the total and drops an in-flight window for a new session", () => {
 		const { line, activeMs, advance } = timedLine(4_000_000_000);
 		line.markActivityStart();
 		advance(10_000);
 		line.markActivityEnd();
-		line.resetActiveTime();
+		line.resetForNewSession();
 		expect(activeMs()).toBe(0);
 
 		// Starting after reset begins from zero, not the prior total.
@@ -113,7 +113,7 @@ describe("status line active-time accounting", () => {
 
 		line.markActivityStart();
 		advance(4_000);
-		line.resetActiveTime();
+		line.resetForNewSession();
 		// A stale markActivityEnd after the reset must not re-credit the dropped window.
 		advance(5_000);
 		line.markActivityEnd();

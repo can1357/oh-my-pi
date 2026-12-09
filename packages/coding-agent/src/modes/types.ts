@@ -199,8 +199,8 @@ export interface StatusLineModel extends StatusLineView {
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
 	refreshVcs(): void;
-	/** Restart the active-processing clock (new session, `/new`). */
-	resetActiveTime(): void;
+	/** Reset the status meters after the viewed session starts a new conversation. */
+	resetForNewSession(): void;
 	/** A turn started (the active clock runs). */
 	markActivityStart(): void;
 	/** The turn ended (the active clock stops). */
