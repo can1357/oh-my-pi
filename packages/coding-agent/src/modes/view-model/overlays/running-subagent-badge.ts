@@ -1,4 +1,4 @@
-import { type AgentHubRegistry, isSubagentDisplayRunning, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
+import { type AgentHubRegistry, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
 
 export interface RunningSubagentRegistrySource<T extends AgentHubRegistry = AgentHubRegistry> {
 	agentRegistry: T;
@@ -14,7 +14,7 @@ export function getRunningSubagentBadgeRegistry<T extends AgentHubRegistry>(
 export function getRunningSubagentBadgeAgentIds(registry: AgentHubRegistry): string[] {
 	return registry
 		.list()
-		.filter(ref => ref.kind === "sub" && isSubagentDisplayRunning(registry, ref))
+		.filter(ref => ref.kind === "sub" && ref.status === "running")
 		.map(ref => ref.id);
 }
 
