@@ -49,6 +49,7 @@
 ### Fixed
 
 - Long sessions no longer grow memory with every compaction: tool results, outputs and reasoning the model's context no longer holds move to a temporary file beside the session and load back when the tree, export or history needs them, so a session that compacted hundreds of times keeps about the memory of its current context
+- A bash or eval call that changes many files (such as an `rm -rf` of a large tree) no longer bloats memory and the transcript with a card per file: it shows cards for the first 32 changed files (up to 256 KiB of diffs) and a `+N more files changed` line for the rest
 - Fixed the working row staying on `Waiting for background work` with nothing left to wait for: a running `/tan` no longer holds the main session's turn open, and a paused turn ends as soon as its last background result is delivered or dropped
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
