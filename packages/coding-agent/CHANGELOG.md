@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- Fixed live dictation with a cached Whisper model failing on Windows with `LoadLibrary failed` when the voice activity detector loaded first ([#22342](https://github.com/can1357/oh-my-pi/issues/22342))
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
 - SDK task, Vibe, and extension subagents now save and reopen their transcripts through the parent session’s custom storage, so child history survives a restart along with the parent ([#22327](https://github.com/can1357/oh-my-pi/issues/22327))
