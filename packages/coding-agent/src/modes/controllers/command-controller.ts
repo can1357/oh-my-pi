@@ -1469,7 +1469,7 @@ export class CommandController {
 	}
 
 	async handleClearCommand(): Promise<void> {
-		await this.#runNewSessionFlow(undefined, "New session started");
+		await this.#runNewSessionFlow();
 	}
 
 	async handleFreshCommand(): Promise<void> {
