@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `stageFiles` waits up to 2 seconds for another git process to release the index lock instead of failing at once
 - Fixed built-in `mv -h` printing help and moving nothing: as on macOS, it now replaces a destination that is a symbolic link to a directory instead of moving into the directory (`mv -fh new current`). Help is `mv --help`.
 
 ### Changed
