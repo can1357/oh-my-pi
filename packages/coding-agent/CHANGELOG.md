@@ -19,6 +19,7 @@
 - Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
 - Added `omp mv --virtual`: relocates a project's OMP sessions, prompt history, and recaps for a directory you already moved, without touching the directory; sessions join any the destination already has
 - Added `display.stepSummaries`: a one-line plain-English caption above each tool-calling step's usage metrics (requires `display.showTokenUsage`), generated locally for read-only steps and otherwise by the `tiny` model role ([#17456](https://github.com/can1357/oh-my-pi/pull/17456) by [@wolfiesch](https://github.com/wolfiesch))
+- Added `display.stepSummaries`: a one-line plain-English caption above each tool-calling step's usage metrics (requires `display.showTokenUsage`), generated locally for read-only steps and otherwise by the `tiny` model role, which may be another provider unless `models.offline` is on; the request carries the user's request, clipped tool output, and thinking ([#17456](https://github.com/can1357/oh-my-pi/pull/17456) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 

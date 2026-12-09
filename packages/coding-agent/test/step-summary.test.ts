@@ -4,7 +4,8 @@ import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import {
 	buildStepDigest,
 	localStepSummary,
@@ -55,6 +56,21 @@ function toolResult(toolCallId: string, toolName: string, details: unknown, isEr
 		isError,
 		timestamp: 2,
 	};
+}
+
+/** A registered session secret: distinctive text, no real credential shape. */
+const SECRET = "stepdigestfixture".repeat(2);
+
+/** Whether `text` holds any 8-character stretch of `secret`. */
+function leaksSecret(text: string, secret: string): boolean {
+	for (let i = 0; i + 8 <= secret.length; i++) if (text.includes(secret.slice(i, i + 8))) return true;
+	return false;
+}
+
+/** The mask a session holding `SECRET` applies to text bound for a model. */
+function secretMask(): (text: string) => string {
+	const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
+	return text => obfuscator.obfuscate(text);
 }
 
 describe("localStepSummary", () => {
@@ -246,6 +262,46 @@ describe("buildStepDigest", () => {
 		expect(digest).toMatch(/Earlier steps: step 9998 z+…; step 9999 z+…\n/);
 		expect(digest).not.toContain("step 9997");
 	});
+
+	it("masks a secret before any field is cut, so one that straddles a cap is never sent in part", () => {
+		const step = {
+			request: `${"x".repeat(370)}${SECRET}`,
+			message: assistant([
+				{ type: "thinking", thinking: `${"x".repeat(1970)}${SECRET}` },
+				{ type: "text", text: `${"x".repeat(570)}${SECRET}` },
+				{ type: "toolCall", id: "a", name: "bash", arguments: { command: `${"x".repeat(250)}${SECRET}` } },
+			] as AssistantMessage["content"]),
+			toolResults: [result("a", `${"x".repeat(570)}${SECRET}`)],
+		};
+		const earlier = [`${"x".repeat(100)}${SECRET}`];
+		// Without the mask every field's cut leaves a stretch of the secret behind.
+		expect(leaksSecret(buildStepDigest(step, earlier) ?? "", SECRET)).toBe(true);
+
+		const digest = buildStepDigest(step, earlier, secretMask());
+		if (!digest) throw new Error("expected a digest");
+		expect(digest).toContain("Request: xxx");
+		expect(leaksSecret(digest, SECRET)).toBe(false);
+	});
+
+	it("masks a secret at the edge of the window read from a long, mostly blank field", () => {
+		const mask = secretMask();
+		const stubs: string[] = [];
+		// Every position of the window's end against the secret, plus words before it.
+		for (let pad = 2300; pad <= 2450; pad++) {
+			for (const lead of ["", "x".repeat(380)]) {
+				const digest = buildStepDigest(
+					{
+						message: assistant([{ type: "toolCall", id: "a", name: "bash", arguments: {} }]),
+						toolResults: [result("a", `${" ".repeat(pad - lead.length)}${lead}${SECRET}`)],
+					},
+					[],
+					mask,
+				);
+				if (leaksSecret(digest ?? "", SECRET)) stubs.push(`${pad}/${lead.length}`);
+			}
+		}
+		expect(stubs).toEqual([]);
+	});
 });
 
 describe("normalizeStepSummary", () => {
@@ -261,6 +317,11 @@ describe("normalizeStepSummary", () => {
 		expect(normalizeStepSummary(`Rewrote ${os.homedir()}/project/src/parser.ts`)).toBe(
 			"Rewrote ~/project/src/parser.ts",
 		);
+	});
+
+	it("cuts at the cap without splitting a surrogate pair", () => {
+		// The 119-character head ends between the halves of the emoji: neither half may survive alone.
+		expect(normalizeStepSummary(`${"a".repeat(118)}\ud83d\ude00 and more`)).toBe(`${"a".repeat(118)}…`);
 	});
 });
 
@@ -292,9 +353,17 @@ describe("StepSummarizer requests", () => {
 	const model = { provider: "deepseek", id: "deepseek-flash", api: "openai-completions" } as Model;
 	const registry = {
 		getAvailable: () => [model],
+		getAvailableForProviders: (providers: ReadonlySet<string>) => [model].filter(m => providers.has(m.provider)),
 		getApiKey: async () => "key",
 		resolver: () => "key",
 	} as unknown as ModelRegistry;
+	const stop = (text: string) =>
+		({
+			role: "assistant",
+			content: [{ type: "text", text }],
+			stopReason: "stop",
+			usage: { cost: { total: 0 } },
+		}) as never;
 	const step = {
 		message: assistant([{ type: "toolCall", id: "a", name: "bash", arguments: { command: "bun check" } }]),
 		toolResults: [result("a", "ok")],
@@ -364,17 +433,21 @@ describe("StepSummarizer requests", () => {
 
 	it("sends nothing once the session's cost cap is reached", async () => {
 		const complete = vi.spyOn(ai, "completeSimple");
-		const costGate = { check: () => ({ reason: "cap" }), record: vi.fn() } as unknown as CostGateApi;
+		const settings = Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" }, "session.maxCost": 0.01 });
+		const onUnavailable = vi.fn();
+		const gate = new CostGate(settings, 1, () => {});
 		const service = new StepSummarizer({
-			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			settings,
 			registry,
 			sessionId: "s",
-			costGate: () => costGate,
+			costGate: () => gate,
+			onUnavailable,
 		});
 
 		expect(await service.summarize(step)).toBeUndefined();
 
 		expect(complete).not.toHaveBeenCalled();
+		expect(onUnavailable).not.toHaveBeenCalled();
 	});
 
 	it("charges each reply to the cost gate and hands it over for the usage journal", async () => {
@@ -385,18 +458,14 @@ describe("StepSummarizer requests", () => {
 			usage: { cost: { total: 0.002 } },
 		} as never;
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply);
-		const record = vi.fn();
+		const settings = Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } });
+		const gate = new CostGate(settings, 0, () => {});
 		const onUsage = vi.fn();
-		const service = new StepSummarizer({
-			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
-			registry,
-			sessionId: "s",
-			costGate: () => ({ check: () => undefined, record }) as unknown as CostGateApi,
-		});
+		const service = new StepSummarizer({ settings, registry, sessionId: "s", costGate: () => gate });
 
 		expect(await service.summarize(step, onUsage)).toBe("Ran the build checks; all passed");
 
-		expect(record).toHaveBeenCalledWith(0.002);
+		expect(gate.spent).toBe(0.002);
 		expect(onUsage).toHaveBeenCalledWith(reply);
 	});
 
@@ -424,5 +493,97 @@ describe("StepSummarizer requests", () => {
 		const options = complete.mock.calls[0]?.[2];
 		expect(options?.maxInFlightRequests).toEqual({ deepseek: 1 });
 		expect(options?.sessionId).toBe("s-step-summary");
+	});
+
+	it("tries the role's fallback chain when its primary model errors", async () => {
+		const backup = { provider: "deepseek", id: "deepseek-backup", api: "openai-completions" } as Model;
+		const chained = { ...registry, getAvailable: () => [model, backup] } as unknown as ModelRegistry;
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockImplementation(async used =>
+				used.id === "deepseek-flash" ? failure(500, "500 Internal Server Error") : stop("Ran the build checks"),
+			);
+		const onUnavailable = vi.fn();
+		const service = new StepSummarizer({
+			settings: Settings.isolated({
+				modelRoles: { tiny: "deepseek/deepseek-flash" },
+				"retry.fallbackChains": { tiny: ["deepseek/deepseek-backup"] },
+			}),
+			registry: chained,
+			sessionId: "s",
+			onUnavailable,
+		});
+
+		expect(await service.summarize(step)).toBe("Ran the build checks");
+
+		expect(complete.mock.calls.map(call => call[0].id)).toEqual(["deepseek-flash", "deepseek-backup"]);
+		expect(onUnavailable).not.toHaveBeenCalled();
+	});
+
+	it("journals an on-device model's reply only when it produced a caption", async () => {
+		const local = { provider: "local", id: "tiny-local", api: "local-inference" } as Model;
+		const complete = vi.spyOn(ai, "completeSimple");
+		const onUsage = vi.fn();
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "local/tiny-local" } }),
+			registry: { ...registry, getAvailable: () => [local] } as unknown as ModelRegistry,
+			sessionId: "s",
+		});
+
+		complete.mockResolvedValueOnce(failure(500, "worker never started"));
+		expect(await service.summarize(step, onUsage)).toBeUndefined();
+		expect(onUsage).not.toHaveBeenCalled();
+
+		const reply = stop("Ran the build checks");
+		complete.mockResolvedValueOnce(reply);
+		expect(await service.summarize(step, onUsage)).toBe("Ran the build checks");
+		expect(onUsage).toHaveBeenCalledWith(reply);
+	});
+
+	it("masks a registered secret in every field of the digest it sends, however a cut falls", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(stop("Ran the build checks"));
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			obfuscator: () => obfuscator,
+		});
+
+		await service.summarize({
+			request: `${"x".repeat(370)}${SECRET}`,
+			message: assistant([
+				{ type: "text", text: `${"x".repeat(570)}${SECRET}` },
+				{ type: "toolCall", id: "a", name: "bash", arguments: { command: `${"x".repeat(250)}${SECRET}` } },
+			]),
+			toolResults: [result("a", `${"x".repeat(570)}${SECRET}`)],
+		});
+
+		expect(complete).toHaveBeenCalledTimes(1);
+		const sent = JSON.stringify(complete.mock.calls[0]?.[1]);
+		expect(sent).toContain("Request: ");
+		expect(leaksSecret(sent, SECRET)).toBe(false);
+	});
+
+	it("keeps a secret out of the earlier-steps list when a caption that named it was cut", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce(stop(`${"y".repeat(100)} ${obfuscator.obfuscate(SECRET)}`))
+			.mockResolvedValue(stop("Ran the build checks"));
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			obfuscator: () => obfuscator,
+		});
+
+		// The caption shown on screen restores the secret; the digest of the next step must not carry its stub.
+		expect(await service.summarize(step)).toContain(SECRET.slice(0, 8));
+		await service.summarize({ ...step, message: { ...step.message, timestamp: 5 } });
+
+		const sent = JSON.stringify(complete.mock.calls[1]?.[1]);
+		expect(sent).toContain("Earlier steps: yyyy");
+		expect(leaksSecret(sent, SECRET)).toBe(false);
 	});
 });
