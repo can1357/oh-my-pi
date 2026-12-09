@@ -492,7 +492,9 @@ describe("guest ask dialog mapping", () => {
 		const result = controller.showAskDialog([
 			{ id: "q1", question: "Pick several?", options: [{ label: "Option A" }, { label: "Option B" }], multi: true },
 		]);
-		expect((await answerSelect(guest, "Next →")).labels).toContain("Next →");
+		const select = await answerSelect(guest, "Next →");
+		expect(select.labels).toContain("Next →");
+		expect(select.ask).toBe(true);
 		const settled = await result;
 		expect(settled).toMatchObject({ kind: "submit", results: [{ selectedOptions: [] }] });
 		if (settled?.kind === "submit") expect(settled.results[0]?.customInput).toBeUndefined();
@@ -587,6 +589,7 @@ describe("guest HTML form race", () => {
 		</form>`);
 
 		expect(await answer(guest, "select", "SQLite")).toMatchObject({
+			ask: true,
 			options: ["SQLite", "Postgres", "Other (type your own)"],
 			initialIndex: 1,
 		});
@@ -600,6 +603,7 @@ describe("guest HTML form race", () => {
 		expect((await answer(guest, "select", "Next →")).checkedIndices).toEqual([1]);
 		// A value breaking the form's rules is asked again with the reason; sending it again keeps it.
 		const workers = await answer(guest, "editor", "0");
+		expect(workers.ask).toBe(true);
 		expect(workers.prefill).toBe("3");
 		const retry = await answer(guest, "editor", "0");
 		expect(retry.prefill).toBe("0");
