@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Qwen-Coder models on Ollama no longer leak their chat-template `<tool_call><function=…><parameter=…>` markup into visible text: the qwen scanner heals it into a real tool call, keeps HTML inside parameter values from becoming phantom calls, and parses the hermes-JSON `<tool_call>` shape natively ([#22285](https://github.com/can1357/oh-my-pi/issues/22285))
 - A gateway's `400 … read body failed` rejection of an oversized request is treated as context overflow, so compaction shrinks the session instead of retrying the same request forever ([#22302](https://github.com/can1357/oh-my-pi/issues/22302), [#22349](https://github.com/can1357/oh-my-pi/pull/22349) by [@koeria](https://github.com/koeria))
 - Fixed GLM 4.7+ on Z.ai and Zhipu endpoints losing earlier reasoning between turns ([#22340](https://github.com/can1357/oh-my-pi/pull/22340) by [@brainage04](https://github.com/brainage04))
 - Fixed a Claude account sometimes staying blocked by its exhausted 5-hour limit right after a saved reset was spent on it ([#21839](https://github.com/can1357/oh-my-pi/issues/21839)).
