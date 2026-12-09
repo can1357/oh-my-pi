@@ -5,6 +5,7 @@
 import { type HeapStats, heapStats } from "bun:jsc";
 import type { Profiler } from "node:inspector";
 import { holdLoopSampling } from "@oh-my-pi/pi-tui/diag/loop-sampler";
+import { isRegExpFrame, REGEXP_FRAME } from "../utils/cpuprofile";
 
 export interface CpuProfile {
 	data: string;
@@ -219,6 +220,10 @@ export async function startInspectorProfile(
 				const { profile } = await session.post("Profiler.stop");
 				await session.post("Profiler.disable");
 				markIdleGaps(profile, intervalUs, maxRunningGapUs);
+				// Profiles get written to report bundles and capture dirs: no RegExp source may leave here.
+				for (const node of profile.nodes) {
+					if (isRegExpFrame(node.callFrame)) node.callFrame.functionName = REGEXP_FRAME;
+				}
 				return profile;
 			} finally {
 				session.disconnect();

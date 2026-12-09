@@ -21,8 +21,6 @@ const MAX_STACK_DEPTH = 40;
 const MAX_WINDOW_STACKS = 300;
 /** Longest frame label a window keeps; longer ones (`eval`'d or generated code) are cut. */
 const MAX_LABEL_CHARS = 200;
-/** What a RegExp frame is recorded as. */
-const REGEXP_FRAME = "(regexp)";
 
 /** The parts of a {@link PerfWindow} computed from its profile. */
 export type PerfProfileSummary = Pick<PerfWindow, "busyMs" | "stacks" | "stalls">;
@@ -149,13 +147,8 @@ export function summarizeProfile(profile: Profiler.Profile, at: number): PerfPro
 	return { busyMs: Math.round(busyUs / 100) / 10, stacks: capStacks(stacks), stalls };
 }
 
-/**
- * A frame's label as a window records it. JSC names a RegExp frame by its source, and patterns
- * can embed secrets (the redaction pattern holds every known secret), so a native frame named
- * like a regex literal becomes {@link REGEXP_FRAME}; its caller frame still says which one ran.
- */
+/** A frame's label as a window records it: {@link frameLabel}, folded-stack safe and length-capped. */
 function perfFrameLabel(frame: Runtime.CallFrame): string {
-	if (!frame.url && frame.functionName.startsWith("/")) return REGEXP_FRAME;
 	// `;` separates folded frames.
 	const label = frameLabel(frame).replaceAll(";", ",");
 	return label.length > MAX_LABEL_CHARS ? `${label.slice(0, MAX_LABEL_CHARS - 1)}…` : label;
