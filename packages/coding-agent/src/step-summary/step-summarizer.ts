@@ -51,6 +51,8 @@ const TIMEOUT_MS = 15_000;
 const MAX_IN_FLIGHT = 2;
 /** Captions of earlier steps given as context, newest last. */
 const RECENT_SUMMARIES = 2;
+/** How long an account-level rejection pauses model requests: every step in between would fail the same way. */
+const UNAVAILABLE_PAUSE_MS = 60_000;
 
 const REQUEST_CHARS = 400;
 const THINKING_CHARS = 2000;
@@ -119,16 +121,20 @@ export interface StepSummarizerDeps {
 	telemetry?: () => AgentTelemetryConfig | undefined;
 	/**
 	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies the
-	 * session's provider metadata, `providers.maxInFlightRequests` and stream hooks, since captions run beside its stream.
-	 * A caption on the session's provider then shares that provider's slots with the conversation: under a cap
-	 * the agent's next request can queue behind a caption, for as long as the caption's own timeout allows.
+	 * session's provider metadata and stream hooks, since captions run beside its stream. Captions skip any
+	 * provider `providers.maxInFlightRequests` caps, so the agent's next request never queues behind one.
 	 */
 	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
 	/**
-	 * Told when the caption model's provider rejects the account (bad key, no credit, usage limit), since
-	 * every later step would fail the same way and leave its row uncaptioned. Returns whether the message
-	 * was shown: one that was not (the owner is out of view) is offered again when a later caption fails,
-	 * and a shown one is not repeated.
+	 * Whether the step whose assistant message has timestamp `at` is still on the session's selected branch.
+	 * Captions of steps a rewind left behind are not offered as context to later steps.
+	 */
+	onSelectedBranch?: (at: number) => boolean;
+	/**
+	 * Told when the caption model's provider rejects the account (bad key, no credit, usage limit). Model
+	 * requests then pause for a minute, since every step in between would fail the same way. Returns
+	 * whether the message was shown: one that was not (the owner is out of view) is offered again when a
+	 * later caption fails, and a shown one is not repeated.
 	 */
 	onUnavailable?: (message: string) => boolean;
 }
@@ -347,9 +353,10 @@ function listNames(names: readonly string[]): string {
  * A caption written without a model, for steps made only of successful
  * `read`, `grep`, and `glob` calls: their outcome is fully stated by the
  * files read and the match counts. `undefined` for any other step, including
- * one where such a call failed, reached a URL, or lacks the counts.
+ * one where such a call failed, reached a URL, or lacks the counts. `mask`
+ * hides secrets in each name and pattern before it is cut.
  */
-export function localStepSummary(input: StepSummaryInput): string | undefined {
+export function localStepSummary(input: StepSummaryInput, mask: Mask = keep): string | undefined {
 	const calls = input.message.content.filter(block => block.type === "toolCall");
 	if (calls.length === 0) return undefined;
 	const results = new Map(input.toolResults.map(result => [result.toolCallId, result]));
@@ -367,9 +374,10 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
 				.path.split(/[\\/]/)
 				.findLast(part => part !== "");
 			if (!name) return undefined;
-			if (!read.includes(name)) read.push(name);
+			const shown = mask(name);
+			if (!read.includes(shown)) read.push(shown);
 		} else if (call.name === "grep") {
-			const pattern = typeof args.pattern === "string" ? clip(args.pattern, LOCAL_PATTERN_CHARS) : "";
+			const pattern = typeof args.pattern === "string" ? clip(args.pattern, LOCAL_PATTERN_CHARS, mask) : "";
 			const matches = countOf(result.details, "matchCount");
 			if (!pattern || matches === undefined) return undefined;
 			const files = countOf(result.details, "fileCount");
@@ -381,7 +389,7 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
 		} else if (call.name === "glob") {
 			const files = countOf(result.details, "fileCount");
 			if (files === undefined) return undefined;
-			const pattern = target ? ` matching ${clip(target, LOCAL_PATTERN_CHARS)}` : "";
+			const pattern = target ? ` matching ${clip(target, LOCAL_PATTERN_CHARS, mask)}` : "";
 			searches.push(files === 0 ? `No files${pattern}` : `Found ${plural(files, "file")}${pattern}`);
 		} else {
 			return undefined;
@@ -411,6 +419,8 @@ export class StepSummarizer {
 	readonly #recent: { at: number; caption: string }[] = [];
 	#reportedUnavailable = false;
 	#inFlight = 0;
+	/** `Date.now()` before which no model request is sent, after the account was rejected. */
+	#pausedUntil = 0;
 
 	constructor(deps: StepSummarizerDeps) {
 		this.#deps = deps;
@@ -425,20 +435,30 @@ export class StepSummarizer {
 		if (this.#abort.signal.aborted) return undefined;
 		try {
 			const at = input.message.timestamp;
+			const obfuscator = this.#deps.obfuscator?.();
+			// Each field is masked as it is read, before any cut can split a secret in two.
+			const mask = obfuscator?.obfuscates() ? (text: string) => obfuscator.obfuscate(text) : undefined;
 			const local = localStepSummary(input);
 			if (local) {
-				this.#remember(at, local);
+				// Kept as later steps' context in masked form, like a model's caption: the pattern shown on
+				// screen may hold a secret cut to a stub no mask matches.
+				const context = mask ? localStepSummary(input, mask) : local;
+				if (context) this.#remember(at, context);
 				return local;
 			}
-			const obfuscator = this.#deps.obfuscator?.();
-			// Each digest field is masked as it is read, before any cut can split a secret in two.
-			const mask = obfuscator?.obfuscates() ? (text: string) => obfuscator.obfuscate(text) : undefined;
-			// Captions of steps before this one, whatever order their requests finished in.
-			const earlier = this.#recent.filter(entry => entry.at < at).map(entry => entry.caption);
+			// Captions of steps before this one still on the selected branch, whatever order their requests finished in.
+			const onBranch = this.#deps.onSelectedBranch;
+			const earlier = this.#recent
+				.filter(entry => entry.at < at && (!onBranch || onBranch(entry.at)))
+				.map(entry => entry.caption);
 			const digest = buildStepDigest(input, earlier, mask);
 			if (!digest) return undefined;
 			if (this.#inFlight >= MAX_IN_FLIGHT) {
 				logger.debug("step-summary: skipped, caption requests already in flight", { inFlight: this.#inFlight });
+				return undefined;
+			}
+			if (Date.now() < this.#pausedUntil) {
+				logger.debug("step-summary: skipped, the caption model's account was rejected recently");
 				return undefined;
 			}
 			const { settings, registry, sessionId } = this.#deps;
@@ -480,6 +500,8 @@ export class StepSummarizer {
 						oneshotKind: "step_summary",
 						// A local primary is an explicit on-device boundary: its failure leaves the step uncaptioned.
 						localBoundary: true,
+						// A caption never takes a rationed slot the conversation's next request could be waiting for.
+						avoidCappedProviders: true,
 					},
 					signal,
 				),
@@ -509,9 +531,14 @@ export class StepSummarizer {
 		}
 	}
 
-	/** Surface an account-level rejection once it is shown; transient failures stay in the debug log. */
+	/**
+	 * After an account-level rejection, pause model requests and surface the rejection once it is shown;
+	 * transient failures stay in the debug log.
+	 */
 	#reportIfUnavailable(error: unknown, modelLabel: string | undefined, detail: string | undefined): void {
-		if (this.#reportedUnavailable || !this.#deps.onUnavailable || !AIError.isAuthRetryableError(error)) return;
+		if (!AIError.isAuthRetryableError(error)) return;
+		this.#pausedUntil = Date.now() + UNAVAILABLE_PAUSE_MS;
+		if (this.#reportedUnavailable || !this.#deps.onUnavailable) return;
 		const source = modelLabel ?? "The step summary model";
 		const reason = detail ? `: ${detail}` : "";
 		this.#reportedUnavailable = this.#deps.onUnavailable(
