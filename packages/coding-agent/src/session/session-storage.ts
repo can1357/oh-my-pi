@@ -738,9 +738,78 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 	return report;
 }
 
+/**
+ * The project-move lock paths, taken in this order. The legacy sidecar under
+ * the sessions root keeps 19.4.0–19.4.9 starts and moves serialized during an
+ * upgrade; a sandbox that denies the transcript store cannot open it, so it is
+ * best-effort. The shared sidecar in the session-owners dir is required and is
+ * keyed by the sessions root so profiles do not wait on each other.
+ */
+function projectMoveLockPaths(): { legacy: string; shared: string } {
+	const sessions = path.resolve(getSessionsDir());
+	const key = Bun.hash.wyhash(sessions).toString(16).padStart(16, "0");
+	return {
+		legacy: path.join(sessions, ".project-move"),
+		shared: path.join(sessionOwnersDir(), `.project-move-${key}`),
+	};
+}
+
+function ensureSessionOwnersDir(): void {
+	if (process.platform !== "win32") fs.mkdirSync(sessionOwnersDir(), { recursive: true, mode: 0o700 });
+}
+
+/**
+ * Take the legacy lock when the transcript store is reachable, then the shared
+ * lock. Contention on either returns null. An unreadable or uncreatable legacy
+ * path is skipped, because the shared lock still serializes this build.
+ */
+function acquireProjectMoveLocks(retries: number, retryDelayMs: number): FileLockHandle | null {
+	const { legacy, shared } = projectMoveLockPaths();
+	let legacyLock: FileLockHandle | undefined;
+	let legacyContended = false;
+	// A 19.4.x start holds the legacy lock for milliseconds, so a blocking caller
+	// waits it out. A 19.4.x move holds it for its whole run, so the wait ends in
+	// null, never in silently skipping the legacy lock.
+	for (let attempt = 0; attempt < (retries > 1 ? retries : 1); attempt++) {
+		try {
+			const lock = tryAcquireFileLock(legacy);
+			if (lock) {
+				legacyLock = lock;
+				break;
+			}
+			legacyContended = true;
+		} catch {
+			// The transcript store is denied (or the legacy sidecar cannot be created):
+			// the shared lock below still serializes draft registration and moves.
+			legacyContended = false;
+			break;
+		}
+		if (attempt + 1 < retries && retryDelayMs > 0) Bun.sleepSync(retryDelayMs);
+	}
+	if (legacyContended && !legacyLock) return null;
+	try {
+		ensureSessionOwnersDir();
+		const sharedLock =
+			retries > 1 ? acquireFileLockSync(shared, { retries, retryDelayMs }) : tryAcquireFileLock(shared);
+		if (!sharedLock) {
+			legacyLock?.release();
+			return null;
+		}
+		const holds = legacyLock ? [legacyLock, sharedLock] : [sharedLock];
+		return {
+			release() {
+				for (const hold of holds.reverse()) hold.release();
+			},
+		};
+	} catch (error) {
+		legacyLock?.release();
+		throw error;
+	}
+}
+
 /** Serialize draft registration against project moves in this profile. */
 export function tryAcquireProjectMoveLock(): FileLockHandle | null {
-	return tryAcquireFileLock(projectMoveLockPath());
+	return acquireProjectMoveLocks(1, 0);
 }
 
 /**
@@ -749,18 +818,13 @@ export function tryAcquireProjectMoveLock(): FileLockHandle | null {
  * for its whole run, so a start during one fails.
  */
 function acquireDraftMoveLock(): FileLockHandle {
-	const lockPath = projectMoveLockPath();
 	try {
-		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
+		const lock = acquireProjectMoveLocks(40, 25);
+		if (!lock) throw new Error("project move lock held");
+		return lock;
 	} catch {
 		throw new Error("Cannot start an OMP session during a project move; retry shortly");
 	}
-}
-
-function projectMoveLockPath(): string {
-	const sessions = getSessionsDir();
-	fs.mkdirSync(sessions, { recursive: true });
-	return path.join(sessions, ".project-move");
 }
 
 /**
