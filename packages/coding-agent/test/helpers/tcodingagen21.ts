@@ -127,7 +127,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		statusLine: {
 			setCollabStatus: noop,
 			setAwaitingAnswer: noop,
-			resetActiveTime: noop,
+			resetForNewSession: noop,
 			refresh: noop,
 			markActivityStart: noop,
 			markActivityEnd: noop,

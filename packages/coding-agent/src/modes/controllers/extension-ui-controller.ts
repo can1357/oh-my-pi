@@ -442,8 +442,7 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await options?.setup?.(sessionManager);
-				this.ctx.statusLine.refresh();
-				this.ctx.statusLine.resetActiveTime();
+				this.ctx.statusLine.resetForNewSession();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
 				this.ctx.present(() => successLineView("New session started"));

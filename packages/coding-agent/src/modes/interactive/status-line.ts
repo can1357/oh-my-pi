@@ -147,6 +147,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #quota = signal<StatusFacts["quota"]>(undefined);
 
 	#session: StatusSession;
+	#contextResetSessionId: string | undefined;
 	#focusedAgentId: string | undefined;
 	#unsubscribe: (() => void) | undefined;
 	#bumpQueued: "session" | "tool" | undefined;
@@ -360,13 +361,12 @@ export class SessionStatusLine implements StatusLineModel {
 		this.refresh();
 	}
 
-	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
-	resetActiveTime(): void {
+	/** Reset the viewed session's meters after its conversation has been replaced. */
+	resetForNewSession(): void {
 		this.#clearOpenMeterWatcher(this.#session);
-		const meter = this.#meter();
-		if (meter.activeMs === 0 && meter.since === undefined) return;
-		meter.activeMs = 0;
-		meter.since = undefined;
+		this.#contextResetSessionId = this.#session.sessionManager.getSessionId();
+		this.#startupContext = undefined;
+		this.#meters.delete(this.#session);
 		this.#syncClock();
 		this.refresh();
 	}
@@ -679,16 +679,23 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#readContext(previous: StatusFacts["context"] | undefined): StatusFacts["context"] {
 		// Also re-read on full refreshes: a settings edit may change live tool metadata.
-		this.#sessionFacts();
+		const { sessionId } = this.#sessionFacts();
 		this.#streamRevision();
 		const session = this.#session;
 		const model = session.state.model ?? session.model;
 		const live = this.#live();
-		const usage = live ? session.getContextUsage() : undefined;
+		// A blank replacement starts at zero; measure prompt overhead again once work begins.
+		const emptyNewSession =
+			sessionId === this.#contextResetSessionId &&
+			session.state.messages.length === 0 &&
+			session.runStartedAt === undefined;
+		const usage = live && !emptyNewSession ? session.getContextUsage() : undefined;
 		let contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
 		let tokens = usage?.tokens ?? 0;
 		let percent: number | null =
-			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
+			(!live && !emptyNewSession) || usage?.percent === null || contextWindow === 0
+				? null
+				: (tokens / contextWindow) * 100;
 		const collab = this.#collab();
 		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
 		const predicted = live ? undefined : this.#startupContext;

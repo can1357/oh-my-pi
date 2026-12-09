@@ -1047,8 +1047,7 @@ export class CollabGuestLink {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
-		this.#ctx.statusLine.refresh();
-		this.#ctx.statusLine.resetActiveTime();
+		this.#ctx.statusLine.resetForNewSession();
 		this.#ctx.updateEditorBorderColor();
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();

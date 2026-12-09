@@ -2311,8 +2311,7 @@ export class SelectorController {
 		this.#refreshSessionTerminalTitle();
 
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
-		this.ctx.statusLine.refresh();
-		this.ctx.statusLine.resetActiveTime();
+		this.ctx.statusLine.resetForNewSession();
 		this.ctx.updateEditorBorderColor();
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
