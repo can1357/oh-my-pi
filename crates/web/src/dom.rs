@@ -50,7 +50,7 @@ impl Element {
 		self.children.start - 1
 	}
 
-	/// MathJax 2 stores equation source in inert script elements.
+	/// `MathJax` 2 stores equation source in inert script elements.
 	pub(crate) fn math_script(&self) -> Option<bool> {
 		if self.name() != "script" {
 			return None;
