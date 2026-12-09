@@ -140,11 +140,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	/**
-	 * For each {@link refresh} whose backend read is in flight, the paths this
-	 * storage changed while it reads, and those whose change was still queued
-	 * when it started.
+	 * For each {@link refresh} whose backend read is in flight, the entry each
+	 * path had before this storage first changed it during the read, or before
+	 * its oldest change still queued when the read started.
 	 */
-	readonly #refreshReads = new Set<Set<string>>();
+	readonly #refreshReads = new Set<Map<string, IndexEntry | undefined>>();
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -169,11 +169,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the backend's metadata rows. The rows can predate a change this storage
 	 * makes while they are read, even one that completes first, so a path it
 	 * changes during the read keeps its local entry, or its absence, until the
-	 * next refresh.
+	 * next refresh. A change that rolled back left the entry it found, so that
+	 * path takes its row.
 	 */
 	async refresh(): Promise<void> {
 		await this.drain();
-		const changed = new Set(this.#pendingFrames.keys());
+		const changed = new Map<string, IndexEntry | undefined>();
+		for (const [path, frames] of this.#pendingFrames) changed.set(path, frames[0]?.previous);
 		this.#refreshReads.add(changed);
 		let rows: Iterable<SessionStorageIndexEntry>;
 		try {
@@ -181,14 +183,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		} finally {
 			this.#refreshReads.delete(changed);
 		}
-		const local = new Map<string, IndexEntry>();
-		for (const path of changed) {
+		const local = new Map<string, IndexEntry | undefined>();
+		for (const [path, before] of changed) {
 			const entry = this.#index.get(path);
-			if (entry) local.set(path, entry);
+			if (entry !== before) local.set(path, entry);
 		}
 		this.#index.clear();
 		for (const row of rows) {
-			if (changed.has(row.path)) {
+			if (local.has(row.path)) {
 				const entry = local.get(row.path);
 				if (entry) this.#index.set(row.path, entry);
 				continue;
@@ -199,7 +201,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#setIndex(row.path, row.size, row.mtimeMs, title);
 		}
 		// A changed path the rows lack (a new file, a move's destination) follows them.
-		for (const [path, entry] of local) this.#index.set(path, entry);
+		for (const [path, entry] of local) if (entry) this.#index.set(path, entry);
 	}
 
 	async drain(): Promise<void> {
@@ -609,7 +611,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {
-		for (const changed of this.#refreshReads) changed.add(path);
+		for (const changed of this.#refreshReads) {
+			if (!changed.has(path)) changed.set(path, frame.previous);
+		}
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);

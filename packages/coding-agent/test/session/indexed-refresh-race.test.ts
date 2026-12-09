@@ -2,7 +2,8 @@
  * `refresh()` racing the same storage's own write, delete or move, on SQLite, on PostgreSQL when
  * `OMP_TEST_SQL_POSTGRES_URL` names a database, on the in-memory Redis double, and on Redis when `OMP_TEST_REDIS_URL`
  * names a server. The metadata read parks after the backend answered it, so its rows predate the change, which
- * completes before the read returns.
+ * completes before the read returns. Two more cases queue a write as the refresh starts, and race a write that the
+ * backend rejects.
  */
 import { describe, expect, it } from "bun:test";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
@@ -27,6 +28,7 @@ const peer = "/sessions/race/peer.jsonl";
 const oldBody = "old\n";
 const newBody = "new durable bytes\n";
 const peerBody = "peer\n";
+const peerLarge = "peer rewrote this file to be much larger\n";
 
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
@@ -186,5 +188,53 @@ for (const { name, skip, open } of BACKENDS) {
 				expect(indexedSizes(await backend.open())).toEqual(durable);
 			}, 30_000);
 		}
+
+		it("a write queued in the same tick as refresh() keeps its entry", async () => {
+			await using backend = open();
+			const storage = await backend.open();
+			await storage.writeText(source, oldBody);
+			await (await backend.open()).writeText(peer, peerBody);
+
+			const held = backend.hold();
+			// refresh() has not left its first await when the write queues, so the write is queued before the read begins.
+			const refreshing = storage.refresh();
+			storage.writeTextSync(source, newBody);
+			await held.started.promise;
+			await storage.drain();
+			held.release.resolve();
+			await refreshing;
+
+			const durable = { [source]: byteLength(newBody), [destination]: null, [peer]: byteLength(peerBody) };
+			expect(indexedSizes(storage)).toEqual(durable);
+			expect(indexedSizes(await backend.open())).toEqual(durable);
+		}, 30_000);
+
+		it("a write the backend rejects during the read leaves the backend's size, not the stale one", async () => {
+			await using backend = open();
+			const storage = await backend.open();
+			await storage.writeText(source, oldBody);
+			await (await backend.open()).writeText(peer, peerBody);
+			// Another store rewrites the source, so this storage's index of it is stale.
+			await (await backend.open()).writeText(source, peerLarge);
+
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			storage.writeTextSync(source, newBody, { expectedSize: byteLength(oldBody) });
+			// Settle drain() before matching: `expect(pending).rejects` never returned on the live Redis client.
+			const drained = await storage.drain().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(drained).toMatchObject({ name: "SessionWriteConflictError" });
+			held.release.resolve();
+			await refreshing;
+
+			expect(indexedSizes(storage)).toEqual({
+				[source]: byteLength(peerLarge),
+				[destination]: null,
+				[peer]: byteLength(peerBody),
+			});
+		}, 30_000);
 	});
 }
