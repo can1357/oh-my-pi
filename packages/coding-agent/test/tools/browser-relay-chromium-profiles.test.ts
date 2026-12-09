@@ -1,6 +1,10 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { findUnpackedInstalls } from "../../src/tools/browser/relay/chromium-profiles";
+import { findUnpackedInstalls, relayChromiumBrowser } from "../../src/tools/browser/relay/chromium-profiles";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const ID = "abcdefghijklmnopabcdefghijklmnop";
 
@@ -27,4 +31,29 @@ it("reports per profile whether the unpacked extension is loaded, switched on, a
 		{ ...chrome, profile: "Home" },
 		{ ...chrome, profile: "Spare", loaded: false },
 	]);
+});
+
+it("selects the browser browser.relayBrowser names and never another one in its place", async () => {
+	await using home = await TempDir.create("omp-chromium-select-");
+	for (const dir of ["google-chrome", "BraveSoftware/Brave-Browser", "net.imput.helium"]) {
+		await Bun.write(home.join(".config", dir, "Local State"), "{}");
+	}
+	// Brave's deb launcher and Helium's AUR launcher are named apart from their user data directories.
+	let launchers = ["google-chrome", "brave-browser", "helium-browser"];
+	vi.spyOn(Bun, "which").mockImplementation(command => (launchers.includes(command) ? `/usr/bin/${command}` : null));
+	const options = { platform: "linux" as const, home: home.path() };
+
+	expect((await relayChromiumBrowser("auto", options))?.name).toBe("Google Chrome");
+	expect(await relayChromiumBrowser("brave", options)).toMatchObject({
+		name: "Brave",
+		executable: "/usr/bin/brave-browser",
+	});
+	expect(await relayChromiumBrowser("helium", options)).toMatchObject({
+		name: "Helium",
+		dir: home.join(".config/net.imput.helium"),
+		executable: "/usr/bin/helium-browser",
+	});
+	// With Chrome gone, naming it finds nothing rather than another installed browser.
+	launchers = ["brave-browser", "helium-browser"];
+	expect(await relayChromiumBrowser("chrome", options)).toBeUndefined();
 });
