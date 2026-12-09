@@ -6,6 +6,8 @@
 
 - Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 - Fixed images scaled to fit a width or height cap being squeezed horizontally to whole columns instead of keeping their aspect ratio ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
+- Markdown tables drop cell padding in narrow terminals before falling back to raw source ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
 
 ## [19.4.10] - 2026-12-09
 
@@ -15,15 +17,6 @@
 
 ### Fixed
 
-- Fixed links with nothing visible to click (empty, whitespace-only or image-only text) disappearing when `tui.showLinkUrl` is off. They now keep their URL suffix ([#13960](https://github.com/can1357/oh-my-pi/pull/13960) by [@pbondoer](https://github.com/pbondoer)).
-- Fixed key hints ignoring a theme's `symbols.overrides` for `key.*` keys, so custom glyphs such as the Esc symbol now appear in the interrupt hint ([#20926](https://github.com/can1357/oh-my-pi/issues/20926), [#21128](https://github.com/can1357/oh-my-pi/pull/21128) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Fixed edit diffs losing each line's original spacing when highlighting changed words. Long replacements with many differing words now skip word-level highlighting so rendering stays responsive ([#21201](https://github.com/can1357/oh-my-pi/pull/21201) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Fixed oversized bracketed pastes sending their remaining content as keystrokes after hitting the size limit. The excess content is now discarded up to the end of the paste ([#21124](https://github.com/can1357/oh-my-pi/pull/21124) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Custom themes without the `btwMode` color load again; it now falls back to `accent` ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim)).
-- JPEG, WebP and other non-PNG images in a block written to scrollback on Kitty with in-place resize (Herdr, `PI_TUI_RESIZE_IN_PLACE`) now draw instead of leaving blank rows ([#21150](https://github.com/can1357/oh-my-pi/issues/21150)).
-- Italic text (such as thinking blocks) no longer renders as reverse-video standout under `screen*` terminfo sessions such as byobu or GNU screen ([#21043](https://github.com/can1357/oh-my-pi/pull/21043) by [@Shra1V32](https://github.com/Shra1V32)).
-- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
-- Markdown tables drop cell padding in narrow terminals before falling back to raw source ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
 - Fixed a pre-painted hyperlink splitting when its OSC 8 target contains Markdown-sensitive characters, such as `@` in an email-like path ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
 - Fixed an issue on Windows where the TUI could freeze and stop responding to keyboard input, including Esc, if the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
