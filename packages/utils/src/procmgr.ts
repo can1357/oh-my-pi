@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
 import { getDotenvProjectDir } from "./dotenv-pin";
-import { $env, DEFAULT_ENV_DENYLIST, filterChildShellEnv, removeEnvNames } from "./env";
+import { $env, filterChildShellEnv, removeEnvNames } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
@@ -23,9 +23,11 @@ export interface ShellConfig {
 export interface ShellConfigOptions {
 	/** File path or runtime layer that supplied the active shell setting. */
 	configSource?: string;
-	/** Variable names child shells must not inherit; {@link DEFAULT_ENV_DENYLIST} when omitted. */
+	/** Variable names child shells must not inherit; none when omitted. */
 	envRemove?: readonly string[];
 }
+/** {@link ShellConfigOptions.envRemove} when omitted: no names removed. */
+const NO_ENV_REMOVE: readonly string[] = [];
 /** Auto-resolved shell (no custom path); kept until {@link refreshShellConfigCache}. */
 let cachedDefaultShellConfig: ShellConfig | null = null;
 /** Config for the most recent custom `shellPath`; never served once the path is cleared. */
@@ -212,7 +214,7 @@ export function resolveWindowsShell(env: Record<string, string | undefined> = Bu
  */
 export function getShellConfig(customShellPath?: string, options: ShellConfigOptions = {}): ShellConfig {
 	const configSource = options.configSource ?? path.join(getAgentDir(), MAIN_CONFIG_FILENAMES[0]);
-	const envRemove = options.envRemove ?? DEFAULT_ENV_DENYLIST;
+	const envRemove = options.envRemove ?? NO_ENV_REMOVE;
 	// 1. Check user-specified shell path. Validated even on the cached path so a
 	// broken shellPath surfaces its guidance error instead of being masked by an
 	// earlier successful resolution in the same process.
