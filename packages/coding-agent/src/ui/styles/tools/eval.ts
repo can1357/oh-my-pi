@@ -18,6 +18,7 @@ import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
+import { formatChangesOmitted } from "../../../tools/details/bash";
 import type { EvalStatusEvent } from "../../../tools/details/eval";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, shortenPath } from "../../../utils/render-utils";
@@ -402,11 +403,12 @@ function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 		.map(link => truncate(cx.theme.fg("toolOutput", link.text), cx.width));
 }
 
-/** Call-level notes: timeout, notice, background job, truncation warning. */
+/** Call-level notes: timeout, notice, files changed without a card, background job, truncation warning. */
 function callNotes(theme: Theme, term: EvalTerm): string[] {
 	const notes: string[] = [];
 	if (typeof term.timeout === "number") notes.push(theme.fg("dim", bracketed(theme, `Timeout: ${term.timeout}s`)));
 	if (term.notice) notes.push(theme.fg("dim", bracketed(theme, term.notice)));
+	if (term.changesOmitted) notes.push(theme.fg("dim", formatChangesOmitted(term.changesOmitted)));
 	if (term.jobId) notes.push(theme.fg("dim", bracketed(theme, `Backgrounded: ${term.jobId}`)));
 	const meta = term.meta;
 	if (meta?.truncation || meta?.artifactError) {

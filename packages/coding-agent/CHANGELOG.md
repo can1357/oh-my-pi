@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `task.maxIdleAgents` (default 16): at most this many finished subagents stay live in memory; beyond it, the ones idle longest are parked to disk right away and revive when messaged, so long sessions with hundreds of subagents no longer run out of memory. `0` removes the limit
+- RPC sessions emit `advisor_catchup_start` (with the named advisors) and `advisor_catchup_end` around a turn boundary that waits for advisor review
 - Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
 - Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
 - Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
@@ -14,6 +16,8 @@
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
 - `omp collab list --json` reports `inputKind` (`approval`, `ask` or `dialog`) while a host waits for input ([#22028](https://github.com/can1357/oh-my-pi/pull/22028) by [@alphastorm](https://github.com/alphastorm))
 - `generate_image` works with an Antigravity CLI login, after the API-key image providers
+- Ask swipe decks take a note on any card: `↑` (or `k`, or the ✎ button in Tern) opens it, Enter saves it, and the agent gets it with the card's verdict
+- In Tern, hovering an ask swipe deck's dots previews each card (question, answer, note) and clicking one jumps to that card
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
 - Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
 - Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
@@ -21,7 +25,13 @@
 
 ### Changed
 
+- Ask swipe decks skip a card with `s` (or the skip button); `↑` now opens the card's note
+- `↓` in an ask swipe deck steps back to the previous card keeping its answer, instead of erasing it; answering it again moves on to the next unanswered card
+- `/shake` (`/shake elide`), the `shake` compaction method, and Spotlight compaction now also drop thinking blocks from older turns, saving their text to the shake's `local://` spill; the recent protected tail and thinking the provider replays natively are kept, as with `/shake thinking`
+- Running background jobs (bash, eval) now show as one line each under the working row: what the job is for, its latest output line, and how long it has run; two lines at most, then `+N more`, and a click opens the job in the jobs sheet. In Tern the lines need a Tern that draws them; an older one shows none. In Tern the tray holds agent cards only, and `/jobs` opens the jobs sheet instead of moving focus into the tray.
 - Bash keeps Python output unbuffered only for the Python program a command starts (`python3`, `uv run`, `pytest` and other Python scripts): other programs, and the processes that program starts, no longer inherit `PYTHONUNBUFFERED`; `unset PYTHONUNBUFFERED` turns it off
+- `/compact` completion offers `spotlight` only when you are signed in to Stencil and your account is known to have Spotlight access; while that is unknown, typing `/compact` sends one minimal Spotlight request to find out
+- Spotlight's answer on whether your Stencil account has access is remembered in agent.db and shared by every omp process (sessions, subagents, `omp find`, `omp spot`, compaction): access stands until your login token expires, a refusal for 6 hours, so a refused account is not asked again by each new process
 - Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
 - Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
 - Bash no longer accepts `async`: run a command directly, or use `cmd &` to return immediately. `notify` watches output without backgrounding the command. Ordinary long bash and eval calls now share a 60-second foreground window; the `async.enabled`, `bash.autoBackground.*`, and `eval.autoBackground.*` settings are gone.
@@ -45,6 +55,14 @@
 ### Fixed
 
 - A hashline `edit` spanning several files reports every file whose header tag is missing, stale, unknown or issued for another file in one rejection instead of only the first, hands back the current tag of each file, and, when several files are refused, lists only the edited lines of a file whose lines the session already displayed ([#22020](https://github.com/can1357/oh-my-pi/issues/22020), [#22344](https://github.com/can1357/oh-my-pi/pull/22344) by [@thekitaev](https://github.com/thekitaev))
+- Codex and Kiro accounts that join after model discovery ran (a new `/login`, or logins lent by an extension's `credentials` source) now share load with the other accounts and are used for `/ultrafast` when their plan offers it; before, requests kept returning to the accounts discovery had seen
+- `omp git` AI staging now brings along the imports and callers its picked changes need, and stages new files before hunks so a failure no longer leaves them out
+- Fixed an `ask` form freezing, Ctrl+C included, when a video file was dropped into a free-text answer; the path now lands as text
+- Long sessions no longer grow memory with every compaction: tool results, outputs and reasoning the model's context no longer holds move to a temporary file beside the session and load back when the tree, export or history needs them, so a session that compacted hundreds of times keeps about the memory of its current context
+- A bash or eval call that changes many files (such as an `rm -rf` of a large tree) no longer bloats memory and the transcript with a card per file: it shows cards for the first 32 changed files (up to 256 KiB of diffs) and a `+N more files changed` line for the rest
+- Fixed the working row staying on `Waiting for background work` with nothing left to wait for: a running `/tan` no longer holds the main session's turn open, and a paused turn ends as soon as its last background result is delivered or dropped
+- Fixed live dictation with a cached Whisper model failing on Windows with `LoadLibrary failed` when the voice activity detector loaded first ([#22342](https://github.com/can1357/oh-my-pi/issues/22342))
+- The working row no longer names a finished tool beside the final answer: it shows `Working…` once a reply without tool calls ends, and names the advisor review while the run waits for it ([#20313](https://github.com/can1357/oh-my-pi/issues/20313))
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
 - SDK task, Vibe, and extension subagents now save and reopen their transcripts through the parent session’s custom storage, so child history survives a restart along with the parent ([#22327](https://github.com/can1357/oh-my-pi/issues/22327))

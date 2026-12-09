@@ -276,7 +276,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			agentId: "FlakyRetryTest",
 			request: "fix the flaky retry test",
 		});
-		await manager.waitForOwnerJobs(MAIN_AGENT_ID, { excludeSuppressed: true });
+		await manager.waitForOwnerJobs(MAIN_AGENT_ID);
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 
 		// The tangent was the user's work: finishing it starts no turn and leaves nothing to wake the owner.

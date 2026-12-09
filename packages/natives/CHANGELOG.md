@@ -9,9 +9,11 @@
 ### Added
 
 - Embedded shell callers can track individual background jobs, read their output by absolute line number, receive exit and output events without keeping the process alive, and cancel a job independently.
+- `setsid` in the embedded shell, which has no system binary on macOS: it runs its command detached like `nohup`, surviving the shell's cancel and teardown, and `setsid -f` returns at once and leaves the command running. `PI_DISABLE_SETSID_BUILTIN` hands it to the system binary.
 
 ### Fixed
 
+- `stageFiles` waits up to 2 seconds for another git process to release the index lock instead of failing at once
 - Fixed built-in `mv -h` printing help and moving nothing: as on macOS, it now replaces a destination that is a symbolic link to a directory instead of moving into the directory (`mv -fh new current`). Help is `mv --help`.
 
 ### Changed
