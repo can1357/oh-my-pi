@@ -11,6 +11,7 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { cfgDisplayShowTokenUsage, cfgDisplayStepSummaries } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { StepSummarizer } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
@@ -30,7 +31,10 @@ let transcript: AgentMessage[] = [];
 
 /** A context whose session holds {@link transcript}, which a caption's request is read from. */
 function createContext(overrides: ContextOverrides = {}) {
-	return createInteractiveModeContext({ ...overrides, session: { ...overrides.session, messages: transcript } });
+	return createInteractiveModeContext({
+		...overrides,
+		session: { requests: new RequestMonitor(), ...overrides.session, messages: transcript },
+	});
 }
 
 beforeEach(async () => {
