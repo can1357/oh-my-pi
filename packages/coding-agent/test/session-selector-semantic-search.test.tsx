@@ -329,4 +329,50 @@ describe("SessionSelector semantic search", () => {
 		expect(layer2.text(120)).toContain("Error: Network failure");
 		expect(layer2.text(120)).toContain("Recovered oauth via history fallback");
 	});
+
+	it("awaits deferred global listing completion when switching to All scope and running semantic search", async () => {
+		const initialAll: SessionInfo[] = [makeSession("g1", { title: "Initial global session" })];
+		const delayedGlobal = makeSession("g2", { title: "Delayed global match" });
+		const { promise: complete, resolve: resolveComplete } = Promise.withResolvers<SessionInfo[]>();
+		let seenSessions: string[] = [];
+
+		const layer = mountLayer(() =>
+			SessionSelector({
+				sessions: [makeSession("f1", { title: "Folder session" })],
+				onSelect: () => {},
+				onCancel: () => {},
+				loadAllSessions: async () => ({ sessions: initialAll, complete }),
+				semanticSearch: async ({ sessions }) => {
+					seenSessions = sessions.map(s => s.id);
+					return {
+						backend: "judge",
+						hits: [
+							{
+								path: "/sessions/g2.jsonl",
+								score: 0.99,
+								reason: "Delayed match",
+								excerpt: "Delayed global match",
+							},
+						],
+					};
+				},
+			}),
+		);
+		open.push(layer);
+
+		layer.press("tab");
+		await Bun.sleep(20);
+		layer.handleInput("q");
+		await Bun.sleep(20);
+		layer.press("alt+s");
+		await Bun.sleep(20);
+		expect(layer.text(120)).toContain("Loading sessions…");
+		expect(seenSessions).toEqual([]);
+
+		resolveComplete([...initialAll, delayedGlobal]);
+		await Bun.sleep(40);
+
+		expect(seenSessions).toEqual(["g1", "g2"]);
+		expect(pickerOrder(layer)).toEqual(["g2"]);
+	});
 });

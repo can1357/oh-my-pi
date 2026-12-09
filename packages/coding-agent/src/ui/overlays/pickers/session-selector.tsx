@@ -273,12 +273,14 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
-	let listingComplete = !props.completeSessions;
+	const pendingComplete: { folder?: Promise<unknown>; all?: Promise<unknown> } = {};
 	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
 	const adoptComplete = (
 		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
 		listingScope: "folder" | "all",
 	): void => {
+		if (!complete) return;
+		pendingComplete[listingScope] = complete;
 		void complete
 			?.then(
 				sessions => {
@@ -294,7 +296,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				() => {},
 			)
 			.finally(() => {
-				if (listingScope === "folder") listingComplete = true;
+				if (pendingComplete[listingScope] === complete) pendingComplete[listingScope] = undefined;
 			});
 	};
 	adoptComplete(props.completeSessions, "folder");
@@ -500,8 +502,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		cancelSettle();
 		abortSemantic();
 		const runScope = scope();
-		const waitingForComplete = Boolean(props.completeSessions && !listingComplete && runScope === "folder");
-		if (!waitingForComplete && all().length === 0) {
+		const pending = pendingComplete[runScope];
+		if (!pending && all().length === 0) {
 			batch(() => {
 				semantic.set(new Map());
 				semanticRunning.set(false);
@@ -515,11 +517,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			semanticRunning.set(true);
 			errorOpen.set(false);
-			message.set({ kind: "loading", text: waitingForComplete ? "Loading sessions…" : "Searching sessions…" });
+			message.set({ kind: "loading", text: pending ? "Loading sessions…" : "Searching sessions…" });
 		});
 		try {
-			if (waitingForComplete) {
-				await untilAborted(controller.signal, () => props.completeSessions!.catch(() => {}));
+			if (pending) {
+				await untilAborted(controller.signal, () => pending.catch(() => {}));
 				if (controller.signal.aborted || !alive || query() !== q || scope() !== runScope) return;
 				message.set({ kind: "loading", text: "Searching sessions…" });
 			}

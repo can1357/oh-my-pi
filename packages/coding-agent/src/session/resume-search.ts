@@ -59,8 +59,8 @@ import {
 	type TranscriptMessageRecord,
 	type TranscriptRole,
 	transcriptMatchedMessages,
-	transcriptMatches,
-	transcriptSessionIds,
+	transcriptMatchesByPaths,
+	transcriptSessionPaths,
 	transcriptSessionMessages,
 } from "./transcript-index";
 
@@ -266,9 +266,16 @@ async function resolveSmolRunner(options: ResumeSearchOptions, combined: AbortSi
 	const pool = offline ? available.filter(candidate => candidate.provider === activeProvider) : available;
 	const model = resolveRoleSelection(["smol"], settings, pool)?.model;
 	if (!model) return undefined;
-	const apiKey = await untilAborted(combined, () => registry.getApiKey(model, sessionId));
+	let apiKey: string | undefined;
+	try {
+		apiKey = await untilAborted(combined, () => registry.getApiKey(model, sessionId));
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
+		if (combined.aborted) return undefined;
+		throw error;
+	}
 	throwIfAborted(options.signal);
-	if (!apiKey) return undefined;
+	if (combined.aborted || !apiKey) return undefined;
 
 	const modelName = `${model.provider}/${model.id}`;
 	return async (promptText: string, signal: AbortSignal, maxTokens: number): Promise<string> => {
@@ -352,20 +359,31 @@ function buildSessionCard(
 		meta.push(`folder: ${truncate(sanitizeLine(shortenPath(session.cwd)), 60)}`);
 	}
 	lines.push(meta.join(" · "));
+	const joinedExcerpts = excerpts.slice(0, 2).map(sanitizeLine).filter(Boolean).join(" | ");
+	const excerptsLine = joinedExcerpts ? `excerpts: ${truncate(joinedExcerpts, 180)}` : undefined;
+	const reservedForExcerpts = excerptsLine ? excerptsLine.length + 1 : 0;
+
+	const appendIfFits = (line: string, reserve = 0): void => {
+		const currentLen = lines.join("\n").length;
+		const remaining = CARD_MAX_CHARS - currentLen - 1 - reserve;
+		if (remaining < 24) return;
+		lines.push(line.length <= remaining ? line : truncate(line, remaining));
+	};
+
 	if (recap) {
-		lines.push(`recap: ${truncate(sanitizeLine(recap), 200)}`);
+		const recapCap = excerptsLine ? 140 : 200;
+		appendIfFits(`recap: ${truncate(sanitizeLine(recap), recapCap)}`, reservedForExcerpts);
 	}
-	if (excerpts.length > 0) {
-		const joined = excerpts.slice(0, 2).map(sanitizeLine).filter(Boolean).join(" | ");
-		if (joined) lines.push(`excerpts: ${truncate(joined, 180)}`);
+	if (excerptsLine) {
+		appendIfFits(excerptsLine);
 	}
 	const first = sanitizeLine(session.firstMessage);
 	if (first && first !== title) {
-		lines.push(`first: ${truncate(first, 160)}`);
+		appendIfFits(`first: ${truncate(first, 160)}`);
 	}
 	const lastPrompt = sanitizeLine(session.lastPrompt ?? "");
 	if (lastPrompt && lastPrompt !== first && lastPrompt !== title) {
-		lines.push(`last: ${truncate(lastPrompt, 120)}`);
+		appendIfFits(`last: ${truncate(lastPrompt, 120)}`);
 	}
 	return truncate(lines.join("\n"), CARD_MAX_CHARS);
 }
@@ -631,8 +649,8 @@ async function recallCandidates(
 	for (const row of listSessionRecaps({})) {
 		if (!scopeIds.has(row.sessionId)) continue;
 		for (const session of byId.get(row.sessionId) ?? []) {
-			if (session.cwd) {
-				if (row.cwd === session.cwd && !exactCwdMatchedPaths.has(session.path)) {
+			if (session.cwd && row.cwd === session.cwd) {
+				if (!exactCwdMatchedPaths.has(session.path)) {
 					exactCwdMatchedPaths.add(session.path);
 					recapsByPath.set(session.path, row.recap);
 				}
@@ -649,32 +667,23 @@ async function recallCandidates(
 		if (wq) expandedWordQueries.push(wq);
 	}
 	const allWordQueries: WordQuery[] = [...(rawWordQuery ? [rawWordQuery] : []), ...expandedWordQueries];
+	const scopePaths = sessions.map(s => s.path);
 
 	const runWordRecall = async (wq: WordQuery, isRaw: boolean): Promise<void> => {
 		throwIfAborted(options.signal);
 		if (combined.aborted) return;
-		const matchedIds = transcriptSessionIds(wq, undefined);
-		const scopedIds: string[] = [];
-		const seenScopedIds = new Set<string>();
-		for (const session of sessions) {
-			if (matchedIds.has(session.id) && !seenScopedIds.has(session.id)) {
-				seenScopedIds.add(session.id);
-				scopedIds.push(session.id);
-			}
-		}
-		if (scopedIds.length > 0) {
-			const matchIds = scopedIds.slice(0, STAGE1_JUDGE_CAP);
-			const matches = transcriptMatches(wq, matchIds, 2);
-			const matchedWithExcerpt = new Set<string>();
-			for (const match of matches) {
-				matchedWithExcerpt.add(match.sessionId);
-				for (const session of byId.get(match.sessionId) ?? []) {
-					addSignal(session, isRaw, match.snippet);
-				}
-			}
-			for (const id of scopedIds) {
-				if (matchedWithExcerpt.has(id)) continue;
-				for (const session of byId.get(id) ?? []) {
+		const matchedPaths = transcriptSessionPaths(wq, scopePaths);
+		if (matchedPaths.size > 0) {
+			const scopedSessions = sessions.filter(s => matchedPaths.has(s.path));
+			const matchPaths = scopedSessions.slice(0, STAGE1_JUDGE_CAP).map(s => s.path);
+			const matchesByPath = transcriptMatchesByPaths(wq, matchPaths, 2);
+			for (const session of scopedSessions) {
+				const snippets = matchesByPath.get(session.path);
+				if (snippets && snippets.length > 0) {
+					for (const snippet of snippets) {
+						addSignal(session, isRaw, snippet);
+					}
+				} else {
 					addSignal(session, isRaw);
 				}
 			}
@@ -967,11 +976,34 @@ async function scoreStage1Cards(
 async function loadSurvivorPassages(
 	survivors: readonly ScoredCandidate[],
 	allWordQueries: readonly WordQuery[],
+	callerSignal: AbortSignal | undefined,
 	combined: AbortSignal,
 ): Promise<Map<string, string[]>> {
 	const survivorPaths = [...new Set(survivors.map(s => s.candidate.session.path))];
 	const indexedMessages = transcriptSessionMessages(survivorPaths, 40);
-	const matchedMessages = transcriptMatchedMessages(allWordQueries, survivorPaths, 12);
+	const matchedMessages = new Map<string, TranscriptMessageRecord[]>();
+	const seenMatchedIds = new Set<number>();
+	for (const wq of allWordQueries) {
+		throwIfAborted(callerSignal);
+		if (combined.aborted) break;
+		const perQuery = transcriptMatchedMessages([wq], survivorPaths, 12);
+		for (const [filePath, rows] of perQuery) {
+			let list = matchedMessages.get(filePath);
+			if (!list) {
+				list = [];
+				matchedMessages.set(filePath, list);
+			}
+			for (const row of rows) {
+				if (list.length >= 12) break;
+				if (seenMatchedIds.has(row.id)) continue;
+				seenMatchedIds.add(row.id);
+				list.push(row);
+			}
+		}
+		await Bun.sleep(0);
+	}
+	throwIfAborted(callerSignal);
+	if (combined.aborted) return new Map();
 	const passagesByCardId = new Map<string, string[]>();
 
 	await Promise.all(
@@ -1211,8 +1243,10 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 			hits: [],
 			backend: "unavailable",
 			expandedKeywords: [],
-			timedOut: false,
-			notice: "Semantic session search requires a configured judge or smol model with credentials.",
+			timedOut: deadline.aborted,
+			notice: deadline.aborted
+				? "Search timed out while preparing models."
+				: "Semantic session search requires a configured judge or smol model with credentials.",
 		};
 	}
 
@@ -1283,7 +1317,7 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	}
 
 	options.onProgress?.(`Verifying top ${survivors.length} sessions…`);
-	const passagesByCardId = await loadSurvivorPassages(survivors, allWordQueries, combined);
+	const passagesByCardId = await loadSurvivorPassages(survivors, allWordQueries, options.signal, combined);
 	throwIfAborted(options.signal);
 	if (deadline.aborted) {
 		return mapStage1FallbackHits(
@@ -1339,8 +1373,33 @@ export function createResumeSemanticSearcher(
 ): SessionSemanticSearcher {
 	return async ({ query, sessions, scope, signal, onProgress }) => {
 		const { cwd, beforeSearch, getHistoryMatcher, ...rest } = typeof options === "function" ? options() : options;
+		let timeoutMs = Math.max(100, rest.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 		if (beforeSearch) {
-			await untilAborted(signal, () => beforeSearch());
+			const hydrationStart = Date.now();
+			const hydrationDeadline = AbortSignal.timeout(timeoutMs);
+			const hydrationSignal = AbortSignal.any([signal, hydrationDeadline]);
+			try {
+				await untilAborted(hydrationSignal, () => beforeSearch());
+			} catch (error) {
+				if (signal.aborted) throw error;
+				if (hydrationDeadline.aborted) {
+					return {
+						hits: [],
+						backend: "unavailable",
+						notice: "Search timed out while preparing models.",
+					};
+				}
+				throw error;
+			}
+			if (hydrationDeadline.aborted && !signal.aborted) {
+				return {
+					hits: [],
+					backend: "unavailable",
+					notice: "Search timed out while preparing models.",
+				};
+			}
+			const elapsedMs = Date.now() - hydrationStart;
+			timeoutMs = Math.max(1000, timeoutMs - elapsedMs);
 		}
 		throwIfAborted(signal);
 		let historyMatcher: SessionHistoryMatcher | undefined;
@@ -1351,6 +1410,7 @@ export function createResumeSemanticSearcher(
 		}
 		const result = await searchResumeSessions({
 			...rest,
+			timeoutMs,
 			query,
 			sessions,
 			cwd: scope === "folder" ? cwd : undefined,

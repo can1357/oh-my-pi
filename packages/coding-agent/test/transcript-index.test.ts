@@ -9,8 +9,10 @@ import {
 	isTranscriptIndexFresh,
 	syncTranscriptIndex,
 	transcriptMatchedMessages,
+	transcriptMatchesByPaths,
 	transcriptSessionIds,
 	transcriptSessionMessages,
+	transcriptSessionPaths,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { getConfigRootDir, getSessionsDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
@@ -158,4 +160,21 @@ it("retrieves mid-transcript FTS matches outside the head/tail window", async ()
 	expect(wq).toBeDefined();
 	const matched = transcriptMatchedMessages([wq!], [file], 12);
 	expect(matched.get(file)?.map(entry => entry.text)).toEqual(["Found mid-transcript zephyrus-needle-99 here"]);
+});
+
+it("scopes path discovery and excerpt retrieval by file path even when session_id is shared", async () => {
+	const inScope = path.join(bucket, "2024-01-05T00-00-00-000Z_shared.jsonl");
+	const outOfScope = path.join(getSessionsDir(), "--other-proj--", "2024-01-05T00-00-00-000Z_shared.jsonl");
+	fs.mkdirSync(path.dirname(outOfScope), { recursive: true });
+	fs.writeFileSync(inScope, header("shared-id") + line(message("user", "regular in-scope discussion")));
+	fs.writeFileSync(outOfScope, header("shared-id") + line(message("user", "secret-leaked-needle in other file")));
+	expect((await syncTranscriptIndex()).outcome).toBe("synced");
+
+	const wq = wordQuery("secret-leaked-needle")!;
+	expect([...transcriptSessionPaths(wq, [inScope])]).toEqual([]);
+	expect(transcriptMatchesByPaths(wq, [inScope], 2).size).toBe(0);
+	expect([...transcriptSessionPaths(wq, [inScope, outOfScope])]).toEqual([outOfScope]);
+	const byPath = transcriptMatchesByPaths(wq, [inScope, outOfScope], 2);
+	expect(byPath.get(inScope)).toBeUndefined();
+	expect(byPath.get(outOfScope)?.[0]).toContain("secret-leaked-needle");
 });

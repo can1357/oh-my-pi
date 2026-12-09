@@ -430,7 +430,7 @@ With an argument:
 
 - `/resume <id>` resolves an id/filename prefix with local-first, then global fallback, and opens the copy `resolveResumeTarget` picks, the same one the CLI's `--resume <id>` opens (see CLI `--resume <value>`); an unknown value reports `Session "<value>" not found`.
 - `/resume @claude` and `/resume @codex` open a foreign-session picker. Selecting one converts and persists it under a fresh OMP session identity, then switches to that new session.
-- `/resume ?<query>` opens the session picker pre-ranked by semantic search for `<query>`. Inside the picker, press `Alt+S` (`app.session.semanticSearch`) to toggle semantic search on or off.
+- `/resume ?<query>` opens the session picker pre-ranked by semantic search for `<query>`. Inside the picker, press `Alt+S` (`app.session.semanticSearch`) to run (or re-run) hybrid semantic search; edit the query to return to lexical filtering.
 
 ## CLI `--resume`
 

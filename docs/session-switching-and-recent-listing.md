@@ -158,7 +158,7 @@ Flow:
 - Up/Down and Page Up/Page Down navigation (clamped, not wrapped)
 - Enter to select
 - `app.session.delete` (Backspace or Delete by default; Backspace edits a typed search first) to delete after confirmation
-- `app.session.semanticSearch` (`Alt+S` by default) to toggle hybrid semantic search in the picker
+- `app.session.semanticSearch` (`Alt+S` by default) to run (or re-run) hybrid semantic search in the picker; edit the query to return to lexical filtering
 - Esc to cancel; Ctrl+C to exit
 - Tab to toggle current-folder / all-projects scope
 - mouse wheel/click in the fullscreen picker

@@ -2174,7 +2174,7 @@ export async function runRootCommand(
 				}
 			}
 			if (parsedArgs.apiKey) {
-				const pickerApiKeyProvider = parsedArgs.provider?.trim() || pickerSessionModel?.provider;
+				const pickerApiKeyProvider = pickerSessionModel?.provider ?? parsedArgs.provider?.trim().toLowerCase();
 				if (pickerApiKeyProvider) {
 					authStorage.keys.setRuntime(pickerApiKeyProvider, parsedArgs.apiKey);
 				}
