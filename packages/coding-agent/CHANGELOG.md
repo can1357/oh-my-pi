@@ -23,6 +23,7 @@
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 - `omp -p --output-schema <json|path>` returns a JSON result validated against your schema: text mode prints only the JSON, `--output-schema-mode strict` fails the run on a violation (exit 1), and a model that never calls `yield` is reminded before the run fails
+- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the assembled JSON, `--output-schema-mode strict` fails the run on a violation (exit 1), and a model that never calls `yield` is reminded before the run fails
 - Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
 - Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)

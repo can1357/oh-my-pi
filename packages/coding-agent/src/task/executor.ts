@@ -77,7 +77,6 @@ import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
-import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import {
 	AgentIdOwnedError,
 	AgentLifecycleManager,
@@ -103,7 +102,6 @@ import {
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
-import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
@@ -131,7 +129,11 @@ import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
 import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
-import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
+import {
+	buildOutputValidator,
+	type OutputValidator,
+	summarizeValidationFailure,
+} from "../tools/output-schema-validator";
 import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
@@ -139,7 +141,6 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
-import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
@@ -153,6 +154,13 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import {
+	endsRunOnYield,
+	MAX_YIELD_TOOL_ERRORS,
+	remindUntilYield,
+	supersedesYield,
+	toolResultText,
+} from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -766,6 +774,16 @@ function parseStringifiedJson(value: unknown): unknown {
 	}
 }
 
+/**
+ * Decodes a JSON-encoded string payload, unless the value already satisfies the schema as submitted:
+ * a string schema's `"[]"` is the answer, not an encoded array. Without a validator nothing says the
+ * string is meant literally, so it is decoded.
+ */
+function recoverSubmittedData(value: unknown, validator: OutputValidator | undefined): unknown {
+	if (validator?.validate(value).success) return value;
+	return parseStringifiedJson(value);
+}
+
 function previewOffendingData(value: unknown, maxLength = 500): string {
 	let serialized: string;
 	try {
@@ -798,10 +816,10 @@ function extractCompletionData(parsed: unknown): unknown {
 function resolveFallbackCompletion(rawOutput: string, outputSchema: unknown): { data: unknown } | null {
 	const parsed = tryParseJsonOutput(rawOutput);
 	if (parsed === undefined) return null;
-	const candidate = parseStringifiedJson(extractCompletionData(parsed));
-	if (candidate === undefined) return null;
 	const { validator, error } = buildOutputValidator(outputSchema);
 	if (error) return null;
+	const candidate = recoverSubmittedData(extractCompletionData(parsed), validator);
+	if (candidate === undefined) return null;
 	if (validator && !validator.validate(candidate).success) return null;
 	return { data: candidate };
 }
@@ -919,7 +937,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			} else {
 				const { validator, error: schemaError, normalized } = buildOutputValidator(outputSchema);
-				const submittedData = parseStringifiedJson(assembled.data ?? null);
+				const submittedData = recoverSubmittedData(assembled.data ?? null, validator);
 				const completeData =
 					mode === "strict" ? (validator?.normalize(submittedData) ?? submittedData) : submittedData;
 				const validation = validator?.validate(completeData);
@@ -986,7 +1004,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 		const fallback = allowFallback ? resolveFallbackCompletion(rawOutput, outputSchema) : null;
 		if (fallback) {
 			const { validator } = buildOutputValidator(outputSchema);
-			const completeData = parseStringifiedJson(fallback.data ?? null);
+			const completeData = fallback.data ?? null;
 			const result = validator?.validate(completeData) ?? { success: true as const };
 			if (!result.success) {
 				const summary = summarizeValidationFailure(result, completeData, validator?.requiredFields ?? []);
@@ -1551,8 +1569,6 @@ export interface SubagentToolResult {
 	isError: boolean;
 }
 
-const MAX_YIELD_TOOL_ERRORS = 6;
-
 /** Inputs for the run monitor driving one subagent assignment. */
 interface RunMonitorArgs {
 	index: number;
@@ -1673,18 +1689,6 @@ interface SubagentRunMonitor {
 	scheduleProgress(flush?: boolean): void;
 	/** Stop processing events and clear listeners/timers. Call once the run settled. */
 	finish(): void;
-}
-
-/**
- * True when `message` is a background result that supersedes a `yield` recorded before it: the
- * session-injected async-result follow-up ({@link ASYNC_RESULT_MESSAGE_TYPE}) of at least one job that
- * holds the run. A delivery of only passive (observe-only) jobs, which never hold the run open, leaves the yield alone.
- */
-function supersedesYield(message: AgentMessage | undefined): boolean {
-	if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
-	const jobs = isRecord(message.details) && Array.isArray(message.details.jobs) ? message.details.jobs : [];
-	const passiveOnly = jobs.length > 0 && jobs.every(job => isRecord(job) && job.holdsRun === false);
-	return !passiveOnly;
 }
 
 /**
@@ -2255,16 +2259,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
-			const incremental = Array.isArray(item?.type) && item.type.length > 0;
-			// A forced final yield ends the run. Once the reminder ladder has
-			// pinned `toolChoice` to `yield`, an incremental section satisfies
-			// the pin without terminating the run, so re-prompting loops
-			// forever: take the section as the final report it was asked for.
-			yieldCalled =
-				!incremental ||
-				(activeSession !== null && activeSession.forcedFinalYield) ||
-				item?.complete === true ||
-				item?.status === "aborted";
+			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
 			if (yieldCalled) {
@@ -2562,24 +2557,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (event.toolName === "yield") {
 					if (event.isError && !abortSent) {
 						consecutiveYieldToolErrors++;
-						let yieldErrorText = "";
-						const resultContent = event.result?.content;
-						if (Array.isArray(resultContent)) {
-							const textParts: string[] = [];
-							for (const block of resultContent) {
-								if (
-									block &&
-									typeof block === "object" &&
-									"type" in block &&
-									block.type === "text" &&
-									"text" in block &&
-									typeof block.text === "string"
-								) {
-									textParts.push(block.text);
-								}
-							}
-							yieldErrorText = textParts.join("\n").trim();
-						}
+						const yieldErrorText = toolResultText(event.result);
 						if (consecutiveYieldToolErrors >= MAX_YIELD_TOOL_ERRORS) {
 							const suffix = yieldErrorText ? ` Last yield error: ${yieldErrorText}` : "";
 							failWithError(
@@ -3088,7 +3066,6 @@ function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield
 	return typeof assembled.data === "string" ? assembled.data : JSON.stringify(assembled.data, null, 2);
 }
 
-const MAX_YIELD_RETRIES = 3;
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
@@ -3127,7 +3104,7 @@ function endsRun(err: unknown): boolean {
  * Drive one assignment through a live session: send the prompt (with `restore`,
  * go on with the turn the previous process left unfinished instead:
  * {@link AgentSession.restoreInterruptedTurn}), wait for idle,
- * remind the agent to `yield` (up to {@link MAX_YIELD_RETRIES} times), then
+ * remind the agent to `yield` ({@link remindUntilYield}), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
  * come back as a real report. Without a `yield` tool (`structured: false`) an
@@ -3277,81 +3254,35 @@ async function driveSessionToResult(
 			}
 		});
 
-		// The forced final turn must answer through `yield`, or with no tools at all.
-		const reminderToolChoice = structured ? buildNamedToolChoice("yield", session.model) : "none";
-
-		const runYieldLadder = async (): Promise<void> => {
-			let retryCount = 0;
-			let retriesForced = false;
-			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
-				// A budget stop collapses the reminder ladder to a single forced
-				// final yield: wait for the stop's session abort to settle, then
-				// prompt once with the wrap-up reminder + named tool choice.
-				const budgetStop = monitor.budgetStopRequested();
-				if (!structured && !budgetStop) break;
-				if (budgetStop) {
-					retryCount = MAX_YIELD_RETRIES - 1;
-					await monitor.waitForBudgetStop();
-					if (monitor.yieldCalled() || abortSignal.aborted) break;
-				}
-				// Skip reminders when the model returned a terminal error (e.g.
-				// rate-limit cap hit, auth failure). Re-prompting would just
-				// hit the same wall, multiplying the failure noise without
-				// any chance of producing a yield.
-				const lastBeforeReminder = session.getLastAssistantMessage();
-				if (lastBeforeReminder?.stopReason === "error") break;
-				// A run still open once its loop stopped is a scheduling pause:
-				// something can wake it. The outer barrier waits for the run to
-				// end before a reminder counts against it.
-				if (!budgetStop && session.isRunActive) break;
-				try {
-					retryCount++;
-					const reminder = prompt.render(submitReminderTemplate, {
-						retryCount,
-						maxRetries: MAX_YIELD_RETRIES,
-						budgetStop,
-						structured,
-						workPool: session.getWorkPoolYieldItems().length > 0,
-					});
-
-					const isFinalRetry = retryCount >= MAX_YIELD_RETRIES;
-					// Last chance: the next accepted yield ends the run, incremental
-					// or not, so the pinned model cannot answer the pin forever.
-					// Armed for this prompt's turn only — the quiescence barrier's
-					// later notice turn may legitimately submit more sections.
-					retriesForced = isFinalRetry;
-					await dispatchPrompt(
-						reminder,
-						{
-							attribution: "agent",
-							synthetic: true,
-							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
-						},
-						"yield reminder",
-						{ forceFinalYield: isFinalRetry },
-					);
-					await awaitAbortable(session.waitForIdle());
-				} catch (err) {
-					if (endsRun(err)) throw err;
-					if (abortSignal.aborted || err instanceof ToolAbortError) {
-						// Benign control-flow exit — user cancel (^C) or compaction aborting
-						// pending operations both surface here as ToolAbortError. The outer
-						// catch and finally already mark the run aborted; logging at ERROR
-						// would spam operator dashboards with non-failures.
-						logger.debug("Subagent prompt aborted");
-					} else {
-						logger.error("Subagent prompt failed", {
-							error: err instanceof Error ? err.message : String(err),
-						});
+		const runYieldLadder = (): Promise<void> =>
+			remindUntilYield({
+				session,
+				structured,
+				yielded: () => monitor.yieldCalled(),
+				stopped: () => abortSignal.aborted,
+				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
+				send: async (reminder, promptOptions, final) => {
+					try {
+						// Armed for this prompt's turn only — the quiescence barrier's
+						// later notice turn may legitimately submit more sections.
+						await dispatchPrompt(reminder, promptOptions, "yield reminder", { forceFinalYield: final });
+						await awaitAbortable(session.waitForIdle());
+					} catch (err) {
+						if (endsRun(err)) throw err;
+						if (abortSignal.aborted || err instanceof ToolAbortError) {
+							// Benign control-flow exit — user cancel (^C) or compaction aborting
+							// pending operations both surface here as ToolAbortError. The outer
+							// catch and finally already mark the run aborted; logging at ERROR
+							// would spam operator dashboards with non-failures.
+							logger.debug("Subagent prompt aborted");
+						} else {
+							logger.error("Subagent prompt failed", {
+								error: err instanceof Error ? err.message : String(err),
+							});
+						}
 					}
-				} finally {
-					if (retriesForced) {
-						retriesForced = false;
-						session.forcedFinalYield = false;
-					}
-				}
-			}
-		};
+				},
+			});
 
 		// Yield ladder + quiescence barrier (structured concurrency), one
 		// loop: a turn without a yield first waits for its run to end, then

@@ -1792,6 +1792,8 @@ export async function runRootCommand(
 		// Non-prepaint commands still need a default theme; an existing Composer already initialized one.
 		logger.time("initTheme:initial", ensureTheme);
 
+		// A relative `--output-schema` path means the directory the user launched from, not the one `--cwd` or the home auto-chdir moves to.
+		const launchDir = getProjectDir();
 		try {
 			await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
 		} catch (error: unknown) {
@@ -1873,7 +1875,9 @@ export async function runRootCommand(
 		validateOutputSchemaLaunch(parsedArgs, isInteractive, isProtocolMode);
 		// Also before session resolution: a bad schema must not leave a forked/imported transcript behind.
 		const resolvedOutputSchema =
-			parsedArgs.outputSchema === undefined ? undefined : await resolveOutputSchema(parsedArgs.outputSchema);
+			parsedArgs.outputSchema === undefined
+				? undefined
+				: await resolveOutputSchema(parsedArgs.outputSchema, launchDir);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (

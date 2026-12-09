@@ -167,6 +167,15 @@ export const launchHelp = {
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),
+		"output-schema": Flags.string({
+			description:
+				"Headless runs only: end the run with a yield whose data matches this schema (JTD or JSON Schema), inline JSON or a file path; adds the yield tool, also under --no-tools",
+		}),
+		"output-schema-mode": Flags.string({
+			options: ["strict", "permissive"],
+			description:
+				"With --output-schema: permissive (default) accepts a result that still fails the schema and warns; strict fails the run (exit 1)",
+		}),
 		"warn-cost": Flags.string({
 			description: "Warn once when the session's spend, subagents included, reaches this many USD",
 		}),
