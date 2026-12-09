@@ -1213,11 +1213,10 @@ function wrapSession(session: CDPSession): PuppeteerCdpClient {
 }
 
 async function sendUserAgentOverride(client: PuppeteerCdpClient, override: UserAgentOverride): Promise<void> {
-	try {
-		await client.send("Network.enable");
-	} catch {}
+	// This command redirects to Emulation in CDP; it does not require subscribing to Network events.
 	try {
 		await client.send("Network.setUserAgentOverride", override as unknown as Record<string, unknown>);
+		return;
 	} catch (error) {
 		logger.debug("Failed to apply Network user agent override", {
 			error: error instanceof Error ? error.message : String(error),

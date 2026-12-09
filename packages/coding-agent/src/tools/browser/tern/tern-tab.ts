@@ -107,16 +107,18 @@ import {
 	type DiffScreenshotResult,
 	emitScreenshot,
 	formatScreenshotLegend,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
 	screenshotArea,
 	screenshotQuality,
 	screenshotScope,
 	screenshotThreshold,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
@@ -601,7 +603,7 @@ export class TernTab implements InProcessRunTab {
 	// Native reads: what the last observe's ids stand for, and the owner element of each frame path.
 	#observed = new Map<number, DomRef>();
 	readonly #frameRoots = new Map<string, DomRef>();
-	readonly #screenshotHistory = new Map<string, ScreenshotHistory>();
+	readonly #screenshotHistory = new ScreenshotHistory();
 	readonly #ariaBaselines = new Map<string, AriaSnapshotBaseline>();
 	readonly #recording = new RecordingController();
 
@@ -1372,19 +1374,21 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Poll `check` until it yields a value (not `undefined`), backing off
-	 * 25→100 ms; `pull` also refreshes Tern events before each check, and
+	 * 25→100 ms. `pull` also refreshes browser events before each check;
+	 * `"wait"` wakes early on hosts with a blocking events call.
 	 * `timeoutNote` says what the poll last saw in its timeout error.
 	 */
 	async #poll<T>(
 		label: string,
 		timeoutMs: number,
 		check: () => T | undefined | Promise<T | undefined>,
-		opts: { pull: boolean; timeoutNote?: () => string } = { pull: false },
+		opts: { pull: boolean | "wait"; timeoutNote?: () => string } = { pull: false },
 	): Promise<T> {
 		const deadline = Date.now() + timeoutMs;
+		const waitForEvents = opts.pull === "wait" && this.#client.waitsForEvents;
 		let delay = 25;
+		if (opts.pull) await this.#pull();
 		for (;;) {
-			if (opts.pull) await this.#pull();
 			const value = await check();
 			if (value !== undefined) return value;
 			const left = deadline - Date.now();
@@ -1392,7 +1396,26 @@ export class TernTab implements InProcessRunTab {
 				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
 				throw new ToolError(`${label} timed out after ${timeoutMs}ms${note}`);
 			}
-			await untilAborted(this.#signal, () => Bun.sleep(Math.min(delay, left)));
+			const interval = Math.min(delay, left);
+			if (waitForEvents) {
+				try {
+					// Bypass #op's timeout diagnostics: silence is normal here, and a quiet page still needs
+					// periodic checks for readyState, network idle and navigations without their own events.
+					this.#ingestEvents(
+						await this.#client.request(
+							{ op: "events", block: this.block, after: this.#cursor, wait: true },
+							{ timeoutMs: interval, signal: this.#signal },
+						),
+					);
+				} catch (error) {
+					if (!(error instanceof TernError && error.kind === "timeout")) throw error;
+					// Catch any event that arrived just as the waiting request expired.
+					await this.#pull();
+				}
+			} else {
+				await untilAborted(this.#signal, () => Bun.sleep(interval));
+				if (opts.pull) await this.#pull();
+			}
 			delay = Math.min(100, Math.round(delay * 1.5));
 		}
 	}
@@ -1421,7 +1444,7 @@ export class TernTab implements InProcessRunTab {
 			`The ${this.product} page's initial about:blank load`,
 			timeoutMs,
 			() => (this.#events.some(event => event.type === "loaded" || event.type === "failed") ? true : undefined),
-			{ pull: true },
+			{ pull: "wait" },
 		);
 		await this.#op("dialogs", { policy: opts.dialogs ?? "default" });
 		await this.#applySettings(opts);
@@ -1641,7 +1664,7 @@ export class TernTab implements InProcessRunTab {
 				return Date.now() - idleSince >= NAVIGATION_IDLE_MS ? true : undefined;
 			},
 			{
-				pull: true,
+				pull: "wait",
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
@@ -3346,32 +3369,18 @@ export class TernTab implements InProcessRunTab {
 	/** Readable text/markdown of the page. */
 	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
 		const { format, opts } = extractArgs(formatArg, optsArg);
-		const contentType = await this.#eval("function () { return document.contentType; }", [], "isolated", null).catch(
-			() => "",
-		);
-		if (contentType === "application/pdf" || contentType === "text/pdf") {
-			const base64 =
-				(await this.#loadedPdfBytes()) ??
-				(await this.#eval(
-					`async function () {
-						const response = await fetch(location.href);
-						if (!response.ok) return null;
-						return (${PDF_BYTES_TO_BASE64})(new Uint8Array(await response.arrayBuffer()));
-					}`,
-					[],
-					"page",
-					null,
-				));
-			if (typeof base64 !== "string" || !base64)
-				throw new ToolError(`tab.extract(${JSON.stringify(format)}) could not read the PDF at ${this.#url}`);
-			const { markdown } = await new PdfConverter().convert(Buffer.from(base64, "base64"), {});
-			if (!markdown.trim())
-				throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no text in the PDF at ${this.#url}`);
-			return markdown;
-		}
-		return await this.#quickRead("tab.extract()", async () => {
-			const html = await this.pageContent();
-			const readable = await extractReadableFromHtml(html, this.#url, format, opts);
+		const content = await this.#quickRead("tab.extract()", async () => {
+			const html = await this.#eval(
+				`function () {
+					const type = document.contentType;
+					return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
+				}`,
+				[],
+				"isolated",
+				null,
+			);
+			if (html === null) return null;
+			const readable = await extractReadableFromHtml(typeof html === "string" ? html : "", this.#url, format, opts);
 			if (!readable)
 				throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no readable content on ${this.#url}`);
 			const content = format === "markdown" ? readable.markdown : readable.text;
@@ -3382,6 +3391,26 @@ export class TernTab implements InProcessRunTab {
 			}
 			return content;
 		});
+		if (content !== null) return content;
+
+		const base64 =
+			(await this.#loadedPdfBytes()) ??
+			(await this.#eval(
+				`async function () {
+					const response = await fetch(location.href);
+					if (!response.ok) return null;
+					return (${PDF_BYTES_TO_BASE64})(new Uint8Array(await response.arrayBuffer()));
+				}`,
+				[],
+				"page",
+				null,
+			));
+		if (typeof base64 !== "string" || !base64)
+			throw new ToolError(`tab.extract(${JSON.stringify(format)}) could not read the PDF at ${this.#url}`);
+		const { markdown } = await new PdfConverter().convert(Buffer.from(base64, "base64"), {});
+		if (!markdown.trim())
+			throw new ToolError(`tab.extract(${JSON.stringify(format)}) found no text in the PDF at ${this.#url}`);
+		return markdown;
 	}
 
 	/** The document's outer HTML. */
@@ -3523,6 +3552,31 @@ export class TernTab implements InProcessRunTab {
 		});
 	}
 
+	/**
+	 * Back `page.screenshot()` with the original capture in the requested encoding and optionally
+	 * save it to `path` (resolved against the run cwd). Unlike {@link screenshot}, this does not
+	 * emit a model-visible image; {@link captureBytes} only returns raw bytes and does not save.
+	 */
+	async pageScreenshot(opts: PageScreenshotOptions): Promise<Buffer | string> {
+		validatePageScreenshotOptions(opts, this.product);
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
+		if (format === "webp") {
+			throw new ToolError(`page.screenshot() type "webp" is not supported on the ${this.product} backend`);
+		}
+		if (opts.quality !== undefined && format === "png") {
+			throw new ToolError('page.screenshot() quality is only valid with type: "jpeg"');
+		}
+		const capture = { fullPage: opts.fullPage, format, quality: opts.quality };
+		screenshotQuality(capture);
+		const bytes = await this.captureBytes(capture);
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	}
+
 	/** Screenshot with selector/fullPage/annotate/format/quality and change detection. */
 	async screenshot(opts: ScreenshotOptions = {}): Promise<string | ScreenshotChangeResult> {
 		return await this.screenshotIn(opts, null);
@@ -3585,14 +3639,8 @@ export class TernTab implements InProcessRunTab {
 		}
 		let change: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparison) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#screenshotHistory.set(scope, { png: comparison, revision });
-			change = { changed, revision, pixelChangeRatio };
-			if (!changed) return change;
+			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison, threshold);
+			if (!change.changed) return change;
 		}
 		const dest = await emitScreenshot(
 			{
@@ -4957,15 +5005,8 @@ export class TernPageFacade {
 		return await this.#tab.waitForNavigation(opts);
 	}
 
-	async screenshot(
-		opts: { encoding?: "base64" | "binary"; fullPage?: boolean; type?: "png" | "jpeg"; quality?: number } = {},
-	): Promise<Buffer | string> {
-		const bytes = await this.#tab.captureBytes({
-			fullPage: opts.fullPage,
-			format: opts.type ?? "png",
-			quality: opts.quality,
-		});
-		return opts.encoding === "base64" ? bytes.toString("base64") : bytes;
+	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+		return await this.#tab.pageScreenshot(opts);
 	}
 
 	async cookies(...urls: string[]): Promise<BrowserCookie[]> {

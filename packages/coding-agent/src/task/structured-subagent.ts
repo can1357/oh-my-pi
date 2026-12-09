@@ -675,7 +675,10 @@ export async function reserveStructuredSubagentId(
 	if (identity?.id) return identity.id;
 	const manager =
 		session.agentOutputManager ??
-		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { settings: session.settings });
+		new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+			sessionStorage: session.sessionManager?.getStorage?.(),
+			settings: session.settings,
+		});
 	session.agentOutputManager ??= manager;
 	return manager.allocate(identity?.label);
 }
@@ -788,6 +791,7 @@ function buildExecutorOptions(
 					outputSchemaMode: policy.schema.mode,
 				}),
 		sessionFile: lease.sessionFile,
+		sessionStorage: lease.sessionFile ? session.sessionManager?.getStorage?.() : undefined,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,

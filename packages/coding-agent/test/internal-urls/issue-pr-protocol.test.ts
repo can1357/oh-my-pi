@@ -655,3 +655,34 @@ describe("issue:// / pr:// listing", () => {
 		await expect(router.resolve("issue://")).rejects.toThrow(/could not resolve a default repo/);
 	});
 });
+
+describe("GitHub URLs without a repository", () => {
+	it.each([
+		["issue://", "# Issues in owner/example"],
+		["issue://42?comments=0", "Issue from the child checkout"],
+		["pr://77?comments=0", "Pull request from the child checkout"],
+		["pr://77/diff", "Pull Request Diff: owner/example#77"],
+	])("resolves %s in the session's active child checkout", async (url, expected) => {
+		const repoDir = path.join(tempDir, "repo");
+		vi.spyOn(github, "text").mockImplementation(async (cwd, args) => {
+			if (args[0] === "repo" && cwd === repoDir) return "https://github.com/owner/example";
+			if (args[0] === "pr" && args[1] === "diff" && args.includes("owner/example")) {
+				return makePrDiff([{ name: "child.ts", adds: 1 }]);
+			}
+			throw new Error("not a git repository");
+		});
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			if (!args.includes("owner/example")) throw new Error("not a git repository");
+			if (args[1] === "list") return [] as never;
+			if (args[0] === "issue") return issuePayload(42, "Issue from the child checkout") as never;
+			return {
+				...prPayload(77, "Pull request from the child checkout"),
+				baseRefOid: "base-a",
+				headRefOid: "head-a",
+			} as never;
+		});
+
+		const result = await InternalUrlRouter.instance().resolve(url, { cwd: tempDir, activeRepoRoot: repoDir });
+		expect(result.content).toContain(expected);
+	});
+});

@@ -18,7 +18,7 @@ export const claudeCodeSdkVersion = "0.128.0";
 /** `axios` version bundled by Claude Code 2.1.336; its default User-Agent signs the OAuth token refresh. */
 export const claudeCodeAxiosVersion = "1.15.2";
 
-const SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)$/;
+const VERSION_TRIPLE = /^\d+\.\d+\.\d+$/;
 const VERSION_TOO_OLD_CODE = "claude_code_version_too_old";
 const REQUIRED_VERSION_PATTERN = /version (\d+\.\d+\.\d+) or newer is required/i;
 
@@ -36,17 +36,6 @@ export function getClaudeCodeVersion(): string {
 /** User-Agent emitted by Claude Code's CLI inference entrypoint. */
 export function getClaudeCodeUserAgent(): string {
 	return `claude-cli/${getClaudeCodeVersion()} (external, cli)`;
-}
-
-function compareSemver(a: string, b: string): number {
-	const pa = SEMVER_PATTERN.exec(a);
-	const pb = SEMVER_PATTERN.exec(b);
-	if (!pa || !pb) return 0;
-	for (let i = 1; i <= 3; i++) {
-		const diff = Number(pa[i]) - Number(pb[i]);
-		if (diff !== 0) return diff;
-	}
-	return 0;
 }
 
 /**
@@ -69,8 +58,9 @@ export function adoptRequiredClaudeCodeVersion(error: unknown, sentVersion: stri
 	const message = error instanceof Error ? error.message : String(error);
 	if (!message.includes(VERSION_TOO_OLD_CODE)) return false;
 	const required = REQUIRED_VERSION_PATTERN.exec(message)?.[1];
-	if (!required || compareSemver(required, sentVersion) <= 0) return false;
-	if (adoptedClaudeCodeVersion === null || compareSemver(required, adoptedClaudeCodeVersion) > 0) {
+	if (!required || !VERSION_TRIPLE.test(sentVersion) || !Bun.semver.satisfies(required, `>${sentVersion}`))
+		return false;
+	if (adoptedClaudeCodeVersion === null || Bun.semver.order(required, adoptedClaudeCodeVersion) > 0) {
 		adoptedClaudeCodeVersion = required;
 	}
 	return true;

@@ -15,7 +15,8 @@ it("stdio skips notifications, emits parse errors, and serves the next request",
 		JSON.stringify(notification),
 		'{"jsonrpc":"2.0",bad}',
 		JSON.stringify({ ...listing, id: 8 }),
-		"",
+		// The transport closed without committing this last request with LF.
+		JSON.stringify({ ...listing, id: 9 }),
 	].join("\n");
 	let output = "";
 	await runStdio(new Blob([input]).stream(), {

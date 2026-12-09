@@ -155,7 +155,7 @@ function resolvePointer(root: unknown, reference: string): unknown {
 function uniqueValues(values: unknown[]): unknown[] {
 	const output: unknown[] = [];
 	for (const value of values) {
-		if (!output.some(existing => JSON.stringify(existing) === JSON.stringify(value))) output.push(value);
+		if (!output.some(existing => Bun.deepEquals(existing, value))) output.push(value);
 	}
 	return output;
 }

@@ -1,19 +1,18 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The native `/perf` report (`perf/report.ts`): headline figures, a busy meter per thread, the
- * hottest functions as an inclusive-vs-self scatter over a self-time table, and the stall-duration
- * histogram over the worst stalls. A plain terminal shows the markdown report instead.
+ * attributed-vs-inclusive CPU scatter, file rollup, compressed hot paths and worst stalls.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatPercent } from "@oh-my-pi/pi-utils";
 import type { TspChartPoint, TspSpan, TspTableColumn, TspTone } from "@oh-my-pi/pi-wire";
 import {
 	busyShare,
-	eaterShare,
 	FREEZE_MS,
 	type PerfEater,
 	type PerfReport,
 	stallTime,
+	threadBusyShare,
 	windowCount,
 } from "../../../perf/report";
 
@@ -22,9 +21,10 @@ const BUSY_THRESHOLDS = { warn: 0.5, bad: 0.8 };
 /** The scatter needs this many functions to say anything. */
 const MIN_SCATTER_POINTS = 3;
 const EATER_COLUMNS: readonly TspTableColumn[] = [
-	{ id: "fn", head: "Function", grow: 1, truncate: "middle" },
+	{ id: "fn", head: "Callsite", grow: 1, truncate: "middle" },
+	{ id: "via", head: "Via", priority: 1 },
 	{ id: "thread", head: "Thread", priority: 1 },
-	{ id: "self", head: "Self", align: "end" },
+	{ id: "own", head: "Attributed", align: "end" },
 	{ id: "total", head: "Total", align: "end", priority: 2 },
 	{ id: "share", head: "Share", align: "end" },
 ];
@@ -146,17 +146,17 @@ function Threads(props: { readonly report: PerfReport }): JSXNode {
 
 function eaterPoint(eater: PerfEater): TspChartPoint {
 	return {
-		x: eater.totalMs,
-		y: eater.selfMs,
+		x: eater.ownMs,
+		y: eater.totalMs,
 		label: frameName(eater.frame),
 		group: eater.thread,
-		title: `${eater.frame} · ${eater.thread} · self ${formatDuration(eater.selfMs)} · total ${formatDuration(eater.totalMs)}`,
+		title: `${eater.frame} · ${eater.thread} · attributed ${formatDuration(eater.ownMs)} · inclusive ${formatDuration(eater.totalMs)}`,
 	};
 }
 
 function Eaters(props: { readonly report: PerfReport }): JSXNode {
 	const { report } = props;
-	const points = report.byTotal.filter(eater => eater.totalMs > 0).map(eaterPoint);
+	const points = report.byTotal.map(eaterPoint);
 	return (
 		<section key="eaters" head="CPU eaters">
 			{points.length >= MIN_SCATTER_POINTS && (
@@ -165,32 +165,81 @@ function Eaters(props: { readonly report: PerfReport }): JSXNode {
 					kind="scatter"
 					size="lg"
 					frontier="up-right"
-					xLog
 					xUnit="ms"
 					yUnit="ms"
-					xLabel="inclusive"
-					yLabel="self"
+					xLabel="attributed"
+					yLabel="inclusive"
 					points={points}
 				/>
 			)}
-			{report.bySelf.length === 0 ? (
+			{report.eaters.length === 0 ? (
 				<text spans={[{ s: "muted", t: "No CPU time recorded." }]} />
 			) : (
 				<table
 					key="table"
 					cols={EATER_COLUMNS}
-					rows={report.bySelf.map((eater, index) => ({
+					rows={report.eaters.map((eater, index) => ({
 						id: `e${index}`,
 						cells: {
 							fn: [{ s: "mono", t: eater.frame }],
 							thread: [{ s: "muted", t: eater.thread }],
-							self: [{ s: "strong", t: formatDuration(eater.selfMs) }],
+							via: eater.via ?? "—",
+							own: [{ s: "strong", t: formatDuration(eater.ownMs) }],
 							total: formatDuration(eater.totalMs),
-							share: [{ s: "accent", t: formatPercent(eaterShare(report, eater)) }],
+							share: [{ s: "accent", t: formatPercent(threadBusyShare(report, eater.thread, eater.ownMs)) }],
 						},
 					}))}
 				/>
 			)}
+		</section>
+	);
+}
+
+function FileRollup(props: { readonly report: PerfReport }): JSXNode {
+	const { files } = props.report;
+	const maxMs = files[0]!.ownMs; // The rollup is nonempty and ranked by attributed time.
+	return (
+		<section key="files" head="CPU by file · attributed time">
+			{files.map(file => {
+				const share = formatPercent(threadBusyShare(props.report, file.thread, file.ownMs));
+				return (
+					<row
+						key={`${file.thread}:${file.file}`}
+						gap="sm"
+						align="center"
+						title={`${share} of ${file.thread} CPU · heaviest callsite: ${file.topFrame}`}
+					>
+						<text spans={[{ t: file.file, s: "mono" }]} grow={2} basis={0} min={{ w: 0 }} truncate="middle" />
+						<text spans={[{ t: file.thread, s: "muted" }]} min={{ w: "9ch" }} max={{ w: "9ch" }} truncate="end" />
+						<col grow={1} basis={0} min={{ w: 0 }}>
+							<meter value={file.ownMs / maxMs} style="bar" size="md" />
+						</col>
+						<text spans={[{ t: formatDuration(file.ownMs) }]} min={{ w: "7ch" }} max={{ w: "7ch" }} />
+						<text spans={[{ t: share, s: "muted" }]} min={{ w: "7ch" }} max={{ w: "7ch" }} />
+					</row>
+				);
+			})}
+		</section>
+	);
+}
+
+function HotPaths(props: { readonly report: PerfReport }): JSXNode {
+	return (
+		<section key="paths" head="Hot paths">
+			{props.report.hotPaths.map(row => (
+				<col key={`${row.thread}:${row.path}`} gap="xs">
+					<text
+						spans={[
+							{ s: "strong", t: formatDuration(row.ms) },
+							{
+								s: "muted",
+								t: ` · ${row.thread} · ${formatPercent(threadBusyShare(props.report, row.thread, row.ms))}`,
+							},
+						]}
+					/>
+					<text spans={[{ s: "mono", t: row.path }]} wrap="word" />
+				</col>
+			))}
 		</section>
 	);
 }
@@ -242,6 +291,8 @@ export function PerfReportView(props: { readonly report: PerfReport }): JSXNode 
 			<Figures report={props.report} />
 			<Threads report={props.report} />
 			<Eaters report={props.report} />
+			{props.report.files.length > 0 && <FileRollup report={props.report} />}
+			{props.report.hotPaths.length > 0 && <HotPaths report={props.report} />}
 			<Stalls report={props.report} />
 		</col>
 	);
