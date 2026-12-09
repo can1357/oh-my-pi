@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added pointer-aware terminal painting (`PaintContext.pointer`), segment hover/click routing in status bars, non-modal overlay click-through shielding, and no-op pointer motion render throttling ([#22334](https://github.com/can1357/oh-my-pi/pull/22334) by [@ltlly](https://github.com/ltlly))
+
 ### Changed
 
 - JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview
