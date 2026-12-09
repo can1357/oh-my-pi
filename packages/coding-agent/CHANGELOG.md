@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Fixed `/login` hiding the copyable sign-in URL for grouped providers (Kimi Code Global and friends): the dialog now shows the hyperlinked URL itself instead of the `Open sign-in page` label, and a height-capped dialog shows the whole URL or none of it ([#22259](https://github.com/can1357/oh-my-pi/issues/22259))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `commit.draft()` and `take()` failing with "Maximum call stack size exceeded" when a changed text file adds hundreds of thousands of lines
