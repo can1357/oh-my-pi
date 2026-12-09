@@ -81,6 +81,8 @@ export interface CollabHostSnapshot {
 	relayConnected: boolean;
 	/** Whether a host-side question is waiting for an answer a writable guest could give. */
 	inputRequired: boolean;
+	/** Most urgent pending request (approval, ask, then dialog); null for none, absent from older hosts. */
+	inputKind?: "ask" | "approval" | "dialog" | null;
 	/**
 	 * Whether the session is running a turn: streaming a response or executing
 	 * tools. A poller watching this fall from `true` to `false` sees the host
@@ -219,6 +221,7 @@ const SnapshotShape = type({
 	participants: "number",
 	relayConnected: "boolean",
 	inputRequired: "boolean",
+	"inputKind?": "'ask' | 'approval' | 'dialog' | null",
 	// `busy` was added after the protocol version shipped, and the version is a
 	// hard gate on both sides: bumping it would make every host invisible to a
 	// differently versioned lister on the same machine. So an older host's
