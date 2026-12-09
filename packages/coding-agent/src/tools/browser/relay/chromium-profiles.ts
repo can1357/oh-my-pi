@@ -163,16 +163,19 @@ export interface ChromiumProfileInstall {
 const UNPACKED_LOCATION = 4;
 
 /**
- * Every profile of every installed supported browser, with whether it loads the unpacked extension `extensionId`.
- * Reads `Local State` and each profile's `Preferences` and `Secure Preferences`, which Chrome rewrites a few seconds
- * after a change; unreadable files count as absent.
+ * Every profile of every installed supported browser (only `preference`'s when it names one), with whether it loads
+ * the unpacked extension `extensionId`. Reads `Local State` and each profile's `Preferences` and `Secure Preferences`,
+ * which Chrome rewrites a few seconds after a change; unreadable files count as absent.
  */
 export async function findUnpackedInstalls(
 	extensionId: string,
 	options: ChromiumLocations = {},
+	preference: RelayBrowserPreference = "auto",
 ): Promise<ChromiumProfileInstall[]> {
 	const found: ChromiumProfileInstall[] = [];
-	for (const { browser, dir } of chromiumUserDataDirs(options)) {
+	for (const { definition, dir } of userDataDirs(options)) {
+		if (preference !== "auto" && definition.id !== preference) continue;
+		const browser = definition.name;
 		const profiles = jsonAt(await readJson(path.join(dir, "Local State")), "profile", "info_cache");
 		if (!isRecord(profiles)) continue;
 		for (const profileDir in profiles) {

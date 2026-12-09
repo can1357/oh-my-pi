@@ -33,6 +33,21 @@ it("reports per profile whether the unpacked extension is loaded, switched on, a
 	]);
 });
 
+it("scans only the named browser's profiles, so Chrome loading the extension does not satisfy a Helium install", async () => {
+	await using home = await TempDir.create("omp-chromium-scoped-");
+	const write = (file: string, data: unknown) => Bun.write(home.join(".config", file), JSON.stringify(data));
+	const info_cache = { Default: { name: "Main" } };
+	await write("google-chrome/Local State", { profile: { info_cache } });
+	await write("google-chrome/Default/Preferences", { extensions: { settings: { [ID]: { location: 4 } } } });
+	await write("net.imput.helium/Local State", { profile: { info_cache } });
+	const options = { platform: "linux" as const, home: home.path() };
+
+	expect((await findUnpackedInstalls(ID, options)).filter(install => install.loaded)).toHaveLength(1);
+	expect(await findUnpackedInstalls(ID, options, "helium")).toEqual([
+		{ browser: "Helium", profile: "Main", loaded: false, enabled: false, developerMode: false },
+	]);
+});
+
 it("selects the browser browser.relayBrowser names and never another one in its place", async () => {
 	await using home = await TempDir.create("omp-chromium-select-");
 	for (const dir of ["google-chrome", "BraveSoftware/Brave-Browser", "net.imput.helium"]) {
