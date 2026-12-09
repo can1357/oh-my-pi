@@ -39,6 +39,8 @@ interface HttpRequest {
 	 */
 	retry?: "none" | "rate-limit" | "transient";
 	timeoutMs?: number;
+	/** Give up on a hop that receives no response headers within this many ms; the body is not bounded by it. */
+	stallMs?: number;
 	signal?: AbortSignal;
 }
 
@@ -186,11 +188,28 @@ export class HttpSession {
 				let upload = body;
 				if (body instanceof ReadableStream) [upload, body] = body.tee();
 				let response: Response;
-				try {
-					response = await untilAborted(signal, () =>
-						this.#fetch(currentUrl, { method, body: upload, headers: hopHeaders, redirect: "manual", signal }),
+				const stall = request.stallMs === undefined ? undefined : new AbortController();
+				const stallTimer =
+					stall &&
+					setTimeout(
+						() => stall.abort(new Error(`No response headers within ${request.stallMs} ms`)),
+						request.stallMs,
 					);
+				const hopSignal = stall ? AbortSignal.any([signal, stall.signal]) : signal;
+				try {
+					response = await untilAborted(hopSignal, () =>
+						this.#fetch(currentUrl, {
+							method,
+							body: upload,
+							headers: hopHeaders,
+							redirect: "manual",
+							signal: hopSignal,
+						}),
+					);
+				} catch (error) {
+					throw stall?.signal.aborted && !signal.aborted ? stall.signal.reason : error;
 				} finally {
+					clearTimeout(stallTimer);
 					if (upload instanceof ReadableStream && !upload.locked) discard(upload);
 				}
 				const { status } = response;
