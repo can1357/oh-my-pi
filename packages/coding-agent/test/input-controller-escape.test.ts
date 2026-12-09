@@ -398,6 +398,18 @@ describe("InputController escape behavior", () => {
 		expect(pending.fn.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(bash.session.abortBash).toHaveBeenCalledTimes(1);
 	});
+	it("cancels a mounted ask on Esc before ending a background-job wait when not streaming", () => {
+		const cancelAsk = vi.fn(() => true);
+		const t = setup({ ctx: { cancelAsk } });
+		t.fn.eventController.isAwaitingAsyncWork.mockReturnValue(true);
+		t.esc();
+		expect(cancelAsk).toHaveBeenCalledTimes(1);
+		expect(t.fn.eventController.stopAwaitingAsyncWork).not.toHaveBeenCalled();
+		// Second Esc once no ask is mounted ends the async wait.
+		cancelAsk.mockReturnValue(false);
+		t.esc();
+		expect(t.fn.eventController.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+	});
 
 	it("preserves typed text on Esc and does not count the next Esc toward a double-Esc", () => {
 		const t = setup();

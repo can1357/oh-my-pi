@@ -4,7 +4,7 @@
  * drawn in the terminal.
  */
 import { describe, expect, it, vi } from "bun:test";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -294,5 +294,28 @@ describe("swipe deck in the terminal", () => {
 		expect(back.some(row => row.includes("FIX"))).toBe(true);
 		expect(back.some(row => row.includes(" N+1 queries in /orders "))).toBe(true);
 		expect(back.some(row => row.includes(" Badge count lags after logout "))).toBe(false);
+	});
+
+	it("renders custom title and reactive queued count in terminal and Tern", async () => {
+		const { model } = deck();
+		const queued = signal(1);
+		const env = staticEnvironment(loadThemeSync("dark"), { now: 0, reduceMotion: true });
+		const painted = createRoot(dispose => {
+			try {
+				const root = resolveChildren(
+					<SwipeDeckDialog model={model} title="Review Deck" queued={queued} terminalRows={() => 40} />,
+				)()[0]!;
+				return paintNode(env, root, 76).rows.map(row => stripEscapes(row));
+			} finally {
+				dispose();
+			}
+		});
+		expect(painted[0]).toContain("Review Deck · 1 of 3 · +1 queued");
+
+		await using ui = await nativeShell();
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model, title: "Review Deck", queued }));
+		const head = ui.tree(ui.node("row", "head").id);
+		expect(head.c?.[0]?.p).toMatchObject({ spans: [{ s: "accent", t: "Review Deck" }] });
+		expect(head.c?.[1]?.p).toMatchObject({ spans: [{ s: "muted", t: "1 of 3 · +1 queued" }] });
 	});
 });
