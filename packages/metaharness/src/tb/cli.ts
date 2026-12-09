@@ -2,7 +2,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { connect } from "@stencil-hq/vibemon";
 import { prepareAgentBinaries } from "./agent";
 import { loadTasks, resolveDataset } from "./dataset";
 import { TbStore, type TbSummaryRow } from "./store";
@@ -84,8 +83,8 @@ Options:
       --gateway-token <token>   Gateway token (default no-auth)
       --openrouter-variant <v>  Vendor routing: floor (default), nitro, default, online, exacto
       --rebuild-agent           Rebuild cached omp binaries
-      --vmon-url <url>          vmond gateway URL (default http://xeon.internal:17970)
-      --vmon-token <token>      vmond bearer token (default empty)
+      --vmon-url <url>          Vibemon cluster driver (default http://100.119.153.75:3000)
+      --vmon-token <key>        Team API key, e2b_… (default $E2B_API_KEY)
       --list                    Print resolved task names and exit
   -h, --help                    Show this help
 `;
@@ -107,8 +106,8 @@ export function parseArgs(argv: string[]): Config {
 		gatewayToken: "no-auth",
 		openrouterVariant: "floor",
 		rebuildAgent: false,
-		vmonUrl: "http://xeon.internal:17970",
-		vmonToken: "",
+		vmonUrl: "http://100.119.153.75:3000",
+		vmonToken: process.env.E2B_API_KEY ?? "",
 		list: false,
 		help: false,
 	};
@@ -317,16 +316,24 @@ async function probeGateway(gatewayUrl: string): Promise<void> {
 }
 
 async function preflightVmon(url: string, token: string): Promise<void> {
-	const client = connect(url, { token: token || undefined });
+	const base = url.replace(/\/+$/, "");
+	let health: Response;
 	try {
-		await client.health();
+		health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) });
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`Cannot reach the vmon driver at ${base}/health: ${detail}. Check --vmon-url.`);
+	}
+	if (!health.ok) throw new Error(`vmon driver at ${base}/health answered HTTP ${health.status}`);
+	if (!token) throw new Error("No vmon team API key: pass --vmon-token e2b_… or set E2B_API_KEY");
+	const auth = await fetch(`${base}/v2/sandboxes?limit=1`, {
+		headers: { "X-API-Key": token },
+		signal: AbortSignal.timeout(10_000),
+	});
+	if (!auth.ok) {
 		throw new Error(
-			`Cannot reach vmond at ${url}: ${detail}. Ensure vmon serve is running and the URL/token are correct.`,
+			`vmon driver at ${base} rejected the team API key (HTTP ${auth.status}): ${(await auth.text()).slice(0, 300)}`,
 		);
-	} finally {
-		await client.close();
 	}
 }
 
