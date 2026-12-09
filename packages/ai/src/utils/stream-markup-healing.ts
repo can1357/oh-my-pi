@@ -236,5 +236,10 @@ export function generateHealedToolCallId(): string {
 export function getStreamMarkupHealingPattern(model: Model<"ollama-chat">): StreamMarkupHealingPattern {
 	if (model.identity.class === "kimi") return "kimi";
 	if (model.identity.class === "deepseek") return "dsml";
+	// Qwen models (Qwen3-Coder lineage, Qwen4) intermittently leak their
+	// chat-template tool-call markup (`<tool_call><function=…>…`) into visible
+	// text instead of returning structured tool_calls; the qwen scanner heals
+	// it back into tool calls (and its thinking scanner still runs on the text).
+	if (model.identity.class === "qwen") return "qwen";
 	return "thinking";
 }
