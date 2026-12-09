@@ -33,6 +33,7 @@ import {
 	cfgTerminalShowProgress,
 	cfgSetupVersion,
 	cfgStatusLineLeftSegments,
+	cfgComposerPredictionTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
@@ -1625,5 +1626,23 @@ describe("Settings", () => {
 			await settings.reloadFromDisk();
 			expect(parseFailures()).toHaveLength(1);
 		});
+	});
+});
+
+describe("composer.predictionTimeoutMs", () => {
+	it("refuses a composer.predictionTimeoutMs that would arm an instant or invalid deadline, and takes any value from one second up", async () => {
+		using dir = TempDir.createSync("pi-prediction-timeout-");
+		const fromConfig = async (yaml: string) => {
+			await Bun.write(`${dir.path()}/config.yml`, `composer:\n  predictionTimeoutMs: ${yaml}\n`);
+			return cfgComposerPredictionTimeoutMs.get(
+				await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() }),
+			);
+		};
+		// A typo, a negative, too short for a prediction to ever arrive, beyond what AbortSignal.timeout
+		// accepts (it throws and kills the process), and a quoted number.
+		for (const yaml of ["soon", "-5", "500", "1e16", '"45000"']) {
+			await expect(fromConfig(yaml)).rejects.toThrow(/composer\.predictionTimeoutMs/);
+		}
+		expect(await fromConfig("1200")).toBe(1200);
 	});
 });
