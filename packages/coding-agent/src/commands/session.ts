@@ -114,7 +114,10 @@ export default class Session extends Command {
 			throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
 		}
 		const source = args.source;
-		if (!source) throw new CliUsageError(`Missing ${action === "unpack" ? "archive" : "session"}. Usage: ${usage}`);
+		if (!source) {
+			const noun = action === "unpack" ? "archive" : action === "import-claude" ? "transcript" : "session";
+			throw new CliUsageError(`Missing ${noun}. Usage: ${usage}`);
+		}
 		if (action !== "unpack" && action !== "import-claude" && flags.cwd !== undefined) {
 			throw new CliUsageError(`--cwd only applies to unpack and import-claude. Usage: ${usage}`);
 		}

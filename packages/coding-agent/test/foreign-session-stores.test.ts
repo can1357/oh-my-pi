@@ -434,7 +434,7 @@ it("imports an exact Claude file into the requested worktree even when the origi
 		await reopened.close();
 	}
 	await expect(store.importTranscript(info.path, path.join(tempRoot, "missing"))).rejects.toThrow(
-		"Working directory does not exist",
+		"Working directory is missing or cannot be entered",
 	);
 	const unrelated = await writeJsonl(path.join(tempRoot, "unrelated.jsonl"), [{ type: "metadata" }]);
 	await expect(store.importTranscript(unrelated, worktree, { sessionDir: sessions })).rejects.toThrow(
