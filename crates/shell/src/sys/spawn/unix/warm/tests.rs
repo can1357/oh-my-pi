@@ -233,6 +233,40 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	}
 }
 
+/// The agent's `PYTHONUNBUFFERED` (`host/python.rs`) leaves a served job's
+/// stdout unbuffered and stays out of what the job starts, with the touch
+/// hook's `sitecustomize` on `PYTHONPATH`: it runs in the spare before any
+/// job, and the spare must still start. The locale variables are the
+/// agent's: without them macOS start-up adds variables of its own, whose
+/// room would hide a variable the hook unset too early.
+#[test]
+fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
+	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
+	let hook =
+		concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/coding-agent/src/eval/touch-hook");
+	let job_env = env(&[
+		("PYTHONPATH", hook),
+		("PYTHONUNBUFFERED", "2"),
+		("PYTHONDONTWRITEBYTECODE", "1"),
+		("LC_CTYPE", "en_US.UTF-8"),
+		("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"),
+	]);
+	let case = Case {
+		args: &[
+			"-c",
+			"import os, sys; print(sys.stdout.write_through, os.environ.get('PYTHONUNBUFFERED'))",
+		],
+		..Case::default()
+	};
+	let warm = spawner(true);
+	run(&warm, &python, Path::new("/"), &job_env, &case);
+	let spare = ready_spare(&job_env, &[]);
+	let (served, pid) = run(&warm, &python, Path::new("/"), &job_env, &case);
+	assert_eq!(pid, spare, "the spare served it");
+	assert_eq!(served.stdout, "True None\n", "stderr: {}", served.stderr);
+}
+
 /// `ps`, `pgrep -f`, `pkill -f` and the session's leftover scan read the
 /// argument strings and environment block: a served job shows its own
 /// arguments and per-command variables there, an idle spare neither.

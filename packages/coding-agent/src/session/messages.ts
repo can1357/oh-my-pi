@@ -87,19 +87,23 @@ import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
 /**
- * Logs provider-error turns so their actual cause is available outside the
- * session transcript. No-op for non-error stop reasons.
+ * Logs error turns so their actual cause is available outside the session
+ * transcript, labeled provider or agent-loop. No-op for other stop reasons and
+ * for internal errors, which the agent already logged with their stack.
  */
-export function logProviderTurnError(msg: AssistantMessage): void {
-	if (msg.stopReason !== "error") return;
-	logger.warn("agent turn ended with provider error", {
-		provider: msg.provider,
-		model: msg.model,
-		errorMessage: msg.errorMessage,
-		errorStatus: msg.errorStatus,
-		errorId: msg.errorId,
-		requestId: msg.requestId,
-	});
+export function logTurnError(msg: AssistantMessage): void {
+	if (msg.stopReason !== "error" || msg.errorInternal) return;
+	logger.warn(
+		msg.errorFromAgentLoop ? "agent loop stopped the turn with an error" : "agent turn ended with provider error",
+		{
+			provider: msg.provider,
+			model: msg.model,
+			errorMessage: msg.errorMessage,
+			errorStatus: msg.errorStatus,
+			errorId: msg.errorId,
+			requestId: msg.requestId,
+		},
+	);
 }
 
 const EPHEMERAL_REPLY_MAX_BYTES = 4096;

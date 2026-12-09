@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import { installAgent } from "./agent";
+import { configureAgent, installAgent } from "./agent";
 import type { AgentBinaries, AgentConfig, GatewayConfig, TbTask, TrialResult, TrialUsage, VmonConfig } from "./types";
 import { TrialVm } from "./vmon";
 
@@ -108,18 +108,26 @@ export async function runTrial(opts: {
 				name: vmName,
 				cpus: opts.task.cpus,
 				memoryMb: opts.task.memoryMb,
-				storageMb: opts.task.storageMb,
 				timeoutSec: Math.ceil(deadlineMs / 1_000),
 				env: opts.task.environmentEnv,
+				log: opts.log,
 			}),
 		);
 		checkDeadline();
 
-		opts.log?.("connect gateway");
-		const gatewayUrl = await beforeDeadline(vm.startGateway(opts.gateway.url));
 		opts.log?.("install agent");
-		const entrypoint = await beforeDeadline(
-			installAgent(vm, opts.binaries, { ...opts.gateway, url: gatewayUrl }, opts.agent),
+		const entrypoint = await beforeDeadline(installAgent(vm, opts.binaries));
+		opts.log?.("connect gateway");
+		const forwarder = opts.gateway.forwarder;
+		const [gatewayUrl, forwarderUrl] = await beforeDeadline(
+			vm.startTunnels(forwarder ? [opts.gateway.url, forwarder.url] : [opts.gateway.url], entrypoint),
+		);
+		await beforeDeadline(
+			configureAgent(
+				vm,
+				{ ...opts.gateway, url: gatewayUrl, forwarder: forwarder && { ...forwarder, url: forwarderUrl } },
+				opts.agent,
+			),
 		);
 		const logDirs = await vm.exec("mkdir -p /logs/agent /logs/verifier");
 		if (logDirs.exitCode !== 0) throw new Error(`Could not create log directories: ${logDirs.stderr.trim()}`);

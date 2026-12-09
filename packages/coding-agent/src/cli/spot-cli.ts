@@ -10,9 +10,9 @@ import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { SpotlightClient, SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
-import { scoreBatches } from "../spotlight/shape/run";
+import { scorableLines } from "../spotlight/shape/run";
 import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
-import { encodeHeat, heatRanks, SPOTLIGHT_VIEW_LINES } from "../tools/details/spotlight";
+import { encodeHeat, heatRanks } from "../tools/details/spotlight";
 import { decodeText, lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 
@@ -186,8 +186,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		console.error(chalk.red(`Error: ${readFailure(label, error)}`));
 		process.exit(1);
 	}
-	const all = splitLines(read.text);
-	const source = all.slice(0, SPOTLIGHT_VIEW_LINES);
+	const source = splitLines(read.text);
 	const query = cmd.query?.trim() ?? "";
 	const thinking = cfgSpotlightThinking.get(settings);
 	const client = new SpotlightClient({
@@ -196,33 +195,17 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		timeoutMs: RANK_TIMEOUT_MS,
 	});
 	try {
-		const { index, batches } = scoreBatches(source);
-		if (!index.length) {
-			console.error(chalk.yellow(`${label}: no scorable lines`));
-			process.exitCode = 1;
-			return;
-		}
+		const { items, align } = scorableLines(source);
 		const started = performance.now();
-		const replies = await Promise.all(
-			batches.map(batch =>
-				client.rank({
-					state: query ? { task: query, intent: query } : {},
-					source: `read ${label}`,
-					items: batch.items,
-					questions: { line: shapeProbeFor(query) },
-					thinking,
-				}),
-			),
-		);
-		const ms = Math.round(performance.now() - started);
-		const scores: (number | null)[] = source.map(() => null);
-		batches.forEach((batch, at) => {
-			replies[at].scores.line.forEach((score, k) => {
-				scores[index[batch.from + k]] = score;
-			});
+		const reply = await client.rank({
+			state: query ? { task: query, intent: query } : {},
+			source: `read ${label}`,
+			items,
+			questions: { line: shapeProbeFor(query) },
+			thinking,
 		});
-		const tokens = replies.reduce((total, reply) => total + reply.inputTokens, 0);
-		const cost = replies.reduce((total, reply) => total + reply.costUsd, 0);
+		const ms = Math.round(performance.now() - started);
+		const scores = align(reply.scores.line);
 		if (cmd.json) {
 			const payload = {
 				path: path ?? "-",
@@ -230,11 +213,11 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 				model: client.model,
 				thinking,
 				lines: source.length,
-				totalLines: all.length,
+				totalLines: source.length,
 				truncated: read.truncated,
 				scores,
 				heat: encodeHeat(scores),
-				usage: { calls: batches.length, ms, inputTokens: tokens, costUsd: cost },
+				usage: { calls: 1, ms, inputTokens: reply.inputTokens, costUsd: reply.costUsd },
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;
@@ -242,12 +225,9 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		if (read.truncated) {
 			process.stderr.write(chalk.dim(`note: scored only the first ${formatBytes(read.bytes)} of ${label}\n`));
 		}
-		if (all.length > source.length) {
-			process.stderr.write(chalk.dim(`note: scored only the first ${source.length} of ${all.length} lines\n`));
-		}
 		process.stderr.write(
 			chalk.dim(
-				`spot ${label} · ${source.length} lines · ${client.model}/${thinking} · ${batches.length} request${batches.length === 1 ? "" : "s"} · ${formatDuration(ms)} · ${formatNumber(tokens)} tokens · $${cost.toFixed(4)}\n`,
+				`spot ${label} · ${source.length} lines · ${client.model}/${thinking} · 1 request · ${formatDuration(ms)} · ${formatNumber(reply.inputTokens)} tokens · $${reply.costUsd.toFixed(4)}\n`,
 			),
 		);
 		const ranks = heatRanks(scores);

@@ -570,7 +570,7 @@ async function runPrintModeCore(
 			clearTimeout(deadlineTimer);
 		}
 		if (asyncWaitExpired) {
-			writeStderrLine("Error: --max-time reached before the run ended; any running jobs were cancelled.");
+			writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");
 		}
 	}
 

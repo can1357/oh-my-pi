@@ -82,10 +82,11 @@ stays the source of truth and historical CLI runs are auto-discovered.
 
 ## Native Terminal-Bench 2.1 runner
 
-`bench:tb` bypasses Harbor and Docker. It boots each task's published OCI
-image as an x86_64 KVM microVM on a Vibemon host, streams omp's `--mode rpc`
-protocol through `vmon exec --pipe`, runs the verifier in the same mutated VM,
-and writes resumable epochs plus artifacts under `runs/tb`.
+`bench:tb` bypasses Harbor and Docker. It runs each task's published OCI
+image as an x86_64 KVM microVM on the Vibemon cluster, streams omp's
+`--mode rpc` protocol through a long-lived guest process, runs the verifier in
+the same mutated VM, and writes resumable epochs plus artifacts under
+`runs/tb`.
 
 ```bash
 bun run bench:tb \
@@ -111,16 +112,38 @@ unversioned/0423), Nemotron 3.5 Lightning, Laguna S 2.1, Tencent Hy3, and Step
 cheapest-provider routing; use `--openrouter-variant default|nitro|online|exacto`
 to override it. Repeat `--model provider/id` to replace the pool.
 
-Defaults target the workstation's `xeon.internal` KVM host and the local
-`/work/vibevmm` checkout. The runner cross-builds and caches a patched `vmon`
-binary when the remote copy lacks raw pipe support, owns a privileged TAP
-broker for its lifetime, and reverse-tunnels the loopback omp auth gateway so
-provider credentials never enter task VMs. Trial agents use a lean terminal
-tool allowlist, `edit.mode: replace`, and the same low-cost
-`openrouter/qwen/qwen3.7-flash` vision role; general orchestration tools are
-omitted from the benchmark prompt. Override infrastructure with
-`--vmon-host`, `--vmon-source`, `--vmon-bin`, `--vmon-home`,
-`--vmon-kernel`, `--vmon-agent`, and `--gateway-url`.
+The runner talks to the cluster driver's E2B-compatible API
+(`--vmon-url`, default `http://100.119.153.75:3000`, the horse driver over
+tailscale) with a team API key (`--vmon-token`, default `$E2B_API_KEY`);
+startup checks `GET /health` and the key. Sandbox traffic uses header routing
+on the same URL.
+
+- **Templates.** Each image becomes a template `tb-<image>-<hash>`, built once
+  with `fromImage` at the task's vCPUs (rounded up to 1 or even) and memory;
+  the hash covers the image's config digest and the size, so trials reuse it
+  until the image changes. Disk is the team's `max_disk_mb`; the task's
+  `storage_mb` is not applied. The image's `Env` and `WorkingDir` are read
+  from its registry and applied to every command, which runs as root under
+  `/bin/sh -c`.
+- **Auth stays on the host.** Sandboxes cannot open connections to private
+  or tailscale addresses, so the loopback omp auth gateway
+  (`--gateway-url`, default `http://127.0.0.1:4000`) is tunnelled the other
+  way: a relay (`src/tb/guest-relay.ts`, run by the uploaded omp binary as
+  Bun) listens on guest loopback and carries each connection over its stdio
+  to the runner, which dials the gateway. Provider credentials never enter
+  task VMs.
+- **Host-defined providers.** The gateway ignores the host `models.yml`, so a
+  `--model` whose provider the gateway's `/v1/models` does not list but
+  `~/.omp/agent/models.yml` defines goes through a
+  per-run loopback forwarder instead. It resolves that provider's `headers`
+  and `apiKey` on the host and proxies to its real `baseUrl`; guests get the
+  definition through the same tunnel with `baseUrl` pointed at the forwarder
+  and no credentials. OAuth providers and per-model `headers`/`baseUrl` are
+  rejected at startup.
+
+Trial agents use a lean terminal tool allowlist, `edit.mode: replace`, and
+the same low-cost `openrouter/qwen/qwen3.7-flash` vision role; general
+orchestration tools are omitted from the benchmark prompt.
 
 ## Compaction benchmark (ProgramBench baseline)
 

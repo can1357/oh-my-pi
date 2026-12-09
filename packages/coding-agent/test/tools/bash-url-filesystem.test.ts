@@ -28,8 +28,6 @@ beforeEach(async () => {
 		getSessionFile: () => null,
 		localProtocolOptions,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 		}),
 		getClientBridge: () => undefined,
@@ -170,11 +168,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 			...session,
 			getSessionId: () => tempDir,
 			asyncJobManager: manager,
-			settings: Settings.isolated({
-				"bash.autoBackground.enabled": false,
-				"bashInterceptor.enabled": false,
-				"launch.enabled": false,
-			}),
+			settings: Settings.isolated({ "bashInterceptor.enabled": false, "launch.enabled": false }),
 		} as unknown as ToolSession;
 	});
 
@@ -183,7 +177,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 	it("lists and recursively searches a background job's retained streams", async () => {
 		const started = await new BashTool(session).execute("bg", {
 			command: "printf 'pipe-needle\\n' | wc -l; printf 'file-needle\\n' > capture.log",
-			async: true,
+			timeout: 1,
 		});
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
@@ -196,7 +190,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 		expect(found.isError).toBeUndefined();
 
 		const listed = await run(`ls -1 ${streams}`);
-		expect(listed.text.trim().split("\n")).toEqual(["1", "2"]);
+		expect(listed.text.trim().split("\n")).toEqual(["0", "1", "2"]);
 		expect(listed.isError).toBeUndefined();
 		const root = await run("ls -1 proc://");
 		expect(root.text.trim()).toBe(id);
@@ -251,7 +245,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 	});
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
-		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true, timeout: 0 });
+		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
 

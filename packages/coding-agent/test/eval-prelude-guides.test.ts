@@ -54,7 +54,6 @@ describe("Eval first-call guide messages", () => {
 				"browser.tern": false,
 				"browser.cmux": false,
 				"archive.enabled": false,
-				"async.enabled": false,
 				"compaction.enabled": false,
 				"todo.enabled": false,
 				"tools.artifactSpillThreshold": 1,

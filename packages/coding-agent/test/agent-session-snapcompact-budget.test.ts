@@ -26,6 +26,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	const settings = {
 		"compaction.enabled": true,
 		"compaction.methodOrder": ["snapcompact", "soft"],
+		"compaction.idleMethodOrder": ["snapcompact", "soft"],
 		"compaction.autoContinue": false,
 		"compaction.keepRecentTokens": 4000,
 	};
