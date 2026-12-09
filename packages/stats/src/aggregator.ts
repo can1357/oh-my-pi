@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentDbPath, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getSessionsDir, getStatsDbPath, isRecord, logger, workerHostEntry } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import {
 	applySessionParseResults,
@@ -20,6 +20,7 @@ import {
 } from "./db";
 import {
 	getSessionEntry,
+	isExcludedTranscriptPath,
 	listAllSessionFiles,
 	matchesSessionFile,
 	type ParseSessionResult,
@@ -306,7 +307,16 @@ async function syncAllSessionsLocked(
 	await replayInheritedPrefixes();
 	const replay = prepareSessionSync();
 
-	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles()));
+	// Explicit paths (a live watcher's changed files) get the same exclusions as a
+	// full walk: a transcript copied under `local/` or `node_modules/` must not
+	// count in live ingest while a fresh full scan ignores it.
+	const explicit = opts?.files
+		? (() => {
+				const root = getSessionsDir();
+				return opts.files.filter(file => !isExcludedTranscriptPath(path.relative(root, file)));
+			})()
+		: undefined;
+	const files = explicit ?? (await orderForIngest(await listAllSessionFiles()));
 	let totalProcessed = 0;
 	let totalChanges = 0;
 	let filesProcessed = 0;
