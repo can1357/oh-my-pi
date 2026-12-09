@@ -77,7 +77,7 @@ describe("print mode with an output schema", () => {
 	async function open(
 		mock: MockModel,
 		mode: "strict" | "permissive" | undefined,
-		extra: { schema?: unknown; deadline?: number; maxCost?: number } = {},
+		extra: { schema?: unknown; deadline?: number; maxCost?: number; printWake?: boolean } = {},
 	): Promise<AgentSession> {
 		const { session } = await createAgentSession({
 			...bareSessionOptions(),
@@ -89,6 +89,7 @@ describe("print mode with an output schema", () => {
 			settings: Settings.isolated({
 				"retry.enabled": false,
 				"compaction.enabled": false,
+				...(extra.printWake === undefined ? {} : { "async.printWake": extra.printWake }),
 				...(extra.maxCost === undefined ? {} : { "session.maxCost": extra.maxCost }),
 			}),
 			model: mock.model,
@@ -289,5 +290,105 @@ describe("print mode with an output schema", () => {
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("without calling yield");
 		expect(mock.calls).toHaveLength(5);
+	});
+
+	/** Run a schema session whose first model turn starts the given background jobs, then yields. */
+	async function runWithJobs(
+		start: (session: AgentSession) => Promise<void> | void,
+		afterFirst?: (session: AgentSession, call: number) => void,
+		firstResponse: () => MockResponse = () => yieldCall({ answer: "first" }),
+		printWake?: boolean,
+	): Promise<{ code: number; mock: MockModel }> {
+		let session: AgentSession | undefined;
+		let call = 0;
+		const mock = createMockModel({
+			handler: async () => {
+				if (call++ > 0) {
+					afterFirst?.(session!, call - 1);
+					return prose("noted");
+				}
+				await start(session!);
+				return firstResponse();
+			},
+		});
+		session = await open(mock, undefined, { printWake });
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SCHEMA,
+		});
+		return { code, mock };
+	}
+
+	it("keeps a yield when only a passive job's result arrives after it", async () => {
+		const { code, mock } = await runWithJobs(
+			async session => {
+				const manager = session.asyncJobManager!;
+				// A holding job keeps the run open past the yield, so the stop boundary still injects passive results.
+				manager.register(
+					"bash",
+					"holding",
+					({ signal }) =>
+						new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+					{
+						ownerId: "Main",
+					},
+				);
+				manager.register("bash", "passive", async () => "p-done", { ownerId: "Main", holdsRun: false });
+				await Bun.sleep(30);
+				// Once the yield is recorded the held run is woken by something other than a job result.
+				setTimeout(() => {
+					void session.sendCustomMessage(
+						{ customType: "test-wake", content: "wake", display: false },
+						{ triggerTurn: true },
+					);
+				}, 60);
+			},
+			// Turn 1 is the wake; the passive result gets turn 2, where the holding job is cancelled (it delivers
+			// nothing) so the run ends there.
+			(session, turn) => {
+				if (turn === 2) session.asyncJobManager!.cancelAll({ ownerId: "Main" });
+			},
+		);
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"first"}\n');
+		expect(stderr.join("")).not.toContain("without calling yield");
+		// Wake turn, the passive result's turn, and no reminder after it.
+		expect(mock.calls).toHaveLength(3);
+	});
+
+	it("asks for a fresh yield when a holding job's result arrives after one", async () => {
+		const { code, mock } = await runWithJobs(async session => {
+			session.asyncJobManager!.register("bash", "holding", () => Bun.sleep(5).then(() => "h-done"), {
+				ownerId: "Main",
+			});
+			await Bun.sleep(30);
+		});
+		expect(code).toBe(1);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("without calling yield");
+		expect(mock.calls.length).toBeGreaterThan(2);
+	});
+
+	it("stops at a run still waiting on background jobs when async.printWake is off", async () => {
+		const { code, mock } = await runWithJobs(
+			async session => {
+				session.asyncJobManager!.register(
+					"bash",
+					"holding",
+					({ signal }) =>
+						new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+					{ ownerId: "Main" },
+				);
+			},
+			undefined,
+			() => prose("waiting on the job"),
+			false,
+		);
+		expect(code).toBe(1);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("still waiting on background jobs");
+		// A reminder would not count while something can still wake the run.
+		expect(mock.calls).toHaveLength(1);
 	});
 });
