@@ -174,6 +174,9 @@ const NON_ACCOUNT_DIRS: Record<string, true> = {
 	"desktop.ini": true,
 };
 
+/** A Windows `%LOCALAPPDATA%` as WSL's interop appends it to PATH (e.g. its `Microsoft\WindowsApps`). */
+const PATH_LOCAL_APPDATA_RE = /^(\/.+\/Users\/[^/]+\/AppData\/Local)(?:\/|$)/i;
+
 interface LocalAppDataDirs {
 	dirs: string[];
 	/** True when `dirs` are every account on the machine rather than ours. */
@@ -191,6 +194,14 @@ async function wslLocalAppDataDirs(env: Env, io: WtSettingsIo): Promise<LocalApp
 			guessed: false,
 		};
 	}
+	// WSL appends the Windows user's PATH, which names their own profile: the
+	// reliable account when the Linux and Windows user names differ.
+	const fromPath = new Set<string>();
+	for (const entry of (env.PATH ?? "").split(":")) {
+		const match = PATH_LOCAL_APPDATA_RE.exec(entry);
+		if (match !== null) fromPath.add(match[1]);
+	}
+	if (fromPath.size > 0) return { dirs: [...fromPath], guessed: false };
 	const users = path.posix.join(await driveMount("C", io), "Users");
 	let names: string[];
 	try {

@@ -188,6 +188,20 @@ describe("windowsTerminalCellAspect", () => {
 		expect(read.some(f => f.includes("/Users/Public/") || f.includes("/Users/Default/"))).toBe(false);
 	});
 
+	it("reads the Windows account WSL's PATH names when the Linux user name differs", async () => {
+		const file = (user: string) => `/mnt/c/Users/${user}/AppData/Local/Microsoft/Windows Terminal/settings.json`;
+		const io = fakeIo({
+			[file("Adam")]: { text: JSON.stringify(withDefaults({ cellWidth: "1", cellHeight: "1" })), mtimeMs: 1 },
+			[file("other")]: { text: JSON.stringify(withDefaults({ cellWidth: "0.5", cellHeight: "1" })), mtimeMs: 2 },
+		});
+		const env = {
+			...wslEnv,
+			USER: "agradzki",
+			PATH: "/usr/bin:/mnt/c/WINDOWS/system32:/mnt/c/Users/Adam/AppData/Local/Microsoft/WindowsApps",
+		};
+		expect(await windowsTerminalCellAspect(env, "linux", io)).toBeCloseTo(1, 6);
+	});
+
 	it("returns null when the Linux name matches no account and several accounts have settings", async () => {
 		const file = (user: string) => `/mnt/c/Users/${user}/AppData/Local/Microsoft/Windows Terminal/settings.json`;
 		const io = fakeIo({
