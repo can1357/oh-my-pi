@@ -1364,9 +1364,9 @@ export class EventController {
 	}
 
 	/**
-	 * Unconditionally clear main's mirrored run and compaction state when leaving a
-	 * collab room after the replica took over. Bumps the run generation so any
-	 * queued host `agent_end` settlement cannot overwrite local status.
+	 * Drop main's run, compaction and retry state for a session that is gone: replaced by
+	 * `/new`, `/resume` or an extension switch, or a collab room left for the local session.
+	 * Bumps the run generation so a queued settle of the old run cannot overwrite the status.
 	 */
 	resetMainRun(): void {
 		this.#mainRunGeneration++;
@@ -1642,8 +1642,10 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#displaceablePollComponent = undefined;
-		this.#displaceableTodo = undefined;
+		this.#resolveDisplaceablePoll();
+		this.#resolveDisplaceableTodo();
+		this.#showingAsyncWait = false;
+		this.#stoppedWaiting = false;
 		this.#todoSnapshotsInHistory.clear();
 		this.#lastTtsrNotification = undefined;
 		this.#streamingReveal.stop();
@@ -1702,6 +1704,23 @@ export class EventController {
 		if (!this.#terminalProgressActive) return;
 		this.ctx.setTerminalProgress(false);
 		this.#terminalProgressActive = false;
+	}
+
+	/**
+	 * Re-read run progress from live session state after a transient UI reset within the same
+	 * session: a run that ended without its `agent_end` reaching us stops counting. A collab
+	 * guest's main run is the host's, known only from mirrored events and snapshots.
+	 */
+	reconcileTerminalProgress(): void {
+		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
+		const view = this.ctx.viewSession;
+		const viewRunning = view !== this.ctx.session && (view.isStreaming || view.runStartedAt !== undefined);
+		const wasMainRunning = this.#mainRunning;
+		this.#mainRunning = mainRunning;
+		this.#viewRunning = viewRunning;
+		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
+		if (!mainRunning && !viewRunning && wasMainRunning) setRunStatus({ state: "idle" });
+		this.#syncTerminalProgress();
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {

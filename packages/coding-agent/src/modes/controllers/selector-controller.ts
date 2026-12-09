@@ -2305,10 +2305,12 @@ export class SelectorController {
 		if (!detached) {
 			return false;
 		}
+		await this.ctx.unfocusSession();
+		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.resetObserverRegistry();
 		this.#refreshSessionTerminalTitle();
 
-		this.ctx.clearTransientSessionUi();
+		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
@@ -2368,10 +2370,12 @@ export class SelectorController {
 			if (!switched && memoryWarning) this.ctx.showWarning(memoryWarning);
 		}
 		if (!switched) return false;
+		await this.ctx.unfocusSession();
+		this.ctx.eventController.resetTranscriptAnchors();
 		// Only now does the session manager name the resumed file: the reset points the main
 		// session at it and rebuilds the subagent tray from it. A failed switch keeps both.
 		this.ctx.resetObserverRegistry();
-		this.ctx.clearTransientSessionUi();
+		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		const newCwd = this.ctx.sessionManager.getCwd();
 		const movedProject = normalizePathForComparison(newCwd) !== normalizePathForComparison(previousCwd);
 		const recordedCwd = this.ctx.sessionManager.getRecordedCwd();

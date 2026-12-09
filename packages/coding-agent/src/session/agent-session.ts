@@ -1159,6 +1159,12 @@ export function cutsTurnOff(reason: postmortem.Reason | undefined): boolean {
 	}
 }
 
+/** A staged UI teardown from {@link AgentSession.onBeforeSessionSwitchHooks}: settled once, by `commit` or `rollback`. */
+export interface SessionUiTeardown {
+	commit(): void;
+	rollback(): void;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1472,6 +1478,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** {@link onBeforeSessionSwitchHooks} listeners. */
+	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
 	readonly #stallGuard = new StallGuard();
 	/** Set while an `awaitingAssignment` session has not started its first prompt; see {@link #startIrcWake}. */
@@ -8054,6 +8062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
+		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
 		this.#secrets.dispose();
 
@@ -14102,6 +14111,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
+			// The new session is committed: the outgoing session's UI goes now, so a later step that
+			// throws cannot leave it on the new session, and before the hooks below register the new one's.
+			this.#beginSessionUiTeardown().commit();
 
 			this.#clearSessionScopedToolState();
 			this.#clearCheckpointRuntimeState();
@@ -15571,6 +15583,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Stage the outgoing conversation's UI teardown when the session moves to a different
+	 * conversation (`newSession`, `switchSession`): `listener` runs just before the incoming
+	 * `session_switch` hooks, so what they register survives. The switch commits the staged
+	 * teardown once it can no longer fail, or rolls it back with the switch. Forks and branches
+	 * continue the same conversation and keep its UI.
+	 */
+	onBeforeSessionSwitchHooks(listener: () => SessionUiTeardown): () => void {
+		this.#beforeSessionSwitchListeners.add(listener);
+		return () => {
+			this.#beforeSessionSwitchListeners.delete(listener);
+		};
+	}
+
+	#beginSessionUiTeardown(): SessionUiTeardown {
+		const staged: SessionUiTeardown[] = [];
+		try {
+			for (const listener of this.#beforeSessionSwitchListeners) staged.push(listener());
+		} catch (error) {
+			for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
+			throw error;
+		}
+		let settled = false;
+		return {
+			commit(): void {
+				if (settled) return;
+				settled = true;
+				for (const teardown of staged) teardown.commit();
+			},
+			rollback(): void {
+				if (settled) return;
+				settled = true;
+				for (let i = staged.length - 1; i >= 0; i--) staged[i].rollback();
+			},
+		};
+	}
+
+	/**
 	 * Whether IRC messages still wait here for a turn: under a {@link holdIrcWakes}
 	 * hold, behind a running idle compaction, or queued (e.g. behind a pooled yield
 	 * contract or the idle delivery window). The lifecycle must not park this session
@@ -16041,6 +16090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let cwdChangeTarget: string | undefined;
 		let previousSessionClaim: SessionClaimHandle | undefined;
 		let claimTaken = false;
+		let uiTeardown: SessionUiTeardown | undefined;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -16133,6 +16183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
 			);
+			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -16277,6 +16328,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			uiTeardown?.commit();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
@@ -16285,6 +16337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
+			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
