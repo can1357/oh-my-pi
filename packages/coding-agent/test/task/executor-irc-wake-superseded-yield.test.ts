@@ -70,7 +70,7 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 		const yielded = Promise.withResolvers<void>();
 		const answered = Promise.withResolvers<void>();
 
-		// Starts a background job owned by the child, as `bash` with `async: true` does.
+		// Starts a background job owned by the child, as a `task` launch or a tracked shell job does.
 		const rebuild: AgentTool = {
 			name: "rebuild",
 			label: "Rebuild",
