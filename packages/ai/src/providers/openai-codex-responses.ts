@@ -63,6 +63,7 @@ import {
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
+import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -4232,9 +4233,7 @@ async function openCodexSseEventStream(
 	return readSseJson<Record<string, unknown>>(
 		response.body,
 		signal,
-		onSseEvent
-			? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, undefined)
-			: undefined,
+		onSseEvent ? event => onSseEvent(rawSseEvent(event), undefined) : undefined,
 	);
 }
 

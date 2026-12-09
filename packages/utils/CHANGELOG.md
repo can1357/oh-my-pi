@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `onComment` option to `readSseEvents`; `readSseJson` and `readSseJsonOrText` observers now receive keep-alive comments as frames with `comment` set
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

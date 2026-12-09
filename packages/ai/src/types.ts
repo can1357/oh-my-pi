@@ -492,6 +492,8 @@ export interface RawSseEvent {
 	event: string | null;
 	data: string;
 	raw: string[];
+	/** Set on a comment frame (an SSE keep-alive such as `: keep-alive`): its text; `event` is null, `data` empty. */
+	comment?: string;
 }
 
 /** Lifecycle fields shared by every Codex compaction implementation. */
