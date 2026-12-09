@@ -37,7 +37,7 @@ import {
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { admittedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -1068,14 +1068,11 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const requestBody = stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request);
-	const send = opts?.beforeDispatch || opts?.onDispatchRefusal
-		? transportFetch(model, fetchImpl, opts.beforeDispatch, opts.onDispatchRefusal)
-		: fetchImpl;
+	const send = admittedFetch(model, fetchImpl, opts?.beforeDispatch, opts?.onDispatchRefusal);
 	const response = await send(endpoint, {
 		method: "POST",
 		headers,
-		body: requestBody,
+		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 
@@ -1189,25 +1186,11 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const requestBody = stringifyJson(body);
-	let send = opts?.fetch ?? fetch;
-	if (opts?.model && (opts.beforeDispatch || opts.onDispatchRefusal)) {
-		send = transportFetch(opts.model, send, opts.beforeDispatch, opts.onDispatchRefusal);
-	} else {
-		try {
-			opts?.beforeDispatch?.();
-		} catch (error) {
-			try {
-				opts?.onDispatchRefusal?.(error);
-			} finally {
-				throw error;
-			}
-		}
-	}
+	const send = admittedFetch(opts?.model, opts?.fetch ?? fetch, opts?.beforeDispatch, opts?.onDispatchRefusal);
 	const response = await send(endpoint, {
 		method: "POST",
 		headers,
-		body: requestBody,
+		body: stringifyJson(body),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 

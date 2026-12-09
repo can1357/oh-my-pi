@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
+import { completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import {
@@ -1687,7 +1687,10 @@ describe("openai-codex streaming", () => {
 	it.each(["websocket", "sse"] as const)(
 		"refuses native Codex %s compaction before sending and recovers on the same session",
 		async transport => {
-			const compaction = { type: "response.output_item.done", item: { type: "compaction", encrypted_content: "enc" } };
+			const compaction = {
+				type: "response.output_item.done",
+				item: { type: "compaction", encrypted_content: "enc" },
+			};
 			const events = [compaction, completed()];
 			const ws = installScriptedWebSocket(socket => {
 				for (const event of events) socket.sendJson(event);
@@ -1703,12 +1706,7 @@ describe("openai-codex streaming", () => {
 			});
 			const model = createCodexTestModel(CHATGPT_BACKEND, { preferWebsockets: transport === "websocket" });
 			const body = { model: model.id, input: [{ type: "compaction_trigger" }], instructions: "WITHDRAWN MEMORY" };
-			const send = async () => {
-				const stream = await openCodexCompactionEventStream(model, body, options);
-				const output = [];
-				for await (const event of stream) output.push(event);
-				return output;
-			};
+			const send = async () => Array.fromAsync(await openCodexCompactionEventStream(model, body, options));
 			const outcome = await send().catch(error => error);
 			expect(ws.requests).toHaveLength(0);
 			expect(fetchMock.requests).toHaveLength(0);
@@ -1749,9 +1747,7 @@ describe("openai-codex streaming", () => {
 			expect(outcome).toBe(refusal);
 			withdrawn = false;
 			body.instructions = "RECOVERED MEMORY";
-			const recovered = await openCodexCompactionEventStream(model, body, options);
-			const output = [];
-			for await (const event of recovered) output.push(event);
+			const output = await Array.fromAsync(await openCodexCompactionEventStream(model, body, options));
 			expect(output).toContainEqual(compaction);
 			expect(ws.requests).toHaveLength(1);
 			expect(JSON.stringify(ws.requests[0])).toContain("RECOVERED MEMORY");
@@ -1760,6 +1756,43 @@ describe("openai-codex streaming", () => {
 			await stream.return(undefined);
 		}
 	});
+
+	// Failure mode: a normal Codex turn is admitted only at provider entry, so a payload withdrawn while the provider
+	// builds it still leaves, and a refused send is retried or rerouted to the other transport.
+	it.each(["websocket", "sse"] as const)(
+		"admits a normal Codex turn once at its %s send and neither retries nor reroutes a refusal",
+		async transport => {
+			const ws = installScriptedWebSocket();
+			const fetchMock = captureFetch();
+			let withdrawn = false;
+			const refusal = new RangeError("publication withdrawn");
+			const beforeDispatch = vi.fn(() => {
+				if (withdrawn) throw refusal;
+			});
+			using options = wsSession(`refused-turn-${transport}`, { fetch: fetchMock, beforeDispatch });
+			const model = createCodexTestModel(CHATGPT_BACKEND, { preferWebsockets: transport === "websocket" });
+			// The admission is withdrawn after the provider entered, while it builds the payload.
+			const withdrawing = {
+				...options,
+				onPayload: () => {
+					withdrawn = true;
+					return undefined;
+				},
+			};
+			const outcome = await stream(model, createCodexTestContext(), withdrawing)
+				.result()
+				.catch(error => error);
+			expect(ws.requests).toHaveLength(0);
+			expect(fetchMock.requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			expect(beforeDispatch).toHaveBeenCalledTimes(1);
+			withdrawn = false;
+			expect((await stream(model, createCodexTestContext(), options).result()).stopReason).toBe("stop");
+			expect(ws.requests.length + fetchMock.requests.length).toBe(1);
+			expect(transport === "websocket" ? ws.requests : fetchMock.requests).toHaveLength(1);
+			expect(beforeDispatch).toHaveBeenCalledTimes(2);
+		},
+	);
 
 	it.each(["during handshake", "before request", "during request"] as const)(
 		"preserves timeout classification when compaction is aborted %s",

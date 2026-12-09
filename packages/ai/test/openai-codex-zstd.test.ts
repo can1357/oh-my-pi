@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { openCodexCompactionEventStream, streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	openCodexCompactionEventStream,
+	streamOpenAICodexResponses,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -134,12 +137,7 @@ describe("native Codex compaction HTTP admission", () => {
 				},
 			});
 			const body = { ...JSON.parse(PLAIN), input: [{ type: "compaction_trigger" }] };
-			const send = async () => {
-				const stream = await openCodexCompactionEventStream(model, body, options);
-				const output = [];
-				for await (const event of stream) output.push(event);
-				return output;
-			};
+			const send = async () => Array.fromAsync(await openCodexCompactionEventStream(model, body, options));
 			const outcome = await send().catch(error => error);
 			// The first request was valid when sent. Its response invalidates the queued retry/resend.
 			expect(fetch.requests[0]?.headers.get("content-encoding")).toBe("zstd");
@@ -166,13 +164,12 @@ describe("native Codex compaction HTTP admission", () => {
 			beforeDispatch: admit,
 		});
 		const body = { model: model.id, input: [{ type: "compaction_trigger" }] };
-		const send = async () => {
-			const stream = await openCodexCompactionEventStream(model, body, options);
-			const output = [];
-			for await (const event of stream) output.push(event);
-			return output;
-		};
-		expect(await send()).toContainEqual(events[0]);
+		// Bounds a transport that admits twice and retries its own refusal, so the assertions below report it.
+		const send = async () =>
+			Array.fromAsync(
+				await openCodexCompactionEventStream(model, body, { ...options, signal: AbortSignal.timeout(2_000) }),
+			);
+		expect(await send().catch(error => error)).toContainEqual(events[0]);
 		const outcome = await send().catch(error => error);
 		expect(fetch.requests).toHaveLength(1);
 		expect(outcome).toBe(refusal);

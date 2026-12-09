@@ -61,7 +61,6 @@ const host: SessionToolsHost = {
 	clearInheritedProviderPromptCacheKey: () => {},
 	clearMemoryPromotionSnapshot: () => {},
 	captureMemoryPromotionSnapshot: () => {},
-	setAdvisorMemoryPrompt: () => {},
 	emitNotice: () => {},
 	mcpStartupMount: () => false,
 	notifyCommandMetadataChanged: () => {},

@@ -98,4 +98,48 @@ describe("SummaryOptions.oneshotRetry", () => {
 		expect(started).toEqual({ history: 1, prefix: 4, short: 1 });
 		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(12_000);
 	});
+
+	/** Compacts with an admission that refuses, in transient-looking words, every request after the first `admitted`. */
+	async function compactRefusedAfter(admitted: number) {
+		const refusal = new RangeError("network error ECONNRESET: publication withdrawn");
+		let admissions = 0;
+		let sent = 0;
+		let retried = false;
+		const outcome = await compact(makePreparation(), sonnet(), "key", undefined, undefined, {
+			oneshotRetry: {
+				baseDelayMs: 0,
+				onRetry: () => {
+					retried = true;
+				},
+			},
+			beforeDispatch: () => {
+				if (admissions++ >= admitted) throw refusal;
+			},
+			completeImpl: async (_model, _ctx, options) => {
+				options?.beforeDispatch?.();
+				sent++;
+				return textReply("summary");
+			},
+		}).catch((error: unknown) => error);
+		return { refusal, outcome, sent, retried };
+	}
+
+	// Failure mode: a history summary refused by the caller's admission with transient-looking text is retried by
+	// the oneshot retry, and sent once the admission passes again.
+	it("never retries a history summary its caller refused and fails the compaction with the refusal", async () => {
+		const { refusal, outcome, sent, retried } = await compactRefusedAfter(0);
+		expect(sent).toBe(0);
+		expect(retried).toBe(false);
+		expect(outcome).toBe(refusal);
+	});
+
+	// Failure mode: a refused short summary is retried by the oneshot retry, or its refusal fails a compaction whose
+	// history summary was admitted.
+	it("never retries a short summary its caller refused and compacts without it", async () => {
+		const { outcome, sent, retried } = await compactRefusedAfter(1);
+		expect(sent).toBe(1);
+		expect(retried).toBe(false);
+		expect(outcome).toMatchObject({ summary: expect.stringContaining("summary") });
+		expect(outcome).not.toHaveProperty("shortSummary");
+	});
 });

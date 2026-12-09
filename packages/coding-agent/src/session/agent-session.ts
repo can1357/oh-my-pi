@@ -241,11 +241,9 @@ import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import {
-	invalidateMemoryPublication,
 	isPublishedMemoryCurrent,
-	MEMORY_CLEAR_ENTRY_TYPE,
-	MEMORY_SNAPSHOT_ENTRY_TYPE,
 	MemoryPublicationError,
+	withdrawPublishedMemory,
 } from "../memory-backend/publication";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
@@ -2914,9 +2912,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
-		this.addDisposer(this.agent.addBeforeModelCallHook(async signal => {
+		// The primary stream function admits each request against the check this hook prepares, so the hook lives as
+		// long as the agent and keeps print mode's sends after dispose checked against live memory. It steps aside once
+		// a later session binds the agent: `agent.providerSessionState`, which only the constructor sets and dispose
+		// leaves, names the session whose requests the agent sends.
+		this.agent.addBeforeModelCallHook(async signal => {
+			if (this.#isDisposed && this.agent.providerSessionState !== this.#providerSessionState) return;
 			this.#primaryMemoryRequestReady = await this.#memory.prepareMemoryRequest(signal);
-		}));
+		});
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
@@ -2956,7 +2959,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.setSystemPrompt(prompt);
 			},
 			refreshBaseSystemPrompt: () => this.#tools.refreshBaseSystemPrompt(),
-			memoryPublication: () => this.#tools.requestMemoryPublication,
+			requestMemoryPublication: () => this.#tools.requestMemoryPublication,
+			baseMemoryPublication: () => this.#tools.memoryPublication,
 			repairMemoryPublication: () => this.#tools.refreshBaseSystemPrompt(undefined, { memoryRepair: true }),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
@@ -3468,7 +3472,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sharedInstructions: config.advisorSharedInstructions,
 			sharedMaxNotesPerUpdate: config.advisorSharedMaxNotesPerUpdate,
 			contextPrompt: config.advisorContextPrompt,
-			memoryPrompt: isPublishedMemoryCurrent(this, config.memoryPublication ?? { generation: 0 })
+			memoryPrompt: isPublishedMemoryCurrent(this, this.#tools.memoryPublication)
 				? config.advisorMemoryPrompt
 				: undefined,
 			configs: config.advisorConfigs,
@@ -3564,13 +3568,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// provider transforms (inline imaging, image budgets) decide per
 				// request, so a separately transformed prefix can differ.
 				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
-				const memoryReady = await this.#memory.prepareMemoryRequest(signal);
+				// No memory check here: the compaction's send-time admission refuses a prompt a clear made stale, and
+				// its recorded refusal ends the compaction instead of a failed build falling back to another protocol.
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
 					undefined,
 					signal,
 				);
-				memoryReady();
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
 				// turns follow the summarized range directly.
@@ -3647,7 +3651,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
-			prepareMemoryRequest: signal => this.#memory.prepareMemoryRequest(signal),
+			// The handoff sends the base prompt, never a per-turn override: only the base must be current.
+			prepareMemoryRequest: signal => this.#memory.prepareMemoryRequest(signal, "base"),
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
@@ -8920,7 +8925,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild; `onPublished` runs in the
 	 * turn the rebuild's render becomes the base prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
 	 */
-	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: { onPublished?: () => void; memoryRepair?: boolean }): Promise<void> {
+	refreshBaseSystemPrompt(
+		commitIf?: () => boolean,
+		options?: { onPublished?: () => void; memoryRepair?: boolean },
+	): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
 	}
 
@@ -8928,9 +8936,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	invalidatePublishedMemory(): void {
 		this.#memory.clearPromotionSnapshot();
 		this.#advisors.setMemoryPrompt(undefined);
+		// A warm refresh replays the last request with its armed options, so its admission would refuse it now;
+		// cancelling avoids that refused replay.
+		this.#cacheWarmer?.cancel();
 	}
 
-	/** Capture the generation of an already-built request for its synchronous transport checkpoint. */
+	/**
+	 * Runs the memory check the current primary model call retained, and returns it for the request's synchronous
+	 * send-time admission. Throws {@link MemoryPublicationError} when no primary call retained one.
+	 */
 	capturePublishedMemoryRequest(signal?: AbortSignal): () => void {
 		signal?.throwIfAborted();
 		const ready = this.#primaryMemoryRequestReady;
@@ -10840,8 +10854,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		laps.lap("mcpMs");
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
-			await this.#memory.transition;
-			await this.#memory.ensurePublishedMemory(signal);
+			try {
+				await this.#memory.ensurePublishedMemory(signal);
+			} catch (error) {
+				// A refused queued delivery is restored to its queue; the settle drain must not reclaim it at once.
+				if (origin === "queued" && error instanceof MemoryPublicationError) this.#queuedMessageDrainBlocked = true;
+				throw error;
+			}
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
@@ -16026,7 +16045,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		const previousMemoryTracking = this.#memory.conversationTracking();
 		// The memory block the advisors read: what this transcript's prompt published (a commit that makes a build the base
-		// prompt sets it, never a staged startup candidate), and the clears of the session's memory started so far.
+		// prompt sets it, never a staged startup candidate).
 		const previousAdvisorMemoryPrompt = this.#advisors.memoryPrompt;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
@@ -16319,12 +16338,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				previousMemoryPublication,
 			);
 			const memoryKept = this.#memory.restoreConversationTracking(previousMemoryTracking);
-			this.#advisors.setMemoryPrompt(memoryKept ? previousAdvisorMemoryPrompt : undefined);
-			// The clear's marker was appended on B. Restore it on A only after restoreState selected A again.
-			if (!memoryKept) {
-				invalidateMemoryPublication(this);
-				this.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
-				this.sessionManager.appendCustomEntry(MEMORY_CLEAR_ENTRY_TYPE);
+			if (memoryKept) {
+				this.#advisors.setMemoryPrompt(previousAdvisorMemoryPrompt);
+			} else {
+				// A clear won: its empty snapshot was appended on B. Withdraw again, appending it on A once
+				// restoreState selected A.
+				withdrawPublishedMemory(this);
 			}
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
@@ -16957,14 +16976,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
-					const memoryReady = await this.#memory.prepareMemoryRequest(requestOptions?.signal);
-					const stream = await this.#sideStreamFn(requestModel, requestContext, {
-						...requestOptions,
-						beforeDispatch: () => {
-							memoryReady();
-							requestOptions?.beforeDispatch?.();
-						},
-					});
+					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
 					const message = await stream.result();
 					// One call per provider attempt, so a retried or failed one is billed too.
 					journal?.(message);

@@ -230,7 +230,9 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 });
 
 describe("compact() Anthropic native lane", () => {
-	test("keeps Anthropic native admission refusal terminal through retry and observer failures, then recovers", async () => {
+	// Failure mode: a refusal whose text looks transient is retried by the oneshot retry, and sent once the admission
+	// passes again.
+	test("keeps Anthropic native admission refusal terminal through the oneshot retry, then recovers", async () => {
 		const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;
 		const bodies: string[] = [];
 		const fetch = async (_input: string | URL | Request, init?: RequestInit) => {
@@ -255,7 +257,11 @@ describe("compact() Anthropic native lane", () => {
 					content_block: { type: "compaction", content: NATIVE_SUMMARY, signature: "admitted-signature" },
 				},
 				{ type: "content_block_stop", index: 0 },
-				{ type: "message_delta", delta: { stop_reason: "compaction", stop_sequence: null }, usage: { output_tokens: 5 } },
+				{
+					type: "message_delta",
+					delta: { stop_reason: "compaction", stop_sequence: null },
+					usage: { output_tokens: 5 },
+				},
 				{ type: "message_stop" },
 			];
 			return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -264,29 +270,36 @@ describe("compact() Anthropic native lane", () => {
 		};
 		let withdrawn = true;
 		let publication = "WITHDRAWN MEMORY";
+		let retried = false;
 		const refusal = new RangeError("network error ECONNRESET: publication withdrawn");
 		const options = {
 			fetch,
+			telemetry: undefined,
+			retry: {
+				baseDelayMs: 0,
+				onRetry: () => {
+					retried = true;
+				},
+			},
 			beforeDispatch: () => {
 				if (withdrawn) throw refusal;
 			},
-			onDispatchRefusal: () => {
-				throw new Error("observer must not replace caller refusal");
-			},
 		};
-		const run = () => requestAnthropicNativeCompaction(
-			model,
-			"sk-ant-test",
-			{
-				context: { systemPrompt: [publication], messages: [user("Summarize.")] },
-				instructions: "Summarize.",
-				maxTokens: 16_384,
-			},
-			undefined,
-			options,
-		);
+		const run = () =>
+			requestAnthropicNativeCompaction(
+				model,
+				"sk-ant-test",
+				{
+					context: { systemPrompt: [publication], messages: [user("Summarize.")] },
+					instructions: "Summarize.",
+					maxTokens: 16_384,
+				},
+				undefined,
+				options,
+			);
 		const outcome = await run().catch(error => error);
 		expect(bodies).toHaveLength(0);
+		expect(retried).toBe(false);
 		expect(outcome).toBe(refusal);
 		withdrawn = false;
 		publication = "RECOVERED MEMORY";

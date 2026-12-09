@@ -28,11 +28,13 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
-	beginMemoryClear,
-	invalidateMemoryPublication,
+	isPublishedMemoryCurrent,
 	MEMORY_SNAPSHOT_ENTRY_TYPE,
 	type MemoryClearSession,
+	memoryPublicationStamp,
 	memoryReadGeneration,
+	runMemoryClear,
+	withdrawPublishedMemory,
 } from "../memory-backend/publication";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
@@ -236,8 +238,7 @@ function cachedMemoryToolDeveloperInstructions(
 		cached.sessionId !== session.sessionManager.getSessionId() ||
 		cached.sessionFile !== getMemoryInstructionSessionFile(session) ||
 		cached.navigationRevision !== session.sessionManager.branchNavigationRevision ||
-		cached.generation !== memoryReadGeneration(session) ||
-		cached.generation === undefined ||
+		!isPublishedMemoryCurrent(session, cached) ||
 		cached.root !== root
 	) {
 		return;
@@ -356,16 +357,14 @@ export function clearMemoryToolDeveloperInstructionsCache(
 	session:
 		| {
 				sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+				agent?: { state: { messages: readonly unknown[] } };
 				invalidatePublishedMemory?(): void;
-			}
+		  }
 		| undefined,
 ): void {
 	if (!session) return;
-	invalidateMemoryPublication(session);
-	session.invalidatePublishedMemory?.();
 	memoryToolDeveloperInstructionsBySessionManager.delete(session.sessionManager);
-	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
-	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
+	withdrawPublishedMemory(session);
 }
 
 /**
@@ -389,8 +388,8 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	isActive: () => boolean = () => true,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
-	const generation = memoryReadGeneration(session);
-	if (generation === undefined) return;
+	const stamp = memoryPublicationStamp(session);
+	if (!isPublishedMemoryCurrent(session, stamp)) return;
 	const owner = session.sessionManager;
 	const sessionId = owner.getSessionId();
 	const sessionFile = getMemoryInstructionSessionFile(session);
@@ -406,7 +405,7 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 		isActive() &&
 		session.promptUnanswered() &&
 		!session.isStreaming &&
-		memoryReadGeneration(session) === generation;
+		isPublishedMemoryCurrent(session, stamp);
 	await session.runToolRegistryMutation(async () => {
 		if (!adoptable()) return;
 		const previous = cache.get(owner);
@@ -467,15 +466,14 @@ export async function buildMemoryToolDeveloperInstructions(
 	const navigationRevision = session.sessionManager.branchNavigationRevision;
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	if (persisted) return cacheMemoryToolDeveloperInstructions(session, sessionFile, root, persisted, settings).value;
-	const generation = memoryReadGeneration(session);
+	const stamp = memoryPublicationStamp(session);
 	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	// A clear that overlapped the read may have let it see files it was removing: record and cache nothing.
 	if (
-		generation === undefined ||
+		!isPublishedMemoryCurrent(session, stamp) ||
 		session.sessionManager.getSessionId() !== sessionId ||
 		session.sessionManager.branchNavigationRevision !== navigationRevision ||
 		getMemoryRoot(agentDir, session.sessionManager.getCwd()) !== root ||
-		memoryReadGeneration(session) !== generation ||
 		getMemoryInstructionSessionFile(session) !== sessionFile
 	) {
 		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
@@ -489,14 +487,9 @@ export async function buildMemoryToolDeveloperInstructions(
  * it, the session's memory snapshot is dropped too, and its branch records an empty one, so its next build, and a
  * resumed process, read what the clear left: no read that overlaps the clear records or caches the files it removes.
  */
-export async function clearMemoryData(
-	agentDir: string,
-	cwd: string,
-	session?: MemoryClearSession,
-): Promise<void> {
-	const finishClear = beginMemoryClear(session);
-	if (session) memoryToolDeveloperInstructionsBySessionManager.delete(session.sessionManager);
-	try {
+export async function clearMemoryData(agentDir: string, cwd: string, session?: MemoryClearSession): Promise<void> {
+	await runMemoryClear(session, async () => {
+		if (session) memoryToolDeveloperInstructionsBySessionManager.delete(session.sessionManager);
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
 			clearMemoryDataInDb(db, cwd);
@@ -504,9 +497,7 @@ export async function clearMemoryData(
 			closeMemoryDb(db);
 		}
 		await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
-	} finally {
-		finishClear();
-	}
+	});
 }
 
 /**

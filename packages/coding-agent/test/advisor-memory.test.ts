@@ -1,14 +1,15 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type StreamFn, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { type Context, streamSimple } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
 	buildMemoryToolDeveloperInstructions,
 	clearMemoryToolDeveloperInstructionsCache,
@@ -25,7 +26,7 @@ import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/back
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
@@ -33,6 +34,8 @@ import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { useSessionHarness } from "./helpers/agent-session-9";
+import { until } from "./helpers/tcodingagen21";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -52,12 +55,17 @@ afterEach(async () => {
 	}
 });
 
+interface AdvisedSessionOptions {
+	inMemory?: boolean;
+	systemPrompt?: string[];
+	manager?: SessionManager;
+	overrides?: Record<string, unknown>;
+	extensions?: ExtensionFactory[];
+}
+
 async function startAdvised(
 	backend: string,
-	inMemory = false,
-	systemPrompt?: string[],
-	manager?: SessionManager,
-	overrides: Record<string, unknown> = {},
+	{ inMemory = false, systemPrompt, manager, overrides = {}, extensions = [] }: AdvisedSessionOptions = {},
 ) {
 	const settings = Settings.isolated({
 		"async.enabled": false,
@@ -84,6 +92,7 @@ async function startAdvised(
 		settings,
 		model,
 		systemPrompt,
+		extensions,
 		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 	}));
 	const advisor = session.getAdvisorAgent();
@@ -105,7 +114,7 @@ function rebuiltAdvisorPrompt(advised: AgentSession): string {
 async function targetSessionFile(): Promise<string> {
 	const target = SessionManager.create(tempDir.path(), tempDir.path());
 	target.appendMessage({ role: "user", content: "Another task.", timestamp: Date.now() });
-	await target.flush();
+	await target.close();
 	const file = target.getSessionFile();
 	if (!file) throw new Error("Expected the target session's file");
 	return file;
@@ -114,25 +123,150 @@ async function targetSessionFile(): Promise<string> {
 /** The test project's consolidated summary, the file startup consolidation writes. */
 const summaryFile = () => path.join(getMemoryRoot(tempDir.path(), tempDir.path()), "memory_summary.md");
 
-/** Capture actual SDK primary and side transports, after their real dispatch checkpoints. */
-function captureMemoryRequests(hooks: { beforeNative?: (context: Context) => Promise<void> } = {}): string[] {
-	const requests: string[] = [];
-	const mock = createMockModel({ handler: { content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] } });
+/** Routes the SDK's settings-aware stream through `base` in place of the provider stream it wraps. */
+function replaceStreamBase(base: StreamFn): void {
 	const factory = settingsStream.createSettingsAwareStreamFn;
 	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-		factory(settings, async (model, context, options) => {
-			if (hooks.beforeNative && options?.anthropicCompaction) {
-				await hooks.beforeNative(context);
-				await options.beforeDispatch?.();
-				requests.push(JSON.stringify(context));
-				return streamSimple(model, context, options);
-			}
+		factory(settings, base, slow),
+	);
+}
+
+/** Capture actual SDK primary and side transports, after their real dispatch checkpoints. */
+function captureMemoryRequests(
+	hooks: {
+		beforeNative?: (context: Context) => Promise<void>;
+		/** Answers a captured request, after it was sent; the default answer when it returns nothing. */
+		respond?: () => Promise<MockResponse | undefined>;
+		/** Sees each captured request as it is sent. */
+		onRequest?: (request: string) => void;
+	} = {},
+): string[] {
+	const requests: string[] = [];
+	const capture = (context: Context) => {
+		const request = JSON.stringify(context);
+		requests.push(request);
+		hooks.onRequest?.(request);
+	};
+	const answer: MockResponse = { content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] };
+	const mock = createMockModel({ handler: async () => (await hooks.respond?.()) ?? answer });
+	replaceStreamBase(async (model, context, options) => {
+		if (hooks.beforeNative && options?.anthropicCompaction) {
+			await hooks.beforeNative(context);
+			capture(context);
+			// The real provider admits the request at its own send.
+			return streamSimple(model, context, { ...options, fetch: globalThis.fetch });
+		}
+		await options?.beforeDispatch?.();
+		capture(context);
+		return mock.stream(model, context, options);
+	});
+	return requests;
+}
+
+/** An Anthropic Messages SSE response carrying `events`. */
+function anthropicSse(events: readonly ({ type: string } & Record<string, unknown>)[]): Response {
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+/** One Anthropic Messages SSE answer that says "ok". */
+function anthropicAnswer(): Response {
+	return anthropicSse([
+		{
+			type: "message_start",
+			message: {
+				id: "msg_wire",
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-sonnet-4-5",
+				usage: { input_tokens: 1, output_tokens: 0 },
+				stop_reason: null,
+				stop_sequence: null,
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
+	]);
+}
+
+/** Send SDK primary and side requests through the real Anthropic provider; returns each payload that left. */
+function captureProviderWire(): string[] {
+	const wire: string[] = [];
+	const send = asGlobalFetch(async (_input, init) => {
+		wire.push(requestBodyText(init) ?? "");
+		return anthropicAnswer();
+	});
+	replaceStreamBase((model, context, options) => streamSimple(model, context, { ...options, fetch: send }));
+	return wire;
+}
+
+const MEMORY_REFUSAL = "Memory changed before this request could be sent";
+
+/** Whether `message` is a turn the memory barrier refused, as the agent loop records it. */
+function isMemoryRefusal(message: unknown): boolean {
+	return (
+		typeof message === "object" &&
+		message !== null &&
+		"role" in message &&
+		message.role === "assistant" &&
+		"stopReason" in message &&
+		message.stopReason === "error" &&
+		"errorMessage" in message &&
+		typeof message.errorMessage === "string" &&
+		message.errorMessage.includes(MEMORY_REFUSAL)
+	);
+}
+
+/** The refusal a consumer surfaced: its rejection, else the error its turn ended with. */
+function expectMemoryRefusal(outcome: unknown, advised: AgentSession): void {
+	if (outcome !== undefined) expect(outcome).toMatchObject({ name: "MemoryPublicationError" });
+	else expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+}
+
+/**
+ * The local backend's memory render fails while `failing` holds, as a broken repair does, with `reason`; `refused`
+ * counts those.
+ */
+function failingRepair(reason = "memory repair unavailable"): { failing: boolean; refused: number } {
+	const repair = { failing: false, refused: 0 };
+	const build = localBackend.buildDeveloperInstructions;
+	vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+		if (!repair.failing) return build.apply(localBackend, args);
+		repair.refused++;
+		throw new Error(reason);
+	});
+	return repair;
+}
+
+/** An agent whose stream belongs to no session; `requests` holds each request it sent. */
+function capturingAgent(): { agent: Agent; requests: string[] } {
+	const requests: string[] = [];
+	const mock = createMockModel({ handler: async () => ({ content: [{ type: "text", text: "Done." }] }) });
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: async (requestModel, context, options) => {
 			await options?.beforeDispatch?.();
 			requests.push(JSON.stringify(context));
-			return mock.stream(model, context, options);
-		}, slow),
-	);
-	return requests;
+			return mock.stream(requestModel, context, options);
+		},
+	});
+	return { agent, requests };
+}
+
+/** A session on `agent` with its own transcript: memory clears are keyed by transcript, so it sees only its own. */
+function sessionOn(agent: Agent): AgentSession {
+	return new AgentSession({
+		agent,
+		sessionManager: SessionManager.inMemory(tempDir.path()),
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "memory.backend": "local" }),
+		modelRegistry,
+	});
 }
 
 describe("advisor memory context", () => {
@@ -166,7 +300,7 @@ describe("advisor memory context", () => {
 			await fs.mkdir(memoryRoot, { recursive: true });
 			await Bun.write(`${memoryRoot}/memory_summary.md`, "Advisor project summary marker.\n");
 
-			const { session, tools } = await startAdvised(backend, true);
+			const { session, tools } = await startAdvised(backend, { inMemory: true });
 			expect(session.sessionFile).toBeUndefined();
 			const call = (name: string, args: Record<string, string>) => tools.get(name)!.execute(name, args);
 			const unavailableRoot = `active backend: ${backend}`;
@@ -205,7 +339,10 @@ describe("advisor memory context", () => {
 		tempDir = TempDir.createSync("pi-advisor-memory-fixed-");
 		const adopted = "Adopted startup summary marker.";
 		// In memory: no background startup runs, so the adoption below is the session's only one.
-		const { session: advised } = await startAdvised("local", true, ["Fixed host prompt."]);
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			systemPrompt: ["Fixed host prompt."],
+		});
 		// Startup consolidation writes the summary after the first build read none, and adopts it.
 		await Bun.write(summaryFile(), `${adopted}\n`);
 		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
@@ -229,7 +366,10 @@ describe("advisor memory context", () => {
 	it("gives the advisors of a fixed-prompt session nothing of a startup summary whose rebuild was refused", async () => {
 		tempDir = TempDir.createSync("pi-advisor-memory-fixed-");
 		const refused = "Refused startup summary marker.";
-		const { session: advised } = await startAdvised("local", true, ["Fixed host prompt."]);
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			systemPrompt: ["Fixed host prompt."],
+		});
 		await Bun.write(summaryFile(), `${refused}\n`);
 		let active = true;
 		const build = localBackend.buildDeveloperInstructions;
@@ -321,9 +461,10 @@ describe("advisor memory context", () => {
 			const requests = captureMemoryRequests();
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			const backend = backendName === "local" ? localBackend : sharpshooterBackend;
-			const memoryFile = backendName === "local"
-				? summaryFile()
-				: sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
+			const memoryFile =
+				backendName === "local"
+					? summaryFile()
+					: sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
 			const own = "SOURCE-MEMORY-MUST-NOT-RETURN";
 			const target = "TARGET-MEMORY-MUST-NOT-RETURN";
 			await Bun.write(memoryFile, own);
@@ -349,8 +490,19 @@ describe("advisor memory context", () => {
 				expect(text).not.toContain(own);
 				expect(text).not.toContain(target);
 			}
+			// The primary request after the failed switch carries no cleared memory either.
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("Primary request after the failed switch.");
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).not.toContain(own);
+			expect(requests[1]).not.toContain(target);
 			await advised.refreshBaseSystemPrompt();
-			const view = await backend.buildDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised);
+			const view = await backend.buildDeveloperInstructions(
+				tempDir.path(),
+				tempDir.path(),
+				advised.settings,
+				advised,
+			);
 			expect(view ?? "").not.toContain(own);
 			expect(view ?? "").not.toContain(target);
 			expect(advised.systemPrompt.join("\n")).not.toContain(own);
@@ -359,14 +511,14 @@ describe("advisor memory context", () => {
 			await advised.sessionManager.flush();
 			await advised.dispose();
 			const manager = await SessionManager.open(file, tempDir.path());
-			const { session: reopened } = await startAdvised(backendName, false, undefined, manager);
+			const { session: reopened } = await startAdvised(backendName, { manager });
 			expect(reopened.systemPrompt.join("\n")).not.toContain(own);
 			expect(reopened.systemPrompt.join("\n")).not.toContain(target);
 			expect(rebuiltAdvisorPrompt(reopened)).not.toContain(own);
 			await reopened.runEphemeralTurn({ promptText: "Continue after reopen.", tools: false });
-			expect(requests).toHaveLength(2);
-			expect(requests[1]).not.toContain(own);
-			expect(requests[1]).not.toContain(target);
+			expect(requests).toHaveLength(3);
+			expect(requests[2]).not.toContain(own);
+			expect(requests[2]).not.toContain(target);
 		},
 	);
 
@@ -377,8 +529,10 @@ describe("advisor memory context", () => {
 			const requests = captureMemoryRequests();
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			const backend = backendName === "local" ? localBackend : sharpshooterBackend;
-			const memoryFile = backendName === "local" ? summaryFile()
-				: sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
+			const memoryFile =
+				backendName === "local"
+					? summaryFile()
+					: sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
 			await Bun.write(memoryFile, "PENDING-CLEAR-MEMORY");
 			const { session: advised } = await startAdvised(backendName);
 			await advised.advisorCostRestore;
@@ -421,7 +575,10 @@ describe("advisor memory context", () => {
 	it("refuses a side send after clear-refresh failure and recovers without losing an empty clear", async () => {
 		tempDir = TempDir.createSync("pi-memory-failed-refresh-");
 		const requests = captureMemoryRequests();
-		const { session: advised } = await startAdvised("local", true, ["An unchanged empty-memory host prompt."]);
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			systemPrompt: ["An unchanged empty-memory host prompt."],
+		});
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
 		const build = vi.spyOn(localBackend, "buildDeveloperInstructions").mockRejectedValue(new Error("render failed"));
 		const blocked = await advised.runEphemeralTurn({ promptText: "Blocked.", tools: false }).catch(error => error);
@@ -451,7 +608,7 @@ describe("advisor memory context", () => {
 			}
 			return instructions;
 		});
-		const { session: advised } = await startAdvised("local", true, undefined, manager);
+		const { session: advised } = await startAdvised("local", { inMemory: true, manager });
 		expect(rebuiltAdvisorPrompt(advised)).not.toContain("CLEARED-DURING-FIRST-SDK-READ");
 		await advised.prompt("Use the cleared first build.");
 		expect(requests).toHaveLength(1);
@@ -480,7 +637,13 @@ describe("advisor memory context", () => {
 				if (result?.includes("REFUSED-LATER-SUMMARY")) active = false;
 				return result;
 			});
-			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(advised, tempDir.path(), tempDir.path(), advised.settings, () => active);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+				advised,
+				tempDir.path(),
+				tempDir.path(),
+				advised.settings,
+				() => active,
+			);
 			expect(active).toBe(false);
 			render.mockRestore();
 			const target = await targetSessionFile();
@@ -492,7 +655,12 @@ describe("advisor memory context", () => {
 			expect(rebuiltAdvisorPrompt(advised)).toBe(beforeAdvisor);
 			await advised.refreshBaseSystemPrompt();
 			expect(advised.systemPrompt).toEqual(before);
-			const view = await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised);
+			const view = await buildMemoryToolDeveloperInstructions(
+				tempDir.path(),
+				tempDir.path(),
+				advised.settings,
+				advised,
+			);
 			expect(view ?? "").not.toContain("REFUSED-LATER-SUMMARY");
 			expect(view ?? "").not.toContain("LATER-LESSON");
 			if (initial === "nonempty") expect(view).toContain("SOURCE-FIRST-LESSON");
@@ -505,12 +673,14 @@ describe("advisor memory context", () => {
 		const requests = captureMemoryRequests();
 		vi.spyOn(localBackend, "start").mockImplementation(() => {});
 		await saveLearnedLesson(tempDir.path(), tempDir.path(), { content: "FIRST-REQUEST-LESSON" });
-		const { session: advised } = await startAdvised("local");
-		const runner = advised.extensionRunner;
-		if (!runner) throw new Error("Expected the SDK extension runner");
-		vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (_prompt, _images, base) => ({
-			systemPrompt: [...base, "PRESERVE-TURN-OVERRIDE"],
-		}));
+		const override: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => ({
+				systemPrompt: [...event.systemPrompt, "PRESERVE-TURN-OVERRIDE"],
+			}));
+		};
+		const { session: advised } = await startAdvised("local", { extensions: [override] });
+		// An advisor review is a request of its own; only the session's primary requests are counted here.
+		advised.setAdvisorEnabled(false);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const detach = advised.agent.addBeforeModelCallHook(async () => {
@@ -521,13 +691,21 @@ describe("advisor memory context", () => {
 		try {
 			await Promise.race([
 				entered.promise,
-				turn.then(() => { throw new Error("The primary request did not reach its capture checkpoint"); }),
+				turn.then(() => {
+					throw new Error("The primary request did not reach its capture checkpoint");
+				}),
 			]);
 			expect(advised.agent.state.systemPrompt).toContain("PRESERVE-TURN-OVERRIDE");
 			expect(advised.isStreaming).toBe(true);
 			expect(requests).toHaveLength(0);
 			await Bun.write(summaryFile(), "REJECTED-IN-FLIGHT-STARTUP");
-			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(advised, tempDir.path(), tempDir.path(), advised.settings, () => true);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+				advised,
+				tempDir.path(),
+				tempDir.path(),
+				advised.settings,
+				() => true,
+			);
 		} finally {
 			release.resolve();
 			detach();
@@ -543,79 +721,574 @@ describe("advisor memory context", () => {
 		expect(JSON.stringify(advised.sessionManager.getBranch())).not.toContain("REJECTED-IN-FLIGHT-STARTUP");
 	});
 
-	it.each(["append", "opaque"] as const)(
-		"repairs or refuses a stale %s active override without silently dropping it",
+	// Failure mode: a clear between an override's commit and its send leaves the override carrying cleared memory, and
+	// a repair that splices or drops the override silently changes the extension's policy.
+	it.each(["changes", "keeps"] as const)(
+		"refuses an active override's turn when a clear %s its base, never splicing or dropping the override",
 		async kind => {
 			tempDir = TempDir.createSync("pi-memory-stale-override-");
 			const requests = captureMemoryRequests();
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
-			await Bun.write(summaryFile(), "CLEARED-OVERRIDE-MEMORY");
-			const { session: advised } = await startAdvised("local", true);
-			const runner = advised.extensionRunner;
-			if (!runner) throw new Error("Expected the SDK extension runner");
-			const override = vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (_prompt, _images, base) => {
-				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				return { systemPrompt: kind === "append" ? [...base, "KEEP-OVERRIDE"] : [`${base.join("\n")}\nKEEP-OVERRIDE`] };
-			});
-			await advised.prompt("Request with an override.").catch(() => {});
-			if (kind === "append") {
+			if (kind === "changes") await Bun.write(summaryFile(), "CLEARED-OVERRIDE-MEMORY");
+			let clearDuringHook: (() => Promise<void>) | undefined;
+			let installed: string[] | undefined;
+			const override: ExtensionFactory = pi => {
+				pi.on("before_agent_start", async event => {
+					const clear = clearDuringHook;
+					if (!clear) return undefined;
+					clearDuringHook = undefined;
+					await clear();
+					installed = [...event.systemPrompt, "KEEP-OVERRIDE"];
+					return { systemPrompt: installed };
+				});
+			};
+			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [override] });
+			advised.setAdvisorEnabled(false);
+			clearDuringHook = () => localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			const outcome = await advised.prompt("Request with an override.").then(
+				() => undefined,
+				error => error,
+			);
+			if (kind === "keeps") {
+				// A clear that leaves the base bytes unchanged leaves the override nothing stale to carry.
+				expect(outcome).toBeUndefined();
 				expect(requests).toHaveLength(1);
 				expect(requests[0]).toContain("KEEP-OVERRIDE");
-				expect(requests[0]).not.toContain("CLEARED-OVERRIDE-MEMORY");
-			} else {
-				expect(requests).toHaveLength(0);
+				return;
 			}
-			override.mockRestore();
+			expect(requests).toHaveLength(0);
+			expectMemoryRefusal(outcome, advised);
+			// The refused turn's installed prompt is still the override exactly as the extension returned it.
+			if (!installed) throw new Error("Expected the extension to install its override");
+			expect(advised.agent.state.systemPrompt).toEqual(installed);
 			await advised.prompt("Recover without an override.");
-			expect(requests.at(-1)).not.toContain("CLEARED-OVERRIDE-MEMORY");
-			expect(requests.at(-1)).not.toContain("KEEP-OVERRIDE");
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).not.toContain("CLEARED-OVERRIDE-MEMORY");
+			expect(requests[0]).not.toContain("KEEP-OVERRIDE");
 		},
 	);
 
-	it.each(["primary", "wake", "ephemeral", "handoff", "branch-summary", "compaction"] as const)(
+	it.each(["primary", "wake", "ephemeral", "continuation", "handoff", "compaction"] as const)(
 		"refuses a %s request while memory repair fails, then sends only the repaired prompt",
 		async lane => {
 			tempDir = TempDir.createSync("pi-memory-consumer-admission-");
 			const requests = captureMemoryRequests();
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-CONSUMER-MEMORY");
-			const { session: advised } = await startAdvised("local", false, undefined, undefined, {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["soft"],
-				"compaction.keepRecentTokens": 1,
-				"compaction.autoContinue": false,
-				"compaction.asyncEnabled": false,
-				"compaction.handoffSaveToDisk": false,
-				"retry.enabled": false,
+			const { session: advised } = await startAdvised("local", {
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": false,
+					"compaction.handoffSaveToDisk": false,
+					"retry.enabled": false,
+				},
 			});
 			advised.setAdvisorEnabled(false);
 			await advised.prompt("Establish the source branch.");
 			await advised.prompt("Leave a second turn to summarize.");
-			const firstUser = advised.sessionManager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
-			if (!firstUser) throw new Error("Expected a real source turn");
 			requests.length = 0;
 			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-			const build = vi.spyOn(localBackend, "buildDeveloperInstructions").mockRejectedValue(new Error("memory repair unavailable"));
+			const repair = failingRepair();
+			repair.failing = true;
 			const consume = (): Promise<unknown> => {
 				switch (lane) {
-					case "primary": return advised.prompt("Primary request after clear.");
-					case "wake": return advised.sendCustomMessage({ customType: "memory-recovery-wake", content: "Wake after clear.", display: false, attribution: "agent" }, { triggerTurn: true });
-					case "ephemeral": return advised.runEphemeralTurn({ promptText: "Side request after clear.", tools: false });
-					case "handoff": return advised.compact(undefined, { mode: "handoff" });
-					case "branch-summary": return advised.navigateTree(firstUser.id, { summarize: true });
-					case "compaction": return advised.compact();
+					case "primary":
+						return advised.prompt("Primary request after clear.");
+					case "wake":
+						return advised.sendCustomMessage(
+							{
+								customType: "memory-recovery-wake",
+								content: "Wake after clear.",
+								display: false,
+								attribution: "agent",
+							},
+							{ triggerTurn: true },
+						);
+					case "ephemeral":
+						return advised.runEphemeralTurn({ promptText: "Side request after clear.", tools: false });
+					case "continuation":
+						return advised.resume();
+					case "handoff":
+						return advised.compact(undefined, { mode: "handoff" });
+					case "compaction":
+						return advised.compact();
 				}
 			};
-			await consume().catch(() => {});
+			const outcome = await consume().then(
+				() => undefined,
+				error => error,
+			);
 			expect(requests).toHaveLength(0);
-			build.mockRestore();
+			expectMemoryRefusal(outcome, advised);
+			repair.failing = false;
 			await consume();
 			expect(requests.length).toBeGreaterThan(0);
 			for (const request of requests) expect(request).not.toContain("CLEARED-CONSUMER-MEMORY");
 		},
 	);
 
-	it.each([["mnemopi", false], ["mnemopi", true], ["hindsight", false], ["hindsight", true]] as const)(
+	// Failure mode: a queued follow-up refused at delivery goes back to its queue and the settle drain reclaims it at
+	// once, refusing it again and again; or the refused follow-up is lost.
+	it("refuses a queued follow-up once while repair fails, keeps it queued, then delivers it", async () => {
+		tempDir = TempDir.createSync("pi-memory-queued-follow-up-");
+		const live: { session?: AgentSession } = {};
+		const repair = failingRepair();
+		let clearOnSend = true;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!clearOnSend || !advised) return undefined;
+				clearOnSend = false;
+				// The running turn's request went out before the clear; its follow-up is queued behind it.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				await advised.followUp("Queued follow-up after the clear.");
+				return undefined;
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-QUEUED-MEMORY");
+		const { session: advised } = await startAdvised("local", { inMemory: true });
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("Running turn.");
+		await advised.waitForIdle();
+		expect(requests).toHaveLength(1);
+		expect(repair.refused).toBe(1);
+		expect(advised.messages.filter(isMemoryRefusal)).toHaveLength(1);
+		expect(advised.agent.hasQueuedMessages()).toBe(true);
+		repair.failing = false;
+		await advised.followUp("Resume after publication.");
+		await advised.waitForIdle();
+		const delivered = requests.slice(1);
+		expect(delivered.length).toBeGreaterThan(0);
+		for (const request of delivered) expect(request).not.toContain("CLEARED-QUEUED-MEMORY");
+		expect(delivered.join("\n")).toContain("Queued follow-up after the clear.");
+		expect(advised.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	// Failure mode: the retry of a transient provider error, or the tool loop's next model call, is sent past the
+	// barrier after a clear during the first attempt; or the refusal is retried in a loop.
+	it.each(["retry", "tool loop"] as const)(
+		"refuses the %s model call after a clear while repair fails, once, then recovers",
+		async lane => {
+			tempDir = TempDir.createSync("pi-memory-loop-admission-");
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "Tool output.");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair();
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return lane === "retry"
+						? { stopReason: "error", errorMessage: "503 Service Unavailable: upstream connect error" }
+						: { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-LOOP-MEMORY");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"retry.enabled": true,
+					"retry.baseDelayMs": 1,
+					"retry.modelFallback": false,
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			clearOnSend = true;
+			await advised.prompt("First attempt.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(advised.messages.filter(isMemoryRefusal)).toHaveLength(1);
+			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+			if (lane === "tool loop") expect(advised.messages.some(message => message.role === "toolResult")).toBe(true);
+			repair.failing = false;
+			await advised.prompt("After publication.");
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).not.toContain("CLEARED-LOOP-MEMORY");
+		},
+	);
+
+	// Failure mode: a turn the memory barrier refused, which sent nothing, walks a configured fallback chain, degrades a
+	// Fireworks Fast model to its base model, or is retried because the failed repair's error reads as transient: the
+	// refusal changes the session's model or repeats the repair while no model can send until memory is republished.
+	it.each(["fallback chain", "fireworks fast", "transient repair failure"] as const)(
+		"ends a memory-refused turn (%s) without retrying it or changing model, then recovers on the same model",
+		async lane => {
+			tempDir = TempDir.createSync("pi-memory-refusal-final-");
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "Tool output.");
+			authStorage.keys.setRuntime("fireworks", "test-key");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair(lane === "transient repair failure" ? "socket hang up" : undefined);
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-REFUSED-TURN-MEMORY");
+			const fast = getBundledModel("fireworks", "kimi-k3-fast");
+			if (!fast) throw new Error("Expected the Fireworks Fast model fixture");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"retry.enabled": true,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 2,
+					"retry.modelFallback": true,
+					...(lane === "fallback chain"
+						? { "retry.fallbackChains": { [`${model.provider}/${model.id}`]: ["anthropic/claude-haiku-4-5"] } }
+						: {}),
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			if (lane === "fireworks fast") await advised.setModel(fast);
+			const served = advised.model?.id;
+			const retries: string[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+			});
+			clearOnSend = true;
+			await advised.prompt("Refused after its tool call.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(retries).toEqual([]);
+			expect(repair.refused).toBe(1);
+			expect(advised.model?.id).toBe(served);
+			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+			repair.failing = false;
+			await advised.prompt("After publication.");
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).not.toContain("CLEARED-REFUSED-TURN-MEMORY");
+			expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			expect(advised.model?.id).toBe(served);
+		},
+	);
+
+	// These entries start the loop without prompt preparation. Its first model call must refuse stale memory once,
+	// rather than sending it, retrying a transient-looking repair failure, or walking the configured fallback chain.
+	it.each(["continue", "IRC wake", "idle yield delivery"] as const)(
+		"ends a memory-refused %s run at its first model call without retrying or changing model",
+		async entry => {
+			tempDir = TempDir.createSync("pi-memory-entry-refusal-");
+			// Keep this fixture inline: it must also run against 548eeb65, whose test file has neither
+			// `captureMemoryRequests` nor `failingRepair`.
+			const requests: string[] = [];
+			const mock = createMockModel({ handler: async () => ({ content: [{ type: "text", text: "Recovered." }] }) });
+			const factory = settingsStream.createSettingsAwareStreamFn;
+			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
+				factory(
+					settings,
+					async (requestModel, context, options) => {
+						await options?.beforeDispatch?.();
+						requests.push(JSON.stringify(context));
+						return mock.stream(requestModel, context, options);
+					},
+					slow,
+				),
+			);
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-FIRST-CALL-MEMORY");
+			// Reopen an unanswered user request: resume() must continue it, not prompt a new continue directive.
+			const manager = SessionManager.inMemory(tempDir.path());
+			manager.appendMessage({ role: "user", content: "Unanswered request.", timestamp: Date.now() });
+			const settings = Settings.isolated({
+				"async.enabled": false,
+				"advisor.enabled": false,
+				"compaction.enabled": false,
+				"memory.backend": "local",
+				"retry.enabled": true,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 2,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [`${model.provider}/${model.id}`]: ["anthropic/claude-haiku-4-5"] },
+			});
+			const cwd = tempDir.path();
+			await settings.reloadForCwd(cwd);
+			({ session } = await createAgentSession({
+				...LEAN_STARTUP,
+				cwd,
+				agentDir: cwd,
+				sessionManager: manager,
+				agentRegistry: new AgentRegistry(),
+				authStorage,
+				modelRegistry,
+				settings,
+				model,
+				workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			}));
+			const advised = session;
+			const served = advised.model;
+			expect(advised.messages.at(-1)).toMatchObject({ role: "user", content: "Unanswered request." });
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			expect(advised.agent.state.systemPrompt.join("\n")).toContain("CLEARED-FIRST-CALL-MEMORY");
+			const repair = { failing: true, refused: 0 };
+			const build = localBackend.buildDeveloperInstructions;
+			vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+				if (!repair.failing) return build.apply(localBackend, args);
+				repair.refused++;
+				throw new Error("socket hang up");
+			});
+			const events: string[] = [];
+			let ended = Promise.withResolvers<void>();
+			advised.subscribe(event => {
+				events.push(event.type);
+				if (event.type === "agent_end") ended.resolve();
+			});
+			const deliveryType = "memory-refusal-background-result";
+			advised.yieldQueue.register<string>(deliveryType, {
+				build: entries => ({
+					role: "custom",
+					customType: deliveryType,
+					content: entries.join("\n"),
+					display: true,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			let delivery = 0;
+			const refusedDelivery = "Delivered while memory was stale.";
+			const recoveryDelivery = "Delivered after memory publication.";
+			const consume = (deliveryText: string): Promise<unknown> => {
+				switch (entry) {
+					case "continue":
+						return advised.resume();
+					case "IRC wake":
+						return advised.deliverIrcMessage({
+							id: `memory-refusal-${++delivery}`,
+							from: "peer",
+							to: "main",
+							body: deliveryText,
+							ts: Date.now(),
+						});
+					case "idle yield delivery":
+						return advised.yieldQueue.enqueueWithReceipt(deliveryType, deliveryText);
+				}
+			};
+			await consume(refusedDelivery);
+			await ended.promise;
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(0);
+			expect(
+				advised.messages.filter(message => message.role === "assistant" && message.stopReason === "error"),
+			).toHaveLength(1);
+			const refusedTurn = advised.messages.at(-1);
+			expect(refusedTurn).toMatchObject({ role: "assistant", stopReason: "error" });
+			expect(refusedTurn?.role === "assistant" ? refusedTurn.errorMessage : undefined).toContain(
+				"Memory changed before this request could be sent",
+			);
+			expect(events.filter(type => type === "agent_start" || type === "agent_end")).toEqual([
+				"agent_start",
+				"agent_end",
+			]);
+			expect(events.filter(type => type === "auto_retry_start" || type === "model_changed")).toEqual([]);
+			expect(repair.refused).toBe(1);
+			expect(advised.model).toBe(served);
+			repair.failing = false;
+			ended = Promise.withResolvers<void>();
+			await consume(recoveryDelivery);
+			await ended.promise;
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).not.toContain("CLEARED-FIRST-CALL-MEMORY");
+			// The refused wake's or delivery's message stays in the transcript, so the recovery request carries it.
+			if (entry !== "continue") expect(requests[0]).toContain(refusedDelivery);
+			expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			expect(advised.model).toBe(served);
+		},
+	);
+
+	// Failure mode: a disposed session's memory hook stays on its agent, so a later session built on that agent has its
+	// requests refused while the disposed session's memory is stale.
+	it("sends a later session's request on a shared agent while the disposed earlier session's memory is stale", async () => {
+		tempDir = TempDir.createSync("pi-memory-shared-agent-");
+		const { agent, requests } = capturingAgent();
+		const earlier = sessionOn(agent);
+		session = earlier;
+		await earlier.prompt("Request of the earlier session.");
+		expect(requests).toHaveLength(1);
+		// Only the earlier session's memory goes stale, and a disposed session publishes no repair.
+		await localBackend.clear(tempDir.path(), tempDir.path(), earlier);
+		await earlier.dispose();
+		const later = sessionOn(agent);
+		session = later;
+		const outcome = await later.prompt("Request of the later session.").then(
+			() => undefined,
+			error => error,
+		);
+		expect(outcome).toBeUndefined();
+		expect(later.messages.filter(isMemoryRefusal)).toEqual([]);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toContain("Request of the later session.");
+	});
+
+	// Failure mode: print mode prompts its session again after disposing it, and that session's model call is sent on
+	// stale memory. Prompt preparation refuses memory that is stale before it runs, so the clear lands after it, where
+	// only the model call's memory hook can refuse the request.
+	it("refuses the request of a disposed session that still owns its agent once its memory goes stale", async () => {
+		tempDir = TempDir.createSync("pi-memory-disposed-owner-");
+		const { agent, requests } = capturingAgent();
+		const live: { session?: AgentSession } = {};
+		// Registered before the session's own hook, so the clear lands before the session admits the model call.
+		agent.addBeforeModelCallHook(async () => {
+			if (live.session) await localBackend.clear(tempDir.path(), tempDir.path(), live.session);
+		});
+		const owner = sessionOn(agent);
+		session = owner;
+		await owner.dispose();
+		live.session = owner;
+		const outcome = await owner.prompt("Request after dispose.").then(
+			() => undefined,
+			error => error,
+		);
+		expect(requests).toHaveLength(0);
+		expectMemoryRefusal(outcome, owner);
+	});
+
+	// Failure mode: a background speculative compaction sends its summary request after a clear, past the barrier.
+	it("refuses a speculative compaction while repair fails, then speculates after publication", async () => {
+		tempDir = TempDir.createSync("pi-memory-speculation-admission-");
+		const live: { session?: AgentSession } = {};
+		const repair = failingRepair();
+		let clearOnSend = false;
+		let nearThreshold = false;
+		const summarized = Promise.withResolvers<void>();
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (clearOnSend && advised) {
+					clearOnSend = false;
+					// The turn's own request already left; the clear lands before its post-turn speculation.
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+				}
+				if (!nearThreshold) return undefined;
+				nearThreshold = false;
+				return { content: ["Answer near the compaction threshold."], usage: { input: 15_000 } };
+			},
+			onRequest: request => {
+				if (request.includes("Summarize user")) summarized.resolve();
+			},
+		});
+		const summaries = () => requests.filter(request => request.includes("Summarize user"));
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-SPECULATION-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": 20_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+			},
+		});
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn.");
+		clearOnSend = true;
+		nearThreshold = true;
+		await advised.prompt("Second turn nears the threshold.");
+		// The speculation has no completion signal of its own: wait until it settled, refused, or (past a missing
+		// barrier) sent and armed.
+		await until(
+			() => (repair.refused > 0 || summaries().length > 0) && advised.compactionSpeculation !== "running",
+			"Timed out waiting for the speculation to settle",
+		);
+		expect(summaries()).toHaveLength(0);
+		repair.failing = false;
+		nearThreshold = true;
+		await advised.prompt("Third turn nears the threshold again.");
+		await summarized.promise;
+		for (const request of summaries()) expect(request).not.toContain("CLEARED-SPECULATION-MEMORY");
+	}, 30_000);
+
+	// Failure mode: memory cleared while the provider prepares a request (onPayload, auth, request recording) still
+	// leaves in the payload, because the request was admitted only at provider entry.
+	it.each(["primary", "side"] as const)(
+		"dispatches no %s payload when memory clears after provider entry, then recovers",
+		async lane => {
+			tempDir = TempDir.createSync("pi-memory-provider-window-");
+			const wire = captureProviderWire();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-AFTER-PROVIDER-ENTRY");
+			let clearDuringPayload: (() => Promise<void>) | undefined;
+			const payloadHook: ExtensionFactory = pi => {
+				pi.on("before_provider_request", async () => {
+					const clear = clearDuringPayload;
+					clearDuringPayload = undefined;
+					await clear?.();
+				});
+			};
+			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [payloadHook] });
+			advised.setAdvisorEnabled(false);
+			const send = (text: string) =>
+				lane === "primary" ? advised.prompt(text) : advised.runEphemeralTurn({ promptText: text, tools: false });
+			clearDuringPayload = () => localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			const outcome = await send("Built before the clear.").then(
+				() => undefined,
+				error => error,
+			);
+			expect(wire).toHaveLength(0);
+			expectMemoryRefusal(outcome, advised);
+			await send("Sent after a valid publication.");
+			expect(wire).toHaveLength(1);
+			expect(wire[0]).not.toContain("CLEARED-AFTER-PROVIDER-ENTRY");
+		},
+	);
+
+	// Failure mode: after an invalidation the prompt-cache warmer keeps a replay of the last request, built with the
+	// cleared memory, scheduled; the replay keeps its armed options, so its admission refuses it when it fires.
+	it("stops warming the cache of a request sent before a memory clear", async () => {
+		tempDir = TempDir.createSync("pi-memory-cache-warmer-");
+		captureMemoryRequests({
+			respond: async () => ({
+				content: ["Cached answer."],
+				usage: { input: 10, cacheRead: 0, cacheWrite: 4_096 },
+			}),
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-WARMED-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"providers.cacheWarming": "idle",
+			},
+		});
+		advised.setAdvisorEnabled(false);
+		// A request without non-adaptive reasoning is one the warmer can replay.
+		advised.setThinkingLevel(ThinkingLevel.Off);
+		await advised.prompt("Warm this prompt.");
+		expect(advised.cacheWarmingStatus?.state).toBe("scheduled");
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		expect(advised.cacheWarmingStatus?.state).toBe("inactive");
+	});
+
+	it.each([
+		["mnemopi", false],
+		["mnemopi", true],
+		["hindsight", false],
+		["hindsight", true],
+	] as const)(
 		"reconciles %s recall and mental models after a failed switch (clear=%s)",
 		async (backendName, clear) => {
 			tempDir = TempDir.createSync("pi-memory-backend-rollback-");
@@ -647,7 +1320,7 @@ describe("advisor memory context", () => {
 				"hindsight.autoRetain": false,
 				"hindsight.mentalModelsEnabled": true,
 			};
-			const { session: advised } = await startAdvised(backendName, false, undefined, undefined, overrides);
+			const { session: advised } = await startAdvised(backendName, { overrides });
 			await started.promise;
 			await advised.advisorCostRestore;
 			advised.setAdvisorEnabled(false);
@@ -677,7 +1350,12 @@ describe("advisor memory context", () => {
 			requests.length = 0;
 			await advised.runEphemeralTurn({ promptText: "Continue after the clear.", tools: false });
 			await advised.refreshBaseSystemPrompt();
-			const view = await backend.buildDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised);
+			const view = await backend.buildDeveloperInstructions(
+				tempDir.path(),
+				tempDir.path(),
+				advised.settings,
+				advised,
+			);
 			for (const text of [requests[0], advised.systemPrompt.join("\n"), rebuiltAdvisorPrompt(advised), view ?? ""]) {
 				if (clear) {
 					expect(text).not.toContain(recalled);
@@ -696,14 +1374,17 @@ describe("advisor memory context", () => {
 				await advised.dispose();
 				started = Promise.withResolvers<void>();
 				const manager = await SessionManager.open(file, tempDir.path());
-				const { session: reopened } = await startAdvised(backendName, false, undefined, manager, overrides);
+				const { session: reopened } = await startAdvised(backendName, { manager, overrides });
 				await started.promise;
 				await reopened.getHindsightSessionState()?.mentalModelsLoadPromise;
 				reopened.setAdvisorEnabled(false);
 				requests.length = 0;
 				await reopened.prompt("Continue after reopening the cleared source.");
 				expect(requests).toHaveLength(1);
-				expect(requests[0]).not.toContain(recalled);
+				// The transcript's recorded first-turn recall is history: the reopen sends that block again, never a
+				// fresh recall from the cleared bank, and Mnemopi reports that the clear removed what it recalled.
+				expect(requests[0]).toContain(recalled);
+				if (backendName === "mnemopi") expect(requests[0]).toContain("No longer in memory");
 				expect(requests[0]).not.toContain(mentalModel);
 				expect(rebuiltAdvisorPrompt(reopened)).not.toContain(recalled);
 			}
@@ -718,7 +1399,9 @@ describe("advisor memory context", () => {
 		const { session: advised } = await startAdvised("local");
 		advised.setAdvisorEnabled(false);
 		await advised.prompt("First branch.");
-		const firstReply = advised.sessionManager.getBranch().find(entry => entry.type === "message" && entry.message.role === "assistant");
+		const firstReply = advised.sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "assistant");
 		if (!firstReply) throw new Error("Expected the first branch's reply");
 		const file = advised.sessionManager.getSessionFile();
 		const id = advised.sessionManager.getSessionId();
@@ -730,12 +1413,21 @@ describe("advisor memory context", () => {
 		await advised.navigateTree(firstReply.id, { summarize: false });
 		expect(advised.sessionManager.getSessionFile()).toBe(file);
 		expect(advised.sessionManager.getSessionId()).toBe(id);
-		const live = await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, advised);
-		expect(live).toContain("SELECTED-BRANCH-SNAPSHOT");
+		const live = await buildMemoryToolDeveloperInstructions(
+			tempDir.path(),
+			tempDir.path(),
+			advised.settings,
+			advised,
+		);
+		expect(live ?? "").toContain("SELECTED-BRANCH-SNAPSHOT");
 		await advised.sessionManager.flush();
 		const reopened = await SessionManager.open(file, tempDir.path());
 		try {
-			const resumed = await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, { sessionManager: reopened });
+			// A reopen lands on the file's latest leaf; select the branch the live session navigated to.
+			reopened.branch(firstReply.id);
+			const resumed = await buildMemoryToolDeveloperInstructions(tempDir.path(), tempDir.path(), advised.settings, {
+				sessionManager: reopened,
+			});
 			expect(resumed).toBe(live);
 		} finally {
 			await reopened.close();
@@ -763,82 +1455,334 @@ describe("advisor memory context", () => {
 				},
 			});
 			const wire: string[] = [];
-			vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(async (_input, init) => {
-				wire.push(requestBodyText(init) ?? "");
-				if (lane === "remote") return Response.json({ summary: "Safe remote summary." });
-				const events = [
-					{ type: "message_start", message: { id: "memory_compaction", type: "message", role: "assistant", content: [], model: "claude-opus-5-5", usage: { input_tokens: 10, output_tokens: 0 }, stop_reason: null, stop_sequence: null } },
-					{ type: "content_block_start", index: 0, content_block: { type: "compaction", content: "Safe native summary.", signature: "safe-compaction-signature" } },
-					{ type: "content_block_stop", index: 0 },
-					{ type: "message_delta", delta: { stop_reason: "compaction", stop_sequence: null }, usage: { output_tokens: 5 } },
-					{ type: "message_stop" },
-				];
-				return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-					headers: { "content-type": "text/event-stream" },
-				});
-			}));
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (_input, init) => {
+					wire.push(requestBodyText(init) ?? "");
+					if (lane === "remote") return Response.json({ summary: "Safe remote summary." });
+					return anthropicSse([
+						{
+							type: "message_start",
+							message: {
+								id: "memory_compaction",
+								type: "message",
+								role: "assistant",
+								content: [],
+								model: "claude-opus-5-5",
+								usage: { input_tokens: 10, output_tokens: 0 },
+								stop_reason: null,
+								stop_sequence: null,
+							},
+						},
+						{
+							type: "content_block_start",
+							index: 0,
+							content_block: {
+								type: "compaction",
+								content: "Safe native summary.",
+								signature: "safe-compaction-signature",
+							},
+						},
+						{ type: "content_block_stop", index: 0 },
+						{
+							type: "message_delta",
+							delta: { stop_reason: "compaction", stop_sequence: null },
+							usage: { output_tokens: 5 },
+						},
+						{ type: "message_stop" },
+					]);
+				}),
+			);
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-NATIVE-PROMPT");
-			const { session: advised } = await startAdvised("local", false, undefined, undefined, {
-				"compaction.enabled": true,
-				"compaction.methodOrder": ["remote"],
-				"compaction.keepRecentTokens": 1,
-				"compaction.autoContinue": false,
-				"compaction.asyncEnabled": false,
-				"retry.enabled": false,
-				"retry.modelFallback": false,
-				...(lane === "remote" ? { "compaction.remoteEndpoint": "https://memory-compaction.invalid/summary" } : {}),
+			const { session: advised } = await startAdvised("local", {
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["remote"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": false,
+					"retry.enabled": false,
+					"retry.modelFallback": false,
+					...(lane === "remote"
+						? { "compaction.remoteEndpoint": "https://memory-compaction.invalid/summary" }
+						: {}),
+				},
 			});
 			advised.setAdvisorEnabled(false);
 			const selected = getBundledModel("anthropic", lane === "native" ? "claude-opus-5-5" : "claude-haiku-4-5");
 			if (!selected) throw new Error("Expected the compaction model fixture");
-			const serving = { ...selected, baseUrl: "https://memory-compaction.invalid" };
-			expect(shouldUseAnthropicNativeCompaction(serving)).toBe(lane === "native");
-			await advised.setModel(serving);
+			expect(shouldUseAnthropicNativeCompaction(selected)).toBe(lane === "native");
+			await advised.setModel(selected);
 			await advised.prompt("First turn to compact.");
 			await advised.prompt("A retained second turn.");
 			if (lane === "remote") {
 				const runner = advised.extensionRunner;
 				if (!runner) throw new Error("Expected the real extension runner");
 				const hasHandlers = runner.hasHandlers.bind(runner);
-				vi.spyOn(runner, "hasHandlers").mockImplementation(event => event === "before_provider_request" || hasHandlers(event));
+				vi.spyOn(runner, "hasHandlers").mockImplementation(
+					event => event === "before_provider_request" || hasHandlers(event),
+				);
 				vi.spyOn(runner, "emitBeforeProviderRequest").mockImplementation(async () => {
 					await pauseRequest();
 					return undefined;
 				});
 			}
-			const compacting = advised.compact().then(() => undefined, error => error);
+			const compacting = advised.compact().then(
+				() => undefined,
+				error => error,
+			);
 			let restoreBuild: (() => void) | undefined;
 			let failure: unknown;
 			try {
 				await Promise.race([
 					entered.promise,
-					compacting.then(cause => { throw new Error("Compaction did not reach its dispatch checkpoint", { cause }); }),
+					compacting.then(cause => {
+						throw new Error("Compaction did not reach its dispatch checkpoint", { cause });
+					}),
 				]);
 				if (lane === "native") expect(nativeContext?.systemPrompt?.join("\n")).toContain("CLEARED-NATIVE-PROMPT");
 				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				const build = vi.spyOn(localBackend, "buildDeveloperInstructions").mockRejectedValue(new Error("clear refresh failed"));
+				const build = vi
+					.spyOn(localBackend, "buildDeveloperInstructions")
+					.mockRejectedValue(new Error("clear refresh failed"));
 				restoreBuild = build.mockRestore.bind(build);
 			} finally {
 				release.resolve();
 				failure = await compacting;
 			}
-			expect(failure).toBeInstanceOf(Error);
 			expect(wire).toHaveLength(0);
+			expect(failure).toMatchObject({ name: "MemoryPublicationError" });
 			restoreBuild?.();
 			await advised.compact();
-			expect(wire).toHaveLength(1);
-			expect(wire[0]).not.toContain("CLEARED-NATIVE-PROMPT");
+			expect(wire.length).toBeGreaterThan(0);
+			for (const body of wire) expect(body).not.toContain("CLEARED-NATIVE-PROMPT");
 		},
 		60_000,
 	);
+
+	// Failure mode: a compaction the memory barrier refused is retried, moves to another candidate model, or falls
+	// back to the next configured method, each asking for a repair again although nothing can send while memory is
+	// stale.
+	it.each(["automatic", "manual"] as const)(
+		"ends a memory-refused %s compaction without retrying it or trying another model or method",
+		async lane => {
+			tempDir = TempDir.createSync("pi-memory-compaction-refusal-final-");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair();
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
+				},
+			});
+			const wire: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (_input, init) => {
+					wire.push(requestBodyText(init) ?? "");
+					return Response.json({ summary: "Remote summary." });
+				}),
+			);
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-COMPACTION-MEMORY");
+			// Automatic compaction falls back from a soft summary to a handoff; manual compaction from a remote
+			// endpoint to a soft summary (a manual handoff runs only when asked for).
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 20_000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					...(lane === "automatic"
+						? { "compaction.methodOrder": ["soft", "handoff"] }
+						: {
+								"compaction.methodOrder": ["remote", "soft"],
+								"compaction.remoteEndpoint": "https://memory-compaction.invalid/summary",
+							}),
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			if (lane === "manual") {
+				const remoteModel = getBundledModel("anthropic", "claude-haiku-4-5");
+				if (!remoteModel) throw new Error("Expected the remote compaction model fixture");
+				await advised.setModel(remoteModel);
+			}
+			const ended: string[] = [];
+			const notices: string[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_end" && event.errorMessage) ended.push(event.errorMessage);
+				if (event.type === "notice") notices.push(event.message);
+			});
+			await advised.prompt("First turn to compact.");
+			let outcome: unknown;
+			if (lane === "automatic") {
+				// The turn's own request leaves before the clear; its post-turn threshold compaction is refused.
+				clearOnSend = true;
+				await advised.prompt("A turn past the threshold.");
+				await advised.waitForIdle();
+			} else {
+				await advised.prompt("A retained second turn.");
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				outcome = await advised.compact().then(
+					() => undefined,
+					error => error,
+				);
+			}
+			expect(repair.refused).toBe(1);
+			expect(requests).toHaveLength(2);
+			expect(wire).toHaveLength(0);
+			if (lane === "automatic") {
+				expect(ended).toEqual([expect.stringContaining(MEMORY_REFUSAL)]);
+			} else {
+				expect(outcome).toMatchObject({ name: "MemoryPublicationError" });
+				expect(notices.filter(notice => notice.includes("trying the next preferred method"))).toEqual([]);
+			}
+			repair.failing = false;
+			await advised.compact();
+			const sent = [...requests.slice(2), ...wire];
+			expect(sent.length).toBeGreaterThan(0);
+			for (const request of sent) expect(request).not.toContain("CLEARED-COMPACTION-MEMORY");
+		},
+		30_000,
+	);
+
+	// Failure mode: a refused remote speculation is recorded as the remote method failing, so the next cycle speculates
+	// with a later method although only memory, not the remote method, refused the request.
+	it("keeps the remote method for the next speculation after memory refused one", async () => {
+		tempDir = TempDir.createSync("pi-memory-speculation-remote-kept-");
+		const live: { session?: AgentSession } = {};
+		const repair = failingRepair();
+		let clearOnSend = false;
+		let nearThreshold = false;
+		captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (clearOnSend && advised) {
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+				}
+				if (!nearThreshold) return undefined;
+				nearThreshold = false;
+				return { content: ["Answer near the compaction threshold."], usage: { input: 15_000 } };
+			},
+		});
+		const wire: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				wire.push(requestBodyText(init) ?? "");
+				return Response.json({ summary: "Remote speculative summary." });
+			}),
+		);
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-REMOTE-SPECULATION-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": true,
+				"compaction.methodOrder": ["remote", "soft"],
+				"compaction.remoteEndpoint": "https://memory-compaction.invalid/summary",
+				"compaction.thresholdTokens": 20_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+			},
+		});
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		const remoteModel = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!remoteModel) throw new Error("Expected the remote compaction model fixture");
+		await advised.setModel(remoteModel);
+		await advised.prompt("First turn.");
+		clearOnSend = true;
+		nearThreshold = true;
+		await advised.prompt("Second turn nears the threshold.");
+		await until(
+			() => repair.refused > 0 && advised.compactionSpeculation !== "running",
+			"Timed out waiting for the refused speculation to settle",
+		);
+		expect(wire).toHaveLength(0);
+		repair.failing = false;
+		nearThreshold = true;
+		await advised.prompt("Third turn nears the threshold again.");
+		await until(() => advised.compactionSpeculation === "armed", "Timed out waiting for the next speculation to arm");
+		// Only the remote method sends to the endpoint; a later method speculates through the model alone.
+		expect(wire.length).toBeGreaterThan(0);
+		for (const body of wire) expect(body).not.toContain("CLEARED-REMOTE-SPECULATION-MEMORY");
+	}, 30_000);
+
+	// Failure mode: memory cleared while a remote compaction builds its live context makes the build fail, and the
+	// compaction falls back to another protocol, asking for a repair again, instead of ending on the refusal its send
+	// would raise.
+	it("ends a remote compaction whose context build a clear made stale on the refusal, trying no other protocol", async () => {
+		tempDir = TempDir.createSync("pi-memory-compaction-build-");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const repair = failingRepair();
+		captureMemoryRequests();
+		const wire: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				wire.push(requestBodyText(init) ?? "");
+				return Response.json({ output: [{ type: "compaction", encrypted_content: "enc-memory-compaction" }] });
+			}),
+		);
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-BUILD-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.methodOrder": ["remote"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+			},
+		});
+		advised.setAdvisorEnabled(false);
+		const remoteModel = getBundledModel("openai", "gpt-5.5");
+		if (!remoteModel) throw new Error("Expected the OpenAI remote compaction model fixture");
+		await advised.setModel(remoteModel);
+		await advised.prompt("First turn to compact.");
+		await advised.prompt("A retained second turn.");
+		// The compaction's memory admission already passed; the clear lands while its live context is built.
+		const convert = advised.convertMessagesToLlm.bind(advised);
+		let clearOnBuild = true;
+		vi.spyOn(advised, "convertMessagesToLlm").mockImplementation(async (...args) => {
+			if (clearOnBuild) {
+				clearOnBuild = false;
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+			}
+			return convert(...args);
+		});
+		const outcome = await advised.compact().then(
+			() => undefined,
+			error => error,
+		);
+		expect(clearOnBuild).toBe(false);
+		expect(wire).toHaveLength(0);
+		expect(repair.refused).toBe(0);
+		expect(outcome).toMatchObject({ name: "MemoryPublicationError" });
+		repair.failing = false;
+		await advised.compact();
+		expect(wire).toHaveLength(1);
+		expect(wire[0]).not.toContain("CLEARED-BUILD-MEMORY");
+	}, 30_000);
 
 	it("refuses a repair render invalidated by another clear and recovers on the next send", async () => {
 		tempDir = TempDir.createSync("pi-memory-clear-during-repair-");
 		const requests = captureMemoryRequests();
 		vi.spyOn(localBackend, "start").mockImplementation(() => {});
 		await Bun.write(summaryFile(), "PRE-CLEAR-SNAPSHOT");
-		const { session: advised } = await startAdvised("local", true);
+		const { session: advised } = await startAdvised("local", { inMemory: true });
 		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
 		await Bun.write(summaryFile(), "RACING-REPAIR-SNAPSHOT");
 		const build = localBackend.buildDeveloperInstructions;
@@ -853,7 +1797,9 @@ describe("advisor memory context", () => {
 			}
 			return result;
 		});
-		const blocked = await advised.runEphemeralTurn({ promptText: "A racing repair.", tools: false }).catch(error => error);
+		const blocked = await advised
+			.runEphemeralTurn({ promptText: "A racing repair.", tools: false })
+			.catch(error => error);
 		expect(requests).toHaveLength(0);
 		expect(blocked).toMatchObject({ name: "MemoryPublicationError" });
 		expect(rendered).toContain("RACING-REPAIR-SNAPSHOT");
@@ -863,5 +1809,22 @@ describe("advisor memory context", () => {
 		expect(requests).toHaveLength(1);
 		expect(requests[0]).not.toContain("PRE-CLEAR-SNAPSHOT");
 		expect(requests[0]).not.toContain("RACING-REPAIR-SNAPSHOT");
+	});
+});
+
+describe("a host prompt builder that stamps no memory read", () => {
+	const harness = useSessionHarness();
+
+	// Failure mode: only a build carrying a stamp can make memory current, so after a clear every send of a session
+	// whose host builder returns none is refused for good.
+	it("republishes after a memory clear and sends the next request", async () => {
+		tempDir = TempDir.createSync("pi-memory-unstamped-builder-");
+		const { session: hosted, mock } = harness.create({
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["Host prompt without memory stamps."] }),
+		});
+		await localBackend.clear(tempDir.path(), tempDir.path(), hosted);
+		await hosted.prompt("After the clear.");
+		expect(mock.calls).toHaveLength(1);
+		expect(hosted.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 });

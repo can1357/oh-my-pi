@@ -10,10 +10,9 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import {
 	isPublishedMemoryCurrent,
-	memoryClearsStarted,
-	memoryReadGeneration,
 	MemoryPublicationError,
 	type MemoryPublicationStamp,
+	memoryPublicationStamp,
 	waitForMemoryClears,
 } from "../memory-backend/publication";
 import type { MnemopiConversationTracking, MnemopiSessionState } from "../mnemopi/state";
@@ -44,11 +43,15 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 
 /** The prompt's published memory state, never a candidate or a restorable generation history. */
 export interface ConversationTracking {
-	readonly clears: number | undefined;
+	/** The memory generation the tracked state was read under; a later clear makes it stale. */
+	readonly publication: MemoryPublicationStamp;
 	readonly promotionSnapshot: string[] | undefined;
 	readonly hindsight: HindsightConversationTracking | undefined;
 	readonly mnemopi: MnemopiConversationTracking | undefined;
 }
+
+/** The prompt a request sends: the installed one (a per-turn override when one is active) or only the base. */
+export type MemoryRequestPrompt = "installed" | "base";
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
@@ -69,7 +72,10 @@ export interface SessionMemoryHost {
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
 	refreshBaseSystemPrompt(): Promise<void>;
-	memoryPublication(): MemoryPublicationStamp | undefined;
+	/** The installed prompt's publication; none while an active per-turn override carries older memory. */
+	requestMemoryPublication(): MemoryPublicationStamp | undefined;
+	/** The base prompt's publication. */
+	baseMemoryPublication(): MemoryPublicationStamp;
 	repairMemoryPublication(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
@@ -189,39 +195,48 @@ export class SessionMemory {
 	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
 	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
 	 */
-	async ensurePublishedMemory(signal?: AbortSignal): Promise<void> {
+	async ensurePublishedMemory(signal?: AbortSignal, prompt: MemoryRequestPrompt = "installed"): Promise<void> {
 		await untilAborted(signal, this.transition);
 		const session = this.#host.memoryBackendSession();
-		if (isPublishedMemoryCurrent(session, this.#host.memoryPublication())) return;
+		if (isPublishedMemoryCurrent(session, this.#publication(prompt))) return;
 		await waitForMemoryClears(session, signal);
 		try {
 			await untilAborted(signal, () => this.#host.repairMemoryPublication());
-		} catch (cause) {
+		} catch (error) {
 			signal?.throwIfAborted();
-			throw new MemoryPublicationError(undefined, { cause });
+			// The refusal never carries the repair's failure as its cause: classifiers read causes, and a transient- or
+			// auth-looking one would make retry, fallback and credential handling act on a request that was never sent.
+			logger.warn("Memory repair failed; refusing the request until memory is republished", {
+				error: String(error),
+			});
+			throw new MemoryPublicationError();
 		}
-		if (!isPublishedMemoryCurrent(session, this.#host.memoryPublication())) throw new MemoryPublicationError();
+		if (!isPublishedMemoryCurrent(session, this.#publication(prompt))) throw new MemoryPublicationError();
 	}
 
 	/** Capture admission before reading an installed prompt, then reject clears during asynchronous request building. */
-	async prepareMemoryRequest(signal?: AbortSignal): Promise<() => void> {
-		await this.ensurePublishedMemory(signal);
-		return this.capturePublishedMemoryRequest(signal);
+	async prepareMemoryRequest(signal?: AbortSignal, prompt: MemoryRequestPrompt = "installed"): Promise<() => void> {
+		await this.ensurePublishedMemory(signal, prompt);
+		return this.#capturePublishedMemoryRequest(signal, prompt);
 	}
 
 	/** Synchronous final check for transports whose beforeDispatch callback cannot await a repair. */
-	capturePublishedMemoryRequest(signal?: AbortSignal): () => void {
+	#capturePublishedMemoryRequest(signal: AbortSignal | undefined, prompt: MemoryRequestPrompt): () => void {
 		const session = this.#host.memoryBackendSession();
-		const stamp = this.#host.memoryPublication();
+		const stamp = this.#publication(prompt);
 		const ready = () => {
 			signal?.throwIfAborted();
-			const current = this.#host.memoryPublication();
+			const current = this.#publication(prompt);
 			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
 				throw new MemoryPublicationError();
 			}
 		};
 		ready();
 		return ready;
+	}
+
+	#publication(prompt: MemoryRequestPrompt): MemoryPublicationStamp | undefined {
+		return prompt === "base" ? this.#host.baseMemoryPublication() : this.#host.requestMemoryPublication();
 	}
 
 	/** Clears the per-turn memory promotion after a canonical prompt rebuild. */
@@ -239,7 +254,7 @@ export class SessionMemory {
 		const hindsight = this.#host.getHindsightSessionState();
 		const mnemopi = this.#host.getMnemopiSessionState();
 		return {
-			clears: memoryReadGeneration(this.#host.memoryBackendSession()),
+			publication: memoryPublicationStamp(this.#host.memoryBackendSession()),
 			promotionSnapshot: this.#baseSystemPromptBeforeMemoryPromotion,
 			hindsight: hindsight && !hindsight.aliasOf ? hindsight.conversationTracking() : undefined,
 			mnemopi: mnemopi && !mnemopi.aliasOf ? mnemopi.conversationTracking() : undefined,
@@ -248,7 +263,7 @@ export class SessionMemory {
 
 	/** A concurrent clear wins without waiting for its deletion in the rollback catch. */
 	restoreConversationTracking(tracking: ConversationTracking): boolean {
-		const kept = tracking.clears !== undefined && memoryClearsStarted(this.#host.memoryBackendSession()) === tracking.clears;
+		const kept = isPublishedMemoryCurrent(this.#host.memoryBackendSession(), tracking.publication);
 		this.#baseSystemPromptBeforeMemoryPromotion = kept ? tracking.promotionSnapshot : undefined;
 		if (kept) {
 			if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);

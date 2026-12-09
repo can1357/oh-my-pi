@@ -8,8 +8,8 @@
 
 ### Fixed
 
-- Local memory startup keeps each session's learned lessons and adopted summary consistent with its captured prompt and session restarts. Advisors receive only adopted memory, and a failed session switch restores the source session's advisor memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-- `/memory clear` no longer allows an in-flight read to restore cleared memory in later prompt rebuilds or resumed sessions. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Memory startup keeps each session's learned lessons and adopted summary consistent with the prompt it sent, across restarts, and advisors receive only adopted memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- `/memory clear` now takes effect for every memory backend: a clear during a failed session switch is no longer undone, and requests wait for memory to be republished and are refused if that fails. A refused request is not retried or moved to a fallback model. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.9] - 2026-12-08
 

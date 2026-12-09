@@ -310,7 +310,6 @@ describe("per-call model advertisement", () => {
 			clearInheritedProviderPromptCacheKey: () => {},
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
-			setAdvisorMemoryPrompt: () => {},
 			emitNotice: () => {},
 			mcpStartupMount: () => false,
 			notifyCommandMetadataChanged: () => {},

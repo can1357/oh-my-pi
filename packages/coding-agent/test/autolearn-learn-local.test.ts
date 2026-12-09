@@ -16,6 +16,7 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { getManagedSkillsDir, readManagedSkillProvenance } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -59,13 +60,12 @@ function startupSession(sessionFile: string, capturedBeforeCommit = false) {
 	let captured = false;
 	return {
 		...sessionWithFile(sessionFile),
-		isStreaming: false,
-		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-		promptUnanswered: () => !captured,
-		refreshBaseSystemPrompt: async (commitIf?: () => boolean, options?: { onPublished?: () => void }) => {
-			if (capturedBeforeCommit) captured = true;
-			if (commitIf?.() !== false) options?.onPublished?.();
-		},
+		...memoryStartupSession({
+			unanswered: () => !captured,
+			onRebuild: () => {
+				if (capturedBeforeCommit) captured = true;
+			},
+		}),
 	};
 }
 

@@ -97,7 +97,7 @@ import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { createDispatchRefusalFence, transportFetch, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -247,12 +247,17 @@ export const __providerInFlightForTesting = {
 	},
 };
 
+/**
+ * `admission: "dispatch"` leaves `beforeDispatch` to `dispatch`, which admits the request at its actual send or at
+ * entry ({@link streamDispatch}); otherwise it runs here once the slot is acquired, before `dispatch`.
+ */
 function withProviderInFlightLimit<
 	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
 	dispatch: (limited: boolean) => AssistantMessageEventStream,
+	admission: "entry" | "dispatch" = "entry",
 ): AssistantMessageEventStream {
 	// Leaked-thinking healing folds in here — the one shared provider-dispatch
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
@@ -260,7 +265,7 @@ function withProviderInFlightLimit<
 	// exempt (see `healLeakedThinking`); healing is otherwise idempotent.
 	const limit = resolveProviderInFlightLimit(model.provider, options);
 	if (limit === undefined) {
-		options?.beforeDispatch?.();
+		if (admission === "entry") options?.beforeDispatch?.();
 		return healLeakedThinking(model, dispatch(false));
 	}
 
@@ -276,7 +281,7 @@ function withProviderInFlightLimit<
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			options?.beforeDispatch?.();
+			if (admission === "entry") options?.beforeDispatch?.();
 			const inner = healLeakedThinking(model, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -431,15 +436,23 @@ function streamUnguarded<TApi extends Api>(
 		);
 	}
 	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
+		return withProviderInFlightLimit(
+			model,
+			options,
+			limited => streamDispatch(model, context, options, limited),
+			"dispatch",
+		);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withProviderInFlightLimit(model, wireOptions, limited =>
-			streamDispatch(model, codec.context, wireOptions, limited),
+		withProviderInFlightLimit(
+			model,
+			wireOptions,
+			limited => streamDispatch(model, codec.context, wireOptions, limited),
+			"dispatch",
 		),
 	);
 }
@@ -449,6 +462,68 @@ function prepareProviderRequest(model: Model<Api>, options: StreamOptions): Prep
 	const definition = getProviderDefinition(model.provider);
 	const requestModel = definition?.prepareModel?.(model) ?? model;
 	return definition?.prepareRequest?.(requestModel, options) ?? { model: requestModel, options };
+}
+
+/**
+ * APIs whose every model payload leaves through the request's transport fetch (HTTP) or an instrumented WebSocket
+ * send; {@link withSendAdmission} admits those at the send itself.
+ */
+const SEND_ADMITTED_APIS: Partial<Record<Api, true>> = {
+	"anthropic-messages": true,
+	"openai-completions": true,
+	openrouter: true,
+	"openai-responses": true,
+	"azure-openai-responses": true,
+	"openai-codex-responses": true,
+	"google-generative-ai": true,
+	"google-interactions": true,
+	"ollama-chat": true,
+};
+
+export const __sendAdmissionForTesting = {
+	/** The APIs whose streams admit `beforeDispatch` at the send rather than at entry. */
+	apis(): Api[] {
+		return Object.keys(SEND_ADMITTED_APIS) as Api[];
+	},
+};
+
+/**
+ * Moves the caller's synchronous `beforeDispatch` from provider entry to the actual send: the transport fetch runs it
+ * for each model-payload POST after the request is built and recorded, and a WebSocket transport right before it
+ * sends; once per send attempt, retries and resends included. A refusal aborts the request, so no SDK or
+ * `fetchWithRetry` loop replays it, and the stream fails with the refusal itself, never a provider abort or
+ * connection error.
+ */
+function withSendAdmission<TOptions extends StreamOptions>(
+	model: Model<Api>,
+	options: TOptions,
+	dispatch: (options: TOptions) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const admit = options.beforeDispatch;
+	if (!admit) return dispatch(options);
+	const fence = createDispatchRefusalFence(admit, options.signal);
+	const inner = dispatch({
+		...options,
+		signal: fence.signal,
+		fetch: transportFetch(model, options.fetch, fence.beforeDispatch),
+		beforeDispatch: fence.beforeDispatch,
+	});
+	const outer = new AssistantMessageEventStream();
+	outer.forwardLocalWorkFrom(inner);
+	void (async () => {
+		try {
+			for await (const event of inner) {
+				if (fence.refusal && event.type === "error") break;
+				outer.push(event);
+				if (outer.done) return;
+			}
+			if (fence.refusal) outer.fail(fence.refusal.error);
+			else if (!outer.done) outer.end(await inner.result());
+		} catch (error) {
+			outer.fail(fence.outcome(error));
+		}
+	})();
+	return outer;
 }
 
 function streamDispatch<TApi extends Api>(
@@ -464,10 +539,13 @@ function streamDispatch<TApi extends Api>(
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
+	// A route without an instrumented send admits the request here, once, as it dispatches.
+	const admitAtEntry = (): void => (requestOptions as StreamOptions).beforeDispatch?.();
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
+		admitAtEntry();
 		const prepared = prepareProviderRequest(model, requestOptions as StreamOptions);
 		return hooks.stream(prepared.model, context, {
 			...prepared.options,
@@ -479,6 +557,7 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		admitAtEntry();
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -487,6 +566,7 @@ function streamDispatch<TApi extends Api>(
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
+		admitAtEntry();
 		return streamGitLabDuo(model, context, {
 			...(requestOptions as SimpleStreamOptions),
 			apiKey,
@@ -499,6 +579,7 @@ function streamDispatch<TApi extends Api>(
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
+		admitAtEntry();
 		return streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
 			...(requestOptions as StreamOptions | undefined),
 			apiKey,
@@ -507,12 +588,15 @@ function streamDispatch<TApi extends Api>(
 
 	// Vertex AI and Bedrock Converse authenticate outside the generic API-key path.
 	if (model.api === "google-vertex") {
+		admitAtEntry();
 		return streamGoogleVertex(model as Model<"google-vertex">, context, requestOptions as GoogleVertexOptions);
 	}
 	if (model.api === "bedrock-converse-stream") {
+		admitAtEntry();
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
 	}
 	if (model.api === "factory-droid-agent") {
+		admitAtEntry();
 		return streamFactoryDroid(model as Model<"factory-droid-agent">, context, {
 			...(requestOptions as FactoryDroidOptions),
 			waitForTerminalDrain: limited,
@@ -535,6 +619,27 @@ function streamDispatch<TApi extends Api>(
 			}
 		: { ...preparedOptions, apiKey };
 
+	// A fetch the provider preparation replaced (Vertex ADC, signed Bedrock Mantle) also carries auth requests, and an
+	// injected Anthropic client sends through its own fetch: those keep the entry admission.
+	if (
+		SEND_ADMITTED_APIS[providerModel.api] !== true ||
+		providerOptions.fetch !== (requestOptions as StreamOptions).fetch ||
+		(providerOptions as AnthropicOptions).client !== undefined
+	) {
+		admitAtEntry();
+		return streamProviderApi(providerModel, context, providerOptions, limited);
+	}
+	return withSendAdmission(providerModel, providerOptions, admitted =>
+		streamProviderApi(providerModel, context, admitted, limited),
+	);
+}
+
+function streamProviderApi(
+	providerModel: Model<Api>,
+	context: Context,
+	providerOptions: StreamOptions,
+	limited: boolean,
+): AssistantMessageEventStream {
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
 		return streamOpenAIResponses(

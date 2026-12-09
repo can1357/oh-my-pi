@@ -39,9 +39,8 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import {
 	type AdvisorMemoryBuild,
 	isPublishedMemoryCurrent,
-	MemoryPublicationError,
 	type MemoryPublicationStamp,
-	memoryReadGeneration,
+	memoryPublicationStamp,
 } from "../memory-backend/publication";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
@@ -558,8 +557,7 @@ export class SessionTools {
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
-	#memoryPublication: MemoryPublicationStamp | undefined;
-	#turnMemoryPublication: MemoryPublicationStamp | undefined;
+	#memoryPublication: MemoryPublicationStamp;
 	#systemPromptSources: SystemPromptSources | undefined;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
@@ -570,8 +568,11 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * The latest per-turn override, the base its hook was given and the memory publication it carries; kept after
+	 * the turn ends.
+	 */
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; publication: MemoryPublicationStamp } | undefined;
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
@@ -760,13 +761,17 @@ export class SessionTools {
 		return this.#baseSystemPrompt;
 	}
 
-	get memoryPublication(): MemoryPublicationStamp | undefined {
+	get memoryPublication(): MemoryPublicationStamp {
 		return this.#memoryPublication;
 	}
 
 	/** An installed override must belong to the same live memory generation as the canonical base. */
 	get requestMemoryPublication(): MemoryPublicationStamp | undefined {
-		if (this.#turnSystemPromptOverride && !isPublishedMemoryCurrent(this.#host, this.#turnMemoryPublication)) return;
+		if (
+			this.#turnSystemPromptOverride &&
+			!isPublishedMemoryCurrent(this.#host, this.#lastTurnSystemPromptOverride?.publication)
+		)
+			return;
 		return this.#memoryPublication;
 	}
 
@@ -807,8 +812,7 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#turnMemoryPublication = this.#memoryPublication;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#lastTurnSystemPromptOverride = { prompt, base, publication: this.#memoryPublication };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
@@ -825,26 +829,38 @@ export class SessionTools {
 		this.#turnSystemPromptOverride = undefined;
 	}
 
-	/** A dirty-memory repair cannot leave an opaque override sending the old memory. */
-	#rebaseMemoryOverride(base: string[]): void {
-		const override = this.#turnSystemPromptOverride;
+	/**
+	 * After a dirty-memory repair publishes `base`, an active override built from the same base bytes carries no
+	 * cleared memory and becomes current with it. An override built from other bytes is left untouched, never spliced
+	 * or dropped, so {@link requestMemoryPublication} keeps refusing its turn.
+	 */
+	#adoptRepairedOverride(base: string[], stamp: MemoryPublicationStamp): void {
 		const last = this.#lastTurnSystemPromptOverride;
-		if (!override) return;
-		if (!last || last.prompt !== override) throw new MemoryPublicationError();
-		if (samePromptBlocks(last.base, base)) return;
-		const replaced = last.base;
-		let found = -1;
-		if (replaced.length > 0) {
-			for (let start = 0; start + replaced.length <= override.length; start++) {
-				if (!replaced.every((block, index) => override[start + index] === block)) continue;
-				if (found >= 0) throw new MemoryPublicationError();
-				found = start;
-			}
+		if (this.#turnSystemPromptOverride && last && samePromptBlocks(last.base, base)) {
+			this.#lastTurnSystemPromptOverride = { ...last, publication: stamp };
 		}
-		if (found < 0) throw new MemoryPublicationError();
-		const prompt = [...override.slice(0, found), ...base, ...override.slice(found + replaced.length)];
-		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+	}
+
+	/** Renders through `render`; a builder that stamps no memory read renders under the generation read before it. */
+	async #renderWithMemoryStamp<T extends { advisorMemory?: AdvisorMemoryBuild }>(
+		render: () => Promise<T>,
+	): Promise<{ built: T; memoryStamp: MemoryPublicationStamp }> {
+		const renderStamp = memoryPublicationStamp(this.#host);
+		const built = await render();
+		return { built, memoryStamp: built.advisorMemory?.stamp ?? renderStamp };
+	}
+
+	/** Whether a render's memory went stale; a stale render withdraws the advisor memory it would have published. */
+	#memoryWentStale(stamp: MemoryPublicationStamp): boolean {
+		if (isPublishedMemoryCurrent(this.#host, stamp)) return false;
+		this.#host.setAdvisorMemoryPrompt?.(undefined);
+		return true;
+	}
+
+	/** Publishes a committed render's memory: its stamp, and the advisor memory it carried. */
+	#publishMemory(stamp: MemoryPublicationStamp, advisorMemory: AdvisorMemoryBuild | undefined): void {
+		this.#memoryPublication = stamp;
+		if (advisorMemory) this.#host.setAdvisorMemoryPrompt?.(advisorMemory.prompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1908,6 +1924,7 @@ export class SessionTools {
 		let rebuiltSystemPrompt: string[] | undefined;
 		let rebuiltSources: SystemPromptSources | undefined;
 		let rebuiltAdvisorMemory: AdvisorMemoryBuild | undefined;
+		let rebuiltMemoryStamp: MemoryPublicationStamp | undefined;
 		let rebuiltSignature: string | undefined;
 		let frozenSignature: string | undefined;
 		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
@@ -1967,15 +1984,18 @@ export class SessionTools {
 					frozenSignature = triggerSignature;
 				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
-					const built = await untilAborted(
-						signal,
-						this.#promptSurfaceScope.run(candidate, () =>
-							rebuildSystemPrompt(validToolNames, this.#toolRegistry, this.#toolCommands),
+					const { built, memoryStamp } = await this.#renderWithMemoryStamp(() =>
+						untilAborted(
+							signal,
+							this.#promptSurfaceScope.run(candidate, () =>
+								rebuildSystemPrompt(validToolNames, this.#toolRegistry, this.#toolCommands),
+							),
 						),
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
 					rebuiltSources = built.sources;
 					rebuiltAdvisorMemory = built.advisorMemory;
+					rebuiltMemoryStamp = memoryStamp;
 					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
@@ -2022,13 +2042,7 @@ export class SessionTools {
 				frozenSignature = implicitRebuildSignature;
 			}
 		}
-		if (
-			rebuiltAdvisorMemory?.stamp &&
-			!isPublishedMemoryCurrent(this.#host, rebuiltAdvisorMemory.stamp)
-		) {
-			rebuiltSystemPrompt = undefined;
-			this.#host.setAdvisorMemoryPrompt?.(undefined);
-		}
+		if (rebuiltMemoryStamp && this.#memoryWentStale(rebuiltMemoryStamp)) rebuiltSystemPrompt = undefined;
 		if (rebuiltSystemPrompt && rebuiltSignature) {
 			// The restored transcript was sent with this prompt under the inherited cache key.
 			if (this.#lastAppliedToolSignature !== undefined && !restoresTranscriptPrompt) {
@@ -2036,10 +2050,8 @@ export class SessionTools {
 			}
 			this.#baseSystemPrompt = rebuiltSystemPrompt;
 			this.#systemPromptSources = rebuiltSources;
-			if (rebuiltAdvisorMemory) {
-				if (rebuiltAdvisorMemory.stamp) this.#memoryPublication = rebuiltAdvisorMemory.stamp;
-				this.#host.setAdvisorMemoryPrompt?.(rebuiltAdvisorMemory.prompt);
-			}
+			// Every rebuild that sets the prompt also stamps its memory.
+			this.#publishMemory(rebuiltMemoryStamp!, rebuiltAdvisorMemory);
 			this.#host.clearMemoryPromotionSnapshot();
 			this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 			invalidateToolSchemaMetadata(this.#host.agent.state.tools);
@@ -3099,7 +3111,11 @@ export class SessionTools {
 	 * commit that also publishes the advisor memory the render carried, including
 	 * when the render gives the base's own array again (a caller's fixed prompt);
 	 * never for a rebuild that commits nothing, keeps the base in place of its
-	 * render, or carries forward a base another rebuild published.
+	 * render, or carries forward a base another rebuild published. `memoryRepair`
+	 * forces an actual publication after a memory clear (no held-roster keep);
+	 * without a rebuilder it publishes the live clear generation, since nothing
+	 * renders memory into a fixed prompt. An active per-turn override the repair
+	 * cannot vouch for stays as it is, and its turn stays refused.
 	 */
 	refreshBaseSystemPrompt(
 		commitIf?: () => boolean,
@@ -3122,7 +3138,20 @@ export class SessionTools {
 		onPublished?: () => void,
 		memoryRepair = false,
 	): Promise<SystemPromptPreparation | undefined> {
-		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
+		if (this.#host.isDisposed() || isCurrent?.() === false) return;
+		if (!this.#rebuildSystemPrompt) {
+			if (!memoryRepair) return;
+			const liveStamp = memoryPublicationStamp(this.#host);
+			return {
+				systemPrompt: this.#baseSystemPrompt,
+				commit: () => {
+					if (this.#host.isDisposed() || !isPublishedMemoryCurrent(this.#host, liveStamp)) return false;
+					this.#memoryPublication = liveStamp;
+					this.#adoptRepairedOverride(this.#baseSystemPrompt, liveStamp);
+					return true;
+				},
+			};
+		}
 		// Local alias: closures below cannot observe the field narrowing.
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		const activeToolNames = this.getActiveToolNames();
@@ -3142,8 +3171,10 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner.
 		const candidate = this.#derivePromptSurface();
-		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands),
+		const { built, memoryStamp } = await this.#renderWithMemoryStamp(() =>
+			this.#promptSurfaceScope.run(candidate, () =>
+				rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands),
+			),
 		);
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -3165,18 +3196,11 @@ export class SessionTools {
 				// awaiting its final commit: its own lifecycle published its own
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				if (built.advisorMemory?.stamp && !isPublishedMemoryCurrent(this.#host, built.advisorMemory.stamp)) {
-					this.#host.setAdvisorMemoryPrompt?.(undefined);
-					return false;
-				}
-				if (memoryRepair) this.#rebaseMemoryOverride(built.systemPrompt);
+				if (this.#memoryWentStale(memoryStamp)) return false;
 				this.#baseSystemPrompt = built.systemPrompt;
 				this.#systemPromptSources = built.sources;
-				if (built.advisorMemory) {
-					if (built.advisorMemory.stamp) this.#memoryPublication = built.advisorMemory.stamp;
-					this.#host.setAdvisorMemoryPrompt?.(built.advisorMemory.prompt);
-				}
-				if (memoryRepair) this.#turnMemoryPublication = this.#memoryPublication;
+				this.#publishMemory(memoryStamp, built.advisorMemory);
+				if (memoryRepair) this.#adoptRepairedOverride(built.systemPrompt, memoryStamp);
 				this.#promptSurface = candidate;
 				this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
 				this.#host.clearMemoryPromotionSnapshot();
@@ -3252,7 +3276,7 @@ export class SessionTools {
 		signal?: AbortSignal,
 	): Promise<SystemPromptPreparation> {
 		const turnIsCurrent = isCurrent;
-		const memoryStamp = { generation: memoryReadGeneration(this.#host) };
+		const memoryStamp = memoryPublicationStamp(this.#host);
 		isCurrent = () => turnIsCurrent() && isPublishedMemoryCurrent(this.#host, memoryStamp);
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };

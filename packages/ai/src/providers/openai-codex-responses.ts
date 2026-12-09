@@ -77,7 +77,7 @@ import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
-import { transportFetch } from "../utils/transport-fetch";
+import { admitDispatch, admittedFetch, createDispatchRefusalFence } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { compactGrammarDefinition } from "./grammar";
@@ -754,8 +754,8 @@ interface CodexRequestSetup {
 	websocketIdleTimeoutMs: number | undefined;
 	websocketFirstEventTimeoutMs: number | undefined;
 	/**
-	 * Admission of a request that enters below `stream` (native compaction), checked once at each actual
-	 * WebSocket send or attachment and each HTTP attempt; a thrown refusal ends the request unsent.
+	 * The caller's `beforeDispatch`, checked once at each actual WebSocket send or attachment and each HTTP attempt,
+	 * for normal turns and native compaction alike; a thrown refusal ends the request unsent.
 	 */
 	admitDispatch?: () => void;
 	onDispatchRefusal?: (error: unknown) => void;
@@ -1274,6 +1274,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		firstEventTimeoutMs,
 		websocketIdleTimeoutMs,
 		websocketFirstEventTimeoutMs,
+		admitDispatch: options?.beforeDispatch,
 	};
 }
 
@@ -1584,8 +1585,6 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
-	// This entry bypasses `stream`, so the caller's synchronous admission guards every actual send instead.
-	requestSetup.admitDispatch = options.beforeDispatch;
 	requestSetup.onDispatchRefusal = options.onDispatchRefusal;
 	let requestContext: CodexRequestContext;
 	let initial: {
@@ -1945,16 +1944,15 @@ async function openCodexSseTransport(
 	transport: CodexTransport;
 }> {
 	const admit = requestSetup.admitDispatch;
-	let refusal: { error: unknown } | undefined;
 	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal
 	// aborts the request, so the retry loop stops instead of retrying it as a network failure.
-	const transport = admit || requestSetup.onDispatchRefusal
-		? transportFetch(model, options?.fetch, admit, error => {
-				refusal = { error };
-				requestSetup.requestAbortController.abort(error);
-				requestSetup.onDispatchRefusal?.(error);
-			})
-		: (options?.fetch ?? fetch);
+	const fence =
+		admit &&
+		createDispatchRefusalFence(admit, requestSetup.requestSignal, error => {
+			requestSetup.requestAbortController.abort(error);
+			requestSetup.onDispatchRefusal?.(error);
+		});
+	const transport = admittedFetch(model, options?.fetch ?? fetch, fence?.beforeDispatch);
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
@@ -1984,7 +1982,7 @@ async function openCodexSseTransport(
 			);
 		} catch (error) {
 			// The retry loop reports the abort as a network failure; the caller's refusal is the outcome.
-			throw refusal ? refusal.error : error;
+			throw fence ? fence.outcome(error) : error;
 		}
 		return requestSetup.wrapCodexSseStream(source);
 	};
@@ -3976,19 +3974,7 @@ class CodexWebSocketConnection {
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
-		const admit = beforeDispatch
-			? () => {
-					try {
-						beforeDispatch();
-					} catch (error) {
-						try {
-							onDispatchRefusal?.(error);
-						} finally {
-							throw error;
-						}
-					}
-				}
-			: undefined;
+		const admit = beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined;
 		try {
 			yield* this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },

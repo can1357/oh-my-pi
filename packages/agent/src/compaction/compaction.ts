@@ -31,6 +31,7 @@ import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { createDispatchRefusalFence } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
@@ -67,6 +68,7 @@ import {
 	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 } from "./compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./entries";
+import { recordDispatchRefusals } from "./dispatch-refusal";
 import { NativeCompactionError } from "./errors";
 import {
 	type ConvertToLlm,
@@ -1090,8 +1092,18 @@ async function requestRemoteSummary(
 	return remote.summary;
 }
 
+/**
+ * A refusal by the caller's admission aborts the summary request, so the oneshot retry never replays it, and the
+ * request fails with that refusal.
+ */
+function summaryRefusalFence(signal: AbortSignal | undefined, options: SummaryOptions | undefined) {
+	return options?.beforeDispatch
+		? createDispatchRefusalFence(options.beforeDispatch, signal, options.onDispatchRefusal)
+		: undefined;
+}
+
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
-function completeSummaryPrompt(
+async function completeSummaryPrompt(
 	promptText: string,
 	model: Model,
 	maxTokens: number,
@@ -1100,7 +1112,8 @@ function completeSummaryPrompt(
 	options: SummaryOptions | undefined,
 	oneshotKind: string,
 ): Promise<AssistantMessage> {
-	return instrumentedCompleteSimple(
+	const fence = summaryRefusalFence(signal, options);
+	const response = await instrumentedCompleteSimple(
 		model,
 		{
 			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
@@ -1108,13 +1121,13 @@ function completeSummaryPrompt(
 		},
 		{
 			maxTokens,
-			signal,
+			signal: fence?.signal ?? signal,
 			apiKey,
 			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
-			beforeDispatch: options?.beforeDispatch,
+			beforeDispatch: fence?.beforeDispatch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
@@ -1126,7 +1139,11 @@ function completeSummaryPrompt(
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
 		},
-	);
+	).catch(error => {
+		throw fence ? fence.outcome(error) : error;
+	});
+	if (fence?.refusal) throw fence.refusal.error;
+	return response;
 }
 
 /** One summarization call over a single conversation window. */
@@ -1370,6 +1387,7 @@ async function generateShortSummary(
 	promptText += SHORT_SUMMARY_PROMPT;
 
 	let outcome: ShortSummaryOutcome;
+	const fence = summaryRefusalFence(signal, options);
 	try {
 		if (options?.remoteEndpoint) {
 			const text = await requestRemoteSummary(
@@ -1391,7 +1409,7 @@ async function generateShortSummary(
 				},
 				{
 					maxTokens,
-					signal,
+					signal: fence?.signal ?? signal,
 					apiKey,
 					// Display-only summary under a 512-token cap: reasoning would consume the
 					// whole budget. The full summary keeps the session's effort.
@@ -1399,7 +1417,7 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
-					beforeDispatch: options?.beforeDispatch,
+					beforeDispatch: fence?.beforeDispatch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
@@ -1412,6 +1430,8 @@ async function generateShortSummary(
 					retry: summaryOneshotRetry(options),
 				},
 			);
+			// A refused request ends here, never read as an abort: the short summary is skipped like any failure.
+			if (fence?.refusal) throw fence.refusal.error;
 			switch (response.stopReason) {
 				case "aborted":
 					outcome = { kind: "aborted" };
@@ -1914,13 +1934,8 @@ export async function compact(
 	// A dispatch refusal belongs to the caller, not a provider protocol. Keep it terminal through native
 	// retries, prefix retries and protocol fallback, even if its text resembles a retryable provider error.
 	const beforeDispatch = options?.beforeDispatch;
-	let refusal: { error: unknown } | undefined;
-	const onDispatchRefusal = beforeDispatch || options?.onDispatchRefusal
-		? (error: unknown) => {
-				refusal ??= { error };
-				options?.onDispatchRefusal?.(error);
-			}
-		: undefined;
+	const refusals = recordDispatchRefusals(beforeDispatch, options?.onDispatchRefusal);
+	const onDispatchRefusal = refusals.onDispatchRefusal;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -2091,7 +2106,7 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
-			if (refusal) throw refusal.error;
+			if (refusals.refusal) throw refusals.refusal.error;
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
@@ -2300,7 +2315,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
-			if (refusal) throw refusal.error;
+			if (refusals.refusal) throw refusals.refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2391,7 +2406,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
-			if (refusal) throw refusal.error;
+			if (refusals.refusal) throw refusals.refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2532,7 +2547,7 @@ export async function compact(
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
 		} catch (err) {
-			if (refusal) throw refusal.error;
+			if (refusals.refusal) throw refusals.refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.

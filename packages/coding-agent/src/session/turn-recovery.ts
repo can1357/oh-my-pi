@@ -35,6 +35,7 @@ import { formatModelStringWithRouting, resolveModelOverride } from "../config/mo
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
+import { isMemoryPublicationRefusal } from "../memory-backend/publication";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
@@ -1677,8 +1678,15 @@ export class TurnRecovery {
 		return id;
 	}
 
-	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
-		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
+	/**
+	 * A turn the session itself refused before sending, by the usage preflight or the memory barrier: it sent nothing,
+	 * so no retry, credential rotation or model fallback may replay it.
+	 */
+	#refusedBeforeSend(message: AssistantMessage): boolean {
+		return (
+			message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true ||
+			isMemoryPublicationRefusal(message)
+		);
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -1768,7 +1776,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#refusedBeforeSend(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
@@ -2691,7 +2699,7 @@ export class TurnRecovery {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#refusedBeforeSend(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -2720,7 +2728,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#refusedBeforeSend(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		if (AIError.isSignedContentRejection(model.api, message)) return false;

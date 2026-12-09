@@ -1,6 +1,12 @@
 import { expect, it, mock } from "bun:test";
+import { type Api, type Model, stream, streamSimple } from "@oh-my-pi/pi-ai";
+// A namespace import: a head without the test hook still loads this file, and only the drift check fails.
+import * as streamModule from "@oh-my-pi/pi-ai/stream";
 import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { createCodexTestToken, createSseTestModel } from "./helpers/tai5";
+import { chatSse } from "./helpers/tai12";
 import { modelFixture } from "./helpers/uai9";
+const TEST_KEY = "test-key";
 
 function transportFixture(id: string, onAdmit: () => void) {
 	const model = modelFixture({
@@ -114,4 +120,138 @@ it("preserves the caller refusal when a refusal observer throws, without sending
 	await fetch(url, { method: "POST", body: "RECOVERED MEMORY" });
 	expect(send).toHaveBeenCalledTimes(1);
 	expect(send).toHaveBeenCalledWith(url, expect.objectContaining({ body: "RECOVERED MEMORY" }));
+});
+
+// Failure mode: a stream admitted only at provider entry sends a payload whose admission was withdrawn while the
+// provider built or retried it, and a refusal raised inside the retry loop is retried as a network error.
+it("admits each HTTP send attempt of a stream once, at the send, and never retries a refusal", async () => {
+	const model = modelFixture({
+		id: "stream-send-admission",
+		api: "openai-completions",
+		provider: "test-stream-send-admission",
+		baseUrl: "https://stream-send-admission.invalid/v1",
+	});
+	let withdrawn = false;
+	const send = mock(async () => {
+		if (send.mock.calls.length > 1) return chatSse();
+		// The admission is withdrawn while the throttled first attempt waits for its retry.
+		withdrawn = true;
+		return new Response("throttled", { status: 429, headers: { "retry-after": "0" } });
+	});
+	const refusal = new RangeError("publication withdrawn");
+	const beforeDispatch = mock(() => {
+		if (withdrawn) throw refusal;
+	});
+	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+	const options = { apiKey: TEST_KEY, fetch: send, beforeDispatch };
+	const outcome = await streamSimple(model, context, options)
+		.result()
+		.catch(error => error);
+	expect(send).toHaveBeenCalledTimes(1);
+	expect(outcome).toBe(refusal);
+	// The sent attempt and its refused retry, each admitted once; no entry admission and no retry of the refusal.
+	expect(beforeDispatch).toHaveBeenCalledTimes(2);
+	withdrawn = false;
+	const recovered = await streamSimple(model, context, options).result();
+	expect(recovered.stopReason).toBe("stop");
+	expect(send).toHaveBeenCalledTimes(2);
+	expect(beforeDispatch).toHaveBeenCalledTimes(3);
+});
+
+// Failure mode: a caller whose fetch already carries its admission has it run twice per POST, so a one-permit
+// admission refuses its own single payload.
+it("admits a stream whose fetch already carries the same admission once per POST", async () => {
+	const model = modelFixture({
+		id: "prebuilt-admission",
+		api: "openai-completions",
+		provider: "test-prebuilt-admission",
+		baseUrl: "https://prebuilt-admission.invalid/v1",
+	});
+	let permits = 1;
+	const admit = mock(() => {
+		if (permits-- <= 0) throw new RangeError("one payload spent its admission twice");
+	});
+	const send = mock(async () => chatSse());
+	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+	const result = await stream(model, context, {
+		apiKey: TEST_KEY,
+		fetch: transportFetch(model, send, admit),
+		beforeDispatch: admit,
+		// Bounds a transport that admits twice and retries its own refusal, so the assertions below report it.
+		signal: AbortSignal.timeout(2_000),
+	})
+		.result()
+		.catch(error => error);
+	expect(admit).toHaveBeenCalledTimes(1);
+	expect(send).toHaveBeenCalledTimes(1);
+	expect(result.stopReason).toBe("stop");
+});
+
+/** The APIs whose streams admit at the send, as `stream.ts` routes them (checked below). */
+const SEND_ADMITTED_APIS = [
+	"anthropic-messages",
+	"openai-completions",
+	"openrouter",
+	"openai-responses",
+	"azure-openai-responses",
+	"openai-codex-responses",
+	"google-generative-ai",
+	"google-interactions",
+	"ollama-chat",
+] as const satisfies readonly Api[];
+
+// Failure mode: an API admitted only at provider entry, or one that sends through its own client instead of the
+// request's transport fetch, sends a payload whose admission was withdrawn while the provider built it.
+it.each(SEND_ADMITTED_APIS)(
+	"admits a %s stream once before its POST and fails one withdrawn during the build unsent",
+	async api => {
+		const model: Model<Api> =
+			api === "openai-codex-responses"
+				? createSseTestModel()
+				: modelFixture({
+						id: `send-${api}`,
+						api,
+						provider: `test-send-${api}`,
+						baseUrl: `https://send-${api}.invalid/v1`,
+					});
+		const events: string[] = [];
+		const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			events.push(init?.method ?? (input instanceof Request ? input.method : "GET"));
+			return Response.json({ error: { message: "rejected by test" } }, { status: 400 });
+		};
+		let withdrawn = false;
+		const refusal = new RangeError("publication withdrawn");
+		const beforeDispatch = () => {
+			events.push("admit");
+			if (withdrawn) throw refusal;
+		};
+		const apiKey = api === "openai-codex-responses" ? createCodexTestToken() : "test-key";
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const options = { apiKey, fetch, beforeDispatch };
+		// The admission is withdrawn after the provider entered, while it builds the payload.
+		const withdrawing = {
+			...options,
+			onPayload: () => {
+				withdrawn = true;
+				return undefined;
+			},
+		};
+		const outcome = await stream(model, context, withdrawing)
+			.result()
+			.catch(error => error);
+		expect(events.filter(event => event === "POST")).toEqual([]);
+		expect(outcome).toBe(refusal);
+		events.length = 0;
+		withdrawn = false;
+		await stream(model, context, options)
+			.result()
+			.catch(() => undefined);
+		expect(events.filter(event => event === "admit" || event === "POST")).toEqual(["admit", "POST"]);
+	},
+);
+
+// Failure mode: an API added to (or dropped from) the send-admitted set in `stream.ts` goes untested by the
+// per-API test above, whose list no longer matches the routing.
+it("lists exactly the APIs whose streams admit at the send", () => {
+	expect(streamModule.__sendAdmissionForTesting?.apis().toSorted()).toEqual([...SEND_ADMITTED_APIS].sort());
 });

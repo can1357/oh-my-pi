@@ -1,6 +1,5 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 
-export const MEMORY_CLEAR_ENTRY_TYPE = "memory-clear";
 export const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
 
 /** The canonical manager owns clear admission, including reads made before AgentSession exists. */
@@ -39,10 +38,6 @@ function clearState(session: MemoryPublicationOwner): MemoryClearState {
 	return state;
 }
 
-export function memoryClearsStarted(session: MemoryPublicationOwner): number {
-	return clearsByManager.get(session.sessionManager)?.started ?? 0;
-}
-
 /** Undefined excludes reads made while deletion can expose a partially cleared bank. */
 export function memoryReadGeneration(session: MemoryPublicationOwner): number | undefined {
 	const state = clearsByManager.get(session.sessionManager);
@@ -60,16 +55,21 @@ export function isPublishedMemoryCurrent(
 	return stamp?.generation !== undefined && stamp.generation === memoryReadGeneration(session);
 }
 
-/** A standalone invalidation fences in-flight reads without claiming deletion is running. */
-export function invalidateMemoryPublication(session: MemoryPublicationOwner): void {
+/**
+ * Withdraws what the session published from its memory: bumps the memory generation, so reads in flight and stamps
+ * already taken are stale, withdraws the session's published memory, and appends an empty snapshot that ends the
+ * recorded one on the selected branch, so a reopen rereads the files.
+ */
+export function withdrawPublishedMemory(session: MemoryClearSession): void {
 	clearState(session).started++;
+	session.invalidatePublishedMemory?.();
+	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
 }
 
-/** Called synchronously at the backend's entry, never behind a session or registry queue. */
-export function beginMemoryClear(session: MemoryClearSession | undefined): () => void {
+/** Opens the clear fence: memory reads stay stale, and repairs wait, until the returned finish runs. */
+function beginMemoryClear(session: MemoryClearSession | undefined): () => void {
 	if (!session) return () => {};
 	const state = clearState(session);
-	state.started++;
 	if (state.running++ === 0) state.settled = Promise.withResolvers<void>();
 	const finishClear = () => {
 		if (--state.running === 0) {
@@ -78,15 +78,25 @@ export function beginMemoryClear(session: MemoryClearSession | undefined): () =>
 		}
 	};
 	try {
-		session.invalidatePublishedMemory?.();
-		// A clear on the selected branch must survive reopen, even before a prompt can be rebuilt.
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
-		session.sessionManager.appendCustomEntry(MEMORY_CLEAR_ENTRY_TYPE);
+		withdrawPublishedMemory(session);
 	} catch (error) {
 		finishClear();
 		throw error;
 	}
 	return finishClear;
+}
+
+/**
+ * Runs a backend's clear `work` inside the clear fence. The fence opens synchronously at the call, never behind a
+ * session or registry queue, and closes when `work` settles.
+ */
+export async function runMemoryClear<T>(session: MemoryClearSession | undefined, work: () => Promise<T>): Promise<T> {
+	const finishClear = beginMemoryClear(session);
+	try {
+		return await work();
+	} finally {
+		finishClear();
+	}
 }
 
 /** Wait outside mutation/transition scopes. A subsequent clear invalidates the one repair attempt. */
@@ -96,12 +106,36 @@ export async function waitForMemoryClears(session: MemoryPublicationOwner, signa
 	else signal?.throwIfAborted();
 }
 
+/** What every memory refusal says; an agent run records a thrown refusal as its turn's `errorMessage`. */
+export const MEMORY_PUBLICATION_REFUSAL =
+	"Memory changed before this request could be sent. Retry after memory refresh succeeds.";
+
 export class MemoryPublicationError extends Error {
-	constructor(
-		message = "Memory changed before this request could be sent. Retry after memory refresh succeeds.",
-		options?: ErrorOptions,
-	) {
+	constructor(message = MEMORY_PUBLICATION_REFUSAL, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "MemoryPublicationError";
 	}
+}
+
+/**
+ * Whether `failure` is a memory refusal: a {@link MemoryPublicationError}, itself or as a wrapper's cause, or a turn
+ * error message recording one. The refused request sent nothing, and no other attempt, model or compaction method can
+ * send it while memory is stale, so no retry or fallback acts on it.
+ */
+export function isMemoryPublicationRefusal(failure: unknown): boolean {
+	if (failure instanceof MemoryPublicationError) return true;
+	if (failure instanceof Error) {
+		const seen = new Set<Error>();
+		for (let link = failure.cause; link instanceof Error && !seen.has(link); link = link.cause) {
+			if (link instanceof MemoryPublicationError) return true;
+			seen.add(link);
+		}
+		return false;
+	}
+	return (
+		typeof failure === "object" &&
+		failure !== null &&
+		"errorMessage" in failure &&
+		failure.errorMessage === MEMORY_PUBLICATION_REFUSAL
+	);
 }

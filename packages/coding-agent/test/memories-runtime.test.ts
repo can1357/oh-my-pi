@@ -17,6 +17,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 let sharedRoot: TempDir | undefined;
@@ -71,11 +72,9 @@ async function createFixture(overrides?: Record<string, unknown>) {
 		settings,
 		model,
 		modelRegistry,
-		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
 		// The startup adopts its summary in the session's registry mutation queue while no request bound the prompt.
-		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-		promptUnanswered: () => true,
-		isStreaming: false,
+		...memoryStartupSession(),
+		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
 	};
 	const start = (taskDepth = 0) =>
 		startMemoryStartupTask({

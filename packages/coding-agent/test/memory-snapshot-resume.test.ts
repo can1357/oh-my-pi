@@ -11,18 +11,11 @@ import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-bac
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 /** A session over `sessionManager` whose startup adoption publishes its prompt rebuild when `publishes`. */
 function startupSession(sessionManager: SessionManager, publishes = true) {
-	return {
-		sessionManager,
-		isStreaming: false,
-		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-		promptUnanswered: () => true,
-		refreshBaseSystemPrompt: async (commitIf?: () => boolean, options?: { onPublished?: () => void }) => {
-			if (publishes && commitIf?.() !== false) options?.onPublished?.();
-		},
-	};
+	return { sessionManager, ...memoryStartupSession({ publishes }) };
 }
 
 /** A persisted session with one answered prompt, as a process leaves it. */

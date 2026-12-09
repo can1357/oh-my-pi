@@ -24,6 +24,7 @@ import {
 	supportsAnthropicCompaction,
 	supportsBedrockConverseCompaction,
 } from "@oh-my-pi/pi-ai/providers/anthropic-compaction";
+import { createDispatchRefusalFence } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type InstrumentedChatSpanOptions, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
@@ -269,25 +270,11 @@ export async function requestAnthropicNativeCompaction(
 	signal: AbortSignal | undefined,
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
-	const admit = options.beforeDispatch;
-	const refused = admit ? new AbortController() : undefined;
-	if (refused) signal = signal ? AbortSignal.any([signal, refused.signal]) : refused.signal;
-	let refusal: { error: unknown } | undefined;
-	const beforeDispatch = admit
-		? () => {
-				try {
-					admit();
-				} catch (error) {
-					refusal ??= { error };
-					refused?.abort(error);
-					try {
-						options.onDispatchRefusal?.(error);
-					} finally {
-						throw error;
-					}
-				}
-			}
+	// A refusal aborts the request, so no retry layer replays it, and surfaces as itself.
+	const fence = options.beforeDispatch
+		? createDispatchRefusalFence(options.beforeDispatch, signal, options.onDispatchRefusal)
 		: undefined;
+	if (fence) signal = fence.signal;
 	// Pure compaction policy checks must not load the provider; only an actual request needs it.
 	const reasoning = isAnthropicMessagesModel(model)
 		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
@@ -307,7 +294,7 @@ export async function requestAnthropicNativeCompaction(
 			initiatorOverride: options.initiatorOverride,
 			metadata: options.metadata,
 			fetch: options.fetch,
-			beforeDispatch,
+			beforeDispatch: fence?.beforeDispatch,
 			sessionId: options.sessionId,
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
@@ -321,9 +308,9 @@ export async function requestAnthropicNativeCompaction(
 			retry: options.retry,
 		},
 	).catch(error => {
-		throw refusal ? refusal.error : error;
+		throw fence ? fence.outcome(error) : error;
 	});
-	if (refusal) throw refusal.error;
+	if (fence?.refusal) throw fence.refusal.error;
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}

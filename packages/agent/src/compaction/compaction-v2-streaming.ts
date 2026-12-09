@@ -28,9 +28,10 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { admittedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
+import { recordDispatchRefusals } from "./dispatch-refusal";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
@@ -326,14 +327,7 @@ export async function requestCompactionV2Streaming(
 	}
 	let lastError: Error | undefined;
 	// A refusal by the caller's admission ends the request: it is never retried or replaced by a later error.
-	const beforeDispatch = options?.beforeDispatch;
-	let refusal: { error: unknown } | undefined;
-	const onDispatchRefusal = beforeDispatch || options?.onDispatchRefusal
-		? (error: unknown) => {
-				refusal ??= { error };
-				options?.onDispatchRefusal?.(error);
-			}
-		: undefined;
+	const refusals = recordDispatchRefusals(options?.beforeDispatch, options?.onDispatchRefusal);
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
@@ -344,11 +338,11 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
-				beforeDispatch,
-				onDispatchRefusal,
+				beforeDispatch: options?.beforeDispatch,
+				onDispatchRefusal: refusals.onDispatchRefusal,
 			});
 		} catch (err) {
-			if (refusal) throw refusal.error;
+			if (refusals.refusal) throw refusals.refusal.error;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -423,15 +417,11 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
-	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
-	const requestBody = stringifyJson(withCodexRoutingFieldsFirst(body));
-	const send = options.beforeDispatch || options.onDispatchRefusal
-		? transportFetch(model, fetchImpl, options.beforeDispatch, options.onDispatchRefusal)
-		: fetchImpl;
+	const send = admittedFetch(model, fetchImpl, options.beforeDispatch, options.onDispatchRefusal);
 	const response = await send(endpoint, {
 		method: "POST",
-		headers,
-		body: requestBody,
+		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
+		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
 		signal,
 	});
 

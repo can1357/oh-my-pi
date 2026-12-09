@@ -13,7 +13,6 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
-import { isPublishedMemoryCurrent, memoryPublicationStamp, MemoryPublicationError } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
@@ -113,14 +112,7 @@ describe("async speculative compaction", () => {
 			agent,
 			sessionManager,
 			settings: maintenanceSettings,
-			prepareMemoryRequest: async (signal?: AbortSignal) => {
-				const owner = { sessionManager };
-				const stamp = memoryPublicationStamp(owner);
-				return () => {
-					signal?.throwIfAborted();
-					if (!isPublishedMemoryCurrent(owner, stamp)) throw new MemoryPublicationError();
-				};
-			},
+			prepareMemoryRequest: async (signal?: AbortSignal) => () => signal?.throwIfAborted(),
 			modelRegistry,
 			extensionRunner: undefined,
 			sideStreamFn: async () => {

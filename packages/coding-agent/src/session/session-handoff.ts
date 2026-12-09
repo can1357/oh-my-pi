@@ -57,6 +57,7 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/** Admits the handoff against the base prompt it sends; a stale per-turn override does not refuse it. */
 	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;

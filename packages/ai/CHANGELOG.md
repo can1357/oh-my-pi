@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Native Codex compaction now checks synchronous dispatch admission at lazy WebSocket sends and attachments, after debug preparation, and on every SSE retry or compression resend. A refusal sends no payload for that attempt, preserves its error, and does not trigger transport fallback. Reusing a transport fetch preserves its admissions without duplicating them. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A request's `beforeDispatch` admission is now checked once per attempt at the actual send for the nine APIs whose payload leaves through the request's fetch or an OpenAI Responses/Codex WebSocket; other routes check it once at dispatch. A refusal is never retried. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.9] - 2026-12-08
 

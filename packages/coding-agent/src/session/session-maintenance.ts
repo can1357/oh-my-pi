@@ -89,6 +89,7 @@ import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibili
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
+import { isMemoryPublicationRefusal } from "../memory-backend/publication";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
@@ -598,7 +599,10 @@ export interface SessionMaintenanceHost {
 	imageDescriptionModel(reader: Model): Model | undefined;
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */
 	prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void>;
-	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
+	/**
+	 * The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model`
+	 * reads it. It checks no memory: the compaction's send-time admission (`beforeDispatch`) refuses a stale prompt.
+	 */
 	buildLiveProviderContext(
 		summarized: AgentMessage[],
 		retained: AgentMessage[],
@@ -1863,10 +1867,6 @@ export class SessionMaintenance {
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 							extraContext: compactionPrep.hookContext,
 							loadExtraContext: compactionPrep.loadMemoryContext,
-							// The prompt the live turn actually sent — a per-turn
-							// `before_agent_start` override included — so a provider-native
-							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 							codexCompaction,
 						},
 						compactionCandidates,
@@ -1951,6 +1951,8 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionSignal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				// A memory refusal ends the compaction: another method cannot send while memory is stale.
+				!isMemoryPublicationRefusal(error) &&
 				fallbackMethodIndex !== -1
 			) {
 				this.#host.emitNotice(
@@ -2680,6 +2682,8 @@ export class SessionMaintenance {
 				method === "remote" &&
 				model &&
 				!controller.signal.aborted &&
+				// A memory refusal says nothing about the remote method.
+				!isMemoryPublicationRefusal(error) &&
 				!AIError.retriable(
 					AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 				)
@@ -2895,7 +2899,6 @@ export class SessionMaintenance {
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 					extraContext: compactionPrep.hookContext,
 					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 				},
 				candidates,
@@ -4324,6 +4327,10 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						// The prompt the live turn actually sent — a per-turn
+						// `before_agent_start` override included — so a provider-native
+						// compaction shares the live request's cached prefix. Read after
+						// memory admission, which may have republished it.
 						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 						beforeDispatch: memoryReady,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
@@ -6901,7 +6908,8 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
-							if (autoCompactionSignal.aborted) {
+							// A memory refusal ends the compaction: no retry, candidate model or later method can send it.
+							if (autoCompactionSignal.aborted || isMemoryPublicationRefusal(error)) {
 								throw error;
 							}
 
@@ -7165,7 +7173,7 @@ export class SessionMaintenance {
 					: reason === "incomplete"
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
-			if (!compactionCommitted && methodIndex + 1 < methods.length) {
+			if (!compactionCommitted && methodIndex + 1 < methods.length && !isMemoryPublicationRefusal(error)) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
 					error: errorMessage,

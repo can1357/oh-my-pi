@@ -763,7 +763,13 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
-	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
+	/**
+	 * Synchronous admission, called once per send attempt after the provider slot is acquired; throwing refuses the
+	 * attempt, and the request fails with the thrown error, unretried. Where the request leaves through the transport
+	 * fetch or an instrumented WebSocket send, it runs as the last step before the payload is sent (after `onPayload`,
+	 * auth and request recording), retries and resends included; any other provider route calls it once, as the
+	 * request is dispatched to that provider.
+	 */
 	beforeDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;

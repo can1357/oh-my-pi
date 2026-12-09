@@ -48,7 +48,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -350,9 +350,9 @@ function makePreparation(
 	};
 }
 
-/** `compact()` with the test key, no custom instructions and no abort signal. */
-function runCompact(preparation: CompactionPreparation, model: Model, options?: SummaryOptions) {
-	return compact(preparation, model, "test-key", undefined, undefined, options);
+/** `compact()` with the test key, no custom instructions, and `signal` as its abort signal. */
+function runCompact(preparation: CompactionPreparation, model: Model, options?: SummaryOptions, signal?: AbortSignal) {
+	return compact(preparation, model, "test-key", undefined, signal, options);
 }
 
 function headerValues(headers: Headers, ...names: string[]): Record<string, string | null> {
@@ -1899,14 +1899,22 @@ describe("Responses Lite remote compaction", () => {
 				},
 			};
 			const outcome = await requestCompactionV2Streaming(
-				model, "test-key", request("WITHDRAWN MEMORY"), undefined, options,
+				model,
+				"test-key",
+				request("WITHDRAWN MEMORY"),
+				undefined,
+				options,
 			).catch(error => error);
 			expect(connections.map(sent => sent.length)).toEqual([1]);
 			expect(requests).toHaveLength(0);
 			expect(outcome).toBe(refusal);
 			withdrawn = false;
 			const recovered = await requestCompactionV2Streaming(
-				model, "test-key", request("RECOVERED MEMORY"), undefined, options,
+				model,
+				"test-key",
+				request("RECOVERED MEMORY"),
+				undefined,
+				options,
 			);
 			expect(recovered.compactionItem).toEqual({ type: "compaction", encrypted_content: "recovered-sse" });
 			expect(requests).toHaveLength(1);
@@ -2175,6 +2183,41 @@ describe("requestRemoteCompaction wire formats", () => {
 		expect(requests[0]?.headers.get("authorization")).toBeNull();
 		expect(requests[0]?.body).toEqual(request);
 	});
+
+	// Failure mode: an admission rebuilt the caller's plain fetch on the chat provider's inference transport, so a
+	// custom compaction endpoint left through that provider's proxy and became its recorded dispatch origin.
+	test.each([false, true])(
+		"sends a custom endpoint through the caller's plain fetch as it is (admission: %p)",
+		async admitted => {
+			const model = makeModel("openai-completions", {
+				provider: "compaction-plain-fetch",
+				baseUrl: "https://chat.example.test/v1",
+			});
+			const { fetch, requests } = recordFetch(() => Response.json({ summary: "generic summary" }));
+			let admissions = 0;
+			const result = await withEnv(
+				{ PI_PROXY_COMPACTION_PLAIN_FETCH: "http://proxy.example.test:8080" },
+				() =>
+					requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
+						fetch,
+						model,
+						apiKey: "unused-for-generic",
+						beforeDispatch: admitted
+							? () => {
+									admissions++;
+								}
+							: undefined,
+					}),
+				__resetProxyCache,
+			);
+			expect(result.summary).toBe("generic summary");
+			expect(admissions).toBe(admitted ? 1 : 0);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.proxy).toBeUndefined();
+			expect(requests[0]?.headers.get("user-agent")).toBeNull();
+			expect(lastDispatchOrigin(model)).toBeUndefined();
+		},
+	);
 });
 
 /** A session branch where a compaction entry sits between the original turn and two newer ones. */
@@ -2225,7 +2268,10 @@ describe("compact() remote compaction", () => {
 				},
 				remoteSystemPrompt: ["RECOVERED MEMORY"],
 			};
-			const outcome = await runCompact(preparation, model, options).catch(error => error);
+			// Bounds a head that retries the refusal as a transient error, so the assertions below report it.
+			const outcome = await runCompact(preparation, model, options, AbortSignal.timeout(2_000)).catch(
+				error => error,
+			);
 			expect(requests).toHaveLength(0);
 			expect(outcome).toBe(refusal);
 			withdrawn = false;
