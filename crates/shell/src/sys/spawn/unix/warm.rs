@@ -17,8 +17,8 @@
 //! options and environment, minus the per-command variables start-up never
 //! reads ([`volatile`]): a spare starts without those and takes the job's,
 //! in `os.environ` and in the environment block process scans read. A
-//! start-up path relative to the working directory (`PYTHONPATH=src`) makes
-//! the directory part of the key.
+//! start-up path relative to the working directory (`.venv/bin/python` or
+//! `PYTHONPATH=src`) makes the directory part of the key.
 //!
 //! **Fidelity.** The spare re-creates the standard streams over the job's
 //! descriptors as start-up does, sets `sys.argv`, `sys.orig_argv` and
@@ -245,13 +245,14 @@ impl<'a> Job<'a> {
 			return None;
 		}
 		let Parsed { flags, mode, operand, sys_argv } = parse(argv)?;
+		let argv0 = argv.first()?;
 		let key = Key {
 			path: path.into(),
 			file: interpreter(path)?,
-			argv0: argv.first()?.clone(),
+			argv0: argv0.clone(),
 			flags,
 			env: digest(env),
-			cwd: startup_reads_cwd(env).then(|| cwd.into()),
+			cwd: startup_reads_cwd(argv0, env).then(|| cwd.into()),
 		};
 		Some(Self { key, mode, operand, sys_argv, argv, env })
 	}
@@ -669,8 +670,13 @@ fn refuses(env: &EnvView) -> bool {
 		)
 }
 
-/// Whether start-up resolves a path in `env` against the working directory.
-fn startup_reads_cwd(env: &EnvView) -> bool {
+/// Python resolves a relative interpreter path in `argv[0]` against its
+/// startup directory to find `sys.executable` and the adjacent `pyvenv.cfg`.
+/// Paths in the environment may also depend on that directory.
+fn startup_reads_cwd(argv0: &[u8], env: &EnvView) -> bool {
+	if !argv0.starts_with(b"/") && argv0.contains(&b'/') {
+		return true;
+	}
 	let relative = |value: &BStr| !value.is_empty() && !value.starts_with(b"/");
 	env.get(b"PYTHONPATH").is_some_and(|path| {
 		!path.is_empty()
