@@ -2,7 +2,8 @@
  * Markdown → tokens: GFM via the shared marked lexer plus omp's dialect —
  * LaTeX math (inline `$…$`/`\(…\)`, own-line `$$`/`\[` blocks, bare math
  * environments), rules drawn with any box/dash character, strict `~~`
- * strikethrough and autolinks only at a word boundary.
+ * strikethrough, autolinks only at a word boundary, and ANSI escape sequences
+ * kept outside Markdown.
  */
 import {
 	Lexer,
@@ -15,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-utils/marked";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { mathBlockInContext, mathSpanInContext, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
+import { escapeLength } from "../ansi";
 
 /** A math span or block. */
 export interface MathToken {
@@ -29,6 +31,12 @@ export interface RuleToken {
 	readonly type: "hr";
 	readonly raw: string;
 	readonly char: string;
+}
+
+/** An opaque ANSI escape sequence. */
+export interface AnsiToken {
+	readonly type: "ansi";
+	readonly raw: string;
 }
 
 export type { Token, Tokens, TokensList };
@@ -136,6 +144,22 @@ const mathExtension: TokenizerAndRendererExtension = {
 const AUTOLINK_SCHEME = /^(?:www\.|https?:\/\/|ftp:\/\/)/i;
 const AUTOLINK_BOUNDARY = /[\s*_~(]/;
 
+/** Escape sequences are terminal control, not Markdown: a pre-painted hyperlink's OSC 8 target stays opaque. */
+const ansiEscapeExtension: TokenizerAndRendererExtension = {
+	name: "omp-ansi-escape",
+	level: "inline",
+	startFrom(src, from = 0) {
+		for (let at = src.indexOf("\x1b", from); at !== -1; at = src.indexOf("\x1b", at + 1)) {
+			if (escapeLength(src, at) > 0) return at;
+		}
+		return undefined;
+	},
+	tokenizer(src) {
+		const length = escapeLength(src, 0);
+		return length ? { type: "ansi", raw: src.slice(0, length) } : undefined;
+	},
+};
+
 /** GFM autolinks start only at a boundary: a scheme glued to a word or path stays text. */
 const boundedAutolinkExtension: TokenizerAndRendererExtension = {
 	name: "omp-autolink-boundary",
@@ -182,6 +206,7 @@ parser.use({
 		mathBlockExtension,
 		mathEnvironmentExtension,
 		mathExtension,
+		ansiEscapeExtension,
 		boundedAutolinkExtension,
 		strikeExtension,
 	],
