@@ -575,25 +575,22 @@ export function transcriptMatchesByPaths(
 	const db = openTranscriptIndex();
 	if (!db || paths.length === 0 || maxPerPath <= 0) return result;
 	try {
-		const ids = db
-			.query<{ id: number }, [string, string, number]>(`
-SELECT id FROM (
-	SELECT m.id, row_number() OVER (PARTITION BY f.path ORDER BY m.at DESC, m.id DESC) AS rank
+		const rows = db
+			.query<{ path: string; text: string }, [string, string, number]>(`
+WITH ranked AS (
+	SELECT m.id, f.path, row_number() OVER (PARTITION BY f.path ORDER BY m.at DESC, m.id DESC) AS rn
 	FROM messages_fts
 	JOIN messages m ON m.id = messages_fts.rowid
 	JOIN files f ON f.id = m.file
 	WHERE messages_fts MATCH ?1 AND f.path IN (SELECT value FROM json_each(?2))
-) WHERE rank <= ?3`)
-			.all(query.match, JSON.stringify(paths), maxPerPath)
-			.map(row => row.id);
-		if (ids.length === 0) return result;
-		const rows = db
-			.query<{ path: string; text: string }, [string]>(`
-SELECT f.path, m.text
-FROM messages m JOIN files f ON f.id = m.file
-WHERE m.id IN (SELECT value FROM json_each(?1))
-ORDER BY m.at DESC, m.id DESC`)
-			.all(JSON.stringify(ids));
+)
+SELECT ranked.path, m.text
+FROM ranked
+JOIN messages m ON m.id = ranked.id
+WHERE ranked.rn <= ?3
+ORDER BY ranked.path ASC, ranked.rn ASC`)
+			.all(query.match, JSON.stringify(paths), maxPerPath);
+		if (rows.length === 0) return result;
 		for (const row of rows) {
 			let list = result.get(row.path);
 			if (!list) {

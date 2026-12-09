@@ -644,6 +644,7 @@ async function recallCandidates(
 	}
 
 	// Read unscoped recaps and filter in JS by scopeIds so sibling worktrees are included.
+	const scopeCwds = new Set(sessions.map(s => s.cwd).filter(Boolean));
 	const recapsByPath = new Map<string, string>();
 	const exactCwdMatchedPaths = new Set<string>();
 	for (const row of listSessionRecaps({})) {
@@ -654,7 +655,10 @@ async function recallCandidates(
 					exactCwdMatchedPaths.add(session.path);
 					recapsByPath.set(session.path, row.recap);
 				}
-			} else if (!recapsByPath.has(session.path)) {
+			} else if (
+				!recapsByPath.has(session.path) &&
+				(options.cwd === undefined || !session.cwd || !row.cwd || scopeCwds.has(row.cwd))
+			) {
 				recapsByPath.set(session.path, row.recap);
 			}
 		}
@@ -1398,8 +1402,15 @@ export function createResumeSemanticSearcher(
 					notice: "Search timed out while preparing models.",
 				};
 			}
-			const elapsedMs = Date.now() - hydrationStart;
-			timeoutMs = Math.max(1000, timeoutMs - elapsedMs);
+			const remainingMs = timeoutMs - (Date.now() - hydrationStart);
+			if (remainingMs <= 0) {
+				return {
+					hits: [],
+					backend: "unavailable",
+					notice: "Search timed out while preparing models.",
+				};
+			}
+			timeoutMs = remainingMs;
 		}
 		throwIfAborted(signal);
 		let historyMatcher: SessionHistoryMatcher | undefined;

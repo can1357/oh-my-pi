@@ -2174,7 +2174,13 @@ export async function runRootCommand(
 				}
 			}
 			if (parsedArgs.apiKey) {
-				const pickerApiKeyProvider = pickerSessionModel?.provider ?? parsedArgs.provider?.trim().toLowerCase();
+				const rawProvider = parsedArgs.provider?.trim();
+				const pickerApiKeyProvider =
+					pickerSessionModel?.provider ??
+					(rawProvider
+						? (modelRegistry.getAll().find(m => m.provider.toLowerCase() === rawProvider.toLowerCase())
+								?.provider ?? rawProvider.toLowerCase())
+						: undefined);
 				if (pickerApiKeyProvider) {
 					authStorage.keys.setRuntime(pickerApiKeyProvider, parsedArgs.apiKey);
 				}
