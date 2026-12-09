@@ -79,6 +79,8 @@ export interface RunContext {
 	touchLog?: RunTouchLog;
 	finalExpressionSet: boolean;
 	finalExpressionValue: unknown;
+	/** False once the cell returns, even in async work that inherited its context. */
+	active: boolean;
 }
 
 export interface RuntimeOptions {
@@ -106,7 +108,6 @@ const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const DECIMAL_CSV_RE = /^\d{1,3}(?:,\d{1,3})*$/;
 
 const PRELUDE_GLOBAL_KEYS = [
-	"__omp_js_prelude_loaded__",
 	"__omp_tools__",
 	"console",
 	"print",
@@ -209,7 +210,7 @@ export class JsRuntime {
 	#reservedGlobalKeys = new Set<string>();
 	#installedPreludes = new Map<string, EvalPreludeSource>();
 	#disposed = false;
-	#runHookResolver = () => this.#als.getStore()?.hooks;
+	#guestConsole: OutputProperty = { value: undefined };
 
 	#ownGlobal(key: string): void {
 		if (this.#ownedGlobalKeys.has(key)) return;
@@ -292,7 +293,7 @@ export class JsRuntime {
 		// runtime's next run; run()/setRunScope still assert exclusive ownership.
 		this.#cwd = cwd;
 		this.#session.cwd = cwd;
-		if (activeGlobalRunOwner === null || activeGlobalRunOwner === this.#globalOwner) {
+		if (!activeGlobalRun || activeGlobalRun.owner === this.#globalOwner) {
 			this.#activateGlobals("set cwd");
 		}
 	}
@@ -315,6 +316,10 @@ export class JsRuntime {
 	setRunScope(scope: Record<string, unknown>): void {
 		this.#activateGlobals("set run scope");
 		for (const key in scope) {
+			if (key === "console") {
+				this.#guestConsole.value = scope[key];
+				continue;
+			}
 			this.#ownGlobal(key);
 			(globalThis as Record<string, unknown>)[key] = scope[key];
 			recordGlobalValue(key, this.#globalOwner);
@@ -359,37 +364,32 @@ export class JsRuntime {
 	/** Read a prelude-owned global from this runtime's active global set. */
 	getGlobal(name: string): unknown {
 		this.#activateGlobals("read runtime global");
-		return Reflect.get(globalThis, name);
+		return name === "console" ? this.#guestConsole.value : Reflect.get(globalThis, name);
 	}
 
 	/** Invoke a callback inside this runtime's async run context. */
-	async runCallback<T>(runId: string, hooks: RuntimeHooks, callback: () => T | Promise<T>): Promise<T> {
-		this.#activateGlobals("run callback");
-		const leaveRun = enterGlobalRun(this.#globalOwner, "run callback");
-		const context: RunContext = {
-			runId,
-			hooks,
-			cwd: this.#cwd,
-			localRoots: this.#localRoots,
-			finalExpressionSet: false,
-			finalExpressionValue: undefined,
-		};
-		try {
-			return await this.#als.run(context, callback);
-		} finally {
-			this.#recordGlobals();
-			leaveRun();
-		}
+	runCallback<T>(runId: string, hooks: RuntimeHooks, callback: () => T | Promise<T>): Promise<T> {
+		return this.#withRun(
+			"run callback",
+			{
+				runId,
+				hooks,
+				cwd: this.#cwd,
+				localRoots: this.#localRoots,
+				finalExpressionSet: false,
+				finalExpressionValue: undefined,
+				active: true,
+			},
+			callback,
+		);
 	}
 
-	async run(
+	run(
 		code: string,
 		filename: string | undefined,
 		hooks: RuntimeHooks,
 		options: { runId?: string; cwd?: string; localRoots?: Record<string, string>; touchLog?: RunTouchLog } = {},
 	): Promise<unknown> {
-		this.#activateGlobals("run code");
-		const leaveRun = enterGlobalRun(this.#globalOwner, "run code");
 		const context: RunContext = {
 			runId: options.runId ?? crypto.randomUUID(),
 			hooks,
@@ -399,50 +399,83 @@ export class JsRuntime {
 			touchLog: options.touchLog,
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
+			active: true,
 		};
+		return this.#withRun("run code", context, async () => {
+			const wrapped = await wrapCode(code);
+			let value: unknown;
+			hooks.onEvaluate?.();
+			try {
+				value = indirectEval(wrapped.source, filename);
+			} catch (error) {
+				// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
+				// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
+				// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
+				if (error instanceof SyntaxError && !compiles(wrapped.source)) {
+					throw (await diagnoseCellSyntaxError(code)) ?? error;
+				}
+				throw error;
+			}
+			if (wrapped.finalExpressionReturned) {
+				const awaited = await awaitMaybePromise(value);
+				if (context.finalExpressionSet) {
+					const finalValue = context.finalExpressionValue;
+					context.finalExpressionSet = false;
+					context.finalExpressionValue = undefined;
+					const settled = await awaitMaybePromise(finalValue);
+					return wrapped.finalExpressionSuppressed ? undefined : settled;
+				}
+				return awaited;
+			}
+			// Classification is best-effort; keep the engine's completion for valid syntax
+			// the parser does not understand rather than silently dropping its result.
+			if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
+			// The async wrapper's value is an explicit top-level `return`. A plain script's completion
+			// value is whatever statement ran last (an `if` body, the expression before a trailing
+			// `const`); as in Python, that is not the cell's result.
+			if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
+			// Discard the displayed value, not its failure: assigned promises must still
+			// settle inside this run instead of rejecting unhandled in a persistent worker.
+			await awaitMaybePromise(value);
+			return undefined;
+		});
+	}
+
+	async #withRun<T>(action: string, context: RunContext, callback: () => T | Promise<T>): Promise<T> {
+		this.#activateGlobals(action);
+		const run = (activeGlobalRun ??= this.#captureOutput());
+		run.depth++;
 		try {
-			return await this.#als.run(context, async () => {
-				const wrapped = await wrapCode(code);
-				let value: unknown;
-				hooks.onEvaluate?.();
-				try {
-					value = indirectEval(wrapped.source, filename);
-				} catch (error) {
-					// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
-					// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
-					// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
-					if (error instanceof SyntaxError && !compiles(wrapped.source)) {
-						throw (await diagnoseCellSyntaxError(code)) ?? error;
-					}
-					throw error;
-				}
-				if (wrapped.finalExpressionReturned) {
-					const awaited = await awaitMaybePromise(value);
-					if (context.finalExpressionSet) {
-						const finalValue = context.finalExpressionValue;
-						context.finalExpressionSet = false;
-						context.finalExpressionValue = undefined;
-						const settled = await awaitMaybePromise(finalValue);
-						return wrapped.finalExpressionSuppressed ? undefined : settled;
-					}
-					return awaited;
-				}
-				// Classification is best-effort; keep the engine's completion for valid syntax
-				// the parser does not understand rather than silently dropping its result.
-				if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
-				// The async wrapper's value is an explicit top-level `return`. A plain script's completion
-				// value is whatever statement ran last (an `if` body, the expression before a trailing
-				// `const`); as in Python, that is not the cell's result.
-				if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
-				// Discard the displayed value, not its failure: assigned promises must still
-				// settle inside this run instead of rejecting unhandled in a persistent worker.
-				await awaitMaybePromise(value);
-				return undefined;
-			});
+			return await this.#als.run(context, callback);
 		} finally {
-			this.#recordGlobals();
-			leaveRun();
+			context.active = false;
+			try {
+				this.#recordGlobals();
+			} finally {
+				// A disposed owner's late leave must not touch another owner's output or depth.
+				if (activeGlobalRun === run && --run.depth === 0) closeGlobalRun(run);
+			}
 		}
+	}
+
+	#captureOutput(): GlobalRun {
+		const activeHooks = () => {
+			const run = this.#als.getStore();
+			return !this.#disposed && run?.active ? run.hooks : undefined;
+		};
+		const restoreConsole = scopeOutputProperty(globalThis, "console", this.#guestConsole, activeHooks);
+		const restoreStdout = captureStream(process.stdout, activeHooks);
+		const restoreStderr = captureStream(process.stderr, activeHooks);
+		return {
+			owner: this.#globalOwner,
+			depth: 0,
+			activeHooks,
+			restoreOutput() {
+				restoreStderr();
+				restoreStdout();
+				restoreConsole();
+			},
+		};
 	}
 
 	/** Echoes a cell's final value exactly as `console.log(value)` would; `undefined` prints nothing. */
@@ -507,6 +540,9 @@ export class JsRuntime {
 		assertCanUseGlobalOwner(this.#globalOwner, "initialize a JS runtime");
 		const injected: Record<string, unknown> = {
 			__omp_session__: this.#session,
+			// A previous runtime may still own its initialized prelude globals.
+			// This runtime needs its own console bridge, not the restored host console.
+			__omp_js_prelude_loaded__: false,
 			__omp_helpers__: this.helpers,
 			__omp_call_tool__: async (name: string, args: unknown) => {
 				const hooks = this.#activeHooks("tool");
@@ -589,27 +625,26 @@ export class JsRuntime {
 
 		this.#reservedGlobalKeys = allGlobalKeys;
 		for (const key of allGlobalKeys) {
-			this.#ownGlobal(key);
+			if (key !== "console") this.#ownGlobal(key);
 		}
 
-		Object.assign(globalThis, injected, extraGlobals ?? {});
-		// Prelude assigns console bridge + short aliases (`read`, `write`, `tool`, `print`, ...)
-		// onto globalThis. Must run after helpers are in place.
-		indirectEval(JAVASCRIPT_PRELUDE_SOURCE);
-		for (const key of allGlobalKeys) recordGlobalValue(key, this.#globalOwner);
-		RUN_HOOK_RESOLVERS.add(this.#runHookResolver);
-		patchStdioOnce();
+		const hostConsole = globalThis.console;
+		try {
+			Object.assign(globalThis, injected, extraGlobals ?? {});
+			// The prelude assigns its console bridge and aliases after helpers are in place.
+			indirectEval(JAVASCRIPT_PRELUDE_SOURCE);
+			this.#guestConsole.value = globalThis.console;
+		} finally {
+			globalThis.console = hostConsole;
+		}
+		this.#recordGlobals();
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		// Disposal releases realm run ownership, so a run abandoned by timeout cannot hold it forever.
-		if (activeGlobalRunOwner === this.#globalOwner) {
-			activeGlobalRunOwner = null;
-			activeGlobalRunDepth = 0;
-		}
-		RUN_HOOK_RESOLVERS.delete(this.#runHookResolver);
+		if (activeGlobalRun?.owner === this.#globalOwner) closeGlobalRun(activeGlobalRun);
 		for (const key of this.#ownedGlobalKeys) releaseGlobalKey(key, this.#globalOwner);
 		this.#ownedGlobalKeys.clear();
 		this.#reservedGlobalKeys.clear();
@@ -687,11 +722,17 @@ function releaseGlobalKey(key: string, owner: symbol): void {
 // Plain globalThis cannot safely serve two different runtimes at the same instant:
 // helpers dereference reserved globals on every call. Sequential cmux tab revisits
 // re-activate their owner stack; overlapping cross-runtime runs fail explicitly.
-let activeGlobalRunOwner: symbol | null = null;
-let activeGlobalRunDepth = 0;
+interface GlobalRun {
+	owner: symbol;
+	depth: number;
+	activeHooks: () => RuntimeHooks | undefined;
+	restoreOutput: () => void;
+}
+
+let activeGlobalRun: GlobalRun | undefined;
 
 function assertCanUseGlobalOwner(owner: symbol, action: string): void {
-	if (activeGlobalRunOwner === null || activeGlobalRunOwner === owner) return;
+	if (!activeGlobalRun || activeGlobalRun.owner === owner) return;
 	throw new Error(`Cannot ${action} while another same-realm JS runtime is running`);
 }
 
@@ -708,64 +749,61 @@ function activateGlobalOwner(owner: symbol, keys: Iterable<string>, action: stri
 	}
 }
 
-function enterGlobalRun(owner: symbol, action: string): () => void {
-	assertCanUseGlobalOwner(owner, action);
-	activeGlobalRunOwner = owner;
-	activeGlobalRunDepth++;
-	let left = false;
+function closeGlobalRun(run: GlobalRun): void {
+	activeGlobalRun = undefined;
+	run.restoreOutput();
+}
+
+interface OutputProperty {
+	value: unknown;
+}
+
+/** Present the guest binding only in an active cell; unrelated host tasks still see their original binding. */
+function scopeOutputProperty(
+	target: object,
+	key: string,
+	guest: OutputProperty,
+	activeHooks: () => RuntimeHooks | undefined,
+): () => void {
+	let host = Object.getOwnPropertyDescriptor(target, key);
+	const inherited = host ? undefined : Reflect.get(target, key);
+	Object.defineProperty(target, key, {
+		configurable: true,
+		enumerable: host?.enumerable ?? false,
+		get() {
+			if (activeHooks()) return guest.value;
+			if (!host) return inherited;
+			return "value" in host ? host.value : host.get?.call(target);
+		},
+		set(value: unknown) {
+			if (activeHooks()) guest.value = value;
+			else if (host && !("value" in host)) host.set?.call(target, value);
+			else {
+				host ??= { configurable: true, enumerable: true, writable: true };
+				host.value = value;
+			}
+		},
+	});
 	return () => {
-		if (left) return;
-		left = true;
-		// A disposed owner's late leave must not touch another owner's depth.
-		if (activeGlobalRunOwner !== owner) return;
-		activeGlobalRunDepth--;
-		if (activeGlobalRunDepth === 0) activeGlobalRunOwner = null;
+		if (host) Object.defineProperty(target, key, host);
+		else Reflect.deleteProperty(target, key);
 	};
 }
 
-/** Resolvers for each live runtime's active-run hooks (one per JsRuntime instance). */
-const RUN_HOOK_RESOLVERS = new Set<() => RuntimeHooks | undefined>();
-
-/** Streams whose `write` the runtime has already wrapped (patch-once guard). */
-const PATCHED_STDIO_STREAMS = new WeakSet<NodeJS.WriteStream>();
-
-/** Hooks for whichever registered runtime currently has an active run, if any. */
-function activeRunHooks(): RuntimeHooks | undefined {
-	for (const resolve of RUN_HOOK_RESOLVERS) {
-		const hooks = resolve();
-		if (hooks) return hooks;
-	}
-	return undefined;
-}
-
-/**
- * Wrap `process.stdout` / `process.stderr` `write` exactly once per process so
- * user `process.stdout.write(...)` lands in the active run's text sink. Models
- * reach for it out of Node habit, but `process` is intentionally the host
- * worker's real object (see {@link JsRuntime} `#install`), so unrouted writes
- * escape to the worker's own stdio and never reach the cell — and `write()`
- * returns a boolean, so a cell ending in `process.stdout.write("x")` captured
- * `true` while losing the text. Patch only the `write` method (never replace
- * `process`), preserve exact bytes (no trailing newline), and fall through to
- * the real stream when no run is active so the worker's own logging is intact.
- */
-function patchStdioOnce(): void {
-	const streams: NodeJS.WriteStream[] = [process.stdout, process.stderr];
-	for (const stream of streams) {
-		if (!stream || PATCHED_STDIO_STREAMS.has(stream)) continue;
-		PATCHED_STDIO_STREAMS.add(stream);
-		const original = stream.write.bind(stream) as (...args: unknown[]) => boolean;
-		const routed = (chunk: unknown, encoding?: unknown, callback?: unknown): boolean => {
-			const hooks = activeRunHooks();
-			if (!hooks) return original(chunk, encoding, callback);
-			const cb = typeof encoding === "function" ? encoding : callback;
-			const enc = typeof encoding === "string" ? (encoding as BufferEncoding) : undefined;
-			hooks.onText(chunkToString(chunk, enc));
-			if (typeof cb === "function") (cb as (error?: Error | null) => void)();
-			return true;
-		};
-		stream.write = routed as unknown as typeof stream.write;
-	}
+/** Route explicit writes without replacing the real `process` object or adding a newline. */
+function captureStream(stream: NodeJS.WriteStream, activeHooks: () => RuntimeHooks | undefined): () => void {
+	const original = stream.write;
+	const write = function (chunk: unknown, encoding?: unknown, callback?: unknown): boolean {
+		// A module may retain this function across cells and runtime owners.
+		const hooks = activeGlobalRun?.activeHooks();
+		if (!hooks) return Reflect.apply(original, stream, arguments);
+		const cb = typeof encoding === "function" ? encoding : callback;
+		const enc = typeof encoding === "string" ? (encoding as BufferEncoding) : undefined;
+		hooks.onText(chunkToString(chunk, enc));
+		if (typeof cb === "function") (cb as (error?: Error | null) => void)();
+		return true;
+	};
+	return scopeOutputProperty(stream, "write", { value: write }, activeHooks);
 }
 
 /** Coerce a `write()` chunk to text, honoring an explicit encoding for byte chunks. */
