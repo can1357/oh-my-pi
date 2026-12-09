@@ -70,6 +70,147 @@ describe("subagents HUD", () => {
 		description: `Work on ${id}`,
 		...extra,
 	});
+	const observed = (
+		id: string,
+		options: {
+			status?: ObservableSession["status"];
+			description?: string;
+			assignment?: string;
+			currentTool?: string;
+		} = {},
+	): ObservableSession => {
+		const status = options.status ?? "active";
+		return {
+			id,
+			kind: "subagent",
+			label: id,
+			...(options.description !== undefined ? { description: options.description } : {}),
+			status,
+			lastUpdate: NOW,
+			...(status === "active"
+				? {
+						progress: {
+							index: 0,
+							id,
+							agent: "task",
+							agentSource: "bundled",
+							status: "running" as const,
+							task: id,
+							...(options.assignment ? { assignment: options.assignment } : {}),
+							recentTools: [],
+							recentOutput: [],
+							toolCount: 1,
+							requests: 1,
+							tokens: 0,
+							cost: 0,
+							durationMs: 1000,
+							...(options.currentTool
+								? { currentTool: options.currentTool, currentToolStartMs: NOW - 6200 }
+								: {}),
+						},
+					}
+				: {}),
+		};
+	};
+
+	test("nested agents keep parent order and raw focus IDs across collapse and expansion", () => {
+		const model = new SubagentHudModel();
+		model.livePreview.set(true);
+		model.entries.set(
+			subagentEntries([
+				observed("Lead.Worker.Check", {
+					description: "Check the current implementation",
+					currentTool: "bash",
+				}),
+				observed("Other.Reader", { description: "Read the alternate branch" }),
+				observed("Lead.Reader", { description: "Read the main docs" }),
+				observed("Lead", { description: "Coordinate the main tasks" }),
+				observed("Lead.Worker", { description: "Inspect the implementation" }),
+				observed("Lead.Writer", { description: "Write the result" }),
+				observed("Other", { description: "Coordinate the alternate tasks" }),
+			]),
+		);
+
+		const collapsed = paint(() => <SubagentHud model={model} />);
+		expect(collapsed.rows[1]).toContain("7 running");
+		const collapsedCheck = collapsed.rows.findIndex(row => row.includes("Check: Check the current implementation"));
+		expect(collapsedCheck).toBe(4);
+		expect(collapsed.rows[collapsedCheck + 1]).toContain("bash");
+		expect(collapsed.block.hits?.map(hit => [hit.row, hit.height, hit.act])).toEqual([
+			[2, 1, "subagents.focus=Lead"],
+			[3, 1, "subagents.focus=Lead.Worker"],
+			[4, 2, "subagents.focus=Lead.Worker.Check"],
+			[6, 1, "subagents.toggle"],
+		]);
+
+		model.expanded.set(true);
+		const expanded = paint(() => <SubagentHud model={model} />);
+		const lead = expanded.rows.findIndex(row => row.includes("Lead: Coordinate the main tasks"));
+		const worker = expanded.rows.findIndex(row => row.includes("Worker: Inspect the implementation"));
+		const check = expanded.rows.findIndex(row => row.includes("Check: Check the current implementation"));
+		const reader = expanded.rows.findIndex(row => row.includes("Reader: Read the main docs"));
+		const writer = expanded.rows.findIndex(row => row.includes("Writer: Write the result"));
+		const other = expanded.rows.findIndex(row => row.includes("Other: Coordinate the alternate tasks"));
+		expect([lead, worker, check, reader, writer, other]).toEqual([2, 3, 4, 6, 7, 8]);
+		expect(expanded.rows[lead]).toContain("├─");
+		expect(expanded.rows[other]).toContain("└─");
+		expect(expanded.block.hits?.map(hit => [hit.row, hit.height, hit.act])).toEqual([
+			[2, 1, "subagents.focus=Lead"],
+			[3, 1, "subagents.focus=Lead.Worker"],
+			[4, 2, "subagents.focus=Lead.Worker.Check"],
+			[6, 1, "subagents.focus=Lead.Reader"],
+			[7, 1, "subagents.focus=Lead.Writer"],
+			[8, 1, "subagents.focus=Other"],
+			[9, 1, "subagents.focus=Other.Reader"],
+			[10, 1, "subagents.toggle"],
+		]);
+		expect(expanded.rows[check + 1]).toBe("  │  │     └ bash · 6.2s");
+		expect(expanded.rows[check]).not.toContain("Lead");
+		expect(expanded.rows[check].split("│")).toHaveLength(3);
+	});
+
+	test("completed ancestors are one muted placeholder, not running or focusable", () => {
+		const model = new SubagentHudModel();
+		model.entries.set(
+			subagentEntries([
+				observed("Lead", { status: "completed" }),
+				observed("Lead.Alpha", { description: "First child task" }),
+				observed("Lead.Beta", { description: "Second child task" }),
+			]),
+		);
+		const { rows, block } = paint(() => <SubagentHud model={model} />);
+		const theme = loadThemeSync("dark");
+		const pending = theme.symbols.symbol("status.pending");
+		expect(rows[1]).toContain("2 running");
+		expect(rows.filter(row => row.includes("Lead"))).toHaveLength(1);
+		expect(rows[2]).toContain(pending);
+		expect(block.rows[2]).toContain(theme.fg("dim", pending));
+		expect(block.rows[2]).toContain(theme.fg("dim", "Lead"));
+		expect(block.hits?.map(hit => [hit.row, hit.act])).toEqual([
+			[3, "subagents.focus=Lead.Alpha"],
+			[4, "subagents.focus=Lead.Beta"],
+		]);
+	});
+
+	test("narrow Unicode assignment previews stay within width and retain the full focus ID", () => {
+		const id = "Lead.分析Agent";
+		const model = new SubagentHudModel();
+		model.entries.set(
+			subagentEntries([
+				observed(id, {
+					assignment: "检查宽字符分析界面，并在窄终端中验证长预览会安全裁剪且点击仍指向原任务",
+				}),
+			]),
+		);
+		const width = 42;
+		const { rows, block } = paint(() => <SubagentHud model={model} />, width);
+		expect(block.rows.every(row => visibleWidth(row) <= width)).toBe(true);
+		expect(rows[3]).toContain("分析Agent");
+		expect(rows[3]).toContain("检查宽字符");
+		expect(block.hits?.map(hit => [hit.row, hit.width, hit.height, hit.act])).toEqual([
+			[3, width, 1, "subagents.focus=Lead.分析Agent"],
+		]);
+	});
 
 	test("collapsed list: three agents, an expander, click targets", () => {
 		const model = new SubagentHudModel();
