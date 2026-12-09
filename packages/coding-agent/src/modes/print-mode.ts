@@ -732,7 +732,7 @@ async function runPrintModeCore(
 					deadlineExpired = true;
 					writeStderrLine(
 						yielded
-							? "Error: --max-time reached before the run ended; any running jobs were cancelled."
+							? "Error: --max-time reached before the run ended; unfinished holding jobs were cancelled."
 							: "Error: --max-time reached before the model called yield.",
 					);
 					break;
