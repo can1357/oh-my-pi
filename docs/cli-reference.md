@@ -276,9 +276,9 @@ a usage error. `--no-tools` still applies: the run keeps the tools named in
 `--tools` (none without it) plus `yield`; `--extension` stays rejected with it.
 While the `yield` tool is required, `todo` is not offered unless prewalk claims
 it: an explicit `--prewalk` or `prewalk.enabled` on a new session, or
-`prewalk.auto` once its first plan nudge fires mid-run. With `--tools` or
-`--no-tools`, `todo` is offered only if you name it. A relative schema path is
-read from the directory you launched omp in, even with `--cwd`.
+`prewalk.auto` once its first plan nudge fires mid-run. Naming `todo` in
+`--tools` does not add it; only prewalk claiming it does. A relative schema
+path is read from the directory you launched omp in, even with `--cwd`.
 
 ```sh
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
@@ -297,8 +297,8 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
   therefore still violate the schema.
 - Each prompt of the run (the piped or `@file` message and every positional
   message) starts fresh: only the last prompt's result is printed. The result of a
-  job that holds the run, arriving after a `yield`, replaces it, and the model
-  must yield again; a `cmd &` job's result does not.
+  job that holds the run, arriving after a `yield`, invalidates it, and the
+  model must yield again; a `cmd &` job's result does not.
 - A model that stops without calling `yield` gets up to three reminders; the
   last one forces the tool where the provider supports it, and a section
   submitted then ends the run. A reminder starts only once the run has ended:
