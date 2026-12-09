@@ -630,21 +630,28 @@ describe("agent-loop OTEL instrumentation", () => {
 
 	it("captures request/response content when captureMessageContent is true", async () => {
 		const { chat } = await run(
-			[{ content: ["hi back"] }],
+			[{ content: ["First paragraph.", "Second paragraph."] }],
 			{ telemetry: { captureMessageContent: true } },
 			{ systemPrompt: ["sys-instruction"] },
 		);
 		const json = (key: string) => JSON.parse(chat?.attributes[key] as string);
 		expect(json(GenAIAttr.InputMessages)).toEqual([{ role: "user", parts: [{ type: "text", content: "hi" }] }]);
 		expect(json(GenAIAttr.OutputMessages)).toEqual([
-			{ role: "assistant", parts: [{ type: "text", content: "hi back" }], finish_reason: "stop" },
+			{
+				role: "assistant",
+				parts: [
+					{ type: "text", content: "First paragraph." },
+					{ type: "text", content: "Second paragraph." },
+				],
+				finish_reason: "stop",
+			},
 		]);
 		expect(json(GenAIAttr.SystemInstructions)).toEqual([{ type: "text", content: "sys-instruction" }]);
 		expect(findSpan("invoke_agent")?.attributes).toMatchObject({
 			"openinference.span.kind": "AGENT",
 			"input.value": "hi",
 			"input.mime_type": "text/plain",
-			"output.value": "hi back",
+			"output.value": "First paragraph.\nSecond paragraph.",
 			"output.mime_type": "text/plain",
 		});
 	});

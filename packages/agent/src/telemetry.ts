@@ -39,6 +39,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
@@ -511,7 +512,8 @@ function resolveContentCapture(value: TelemetryContentCapture | undefined): Reso
 	return "none";
 }
 
-function resolveSpanParentContext(active: OtelContext, fallback: OtelContext | undefined): OtelContext {
+/** Prefer the active span; inherit a fallback parent without discarding active context values. */
+export function resolveSpanParentContext(active: OtelContext, fallback: OtelContext | undefined): OtelContext {
 	if (!fallback) return active;
 	const { trace, isSpanContextValid } = otelApi();
 	const activeSpan = trace.getSpanContext(active);
@@ -2170,10 +2172,7 @@ export function finishInvokeAgentSpan(
 			message.stopReason !== "aborted" &&
 			!(summary && serializer?.responseText)
 		) {
-			let text = "";
-			for (const part of message.content) {
-				if (part.type === "text") text += part.text;
-			}
+			const text = joinTextContent(message.content);
 			if (text) setSpanValue(span, "output", summary ? summarizeTelemetryText(text) : text);
 		}
 	}
