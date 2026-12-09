@@ -3554,12 +3554,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Transform the whole history as the live turn does, then cut it:
 				// provider transforms (inline imaging, image budgets) decide per
 				// request, so a separately transformed prefix can differ.
-				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
-				const live = await this.agent.buildSideRequestContext(
-					await this.convertMessagesToLlm([...history, ...retained], signal, model),
-					undefined,
-					signal,
-				);
+				const prefix = await this.convertMessagesToLlm(history, signal, model);
+				const whole = await this.convertMessagesToLlm([...history, ...retained], signal, model);
+				// Context hooks see each input whole and may place messages by position
+				// (an extension reminder appended after the last message), so the history
+				// converted alone need not lead the whole. Cutting at its length would then
+				// carry kept turns into the summarized range: a kept tool batch without its
+				// results, which replay pairs with "No result provided" (#22308). Cut where
+				// the two conversions stop agreeing.
+				let prefixLength = 0;
+				while (
+					prefixLength < prefix.length &&
+					(prefix[prefixLength] === whole[prefixLength] ||
+						Bun.deepEquals(prefix[prefixLength], whole[prefixLength]))
+				) {
+					prefixLength++;
+				}
+				const live = await this.agent.buildSideRequestContext(whole, undefined, signal);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
 				// turns follow the summarized range directly.
