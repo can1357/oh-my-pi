@@ -126,6 +126,7 @@ import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcomp
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	expandUnwrappedPastes,
+	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
 	richTextToLlmText,
@@ -238,6 +239,7 @@ import {
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage } from "../irc/irc-types";
+import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
@@ -597,6 +599,7 @@ import {
 	SessionManager,
 } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
+import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
@@ -1494,6 +1497,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#agentId: string | undefined;
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
+	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
+	readonly mentionHost: MentionChipHost = {
+		localAgentLabel: id => this.#agentRegistry?.get(id)?.displayName,
+		peerTitle: pid => agentMesh()?.peer(pid)?.title,
+		sessionTitle: lookupSessionTitle,
+	};
 	#agentKind: "main" | "sub" = "main";
 	#scoutAllowedBySpawnPolicy = true;
 	#providerSessionId: string | undefined;
@@ -10122,6 +10131,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveSecret: () => this.#secrets.enabled,
 			resolveModel: (selector: string) => this.#modelMentions.resolve(selector),
 			resolveSkill: (name: string) => this.skills.find(skill => skill.name === name)?.filePath,
+			mentionHost: this.mentionHost,
 		};
 		return flattenRichText(
 			flattenRichText(rich).map(part => (typeof part === "string" ? parseTypedRichText(part, options) : part)),

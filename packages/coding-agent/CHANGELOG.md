@@ -34,6 +34,8 @@
 
 ### Fixed
 
+- Mentions of another omp instance or a past conversation show its session title, in the draft and the sent message, instead of a bare pid or session id
+- Typing `@` and part of a title finds running omp instances of other projects too, not only this project's
 - A failed turn whose session bookkeeping throws is still saved and emitted as `message_end`, instead of leaving JSON and RPC output with only its `message_start`
 - Errors omp throws itself are no longer logged as provider errors, and ACP reports them as `Agent run failed` instead of `Provider request failed`
 - Tern selector resolution now acts on the first visible match instead of a hidden duplicate ahead of it
