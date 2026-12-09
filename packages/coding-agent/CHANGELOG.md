@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `STAV_API_KEY` to the `--help` environment list for the Stav provider ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

@@ -1,0 +1,31 @@
+// Stav (stav.ai): an EU-sovereign, OpenAI-compatible AI gateway. Each
+// workspace sets a policy (where requests may run, zero data retention, no
+// training) that the gateway enforces per request. `/v1/models` lists the
+// workspace's own Routers next to the catalogue, so nothing is bundled:
+// discovery is credential-scoped and authoritative. Ids are
+// `<creator>/<model>`; `auto` is the workspace's default Router,
+// `auto:<place>` pins it to a place (`auto:eea`), and
+// `@<workspace>/<router>` is a named one.
+
+provider "stav" {
+	// `auto` is listed for every key that can reach a chat model.
+	default-model "auto"
+	env "STAV_API_KEY"
+	base-url "https://api.stav.ai/v1"
+	dynamic-models-authoritative #true
+	// One id can be served by several hosts at different limits; `/v1/models`
+	// states the smallest limit that holds wherever the request is routed.
+	skip-cross-provider-reference-fills #true
+	discovery label="Stav"
+	// `auto:eea` is a different route from `auto`, not a thinking level: an
+	// unlisted pin must not fall back to the unpinned Router.
+	selector-colon-literal #true
+
+	// A Router picks its model per request, so `/v1/models` states no limits
+	// for it. A limit the gateway does state still wins. Thinking is left to
+	// the gateway's own `stav_supports_thinking` flag: the routed model decides.
+	models "auto" "auto:*" "@*" {
+		context-window-fallback 128000
+		max-tokens-fallback 32000
+	}
+}

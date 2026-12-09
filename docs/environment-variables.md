@@ -134,6 +134,7 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `OTARI_API_KEY`                       | Otari gateway auth                                 | Using `otari` provider                                         | Workspace key (plain, no region); `/login otari` asks for the region (US, EU, or custom) instead |
 | `OTARI_BASE_URL`                      | Otari API root override                            | Using `otari` provider                                         | API root including its prefix (`https://eu.api.otari.ai/api/v1` for EU, `https://host.example.com/api/v1` self-hosted); skips the `/login otari` region prompt and redirects discovery and requests for credentials that store no region |
 | `VERDA_INFERENCE_API_KEY`             | Verda Inference auth                               | Using `verda` provider                                         | Project-scoped key; validated against `https://inference.verda.com/v1/models` |
+| `STAV_API_KEY`                        | Stav gateway auth                                  | Using `stav` provider                                          | Workspace key with the `inference:chat` and `inference:models` scopes; validated against `https://api.stav.ai/v1/models`; omp does not track Stav spend (prices are per token in the workspace's currency), so check it in the Stav portal |
 
 ### GitHub/Copilot tokens
 

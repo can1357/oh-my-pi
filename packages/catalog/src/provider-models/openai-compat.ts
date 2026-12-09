@@ -5671,6 +5671,46 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/**
+ * Stav: the key's `/v1/models` roster, with the workspace's own Routers, is the
+ * whole catalog. Prices are left at zero: Stav quotes them per token in the
+ * workspace's own currency, not in dollars, so omp does not track Stav spend;
+ * the Stav portal shows it.
+ */
+export function stavModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("stav")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "stav",
+		defaultBaseUrl,
+		config,
+		// Ids name a Router or a model the gateway may serve from several hosts,
+		// so a published per-model effort ladder does not describe them.
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("stav", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => {
+			// Embedding, rerank, audio, image and Responses-only rows do not serve chat.
+			if (Array.isArray(entry.stav_surfaces) && !entry.stav_surfaces.includes("chat")) return false;
+			return !isExcludedModel("stav", model.id);
+		},
+		// Router rows (`auto`, `auto:<place>`, `@<workspace>/<router>`) state no
+		// limits; `providers/stav.kdl` supplies their fallbacks and thinking.
+		mapModel: (entry, defaults) => ({
+			...defaults,
+			name: toModelName(entry.name, defaults.name),
+			reasoning: entry.stav_supports_thinking === true,
+			input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+			contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
+			maxTokens: toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens),
+		}),
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;

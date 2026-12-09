@@ -529,6 +529,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * Unassigned: the id has no implied revision and must be written in full.
 	 */
 	"selector-revision-suffix": { key: "selectorRevisionSuffix", set: "catalog", shape: "scalar" },
+	/**
+	 * A `:suffix` on this host's ids is part of the id, not a thinking level
+	 * (Stav's region-pinned Router `auto:eea`): a selector whose suffix names
+	 * no listed id stays unresolved instead of falling back to the base id.
+	 */
+	"selector-colon-literal": { key: "selectorColonLiteral", set: "catalog", shape: "scalar", values: [true, false] },
 	"hosted-image": { key: "hostedImage", set: "catalog", shape: "scalar", values: [true, false] },
 	/** How the model line bills an input image; shape and formulas in `./image-tokenization`. */
 	"image-tokenization": { key: "imageTokenization", set: "catalog", shape: "object" },
@@ -626,6 +632,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"limits-patch": { key: "limitsPatch", set: "catalog", shape: "object" },
 	/** Seeds `maxTokens` only when the row reports none; applied after `limits-patch`. */
 	"max-tokens-fallback": { key: "maxTokensFallback", set: "catalog", shape: "scalar" },
+	/** Seeds `contextWindow` only when the row reports none; applied after `limits-patch`. */
+	"context-window-fallback": { key: "contextWindowFallback", set: "catalog", shape: "scalar" },
 	/** Most output tokens the host serves: a larger reported `maxTokens` is lowered to it; an unknown one stays unknown. */
 	"max-tokens-ceiling": { key: "maxTokensCeiling", set: "catalog", shape: "scalar" },
 	"long-context-cost": { key: "longContext", set: "catalog", shape: "object" },

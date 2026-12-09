@@ -346,6 +346,10 @@ export function applyCatalogCorrections(
 	if (typeof maxTokensFallback === "number" && model.maxTokens === null) {
 		model.maxTokens = maxTokensFallback;
 	}
+	const contextWindowFallback = catalog.contextWindowFallback;
+	if (typeof contextWindowFallback === "number" && model.contextWindow === null) {
+		model.contextWindow = contextWindowFallback;
+	}
 	const maxTokensCeiling = catalog.maxTokensCeiling;
 	if (typeof maxTokensCeiling === "number" && model.maxTokens !== null && model.maxTokens > maxTokensCeiling) {
 		model.maxTokens = maxTokensCeiling;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models and Routers (`auto`, `auto:eea`, `@workspace/router`) discovered from `https://api.stav.ai/v1/models` ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
+- Added the `context-window-fallback` catalog rule, which seeds `contextWindow` only when the row reports none, and `selector-colon-literal`, which keeps an unknown `:suffix` on a host whose ids carry literal colon parts from falling back to the base id ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
 ## [19.4.10] - 2026-12-09
 
 ### Added

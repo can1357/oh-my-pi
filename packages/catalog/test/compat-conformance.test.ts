@@ -26,6 +26,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"arkanecloud",
 	"bifrost",
 	"modal",
+	// stav: credential-scoped `/v1/models` (workspace Routers), dynamic-models-authoritative.
+	"stav",
 	// KDL seeds served at runtime (factory-droid `bundle="never"`; the others gain rows at the next regen).
 	"factory-droid",
 	"refuseless",

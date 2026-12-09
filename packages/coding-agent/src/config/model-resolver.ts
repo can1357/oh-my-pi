@@ -1180,6 +1180,11 @@ function parseModelPatternInPool(
 
 	// Invalid suffix - recurse on prefix and warn
 	const result = parseModelPatternInPool(prefix, availableModels, context, options);
+	// On a host whose ids carry literal `:suffix` parts (a region-pinned
+	// `auto:eea`), the base id is a different, wider route: never substitute it.
+	if (result.model && resolveCatalogPolicy(result.model).selectorColonLiteral === true) {
+		return { model: undefined, thinkingLevel: undefined, warning: undefined, explicitThinkingLevel: false };
+	}
 	if (result.model) {
 		return {
 			model: result.model,
