@@ -66,6 +66,7 @@ import type {
 } from "../network";
 import { normalizeAllowedDomains, urlMatcher } from "../network";
 import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import { formatSelectorMatchHint } from "../selector-wait";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
 import { DEFAULT_STYLE_PROPERTIES } from "../queries";
 import { extractReadableFromHtml, type ReadableFormat } from "../readable";
@@ -1631,7 +1632,9 @@ export class TernTab implements InProcessRunTab {
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
-						: `the page is at ${this.#url}`,
+						: waitUntil !== "domcontentloaded" && this.#url !== BLANK_URL && this.#url !== opts.startUrl
+							? `the page is at ${this.#url} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`
+							: `the page is at ${this.#url}`,
 			},
 		);
 		const mainResponses = this.#network
@@ -1670,8 +1673,10 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** {@link goto}, resolving the main document's response (null when none was reported). */
-	async gotoResponse(url: string, opts?: { waitUntil?: WaitUntil; timeoutMs?: number }): Promise<TernResponse | null> {
+	async gotoResponse(address: string, opts?: { waitUntil?: WaitUntil; timeoutMs?: number }): Promise<TernResponse | null> {
 		const timeoutMs = opts?.timeoutMs ?? resolveOpTimeouts(this.#cellMs).budgetBound;
+		// A relative address (an `href` attribute read off the page) resolves against the shown page.
+		const url = URL.canParse(address) || !URL.canParse(address, this.#url) ? address : new URL(address, this.#url).href;
 		// A Tern web view never reloads an unchanged address (Terns before the fix answer the
 		// `goto` and report no navigation, so the wait would never end). Reloading is what a goto
 		// to the shown address means anyway, and what Tern's own address field does: `nav reload`
@@ -1996,9 +2001,29 @@ export class TernTab implements InProcessRunTab {
 	async #locate(spec: TernSelector, frame: FramePath): Promise<{ ref: DomRef; count: number } | null> {
 		if (spec.engine === "ref") return { ref: spec.ref, count: 1 };
 		if (spec.engine === "id") return { ref: this.#observedRef(spec.id), count: 1 };
+		// The first visible match, as Chromium's handle resolution picks: pages keep hidden
+		// duplicates (mobile/desktop variants, closed modals) ahead of the one on screen.
+		const visible = await this.#query(spec, frame, { limit: 1, visibleOnly: true });
+		const shown = visible.nodes[0]?.ref;
+		if (shown !== undefined) return { ref: shown, count: visible.total };
 		const { nodes, total } = await this.#query(spec, frame, { limit: 1 });
 		const ref = nodes[0]?.ref;
 		return ref === undefined ? null : { ref, count: total };
+	}
+
+	/** A covering node for a refusal: tag, id, classes and the start of its text, so an unnamed backdrop is recognizable. */
+	async #describeCover(node: DomNode): Promise<string> {
+		if (node.ref === undefined) return describeDomNode(node);
+		const read = await this.#dom({ read: "query", by: "ref", value: node.ref, limit: 1, include: ["text", "attributes"] }).catch(
+			() => undefined,
+		);
+		const full = read?.nodes[0];
+		if (!full) return describeDomNode(node);
+		const id = full.attributes?.id ? `#${full.attributes.id}` : "";
+		const classes = (full.attributes?.class ?? "").split(/\s+/).filter(Boolean).slice(0, 3).map(c => `.${c}`).join("");
+		const text = (full.text ?? "").replace(/\s+/g, " ").trim();
+		const said = !node.name && text ? ` saying ${JSON.stringify(text.length > 120 ? `${text.slice(0, 120)}…` : text)}` : "";
+		return `${describeDomNode(node)}${id}${classes}${said}`;
 	}
 
 	/**
@@ -2030,6 +2055,7 @@ export class TernTab implements InProcessRunTab {
 			let wheels = 0;
 			let recentred = false;
 			let last: TargetFailure | undefined;
+			let coveredBy: DomNode | undefined;
 			while (Date.now() < deadline) {
 				let found: { ref: DomRef; count: number } | null;
 				let resolved: DomResolved | undefined;
@@ -2080,6 +2106,7 @@ export class TernTab implements InProcessRunTab {
 				} else {
 					last = { reason: resolved.state, count: found.count };
 					if (resolved.state === "covered" && resolved.coveredBy) {
+						coveredBy = resolved.coveredBy;
 						last.detail = describeDomNode(resolved.coveredBy);
 					}
 					if (
@@ -2108,6 +2135,7 @@ export class TernTab implements InProcessRunTab {
 				await untilAborted(this.#signal, () => Bun.sleep(delay));
 				delay = Math.min(250, Math.round(delay * 1.5));
 			}
+			if (last?.reason === "covered" && coveredBy) last.detail = await this.#describeCover(coveredBy);
 			throw targetTimeout(label, Date.now() - started, last);
 		});
 	}
@@ -2123,19 +2151,51 @@ export class TernTab implements InProcessRunTab {
 		frame: FramePath,
 		state: DomWaitState,
 		timeoutMs: number,
+		failFast = false,
 	): Promise<DomNode[]> {
+		const started = Date.now();
 		let left = timeoutMs;
 		let query = await this.#queryFor(spec, frame);
 		if (!query) {
 			// An ARIA ref the kit does not know matches nothing, and nothing to wait on until it does.
 			if (state === "hidden" || state === "detached") return [];
-			const started = Date.now();
 			query = await this.#poll(label, timeoutMs, async () => (await this.#queryFor(spec, frame)) ?? undefined);
 			left = Math.max(1, timeoutMs - (Date.now() - started));
 		}
-		const waited = await this.#dom({ read: "wait", for: query, state, timeout: left }, left + WAIT_REPLY_GRACE_MS);
+		// Without an explicit `{ timeout }`, a selector that still matches nothing after
+		// ZERO_MATCH_FAIL_FAST_MS fails fast, as on Chromium: the wrong page or a consent wall
+		// should cost seconds, not the whole cell.
+		if (failFast && (state === "attached" || state === "visible") && left > ZERO_MATCH_FAIL_FAST_MS) {
+			const first = await this.#waitRead(label, timeoutMs, { read: "wait", for: query, state, timeout: ZERO_MATCH_FAIL_FAST_MS });
+			if (first.matched) return first.nodes ?? [];
+			if ((await this.#query(spec, frame, { limit: 1 })).nodes.length === 0) {
+				throw new ToolError(`${label} failed fast after ${Date.now() - started}ms${formatSelectorMatchHint(0)}`);
+			}
+			left = Math.max(1, timeoutMs - (Date.now() - started));
+		}
+		const waited = await this.#waitRead(label, timeoutMs, { read: "wait", for: query, state, timeout: left });
 		if (!waited.matched) throw new ToolError(`${label} timed out after ${timeoutMs}ms`);
 		return waited.nodes ?? [];
+	}
+
+	/**
+	 * One native `wait` read. Its reply deadline is clamped to the cell budget, so a wait that uses
+	 * the whole budget can lose the race to the transport timer; that timeout still reads as the
+	 * helper's own (`tab.waitForText("…") timed out after …`), not as a bare protocol op.
+	 */
+	async #waitRead(
+		label: string,
+		timeoutMs: number,
+		request: Extract<DomRequest, { read: "wait" }>,
+	): Promise<DomReply<Extract<DomRequest, { read: "wait" }>>> {
+		try {
+			return await this.#dom(request, (request.timeout ?? timeoutMs) + WAIT_REPLY_GRACE_MS);
+		} catch (error) {
+			if (error instanceof TernError && error.kind === "timeout") {
+				throw new ToolError(`${label} timed out after ${timeoutMs}ms`);
+			}
+			throw error;
+		}
 	}
 
 	/** What a handle holds for the element a native wait matched: its ref (of a `visible` wait, the first visible match's). */
@@ -2606,7 +2666,14 @@ export class TernTab implements InProcessRunTab {
 	/** Scroll the element into view (on native reads with trusted wheels, and only when no part of it shows). */
 	async scrollIntoView(selector: string | TernSelector): Promise<void> {
 		const spec = this.#spec(selector);
-		await this.#target(`tab.scrollIntoView(${describe(selector)})`, spec, "point", null);
+		try {
+			await this.#target(`tab.scrollIntoView(${describe(selector)})`, spec, "point", null);
+		} catch (error) {
+			// The wheel cannot reach an element in a nested scroller (a filter drawer): scroll the DOM instead.
+			if (!(this.#native && error instanceof ToolError && error.message.includes("outside the viewport"))) throw error;
+			await this.evaluateOnElement(spec, "el => el.scrollIntoView({ block: 'center', inline: 'nearest' })", [], null);
+			return;
+		}
 		if (!this.#native) await this.#kit("scrollIntoView", [spec]);
 	}
 
@@ -2644,7 +2711,14 @@ export class TernTab implements InProcessRunTab {
 			}
 		}
 		const spec = this.#spec(selector);
-		await this.#target(`tab.uploadFile(${describe(selector)})`, spec, "upload", null);
+		const label = `tab.uploadFile(${describe(selector)})`;
+		// A file input is filled through the chooser, not clicked: styled pages hide it behind a
+		// label or button, so it only has to exist.
+		await this.waitForSelectorIn(spec, undefined, null);
+		const fileInput = await this.#onKit(spec, null, (kitSpec, kitFrame) =>
+			this.#kit<boolean>("isFileInput", [kitSpec], kitFrame),
+		);
+		if (!fileInput) await this.#target(label, spec, "upload", null);
 		await this.#onKit(spec, null, async (kitSpec, kitFrame) => {
 			if (await this.#kit<boolean>("isFileInput", [kitSpec], kitFrame)) {
 				await this.#pull();
@@ -2773,9 +2847,27 @@ export class TernTab implements InProcessRunTab {
 	 * reads: until an element's rendered text contains it (ignoring case), or
 	 * with `exact` equals it.
 	 */
-	async waitForText(text: string, opts: { timeout?: number; selector?: string; exact?: boolean } = {}): Promise<void> {
-		const label = `tab.waitForText(${JSON.stringify(text)})`;
+	async waitForText(
+		text: string | RegExp,
+		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
+	): Promise<void> {
+		const label = `tab.waitForText(${text instanceof RegExp ? String(text) : JSON.stringify(text)})`;
 		const timeoutMs = resolveWaitTimeout(this.#cellMs, opts.timeout);
+		if (text instanceof RegExp) {
+			// A pattern has no native text query: test the rendered text of the page (or `selector`).
+			const scope = opts.selector ?? null;
+			await this.#poll(label, timeoutMs, async () =>
+				(await this.#eval(
+					"function (source, flags, scope) { const root = scope ? document.querySelector(scope) : document.body; return !!root && new RegExp(source, flags).test(root.innerText); }",
+					[text.source, text.flags.replace("g", ""), scope],
+					"page",
+					null,
+				)) === true
+					? true
+					: undefined,
+			);
+			return;
+		}
 		const root = opts.selector ? this.#spec(opts.selector) : null;
 		if (this.#native) {
 			let left = timeoutMs;
@@ -2785,20 +2877,17 @@ export class TernTab implements InProcessRunTab {
 				within = (await this.#waitNative(label, root, null, "attached", timeoutMs))[0]?.ref;
 				left = Math.max(1, timeoutMs - (Date.now() - started));
 			}
-			const waited = await this.#dom(
-				{
-					read: "wait",
-					for: {
-						by: "text",
-						value: text,
-						...(opts.exact ? { exact: true } : {}),
-						...(within === undefined ? {} : { root: within }),
-					},
-					state: "attached",
-					timeout: left,
+			const waited = await this.#waitRead(label, timeoutMs, {
+				read: "wait",
+				for: {
+					by: "text",
+					value: text,
+					...(opts.exact ? { exact: true } : {}),
+					...(within === undefined ? {} : { root: within }),
 				},
-				left + WAIT_REPLY_GRACE_MS,
-			);
+				state: "attached",
+				timeout: left,
+			});
 			if (!waited.matched) throw new ToolError(`${label} timed out after ${timeoutMs}ms`);
 			return;
 		}
@@ -2822,7 +2911,7 @@ export class TernTab implements InProcessRunTab {
 		const label = `tab.waitFor(${describe(selector)})`;
 		const timeoutMs = resolveWaitTimeout(this.#cellMs, opts?.timeout);
 		if (this.#native) {
-			const nodes = await this.#waitNative(label, spec, frame, "visible", timeoutMs);
+			const nodes = await this.#waitNative(label, spec, frame, "visible", timeoutMs, opts?.timeout === undefined);
 			return new TernElementHandle(this, await this.#waitedSpec(spec, frame, nodes, true), frame);
 		}
 		await this.#poll(label, timeoutMs, async () =>
@@ -2855,6 +2944,7 @@ export class TernTab implements InProcessRunTab {
 				frame,
 				state,
 				timeoutMs,
+				opts?.timeout === undefined,
 			);
 			if (state === "hidden") return null;
 			return new TernElementHandle(this, await this.#waitedSpec(spec, frame, nodes, state === "visible"), frame);
@@ -3145,7 +3235,15 @@ export class TernTab implements InProcessRunTab {
 					null,
 				);
 			}
-			const answer = await this.#op("capture", fields);
+			let answer: unknown;
+			try {
+				answer = await this.#op("capture", fields);
+			} catch (error) {
+				// Right after a navigation, scroll or resize the page may not have committed a frame yet: give it one more.
+				if (!(error instanceof Error && error.message.includes("drew no frame"))) throw error;
+				await Bun.sleep(250);
+				answer = await this.#op("capture", fields);
+			}
 			if (!isRecord(answer) || typeof answer.data !== "string")
 				throw new ToolError(`${this.product} capture answered without image data`);
 			return Buffer.from(answer.data, "base64");

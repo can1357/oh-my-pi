@@ -177,6 +177,7 @@ describe("TernTab on native DOM reads", () => {
 			by: "text",
 			value: "Sign in",
 			limit: 1,
+			visibleOnly: true,
 		});
 		expect(fake.requests[1]!.op).toMatchObject({ read: "resolve", ref: "e1-5", action: "click", stable: 2 });
 		expect(inputEvents(fake)).toEqual([CLICK_AT_40_20]);
