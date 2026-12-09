@@ -14,7 +14,13 @@ import { logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../../utils/render-utils";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
-import type { CDPSession, ElementHandle, ElementScreenshotOptions, Page } from "puppeteer-core";
+import type {
+	CDPSession,
+	ElementHandle,
+	ElementScreenshotOptions,
+	Page,
+	ScreenshotOptions as PuppeteerScreenshotOptions,
+} from "puppeteer-core";
 import {
 	DEFAULT_MIN_DIMENSION,
 	paddedMapping,
@@ -46,6 +52,12 @@ export interface ScreenshotOptions {
 /** Encodings tab.screenshot() can capture in. */
 export type ScreenshotFormat = "png" | "jpeg" | "webp";
 
+/** Options shared by Puppeteer and the in-process page facades. */
+export type PageScreenshotOptions = Pick<
+	PuppeteerScreenshotOptions,
+	"encoding" | "fullPage" | "path" | "quality" | "type"
+>;
+
 const SCREENSHOT_FORMATS: readonly ScreenshotFormat[] = ["png", "jpeg", "webp"];
 const SCREENSHOT_OPTION_KEYS = [
 	"selector",
@@ -58,6 +70,54 @@ const SCREENSHOT_OPTION_KEYS = [
 	"threshold",
 	"path",
 ] as const satisfies readonly (keyof ScreenshotOptions)[];
+const PAGE_SCREENSHOT_OPTION_KEYS = [
+	"encoding",
+	"fullPage",
+	"path",
+	"quality",
+	"type",
+] as const satisfies readonly (keyof PageScreenshotOptions)[];
+
+/** Validate facade options, allowing an extra option that the backend honors. */
+export function validatePageScreenshotOptions(
+	opts: PageScreenshotOptions,
+	backend: string,
+	extraOption?: string,
+): void {
+	for (const key in opts) {
+		if (key !== extraOption && !PAGE_SCREENSHOT_OPTION_KEYS.some(option => option === key)) {
+			throw new ToolError(
+				`page.screenshot() option ${JSON.stringify(key)} is not supported on the ${backend} backend`,
+			);
+		}
+	}
+	if (opts.encoding !== undefined && opts.encoding !== "binary" && opts.encoding !== "base64") {
+		throw new ToolError('page.screenshot() encoding must be "binary" or "base64"');
+	}
+	if (opts.fullPage !== undefined && typeof opts.fullPage !== "boolean") {
+		throw new ToolError("page.screenshot() fullPage must be a boolean");
+	}
+	if (opts.path !== undefined && (typeof opts.path !== "string" || !opts.path)) {
+		throw new ToolError("page.screenshot() path must be a non-empty file path");
+	}
+	if (opts.type !== undefined && !SCREENSHOT_FORMATS.includes(opts.type)) {
+		throw new ToolError(`page.screenshot() type must be one of ${SCREENSHOT_FORMATS.join(", ")}`);
+	}
+}
+
+/** Use the explicit image type, or infer it from the resolved destination. */
+export function pageScreenshotType(dest: string | undefined, type?: ScreenshotFormat): ScreenshotFormat {
+	if (type !== undefined) return type;
+	switch (dest === undefined ? "" : path.extname(dest).toLowerCase()) {
+		case ".jpg":
+		case ".jpeg":
+			return "jpeg";
+		case ".webp":
+			return "webp";
+		default:
+			return "png";
+	}
+}
 
 /** The MIME type of a capture in `format`. */
 export function screenshotMime(format: ScreenshotFormat): ScreenshotCapture["mimeType"] {
