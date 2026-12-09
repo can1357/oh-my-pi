@@ -182,7 +182,9 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				windowsHide: true,
+				// agy only disables auto-update for the exact lowercase literal "true" ("1" is ignored).
+				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
 			},
 		);
 		child = process;
