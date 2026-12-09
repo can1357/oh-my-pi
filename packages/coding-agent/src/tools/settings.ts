@@ -488,8 +488,8 @@ export const cfgToolsApprovalMode = register({
 });
 
 // Which keys answer an approval prompt in the interactive TUI.
-//   "default" — Enter takes the highlighted choice, arrows move it; with a draft, Enter
-//               sends it (denying the pending calls).
+//   "default" — Enter takes the highlighted choice, arrows move it; sending a draft
+//               denies or queues according to tools.approvalMessageBehavior.
 //   "strict"  — only a click, `app.approval.approve` and Esc answer; Enter does nothing.
 export const cfgToolsApprovalKeys = register({
 	id: "tools.approvalKeys",
@@ -507,13 +507,42 @@ export const cfgToolsApprovalKeys = register({
 				value: "default",
 				label: "Default",
 				description:
-					"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.",
+					"Enter takes the highlighted choice; sending a draft denies or queues according to Approval Messages.",
 			},
 			{
 				value: "strict",
 				label: "Strict",
 				description:
 					"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.",
+			},
+		],
+	},
+});
+
+// Whether messages sent during interactive UI approvals deny the calls or leave them open.
+export const cfgToolsApprovalMessageBehavior = register({
+	id: "tools.approvalMessageBehavior",
+	type: "enum",
+	values: ["deny", "queue"] as const,
+	default: "deny",
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Approval Messages",
+		description:
+			"Sending a message while interactive UI tool approvals wait. 'Deny and steer' denies pending calls and steers the turn. 'Queue' leaves approval decisions independent and delivers the message at the next tool-batch boundary. ACP permission prompts are unaffected.",
+		options: [
+			{
+				value: "deny",
+				label: "Deny and steer",
+				description:
+					"Send steering and deny pending approvals, including later approvals from the same tool batch.",
+			},
+			{
+				value: "queue",
+				label: "Queue",
+				description:
+					"Queue messages in delivery order without approving or denying calls; answer each approval separately.",
 			},
 		],
 	},

@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Sending a message while a tool approval is waiting now queues the message without approving or denying the call; the approval remains open for a separate choice ([#22271](https://github.com/can1357/oh-my-pi/pull/22271) by [@jerabekfilip](https://github.com/jerabekfilip)).
+- Added opt-in `tools.approvalMessageBehavior: queue` to queue messages while tool approvals wait without approving or denying calls; the default remains deny-and-steer. Held-key repeats no longer send drafts or answer approval prompts ([#22271](https://github.com/can1357/oh-my-pi/pull/22271) by [@jerabekfilip](https://github.com/jerabekfilip)).
 - `/modelpreset` opens on the preset in use and filters as you type ([#22210](https://github.com/can1357/oh-my-pi/issues/22210))
 - `/annotate` on a local file pastes `path:line — note` lines instead of the whole file ([#22158](https://github.com/can1357/oh-my-pi/issues/22158))
 - `/session` counts calls whose provider reported no token counts ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))

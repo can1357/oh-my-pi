@@ -1,8 +1,8 @@
 /**
- * A tool approval waiting in the main session keeps the composer mounted. A
- * message typed there queues in the session that asked, leaving approval to a
- * separate choice. When viewing a subagent, that submission must still reach
- * the main session instead of the focused child.
+ * A tool approval waiting in the main session keeps the composer mounted. Its
+ * submissions steer that session, denying pending approvals by default or
+ * leaving them open in opt-in queue mode. When viewing a subagent, the message
+ * must still reach the main session instead of the focused child.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
