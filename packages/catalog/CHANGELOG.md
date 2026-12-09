@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Added
 
 - Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.

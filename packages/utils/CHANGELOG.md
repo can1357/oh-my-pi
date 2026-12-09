@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Breaking Changes
 
 - Removed `@oh-my-pi/pi-utils/xml`. Use `Bun.XML.parse` to parse XML documents.

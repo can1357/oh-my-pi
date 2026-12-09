@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Breaking Changes
 
 - The Bash tool no longer accepts `async`. Use `cmd &` to return immediately; `notify` watches output without backgrounding the command. Bash and eval now share a 60-second foreground window, and `async.enabled`, `bash.autoBackground.*`, and `eval.autoBackground.*` have been removed.

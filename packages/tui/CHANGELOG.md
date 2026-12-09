@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Changed
 
 - JSON views display long arrays more compactly: scalar values appear ten per row, boolean arrays use a ■/□ strip and show counts and positions of the less common value when collapsed, and arrays spanning more than 50 rows are grouped into index ranges with previews.
