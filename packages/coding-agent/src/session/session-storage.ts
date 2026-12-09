@@ -287,13 +287,15 @@ export interface SessionStorage {
 	 * transcript path without `.jsonl`: the saved draft, the draft-only marker,
 	 * subagent transcripts) to the same place below the destination's. A key
 	 * whose destination this storage's index already holds stays at the
-	 * source, as a file-storage merge leaves a name taken on both sides; a
-	 * destination key another process wrote after this storage loaded its
-	 * index is replaced, as {@link rename} replaces. Resolves with the renames it
-	 * made, the transcript's first, so the caller can move them back. When a
-	 * rename fails, it tries to move back those it made; a failed rollback
-	 * reports both paths. Optional: a backend whose keys are local files omits
-	 * it, and `SessionManager.moveTo()` renames the file and directory on disk.
+	 * source, as a file-storage merge leaves a name taken on both sides. A
+	 * destination key is replaced, as {@link rename} replaces, when another
+	 * process wrote it after this storage loaded its index or, on an indexed
+	 * storage, when this process writes it after the check and before that
+	 * key's rename runs. Resolves with the renames it made, the transcript's
+	 * first, so the caller can move them back. When a rename fails, it tries to
+	 * move back those it made; a failed rollback reports both paths. Optional: a
+	 * backend whose keys are local files omits it, and `SessionManager.moveTo()`
+	 * renames the file and directory on disk.
 	 */
 	renameSessionWithArtifacts?(sessionPath: string, nextSessionPath: string): Promise<[string, string][]>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
