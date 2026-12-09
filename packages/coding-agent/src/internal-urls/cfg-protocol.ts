@@ -67,7 +67,7 @@ const REDACTED = "<redacted>";
 /** Tree listings keep only the description's first sentence, capped here; single-setting reads show it whole. */
 const TREE_COMMENT_MAX_CHARS = 120;
 
-const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
 	env: "environment variable",
 	runtime: "session override",
 	overlay: "--config overlay",

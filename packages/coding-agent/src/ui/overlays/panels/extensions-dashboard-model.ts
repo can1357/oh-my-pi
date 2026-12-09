@@ -82,6 +82,12 @@ export class ExtensionDashboardModel {
 	#refresh = 0;
 	#unsubscribers: (() => void)[] = [];
 	#rev = 0;
+	/** Disabled ids only a higher settings layer supplies; the panel cannot re-enable them. */
+	#locked: ReadonlySet<string> = new Set();
+	/** Settings layer owning the effective disable list, for the blocked switch's reason. */
+	#lockOwner = "";
+	/** Requested disabled state of ids whose toggle a higher settings layer overrode, until the effective state matches. */
+	#overridden = new Map<string, boolean>();
 
 	private constructor(
 		readonly runtime: ExtensionDashboardRuntime,
@@ -111,12 +117,14 @@ export class ExtensionDashboardModel {
 				},
 				onToggle: (id, enabled) => this.#toggleExtension(id, enabled),
 				onMasterToggle: id => this.#toggleProvider(id),
+				blockedReason: ext => this.#blockedReason(ext),
 				masterSwitchProvider: null,
 				mcpSource: runtime.mcpSource,
 				toolSource,
 			},
 			Math.max(3, terminal.size().rows - 9),
 		);
+		this.#refreshLocks();
 		this.list.setFocused(true);
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.#unsubscribers.push(...runtime.subscribeMcpChanges(() => this.touch()));
@@ -228,17 +236,25 @@ export class ExtensionDashboardModel {
 			void this.#toggleMcp(id, enabled);
 			return;
 		}
-		const disabled = this.runtime.getDisabledExtensions().slice();
-		const at = disabled.indexOf(id);
-		if (enabled && at !== -1) {
-			disabled.splice(at, 1);
-			this.runtime.setDisabledExtensions(disabled);
-		} else if (!enabled && at === -1) {
-			disabled.push(id);
-			this.runtime.setDisabledExtensions(disabled);
-		}
-		this.#applyDisabled(disabled);
+		if (!this.runtime.setExtensionDisabled(id, !enabled)) this.#overridden.set(id, !enabled);
+		this.#refreshLocks();
+		this.#applyDisabled(this.runtime.getDisabledExtensions());
 		void this.#reload();
+	}
+
+	#refreshLocks(): void {
+		const { ids, owner } = this.runtime.getLockedDisabledExtensions();
+		this.#locked = ids;
+		this.#lockOwner = owner;
+		if (this.#overridden.size === 0) return;
+		const disabled = new Set(this.runtime.getDisabledExtensions());
+		for (const [id, requested] of this.#overridden) if (disabled.has(id) === requested) this.#overridden.delete(id);
+	}
+
+	#blockedReason(ext: Extension): string | undefined {
+		if (ext.state === "disabled" && this.#locked.has(ext.id)) return `Disabled by ${this.#lockOwner}`;
+		if (this.#overridden.has(ext.id)) return `Overridden by ${this.#lockOwner}`;
+		return undefined;
 	}
 
 	async #toggleMcp(id: string, enabled: boolean): Promise<void> {
@@ -259,12 +275,10 @@ export class ExtensionDashboardModel {
 			logger.warn("Failed to apply MCP toggle to live manager", { name, enabled, error: String(error) });
 		}
 		// A legacy `mcp:<name>` disable flag must not outlive a re-enable.
-		const stored = this.runtime.getDisabledExtensions().slice();
-		const at = stored.indexOf(id);
-		if (enabled && at !== -1) {
-			stored.splice(at, 1);
-			this.runtime.setDisabledExtensions(stored);
-			this.#applyDisabled(stored);
+		if (enabled && this.runtime.getDisabledExtensions().includes(id)) {
+			if (!this.runtime.setExtensionDisabled(id, false)) this.#overridden.set(id, false);
+			this.#refreshLocks();
+			this.#applyDisabled(this.runtime.getDisabledExtensions());
 		}
 		await this.#reload();
 	}
@@ -287,6 +301,7 @@ export class ExtensionDashboardModel {
 		const current = this.tabs[this.activeTab]?.id;
 		const extensions = await this.runtime.loadExtensions(this.runtime.getDisabledExtensions());
 		if (token !== this.#refresh) return;
+		this.#refreshLocks();
 		const providerId = current ?? "all";
 		this.tabs = providerTabs(extensions, this.runtime.getProviders());
 		this.extensions = extensions;
