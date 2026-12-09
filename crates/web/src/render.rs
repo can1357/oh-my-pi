@@ -553,6 +553,24 @@ fn visible_in(nodes: &[dom::Node], root: Range<usize>, dropped: &[bool]) -> Stri
 mod tests {
 	use super::*;
 
+	#[test]
+	fn hidden_editor_surfaces_are_not_source_blocks() {
+		for hidden in [Hidden::Drop, Hidden::Reachable] {
+			let rendered = render(
+				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n\
+				 <textarea>editable copy</textarea></div><pre>visible sample</pre>\
+				 <div class='v-note-read-model'><pre>inactive copy</pre></div>\
+				 <div class='v-note-read-model show'><pre>active read view</pre></div>",
+				None,
+				&Options { mode: Mode::Full, hidden, ..Options::default() },
+			);
+			assert_eq!(
+				rendered.content,
+				"editable copy\n\n```\nvisible sample\n```\n\n```\nactive read view\n```\n",
+			);
+		}
+	}
+
 	fn page() -> String {
 		let prose: String = (0..8).fold(String::new(), |mut prose, i| {
 			let _ = write!(
