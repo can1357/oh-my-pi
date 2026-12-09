@@ -15,7 +15,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
-import { type AgentMetricsSummary, type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
@@ -205,9 +205,9 @@ export interface AgentRegistryApi {
 	/** Every alive non-advisor agent except `id`. */
 	listVisibleTo(id: string): AgentRef[];
 	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
-	isRunning(ref: AgentRecordLike): boolean;
+	isRunning(ref: AgentRef): boolean;
 	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
-	syncSessionStatus(id: string, session: AgentSessionHandle, options?: { reconcileIdle?: boolean }): () => void;
+	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
 	/** Subscribe to registry events; returns the unsubscribe function. */
 	onChange(listener: RegistryListener): () => void;
 }
@@ -536,19 +536,14 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * Whether a ref's claimed running state is corroborated by its attached live session:
 	 * its run is open, streaming or paused until a job, child or peer message resumes it.
 	 */
-	isRunning(ref: AgentRecordLike): boolean {
+	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
 		// An agent run elsewhere has no local session to corroborate; its extension keeps `status` true.
 		return ref.runsElsewhere === true || ref.session?.runStartedAt !== undefined;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */
-	syncSessionStatus(id: string, session: AgentSessionHandle, options?: { reconcileIdle?: boolean }): () => void {
-		if (session.runStartedAt !== undefined) {
-			this.setStatus(id, "running", session);
-		} else if (options?.reconcileIdle) {
-			this.setStatus(id, "idle", session);
-		}
+	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
 		const unsubscribe = session.subscribeRunState(status => {
 			this.setStatus(id, status, session);
 		});

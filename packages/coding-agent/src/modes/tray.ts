@@ -21,7 +21,6 @@ import {
 	type TspTrayStatus,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { isSubagentDisplayRunning } from "../registry/agent-hub-types";
 import { hubModel } from "../ui/overlays/pickers/agent-hub-model";
 import {
 	isActive,
@@ -113,8 +112,6 @@ export interface TrayInput {
 	 * any work, which the tray must not read as running.
 	 */
 	reviving(id: string): boolean;
-	/** Whether `ref` is corroborated as running (defaults to `ref.status === "running"` when omitted). */
-	isRunning?(ref: AgentRecordLike): boolean;
 	readonly now: number;
 }
 
@@ -132,7 +129,6 @@ export interface TraySources {
 	readonly canFocus: boolean;
 	/** Agents being opened for viewing (see {@link TrayInput.reviving}). */
 	readonly reviving: ReadonlySet<string>;
-	readonly isRunning?: (ref: AgentRecordLike) => boolean;
 }
 
 /** The tray's input from the live registries and the main session's jobs. */
@@ -163,7 +159,6 @@ export function collectTrayInput(sources: TraySources): TrayInput {
 		// read-only transcripts that focusing never opens.
 		canOpen: ref => sources.canFocus && ref.kind === "sub" && (ref.session !== null || ref.sessionFile !== null),
 		reviving: id => sources.reviving.has(id),
-		...(sources.isRunning ? { isRunning: sources.isRunning } : {}),
 		now: Date.now(),
 	};
 }
@@ -273,8 +268,7 @@ interface TapeLog {
 
 /** Whether the registry says `ref` is a subagent at work (not merely being revived to be viewed). */
 function registryRunning(input: TrayInput, ref: AgentRecordLike | undefined): boolean {
-	if (!ref || ref.kind !== "sub" || input.reviving(ref.id)) return false;
-	return isSubagentDisplayRunning({ isRunning: input.isRunning }, ref);
+	return ref?.kind === "sub" && ref.status === "running" && !input.reviving(ref.id);
 }
 
 /** The card state an agent's observer session and registry ref add up to; undefined when it gets no card of that kind. */

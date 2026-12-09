@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { buildTrayItems, collectTrayInput, TrayMemory } from "@oh-my-pi/pi-coding-agent/modes/tray";
-import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
-import type { AgentHubRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
-import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type SubagentLifecyclePayload,
@@ -13,13 +13,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { attachIrcWakeTurnMonitor, runSubagentFollowUpTurn } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as streamingOutput from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-
+import { fakeSession, taskAgent } from "../helpers/ucodingagen9";
 afterEach(() => vi.restoreAllMocks());
 
 describe("subagent lifecycle settlement and running-state accuracy", () => {
@@ -76,28 +76,30 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				name: "First",
 				task: "hold slot",
 			});
-			expect(firstRes.details?.async?.state).toBe("running");
+			try {
+				expect(firstRes.details?.async?.state).toBe("running");
 
-			const updates: TaskToolDetails[] = [];
-			const secondRes = await tool.execute(
-				"call-2",
-				{ agent: "task", name: "Second", task: "queued on permit" },
-				undefined,
-				update => {
-					if (update.details) updates.push(update.details);
-				},
-			);
-			const secondJobId = secondRes.details!.async!.jobId;
-			const secondJob = manager.getJob(secondJobId)!;
+				const updates: TaskToolDetails[] = [];
+				const secondRes = await tool.execute(
+					"call-2",
+					{ agent: "task", name: "Second", task: "queued on permit" },
+					undefined,
+					update => {
+						if (update.details) updates.push(update.details);
+					},
+				);
+				const secondJobId = secondRes.details!.async!.jobId;
+				const secondJob = manager.getJob(secondJobId)!;
 
-			// Cancel the second job before the first releases the concurrency slot.
-			manager.cancel(secondJobId);
-			await secondJob.promise.catch(() => {});
+				// Cancel the second job before the first releases the concurrency slot.
+				manager.cancel(secondJobId);
+				await secondJob.promise.catch(() => {});
 
-			const last = updates.at(-1) ?? (secondJob.latestDetails as TaskToolDetails | undefined);
-			expect(last?.progress?.[0]?.status).toBe("aborted");
-
-			blockingFirst.resolve();
+				const last = updates.at(-1) ?? (secondJob.latestDetails as TaskToolDetails | undefined);
+				expect(last?.progress?.[0]?.status).toBe("aborted");
+			} finally {
+				blockingFirst.resolve();
+			}
 			await manager.waitForAll();
 		} finally {
 			await manager.dispose();
@@ -165,101 +167,144 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 		}
 	});
 
-	it("reconciles attached idle session at syncSessionStatus boundary while keeping isRunning strict for local refs", () => {
-		const registry = new AgentRegistry();
-		let runListener: ((state: "running" | "idle") => void) | undefined;
-		const idleSession = {
-			runStartedAt: undefined,
-			subscribeRunState: (fn: (state: "running" | "idle") => void) => {
-				runListener = fn;
-				return () => {
-					runListener = undefined;
+	it("settles follow-up observer after onPromptBusy republish when an intervening wake settled the same id", async () => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		const bus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(bus, bus);
+		const lifecyclePayloads: SubagentLifecyclePayload[] = [];
+		bus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload => {
+			lifecyclePayloads.push(payload as SubagentLifecyclePayload);
+		});
+
+		const agentId = "FollowUpRepublishAgent";
+		let wakeObserver:
+			| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
+			| undefined;
+		let promptAttempts = 0;
+		let wakeSettled: Promise<void> | undefined;
+
+		const fake = fakeSession({
+			onPrompt: async session => {
+				promptAttempts += 1;
+				if (promptAttempts === 1) {
+					throw new AgentBusyError();
+				}
+				const msg: AssistantMessage = {
+					role: "assistant",
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: "follow-up complete" }],
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now(),
 				};
+				session.say(msg);
 			},
-		};
-		registry.register({
-			id: "ColdRevived",
-			displayName: "ColdRevived",
-			kind: "sub",
-			parentId: MAIN_AGENT_ID,
-			status: "running",
-			session: idleSession as never,
+			onWaitForIdle: async () => {
+				if (!wakeSettled) {
+					const finishWake = wakeObserver?.([{ role: "user", content: "wake up", timestamp: Date.now() }]);
+					if (!finishWake) throw new Error("wake-turn observer was not registered");
+					const wakeMsg: AssistantMessage = {
+						role: "assistant",
+						api: "anthropic-messages",
+						provider: "anthropic",
+						model: "claude-sonnet-4-5",
+						content: [{ type: "text", text: "wake complete" }],
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+					fake.say(wakeMsg);
+					wakeSettled = Promise.resolve(finishWake(undefined)).then(() => {});
+				}
+				await wakeSettled;
+			},
+			extra: {
+				setIrcWakeTurnObserver(fn: typeof wakeObserver) {
+					wakeObserver = fn;
+				},
+				setWorkPoolYieldItems: async () => {},
+				trackIrcReply: () => {},
+				isParentIrcSteer: () => false,
+				waitForTurnObservations: async () => {
+					await wakeSettled;
+				},
+			},
 		});
 
-		// Before syncSessionStatus, ref.status was "running" even though session.runStartedAt is undefined.
-		expect(getRunningSubagentBadgeAgentIds(registry)).toEqual([]);
-		const trayInput = collectTrayInput({
-			observers: { getSessions: () => [] },
-			refs: registry.list(),
-			isRunning: ref => registry.isRunning(ref as never),
-			manager: undefined,
-			snapshot: () => null,
-			irc: undefined,
-			showAgents: true,
-			canFocus: true,
-			reviving: new Set(),
-		});
-		expect(trayInput.isRunning?.(registry.get("ColdRevived")!)).toBe(false);
+		try {
+			AgentRegistry.global().register({
+				id: agentId,
+				displayName: agentId,
+				kind: "sub",
+				session: fake.session,
+				status: "idle",
+			});
+			attachIrcWakeTurnMonitor(fake.session, {
+				id: agentId,
+				agent: taskAgent,
+				eventBus: bus,
+				subagentEventBus: bus,
+			});
 
-		// Attaching syncSessionStatus without reconcileIdle preserves status; with reconcileIdle: true it reconciles to idle.
-		const unsubNoReconcile = registry.syncSessionStatus("ColdRevived", idleSession as never);
-		expect(registry.get("ColdRevived")?.status).toBe("running");
-		unsubNoReconcile();
-		const unsub = registry.syncSessionStatus("ColdRevived", idleSession as never, { reconcileIdle: true });
-		expect(registry.get("ColdRevived")?.status).toBe("idle");
-		expect(runListener).toBeDefined();
-		unsub();
+			// Force finalizeRunResult to throw on the follow-up turn (after the wake turn already settled).
+			const truncateSpy = vi.spyOn(streamingOutput, "truncateTail");
+			let truncateCalls = 0;
+			truncateSpy.mockImplementation((text, options) => {
+				truncateCalls += 1;
+				if (truncateCalls === 2) {
+					throw new Error("follow-up finalizeRunResult boom");
+				}
+				return {
+					content: text,
+					truncated: false,
+					truncatedBy: undefined,
+					totalLines: text ? text.split("\n").length : 0,
+					totalBytes: Buffer.byteLength(text, "utf8"),
+					outputLines: text ? text.split("\n").length : 0,
+					outputBytes: Buffer.byteLength(text, "utf8"),
+					lastLinePartial: false,
+					firstLineExceedsLimit: false,
+					maxLines: options?.maxLines ?? 2000,
+					maxBytes: options?.maxBytes ?? 51200,
+				};
+			});
 
-		const guestRef = {
-			id: "GuestSub",
-			displayName: "GuestSub",
-			kind: "sub" as const,
-			status: "running" as const,
-			session: null,
-			sessionFile: null,
-			createdAt: 0,
-			lastActivity: 0,
-		};
-		const guestLikeRegistry: AgentHubRegistry = {
-			list: () => [guestRef],
-			get: id => (id === "GuestSub" ? guestRef : undefined),
-			onChange: () => () => {},
-		};
-		expect(getRunningSubagentBadgeAgentIds(guestLikeRegistry)).toEqual(["GuestSub"]);
-	});
+			await expect(
+				runSubagentFollowUpTurn({
+					id: agentId,
+					agent: taskAgent,
+					message: "follow-up",
+					eventBus: bus,
+					subagentEventBus: bus,
+				}),
+			).rejects.toThrow("follow-up finalizeRunResult boom");
 
-	it("does not classify pre-launch refs as finished in buildTrayItems", () => {
-		const registry = new AgentRegistry();
-		registry.register({
-			id: "PreLaunch",
-			displayName: "PreLaunch",
-			kind: "sub",
-			parentId: MAIN_AGENT_ID,
-			status: "running",
-			session: null,
-		});
-		registry.register({
-			id: "FinishedSub",
-			displayName: "FinishedSub",
-			kind: "sub",
-			parentId: MAIN_AGENT_ID,
-			status: "idle",
-			session: null,
-		});
-
-		const trayInput = collectTrayInput({
-			observers: { getSessions: () => [] },
-			refs: registry.list(),
-			isRunning: ref => registry.isRunning(ref as never),
-			manager: undefined,
-			snapshot: () => null,
-			irc: undefined,
-			showAgents: true,
-			canFocus: true,
-			reviving: new Set(),
-		});
-		const built = buildTrayItems(trayInput, new TrayMemory());
-		const doneItem = built.items.find(item => "entries" in item);
-		expect(doneItem && "entries" in doneItem ? doneItem.entries.map(entry => entry.id) : []).toEqual(["FinishedSub"]);
+			expect(promptAttempts).toBe(2);
+			expect(lifecyclePayloads.map(p => p.status)).toEqual(["started", "started", "completed", "started", "failed"]);
+			expect(observers.getActiveSubagentCount()).toBe(0);
+			expect(observers.getSession(agentId)?.status).toBe("failed");
+		} finally {
+			observers.dispose();
+			AgentRegistry.resetGlobalForTests();
+			AgentLifecycleManager.resetGlobalForTests();
+		}
 	});
 });
