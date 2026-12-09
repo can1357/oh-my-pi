@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed a pre-painted hyperlink splitting when its OSC 8 target contains Markdown-sensitive characters, such as `@` in an email-like path
 - Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
 ## [19.4.9] - 2026-12-08
