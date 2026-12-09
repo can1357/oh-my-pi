@@ -152,7 +152,7 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
-export type { ShakeMode, ShakeResult } from "./shake-types";
+export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
  * Prewalk switches an active session one-way from its starting model to a
