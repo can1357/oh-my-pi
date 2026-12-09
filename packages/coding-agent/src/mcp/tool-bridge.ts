@@ -14,7 +14,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
-import { formatApprovalArguments } from "../tools/approval";
+import { formatApprovalArguments } from "../permissions";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";

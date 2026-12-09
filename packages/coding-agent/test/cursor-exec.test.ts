@@ -29,6 +29,7 @@ import {
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import {
 	bridgeToolMap,
 	createBridgeEditTool,
@@ -1001,6 +1002,50 @@ describe("CursorExecHandlers MCP resources", () => {
 		expect(await Bun.file(path.join(inner, "deep/new/file.txt")).text()).toBe("payload");
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"refuses a download whose parent is swapped for an outward symlink during the fetch",
+		async () => {
+			// Containment is checked before the MCP fetch; the write must re-verify after it.
+			const { inner, outside } = await nestedWorkspace();
+			const sub = path.join(inner, "sub");
+			await fs.mkdir(sub);
+			const h = bridge({
+				cwd: inner,
+				getToolContext: yolo,
+				mcpResources: filesResources(async (_name, uri) => {
+					await fs.rename(sub, path.join(cwd, "sub-moved"));
+					await fs.symlink(outside, sub);
+					return { contents: [{ uri, text: "payload" }] };
+				}),
+			});
+			await expect(download(h, "sub/file.txt")).rejects.toThrow(/changed after it was authorized/);
+			expect(await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: outside }))).toEqual([]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a download whose parent is swapped during the fetch for another directory inside the workspace",
+		async () => {
+			// Staying inside the workspace is not enough: policy judged `sub/`, so the write must land there.
+			const { inner } = await nestedWorkspace();
+			const sub = path.join(inner, "sub");
+			const other = path.join(inner, "restricted");
+			await fs.mkdir(sub);
+			await fs.mkdir(other);
+			const h = bridge({
+				cwd: inner,
+				getToolContext: yolo,
+				mcpResources: filesResources(async (_name, uri) => {
+					await fs.rename(sub, path.join(cwd, "sub-moved"));
+					await fs.symlink(other, sub);
+					return { contents: [{ uri, text: "payload" }] };
+				}),
+			});
+			await expect(download(h, "sub/file.txt")).rejects.toThrow(/changed after it was authorized/);
+			expect(await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: other }))).toEqual([]);
+		},
+	);
+
 	it("overwrites an existing download target in place", async () => {
 		// The `O_NOFOLLOW` open must still truncate a previous download rather than fail or append.
 		let payload = "a much longer first payload";
@@ -1512,6 +1557,50 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 			expect(res.toolName).toBe("edit");
 			expect(calls).toEqual([{ path: "local://PLAN.md", content: "# Plan\n" }]);
 		} finally {
+			await removeWithRetries(workspace);
+		}
+	});
+
+	it("combines reason, directions, and suggested_tool on direct-write nudge without interactive repeat hint", async () => {
+		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-nudge-"));
+		const policyId = "cursor-direct-write-nudge-test";
+		try {
+			const target = path.join(workspace, "keep.txt");
+			await Bun.write(target, "keep");
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			permissionService.registerInlinePolicy({
+				id: policyId,
+				scope: "user",
+				workspaceCwd: workspace,
+				source: `package omp.permissions
+import rego.v1
+nudge contains {
+	"rule_id": "test.cursor_delete_nudge",
+	"nudge_key": "cursor_delete_nudge",
+	"reason": "Avoid deleting tracked files directly.",
+	"directions": "Archive or update the file instead.",
+	"suggested_tool": "edit",
+} if {
+	input.channel == "cursor"
+	input.subject.name == "delete"
+}
+`,
+			});
+			const handlers = new CursorExecHandlers({
+				cwd: workspace,
+				tools: new Map<string, Tool>(),
+				getToolContext: () => ({ settings, toolNames: ["edit"] }) as AgentToolContext,
+			});
+			const delRes = await handlers.delete({ path: "keep.txt", toolCallId: "del-nudge-1" });
+			expect(delRes.isError).toBe(true);
+			const text = delRes.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+			expect(text).toContain("Avoid deleting tracked files directly.");
+			expect(text).toContain("Alternative approach: Archive or update the file instead.");
+			expect(text).toContain("Suggested tool: `edit`");
+			expect(text).not.toContain("repeat it to request user approval");
+			expect(await Bun.file(target).text()).toBe("keep");
+		} finally {
+			permissionService.unregisterInlinePolicy(policyId, "user");
 			await removeWithRetries(workspace);
 		}
 	});

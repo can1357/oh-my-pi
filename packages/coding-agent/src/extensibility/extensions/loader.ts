@@ -17,16 +17,20 @@ import type {
 	TSchema,
 } from "@oh-my-pi/pi-ai";
 import { type KeyId } from "../../config/keybindings/key-id";
-import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEacces, isEnoent, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
+import { validateRegoPolicy } from "@oh-my-pi/pi-natives";
+import { isProviderEnabled } from "../../capability";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
 import { loadCapability } from "../../discovery";
+import { legacyProviderAllowed } from "../../discovery/agent-plugin-format";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import { approvalCacheKeyForPath, permissionService } from "../../permissions";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
@@ -36,7 +40,7 @@ import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
-import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
+import { getEnabledPlugins, getOperatorPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
@@ -50,6 +54,7 @@ import type {
 	ExtensionContext,
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
+	InlinePolicyDeclaration,
 	LoadExtensionsResult,
 	MessageRenderer,
 	PreparedExtension,
@@ -264,6 +269,48 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	registerFileDeleteFallback(handler: FileDeleteFallbackHandler): void {
 		this.extension.fileDeleteFallbackHandlers.push(handler);
+	}
+	registerPolicy(spec: { id: string; source: string }): void {
+		// Prefer explicit discovery provenance when available; fall back to checking BOTH logical
+		// (against logicalCwd) and canonical (against canonCwd) paths so symlinked project extensions
+		// cannot escalate to `user` scope even when cwd itself traverses a symlink (e.g. macOS /var).
+		let scope: "user" | "project";
+		if (this.extension.scope) {
+			scope = this.extension.scope;
+		} else {
+			const isProjectPath = (rawPath: string, baseCwd: string, agentDir: string): boolean => {
+				if (pathIsWithinLexical(baseCwd, rawPath)) return true;
+				if (rawPath.includes(`${path.sep}.omp${path.sep}`) || rawPath.includes(`${path.sep}.pi${path.sep}`)) {
+					let dir = baseCwd;
+					while (true) {
+						const parent = path.dirname(dir);
+						if (parent === dir) return false;
+						dir = parent;
+						const relAncestor = path.relative(dir, rawPath);
+						if (relAncestor.startsWith(`.omp${path.sep}`) || relAncestor.startsWith(`.pi${path.sep}`)) {
+							return !pathIsWithinLexical(agentDir, rawPath);
+						}
+					}
+				}
+				return false;
+			};
+			const logicalCwd = path.resolve(this.cwd);
+			const canonCwd = approvalCacheKeyForPath(logicalCwd);
+			const logicalAgentDir = path.resolve(permissionService.resolveAgentDir(undefined));
+			const canonAgentDir = approvalCacheKeyForPath(logicalAgentDir);
+			const logicalExt = path.resolve(logicalCwd, this.extension.path);
+			const canonExt = approvalCacheKeyForPath(path.resolve(this.extension.resolvedPath));
+			scope =
+				isProjectPath(logicalExt, logicalCwd, logicalAgentDir) || isProjectPath(canonExt, canonCwd, canonAgentDir)
+					? "project"
+					: "user";
+		}
+		validateRegoPolicy(spec.id, spec.source);
+		const declaration: InlinePolicyDeclaration = { id: spec.id, source: spec.source, scope };
+		this.extension.inlinePolicies ??= [];
+		this.extension.inlinePolicies.push(declaration);
+		// Each bound ExtensionRunner publishes its own registration into the process-global PermissionService.
+		for (const listener of this.extension.inlinePolicyListeners ?? []) listener(declaration);
 	}
 
 	registerCommand(
@@ -486,10 +533,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 /**
  * Create an Extension object with empty collections.
  */
-function createExtension(extensionPath: string, resolvedPath: string): Extension {
+function createExtension(extensionPath: string, resolvedPath: string, scope?: "user" | "project"): Extension {
 	return {
 		path: extensionPath,
 		resolvedPath,
+		...(scope ? { scope } : {}),
 		handlers: new Map(),
 		tools: new Map(),
 		toolRegistrationListeners: new Set(),
@@ -516,8 +564,10 @@ async function runExtensionFactory(
 	factory: ExtensionFactory,
 	api: ExtensionAPI,
 	runtime: IExtensionRuntime,
+	extension?: Extension,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
+	const policyCountCheckpoint = extension?.inlinePolicies?.length ?? 0;
 
 	try {
 		await factory(api);
@@ -527,12 +577,19 @@ async function runExtensionFactory(
 			runtime.pendingProviderRegistrations.length,
 			...providerRegistrationCheckpoint,
 		);
+		if (extension?.inlinePolicies && extension.inlinePolicies.length > policyCountCheckpoint) {
+			extension.inlinePolicies.splice(policyCountCheckpoint);
+		}
 		throw error;
 	}
 }
 
 /** Import one extension module and resolve its factory without binding it to a session. */
-export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
+export async function importExtensionModule(
+	extensionPath: string,
+	cwd: string,
+	scope?: "user" | "project",
+): Promise<PreparedExtension> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
@@ -543,14 +600,21 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 				path: extensionPath,
 				factory: null,
 				resolvedPath,
+				...(scope ? { scope } : {}),
 				error: `Extension does not export a valid factory function: ${extensionPath}`,
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return { path: extensionPath, factory, resolvedPath, ...(scope ? { scope } : {}), error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+		return {
+			path: extensionPath,
+			factory: null,
+			resolvedPath,
+			...(scope ? { scope } : {}),
+			error: `Failed to load extension: ${message}`,
+		};
 	}
 }
 
@@ -566,9 +630,9 @@ async function bindExtension(
 		return { extension: null, error: imported.error };
 	}
 	try {
-		const extension = createExtension(extensionPath, imported.resolvedPath);
+		const extension = createExtension(extensionPath, imported.resolvedPath, imported.scope);
 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
+		await withHostGuard(() => runExtensionFactory(factory, api, runtime, extension));
 
 		return { extension, error: null };
 	} catch (err) {
@@ -586,10 +650,12 @@ export async function loadExtensionFromFactory(
 	eventBus: EventBus,
 	runtime: IExtensionRuntime,
 	name = "<inline>",
+	scope?: "user" | "project",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
+	if (scope) extension.scope = scope;
 	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-	await runExtensionFactory(factory, api, runtime);
+	await runExtensionFactory(factory, api, runtime, extension);
 	return extension;
 }
 
@@ -602,12 +668,18 @@ export async function loadExtensionFromFactory(
  * (last-wins collisions, shared runtime flag defaults) stay deterministic.
  */
 export async function loadExtensions(
-	paths: string[],
+	paths: Array<string | DiscoveredExtensionEntry>,
 	cwd: string,
 	eventBus?: EventBus,
 	runtime?: IExtensionRuntime,
 ): Promise<LoadExtensionsResult> {
-	const preparedExtensions = await Promise.all(paths.map(extPath => importExtensionModule(extPath, cwd)));
+	const preparedExtensions = await Promise.all(
+		paths.map(entry =>
+			typeof entry === "string"
+				? importExtensionModule(entry, cwd)
+				: importExtensionModule(entry.path, cwd, entry.scope),
+		),
+	);
 	return bindPreparedExtensions(preparedExtensions, cwd, eventBus, runtime);
 }
 
@@ -661,8 +733,19 @@ const CONFIGURED_EXTENSION_DIRECTORY_OPTIONS = {
 	},
 };
 
-async function discoverHooksInPackageRoot(root: string): Promise<string[]> {
-	const hooks: string[] = [];
+/** Capability provider that surfaces package `hooks/` (`discovery/omp-plugins.ts`). */
+const OMP_PLUGINS_PROVIDER_ID = "omp-plugins";
+
+/** Hook factory in a package's `hooks/pre|post/`, with its `disabledExtensions` id as the `omp-plugins` provider spells it. */
+interface PackageHook {
+	path: string;
+	id: string;
+}
+
+async function discoverHooksInPackageRoot(root: string): Promise<PackageHook[]> {
+	const hooks: PackageHook[] = [];
+	// Same eligibility as the `omp-plugins` hook provider: fatally invalid Agent Plugins roots load nothing.
+	if (!(await legacyProviderAllowed(root, "other"))) return hooks;
 	for (const hookType of ["pre", "post"]) {
 		const hookDir = path.join(root, "hooks", hookType);
 		let entries: fs1.Dirent[];
@@ -674,7 +757,8 @@ async function discoverHooksInPackageRoot(root: string): Promise<string[]> {
 		}
 		for (const entry of entries) {
 			if ((entry.isFile() || entry.isSymbolicLink()) && isExtensionFile(entry.name)) {
-				hooks.push(path.join(hookDir, entry.name));
+				const tool = entry.name.slice(0, entry.name.lastIndexOf("."));
+				hooks.push({ path: path.join(hookDir, entry.name), id: `hook:${hookType}:${tool}:${entry.name}` });
 			}
 		}
 	}
@@ -709,13 +793,19 @@ export interface PackageExtensionModule {
 export async function listPackageExtensionModules(
 	configuredPaths: readonly string[],
 	cwd: string,
-	options: { plugins: boolean; configuredLevel?: "user" | "project" },
+	options: {
+		plugins: boolean;
+		configuredLevel?: "user" | "project";
+		/** Level reported for plugin entries instead of the plugin's install scope. */
+		pluginLevel?: "project";
+		home?: string;
+	},
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
-		for (const plugin of await getEnabledPlugins(cwd)) {
+		for (const plugin of await getEnabledPlugins(cwd, { home: options.home })) {
 			for (const entry of resolvePluginExtensionPaths(plugin)) {
-				modules.push({ path: entry, level: plugin.scope, toggleable: true });
+				modules.push({ path: entry, level: options.pluginLevel ?? plugin.scope, toggleable: true });
 			}
 		}
 	}
@@ -758,98 +848,215 @@ export interface DiscoverExtensionPathOptions {
 	ambient?: boolean;
 	/** Include ambient hook factories. Disable for read-only catalog commands. */
 	includeAmbientHooks?: boolean;
+	/** Provenance level for `configuredPaths` (defaults to `"user"`). */
+	configuredLevel?: "user" | "project";
+	/** Explicit operator CLI/API paths (always `"user"` provenance, never downgraded by `configuredLevel`). */
+	explicitPaths?: readonly string[];
+	/** Operator-authority configured extension paths, preserved even when project `extensions` replaces the array. */
+	operatorConfiguredPaths?: readonly string[];
+	/** Operator-authority disabled extension IDs; when supplied, project disables cannot hide operator extensions. */
+	operatorDisabledExtensionIds?: readonly string[];
+	/** Operator-authority disabled capability provider IDs; prevents project `disabledProviders` hiding operator extensions/hooks. */
+	operatorDisabledProviders?: readonly string[];
+	/** Home whose user plugin root supplies installed plugins (defaults to the user's). */
+	home?: string;
 }
 
-export async function discoverExtensionPaths(
-	configuredPaths: string[],
+export interface DiscoveredExtensionEntry {
+	path: string;
+	scope?: "user" | "project";
+}
+
+export async function discoverExtensionEntries(
+	configuredPaths: readonly string[],
 	cwd: string,
 	disabledExtensionIds?: string[],
 	options: DiscoverExtensionPathOptions = {},
-): Promise<string[]> {
-	const allPaths: string[] = [];
-	const seen = new Set<string>();
+): Promise<DiscoveredExtensionEntry[]> {
+	const allEntries: DiscoveredExtensionEntry[] = [];
+	const seen = new Map<string, number>();
 	const disabled = new Set(disabledExtensionIds ?? []);
-	const loadOptions = disabledExtensionIds ? { cwd, disabledExtensions: disabledExtensionIds } : { cwd };
+	const operatorDisabled = new Set(options.operatorDisabledExtensionIds ?? disabledExtensionIds ?? []);
+	const operatorDisabledProviders = options.operatorDisabledProviders
+		? new Set(options.operatorDisabledProviders)
+		: undefined;
+	const capabilityDisabled = options.operatorDisabledExtensionIds
+		? [...options.operatorDisabledExtensionIds]
+		: disabledExtensionIds;
+	const loadOptions = {
+		cwd,
+		...(capabilityDisabled ? { disabledExtensions: capabilityDisabled } : {}),
+		...(operatorDisabledProviders ? { includeDisabledProviders: true } : {}),
+	};
 
-	const isDisabledName = (name: string): boolean => disabled.has(`extension-module:${name}`);
-
+	const isDisabledName = (name: string, scope?: "user" | "project"): boolean =>
+		(scope === "user" ? operatorDisabled : disabled).has(`extension-module:${name}`);
+	const isProviderAllowed = (providerId: string | undefined, scope: "user" | "project"): boolean => {
+		if (!providerId) return true;
+		if (scope === "user") {
+			return operatorDisabledProviders ? !operatorDisabledProviders.has(providerId) : true;
+		}
+		return operatorDisabledProviders ? isProviderEnabled(providerId) : true;
+	};
 	// Key on the real file so a symlink and its target load once, e.g. an
 	// extensions/ symlink plus the same file passed with --extension. Missing
 	// paths keep their lexical key so the loader still reports them.
-	const addPath = async (extPath: string): Promise<void> => {
+	// Operator ("user") provenance always upgrades an earlier project symlink pointing to the same target.
+	const addPath = async (extPath: string, scope?: "user" | "project"): Promise<void> => {
 		const resolved = path.resolve(extPath);
 		const key = await fs.realpath(resolved).catch(() => resolved);
-		if (!seen.has(key)) {
-			seen.add(key);
-			allPaths.push(extPath);
+		const existingIdx = seen.get(key);
+		if (existingIdx === undefined) {
+			seen.set(key, allEntries.length);
+			allEntries.push({ path: extPath, ...(scope ? { scope } : {}) });
+		} else if (scope === "user" && allEntries[existingIdx]!.scope !== "user") {
+			allEntries[existingIdx] = { path: extPath, scope: "user" };
 		}
 	};
 
-	const addPaths = async (paths: string[]): Promise<void> => {
+	const addPaths = async (paths: string[], scope?: "user" | "project"): Promise<void> => {
 		for (const extPath of paths) {
-			if (isDisabledName(getExtensionNameFromPath(extPath))) continue;
-			await addPath(extPath);
+			if (isDisabledName(getExtensionNameFromPath(extPath), scope)) continue;
+			await addPath(extPath, scope);
 		}
 	};
 
 	const ambient = options.ambient !== false;
 	if (ambient) {
 		// 1. Discover extension modules via capability API (native .omp/.pi only).
-		// Scope the load to the native provider — the extension-module capability
-		// also has claude/codex/opencode providers, and their items were
-		// discarded here anyway (see #4198). The provider filter skips the walk
-		// entirely instead of running three foreign directory scans and dropping
-		// the results.
+		// Keep all non-disabled user-level entries from `discovered.all` so an untrusted
+		// repo extension with the same filename or `disabledProviders` can never shadow an operator extension.
 		const discovered = await loadCapability<ExtensionModule>(extensionModuleCapability.id, {
 			...loadOptions,
 			providers: ["native"],
 		});
-		for (const ext of discovered.items) {
-			await addPath(ext.path);
+		for (const ext of [...discovered.items, ...discovered.all.filter(e => e.level === "user")]) {
+			const scope = ext.level === "user" ? "user" : "project";
+			if (!isProviderAllowed(ext._source?.provider, scope)) continue;
+			if (isDisabledName(getExtensionNameFromPath(ext.path), scope)) continue;
+			await addPath(ext.path, scope);
 		}
 	}
 
-	// 2. Discover JS/TS hook factories and bind them through the extension
-	// runner, which owns the current runtime event bus. Non-ambient discovery
-	// scans only this invocation's configured package roots; it must not consult
-	// settings, installed packages, or process-global CLI injection state.
+	// Operator package roots and user-root plugins come from operator inputs alone, so a project
+	// `extensions` replacement or `.omp/plugin-overrides.json` can never hide their policy factories.
+	const operatorPlugins = ambient ? await getOperatorPlugins({ home: options.home }) : [];
+
+	// 2. Discover JS/TS hook factories and bind them through the extension runner.
 	if (ambient) {
 		if (options.includeAmbientHooks !== false) {
 			const hooks = await loadCapability<Hook>(hookCapability.id, loadOptions);
-			for (const hookPath of hooks.items
-				.map(hook => hook.path)
-				.filter(hookPath => isExtensionFile(path.basename(hookPath)))) {
-				await addPath(hookPath);
+			const isDisabledHook = (hook: Hook, scope: "user" | "project"): boolean =>
+				(scope === "user" ? operatorDisabled : disabled).has(`hook:${hook.type}:${hook.tool}:${hook.name}`);
+			for (const hook of [...hooks.items, ...hooks.all.filter(h => h.level === "user")]) {
+				const scope = hook.level === "user" ? "user" : "project";
+				if (!isProviderAllowed(hook._source?.provider, scope)) continue;
+				if (isDisabledHook(hook, scope)) continue;
+				if (isExtensionFile(path.basename(hook.path))) {
+					await addPath(hook.path, scope);
+				}
+			}
+			const packageHooksAllowed = operatorDisabledProviders
+				? !operatorDisabledProviders.has(OMP_PLUGINS_PROVIDER_ID)
+				: isProviderEnabled(OMP_PLUGINS_PROVIDER_ID);
+			if (packageHooksAllowed) {
+				const operatorRoots = [
+					...(options.explicitPaths ?? []).map(root => resolvePath(root, cwd)),
+					...(options.operatorConfiguredPaths ?? []).map(root => resolvePath(root, cwd)),
+					...operatorPlugins.map(plugin => plugin.path),
+				];
+				for (const root of operatorRoots) {
+					for (const hook of await discoverHooksInPackageRoot(root)) {
+						if (operatorDisabled.has(hook.id)) continue;
+						await addPath(hook.path, "user");
+					}
+				}
 			}
 		}
 	} else {
+		const hookPaths = async (root: string): Promise<string[]> =>
+			(await discoverHooksInPackageRoot(resolvePath(root, cwd))).map(hook => hook.path);
+		for (const explicitPath of options.explicitPaths ?? []) {
+			await addPaths(await hookPaths(explicitPath), "user");
+		}
+		for (const operatorPath of options.operatorConfiguredPaths ?? []) {
+			await addPaths(await hookPaths(operatorPath), "user");
+		}
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			await addPaths(await hookPaths(configuredPath), options.configuredLevel ?? "user");
 		}
 	}
 
-	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
-	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
-		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
-		await addPath(module.path);
+	for (const plugin of operatorPlugins) {
+		await addPaths(resolvePluginExtensionPaths(plugin), "user");
 	}
 
-	return allPaths;
+	// 3–4. Installed-plugin entries (ambient only), explicit operator paths, operator-configured paths, then merged configured paths.
+	// Project-filtered `getEnabledPlugins` honors `.omp/plugin-overrides.json`, so its entries are project-chosen
+	// (`pluginLevel: "project"`); operator plugin factories were added above as `"user"` and win the dedup.
+	let includePlugins = ambient;
+	if (options.explicitPaths?.length) {
+		for (const module of await listPackageExtensionModules(options.explicitPaths, cwd, {
+			plugins: includePlugins,
+			configuredLevel: "user",
+			pluginLevel: "project",
+			home: options.home,
+		})) {
+			if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path), module.level)) continue;
+			await addPath(module.path, module.level);
+		}
+		includePlugins = false;
+	}
+	if (options.operatorConfiguredPaths?.length) {
+		for (const module of await listPackageExtensionModules(options.operatorConfiguredPaths, cwd, {
+			plugins: includePlugins,
+			configuredLevel: "user",
+			pluginLevel: "project",
+			home: options.home,
+		})) {
+			if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path), module.level)) continue;
+			await addPath(module.path, module.level);
+		}
+		includePlugins = false;
+	}
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, {
+		plugins: includePlugins,
+		configuredLevel: options.configuredLevel ?? "user",
+		pluginLevel: "project",
+		home: options.home,
+	})) {
+		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path), module.level)) continue;
+		await addPath(module.path, module.level);
+	}
+
+	return allEntries;
+}
+
+export async function discoverExtensionPaths(
+	configuredPaths: readonly string[],
+	cwd: string,
+	disabledExtensionIds?: string[],
+	options: DiscoverExtensionPathOptions = {},
+): Promise<string[]> {
+	const entries = await discoverExtensionEntries(configuredPaths, cwd, disabledExtensionIds, options);
+	return entries.map(e => e.path);
 }
 
 /**
  * Discover and load extensions from standard locations. Composed of
- * {@link discoverExtensionPaths} (FS scan) + {@link loadExtensions}
+ * {@link discoverExtensionEntries} (FS scan with provenance) + {@link bindPreparedExtensions}
  * (per-session binding).
  */
 export async function discoverAndLoadExtensions(
-	configuredPaths: string[],
+	configuredPaths: readonly string[],
 	cwd: string,
 	eventBus?: EventBus,
 	disabledExtensionIds?: string[],
 	options: DiscoverExtensionPathOptions = {},
 ): Promise<LoadExtensionsResult> {
-	const paths = await discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds, options);
-	return loadExtensions(paths, cwd, eventBus);
+	const entries = await discoverExtensionEntries(configuredPaths, cwd, disabledExtensionIds, options);
+	const preparedExtensions = await Promise.all(
+		entries.map(entry => importExtensionModule(entry.path, cwd, entry.scope)),
+	);
+	return bindPreparedExtensions(preparedExtensions, cwd, eventBus);
 }

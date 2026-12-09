@@ -1,9 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { GoalTool, type GoalToolInput } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { buildToolPermissionRequest, permissionService } from "../../src/permissions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 
 function goalState(goal: Partial<Goal> = {}, enabled = goal.status !== "paused"): GoalModeState {
@@ -151,9 +152,15 @@ describe("GoalTool", () => {
 
 	it("auto-approves every op in write mode; always-ask prompts only for goal changes (#14368)", () => {
 		const tool = new GoalTool({} as ToolSession);
+		const writeSettings = Settings.isolated({ "tools.approvalMode": "write" });
+		const askSettings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const cwd = process.cwd();
 		for (const op of ["get", "create", "complete", "pause", "resume", "drop"]) {
-			expect(resolveApproval(tool, { op }, "write").policy).toBe("allow");
-			expect(resolveApproval(tool, { op }, "always-ask").policy).toBe(op === "get" ? "allow" : "prompt");
+			const req = buildToolPermissionRequest({ sessionId: "goal-tool-test", tool, args: { op }, cwd });
+			expect(permissionService.evaluateSync(req, { settings: writeSettings, cwd }).action).toBe("approve");
+			expect(permissionService.evaluateSync(req, { settings: askSettings, cwd }).action).toBe(
+				op === "get" ? "approve" : "prompt",
+			);
 		}
 	});
 });

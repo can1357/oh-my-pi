@@ -7,34 +7,37 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
-	type ApprovalOutcome,
-	approvalRestrictions,
-	denyError,
-	extensionAnswerable,
-	recordApprovalGrant,
-	buildApprovalPrompt,
-	resolveApproval,
-	resolveApprovalFromContext,
-	sessionApprovalScope,
+	buildToolApprovalPromptText,
+	buildToolPermissionRequest,
+	createAiPermissionJudge,
+	executeTimeApprovalSettings,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	permissionService,
+	type PreparedPermissionPrompt,
+	presentApproval,
+	preparePermissionPrompt,
+	resolvePermissionPromptOutcome,
+	resolveToolApprovalHint,
+	TIER_RANK,
+	type ToolApprovalHint,
 	truncateForPrompt,
-} from "../../tools/approval";
-import { getApprovalGrants } from "../../tools/approval-cache";
-import { withToolApprovalScope } from "../../tools/approval-scope";
+} from "../../permissions";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
-import type { InterceptionResult } from "../../tools/bash-interceptor";
-import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolsApprovalMode } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
+import { recordToolApprovalResolved } from "../../session/tool-approval-records";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
 
@@ -264,16 +267,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		const secrets = context?.toolSecrets;
-		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		if (!secrets) return this.#execute(toolCallId, params, signal, onUpdate, context);
 		try {
-			const result = await withToolApprovalScope(() =>
-				this.#execute(
-					toolCallId,
-					params,
-					signal,
-					onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
-					context,
-				),
+			const result = await this.#execute(
+				toolCallId,
+				params,
+				signal,
+				onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
+				context,
 			);
 			return secrets.transformResult(result, this.tool.name) as typeof result;
 		} catch (error) {
@@ -325,33 +326,107 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// runner is touched — an already-denied tool never emits `tool_call` — while the full gate below
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
-		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(
-			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
-		);
-		// `always-ask-cached` grants for this conversation, shared by the pre-check, the full gate,
-		// and the record after an approval.
-		const approvalGrants =
-			approvalMode === "always-ask-cached"
-				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
+		// Session settings stand in whole only when the caller passed no context at all; an execute-time
+		// context without settings keeps their restrictions and denies but asks in every mode.
+		const approvalOptions = executeTimeApprovalSettings(context, this.runner.sessionSettings);
+		const approvalSettings = approvalOptions.settings;
+		const approvalMode =
+			approvalOptions.withoutAutomaticApprovals || !approvalSettings
+				? "always-ask"
+				: cfgToolsApprovalMode.get(approvalSettings);
+		const toolAliases = this.tool.customWireName ? [this.tool.customWireName] : undefined;
+		const bashShell = this.tool.name === "bash" ? approvalSettings?.getShellConfig().shell : undefined;
+		const bashToolCommands =
+			this.tool.name === "bash"
+				? (this.tool as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
 				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
 			secrets ? (secrets.prepareArguments(input as Record<string, unknown>, toolName) as typeof params) : input;
 		const originalPrivateParams = prepare(params);
-		const preResolved = resolveApproval(
-			this.tool,
-			approvalArgs(originalPrivateParams, context),
-			approvalMode,
-			userPolicies,
-			originalPrivateParams === params ? approvalGrants : undefined,
-			restrictions,
-			context,
-		);
-		if (preResolved.policy === "deny") {
-			throw denyError(preResolved, this.tool.name);
+		const bashSessionSettings =
+			this.tool.name === "bash"
+				? (this.tool as { approvalSessionSettings?: () => typeof approvalSettings }).approvalSessionSettings?.()
+				: undefined;
+		// BashTool decides its own interception, patterns and critical commands under its session's settings.
+		// When this call evaluates other settings, that decision binds it too: its deny or prompt rides in as
+		// the tool hint (its allow never waives a prompt these settings raise) and its tier caps the handoff.
+		const bashSessionApproval = (toolArgs: unknown): { tier: ToolTier; hint?: ToolApprovalHint } | undefined => {
+			if (!bashSessionSettings || bashSessionSettings === approvalSettings) return undefined;
+			const { tier, hint } = resolveToolApprovalHint(this.tool, toolArgs, context);
+			return { tier, hint: hint?.policy === "allow" ? undefined : hint };
+		};
+		const buildRequest = (
+			toolArgs: unknown,
+			extras?: {
+				providerSafetyChecks?: readonly unknown[];
+				acpBypass?: boolean;
+				privateApproval?: boolean;
+				projectArgs?: unknown;
+				projectCommand?: string;
+				toolHintOverride?: ToolApprovalHint;
+			},
+		) =>
+			buildToolPermissionRequest({
+				sessionId: this.runner.sessionId,
+				tool: this.tool,
+				args: toolArgs,
+				cwd: this.runner.cwd,
+				availableTools: context?.toolNames ?? [],
+				hasUI: this.runner.hasUI?.() ?? false,
+				autoApprove: context?.autoApprove === true,
+				context,
+				aliases: toolAliases,
+				shell: bashShell,
+				toolCommands: bashToolCommands,
+				...extras,
+			});
+		const loadPluginDiscovery = async () =>
+			permissionService.getCachedPluginDiscovery(this.runner.cwd) ??
+			(await permissionService.loadPluginPoliciesWithStatus(this.runner.cwd));
+
+		const projectSecretsExtras = (isPrivate: boolean, sanitizedArgs: unknown) => {
+			if (!isPrivate) return {};
+			const projectCommand =
+				this.tool.name === "bash"
+					? isRecord(sanitizedArgs) && typeof sanitizedArgs.command === "string"
+						? sanitizedArgs.command
+						: ""
+					: undefined;
+			return {
+				projectArgs: sanitizedArgs,
+				...(projectCommand !== undefined ? { projectCommand } : {}),
+			};
+		};
+		// Run pre-emit deny check before `tool_call` handlers and `runToolCallPreflightBefore`
+		// so denied calls never trigger extension hooks or preflight setup.
+		const hasToolCallHandlers =
+			typeof this.runner.hasHandlers === "function" ? this.runner.hasHandlers("tool_call") : true;
+		if (!loopEmittedToolCall) {
+			const preArgs = approvalArgs(originalPrivateParams, context);
+			const preDisplayedArgs = approvalArgs(params, context);
+			const preObservableArgs =
+				secrets && typeof preDisplayedArgs === "object" && preDisplayedArgs !== null
+					? secrets.sanitizeArguments(preDisplayedArgs as Record<string, unknown>, toolName)
+					: preDisplayedArgs;
+			const prePrivateApproval = originalPrivateParams !== params || preObservableArgs !== preDisplayedArgs;
+			const preDecision = permissionService.evaluateSync(
+				buildRequest(preArgs, {
+					privateApproval: prePrivateApproval,
+					...projectSecretsExtras(prePrivateApproval, preObservableArgs),
+					toolHintOverride: bashSessionApproval(preArgs)?.hint,
+				}),
+				{
+					...approvalOptions,
+					cwd: this.runner.cwd,
+					pluginDiscovery:
+						permissionService.getCachedPluginDiscovery(this.runner.cwd) ?? (await loadPluginDiscovery()),
+				},
+			);
+			if (preDecision.action === "deny" && preDecision.rule_id !== "builtin.tool_interceptor") {
+				throw new PermissionDeniedError(preDecision, this.tool.name);
+			}
 		}
 
 		// 1. Emit tool_call event first - extensions can block execution or revise the input the tool
@@ -367,7 +442,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
-		const emitsLocalToolCall = !loopEmittedToolCall && this.runner.hasHandlers("tool_call");
+		const emitsLocalToolCall = !loopEmittedToolCall && hasToolCallHandlers;
 		if (emitsLocalToolCall) {
 			try {
 				const callResult = (await this.runner.emitToolCall(
@@ -424,9 +499,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
 		// input that newly resolves to `deny` is caught here even though the original passed the
 		// short-circuit above.
-		// Compare against `acpApprovedArgs` before `resolveApproval` runs: `EditTool.#inspect`
-		// caches a non-wire `Symbol(edit.inspection)` property on `resolvedArgs`, which
-		// makes `Bun.deepEquals` return `false` even when no extension rewrote the input.
+		// Compare against the ACP-approved input before approval runs: `EditTool.#inspect` caches a non-wire
+		// `Symbol(edit.inspection)` property on `resolvedArgs`, which makes `Bun.deepEquals` return `false`
+		// even when no extension rewrote the input.
 		const privateParams =
 			effectiveParams === params && !emitsLocalToolCall ? originalPrivateParams : prepare(effectiveParams);
 		const displayedArgs = approvalArgs(effectiveParams, context);
@@ -442,86 +517,108 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+		// The tier the ACP gate authorized binds the exact input it approved, prompted or not.
+		const acpAuthorization = context?.acpAuthorization;
+		const acpTier =
+			!privateApproval && acpAuthorization && Bun.deepEquals(effectiveParams, acpAuthorization.args)
+				? acpAuthorization.tier
+				: undefined;
 		const resolvedArgs = approvalArgs(privateParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
-		const resolved = resolveApproval(
-			this.tool,
-			resolvedArgs,
-			approvalMode,
-			userPolicies,
-			privateApproval ? undefined : approvalGrants,
-			restrictions,
-			context,
-		);
-		context?.toolCommandTierResolved?.(resolved.tier);
-		if (resolved.policy === "deny") {
-			cancelPreflight();
-			throw denyError(resolved, this.tool.name);
-		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
-		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
-		// checks are per-call, so they never offer a grant of any kind.
-		const grantable =
-			!privateApproval &&
-			approvalGrants !== undefined &&
-			resolved.policy === "prompt" &&
-			resolved.source === "mode" &&
-			pendingSafetyChecks.length === 0;
-		const cacheTargets = grantable ? (this.tool.approvalCacheTargets?.(resolvedArgs)?.length ?? 0) > 0 : false;
-		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
-		// can be remembered by target instead, which keeps the grant to what it touches.
-		const sessionScope =
-			!privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
-				? sessionApprovalScope(resolved, toolName)
-				: undefined;
-		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
-		const approvalCheck = {
-			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
-			reason:
-				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
-		};
-		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
-		if (interceptorEnabled && approvalSettings && !acpBypass) {
-			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
-				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== this.tool.name,
-			);
-			let interception: InterceptionResult;
-			try {
-				interception = await untilAborted(signal, () =>
-					checkToolInterception(this.tool.name, resolvedArgs, {
-						availableTools: context?.toolNames ?? [],
-						toolAliases: aliases,
-						policy: approvalCheck.required ? "prompt" : "allow",
-						rules: cfgToolInterceptorRules.get(approvalSettings),
-						judge: () => this.runner.getJudge("tool-interceptor", approvalSettings),
+		const sessionApproval = bashSessionApproval(resolvedArgs);
+		const request = buildRequest(resolvedArgs, {
+			providerSafetyChecks: pendingSafetyChecks,
+			acpBypass,
+			privateApproval,
+			...projectSecretsExtras(privateApproval, observableArgs),
+			toolHintOverride: sessionApproval?.hint,
+		});
+		const judge = approvalSettings
+			? createAiPermissionJudge(
+					() => this.runner.getJudge("tool-interceptor", approvalSettings),
+					this.tool.name,
+					privateApproval ? observableArgs : resolvedArgs,
+					{
 						timeoutMs: cfgJudgmentAttemptTimeoutMs.get(approvalSettings),
 						warnScope: approvalSettings,
-						judgmentArgs: observableArgs,
 						sanitizeText: secrets?.sanitizeText,
+					},
+				)
+			: undefined;
+		// Keep synchronous evaluation on the hot path when plugin discovery is already cached
+		// while pinning the exact discovery snapshot across any concurrent cache invalidation.
+		const pluginDiscovery =
+			permissionService.getCachedPluginDiscovery(this.runner.cwd) ?? (await loadPluginDiscovery());
+		let decision = permissionService.evaluateSync(request, {
+			...approvalOptions,
+			cwd: this.runner.cwd,
+			pluginDiscovery,
+		});
+		if (decision.judge_checks && decision.judge_checks.length > 0 && judge) {
+			try {
+				decision = await untilAborted(signal, () =>
+					permissionService.applyJudgeChecks(decision, request, {
+						settings: approvalSettings,
+						cwd: this.runner.cwd,
+						judge,
 						signal,
+						...(secrets ? { sanitizeText: secrets.sanitizeText } : {}),
 					}),
 				);
 			} catch (error) {
 				cancelPreflight();
 				throw error;
 			}
-			if (interception.block) {
-				cancelPreflight();
-				throw denyError(
-					{
-						policy: "deny",
-						tier: resolved.tier,
-						override: true,
-						source: "tool",
-						reason: formatInterceptionDenyReason(interception),
-						...(resolved.policyKey ? { policyKey: resolved.policyKey } : {}),
-					},
-					this.tool.name,
-				);
+		}
+		// The call runs at most at the tier every authorizer granted: this decision, the ACP gate, and a
+		// distinct bash session's own decision.
+		let authorizedTier = decision.tier ?? request.subject.tier;
+		if (acpTier && TIER_RANK[acpTier] < TIER_RANK[authorizedTier]) authorizedTier = acpTier;
+		const sessionTier = sessionApproval?.tier;
+		if (sessionTier && TIER_RANK[sessionTier] < TIER_RANK[authorizedTier]) authorizedTier = sessionTier;
+		context?.toolCommandTierResolved?.(authorizedTier);
+		if (decision.action === "deny") {
+			cancelPreflight();
+			throw new PermissionDeniedError(decision, this.tool.name);
+		}
+		if (decision.action === "nudge") {
+			cancelPreflight();
+			const nudgeKey = permissionService.recordDecisionNudge(
+				request.session_id,
+				decision,
+				this.tool.name,
+				approvalSettings,
+			);
+			const sessionId = context?.sessionManager?.getSessionId() ?? "";
+			const rawReason = `nudged: ${decision.reason ?? "by policy"}`;
+			const reason = secrets?.sanitizeText(rawReason) ?? rawReason;
+			const nudgeApprovalId = crypto.randomUUID();
+			if (this.runner.approvalRecords) {
+				await recordToolApprovalResolved(this.runner.approvalRecords, {
+					toolCallId,
+					toolName: this.tool.name,
+					approved: false,
+					reason,
+					by: "local",
+				});
 			}
+			if (typeof this.runner.hasHandlers === "function" && this.runner.hasHandlers("tool_approval_resolved")) {
+				await this.runner.emit({
+					type: "tool_approval_resolved",
+					sessionId,
+					approvalId: nudgeApprovalId,
+					toolName: this.tool.name,
+					toolCallId,
+					approved: false,
+					reason,
+					by: "local",
+				});
+			}
+			throw new PermissionNudgeError(decision, nudgeKey);
 		}
 
-		if (approvalCheck.required) {
+		if (decision.action === "prompt") {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -530,46 +627,81 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
-			const hasUI = this.runner.hasUI();
+			const hasUI = this.runner.hasUI?.() ?? false;
 			const safetyChecks = pendingSafetyChecks.length > 0;
-			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
-			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
-			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
-			let outcome: ApprovalOutcome;
-			let releaseApprovalWait: (() => void) | undefined;
-			try {
-				outcome = await this.runner.approvalBroker.request(
-					hasUI ? this.runner.getUIContext() : undefined,
-					() =>
-						buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
-							reason: approvalCheck.reason,
-							sanitizeText: secrets?.sanitizeText,
-							appendix: safetyChecks
-								? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
-								: [],
-							sessionSubject: sessionScope?.subject,
-							grants: cacheTargets,
-						}),
+			const sanitizedReason =
+				decision.reason === undefined ? undefined : (secrets?.sanitizeText(decision.reason) ?? decision.reason);
+			const safetyAppendix = safetyChecks
+				? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
+				: [];
+			const offersFolder = !privateApproval && (decision.prompt?.options?.some(opt => opt.id === "folder") ?? false);
+			let preparedPrompt: PreparedPermissionPrompt | undefined;
+			const buildPrompt = async () => {
+				const fallbackPrompt = await buildToolApprovalPromptText(
+					this.tool,
+					privateApproval ? observableArgs : resolvedArgs,
 					{
-						subject: {
-							sessionId: context?.sessionManager?.getSessionId() ?? "",
-							approvalId: crypto.randomUUID(),
-							toolName: this.tool.name,
-							toolCallId,
-							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-							approvalMode,
-							safetyChecks,
-						},
-						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
-						...(signal ? { signal } : {}),
-						...(secrets && { sanitizeText: secrets.sanitizeText }),
-						onDialog: () => {
-							context?.onApprovalPrompt?.();
-							releaseApprovalWait = context?.awaitingApproval?.();
-						},
+						reason: sanitizedReason,
+						appendix: safetyAppendix,
+						folder: offersFolder ? request.covering_folder : undefined,
 					},
 				);
+				preparedPrompt = preparePermissionPrompt(
+					privateApproval
+						? decision.prompt
+							? { ...decision.prompt, cacheable: false, options: [] }
+							: undefined
+						: decision.prompt,
+					{
+						full: fallbackPrompt.full,
+						compact: fallbackPrompt.compact,
+						sanitizeText: secrets?.sanitizeText,
+					},
+				);
+				return preparedPrompt.approvalPrompt;
+			};
+			let outcome;
+			let releaseApprovalWait: (() => void) | undefined;
+			try {
+				if (this.runner.approvalBroker) {
+					outcome = await this.runner.approvalBroker.request(
+						hasUI ? this.runner.getUIContext() : undefined,
+						buildPrompt,
+						{
+							subject: {
+								sessionId: context?.sessionManager?.getSessionId() ?? "",
+								approvalId: crypto.randomUUID(),
+								toolName: this.tool.name,
+								toolCallId,
+								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+								...(sanitizedReason ? { reason: sanitizedReason } : {}),
+								approvalMode,
+								safetyChecks,
+							},
+							answerable:
+								hasUI && !safetyChecks && decision.source !== "restriction" && decision.source !== "error",
+							...(signal ? { signal } : {}),
+							...(secrets && { sanitizeText: secrets.sanitizeText }),
+							...(decision.prompt?.timeout_ms && decision.prompt.timeout_ms > 0
+								? { timeout: decision.prompt.timeout_ms }
+								: {}),
+							onDialog: () => {
+								context?.onApprovalPrompt?.();
+								releaseApprovalWait = context?.awaitingApproval?.();
+							},
+						},
+					);
+				} else if (hasUI) {
+					context?.onApprovalPrompt?.();
+					releaseApprovalWait = context?.awaitingApproval?.();
+					const promptObj = await untilAborted(signal, buildPrompt);
+					const answer = await untilAborted(signal, () =>
+						presentApproval(this.runner.getUIContext(), promptObj, signal, decision.prompt?.timeout_ms),
+					);
+					outcome = { answer, by: "local" as const };
+				} else {
+					outcome = { answer: { kind: "deny" as const }, by: "local" as const };
+				}
 			} catch (err) {
 				cancelPreflight();
 				throw err;
@@ -586,10 +718,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						`Tool "${this.tool.name}" has pending provider safety checks but no interactive UI is available.`,
 					);
 				}
-				if (resolved.source === "restriction") {
+				if (decision.source === "restriction") {
 					throw new Error(
 						`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
-							`Reason: ${resolved.reason}\n` +
+							`Reason: ${decision.reason}\n` +
 							`A restricted folder (tools.restrictedFolders) asks in every approval mode.`,
 					);
 				}
@@ -603,13 +735,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
-			if (answer === "deny") {
+			const resolvedOutcome = preparedPrompt
+				? resolvePermissionPromptOutcome(preparedPrompt, answer)
+				: {
+						approved: answer.kind === "once" || answer.kind === "option",
+						timedOut: answer.kind === "timeout",
+						grantsToRecord: [],
+					};
+			if (!resolvedOutcome.approved) {
 				cancelPreflight();
-				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+				throw new Error(
+					resolvedOutcome.timedOut
+						? `Tool call approval timed out: ${this.tool.name}`
+						: `Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`,
+				);
 			}
-			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
-			if (typeof answer === "object" && approvalGrants) {
-				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
+			if (!privateApproval && resolvedOutcome.grantsToRecord.length > 0) {
+				permissionService.recordGrants(request.session_id, resolvedOutcome.grantsToRecord, approvalSettings);
 			}
 			if (pendingSafetyChecks.length > 0) {
 				if (!context) {
@@ -624,6 +766,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
 
+		// Hand off the authorized tier with the settings this decision covered: BashTool's own session settings
+		// (folded in above) or `approvalSettings`. BashTool applies any others' decision itself under this tier.
+		let releaseBashAuthorization: (() => void) | undefined;
+		if (this.tool.name === "bash" && resolvedArgs && typeof resolvedArgs === "object") {
+			const rec = resolvedArgs as Record<string, unknown>;
+			const cmd = typeof rec.command === "string" ? rec.command : undefined;
+			const svc = typeof rec.name === "string" && rec.name.trim().length > 0 ? rec.name.trim() : undefined;
+			if (cmd !== undefined) {
+				releaseBashAuthorization = permissionService.markBashAuthorization(
+					toolCallId,
+					cmd,
+					bashSessionSettings ?? approvalSettings,
+					svc,
+					authorizedTier,
+				);
+			}
+		}
 		try {
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
@@ -641,6 +800,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				details: undefined as TDetails,
 				isError: true,
 			};
+		} finally {
+			releaseBashAuthorization?.();
 		}
 		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		if (!loopDispatchedToolCall) {

@@ -1,11 +1,12 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, expandTilde, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
@@ -167,6 +168,7 @@ import { claimTerminal } from "./tools/browser/terminal-owner";
 import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
 import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgPermissionsPolicies } from "./permissions/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -1886,6 +1888,15 @@ export async function runRootCommand(
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
+		if (parsedArgs.policies?.length) {
+			const existing = cfgPermissionsPolicies.get(settingsInstance.grantAuthority());
+			const resolvedCliPolicies = parsedArgs.policies.map(p => {
+				const trimmed = p.trim();
+				if (!trimmed) throw new CliUsageError("--policy requires a non-empty path");
+				return path.resolve(expandTilde(trimmed));
+			});
+			cfgPermissionsPolicies.override(settingsInstance, [...existing, ...resolvedCliPolicies]);
+		}
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);

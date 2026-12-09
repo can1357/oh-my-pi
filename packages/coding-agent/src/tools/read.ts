@@ -84,9 +84,13 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
-import { truncateForPrompt } from "./approval";
-import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import {
+	approvalDirectoryKey,
+	approvalTargetKey,
+	approvalTargetNamesFile,
+	isApprovalPublicUrl,
+	truncateForPrompt,
+} from "../permissions";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,

@@ -2,10 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -139,5 +141,35 @@ describe("tools.approvalMode setting", () => {
 				},
 			}),
 		).rejects.toThrow(/pending provider safety checks but no interactive UI/);
+	});
+});
+
+describe("an execute-time context without settings", () => {
+	it("never inherits the session's tools.approval allow for an exec tool without a UI", async () => {
+		let executed = false;
+		const tool = {
+			name: "probe",
+			label: "probe",
+			description: "Exec-tier probe",
+			parameters: {},
+			approval: "exec",
+			async execute() {
+				executed = true;
+				return { content: [{ type: "text" as const, text: "ran" }] };
+			},
+		} as unknown as AgentTool;
+		const runner = {
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			hasUI: () => false,
+			sessionSettings: Settings.isolated({ "tools.approval": { probe: "allow" } }),
+			sessionId: "context-without-settings",
+			cwd: process.cwd(),
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		await expect(
+			new ExtensionToolWrapper(tool, runner).execute("probe-call", {}, undefined, undefined, {} as AgentToolContext),
+		).rejects.toThrow(/requires approval but no interactive UI available/);
+		expect(executed).toBe(false);
 	});
 });

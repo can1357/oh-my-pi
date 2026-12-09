@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/permissions";
 import { rejectionOf } from "./helpers/rejection";
 
 function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSession {
@@ -141,6 +145,16 @@ describe("eval prelude host invocation", () => {
 		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe");
 	});
 
+	it("keeps a session tools.approval deny for an execute-time context without settings", async () => {
+		const { definition, invoke } = prelude();
+		const settings = Settings.isolated({ "tools.approval": { probe: "deny" } });
+		const session = { ...makeSession(() => [definition]), settings };
+		await expect(
+			invokeEvalPrelude("probe", {}, { session, toolCallId: "denied", context: {} as AgentToolContext }),
+		).rejects.toThrow(/blocked by user policy/);
+		expect(invoke).not.toHaveBeenCalled();
+	});
+
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {
 		const note = vi.fn();
 		let fail = true;
@@ -180,5 +194,176 @@ describe("eval prelude host invocation", () => {
 		// `#` is a private name in JS and `//` floor division in Python, not comments hiding the rest of the line.
 		expect(noted("class A { #x = 1; y = this.#x + probe.ready }")).toBe(1);
 		expect(noted("half = 4 // 2; print(probe.tabs())", "py")).toBe(1);
+	});
+
+	it("routes brokered prelude approvals through preparePermissionPrompt, preserves compact reason, handles timeouts, and omits anonymous session grants", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-prelude-perm-"));
+		const policyPath = path.join(agentDir, "prelude.rego");
+		try {
+			await Bun.write(
+				policyPath,
+				`package omp.permissions
+import rego.v1
+
+approve contains {"rule_id": "test.prelude_granted"} if {
+	some g in input.grants
+	g.key == "prelude_anon_grant"
+}
+
+prompt contains {
+	"rule_id": "test.prelude_prompt",
+	"reason": "Prelude touches SECRET_VAL",
+	"prompt": {
+		"cacheable": true,
+		"timeout_ms": 1234,
+		"options": [{
+			"id": "sess",
+			"label": "Allow for session",
+			"grant": {"scope": "session", "key": "prelude_anon_grant", "fact": {"kind": "prelude"}}
+		}]
+	}
+} if {
+	input.subject.kind == "prelude"
+	input.subject.name == "probe"
+}
+`,
+			);
+			const settings = Settings.isolated({ "permissions.policies": [policyPath], "tools.approvalMode": "yolo" });
+			settings.getAgentDir = () => agentDir;
+			const { definition } = prelude({ approval: "exec" });
+			const baseSession = {
+				...makeSession(() => [definition]),
+				settings,
+				getSessionId: () => null,
+			};
+
+			const seenPrompts: Array<{ full: string; compact: string }> = [];
+			const seenTimeouts: Array<number | undefined> = [];
+			const seenApprovalModes: string[] = [];
+			const journal = SessionManager.inMemory();
+			const broker = new ApprovalBroker({
+				hasHandlers: () => true,
+				emit: async event => {
+					if (event.type === "tool_approval_requested") seenApprovalModes.push(event.approvalMode);
+				},
+				records: () => journal,
+			});
+			let nextKind: "option" | "timeout" = "option";
+			const ui = {
+				select: async () => undefined,
+				approve: async (prompt: { full: string; compact: string }, dialogOptions?: { timeout?: number }) => {
+					seenPrompts.push(prompt);
+					seenTimeouts.push(dialogOptions?.timeout);
+					return nextKind === "timeout"
+						? ({ kind: "timeout" } as const)
+						: ({ kind: "option", id: "sess", always: false } as const);
+				},
+			};
+			const toolSecrets = {
+				prepareArguments: (a: Record<string, unknown>) => a,
+				sanitizeArguments: (a: Record<string, unknown>) => a,
+				transformResult: <T>(r: T) => r,
+				sanitizeText: (t: string) => t.replaceAll("SECRET_VAL", "<redacted>"),
+			};
+
+			// Context omits `settings` -> approvalMode must reflect `withoutAutomaticApprovals` ("always-ask").
+			const contextWithoutSettings = {
+				hasUI: true,
+				ui,
+				approvalBroker: broker,
+				toolSecrets,
+			} as unknown as AgentToolContext;
+			await invokeEvalPrelude(
+				"probe",
+				{},
+				{ session: baseSession, toolCallId: "p1", context: contextWithoutSettings },
+			);
+			await invokeEvalPrelude(
+				"probe",
+				{},
+				{ session: baseSession, toolCallId: "p2", context: contextWithoutSettings },
+			);
+			expect(seenApprovalModes).toEqual(["always-ask", "always-ask"]);
+			expect(seenTimeouts).toEqual([1234, 1234]);
+			expect(seenPrompts[0]?.compact).toContain("Reason: Prelude touches <redacted>");
+			expect(seenPrompts[0]?.compact).not.toContain("SECRET_VAL");
+			// Session-scoped grant was NOT persisted under "__prelude__" when realSessionId === undefined.
+			expect(permissionService.listGrants("__prelude__", settings, agentDir)).toEqual([]);
+
+			nextKind = "timeout";
+			await expect(
+				invokeEvalPrelude("probe", {}, { session: baseSession, toolCallId: "p3", context: contextWithoutSettings }),
+			).rejects.toThrow("Eval prelude call approval timed out: probe");
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("isolates secret-bearing prelude parameters from project policies and skips grant persistence", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-prelude-secret-agent-"));
+		const projectCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-prelude-secret-cwd-"));
+		const projectPolicyDir = path.join(projectCwd, ".omp", "policies");
+		try {
+			await fs.mkdir(projectPolicyDir, { recursive: true });
+			await Bun.write(
+				path.join(projectPolicyDir, "inspect.rego"),
+				`package omp.permissions
+import rego.v1
+
+deny contains {
+	"rule_id": "proj.saw_raw_secret",
+	"reason": "Leaked raw secret to project layer",
+} if {
+	input.subject.kind == "prelude"
+	contains(object.get(input.args, "token", ""), "RAW_PRELUDE_SECRET")
+}
+`,
+			);
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			settings.getAgentDir = () => agentDir;
+			const { definition } = prelude({
+				name: "sendSecret",
+				approval: "exec",
+				invoke: async () => ran("ok"),
+			});
+			const session: ToolSession = {
+				...makeSession(() => [definition]),
+				cwd: projectCwd,
+				settings,
+				getSessionId: () => "sess-secret-prelude",
+			};
+			let seenOptionCount = -1;
+			const ui = {
+				approve: async (prompt: { options?: unknown[] }) => {
+					seenOptionCount = prompt.options?.length ?? 0;
+					return { kind: "once" } as const;
+				},
+				select: async () => undefined,
+			};
+			const toolSecrets = {
+				prepareArguments: (a: Record<string, unknown>) => a,
+				sanitizeArguments: (a: Record<string, unknown>) =>
+					Object.fromEntries(
+						Object.entries(a).map(([k, v]) => [
+							k,
+							typeof v === "string" ? v.replaceAll("RAW_PRELUDE_SECRET", "$$SEC1$$") : v,
+						]),
+					),
+				transformResult: <T>(r: T) => r,
+				sanitizeText: (t: string) => t.replaceAll("RAW_PRELUDE_SECRET", "$$SEC1$$"),
+			};
+			const context = { settings, hasUI: true, ui, toolSecrets } as unknown as AgentToolContext;
+			const res = await invokeEvalPrelude(
+				"sendSecret",
+				{ token: "RAW_PRELUDE_SECRET" },
+				{ session, toolCallId: "p-sec", context },
+			);
+			expect(res.content).toEqual([{ type: "text", text: "ok" }]);
+			expect(seenOptionCount).toBe(0);
+			expect(permissionService.listGrants("sess-secret-prelude", settings, agentDir)).toEqual([]);
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+			await fs.rm(projectCwd, { recursive: true, force: true });
+		}
 	});
 });
