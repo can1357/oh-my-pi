@@ -233,6 +233,7 @@ export function createInputContext<C extends object = object, S extends object =
 		toggleThinkingBlockVisibility: vi.fn(),
 		handleHotkeysCommand: vi.fn(),
 		handlePlanModeCommand: vi.fn(),
+		cancelHiddenPlanReview: vi.fn(),
 		handleNewCommand: vi.fn(),
 		handleClearCommand: vi.fn(),
 		handleSTTToggle: vi.fn(),

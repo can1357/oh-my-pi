@@ -1852,6 +1852,8 @@ export class InputController {
 				return;
 			}
 
+			this.ctx.cancelHiddenPlanReview();
+
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
@@ -2807,6 +2809,8 @@ export class InputController {
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		};
+
+		if (!this.#isLocalExtensionCommand(text)) this.ctx.cancelHiddenPlanReview();
 
 		if (this.ctx.session.isStreaming) {
 			this.ctx.composer.addToHistory(text, richText);

@@ -680,6 +680,8 @@ export class ExtensionRunner {
 	#reloadHandler: () => Promise<void> = async () => {};
 	#shutdownHandler: ShutdownHandler = () => {};
 	#resolvePlanReviewFn: NonNullable<ExtensionContextActions["resolvePlanReview"]> = () => false;
+	#hidePlanReviewFn: NonNullable<ExtensionContextActions["hidePlanReview"]> = () => false;
+	#readPlanReviewContentFn: NonNullable<ExtensionContextActions["readPlanReviewContent"]> = async () => undefined;
 	#getPendingPlanReviewFn: NonNullable<ExtensionContextActions["getPendingPlanReview"]> = () => undefined;
 	#openPlanReviewFn: NonNullable<ExtensionContextActions["openPlanReview"]> = async () => false;
 	#sessionModes?: ExtensionContextActions["sessionModes"];
@@ -1066,6 +1068,8 @@ export class ExtensionRunner {
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
+		if (contextActions.hidePlanReview) this.#hidePlanReviewFn = contextActions.hidePlanReview;
+		if (contextActions.readPlanReviewContent) this.#readPlanReviewContentFn = contextActions.readPlanReviewContent;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
 		if (contextActions.openPlanReview) this.#openPlanReviewFn = contextActions.openPlanReview;
 		// Assigned unconditionally: a headless rebind must not inherit a previous host's controls.
@@ -2199,6 +2203,8 @@ export class ExtensionRunner {
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
+			hidePlanReview: (reviewId, status) => this.#hidePlanReviewFn(reviewId, status),
+			readPlanReviewContent: reviewId => this.#readPlanReviewContentFn(reviewId),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),

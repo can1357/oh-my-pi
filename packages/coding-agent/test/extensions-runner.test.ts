@@ -353,6 +353,29 @@ describe("ExtensionRunner", () => {
 		}
 	});
 
+	it("saved contexts follow the live plan review host bindings", async () => {
+		const runner = bareRunner();
+		const ctx = runner.createContext();
+		expect(ctx.hidePlanReview("first")).toBe(false);
+		expect(await ctx.readPlanReviewContent("first")).toBeUndefined();
+
+		const bind = (currentId: string, content: string) =>
+			init(runner, {
+				context: {
+					hidePlanReview: reviewId => reviewId === currentId,
+					readPlanReviewContent: async reviewId => (reviewId === currentId ? content : undefined),
+				},
+			});
+		bind("first", "# First draft");
+		expect(await ctx.readPlanReviewContent("first")).toBe("# First draft");
+		const boundCtx = runner.createContext();
+		expect(boundCtx.hidePlanReview("first")).toBe(true);
+		bind("second", "# Second draft");
+		expect(boundCtx.hidePlanReview("first")).toBe(false);
+		expect(ctx.hidePlanReview("second")).toBe(true);
+		expect(await boundCtx.readPlanReviewContent("second")).toBe("# Second draft");
+	});
+
 	it("uses required context actions when command actions are unavailable", async () => {
 		const runner = bareRunner();
 		const usage = { tokens: 1200, contextWindow: 8000, percent: 15 };

@@ -73,6 +73,7 @@ import type {
 	ExtensionLiveStartOptions,
 	ExtensionSessionModes,
 	PlanReviewChoice,
+	PlanReviewInput,
 	PlanReviewOption,
 	PlanReviewRequestedEvent,
 	SessionModeRequest,
@@ -1432,6 +1433,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Until when a theme change replays history again (Ctrl+L's appearance query); 0 when none waits. */
 	#appearanceRefreshDeadline = 0;
 	#planReviewOwner: object | undefined;
+	#planReviewSessionGeneration = 0;
 	#planReviewCancel: (() => void) | undefined;
 	#planReviewPick: ((choice: string) => boolean) | undefined;
 	#planReviewOnHide: (() => void) | undefined;
@@ -1439,7 +1441,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingPlanReview:
 		| {
 				request: PlanReviewRequestedEvent;
-				remote?: { choice: PlanReviewChoice; feedback?: string };
+				remote?: { choice: PlanReviewChoice; feedback?: string; planContent?: string };
+				readContent: () => Promise<string | null>;
+				setStatus: (status?: string) => void;
 				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
 				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
 				/** A remote Save: writes the plan to its default file name; the review stays open. */
@@ -4922,7 +4926,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planReviewCancel = () => finish(undefined);
 		this.#planReviewPick = choice => model.selectOption(choice);
 		const onClose = dialogOptions?.onClose;
-		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
+		const unregisterSessionChange =
+			pending &&
+			this.session.registerSessionChangeCallback(() => {
+				if (
+					this.#pendingPlanReview === pending &&
+					pending.request.sessionId !== this.sessionManager.getSessionId()
+				) {
+					this.#hidePlanReview(owner);
+				}
+			});
+		this.#planReviewOnHide = () => {
+			unregisterSessionChange?.();
+			onClose?.(picked);
+		};
 		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
 		const model = new PlanReviewModel(
 			planContent,
@@ -4953,9 +4970,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ theme: currentTheme, size: () => this.shell.size() },
 		);
 		this.#planReview = model;
-		this.#planReviewOverlayHandle = showSheet(this.shell, planReviewSheet(model), () => jsx(PlanReview, { model }), {
-			mouse: "any",
-		});
+		this.#mountPlanReview(model);
 		this.syncIdleMaintenanceView();
 		if (cfgCompletionNotify.get(settings) !== "off") {
 			notifyTerminal({
@@ -4966,6 +4981,38 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		return promise;
+	}
+
+	#mountPlanReview(model: PlanReviewModel): void {
+		this.#planReviewOverlayHandle = showSheet(this.shell, planReviewSheet(model), () => jsx(PlanReview, { model }), {
+			mouse: "any",
+		});
+	}
+
+	#answerablePlanReview(reviewId: string) {
+		const pending = this.#pendingPlanReview;
+		if (!pending || pending.request.reviewId !== reviewId || !this.#planReviewPick) return undefined;
+		return pending.request.sessionId === this.sessionManager.getSessionId() ? pending : undefined;
+	}
+
+	hidePlanReview(reviewId: string, status?: string): boolean {
+		const pending = this.#answerablePlanReview(reviewId);
+		if (!pending) return false;
+		this.#planReviewOverlayHandle?.close();
+		this.#planReviewOverlayHandle = undefined;
+		pending.setStatus(`${status ?? "Plan review open in an extension"} — /plan-review to review here`);
+		return true;
+	}
+
+	cancelHiddenPlanReview(): void {
+		if (this.#pendingPlanReview && !this.#planReviewOverlayHandle) this.#hidePlanReview();
+	}
+
+	async readPlanReviewContent(reviewId: string): Promise<string | undefined> {
+		const pending = this.#answerablePlanReview(reviewId);
+		if (!pending) return undefined;
+		const content = await pending.readContent();
+		return this.#answerablePlanReview(reviewId) === pending ? (content ?? undefined) : undefined;
 	}
 
 	#hidePlanReview(owner?: object): void {
@@ -4985,28 +5032,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The open plan review awaiting an answer, as `plan_review_requested` reported it: backs `ctx.getPendingPlanReview`. */
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined {
 		const request = this.#pendingPlanReview?.request;
-		return request ? structuredClone(request) : undefined;
+		return request?.sessionId === this.sessionManager.getSessionId() ? structuredClone(request) : undefined;
 	}
 
 	/**
 	 * Answer the open plan review as if the operator picked `choice` (backs `ctx.resolvePlanReview`). `input.role`
 	 * moves an approval's execution tier first; `save` writes the plan and leaves the review open.
 	 */
-	resolvePlanReview(
-		reviewId: string,
-		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
-	): boolean {
-		const pending = this.#pendingPlanReview;
+	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: PlanReviewInput): boolean {
+		const pending = this.#answerablePlanReview(reviewId);
 		const pick = this.#planReviewPick;
-		if (!pending || pending.request.reviewId !== reviewId || !pick) return false;
+		if (!pending || !pick) return false;
 		const option = pending.request.options.find(item => item.id === choice);
 		if (!option) return false;
 		const feedback = input?.feedback;
+		const planContent = input?.planContent;
+		const approves = choice === "execute" || choice === "compact" || choice === "keep";
+		if (planContent !== undefined && (!approves || !planContent.trim())) return false;
 		if (choice === "refine" && !feedback?.trim()) return false;
 		if (input?.role !== undefined) {
 			// The tier decides availability (keep-context is measured against its window).
-			const approves = choice === "execute" || choice === "compact" || choice === "keep";
 			if (!approves || !pending.selectTier?.(input.role, choice)) return false;
 		} else if (option.disabled) {
 			return false;
@@ -5015,7 +5060,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			pending.save();
 			return true;
 		}
-		pending.remote = { choice, feedback };
+		pending.remote = { choice, feedback, planContent };
 		if (pick(choice)) return true;
 		pending.remote = undefined;
 		return false;
@@ -5296,8 +5341,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
+			externalContent?: boolean;
 		},
 	): Promise<boolean> {
+		let generation = this.#planReviewSessionGeneration;
+		let sessionId = this.sessionManager.getSessionId();
+		const stillCurrent = () =>
+			!options.externalContent ||
+			(generation === this.#planReviewSessionGeneration && sessionId === this.sessionManager.getSessionId());
 		const previousPresentation = this.#planModePreviousToolPresentation ?? {
 			enabled: this.session.getEnabledToolNames().filter(name => !isMCPToolName(name)),
 			mounted: this.session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
@@ -5309,14 +5360,28 @@ export class InteractiveMode implements InteractiveModeContext {
 		let compactOutcome: CompactionOutcome | undefined;
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
+			if (!stillCurrent()) return false;
 
 			if (!options.preserveContext) {
 				const oldLocalRoot = this.#resolveLocalRoot();
-				await this.handleClearCommand();
+				if (options.externalContent) {
+					const targetId = crypto.randomUUID();
+					const ownsSource = () =>
+						this.#planReviewSessionGeneration === generation + 1 &&
+						this.sessionManager.getSessionId() === sessionId;
+					await this.handleClearCommand(targetId, ownsSource);
+					generation++;
+					sessionId = targetId;
+					if (!stillCurrent()) return false;
+				} else {
+					await this.handleClearCommand();
+				}
 				const newLocalRoot = this.#resolveLocalRoot();
 				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
+				if (!stillCurrent()) return false;
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
 				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
+				if (!stillCurrent()) return false;
 				await fs.writeFile(newLocalPath, planContent);
 			} else if (options.compactBeforeExecute) {
 				// Distill the plan-mode transcript so the plan-approved prompt lands as a fresh cache anchor.
@@ -5331,13 +5396,16 @@ export class InteractiveMode implements InteractiveModeContext {
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
+					async outcome => {
+						if (stillCurrent()) await this.#applyDeferredPlanModelTransition(outcome, options.executionModel);
+					},
 					{ internalGuidance: compactionPrompt, readerModel },
 				);
 			}
 		} finally {
 			this.session.clearPlanInternalAbortPending();
 		}
+		if (!stillCurrent()) return false;
 
 		// Force-enable `read` so the durable local:// plan stays reachable.
 		const executionTools = previousPresentation.enabled.includes("read")
@@ -5348,6 +5416,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
+		if (!stillCurrent()) return false;
 		this.session.setPlanReferencePath(options.planFilePath);
 		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
 		try {
@@ -5372,6 +5441,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 			this.showWarning(`Failed to autosave plan: ${detail}`);
 		}
+		if (!stillCurrent()) return false;
 
 		// Idempotent re-run of the compact path's before-flush transition (covers compaction never running); a
 		// cancelled compaction still leaves the plan model, only the approval stands.
@@ -5380,6 +5450,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.#applyPlanExecutionModel(options.executionModel);
 		}
+		if (!stillCurrent()) return false;
 
 		if (compactOutcome === "cancelled") {
 			// Honor the abort; the plan reference stays unsent so the next prompt injects it.
@@ -5395,6 +5466,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.sessionManager.setSessionName(seededName, "auto");
 		}
 
+		if (!stillCurrent()) return false;
 		this.session.markPlanReferenceSent();
 		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath: options.planFilePath,
@@ -5413,6 +5485,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.session.prompt(planModePrompt, { synthetic: true });
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
+				if (!stillCurrent()) return false;
 				await this.session.followUp(planModePrompt, undefined, { synthetic: true });
 			}
 		}
@@ -5916,17 +5989,29 @@ export class InteractiveMode implements InteractiveModeContext {
 			warn("Plan mode is not active.");
 			return false;
 		}
+		if (this.#hasAnswerablePlanReview()) {
+			if (!this.#planReviewOverlayHandle && this.#planReview) {
+				this.#mountPlanReview(this.#planReview);
+				this.#pendingPlanReview?.setStatus();
+			}
+			return true;
+		}
 		if (fromExtension) {
-			if (this.#hasAnswerablePlanReview()) return true;
 			if (this.session.isStreaming || this.session.isCompacting) return false;
 		}
+		const generation = this.#planReviewSessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
+		const isCurrent = () =>
+			generation === this.#planReviewSessionGeneration && this.sessionManager.getSessionId() === sessionId;
 		const noPlan = "No plan to review yet — write one to a local://<slug>-plan.md file first.";
 		const [planFilePath] = await listPlanFiles(this.#planFileOptions());
+		if (!isCurrent()) return false;
 		if (!planFilePath) {
 			warn(noPlan);
 			return false;
 		}
 		const planContent = await this.#readPlanFile(planFilePath);
+		if (!isCurrent()) return false;
 		if (!planContent?.trim()) {
 			warn(noPlan);
 			return false;
@@ -5945,7 +6030,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		).then(
 			// Returned without opening: still true when a concurrent open won the race.
-			() => opened.resolve(fromExtension && this.#hasAnswerablePlanReview()),
+			() => opened.resolve(fromExtension && isCurrent() && this.#hasAnswerablePlanReview()),
 			error => {
 				opened.resolve(false);
 				const message = errorMessage(error);
@@ -5957,7 +6042,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** A plan review is open and can still take a remote answer. */
 	#hasAnswerablePlanReview(): boolean {
-		return this.#pendingPlanReview !== undefined && this.#planReviewPick !== undefined;
+		const pending = this.#pendingPlanReview;
+		return pending !== undefined && this.#answerablePlanReview(pending.request.reviewId) !== undefined;
 	}
 
 	/** `abortTurn: false` skips the turn abort (the review is refused if a turn started); `onOpened` runs once open. */
@@ -5971,19 +6057,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const abortTurn = options?.abortTurn !== false;
 		const originSessionId = this.sessionManager.getSessionId();
+		const generation = this.#planReviewSessionGeneration;
+		const isCurrent = () =>
+			generation === this.#planReviewSessionGeneration && this.sessionManager.getSessionId() === originSessionId;
 
 		// An internal abort so the model does not keep re-submitting the plan while the review shows.
 		if (abortTurn) await this.#abortPlanApprovalTurnSilently();
+		if (!isCurrent()) return;
 
 		const planFilePath = details.planFilePath || this.planModePlanFilePath || (await this.#getPlanFilePath());
-		this.planModePlanFilePath = planFilePath;
 		const planContent = await this.#readPlanFile(planFilePath);
+		if (!isCurrent()) return;
 		if (!planContent) {
 			this.showError(`Plan file not found at ${planFilePath}`);
 			return;
 		}
 		// A stale review must not mount after leaving plan mode or switching sessions meanwhile.
-		if (!this.planModeEnabled || this.sessionManager.getSessionId() !== originSessionId) return;
+		if (!this.planModeEnabled) return;
+		this.planModePlanFilePath = planFilePath;
 		// Without the abort barrier, a turn or review may have started; from here to the overlay is synchronous.
 		if (!abortTurn && (this.session.isStreaming || this.session.isCompacting || this.#hasAnswerablePlanReview())) {
 			return;
@@ -6085,8 +6176,15 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.showError(`Failed to save plan: ${errorMessage(error)}`);
 			}
 		};
+		const defaultStatus = `Review plan: ${details.title}`;
+		let release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: defaultStatus });
 		this.#pendingPlanReview = {
 			request,
+			readContent: async () => editedContent ?? (await this.#readPlanFile(planFilePath)),
+			setStatus: (msg = defaultStatus) => {
+				release();
+				release = holdBlockedStatus({ state: "blocked", kind: "permission", msg });
+			},
 			save: () => void savePlan(undefined, planSaveFileName(details.title)),
 			// The slider's onChange for remote answers; undefined when hidden (a lone tier is no selection).
 			selectTier: slider
@@ -6171,7 +6269,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		};
 		const extensionRunner = this.session.extensionRunner;
-		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
+		// Report settlement after plan_review_requested is delivered; hiding the picker alone is not settlement.
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,
@@ -6217,7 +6315,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => requestDelivered.resolve(),
 			() => requestDelivered.resolve(),
 		);
-		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
 		const choice = await choicePromise.finally(() => {
 			guestReview?.abort();
 			release();
@@ -6228,10 +6325,20 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		if (choice === "execute" || choice === "compact" || choice === "keep") {
 			try {
-				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
-				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (guestApprovedContent === undefined && editedContent !== undefined) {
-					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
+				const externalContent = remote?.planContent;
+				const latestPlanContent =
+					externalContent ?? guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
+				const ownsReview = () =>
+					externalContent === undefined || (isCurrent() && this.#planReviewOwner === pending);
+				if (!ownsReview()) return;
+				// Fresh external execution writes only after its owned destination exists.
+				const contentToSave =
+					guestApprovedContent !== undefined || (externalContent !== undefined && choice === "execute")
+						? undefined
+						: (externalContent ?? editedContent);
+				if (contentToSave !== undefined) {
+					await Bun.write(this.#resolvePlanFilePath(planFilePath), contentToSave);
+					if (!ownsReview()) return;
 				}
 				if (!latestPlanContent) {
 					this.showError(`Plan file not found at ${planFilePath}`);
@@ -6258,6 +6365,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					compactBeforeExecute: choice === "compact",
 					executionModel,
 					reviewOwner: pending,
+					externalContent: externalContent !== undefined,
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {
@@ -7369,16 +7477,21 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async prepareSessionSwitch(): Promise<void> {
+		this.#planReviewSessionGeneration++;
+		this.#hidePlanReview();
 		this.#clearJudgmentBatchProgress();
 		await this.#disposeSideRequests();
 		this.clearPinnedError();
-		this.#hidePlanReview();
 	}
 
-	async handleClearCommand(): Promise<void> {
+	async handleClearCommand(targetId?: string, ownsSource?: () => boolean): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
 		await this.prepareSessionSwitch();
-		await this.#commandController.handleClearCommand();
+		if (ownsSource && !ownsSource()) return;
+		await this.#commandController.handleClearCommand(
+			targetId === undefined ? undefined : { sessionId: targetId },
+			ownsSource,
+		);
 	}
 
 	/** User-initiated `/new`: {@link handleClearCommand}, then `plan.defaultOnStartup` as at launch. */

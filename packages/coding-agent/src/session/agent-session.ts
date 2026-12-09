@@ -11538,6 +11538,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void this.dispose().finally(() => process.exit(0));
 			},
 			resolvePlanReview: () => false,
+			hidePlanReview: () => false,
+			readPlanReviewContent: async () => undefined,
 			getPendingPlanReview: () => undefined,
 			openPlanReview: async () => false,
 			resolveToolApproval: () => false,
@@ -14275,10 +14277,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
 	 *   current session stays.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.newSession(options));
+	async newSession(options?: NewSessionOptions, ownsSource?: () => boolean): Promise<boolean> {
+		const queued = this.#enterSessionTransition(() => this.newSession(options, ownsSource));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// A caller may have queued an owned transition while another session change was running.
+		if (ownsSource && !ownsSource()) return false;
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
@@ -14296,6 +14300,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
+		// An owned handoff can lose its source while persistence settles. Check before teardown;
+		// once disconnected, finish the transition and let the caller fence any follow-on work.
+		if (ownsSource) await this.sessionManager.flush();
+		if (ownsSource && !ownsSource()) return false;
 
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;

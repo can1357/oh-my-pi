@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, AppendOnlyContextManager, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -111,6 +112,7 @@ describe("AgentSession.newSession boundary", () => {
 	beforeAll(async () => {
 		sharedDir = TempDir.createSync("pi-new-session-boundary-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
 	});
 	afterAll(() => {
@@ -161,6 +163,92 @@ describe("AgentSession.newSession boundary", () => {
 		// A zero-turn quit must not materialize the successor either.
 		await session.dispose();
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
+	});
+
+	it("keeps the source usable when an owned new session loses to a vetoed fork", async () => {
+		const flushing = gate();
+		const { agent, session, sessionManager } = await createHarness(pi => {
+			pi.on("session_before_switch", event => ({ cancel: event.reason === "fork" }));
+		});
+		sessionManager.appendMessage({ role: "user", content: "source prompt", timestamp: 1 });
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		await sessionManager.flush();
+		const sourceId = session.sessionId;
+		const sourceFile = sessionManager.getSessionFile()!;
+		const targetId = crypto.randomUUID();
+		const flush = sessionManager.flush.bind(sessionManager);
+		const parkedFlush = spyOn(sessionManager, "flush").mockImplementationOnce(async () => {
+			await flushing.pass();
+			await flush();
+		});
+		let ownsSource = true;
+		const handoff = session.newSession({ sessionId: targetId }, () => ownsSource);
+		await flushing.reached;
+		ownsSource = false;
+		const competitor = session.fork();
+		flushing.open();
+		expect(await handoff).toBe(false);
+		expect(await competitor).toBe(false);
+		parkedFlush.mockRestore();
+
+		expect(session.sessionId).toBe(sourceId);
+		expect(texts(session.messages)).toEqual(["source prompt"]);
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
+		agent.setModel(model);
+		agent.streamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			const response = assistantMsg("still answering in the source");
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: response }));
+			return stream;
+		};
+		await session.prompt("Continue in the source");
+		await session.settleInFlightMessagePersistence();
+		await sessionManager.flush();
+		const reopened = await SessionManager.open(sourceFile);
+		try {
+			expect(texts(reopened.buildSessionContext().messages)).toEqual([
+				"source prompt",
+				"Continue in the source",
+				"still answering in the source",
+			]);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("finishes a new session if handoff ownership is lost after teardown starts", async () => {
+		const aborting = gate();
+		const { agent, session, sessionManager } = await createHarness(pi => {
+			pi.on("session_before_switch", event => ({ cancel: event.reason === "fork" }));
+		});
+		sessionManager.appendMessage({ role: "user", content: "source prompt", timestamp: 1 });
+		sessionManager.appendMessage(assistantMsg("source answer"));
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		await sessionManager.flush();
+		const sourceFile = sessionManager.getSessionFile()!;
+		const targetId = crypto.randomUUID();
+		const abort = session.abort.bind(session);
+		const parkedAbort = spyOn(session, "abort").mockImplementationOnce(async (...args) => {
+			await aborting.pass();
+			await abort(...args);
+		});
+		let ownsSource = true;
+		const handoff = session.newSession({ sessionId: targetId }, () => ownsSource);
+		await aborting.reached;
+		ownsSource = false;
+		const competitor = session.fork();
+		aborting.open();
+		expect(await handoff).toBe(true);
+		expect(await competitor).toBe(false);
+		parkedAbort.mockRestore();
+		expect(session.sessionId).toBe(targetId);
+		expect(texts(session.messages)).toEqual([]);
+		const reopened = await SessionManager.open(sourceFile);
+		try {
+			expect(texts(reopened.buildSessionContext().messages)).toEqual(["source prompt", "source answer"]);
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("keeps old-session messages out of the new session when notifications finish late", async () => {
