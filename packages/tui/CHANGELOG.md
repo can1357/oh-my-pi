@@ -4,11 +4,11 @@
 
 ### Changed
 
-- JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview
+- JSON views display long arrays more compactly: scalar values appear ten per row, boolean arrays use a ■/□ strip and show counts and positions of the less common value when collapsed, and arrays spanning more than 50 rows are grouped into index ranges with previews.
 
 ### Fixed
 
-- Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
+- Fixed an issue on Windows where the TUI could freeze and stop responding to keyboard input, including Esc, if the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
 ## [19.4.9] - 2026-12-08
 

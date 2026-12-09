@@ -78,18 +78,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	bash::{
-		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, MemStore,
-		PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script, Shell, ShellError, ShellInit,
-		Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobToken,
+		Lineage, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script, Shell,
+		ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
-	bash::{JobToken, Lineage},
-	taps::PipeTaps,
-	units::{Admission, UnitExit, UnitFamily, UnitInfo, UnitListener, Units},
 	sys::{OutputDecoding, Sessions},
+	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
+	units::{Admission, UnitExit, UnitFamily, UnitInfo, UnitListener, Units},
 	vfs::VfsFs,
 };
 
@@ -178,9 +177,9 @@ pub struct RunOptions {
 	/// later one ([`RunOutcome::errexit`] says one was left on).
 	pub reset_errexit:  bool,
 	/// Observe commands this run leaves running in the background.
-	pub observe_units: bool,
+	pub observe_units:  bool,
 	/// Maximum live observed commands originating from this run.
-	pub unit_limit: Option<u32>,
+	pub unit_limit:     Option<u32>,
 }
 
 impl RunOptions {
@@ -197,8 +196,8 @@ impl RunOptions {
 			text_capture:   false,
 			events:         None,
 			reset_errexit:  false,
-			observe_units: false,
-			unit_limit: None,
+			observe_units:  false,
+			unit_limit:     None,
 		}
 	}
 }
@@ -250,7 +249,7 @@ pub struct RunOutcome {
 	pub cwd:       BString,
 	/// `errexit` was on when the command ended.
 	pub errexit:   bool,
-	pub units: Vec<UnitInfo>,
+	pub units:     Vec<UnitInfo>,
 }
 
 /// Failure of a [`Session`] call.
@@ -316,7 +315,9 @@ impl Children {
 			.pids
 			.lock()
 			.iter()
-			.filter_map(|&(pid, lineage)| Some((i32::try_from(pid).ok()?, lineage.detached, lineage.unit)))
+			.filter_map(|&(pid, lineage)| {
+				Some((i32::try_from(pid).ok()?, lineage.detached, lineage.unit))
+			})
 			.collect()
 	}
 
@@ -574,7 +575,7 @@ pub struct Session {
 	/// Requests for the driver; `None` once the session is closed.
 	jobs:     Option<Arc<flume::Sender<Request>>>,
 	units:    UnitControl,
-	driver: tokio::task::AbortHandle,
+	driver:   tokio::task::AbortHandle,
 	/// Rings the driver's bell.
 	waker:    Waker,
 	children: Children,
@@ -622,8 +623,22 @@ impl Session {
 		Self::start(config, Some(image), Sessions::Detach, Units::default())
 	}
 
-	pub(crate) fn for_shell(config: SessionConfig, image: Option<&Image>, process: bool, family: Arc<UnitFamily>) -> Result<Self, SessionError> {
-		Self::start(config, image, if process { Sessions::Inherit } else { Sessions::Detach }, Units::new(family))
+	pub(crate) fn for_shell(
+		config: SessionConfig,
+		image: Option<&Image>,
+		process: bool,
+		family: Arc<UnitFamily>,
+	) -> Result<Self, SessionError> {
+		Self::start(
+			config,
+			image,
+			if process {
+				Sessions::Inherit
+			} else {
+				Sessions::Detach
+			},
+			Units::new(family),
+		)
 	}
 
 	fn start(
@@ -704,7 +719,9 @@ impl Session {
 	}
 
 	/// Observation and control without borrowing the running session.
-	pub fn units(&self) -> UnitControl { self.units.clone() }
+	pub fn units(&self) -> UnitControl {
+		self.units.clone()
+	}
 
 	/// Number of background jobs (`cmd &`) still running an external
 	/// process ([`Shell::live_external_jobs`]); jobs of in-engine work only
@@ -880,21 +897,28 @@ impl Drop for CancelOnDrop<'_> {
 	}
 }
 
-/// Live handles neither keep the driver running nor wait for its current command.
+/// Live handles neither keep the driver running nor wait for its current
+/// command.
 #[derive(Clone)]
 pub struct UnitControl {
-	units: Units,
+	units:   Units,
 	runtime: tokio::runtime::Handle,
-	jobs: std::sync::Weak<flume::Sender<Request>>,
-	waker: Waker,
+	jobs:    std::sync::Weak<flume::Sender<Request>>,
+	waker:   Waker,
 }
 
 impl UnitControl {
 	fn send(&self, request: UnitRequest) -> bool {
-		let sent = self.jobs.upgrade().is_some_and(|s| s.send(Request::Unit(request)).is_ok());
-		if sent { self.waker.wake_by_ref(); }
+		let sent = self
+			.jobs
+			.upgrade()
+			.is_some_and(|s| s.send(Request::Unit(request)).is_ok());
+		if sent {
+			self.waker.wake_by_ref();
+		}
 		sent
 	}
+
 	pub fn cancel(&self, token: JobToken) -> bool {
 		let mut sent = false;
 		for target in self.units.cancel(token) {
@@ -902,26 +926,49 @@ impl UnitControl {
 		}
 		sent
 	}
+
 	pub fn release(&self, token: JobToken) {
 		self.units.release(token);
 		self.send(UnitRequest::Release(token));
 	}
-	pub fn exit(&self, token: JobToken) -> Option<UnitExit> { self.units.exit(token) }
-	pub fn streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> { self.units.streams(token) }
+
+	pub fn exit(&self, token: JobToken) -> Option<UnitExit> {
+		self.units.exit(token)
+	}
+
+	pub fn streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> {
+		self.units.streams(token)
+	}
+
 	pub fn watch_output(&self, token: JobToken, on: bool) {
 		self.units.watch(token, on, &self.runtime);
 	}
-	pub fn set_listener(&self, listener: Option<UnitListener>) { self.units.set_listener(listener); }
-	pub(crate) fn publish_group(&self, run: RunId) -> Vec<UnitInfo> { self.units.publish(run) }
-	pub(crate) fn discard_job_group(&self, token: JobToken) {
-		if let Some(group) = self.units.group_of(token) { self.discard_group(group); }
+
+	pub fn set_listener(&self, listener: Option<UnitListener>) {
+		self.units.set_listener(listener);
 	}
+
+	pub(crate) fn publish_group(&self, run: RunId) -> Vec<UnitInfo> {
+		self.units.publish(run)
+	}
+
+	pub(crate) fn discard_job_group(&self, token: JobToken) {
+		if let Some(group) = self.units.group_of(token) {
+			self.discard_group(group);
+		}
+	}
+
 	pub(crate) fn discard_group(&self, run: RunId) {
-		for token in self.units.discard(run) { self.send(UnitRequest::Cancel(token)); }
+		for token in self.units.discard(run) {
+			self.send(UnitRequest::Cancel(token));
+		}
 	}
 }
 
-enum UnitRequest { Cancel(JobToken), Release(JobToken) }
+enum UnitRequest {
+	Cancel(JobToken),
+	Release(JobToken),
+}
 
 /// What the driver is asked to do.
 enum Request {
@@ -935,7 +982,7 @@ enum Request {
 /// One command for the driver.
 struct Job {
 	options: RunOptions,
-	group: Option<Arc<std::sync::OnceLock<RunId>>>,
+	group:   Option<Arc<std::sync::OnceLock<RunId>>>,
 	stdio:   RunStdio,
 	cancel:  Arc<CancelLevel>,
 	reply:   flume::Sender<RunOutcome>,
@@ -943,22 +990,24 @@ struct Job {
 
 /// The driver task's state: the shell and everything it is stepped with.
 struct Driver {
-	shell:    Shell,
-	store:    MemStore,
-	host:     PiHost,
-	bell:     Arc<Bell>,
-	jobs:     flume::Receiver<Request>,
-	pending: std::collections::VecDeque<Request>,
+	shell:       Shell,
+	store:       MemStore,
+	host:        PiHost,
+	bell:        Arc<Bell>,
+	jobs:        flume::Receiver<Request>,
+	pending:     std::collections::VecDeque<Request>,
 	escalations: Vec<(JobToken, Instant)>,
-	children: Children,
+	children:    Children,
 	/// The host callouts in flight (`timeout`, `nohup`, `git`).
-	tools:    ToolCalls,
+	tools:       ToolCalls,
 	/// Updated at the end of each command.
-	image:    LatestImage,
+	image:       LatestImage,
 }
 
 impl Drop for Driver {
-	fn drop(&mut self) { self.host.units.lost(); }
+	fn drop(&mut self) {
+		self.host.units.lost();
+	}
 }
 
 impl Driver {
@@ -969,7 +1018,11 @@ impl Driver {
 			// Adopted fork changes land before any request that follows them.
 			self.image.publish_adopted(&mut self.store);
 			self.service_units();
-			match self.pending.pop_front().map_or_else(|| self.jobs.try_recv(), Ok) {
+			match self
+				.pending
+				.pop_front()
+				.map_or_else(|| self.jobs.try_recv(), Ok)
+			{
 				Ok(Request::Unit(unit)) => self.unit_request(unit),
 				Ok(Request::Run(job)) => self.run(*job).await,
 				Ok(Request::LiveJobs(reply)) => {
@@ -985,14 +1038,18 @@ impl Driver {
 		match request {
 			UnitRequest::Cancel(token) => {
 				if !self.escalations.iter().any(|&(t, _)| t == token)
-					&& self.shell.signal_unit(token, Signal::Term) {
+					&& self.shell.signal_unit(token, Signal::Term)
+				{
 					self.escalations.push((token, Instant::now() + TERM_GRACE));
 				}
 			},
 			UnitRequest::Release(token) => {
 				// Observation was removed synchronously. An earlier explicit cancel
-				// still owns its escalation, even after the caller released the row.
-				self.escalations.retain(|&(t, _)| t != token || self.shell.unit_live(t));
+				// still owns its escalation, even after the caller released the
+				// row.
+				self
+					.escalations
+					.retain(|&(t, _)| t != token || self.shell.unit_live(t));
 			},
 		}
 	}
@@ -1000,7 +1057,9 @@ impl Driver {
 	fn service_units(&mut self) {
 		let now = Instant::now();
 		self.escalations.retain(|&(t, deadline)| {
-			if deadline > now { true } else {
+			if deadline > now {
+				true
+			} else {
 				self.shell.signal_unit(t, Signal::Kill);
 				false
 			}
@@ -1075,7 +1134,12 @@ impl Driver {
 			sink.run_submitted(run);
 		}
 		let origin = group.as_ref().map_or(run, |g| *g.get_or_init(|| run));
-		self.host.observing = observe_units.then_some(Admission { run, group: origin, limit: unit_limit, text: text_capture });
+		self.host.observing = observe_units.then_some(Admission {
+			run,
+			group: origin,
+			limit: unit_limit,
+			text: text_capture,
+		});
 		self.host.set_event_sink(events);
 		self
 			.host
@@ -1101,8 +1165,11 @@ impl Driver {
 					Signal::Term
 				};
 				for token in self.host.units.live_in(origin) {
-					if sig == Signal::Kill { self.shell.signal_unit(token, sig); }
-					else { self.unit_request(UnitRequest::Cancel(token)); }
+					if sig == Signal::Kill {
+						self.shell.signal_unit(token, sig);
+					} else {
+						self.unit_request(UnitRequest::Cancel(token));
+					}
 				}
 				self.shell.control().cancel(sig);
 			}
@@ -1136,7 +1203,11 @@ impl Driver {
 		let units = if cancelled {
 			self.discard_units(origin);
 			Vec::new()
-		} else if observe_units && group.is_none() { self.host.units.publish(run) } else { Vec::new() };
+		} else if observe_units && group.is_none() {
+			self.host.units.publish(run)
+		} else {
+			Vec::new()
+		};
 		self.host.observing = None;
 		self.children.set_active(false);
 		self.host.streams().clear();
@@ -1151,7 +1222,10 @@ impl Driver {
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
-		if reply.send(RunOutcome { status, cancelled, exited, cwd, errexit, units }).is_err() {
+		if reply
+			.send(RunOutcome { status, cancelled, exited, cwd, errexit, units })
+			.is_err()
+		{
 			self.discard_units(origin);
 		}
 	}
@@ -1226,7 +1300,11 @@ impl Driver {
 			.next_deadline()
 			.map_or(MAX_PARK, |at| Duration::from_nanos(at.saturating_sub(now)).min(MAX_PARK));
 		let now = Instant::now();
-		let limit = self.escalations.iter().map(|&(_, at)| at.saturating_duration_since(now)).fold(limit, Duration::min);
+		let limit = self
+			.escalations
+			.iter()
+			.map(|&(_, at)| at.saturating_duration_since(now))
+			.fold(limit, Duration::min);
 		async move {
 			tokio::select! {
 				biased;
@@ -1323,13 +1401,22 @@ mod tests {
 
 	fn listener(u: &UnitControl) -> flume::Receiver<crate::units::UnitEvent> {
 		let (tx, rx) = flume::unbounded();
-		u.set_listener(Some(Arc::new(move |event| { let _ = tx.send(event); })));
+		u.set_listener(Some(Arc::new(move |event| {
+			let _ = tx.send(event);
+		})));
 		rx
 	}
 
-	async fn settled(rx: &flume::Receiver<crate::units::UnitEvent>) -> (JobToken, UnitExit, Vec<UnitInfo>) {
-		let event = tokio::time::timeout(Duration::from_secs(5), rx.recv_async()).await.unwrap().unwrap();
-		let crate::units::UnitEvent::Settled { token, exit, children } = event else { panic!("unexpected output event") };
+	async fn settled(
+		rx: &flume::Receiver<crate::units::UnitEvent>,
+	) -> (JobToken, UnitExit, Vec<UnitInfo>) {
+		let event = tokio::time::timeout(Duration::from_secs(5), rx.recv_async())
+			.await
+			.unwrap()
+			.unwrap();
+		let crate::units::UnitEvent::Settled { token, exit, children } = event else {
+			panic!("unexpected output event")
+		};
 		(token, exit, children)
 	}
 
@@ -1340,10 +1427,15 @@ mod tests {
 		let mut s = session();
 		let u = s.units();
 		let rx = listener(&u);
-		let result = capture(&mut s, observed(format!(
-			"g='{}'; (until [[ -e $g ]]; do sleep 0.01; done; printf 'one\\n'; exit 7) & \
-			 (until [[ -e $g ]]; do sleep 0.01; done; sleep 0.01 && /usr/bin/false) &", gate.display()
-		))).await;
+		let result = capture(
+			&mut s,
+			observed(format!(
+				"g='{}'; (until [[ -e $g ]]; do sleep 0.01; done; printf 'one\\n'; exit 7) & (until \
+				 [[ -e $g ]]; do sleep 0.01; done; sleep 0.01 && /usr/bin/false) &",
+				gate.display()
+			)),
+		)
+		.await;
 		let [a, b]: [UnitInfo; 2] = result.outcome.units.try_into().unwrap();
 		assert_ne!(a.token, b.token);
 		assert!(a.pid.is_none() && b.pid.is_none());
@@ -1361,10 +1453,14 @@ mod tests {
 		let lines = tokio::time::timeout(Duration::from_secs(3), async {
 			loop {
 				let lines = streams.read_lines(0, 1, 4, false, 256).unwrap();
-				if !lines.open { break lines; }
+				if !lines.open {
+					break lines;
+				}
 				tokio::task::yield_now().await;
 			}
-		}).await.unwrap();
+		})
+		.await
+		.unwrap();
 		assert_eq!(lines.lines, ["one"]);
 		u.release(a.token);
 		assert!(u.exit(a.token).is_none());
@@ -1375,7 +1471,9 @@ mod tests {
 		let mut s = session();
 		let u = s.units();
 		let rx = listener(&u);
-		let result = capture(&mut s, observed("nohup /bin/sleep 15 & x=$!; disown; /bin/sleep 15 & y=$!")).await;
+		let result =
+			capture(&mut s, observed("nohup /bin/sleep 15 & x=$!; disown; /bin/sleep 15 & y=$!"))
+				.await;
 		let [removed, sibling]: [UnitInfo; 2] = result.outcome.units.try_into().unwrap();
 		assert!(removed.pid.is_some() && removed.detached);
 		assert!(sibling.pid.is_some() && !sibling.detached);
@@ -1400,11 +1498,13 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let started = dir.path().join("pid");
 		let cancel = CancellationToken::new();
-		let options = observed(format!("nohup /bin/sleep 15 & echo $! > '{}'; wait", started.display()));
+		let options =
+			observed(format!("nohup /bin/sleep 15 & echo $! > '{}'; wait", started.display()));
 		let stop = async {
 			loop {
 				if let Ok(text) = std::fs::read_to_string(&started)
-					&& let Ok(pid) = text.trim().parse::<i32>() {
+					&& let Ok(pid) = text.trim().parse::<i32>()
+				{
 					cancel.cancel();
 					return pid;
 				}
@@ -1413,12 +1513,18 @@ mod tests {
 		};
 		let (result, pid) = tokio::time::timeout(Duration::from_secs(5), async {
 			tokio::join!(s.run_with(options, RunStdio::default(), cancel.clone()), stop)
-		}).await.unwrap();
+		})
+		.await
+		.unwrap();
 		let outcome = result.unwrap();
 		assert!(outcome.cancelled && outcome.units.is_empty());
 		tokio::time::timeout(Duration::from_secs(4), async {
-			while alive(pid) { tokio::time::sleep(Duration::from_millis(5)).await; }
-		}).await.unwrap();
+			while alive(pid) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
 		assert!(rx.try_recv().is_err(), "no unreported unit event escapes the cancelled run");
 	}
 
@@ -1438,14 +1544,29 @@ mod tests {
 		let mut s = session();
 		let dir = tempfile::tempdir().unwrap();
 		let marker = dir.path().join("refused");
-		let result = capture(&mut s, RunOptions { unit_limit: Some(1), ..observed(format!(
-			"while :; do sleep 1; done & first=$!; (echo leaked > '{}') & printf '\\n%s %s %s\\n' \"$?\" \"$first\" \"$!\"",
-			marker.display()
-		)) }).await;
+		let result = capture(&mut s, RunOptions {
+			unit_limit: Some(1),
+			..observed(format!(
+				"while :; do sleep 1; done & first=$!; (echo leaked > '{}') & printf '\\n%s %s %s\\n' \
+				 \"$?\" \"$first\" \"$!\"",
+				marker.display()
+			))
+		})
+		.await;
 		let [job]: [UnitInfo; 1] = result.outcome.units.try_into().unwrap();
 		assert!(!marker.exists());
-		assert!(result.stdout.contains("omp: background job limit reached (1)"));
-		let fields: Vec<_> = result.stdout.lines().last().unwrap().split_whitespace().collect();
+		assert!(
+			result
+				.stdout
+				.contains("omp: background job limit reached (1)")
+		);
+		let fields: Vec<_> = result
+			.stdout
+			.lines()
+			.last()
+			.unwrap()
+			.split_whitespace()
+			.collect();
 		assert_eq!(fields[0], "1");
 		assert_eq!(fields[1], fields[2]);
 		assert!(s.units().cancel(job.token));
@@ -1463,7 +1584,8 @@ mod tests {
 			cwd: Some(BString::from(dir.path().as_os_str().as_bytes())),
 			pipe_tap: Some(root.clone()),
 			..observed("(until [[ -e go ]]; do sleep 0.01; done; printf 'new\\n' | cat >> log) &")
-		}).await;
+		})
+		.await;
 		let [job]: [UnitInfo; 1] = result.outcome.units.try_into().unwrap();
 		std::fs::write(dir.path().join("go"), []).unwrap();
 		let (_, exit, _) = settled(&rx).await;
@@ -1485,10 +1607,14 @@ mod tests {
 		let mut s = session();
 		let u = s.units();
 		let rx = listener(&u);
-		let result = capture(&mut s, observed(format!(
-			"(while :; do sleep 1; done & until [[ -e '{}' ]]; do sleep 0.01; done; exit 3) &",
-			gate.display()
-		))).await;
+		let result = capture(
+			&mut s,
+			observed(format!(
+				"(while :; do sleep 1; done & until [[ -e '{}' ]]; do sleep 0.01; done; exit 3) &",
+				gate.display()
+			)),
+		)
+		.await;
 		let [parent]: [UnitInfo; 1] = result.outcome.units.try_into().unwrap();
 		std::fs::write(gate, []).unwrap();
 		let (token, exit, children) = settled(&rx).await;

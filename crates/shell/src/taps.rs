@@ -85,33 +85,33 @@ struct FileStream {
 	command: String,
 	path:    PathBuf,
 	node:    Option<NodeKey>,
-	handle: Arc<File>,
+	handle:  Arc<File>,
 	/// Absolute file offset of stream byte 0.
-	base: u64,
-	index: Mutex<FileIndex>,
+	base:    u64,
+	index:   Mutex<FileIndex>,
 }
 
 #[derive(Default)]
 struct FileIndex {
 	/// Stream-relative offset of the next byte to index.
-	indexed: u64,
-	lfs: u64,
+	indexed:    u64,
+	lfs:        u64,
 	last_start: u64,
-	binary: bool,
+	binary:     bool,
 	/// Start offsets of lines 1025, 2049, … (line 1 always starts at 0).
-	sparse: Vec<u64>,
+	sparse:     Vec<u64>,
 	/// Recent starts, including the incomplete line (if any).
-	recent: VecDeque<u64>,
-	closed: Option<ClosedFile>,
+	recent:     VecDeque<u64>,
+	closed:     Option<ClosedFile>,
 	/// Byte boundary at end of the run. A later append must not change a
 	/// fragment already published as the final complete line.
-	sealed: Option<(u64, SystemTime)>,
+	sealed:     Option<(u64, SystemTime)>,
 }
 
 /// The old inode survives a rename, but not a truncate in place.
 struct ClosedFile {
-	next: u32,
-	size: u64,
+	next:     u32,
+	size:     u64,
 	modified: SystemTime,
 	readable: bool,
 }
@@ -127,55 +127,56 @@ pub struct PipeStream {
 }
 
 struct StreamState {
-	/// Absolute byte offsets of line starts not yet evicted (including EOF after an LF).
-	starts: VecDeque<u64>,
-	lfs: u64,
+	/// Absolute byte offsets of line starts not yet evicted (including EOF after
+	/// an LF).
+	starts:     VecDeque<u64>,
+	lfs:        u64,
 	last_start: u64,
-	binary: bool,
+	binary:     bool,
 	/// The last [`RETAINED_BYTES`] bytes written.
-	tail:     VecDeque<u8>,
+	tail:       VecDeque<u8>,
 	/// Every byte ever written, retained or not.
-	total:    u64,
-	open:     bool,
+	total:      u64,
+	open:       bool,
 	/// When the last bytes were written; when the pipe opened before any.
-	modified: SystemTime,
+	modified:   SystemTime,
 }
 
 /// A tapped pipe or redirected file as [`PipeTaps::list`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeStreamInfo {
-	pub id:       u32,
+	pub id:              u32,
 	/// Source text of the stage writing into the pipe, or of the command
 	/// whose redirection opened the file.
-	pub producer: String,
+	pub producer:        String,
 	/// Source text of the stage reading from the pipe, or the file's
 	/// absolute path.
-	pub consumer: String,
+	pub consumer:        String,
 	/// Bytes written so far, including those no longer retained; a file's
 	/// size excluding bytes that predate an append.
-	pub total:    u64,
+	pub total:           u64,
 	/// Whether bytes may still arrive; for a file, whether the run goes on.
-	pub open:     bool,
+	pub open:            bool,
 	/// Job output, pipeline, or redirected file.
-	pub kind: StreamKind,
+	pub kind:            StreamKind,
 	/// Absolute watermark of complete lines.
-	pub lines: u64,
+	pub lines:           u64,
 	/// A trailing fragment has not completed yet.
-	pub partial: bool,
+	pub partial:         bool,
 	/// Smallest line whose start is retained.
 	pub first_kept_line: u64,
 	/// At least one byte was NUL.
-	pub binary: bool,
+	pub binary:          bool,
 	/// Id of the new file generation, if any.
-	pub replaced_by: Option<u32>,
+	pub replaced_by:     Option<u32>,
 	/// More file bytes remain to be indexed by a later scan.
 	pub indexing_behind: bool,
 	/// Trace key of the stage writing into the pipe, or of the command whose
 	/// redirection opened the file; `None` without a trace to resolve it in.
-	pub node:     Option<NodeKey>,
+	pub node:            Option<NodeKey>,
 	/// When it was last written: a pipe's last write (its opening before
 	/// any), a file's modification time (the epoch when unreadable).
-	pub modified: SystemTime,
+	pub modified:        SystemTime,
 }
 
 /// Retained bytes of one stream, as stream offsets `start..end`.
@@ -191,36 +192,41 @@ pub struct PipeStreamRead {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PipeStreamLines {
 	/// Stream number.
-	pub id: u32,
+	pub id:              u32,
 	/// Number of the first returned line.
-	pub from: u64,
+	pub from:            u64,
 	/// Text without LF.
-	pub lines: Vec<String>,
+	pub lines:           Vec<String>,
 	/// Absolute numbers of clipped lines.
-	pub clipped: Vec<u64>,
+	pub clipped:         Vec<u64>,
 	/// First line whose start is retained.
 	pub first_kept_line: u64,
 	/// Complete line watermark.
-	pub total: u64,
+	pub total:           u64,
 	/// The stream ends in a still-open fragment.
-	pub partial: bool,
+	pub partial:         bool,
 	/// Bytes may still arrive.
-	pub open: bool,
+	pub open:            bool,
 	/// Binary streams return no text.
-	pub binary: bool,
+	pub binary:          bool,
 }
 
 #[derive(Clone, Copy)]
 struct Watermark {
-	total: u64,
-	first: u64,
+	total:   u64,
+	first:   u64,
 	partial: bool,
-	binary: bool,
+	binary:  bool,
 }
 
 impl Watermark {
 	fn new(lfs: u64, has_tail: bool, final_bytes: bool, first: u64, binary: bool) -> Self {
-		Self { total: lfs + u64::from(has_tail && final_bytes), first, partial: has_tail && !final_bytes, binary }
+		Self {
+			total: lfs + u64::from(has_tail && final_bytes),
+			first,
+			partial: has_tail && !final_bytes,
+			binary,
+		}
 	}
 
 	fn range(self, id: u32, from: u64, max: u32, newest: bool, open: bool) -> PipeStreamLines {
@@ -229,14 +235,22 @@ impl Watermark {
 			from = from.max(self.total.saturating_sub(u64::from(max)) + 1);
 		}
 		PipeStreamLines {
-			id, from, lines: Vec::new(), clipped: Vec::new(), first_kept_line: self.first,
-			total: self.total, partial: self.partial, open, binary: self.binary,
+			id,
+			from,
+			lines: Vec::new(),
+			clipped: Vec::new(),
+			first_kept_line: self.first,
+			total: self.total,
+			partial: self.partial,
+			open,
+			binary: self.binary,
 		}
 	}
 }
 
 impl PipeStreamLines {
-	/// `prefix` contains at most `limit` bytes; `cut` means more bytes follow it.
+	/// `prefix` contains at most `limit` bytes; `cut` means more bytes follow
+	/// it.
 	fn push(&mut self, mut prefix: &[u8], cut: bool, limit: usize) {
 		if cut {
 			// A cut through a scalar is not a malformed byte in the source.
@@ -262,10 +276,19 @@ impl PipeStreamLines {
 impl PipeStream {
 	fn new(id: u32, producer: String, consumer: String, node: Option<NodeKey>) -> Arc<Self> {
 		Arc::new(Self {
-			id, producer, consumer, node,
+			id,
+			producer,
+			consumer,
+			node,
 			state: Mutex::new(StreamState {
-				starts: VecDeque::from([0]), lfs: 0, last_start: 0, binary: false,
-				tail: VecDeque::new(), total: 0, open: true, modified: SystemTime::now(),
+				starts:     VecDeque::from([0]),
+				lfs:        0,
+				last_start: 0,
+				binary:     false,
+				tail:       VecDeque::new(),
+				total:      0,
+				open:       true,
+				modified:   SystemTime::now(),
 			}),
 		})
 	}
@@ -274,21 +297,47 @@ impl PipeStream {
 		let state = self.state.lock();
 		let mark = state.watermark();
 		PipeStreamInfo {
-			id: self.id, producer: self.producer.clone(), consumer: self.consumer.clone(),
-			kind: if self.id == 0 { StreamKind::Output } else { StreamKind::Pipe },
-			total: state.total, open: state.open, node: self.node, modified: state.modified,
-			lines: mark.total, partial: mark.partial, first_kept_line: mark.first, binary: mark.binary,
-			replaced_by: None, indexing_behind: false,
+			id:              self.id,
+			producer:        self.producer.clone(),
+			consumer:        self.consumer.clone(),
+			kind:            if self.id == 0 {
+				StreamKind::Output
+			} else {
+				StreamKind::Pipe
+			},
+			total:           state.total,
+			open:            state.open,
+			node:            self.node,
+			modified:        state.modified,
+			lines:           mark.total,
+			partial:         mark.partial,
+			first_kept_line: mark.first,
+			binary:          mark.binary,
+			replaced_by:     None,
+			indexing_behind: false,
 		}
 	}
 }
 
 impl StreamState {
 	fn watermark(&self) -> Watermark {
-		Watermark::new(self.lfs, self.total > self.last_start, !self.open, self.lfs + 2 - self.starts.len() as u64, self.binary)
+		Watermark::new(
+			self.lfs,
+			self.total > self.last_start,
+			!self.open,
+			self.lfs + 2 - self.starts.len() as u64,
+			self.binary,
+		)
 	}
 
-	fn read_lines(&self, id: u32, from: u64, max: u32, newest: bool, limit: usize) -> PipeStreamLines {
+	fn read_lines(
+		&self,
+		id: u32,
+		from: u64,
+		max: u32,
+		newest: bool,
+		limit: usize,
+	) -> PipeStreamLines {
 		let mark = self.watermark();
 		let mut out = mark.range(id, from, max, newest, self.open);
 		if out.binary {
@@ -347,12 +396,26 @@ impl PipeTaps {
 		self.list()
 	}
 
-	/// Complete lines from `from`, clamped to retention; `newest` selects the last `max`.
-	pub fn read_lines(&self, id: u32, from: u64, max: u32, newest: bool, max_line_bytes: u32) -> Option<PipeStreamLines> {
+	/// Complete lines from `from`, clamped to retention; `newest` selects the
+	/// last `max`.
+	pub fn read_lines(
+		&self,
+		id: u32,
+		from: u64,
+		max: u32,
+		newest: bool,
+		max_line_bytes: u32,
+	) -> Option<PipeStreamLines> {
 		let inner = self.inner.lock();
 		if let Some(stream) = inner.streams.iter().find(|stream| stream.id == id).cloned() {
 			drop(inner);
-			return Some(stream.state.lock().read_lines(id, from, max, newest, max_line_bytes as usize));
+			return Some(stream.state.lock().read_lines(
+				id,
+				from,
+				max,
+				newest,
+				max_line_bytes as usize,
+			));
 		}
 		let file = inner.files.iter().find(|file| file.id == id)?.clone();
 		drop(inner);
@@ -367,15 +430,31 @@ impl PipeTaps {
 		if index.closed.is_none() && size < file.base + index.indexed {
 			let next = {
 				let mut inner = self.inner.lock();
-				// A scan's snapshot can outlive an evicted stream. Don't resurrect it.
-				if !inner.files.iter().any(|entry| entry.id == file.id) { return 0; }
-				inner.insert_file(file.command.clone(), file.path.clone(), file.node, Arc::clone(&file.handle), 0)
+				// A scan's snapshot can outlive an evicted stream. Don't resurrect
+				// it.
+				if !inner.files.iter().any(|entry| entry.id == file.id) {
+					return 0;
+				}
+				inner.insert_file(
+					file.command.clone(),
+					file.path.clone(),
+					file.node,
+					Arc::clone(&file.handle),
+					0,
+				)
 			};
-			index.closed = Some(ClosedFile { next: next.id, size: file.base + index.indexed, modified, readable: false });
+			index.closed = Some(ClosedFile {
+				next: next.id,
+				size: file.base + index.indexed,
+				modified,
+				readable: false,
+			});
 			drop(index);
 			return self.index_file(&next, budget);
 		}
-		let end = size.saturating_sub(file.base).min(index.indexed.saturating_add(budget));
+		let end = size
+			.saturating_sub(file.base)
+			.min(index.indexed.saturating_add(budget));
 		if index.indexed >= end || index.closed.as_ref().is_some_and(|old| !old.readable) {
 			return 0;
 		}
@@ -383,15 +462,21 @@ impl PipeTaps {
 		let mut buf = [0; IO_CHUNK];
 		while index.indexed < end {
 			let want = (end - index.indexed).min(IO_CHUNK as u64) as usize;
-			let Ok(n) = read_at(&file.handle, &mut buf[..want], file.base + index.indexed) else { break };
-			if n == 0 { break }
+			let Ok(n) = read_at(&file.handle, &mut buf[..want], file.base + index.indexed) else {
+				break;
+			};
+			if n == 0 {
+				break;
+			}
 			index.extend(&buf[..n]);
 			bytes += n as u64;
 			// A synchronous listing or another incremental scan need not wait for
 			// the entire budget, even in a dense multi-megabyte log.
 			drop(index);
 			index = file.index.lock();
-			if index.closed.as_ref().is_some_and(|old| !old.readable) { break; }
+			if index.closed.as_ref().is_some_and(|old| !old.readable) {
+				break;
+			}
 		}
 		bytes
 	}
@@ -413,7 +498,9 @@ impl PipeTaps {
 	pub fn end(&self) {
 		let files = {
 			let mut inner = self.inner.lock();
-			if inner.ended { return; }
+			if inner.ended {
+				return;
+			}
 			inner.ended = true;
 			inner.files.clone()
 		};
@@ -503,10 +590,16 @@ impl PipeTaps {
 	pub fn add_file(&self, command: &BStr, path: &BStr, append: bool, node: Option<NodeKey>) {
 		let path = path.to_path_lossy();
 		// Avoid opening a fifo for reading, which could block the VM.
-		if !fs::metadata(&path).is_ok_and(|m| m.is_file()) { return; }
-		let Ok(handle) = open_regular(&path) else { return };
+		if !fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+			return;
+		}
+		let Ok(handle) = open_regular(&path) else {
+			return;
+		};
 		let Ok(meta) = handle.metadata() else { return };
-		if !meta.is_file() { return; }
+		if !meta.is_file() {
+			return;
+		}
 		let base = if append { meta.len() } else { 0 };
 		let handle = Arc::new(handle);
 		loop {
@@ -518,14 +611,30 @@ impl PipeTaps {
 			drop(inner);
 			let mut index = previous.index.lock();
 			// A scan already rotated this generation; inspect its successor.
-			if index.closed.is_some() { continue; }
+			if index.closed.is_some() {
+				continue;
+			}
 			let same = same_file(&previous.handle, &handle);
 			let (old_size, modified) = previous.metadata(&index);
-			if same && append && old_size >= previous.base + index.indexed { return; }
-			let next = self.inner.lock().insert_file(command.to_string(), path.into_owned(), node, handle, if same { 0 } else { base });
+			if same && append && old_size >= previous.base + index.indexed {
+				return;
+			}
+			let next = self.inner.lock().insert_file(
+				command.to_string(),
+				path.into_owned(),
+				node,
+				handle,
+				if same { 0 } else { base },
+			);
 			index.closed = Some(ClosedFile {
-				next: next.id, size: if same { previous.base + index.indexed } else { old_size },
-				modified, readable: !same,
+				next: next.id,
+				size: if same {
+					previous.base + index.indexed
+				} else {
+					old_size
+				},
+				modified,
+				readable: !same,
 			});
 			return;
 		}
@@ -533,16 +642,34 @@ impl PipeTaps {
 }
 
 impl TapsInner {
-	fn insert_file(&mut self, command: String, path: PathBuf, node: Option<NodeKey>, handle: Arc<File>, base: u64) -> Arc<FileStream> {
-		if self.files.len() >= MAX_FILES { self.files.remove(0); }
+	fn insert_file(
+		&mut self,
+		command: String,
+		path: PathBuf,
+		node: Option<NodeKey>,
+		handle: Arc<File>,
+		base: u64,
+	) -> Arc<FileStream> {
+		if self.files.len() >= MAX_FILES {
+			self.files.remove(0);
+		}
 		self.opened += 1;
 		let sealed = self.ended.then(|| {
-			handle.metadata().map_or((base, SystemTime::UNIX_EPOCH), |meta| {
-				(meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
-			})
+			handle
+				.metadata()
+				.map_or((base, SystemTime::UNIX_EPOCH), |meta| {
+					(meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+				})
 		});
-		let file = Arc::new(FileStream { id: self.opened, command, path, node, handle, base,
-			index: Mutex::new(FileIndex { sealed, ..FileIndex::default() }) });
+		let file = Arc::new(FileStream {
+			id: self.opened,
+			command,
+			path,
+			node,
+			handle,
+			base,
+			index: Mutex::new(FileIndex { sealed, ..FileIndex::default() }),
+		});
 		self.files.push(Arc::clone(&file));
 		file
 	}
@@ -554,36 +681,62 @@ impl FileIndex {
 		for pos in bytes.find_iter(b"\n") {
 			self.lfs += 1;
 			self.last_start = self.indexed + pos as u64 + 1;
-			if self.lfs.is_multiple_of(INDEX_STRIDE) { self.sparse.push(self.last_start); }
-			if self.recent.len() == INDEX_STRIDE as usize { self.recent.pop_front(); }
+			if self.lfs.is_multiple_of(INDEX_STRIDE) {
+				self.sparse.push(self.last_start);
+			}
+			if self.recent.len() == INDEX_STRIDE as usize {
+				self.recent.pop_front();
+			}
 			self.recent.push_back(self.last_start);
 		}
 		self.indexed += bytes.len() as u64;
 	}
 
-	/// A known start at or before `line`. The most recent page needs no LF search.
+	/// A known start at or before `line`. The most recent page needs no LF
+	/// search.
 	fn checkpoint(&self, line: u64) -> (u64, u64) {
 		let first = self.lfs + 2 - self.recent.len() as u64;
 		if line >= first {
 			return (line, self.recent[(line - first) as usize]);
 		}
 		let page = (line - 1) / INDEX_STRIDE;
-		(page * INDEX_STRIDE + 1, if page == 0 { 0 } else { self.sparse[page as usize - 1] })
+		(
+			page * INDEX_STRIDE + 1,
+			if page == 0 {
+				0
+			} else {
+				self.sparse[page as usize - 1]
+			},
+		)
 	}
 
 	fn watermark(&self, size: u64, open: bool) -> Watermark {
-		Watermark::new(self.lfs, self.indexed > self.last_start, !open && self.indexed >= size, 1, self.binary)
+		Watermark::new(
+			self.lfs,
+			self.indexed > self.last_start,
+			!open && self.indexed >= size,
+			1,
+			self.binary,
+		)
 	}
 }
 
 impl FileStream {
 	/// The pinned handle, not the current occupant of `path`, owns these bytes.
 	fn metadata(&self, index: &FileIndex) -> (u64, SystemTime) {
-		if let Some(old) = &index.closed { return (old.size, old.modified); }
-		let fallback = index.sealed.unwrap_or((self.base + index.indexed, SystemTime::UNIX_EPOCH));
+		if let Some(old) = &index.closed {
+			return (old.size, old.modified);
+		}
+		let fallback = index
+			.sealed
+			.unwrap_or((self.base + index.indexed, SystemTime::UNIX_EPOCH));
 		self.handle.metadata().map_or(fallback, |meta| {
 			let size = meta.len();
-			if let Some(sealed) = index.sealed && size >= sealed.0 { return sealed; }
+			if let Some(sealed) = index.sealed
+				&& size >= sealed.0
+			{
+				return sealed;
+			}
 			(size, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
 		})
 	}
@@ -595,10 +748,20 @@ impl FileStream {
 		let open = !ended && index.closed.is_none();
 		let mark = index.watermark(total, open);
 		PipeStreamInfo {
-			id: self.id, producer: self.command.clone(), consumer: native_path(&self.path), total,
-			open, kind: StreamKind::File, node: self.node, modified, lines: mark.total,
-			partial: mark.partial, first_kept_line: 1, binary: mark.binary,
-			replaced_by: index.closed.as_ref().map(|old| old.next), indexing_behind: index.indexed < total,
+			id: self.id,
+			producer: self.command.clone(),
+			consumer: native_path(&self.path),
+			total,
+			open,
+			kind: StreamKind::File,
+			node: self.node,
+			modified,
+			lines: mark.total,
+			partial: mark.partial,
+			first_kept_line: 1,
+			binary: mark.binary,
+			replaced_by: index.closed.as_ref().map(|old| old.next),
+			indexing_behind: index.indexed < total,
 		}
 	}
 
@@ -615,21 +778,37 @@ impl FileStream {
 		let mut data = vec![0; (total - start) as usize];
 		let mut read = 0;
 		while read < data.len() {
-			let Ok(n) = read_at(&self.handle, &mut data[read..], self.base + start + read as u64) else { break };
-			if n == 0 { break }
+			let Ok(n) = read_at(&self.handle, &mut data[read..], self.base + start + read as u64)
+			else {
+				break;
+			};
+			if n == 0 {
+				break;
+			}
 			read += n;
 		}
 		data.truncate(read);
 		PipeStreamRead { start, end: start + read as u64, data, open }
 	}
 
-	fn read_lines(&self, ended: bool, from: u64, max: u32, newest: bool, limit: usize) -> PipeStreamLines {
+	fn read_lines(
+		&self,
+		ended: bool,
+		from: u64,
+		max: u32,
+		newest: bool,
+		limit: usize,
+	) -> PipeStreamLines {
 		let index = self.index.lock();
 		let open = !ended && index.closed.is_none();
 		let size = self.metadata(&index).0.saturating_sub(self.base);
 		let mark = index.watermark(size, open);
 		let mut out = mark.range(self.id, from, max, newest, open);
-		if max == 0 || out.binary || out.from > out.total || index.closed.as_ref().is_some_and(|old| !old.readable) {
+		if max == 0
+			|| out.binary
+			|| out.from > out.total
+			|| index.closed.as_ref().is_some_and(|old| !old.readable)
+		{
 			return out;
 		}
 		let (mut line, mut pos) = index.checkpoint(out.from);
@@ -644,8 +823,12 @@ impl FileStream {
 		let last = out.total.min(out.from.saturating_add(u64::from(max) - 1));
 		while pos < end {
 			let want = (end - pos).min(IO_CHUNK as u64) as usize;
-			let Ok(n) = read_at(&self.handle, &mut buf[..want], self.base + pos) else { break };
-			if n == 0 { break }
+			let Ok(n) = read_at(&self.handle, &mut buf[..want], self.base + pos) else {
+				break;
+			};
+			if n == 0 {
+				break;
+			}
 			pos += n as u64;
 			for part in buf[..n].split_inclusive(|&byte| byte == b'\n') {
 				let full = part.last() == Some(&b'\n');
@@ -676,7 +859,9 @@ impl FileStream {
 				if full {
 					if line >= out.from {
 						out.push(&prefix, cut, limit);
-						if line == out.total || out.lines.len() >= max as usize { return out; }
+						if line == out.total || out.lines.len() >= max as usize {
+							return out;
+						}
 						prefix.clear();
 						cut = false;
 					}
@@ -695,7 +880,10 @@ impl FileStream {
 fn open_regular(path: &Path) -> io::Result<File> {
 	use std::os::unix::fs::OpenOptionsExt;
 	// A regular path may have become a FIFO between metadata and open.
-	File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)
+	File::options()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(path)
 }
 
 #[cfg(windows)]
@@ -713,11 +901,17 @@ fn same_file(a: &File, b: &File) -> bool {
 #[cfg(windows)]
 fn same_file(a: &File, b: &File) -> bool {
 	use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-	use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+
+	use windows_sys::Win32::Storage::FileSystem::{
+		BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+	};
 	let identity = |f: &File| {
 		let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-		// SAFETY: the live file owns this handle; a successful call initializes `info`.
-		if unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) } == 0 { return None; }
+		// SAFETY: the live file owns this handle; a successful call initializes
+		// `info`.
+		if unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+			return None;
+		}
 		// SAFETY: the successful call above initialized the output structure.
 		let info = unsafe { info.assume_init() };
 		Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
@@ -755,7 +949,6 @@ fn native_path(path: &Path) -> String {
 	native_path_on(path, cfg!(windows))
 }
 
-
 /// Streams of a run without a trace: no stream names its writer's node.
 impl PipeTap for PipeTaps {
 	fn open(&self, producer: TapSite<'_>, consumer: &BStr) -> Option<Arc<dyn PipeMirror>> {
@@ -782,7 +975,9 @@ impl PipeMirror for PipeStream {
 			state.lfs += 1;
 			let next = start + pos as u64 + 1;
 			state.last_start = next;
-			if next >= oldest { state.starts.push_back(next); }
+			if next >= oldest {
+				state.starts.push_back(next);
+			}
 		}
 		let kept = &bytes[bytes.len().saturating_sub(RETAINED_BYTES)..];
 		let overflow = (state.tail.len() + kept.len()).saturating_sub(RETAINED_BYTES);
@@ -852,15 +1047,25 @@ mod tests {
 		mirror.write(&vec![b'x'; RETAINED_BYTES - 13]);
 		mirror.write(b"\nkept\ntwo\nfrag");
 		let info = &taps.list()[0];
-		assert_eq!((info.kind, info.id, info.lines, info.first_kept_line), (StreamKind::Output, 0, 4, 3));
+		assert_eq!(
+			(info.kind, info.id, info.lines, info.first_kept_line),
+			(StreamKind::Output, 0, 4, 3)
+		);
 		assert!(info.partial);
 		let page = taps.read_lines(0, 1, 10, false, 4096).expect("unit output");
 		assert_eq!((page.from, page.total, page.first_kept_line), (3, 4, 3));
 		assert_eq!(page.lines, ["kept", "two"]);
-		let newest = taps.read_lines(0, 1, 1, true, 2).expect("last complete line");
-		assert_eq!((newest.from, newest.lines, newest.clipped), (4, vec![String::from("tw")], vec![4]));
+		let newest = taps
+			.read_lines(0, 1, 1, true, 2)
+			.expect("last complete line");
+		assert_eq!(
+			(newest.from, newest.lines, newest.clipped),
+			(4, vec![String::from("tw")], vec![4])
+		);
 		mirror.close();
-		let final_line = taps.read_lines(0, 5, 1, false, 4096).expect("last fragment");
+		let final_line = taps
+			.read_lines(0, 5, 1, false, 4096)
+			.expect("last fragment");
 		assert_eq!((final_line.total, final_line.partial, final_line.open), (5, false, false));
 		assert_eq!(final_line.lines, ["frag"]);
 	}
@@ -911,7 +1116,13 @@ mod tests {
 		let streams = taps.scan();
 		assert_eq!(streams[0].replaced_by, Some(2));
 		assert!(!streams[0].open);
-		assert!(taps.read_lines(1, 1, 3, false, 4096).expect("old stream").lines.is_empty());
+		assert!(
+			taps
+				.read_lines(1, 1, 3, false, 4096)
+				.expect("old stream")
+				.lines
+				.is_empty()
+		);
 		let page = taps.read_lines(2, 1, 3, false, 4096).expect("new stream");
 		assert_eq!(page.lines, ["new"]);
 		assert_eq!((page.from, page.total), (1, 1));
@@ -931,7 +1142,10 @@ mod tests {
 		let name = path.to_string_lossy();
 		let taps = PipeTaps::new();
 		taps.add_file(BStr::new("cmd"), BStr::new(name.as_bytes()), true, None);
-		let mut log = File::options().append(true).open(&path).expect("log writer");
+		let mut log = File::options()
+			.append(true)
+			.open(&path)
+			.expect("log writer");
 		fs::rename(&path, dir.path().join("saved")).expect("rotate");
 		fs::write(&path, "unrelated\n").expect("new occupant");
 		io::Write::write_all(&mut log, b"job\nfinal").expect("job output");
@@ -942,7 +1156,9 @@ mod tests {
 		assert_eq!(page.lines, ["job", "final"]);
 		assert_eq!((page.from, page.total, page.partial), (1, 2, false));
 		io::Write::write_all(&mut log, b" elsewhere\n").expect("post-boundary append");
-		let stable = taps.read_lines(1, 2, 1, false, 4096).expect("final line stays closed");
+		let stable = taps
+			.read_lines(1, 2, 1, false, 4096)
+			.expect("final line stays closed");
 		assert_eq!(stable.lines, ["final"]);
 	}
 

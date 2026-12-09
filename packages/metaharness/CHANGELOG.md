@@ -4,16 +4,17 @@
 
 ### Added
 
-- Served providers defined only in the host `models.yml` through a per-run loopback forwarder that resolves their credentials on the host, rejecting OAuth and per-model `headers`/`baseUrl` at startup
+- Terminal-Bench tasks can use providers defined only in the host's `models.yml` without exposing provider credentials to task VMs. These providers do not support OAuth or per-model `headers` or `baseUrl` overrides; runs reject those settings at startup.
 
 ### Changed
 
-- Detected gateway-served providers from the gateway's `/v1/models` and failed the run when the gateway cannot be reached or answers with an error
-- Pointed the Terminal-Bench runner at the Vibemon cluster driver's E2B-compatible API with team API key auth (default `$E2B_API_KEY`) and a health/auth preflight
-- Built each task image into a reusable template keyed by image digest and VM size
-- Tunnelled the local omp auth gateway and a per-run provider forwarder into guests so provider credentials never enter task VMs
-- Re-applied image Env and WorkingDir from the registry because templates and guest commands do not carry them
-- Took sandbox disk size from the team's `max_disk_mb` instead of each task's `storage_mb`
+- The runner discovers gateway-served providers from the gateway's `/v1/models` endpoint and fails the run if the gateway is unreachable or returns an error.
+- The Terminal-Bench runner now uses Vibemon's E2B-compatible API. It authenticates with a team API key (read from `E2B_API_KEY` by default) and checks connectivity and authentication before starting tasks.
+- Runs reuse task image templates when the image digest and VM size match, reducing repeated setup. Tasks retain the image's configured environment variables and working directory.
+
+### Breaking Changes
+
+- Sandbox disk size now comes from the team's `max_disk_mb` setting. Per-task `storage_mb` no longer controls disk allocation.
 
 ## [19.4.0] - 2026-11-30
 

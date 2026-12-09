@@ -451,7 +451,10 @@ impl Tracked {
 
 #[cfg(unix)]
 impl ExtProc for Tracked {
-	fn take_custody(&mut self) { self.child.take_custody(); }
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}

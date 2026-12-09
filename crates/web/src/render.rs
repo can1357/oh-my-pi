@@ -556,12 +556,13 @@ mod tests {
 	#[test]
 	fn source_listing_keeps_rows_that_its_own_controls_reveal() {
 		let rendered = render(
-			"<pre><code>first\n<a href='#' onclick=\"show(document.getElementById('rest'))\">+</a>\
-			 <span id='rest' style='display:none'>\n    second</span><span hidden>decorative</span>\
-			 <button aria-controls='accessible duplicate'>More</button>\
-			 <span id='accessible' hidden>\n    third</span>\
-			 <span id='duplicate' aria-hidden='true'>duplicate</span>\
-			 </code></pre><pre><span id='rest' hidden>unrelated</span>last</pre>",
+			"<pre><code>first\n<a href='#' \
+			 onclick=\"show(document.getElementById('rest'))\">+</a><span id='rest' \
+			 style='display:none'>\n    second</span><span hidden>decorative</span><button \
+			 aria-controls='accessible duplicate'>More</button><span id='accessible' hidden>\n    \
+			 third</span><span id='duplicate' \
+			 aria-hidden='true'>duplicate</span></code></pre><pre><span id='rest' \
+			 hidden>unrelated</span>last</pre>",
 			None,
 			&Options { mode: Mode::Full, ..Options::default() },
 		);
@@ -572,11 +573,12 @@ mod tests {
 	fn hidden_editor_surfaces_are_not_source_blocks() {
 		for hidden in [Hidden::Drop, Hidden::Reachable] {
 			let rendered = render(
-				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n\
-				 <textarea>editable copy</textarea></div><pre>visible sample</pre>\
-				 <div class='v-note-read-model'><pre>inactive copy</pre></div>\
-				 <div class='v-show-content-html' style='display:none'>&lt;code&gt;alternate source&lt;/code&gt;</div>\
-				 <div class='v-note-read-model show'><pre>active read view</pre></div>",
+				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n<textarea>editable \
+				 copy</textarea></div><pre>visible sample</pre><div \
+				 class='v-note-read-model'><pre>inactive copy</pre></div><div \
+				 class='v-show-content-html' style='display:none'>&lt;code&gt;alternate \
+				 source&lt;/code&gt;</div><div class='v-note-read-model show'><pre>active read \
+				 view</pre></div>",
 				None,
 				&Options { mode: Mode::Full, hidden, ..Options::default() },
 			);

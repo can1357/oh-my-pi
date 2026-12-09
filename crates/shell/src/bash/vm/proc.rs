@@ -26,7 +26,8 @@ use crate::bash::{
 pub struct ProcLineage(Option<Arc<(crate::bash::Lineage, RunId)>>);
 
 impl ProcLineage {
-	const PLAIN: crate::bash::Lineage = crate::bash::Lineage { label: 0, detached: false, unit: None };
+	const PLAIN: crate::bash::Lineage =
+		crate::bash::Lineage { label: 0, detached: false, unit: None };
 
 	pub fn run(&self) -> RunId {
 		self.0.as_deref().map_or(RunId(0), |p| p.1)
@@ -44,6 +45,7 @@ impl ProcLineage {
 
 impl std::ops::Deref for ProcLineage {
 	type Target = crate::bash::Lineage;
+
 	fn deref(&self) -> &Self::Target {
 		self.0.as_deref().map_or(&Self::PLAIN, |p| &p.0)
 	}
