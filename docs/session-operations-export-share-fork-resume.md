@@ -493,6 +493,10 @@ modification-time ordering. Valid status-scan cache entries, including negative
 results, avoid rereading unchanged files; their size and modification time are
 checked before reuse.
 
+Startup checks a fresh id once: session creation reuses that decision only while
+the parsed session-selection inputs and working directory are unchanged.
+Direct `createSessionManager` callers still perform the check themselves.
+
 ## CLI `--restore`
 
 `--restore [value]` selects and opens its session exactly as `--resume [value]`

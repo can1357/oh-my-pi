@@ -7,10 +7,11 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager, normalizeSessionIdArg, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -19,7 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { sessionDirForCwd, sessionDirNamesForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
 
@@ -310,6 +311,214 @@ describe("--session-id project lookup", () => {
 		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
 		expect(reopened.getSessionFile()).toBe(current);
 		expect(reopened.getEntries()).toMatchObject([{ message: { content: "newest global copy" } }]);
+	});
+
+	/**
+	 * A fresh-id CLI launch used to read every local header twice. Exercise the exported startup normalizer
+	 * then createSessionManager with the same parse, as main() does, without starting providers or the TUI.
+	 * The direct row protects callers that do not run startup normalization.
+	 */
+	it.each(["startup", "direct"] as const)(
+		"avoids a second fresh-id directory scan on the %s launch path",
+		async launchPath => {
+			const fileCount = 8;
+			for (let i = 0; i < fileCount; i++) {
+				const id = `019ea530-5e55-7000-8000-${(0x100000000000 + i).toString(16)}`;
+				await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${id}.jsonl`, id);
+			}
+			const parsed = args({ sessionDir, sessionId: ID });
+			const reads = vi.spyOn(FileSessionStorage.prototype, "readTextSlices");
+
+			if (launchPath === "startup") await normalizeSessionIdArg(parsed, cwd);
+			const created = await createSessionManager(parsed, cwd, stubSettings);
+			if (created) opened.push(created);
+			expect(created?.getSessionId()).toBe(ID);
+			expect(path.basename(created?.getSessionFile() ?? "")).toEndWith(`_${ID}.jsonl`);
+			expect(reads.mock.calls.filter(([, , suffix]) => suffix === 0)).toHaveLength(fileCount);
+			expect(created?.getEntries()).toEqual([]);
+		},
+	);
+
+	/**
+	 * The exported-function rows cannot catch startup wiring regressions. Launch the real source CLI in RPC
+	 * mode, forwarding instrumented header reads to FileSessionStorage; get_state proves the chosen session.
+	 * Stdin EOF drains that request and shuts down cleanly without a prompt or model call.
+	 */
+	it("reads fresh-id headers once through the real RPC CLI entry", async () => {
+		const fileCount = 8;
+		for (let i = 0; i < fileCount; i++) {
+			const id = `019ea530-5e55-7000-8000-${(0x200000000000 + i).toString(16)}`;
+			await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${id}.jsonl`, id);
+		}
+		const preload = temp.join("read-counts.ts");
+		const report = temp.join("read-counts.json");
+		await Bun.write(
+			preload,
+			`
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { FileSessionStorage } from ${JSON.stringify(new URL("../src/session/session-storage.ts", import.meta.url).href)};
+const read = FileSessionStorage.prototype.readTextSlices;
+const headerFiles: string[] = [];
+FileSessionStorage.prototype.readTextSlices = async function (file, prefix, suffix) {
+	if (suffix === 0 && path.dirname(file) === ${JSON.stringify(sessionDir)}) headerFiles.push(file);
+	return read.call(this, file, prefix, suffix);
+};
+const fetch = globalThis.fetch;
+let fetchAttempts = 0;
+globalThis.fetch = async () => {
+	fetchAttempts++;
+	throw new Error("The explicit-id CLI regression must stay offline");
+};
+process.once("exit", () => {
+	FileSessionStorage.prototype.readTextSlices = read;
+	globalThis.fetch = fetch;
+	fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({ headerFiles, fetchAttempts }));
+});
+`,
+		);
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"--preload",
+				preload,
+				path.join(import.meta.dir, "../src/cli.ts"),
+				"--mode",
+				"rpc",
+				"--session-dir",
+				sessionDir,
+				"--session-id",
+				ID,
+				"--provider",
+				"anthropic",
+				"--model",
+				"claude-sonnet-4-5",
+				"--offline",
+				"--no-extensions",
+				"--no-skills",
+				"--no-rules",
+				"--no-tools",
+				"--no-lsp",
+			],
+			{
+				cwd,
+				env: {
+					PATH: Bun.env.PATH,
+					LD_LIBRARY_PATH: Bun.env.LD_LIBRARY_PATH,
+					HOME: temp.join("home"),
+					USERPROFILE: temp.join("home"),
+					PI_CODING_AGENT_DIR: temp.join("agent"),
+					XDG_CONFIG_HOME: temp.join("config"),
+					XDG_DATA_HOME: temp.join("data"),
+					XDG_CACHE_HOME: temp.join("cache"),
+					PI_TEST_RUNTIME: "1",
+					// The catalog's openai-codex cache namespace reads the Codex client version. Unpinned, the
+					// first read starts an npm refresh through global fetch; pin it to the version a cold cache uses.
+					PI_AI_CODEX_CLIENT_VERSION: CODEX_CLIENT_VERSION,
+					PI_NO_TITLE: "1",
+					CI: "true",
+					NO_COLOR: "1",
+				},
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 25_000,
+			},
+		);
+		const stderr = new Response(child.stderr).text();
+		try {
+			child.stdin.write(`${JSON.stringify({ type: "get_state", id: "explicit-id" })}\n`);
+			await child.stdin.end();
+			let response: Record<string, unknown> | undefined;
+			for await (const frame of readJsonl<unknown>(child.stdout)) {
+				if (isRecord(frame) && frame.type === "response" && frame.id === "explicit-id") response = frame;
+			}
+			const exitCode = await child.exited;
+			const errors = await stderr;
+			if (exitCode !== 0) throw new Error(`RPC CLI exited ${exitCode}: ${errors}`);
+			expect(response).toMatchObject({
+				success: true,
+				command: "get_state",
+				data: { sessionId: ID, sessionFile: expect.stringContaining(`_${ID}.jsonl`), messageCount: 0 },
+			});
+			const observed: { headerFiles: string[]; fetchAttempts: number } = await Bun.file(report).json();
+			expect(observed.headerFiles).toHaveLength(fileCount);
+			expect(observed.fetchAttempts).toBe(0);
+		} finally {
+			child.kill();
+			await child.exited;
+			await stderr;
+		}
+	}, 30_000);
+
+	it.each(["sessionId", "sessionDir", "fork", "noSession", "cwd", "restore"] as const)(
+		"rechecks a fresh-id decision after %s changes",
+		async changed => {
+			const other = temp.join("changed");
+			await fsp.mkdir(other);
+			const parsed = args({ sessionDir: changed === "cwd" ? undefined : sessionDir, sessionId: ID });
+			await normalizeSessionIdArg(parsed, cwd);
+			const targetId = changed === "sessionId" ? OTHER_ID : ID;
+			const targetDir = changed === "sessionDir" ? other : changed === "cwd" ? sessionDirForCwd(other) : sessionDir;
+			const target = await savedSession(targetDir, "current.jsonl", targetId);
+			let launchCwd = cwd;
+			switch (changed) {
+				case "sessionId":
+					parsed.sessionId = targetId;
+					break;
+				case "sessionDir":
+					parsed.sessionDir = targetDir;
+					break;
+				case "fork":
+					parsed.fork = await savedSession(other, "source.jsonl", OTHER_ID);
+					break;
+				case "noSession":
+					parsed.noSession = true;
+					break;
+				case "cwd":
+					launchCwd = other;
+					break;
+				case "restore":
+					parsed.restore = true;
+					break;
+			}
+
+			if (changed === "fork" || changed === "noSession") {
+				await expect(createSessionManager(parsed, launchCwd, stubSettings)).rejects.toMatchObject({
+					message: `Session id ${ID} is already in use.`,
+				});
+			} else {
+				const reopened = await createSessionManager(parsed, launchCwd, stubSettings);
+				if (reopened) opened.push(reopened);
+				expect(reopened?.getSessionFile()).toBe(target);
+				expect(reopened?.getEntries()).toHaveLength(1);
+			}
+		},
+	);
+
+	it.each<Partial<Args>>([{ continue: true }, { resume: OTHER_ID }, { resume: OTHER_ID, restore: true }])(
+		"refuses conflicting session selection added after startup normalization: %o",
+		async overrides => {
+			const parsed = args({ sessionDir, sessionId: ID });
+			await normalizeSessionIdArg(parsed, cwd);
+			Object.assign(parsed, overrides);
+
+			await expect(createSessionManager(parsed, cwd, stubSettings)).rejects.toMatchObject({
+				message: "--session-id cannot be combined with --continue, --resume, or --restore",
+			});
+		},
+	);
+
+	it("rechecks an id when a later direct launch reuses the same parsed object", async () => {
+		const parsed = args({ sessionDir, sessionId: ID, noSession: true });
+		const first = await createSessionManager(parsed, cwd, stubSettings);
+		if (first) opened.push(first);
+		await first?.close();
+		await savedSession(sessionDir, "current.jsonl", ID);
+
+		await expect(createSessionManager(parsed, cwd, stubSettings)).rejects.toMatchObject({
+			message: `Session id ${ID} is already in use.`,
+		});
 	});
 
 	it("exhausts cold headers with bounded I/O and no ordering stats before creating a fresh id", async () => {
