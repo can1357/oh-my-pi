@@ -34,6 +34,7 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 		}),
 		getForkBaseline: () => undefined,
 		getCompactionCount: () => 0,
+		getPromptCacheHitPercent: () => undefined,
 		...(overrides.sessionManager as object | undefined),
 	};
 	return {

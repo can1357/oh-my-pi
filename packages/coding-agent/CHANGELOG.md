@@ -46,6 +46,7 @@
 
 ### Fixed
 
+- `cache_hit` shows the focused agent's prompt-cache hit rate on its active branch since compaction or `/clear`, independent of auxiliary calls and subagent totals ([#22366](https://github.com/can1357/oh-my-pi/issues/22366)).
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Dropping a video into an `ask` free-text field inserts its path instead of freezing the form.

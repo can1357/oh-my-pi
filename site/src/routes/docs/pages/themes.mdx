@@ -218,6 +218,8 @@ statusLine:
 
 Available segments: `pi`, `status`, `model`, `mode`, `path`, `git`, `pr`, `subagents`, `token_in`, `token_out`, `token_total`, `token_rate`, `cost`, `context_pct`, `context_total`, `time_spent`, `time`, `session`, `session_name`, `hostname`, `cache_read`, `cache_write`, `cache_hit`, `cache`, `usage`, `collab`, `stream`, `vim`, `tree`.
 
+`cache_hit` measures only the focused agent's assistant calls on the active branch after its latest compaction or `/clear`. It excludes auxiliary calls and subagent rollups without changing the cumulative token and cost segments. It shows `0.00%` when prompt usage was recorded but nothing was read from cache, and stays hidden until the agent has prompt usage.
+
 A few segments take options under `statusLine.segmentOptions`:
 
 | Option | Default | What it does |

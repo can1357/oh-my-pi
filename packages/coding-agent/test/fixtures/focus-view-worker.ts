@@ -71,17 +71,6 @@ if (!port) throw new Error("fixture must run in a worker");
 const sessions = new Map<string, AgentSession>();
 let gate = Promise.withResolvers<void>();
 
-function zeroUsage(): AssistantMessage["usage"] {
-	return {
-		input: 0,
-		output: 2,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 2,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-}
-
 /** A turn whose newest user message says `[hold]` streams "Hel", holds for the gate, then "lo"; others answer "ok". */
 function heldStream(model: Model<Api>, context: Context, _options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
@@ -95,7 +84,14 @@ function heldStream(model: Model<Api>, context: Context, _options?: SimpleStream
 			api: model.api,
 			provider: model.provider,
 			model: model.id,
-			usage: zeroUsage(),
+			usage: {
+				input: 20,
+				output: 2,
+				cacheRead: 80,
+				cacheWrite: 0,
+				totalTokens: 102,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
 			stopReason: "stop",
 			timestamp: Date.now(),
 		};

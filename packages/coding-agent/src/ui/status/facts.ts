@@ -124,6 +124,8 @@ export interface StatusFacts {
 	/** Active named profile (`work` → `π-work`). */
 	readonly profile?: string;
 	readonly usage: StatusUsage;
+	/** Share of the viewed agent's prompt tokens read from cache since compaction or clear, on its active branch. */
+	readonly promptCacheHitPercent?: number;
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;

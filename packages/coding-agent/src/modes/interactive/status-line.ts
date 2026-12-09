@@ -782,6 +782,7 @@ export class SessionStatusLine implements StatusLineModel {
 				subagentCost: stats.subagentCost,
 				...(aiu ? { aiu } : {}),
 			},
+			promptCacheHitPercent: segments.includes("cache_hit") ? sessionManager.getPromptCacheHitPercent() : undefined,
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }

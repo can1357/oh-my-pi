@@ -690,6 +690,8 @@ export class SessionEntryIndex {
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
 	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
+	/** Cache totals through `scanned` on the current branch, reset at compaction or clear. */
+	#cacheHitMemo: { branch: readonly SessionEntry[]; scanned: number; read: number; prompt: number } | undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -701,6 +703,7 @@ export class SessionEntryIndex {
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
+		this.#cacheHitMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -840,6 +843,28 @@ export class SessionEntryIndex {
 			if (branch[memo.scanned]!.type === "compaction") memo.count++;
 		}
 		return memo.count;
+	}
+
+	/** Prompt-cache hit percentage from assistant calls since the current branch's last compaction or clear. */
+	promptCacheHitPercent(): number | undefined {
+		const branch = this.branchView();
+		let memo = this.#cacheHitMemo;
+		if (memo?.branch !== branch) {
+			const boundary = branch.findLastIndex(entry => entry.type === "compaction" || entry.type === "reset_boundary");
+			memo = this.#cacheHitMemo = { branch, scanned: boundary + 1, read: 0, prompt: 0 };
+		}
+		for (; memo.scanned < branch.length; memo.scanned++) {
+			const entry = branch[memo.scanned]!;
+			if (entry.type === "compaction" || entry.type === "reset_boundary") {
+				memo.read = 0;
+				memo.prompt = 0;
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				const { input, cacheRead, cacheWrite } = entry.message.usage;
+				memo.read += cacheRead;
+				memo.prompt += input + cacheRead + cacheWrite;
+			}
+		}
+		return memo.prompt > 0 ? (memo.read / memo.prompt) * 100 : undefined;
 	}
 
 	#computeTreePosition(): SessionTreePosition | undefined {
@@ -3883,6 +3908,11 @@ export class SessionManager {
 
 	getUsageStatistics(): UsageStatistics {
 		return this.#index.usageSnapshot();
+	}
+
+	/** Prompt-cache hit percentage for the viewed conversation, independent of cumulative billing totals. */
+	getPromptCacheHitPercent(): number | undefined {
+		return this.#index.promptCacheHitPercent();
 	}
 
 	/** Spend this session held when it was forked; its counters start from zero above it. */

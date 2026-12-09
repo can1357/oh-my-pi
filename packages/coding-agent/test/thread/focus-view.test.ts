@@ -304,7 +304,7 @@ describe("focused view of a worker-homed agent session", () => {
 		cleanups.push(() => statusLine.dispose());
 		statusLine.previewSettings({
 			preset: "custom",
-			leftSegments: ["model"],
+			leftSegments: ["model", "cache_hit"],
 			rightSegments: [],
 			separator: "none",
 			transparent: true,
@@ -324,6 +324,9 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
 		expect(render()).not.toBe(before);
+
+		await probe.prompt("W1", "reply with cached input");
+		await waitFor(() => render().includes("80.00%"));
 	});
 
 	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {

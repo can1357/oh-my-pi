@@ -200,6 +200,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
 	getCompactionCount(): number;
+	/** Prompt-cache hit percentage of assistant calls on the active branch since compaction or clear. */
+	getPromptCacheHitPercent(): number | undefined;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/**
