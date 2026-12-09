@@ -1098,7 +1098,7 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 			continue;
 		}
 		for (const entry of dirents) {
-			if (entry.isSymbolicLink()) continue;
+			// A symlink dirent is neither a file nor a directory, so links are never followed.
 			if (entry.isFile()) {
 				if (entry.name.endsWith(".jsonl")) files.push(path.join(dir, entry.name));
 				continue;
