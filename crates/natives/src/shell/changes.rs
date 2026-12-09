@@ -8,11 +8,12 @@
 //! three calls however many files it touches. Change tracking covers small
 //! host text files inside Git worktrees, respecting destination ignore
 //! rules and privacy boundaries, and skips files changed exactly as HEAD's
-//! latest move changed them (Git's own checkouts). [`TouchSession`] applies
-//! the same policy.
+//! latest move changed them (Git's own checkouts) or deleted as their linked
+//! worktree's HEAD recorded them (`git worktree remove`). [`TouchSession`]
+//! applies the same policy.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, hash_map::Entry},
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -47,10 +48,38 @@ const MAX_RULE_CACHE: usize = 1024;
 #[derive(Default)]
 struct Tracked {
 	dirs:         HashMap<PathBuf, Directory>,
+	/// Linked worktrees found this run, by checkout root, as first seen.
+	/// Never evicted: their deletion is judged after Git removed them.
+	linked:       HashMap<PathBuf, Linked>,
 	/// Check an observed pre-write to a rule file at the next snapshot, not
 	/// every rule file on every touch. `changed` also handles overlapping
 	/// writes.
 	touched_rule: Option<TouchedRule>,
+}
+
+/// A linked worktree's HEAD before the run could remove it: `git worktree
+/// remove` takes its admin directory, HEAD and reflog with it, leaving only
+/// the shared objects to say what its files held.
+struct Linked {
+	/// The worktree's admin directory, `<common>/worktrees/<name>`.
+	git_dir:    PathBuf,
+	common_dir: PathBuf,
+	/// The commit HEAD named.
+	head:       String,
+}
+
+impl Linked {
+	/// The linked worktree rooted at `root`; `None` for a primary checkout, a
+	/// submodule or an unborn HEAD.
+	fn at(root: &Path) -> Option<Self> {
+		let repo = GitRepo::discover(root).ok()??;
+		if !repo.is_linked_worktree() {
+			return None;
+		}
+		let head = repo.head_sha().ok()??;
+		let info = repo.info();
+		Some(Self { git_dir: info.git_dir.clone(), common_dir: info.common_dir.clone(), head })
+	}
 }
 
 struct TouchedRule {
@@ -168,6 +197,14 @@ impl Tracked {
 			if let Some(common) = omp_vcs::git::worktree_common_dir_at(ancestor).ok()? {
 				state = Directory::root(ancestor, &common);
 				self.cache(ancestor, &state);
+				// A primary checkout's common dir is its own `.git`; only a
+				// linked worktree (or submodule) points elsewhere.
+				if common != ancestor.join(".git")
+					&& !self.linked.contains_key(ancestor)
+					&& let Some(linked) = Linked::at(ancestor)
+				{
+					self.linked.insert(ancestor.to_owned(), linked);
+				}
 				break;
 			}
 			missing.push(ancestor);
@@ -210,7 +247,8 @@ impl Tracked {
 struct Policy {
 	privacy: Privacy,
 	tracked: Mutex<Tracked>,
-	/// Repositories [`Policy::checked_out`] opened, by checkout root.
+	/// Repositories [`Policy::checked_out`] opened, by checkout root, and by
+	/// common dir for removed linked worktrees.
 	repos:   Mutex<HashMap<PathBuf, GitRepo>>,
 }
 
@@ -242,25 +280,71 @@ impl Policy {
 	}
 
 	/// Whether the change is exactly what HEAD's latest move (`worktree add`,
-	/// clone, checkout, switch, reset, merge, pull) did to `path`; see
-	/// [`GitRepo::checked_out`]. A failed probe counts as an edit.
+	/// clone, checkout, switch, reset, merge, pull) did to `path`, see
+	/// [`GitRepo::checked_out`], or what `git worktree remove` deleted, see
+	/// [`Policy::removed_with_worktree`]. A failed probe counts as an edit.
 	fn checked_out(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
+		if let Some(removed) = self.removed_with_worktree(path, before, after) {
+			return removed;
+		}
 		// A deletion may have taken the directory with it; discovery walks up.
 		let Some(Ok(Some(found))) = path.parent().map(GitRepo::discover) else {
 			return false;
 		};
 		let mut repos = self.repos.lock();
 		let repo = repos.entry(found.root().to_owned()).or_insert(found);
-		let Some(relative) = path
-			.strip_prefix(repo.root())
-			.ok()
-			.and_then(Path::to_str)
-			.map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"))
-		else {
+		let Some(relative) = repo_relative(path, repo.root()) else {
 			return false;
 		};
 		repo.checked_out(&relative, before, after).unwrap_or(false)
 	}
+
+	/// For `path` in a linked worktree this run saw whose admin directory is
+	/// now gone (`git worktree remove`), whether it deleted content the
+	/// worktree's HEAD recorded; `None` for any other path. Deleting a
+	/// worktree Git still registers (`rm -rf`) stays an edit, as do files
+	/// HEAD did not record, which Git deletes only with `--force`.
+	fn removed_with_worktree(
+		&self,
+		path: &Path,
+		before: Option<&[u8]>,
+		after: Option<&[u8]>,
+	) -> Option<bool> {
+		let (common_dir, head, relative) = {
+			let tracked = self.tracked.lock();
+			let (root, linked) = path
+				.ancestors()
+				.skip(1)
+				.find_map(|dir| tracked.linked.get_key_value(dir))?;
+			if linked.git_dir.try_exists().unwrap_or(true) {
+				return None;
+			}
+			(linked.common_dir.clone(), linked.head.clone(), repo_relative(path, root))
+		};
+		let (Some(data), None, Some(relative)) = (before, after, relative) else {
+			return Some(false);
+		};
+		let mut repos = self.repos.lock();
+		let repo = match repos.entry(common_dir) {
+			Entry::Occupied(entry) => entry.into_mut(),
+			Entry::Vacant(entry) => {
+				let Ok(Some(repo)) = GitRepo::discover_with_git_dirs(entry.key()) else {
+					return Some(false);
+				};
+				entry.insert(repo)
+			},
+		};
+		Some(repo.records(&head, &relative, data).unwrap_or(false))
+	}
+}
+
+/// `path` relative to checkout `root`, `/`-separated as Git spells it.
+fn repo_relative(path: &Path, root: &Path) -> Option<String> {
+	path
+		.strip_prefix(root)
+		.ok()
+		.and_then(Path::to_str)
+		.map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 /// Sends eligible changes, and each escalation of the work done, to the host.
@@ -950,5 +1034,59 @@ mod tests {
 		session.collector.touch(&path);
 		splice(&path);
 		assert!(flushed(&session.collector, &session.sink).is_empty());
+	}
+
+	/// `git worktree remove` deletes what the worktree's HEAD recorded: Git's
+	/// bookkeeping. Content HEAD did not record (`--force` over local work)
+	/// is reported, and so is deleting a worktree Git still has registered.
+	#[test]
+	fn git_worktree_remove_reports_only_content_head_did_not_record() {
+		let temp = tempfile::tempdir().unwrap();
+		let base = real_path(temp.path()).unwrap();
+		let git = |args: &[&str]| {
+			let status = std::process::Command::new("git")
+				.current_dir(&base)
+				.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+				.args(["-c", "commit.gpgsign=false"])
+				.args(args)
+				.output()
+				.unwrap();
+			assert!(
+				status.status.success(),
+				"git {args:?}: {}",
+				String::from_utf8_lossy(&status.stderr)
+			);
+		};
+		git(&["init", "-q", "-b", "main", "r"]);
+		for name in ["f1.txt", "f2.txt"] {
+			std::fs::write(base.join("r").join(name), name).unwrap();
+		}
+		git(&["-C", "r", "add", "."]);
+		git(&["-C", "r", "commit", "-qm", "init"]);
+		git(&["-C", "r", "worktree", "add", "-q", "-b", "wt", "../removed"]);
+		git(&["-C", "r", "worktree", "add", "-q", "--detach", "../deleted"]);
+		std::fs::write(base.join("removed/f2.txt"), "local work").unwrap();
+		std::fs::write(base.join("removed/draft.txt"), "new").unwrap();
+
+		let session = TouchSession::local(None).unwrap();
+		for tree in ["removed", "deleted"] {
+			for name in [".git", "f1.txt", "f2.txt", "draft.txt"] {
+				session.collector.touch(&base.join(tree).join(name));
+			}
+		}
+		git(&["-C", "r", "worktree", "remove", "--force", "../removed"]);
+		// The branch going too leaves the removed HEAD's commit readable.
+		git(&["-C", "r", "branch", "-D", "wt"]);
+		std::fs::remove_dir_all(base.join("deleted")).unwrap();
+		let mut names = flushed(&session.collector, &session.sink)
+			.into_iter()
+			.map(|c| Path::new(&c.path).strip_prefix(&base).unwrap().to_owned())
+			.collect::<Vec<_>>();
+		names.sort();
+		assert_eq!(
+			names,
+			["deleted/f1.txt", "deleted/f2.txt", "removed/draft.txt", "removed/f2.txt"]
+				.map(PathBuf::from)
+		);
 	}
 }
