@@ -442,3 +442,26 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(clientDenied)).toBe(false);
 	});
 });
+
+describe("gateway read-body-failed classification (#22302)", () => {
+	const gateway400 =
+		"The request is invalid: read body failed. Please check the request body, required fields, and request format. (type=invalid_request_error param=400001)";
+
+	it("classifies a 400 read body failed as context overflow", () => {
+		const id = classifyMessage(gateway400, { errorStatus: 400 });
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("classifies an in-band 400 (status parsed from the message) as context overflow", () => {
+		const id = AIError.classify(new AIError.ProviderHttpError(gateway400, 400), "openai-completions");
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+	});
+
+	it("does not flag non-400 statuses carrying the same phrase", () => {
+		for (const errorStatus of [408, 429, 500]) {
+			const id = classifyMessage(gateway400, { errorStatus });
+			expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(false);
+		}
+	});
+});
