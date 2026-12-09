@@ -2575,8 +2575,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },

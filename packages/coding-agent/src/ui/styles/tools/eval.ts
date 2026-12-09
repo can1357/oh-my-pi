@@ -11,6 +11,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -26,8 +27,7 @@ import { type EvalTerm, type EvalTermCell, formatMcpProgress, highlightLanguage,
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
-import { bracketed, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
-import { COLLAPSED_TREE, EXPANDED_TREE, jsonTreeRows } from "./json-tree";
+import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Status lines a collapsed cell shows. */
@@ -284,9 +284,9 @@ function cellOutputRows(
 			}
 			const view = part.view;
 			if (view.kind === "json") {
-				const tree = jsonTreeRows(theme, view.value, expanded ? EXPANDED_TREE : COLLAPSED_TREE);
+				const tree = jsonRows(theme, view.value, expanded ? EXPANDED_JSON : COLLAPSED_JSON);
 				lines.push(...tree.rows);
-				if (tree.truncated) lines.push(theme.fg("dim", "…"));
+				if (tree.cut) lines.push(theme.fg("dim", "…"));
 			} else if (view.kind === "markdown") lines.push(...renderMarkdown(view.text, inner, { theme }));
 		}
 	} else for (const line of output.split("\n")) lines.push(style(line));
@@ -443,7 +443,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 						index: i,
 						total: cells.length,
 						...(cell.title !== undefined ? { title: cell.title } : {}),
-						status: cx.spinnerInterval === 0 ? "pending" : "running",
+						status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
 						codeTail: true,
 						codeMaxLines: PREVIEW_WINDOW_ROWS,
 						expanded,

@@ -20,6 +20,35 @@ use crate::bash::{
 	syntax::Pos,
 };
 
+/// All descendants with the same host lineage share one immutable record.
+/// A vproc needs only the pointer, including after its root run has ended.
+#[derive(Clone, Default)]
+pub struct ProcLineage(Option<Arc<(crate::bash::Lineage, RunId)>>);
+
+impl ProcLineage {
+	const PLAIN: crate::bash::Lineage = crate::bash::Lineage { label: 0, detached: false, unit: None };
+
+	pub fn run(&self) -> RunId {
+		self.0.as_deref().map_or(RunId(0), |p| p.1)
+	}
+
+	pub fn set(&mut self, value: crate::bash::Lineage, run: RunId) {
+		let next = (value, run);
+		match &mut self.0 {
+			Some(p) if **p != next => *Arc::make_mut(p) = next,
+			None if next != (Self::PLAIN, RunId(0)) => self.0 = Some(Arc::new(next)),
+			_ => {},
+		}
+	}
+}
+
+impl std::ops::Deref for ProcLineage {
+	type Target = crate::bash::Lineage;
+	fn deref(&self) -> &Self::Target {
+		self.0.as_deref().map_or(&Self::PLAIN, |p| &p.0)
+	}
+}
+
 /// A green thread: its scripts, frames, fds, cwd and global state.
 pub struct Vproc {
 	pub vpid:            Vpid,
@@ -86,7 +115,7 @@ pub struct Vproc {
 	pub rlimits:         Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
 	/// Host lineage, inherited from the parent (set by
 	/// [`super::ShellApi::run_subshell_in`]) and passed to externals.
-	pub lineage:         crate::bash::host::Lineage,
+	pub lineage:         ProcLineage,
 	/// Private input of a source loader in this command tree, if any.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 	/// Resource usage of the externals this vproc waited for and of its
@@ -1834,7 +1863,7 @@ impl Live {
 // zsh support added the boxed zsh side table `Vproc::zsh` (8 B; `Frame` is
 // unchanged, its zsh state lives there and in `FrameKind`): the memory
 // bench measured 1,785 B per idle vproc with it (target ≤ 2,048).
-// Host lineage (`Vproc::lineage`, 8 B: a `u32` label and a flag) added at
+// Host lineage (`Vproc::lineage`, now a pointer to shared run lineage) added at
 // most 8 B to that, still under 2,048. The resumable `mapfile -C` counter
 // (`ExecState::resumed`, 368 → 376 B): the bench measured 1,832 B per idle
 // vproc with both. The line editor's boxed state (`Vproc::zle`, 8 B) brings

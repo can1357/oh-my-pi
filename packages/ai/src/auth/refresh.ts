@@ -223,11 +223,11 @@ export class OAuthRefresher {
 		this.#recentMints.set(id, { provider, access: credential.access, at: now });
 	}
 
-	/** Whether refreshes run the provider token exchange in this process rather than delegating it. */
-	#mintsLocally(): boolean {
-		return this.#deps.override
-			? this.#deps.overrideMints === true
-			: this.#deps.store.refreshOAuthCredential === undefined;
+	/** Whether refreshing `credentialId` runs the provider token exchange in this process rather than delegating it. */
+	#mintsLocally(credentialId: number): boolean {
+		const { override, overrideMints, store } = this.#deps;
+		if (override) return overrideMints === true;
+		return store.refreshOAuthCredential === undefined || store.refreshMintsLocally?.(credentialId) === true;
 	}
 
 	/**
@@ -877,7 +877,7 @@ export class OAuthRefresher {
 			}
 			saved = true;
 			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
-			if (this.#mintsLocally()) {
+			if (this.#mintsLocally(row.id)) {
 				this.#rememberMint(provider, row.id, merged);
 			}
 			// Re-read rather than reuse `rows`: siblings may have been removed while the exchange ran.
@@ -1073,7 +1073,7 @@ export class OAuthRefresher {
 			.then(refreshed => {
 				// A delegated refresh may have returned a broker-cached token rather
 				// than minting one. Only direct local requests can establish mint time.
-				if (this.#mintsLocally() && !hasRefreshLeases(this.#deps.store, credentialId)) {
+				if (this.#mintsLocally(credentialId) && !hasRefreshLeases(this.#deps.store, credentialId)) {
 					this.#rememberMint(provider, credentialId, refreshed);
 				}
 				return refreshed;

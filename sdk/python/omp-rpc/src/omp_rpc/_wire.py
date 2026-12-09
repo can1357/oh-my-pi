@@ -146,8 +146,8 @@ _AUTO_COMPACTION_REASON_VALUES: Final[frozenset[str]] = frozenset({"threshold", 
 _decode_auto_compaction_reason = cast("Decoder[AutoCompactionReason]", literal(_AUTO_COMPACTION_REASON_VALUES))
 
 
-AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "snapcompact"]
-_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "snapcompact"})
+AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"]
+_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"})
 _decode_auto_compaction_action = cast("Decoder[AutoCompactionAction]", literal(_AUTO_COMPACTION_ACTION_VALUES))
 
 
@@ -283,6 +283,8 @@ class Usage(TypedDict):
     aiu: NotRequired[JsonObject]
     aiuMissing: NotRequired[bool]
     """The model reports AI credits and this call's billing frame never arrived."""
+    tokensMissing: NotRequired[bool]
+    """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -697,6 +699,17 @@ class SessionState:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class PublishedShellJob:
+    id: str
+    token: int
+    label: str
+    observe_only: bool
+    streams: bool
+    pid: int | None = None
+    deadline_at: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BashResult:
     output: str
     cancelled: bool
@@ -705,6 +718,8 @@ class BashResult:
     total_bytes: int
     output_lines: int
     output_bytes: int
+    background_jobs: tuple[PublishedShellJob, ...] | None = None
+    """Jobs the command left running, independent of its own exit code."""
     exit_code: int | None = None
     timed_out: bool | None = None
     output_incomplete: bool | None = None
@@ -927,6 +942,8 @@ class SessionStats:
     cost: float
     session_file: str | None = None
     credits: SessionCredits | None = None
+    tokens_missing_calls: int | None = None
+    """Calls whose provider reported no token counts: `tokens` and `cost` undercount them."""
     aiu: SessionAiu | None = None
     """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
@@ -2205,6 +2222,19 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
     )
 
 
+def parse_published_shell_job(value: object, path: str = "PublishedShellJob") -> PublishedShellJob:
+    payload = expect_object(value, path)
+    return PublishedShellJob(
+        id=required(payload, "id", decode_str, path),
+        token=required(payload, "token", decode_int, path),
+        label=required(payload, "label", decode_str, path),
+        observe_only=required(payload, "observeOnly", decode_bool, path),
+        streams=required(payload, "streams", decode_bool, path),
+        pid=optional(payload, "pid", decode_int, path),
+        deadline_at=optional(payload, "deadlineAt", decode_float, path),
+    )
+
+
 def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
     payload = expect_object(value, path)
     return BashResult(
@@ -2215,6 +2245,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         total_bytes=required(payload, "totalBytes", decode_int, path),
         output_lines=required(payload, "outputLines", decode_int, path),
         output_bytes=required(payload, "outputBytes", decode_int, path),
+        background_jobs=optional(payload, "backgroundJobs", array(parse_published_shell_job), path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
         output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
@@ -2444,6 +2475,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         cost=required(payload, "cost", decode_float, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        tokens_missing_calls=optional(payload, "tokensMissingCalls", decode_int, path),
         aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
@@ -4427,6 +4459,7 @@ __all__ = [
     "PromptError",
     "PromptResultEvent",
     "PromptStatus",
+    "PublishedShellJob",
     "PythonExecutionMessage",
     "QueueMode",
     "QueueUpdateEvent",
@@ -4620,6 +4653,7 @@ __all__ = [
     "parse_prompt_ack",
     "parse_prompt_error",
     "parse_prompt_result_event",
+    "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
     "parse_queued_messages_state",

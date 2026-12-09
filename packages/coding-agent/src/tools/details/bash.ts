@@ -2,6 +2,7 @@ import { type OutputMeta } from "../output-meta-format";
 import type { RenderResultOptions } from "./renderer";
 import { type ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SpotlightDetails } from "./spotlight";
+import type { PublishedShellJob } from "../../exec/shell-job-controller";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
 
 /**
@@ -22,6 +23,8 @@ export type BashAccess = "read" | "write" | "execute";
 
 /** Shell execution metadata used by transcript rendering. */
 export interface BashToolDetails {
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: readonly PublishedShellJob[];
 	meta?: OutputMeta;
 	timeoutSeconds?: number;
 	requestedTimeoutSeconds?: number;

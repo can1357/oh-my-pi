@@ -1,0 +1,245 @@
+---
+group: Agents & collaboration
+slug: subagents
+title: Subagents
+lede: Split a job across parallel agents, watch them work, and steer or stop each one without leaving your session.
+---
+
+A subagent is a separate omp session that your main agent starts for one assignment. It has its own context window, its own model, and its own transcript. When it finishes, its result comes back to the main agent, which integrates the work.
+
+Use subagents when a job splits into pieces that do not depend on each other: research in three parts of a codebase, edits in separate packages, or a review that should not share the author's context. Keep small or strictly sequential work in the main session. If you want the main session to do nothing but coordinate, use [Vibe mode](/docs/vibe) instead.
+
+## Delegate work
+
+Ask in plain language. Name the pieces, who owns which files, and what must not change:
+
+```text
+Migrate the three packages under packages/ to the new logger API in parallel.
+One subagent per package, each stays inside its own package directory.
+When they finish, run the full test suite yourself.
+```
+
+The main agent writes a self-contained assignment for each subagent, starts them, and keeps working while they run. Results arrive on their own.
+
+Two things to know:
+
+- **A subagent does not see your conversation.** It gets its assignment, shared background the main agent writes for the whole batch, and your project's context files. If a constraint matters, say it in your prompt so the main agent passes it on.
+- **Some models delegate only when asked.** To push the main agent toward delegating, set `task.eager` to `preferred` or `always` (`/settings`, **Tasks** tab, **Prefer Task Delegation**).
+
+## Choose an agent
+
+An agent is a named specialist: instructions, a tool set, and a default model. Name one in your prompt, or let the main agent pick.
+
+| Agent | Use it for | Tools | Default model |
+|---|---|---|---|
+| `task` | General multi-step work. The default. | All | `task` role |
+| `sonic` | Mechanical edits and data collection that need little reasoning. | All | `smol` role |
+| `scout` | Fast codebase research that returns a compressed summary. | Read, search, and web search. No edits. | `smol` role |
+| `reviewer` | Code review for quality and security. | Read, search, shell, and language servers. No edit tools. | `slow` role |
+| `security-reviewer` | Evidence-backed vulnerability discovery. | Read, search, and language servers. No edits. | Your session's model |
+
+For example: "Have a scout map every place we read `AUTH_TOKEN`, then have the reviewer check the diff." Agent names are case-sensitive.
+
+Roles such as `smol` and `slow` point at models you choose. See [Models & roles](/docs/roles).
+
+### Run a subagent on a specific model
+
+Type `^` in the prompt, pick a model, and finish the sentence:
+
+```text
+Have ^ review this change while you keep fixing the tests.
+```
+
+Typing `^` opens a model picker and inserts the model you choose as a chip. omp runs a general-purpose subagent on that model.
+
+## Watch and steer subagents
+
+While subagents run, a pinned **Subagents** list above the prompt shows each live agent. For the full picture, open the **Agent Hub**:
+
+| Input | What it does |
+|---|---|
+| `Alt+A` or `Ctrl+S` | Open or close the Agent Hub. |
+| `/hub` (alias `/subagents`) | Open the Agent Hub on its activity log. |
+| Double-tap `←` on an empty prompt | Open the Agent Hub when the session has an agent to show. |
+
+Each row shows the agent's status, its task or current activity, its model, and its cost, time, requests, tool calls, and tokens.
+
+| Status | Meaning |
+|---|---|
+| **running** | The agent is in a turn. |
+| **idle** | Its turn finished. It is still in memory and ready for a follow-up. |
+| **parked** | It was saved to disk after sitting idle. It comes back when you open or message it. |
+| **aborted** | It was killed. Its transcript is kept, and you can revive it. |
+
+Inside the Hub:
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `↑` / `↓` | Select an agent. |
+| `Enter` | Open the selected agent. |
+| `t` | Switch between a flat list and a parent/child tree. |
+| `/` | Filter agents by name. |
+| `1` / `2` | Switch between the agent list and the activity log. |
+| `Tab` | Show the detail panel on a narrow terminal. |
+| `r` | Revive a parked or killed agent. |
+| `x` | Kill the selected agent. This is immediate. |
+| `Esc` | Clear the filter, then close the Hub. |
+
+### Talk to one subagent
+
+Press `Enter` on an agent to focus it. The transcript, status line, and prompt now belong to that subagent:
+
+- Type a message and press `Enter`. A running agent is steered at its next step. An idle agent starts a follow-up turn. A parked agent is revived first.
+- Change its model or thinking level with `/switch` or `/effort`. The change applies to that subagent only.
+- Session commands such as `/tools`, `/context`, `/stats`, and `/dump` report on the focused subagent.
+- Press `Esc` with an empty prompt, or double-tap `←`, to return to the main session. This does not interrupt the subagent.
+
+To message a subagent without leaving the main view, start your draft with `@`, pick the agent, and type the message after it.
+
+Prefer a follow-up to the same agent over starting a new one: it already holds the context.
+
+### Adjust the pinned list
+
+| Setting | Default | What it does |
+|---|---|---|
+| `display.pinnedAgents` | `collapsed` | `collapsed` shows a few rows with an expander, `full` lists every agent, `off` hides the list. |
+| `display.subagentLivePreview` | `false` | Adds a second line under each row with the agent's current tool call. |
+| `tui.mouse` | `false` | Lets you click a subagent card or a pinned row to focus that agent. While on, select text with `Shift`+drag. |
+
+## Background jobs and waiting
+
+Non-blocking subagents run as background jobs. The main agent gets a job ID right away and can continue working until the result arrives. When it needs the result to proceed, it calls `wait` instead of polling. Long shell commands and eval cells also move to the background after a 60-second foreground window by default; see [Files & shell](/docs/files).
+
+If a wait window elapses, `wait` can show a `<tail>` with new complete output lines. Its `src` identifies the output to read and its `offset` gives the 1-based line number of the first line shown. The next wait shows only newer lines. Earlier captured lines may no longer be available; for redirected output, the file is the full source.
+
+| Command | What it does |
+|---|---|
+| `/jobs` | Show running and recently finished background jobs. |
+| `/jobs full` | The same, with full command lines. |
+| `/jobs kill <id>` | Cancel one running job. |
+| `/jobs kill all` | Cancel every running job. |
+| `/pause` | Freeze all agents (main, subagents, advisor) until you resume. |
+
+A custom agent with `blocking: true` returns its result inline. In a mixed batch, other agents still run in the background.
+
+## See which model ran a subagent
+
+- The Agent Hub shows each agent's role and the model it resolved to.
+- Each result the main agent receives names the model that served it and whether that model was a fallback, so you can ask "which model did each subagent run on?"
+- To show the model ID on every subagent's status line in the transcript, turn on `task.showResolvedModelBadge` (`/settings`, **Appearance** tab, **Show Resolved Model Badge**).
+
+To change the model for an agent, open `/agents`, select the agent, and set its model. That choice wins over the agent's own default.
+
+## Keep parallel edits apart
+
+By default every subagent edits the same checkout as you. That is fast, but two agents editing the same file can overwrite each other. Give each one its own files.
+
+For stronger separation, let subagents work in isolated copies of the repository:
+
+1. Open `/settings`, go to the **Tasks** tab, and turn on **Allow Isolated Subagents** (`task.isolation.enabled`).
+2. Ask for it: "Run the three implementation subagents isolated."
+
+Isolation is per task. The main agent marks each task that should get its own copy; the rest stay in the shared checkout. When an isolated subagent succeeds, omp applies its changes back to your checkout.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `task.isolation.enabled` | `false` | Allows isolated tasks. Tasks not marked isolated still share your checkout. |
+| `task.isolation.apply` | `true` | Applies successful isolated changes to your checkout. Turn off to keep them as patch or branch artifacts. |
+| `task.isolation.merge` | `patch` | `patch` applies combined diffs. `branch` commits per task and merges. |
+| `isolation.backend` | `auto` | How the copy is made. `auto` picks the best method your filesystem supports. |
+| `worktree.base` | unset | Where isolated copies live. Unset uses `~/.omp/wt`. |
+
+Limits:
+
+- Isolation needs a Git repository and is not available in [plan mode](/docs/plan).
+- Two isolated subagents that change the same lines still conflict when their changes are applied. Split ownership first.
+- Isolation separates file edits. It is not a security sandbox: an isolated subagent can still run commands and reach the network.
+
+## Let subagents start their own subagents
+
+By default they cannot. `task.maxRecursionDepth` counts generations from your session:
+
+| Value | Effect |
+|---|---|
+| `0` | No subagents at all. |
+| `1` (default) | Your session can start subagents. They cannot start their own. |
+| `2`, `3` | One or two more levels. |
+| `-1` | No limit. |
+
+Raise it only when a subagent's job really is to coordinate. Every level multiplies cost.
+
+## Limits and cost
+
+Every subagent is a separate model session, so parallel work multiplies requests and cost. The Agent Hub header totals usage across agents.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `task.maxConcurrency` | `32` | How many subagents run at once. Extra ones queue. `0` is unlimited. |
+| `task.softRequestBudget` | `200` | Requests a subagent may make before omp asks it to wrap up. At 1.5 times the budget, omp stops it and takes its partial findings. `0` disables the guard. `scout` and `sonic` are capped at 100. |
+| `task.maxRuntimeMs` | `0` | Wall-clock limit per subagent in milliseconds. `0` means no limit. |
+| `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` keeps idle agents live until exit. |
+| `task.maxRecursionDepth` | `1` | Generations of subagents allowed. |
+| `task.eager` | `default` | How strongly the main agent is pushed to delegate: `default`, `preferred`, or `always`. |
+
+A subagent has no prompt to ask you on, so it does not stop for per-call approval. Scope each assignment, and prefer a read-only agent such as `scout` for research. See [Tool approvals](/docs/approvals).
+
+## Work with agents in other omp sessions
+
+omp sessions running on the same machine can find each other. Your agent can read another session's agent output and send it a message, for example to ask the session working on the API what it changed.
+
+Type `@` in the prompt to reference a live omp session in the same project. Type `@chat:` to include sessions from other projects, which are labeled with their folder.
+
+This is on by default. To turn it off, set `task.crossInstance` to `false` (`/settings`, **Tasks** tab, **Cross-Instance Agent Messaging**).
+
+## Define your own agents
+
+An agent definition is a Markdown file: frontmatter for its name, description, tools, and model, then the instructions.
+
+```md
+---
+name: release-auditor
+description: Check release readiness and report concrete blockers.
+tools: read, grep, glob, bash
+model: "@slow"
+---
+
+Inspect the assigned release scope. Report evidence and blockers. Do not edit files.
+```
+
+| Location | Scope |
+|---|---|
+| `.omp/agents/*.md` | This project. |
+| `~/.omp/agent/agents/*.md` | All your projects. |
+
+When two definitions share a name, the project file wins over your user file, and both win over a built-in agent. That lets you replace `reviewer` for one repository.
+
+Manage agents in `/agents`:
+
+| Key | Action |
+|---|---|
+| `Space` | Enable or disable the selected agent. |
+| `Enter` | Set the agent's model, prewalk, or advisor. |
+| `Ctrl+R` | Reload definitions after you edit a file. |
+| **New agent…** | Draft a new definition. |
+
+Choices you make in `/agents` are saved in your settings and win over the file's frontmatter. [Authoring subagents](/docs/subagent-authoring) covers every frontmatter field.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| omp does the work itself instead of delegating. | Ask explicitly ("use three subagents, one per package"), or set `task.eager` to `preferred` or `always`. |
+| A named agent is unknown. | Open `/agents`. Check the exact, case-sensitive name and that the agent is enabled. Press `Ctrl+R` after editing a file. |
+| A subagent stays queued. | Running agents have reached `task.maxConcurrency`, or the provider is rate-limiting. Wait, or reduce the number of agents. |
+| A subagent cannot start its own subagents. | `task.maxRecursionDepth` is `1` by default. Set it to `2` or higher. |
+| The main agent cannot isolate a task. | Turn on `task.isolation.enabled`, run inside a Git repository, and leave plan mode. |
+| **Isolated subagent execution could not be prepared: …** | The message names the cause: no Git repository, or uncommitted changes too large to snapshot. Commit or clean up, then retry. |
+| A result is partial. | The subagent hit its request budget or runtime limit, or was stopped. Open it in the Agent Hub and send a follow-up with the remaining work. |
+| The Agent Hub is empty. | It shows agents of the current session only. Resume the session that started them. |
+
+## Related
+
+- [Authoring subagents](/docs/subagent-authoring): write and tune your own agent definitions
+- [Vibe mode](/docs/vibe): make the main session a full-time director of persistent workers
+- [Advisor](/docs/advisor): add a reviewer model to the session or to one agent
+- [Models & roles](/docs/roles): choose the models behind `task`, `smol`, and `slow`

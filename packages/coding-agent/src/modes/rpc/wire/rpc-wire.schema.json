@@ -1211,6 +1211,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"tokensMissing": {
+					"type": "boolean",
+					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
 				}
 			},
 			"required": [
@@ -2848,6 +2852,39 @@
 				"sessionId"
 			]
 		},
+		"PublishedShellJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"token": {
+					"type": "integer"
+				},
+				"label": {
+					"type": "string"
+				},
+				"observeOnly": {
+					"type": "boolean"
+				},
+				"streams": {
+					"type": "boolean"
+				},
+				"pid": {
+					"type": "integer"
+				},
+				"deadlineAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"id",
+				"token",
+				"label",
+				"observeOnly",
+				"streams"
+			]
+		},
 		"BashResult": {
 			"type": "object",
 			"properties": {
@@ -2871,6 +2908,13 @@
 				},
 				"outputBytes": {
 					"type": "integer"
+				},
+				"backgroundJobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PublishedShellJob"
+					},
+					"description": "Jobs the command left running, independent of its own exit code."
 				},
 				"exitCode": {
 					"type": "integer"
@@ -3434,6 +3478,10 @@
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"
 				},
+				"tokensMissingCalls": {
+					"type": "integer",
+					"description": "Calls whose provider reported no token counts: `tokens` and `cost` undercount them."
+				},
 				"aiu": {
 					"$ref": "#/$defs/SessionAiu",
 					"description": "Server-reported AI credits of the session and its subagent tree."
@@ -3933,6 +3981,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"

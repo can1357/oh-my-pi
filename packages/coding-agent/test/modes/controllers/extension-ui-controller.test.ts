@@ -905,6 +905,21 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
 	});
 
+	it("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const confirm = ui.confirm("Approve deployment?", "terraform apply");
+		const menu = h.controller.showHookSelector("Pasted 239 lines", ["Paste inline"], undefined, { kind: "user" });
+		expect(writes).toEqual([blocked("permission", "Approve deployment? terraform apply")]);
+		h.press("enter");
+		expect(await confirm).toBe(true);
+		// The queued paste menu shows next, and the run is back to working, not waiting on the user.
+		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
+		h.press("escape");
+		expect(await menu).toBeUndefined();
+		expect(writes).toHaveLength(2);
+	});
+
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {
 		const h = makeHarness();
 		await h.init();

@@ -57,6 +57,7 @@ import {
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgModelRoles, cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { cfgCompactionIdleEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 /** Lets microtask-coalesced setting listeners run. */
 const tick = () => Promise.resolve();
@@ -813,6 +814,34 @@ describe("Settings", () => {
 	});
 
 	describe("live persisted reload", () => {
+		it("applies edits to the main config at its overlay position before saving", async () => {
+			const base = tempDir.join("config-base.yml");
+			const later = tempDir.join("config-later.yml");
+			await writeYaml(base, {
+				compaction: { idleEnabled: false },
+				modelRoles: { default: "openai/base", smol: "openai/base-smol" },
+			});
+			await writeSettings({ modelRoles: { default: "openai/local" } });
+			await writeYaml(later, { modelRoles: { smol: "openai/later" } });
+			const settings = await init({ configFiles: [base, getConfigPath(), later] });
+
+			cfgCompactionIdleEnabled.set(settings, true);
+			settings.setModelRole("default", "openai/new");
+			settings.setModelRole("smol", "openai/local-smol");
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			await settings.reloadFromDisk();
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			settings.setModelRole("default", undefined);
+			expect(settings.getModelRole("default")).toBe("openai/base");
+			await settings.flush();
+		});
+
 		it("rejects malformed live configs without moving them aside or replacing effective settings", async () => {
 			await writeSettings({ setupVersion: 1, modelRoles: { global_role: "openai/global" } });
 			await writeYaml(projectConfigPath(), { modelRoles: { project_role: "openai/project" } });
@@ -1255,8 +1284,8 @@ describe("Settings", () => {
 					"openai/gpt-image-2",
 					"openai-codex/gpt-image-2",
 					"xai/grok-imagine-image",
-					"openrouter/google/gemini-3-pro-image",
-					"google/gemini-3-pro-image",
+					"openrouter/google/gemini-nano-banana-3",
+					"google/gemini-nano-banana-3",
 					"deepinfra/black-forest-labs/FLUX-2-pro",
 				]),
 			),

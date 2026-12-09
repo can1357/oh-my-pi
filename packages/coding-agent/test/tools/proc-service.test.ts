@@ -72,11 +72,7 @@ async function rejectionMessage(promise: Promise<unknown>): Promise<string> {
 	throw new Error("Expected the promise to reject");
 }
 
-function toolSession(
-	cwd = process.cwd(),
-	manager?: AsyncJobManager,
-	options: { launch?: boolean; async?: boolean } = {},
-): ToolSession {
+function toolSession(cwd = process.cwd(), manager?: AsyncJobManager, options: { launch?: boolean } = {}): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -86,9 +82,6 @@ function toolSession(
 		asyncJobManager: manager,
 		settings: Settings.isolated({
 			"launch.enabled": options.launch ?? true,
-			"async.enabled": options.async ?? false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"worktree.clone": false,
 			shellPath: SERVICE_SHELL,
@@ -666,7 +659,6 @@ describe("bash services via proc://", () => {
 			command: "printf 'PLAIN\\n'",
 			timeout: 10,
 			pty: false,
-			async: false,
 			name,
 			ready,
 		});

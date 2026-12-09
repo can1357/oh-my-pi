@@ -500,6 +500,8 @@ type Usage struct {
 	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+	// The provider reported no token counts: they and `cost` are unknown, not zero.
+	TokensMissing *bool `json:"tokensMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -527,6 +529,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("aiuMissing", &out.AiuMissing)
+	d.optional("tokensMissing", &out.TokensMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2630,6 +2633,37 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type PublishedShellJob struct {
+	ID          string   `json:"id"`
+	Token       int64    `json:"token"`
+	Label       string   `json:"label"`
+	ObserveOnly bool     `json:"observeOnly"`
+	Streams     bool     `json:"streams"`
+	Pid         *int64   `json:"pid,omitempty"`
+	DeadlineAt  *float64 `json:"deadlineAt,omitempty"`
+}
+
+func (v *PublishedShellJob) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PublishedShellJob", v.decodeFrom)
+}
+
+func (v *PublishedShellJob) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PublishedShellJob
+	d := fieldDecoder{raw: raw, owner: "PublishedShellJob"}
+	d.required("id", &out.ID)
+	d.required("token", &out.Token)
+	d.required("label", &out.Label)
+	d.required("observeOnly", &out.ObserveOnly)
+	d.required("streams", &out.Streams)
+	d.optional("pid", &out.Pid)
+	d.optional("deadlineAt", &out.DeadlineAt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type BashResult struct {
 	Output      string `json:"output"`
 	Cancelled   bool   `json:"cancelled"`
@@ -2638,8 +2672,10 @@ type BashResult struct {
 	TotalBytes  int64  `json:"totalBytes"`
 	OutputLines int64  `json:"outputLines"`
 	OutputBytes int64  `json:"outputBytes"`
-	ExitCode    *int64 `json:"exitCode,omitempty"`
-	TimedOut    *bool  `json:"timedOut,omitempty"`
+	// Jobs the command left running, independent of its own exit code.
+	BackgroundJobs []PublishedShellJob `json:"backgroundJobs,omitempty"`
+	ExitCode       *int64              `json:"exitCode,omitempty"`
+	TimedOut       *bool               `json:"timedOut,omitempty"`
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
@@ -2686,6 +2722,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("totalBytes", &out.TotalBytes)
 	d.required("outputLines", &out.OutputLines)
 	d.required("outputBytes", &out.OutputBytes)
+	d.optional("backgroundJobs", &out.BackgroundJobs)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
@@ -3239,6 +3276,8 @@ type SessionStats struct {
 	Cost              float64         `json:"cost"`
 	SessionFile       *string         `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits `json:"credits,omitempty"`
+	// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	TokensMissingCalls *int64 `json:"tokensMissingCalls,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
@@ -3265,6 +3304,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cost", &out.Cost)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
+	d.optional("tokensMissingCalls", &out.TokensMissingCalls)
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
@@ -3775,6 +3815,8 @@ const (
 	AutoCompactionActionRemote      AutoCompactionAction = "remote"
 	AutoCompactionActionHandoff     AutoCompactionAction = "handoff"
 	AutoCompactionActionShake       AutoCompactionAction = "shake"
+	AutoCompactionActionSpotlight   AutoCompactionAction = "spotlight"
+	AutoCompactionActionSmolscan    AutoCompactionAction = "smolscan"
 	AutoCompactionActionSnapcompact AutoCompactionAction = "snapcompact"
 )
 
@@ -3784,7 +3826,7 @@ func (v *AutoCompactionAction) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoCompactionAction(s); value {
-	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSnapcompact:
+	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSpotlight, AutoCompactionActionSmolscan, AutoCompactionActionSnapcompact:
 		*v = value
 		return nil
 	}

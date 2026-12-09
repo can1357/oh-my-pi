@@ -2,6 +2,7 @@ import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "@oh-my-pi
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
+import * as AIError from "../error";
 import { getHeaderCaseInsensitive } from "../utils";
 import { isFoundryEnabled } from "../utils/foundry";
 import { RESUMPTION_BETA, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
@@ -452,4 +453,17 @@ export function normalizeExtraBetas(betas?: string[] | string): string[] {
 	if (!betas) return [];
 	const raw = Array.isArray(betas) ? betas : betas.split(",");
 	return raw.map(beta => beta.trim()).filter(beta => beta.length > 0);
+}
+
+/**
+ * The `anthropic-beta` values a 400 names as unexpected ("Unexpected value(s) `a`, `b` for the
+ * `anthropic-beta` header"), so the stream retry can withhold them. Never includes
+ * `oauth-2025-04-20`: an OAuth credential authenticates only with it.
+ */
+export function rejectedAnthropicBetas(error: unknown): string[] {
+	if (AIError.status(error) !== 400) return [];
+	const message = error instanceof Error ? error.message : String(error);
+	const listed = /Unexpected value\(s\) (.+?) for the `anthropic-beta` header/i.exec(message)?.[1];
+	if (!listed) return [];
+	return Array.from(listed.matchAll(/`([^`]+)`/g), match => match[1]).filter(beta => beta !== oauthAuthBeta);
 }

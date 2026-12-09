@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- JSON views keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip (folded: their counts and where the rarer value is), and more than 50 rows show as index ranges (`0‥99`, `100‥199`) with a preview
+
+### Fixed
+
+- Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Added

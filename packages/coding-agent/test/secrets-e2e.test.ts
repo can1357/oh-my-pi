@@ -99,8 +99,6 @@ describe("session secret boundaries", () => {
 				"secrets.enabled": "auto",
 				"compaction.enabled": false,
 				"retry.enabled": false,
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 				"tools.commands": false,
 				"task.isolation.enabled": false,

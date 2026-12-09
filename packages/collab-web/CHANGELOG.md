@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long plan reviews and other host prompts can be scrolled to their answer buttons ([#22029](https://github.com/can1357/oh-my-pi/pull/22029) by [@alphastorm](https://github.com/alphastorm))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

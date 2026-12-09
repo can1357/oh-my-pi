@@ -1,5 +1,16 @@
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
-import { reportTextView } from "../modes/controllers/command-views";
+import { markdownView, reportTextView } from "../modes/controllers/command-views";
+import {
+	emptyPerfReportText,
+	PERF_REPORT_USAGE,
+	parsePerfReportDays,
+	perfSummaryLine,
+	readPerfReport,
+	renderPerfReportMarkdown,
+} from "../perf/report";
+import { cfgDevPerfSampling } from "../perf/settings";
+import { PerfReportView } from "../ui/overlays/panels/perf-report";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { numberedChipLabel } from "../atoms/format";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
@@ -355,14 +366,16 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
 			return;
 		}
-		const rawName = name ?? (await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }));
+		const rawName =
+			name ??
+			(await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }, { kind: "user" }));
 		if (rawName === undefined) return;
 		const id = normalizeSecretId(rawName);
 		if (!id || isUnsafeSecretName(rawName, "")) {
 			ctx.showWarning("Invalid or unsafe secret name.");
 			return;
 		}
-		const value = await ctx.showHookInput("Secret value", undefined, { secret: true });
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true }, { kind: "user" });
 		if (value === undefined) return;
 		if (!value) {
 			ctx.showWarning("A secret value cannot be empty.");
@@ -621,6 +634,37 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
 			}
 		},
+	},
+	{
+		name: "perf",
+		icon: "gauge",
+		description: "Show the CPU sampling report: top CPU eaters and worst stalls",
+		inlineHint: "[days]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) return usage(PERF_REPORT_USAGE, runtime);
+			const report = await readPerfReport(days);
+			await runtime.output(renderPerfReportMarkdown(report, cfgDevPerfSampling.get(runtime.settings)));
+		},
+		handleTui: thenClear(async (ctx, command) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) {
+				ctx.showStatus(PERF_REPORT_USAGE);
+				return;
+			}
+			const report = await readPerfReport(days);
+			if (!report) {
+				ctx.showStatus(emptyPerfReportText(cfgDevPerfSampling.get(ctx.settings)));
+				return;
+			}
+			const markdown = renderPerfReportMarkdown(report, true);
+			ctx.showCommandReport({
+				title: "CPU sampling",
+				head: perfSummaryLine(report),
+				body: () => () => (nativeRendering() ? PerfReportView({ report }) : markdownView(markdown)),
+			});
+		}),
 	},
 	{
 		name: "changelog",
