@@ -38,7 +38,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
-import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/shake-types";
+import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 

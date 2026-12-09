@@ -53,7 +53,6 @@ import {
 	collectEntriesForBranchSummary,
 	generateBranchSummary,
 	getMessageFromEntry,
-	type ShakeConfig,
 	messageEstimateVersion,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
@@ -583,12 +582,22 @@ import {
 	type SessionEntry,
 	type SessionForkTrigger,
 } from "./session-entries";
-import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
+import {
+	type CompactionMethod,
+	isSpotlightCompactionAvailable,
+	SessionHandoff,
+	type SessionHandoffHost,
+	type ShakeMode,
+	type ShakeResult,
+	type SpotlightRanker,
+} from "./compaction";
+import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
+	type SessionShakeOptions,
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
@@ -610,7 +619,6 @@ import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
 import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
-import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
@@ -3626,6 +3634,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
+			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
+			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) =>
@@ -9120,8 +9130,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
-	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+	shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
+	}
+
+	/** Contextually compact the session against a followup query via Spotlight-ranked progressive trimming. */
+	compactSpotlight(
+		query?: string,
+		opts: { targetTokens?: number; signal?: AbortSignal; spotlightClient?: SpotlightRanker } = {},
+	): Promise<ShakeResult> {
+		return this.#inLogContext(() => this.#maintenance.compactSpotlight(query, opts));
 	}
 
 	/** Compact the active session history. */
@@ -9134,8 +9152,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#maintenance.abortCompaction(reason);
 	}
 
+	/**
+	 * Whether Spotlight compaction is available for this session (policy allows
+	 * Spotlight, Stencil auth is configured, and the account is not denied).
+	 */
+	isSpotlightCompactionAvailable(): boolean {
+		return isSpotlightCompactionAvailable(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+	}
+
 	/** Trigger idle compaction through the automatic maintenance flow. */
-	async runIdleCompaction(): Promise<void> {
+	async runIdleCompaction(options?: {
+		methods?: CompactionMethod[];
+		followupQuery?: string;
+		trigger?: IdleCompactionTrigger;
+	}): Promise<void> {
 		// A paused run is waiting, not idle, and so is a session a background job,
 		// child agent or peer message is about to wake. Idle compaction is a stop-time
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
@@ -9146,7 +9176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
 		if (!this.isStreaming && !this.isCompacting) this.#cacheWarmer?.cancel();
-		await this.#inLogContext(() => this.#maintenance.runIdleCompaction());
+		await this.#inLogContext(() => this.#maintenance.runIdleCompaction(options));
 	}
 
 	/** Override cache warming for this session only, never writing config.yml; returns the effective mode. */
@@ -11167,7 +11197,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
 			}
 			await logger.time("prompt:prePromptCompaction", () =>
-				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
+				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
+					followupQuery: isUserTurn ? expandedText : undefined,
+					isUserTurn,
+				}),
 			);
 			if (this.#promptGeneration !== generation) {
 				return false;

@@ -3941,6 +3941,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"

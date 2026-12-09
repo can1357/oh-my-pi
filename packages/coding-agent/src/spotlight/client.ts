@@ -42,6 +42,15 @@ function deniedKey(url: string, token: string): string {
 }
 
 /**
+ * Whether `token`'s Stencil account is currently under a process-wide
+ * 403 `waitlisted`/`forbidden` denial at `url` (see {@link DENIED_BACKOFF_MS}).
+ */
+export function isSpotlightAccessDenied(url: string, token: string): boolean {
+	const pause = pauses.get(deniedKey(url, token));
+	return pause !== undefined && pause.until > Date.now();
+}
+
+/**
  * What a non-200 answer says: Cloud's `{ error, message }`, else the text of whatever answered in Cloud's place. A
  * Cloudflare challenge or an HTML page (a firewall block, a proxy's error page) reduces to one line, tagged with its
  * `cf-ray` so the refusal can be found in Cloudflare's security events.
@@ -82,7 +91,7 @@ export interface SpotlightRequest {
 	state: SpotlightState;
 	/** The command whose output the items are. */
 	source: string;
-	/** Output items, one or more lines each; at most 32,768 prompt tokens per question. */
+	/** Output items, one or more lines each; at most 1,048,576 prompt tokens per question (windowed server-side past 32K). */
 	items: readonly string[];
 	/** Question id → probe Spotlight scores each item's relevance under (1–32 questions). */
 	questions: Readonly<Record<string, string>>;
