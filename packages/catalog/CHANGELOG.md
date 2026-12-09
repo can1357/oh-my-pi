@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Muse Ember 1.1 can now recover from reworded thinking loops before exhausting its output budget ([#22357](https://github.com/can1357/oh-my-pi/pull/22357) by [@kaiserproger](https://github.com/kaiserproger))
 - Muse Ember models on OpenCode Go and Zen now use the Responses API with the `minimal` to `max` reasoning effort ladder, preventing early stops on multi-turn tool calls ([#22339](https://github.com/can1357/oh-my-pi/pull/22339) by [@beefsack](https://github.com/beefsack))
 - Fixed HTTP 400 validation errors on tool calls from OpenCode Go’s SubQ Savant 1.4 by switching it to the Responses API ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash)).
 - The free SubQ Savant 1.4 model on OpenCode Go now supports `low`, `high`, and `max` reasoning effort, with `high` as the default. Selecting `max` no longer silently uses a lower level ([#22272](https://github.com/can1357/oh-my-pi/issues/22272), [#22326](https://github.com/can1357/oh-my-pi/pull/22326) by [@thekitaev](https://github.com/thekitaev)).
