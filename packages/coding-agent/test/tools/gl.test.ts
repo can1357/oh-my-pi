@@ -507,11 +507,9 @@ describe("GitlabTool CI pipelines & jobs", () => {
 			if (endpoint === `${PROJECT}/pipelines/505/bridges`) return [];
 		});
 
-		for (const cwd of [repoDir, tempDir]) {
-			const view = await run(createTool(cwd), { op: "pipeline_view", repo: undefined });
-			expect(view.details.pipelineId).toBe(505);
-			expect(view.text).toContain("# Pipeline #505 [success]");
-		}
+		const view = await run(createTool(repoDir), { op: "pipeline_view", repo: undefined });
+		expect(view.details.pipelineId).toBe(505);
+		expect(view.text).toContain("# Pipeline #505 [success]");
 	});
 
 	it("pipeline_watch ignores allow_failure jobs, fast-fails on real failure with grace refetch, strips GitLab ANSI sections, and saves artifact", async () => {

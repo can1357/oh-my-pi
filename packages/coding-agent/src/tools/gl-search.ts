@@ -1,6 +1,5 @@
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { formatShortSha, pushLine } from "./gh-format";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
@@ -65,7 +64,7 @@ export function toGitlabIsoDateBound(raw: string, boundary: "start" | "end", now
 }
 
 async function resolveSearchScope(
-	session: ToolSession,
+	cwd: string,
 	explicitRepo: string | undefined,
 	explicitGroup: string | undefined,
 	signal: AbortSignal | undefined,
@@ -74,18 +73,17 @@ async function resolveSearchScope(
 		throw new ToolError("repo and group are mutually exclusive.");
 	}
 	if (explicitRepo) {
-		const ref = await resolveGitlabProject(session.cwd, explicitRepo, undefined, signal);
+		const ref = await resolveGitlabProject(cwd, explicitRepo, undefined, signal);
 		return { host: ref.host, scope: "project", ref };
 	}
 	if (explicitGroup) {
 		const fallbackHost = hasExplicitGitlabHost(explicitGroup, 1)
 			? "gitlab.com"
-			: await defaultGitlabHost(session.cwd, signal);
+			: await defaultGitlabHost(cwd, signal);
 		const ref = parseGitlabGroupRef(explicitGroup, fallbackHost);
-		await assertGitlabHostTrustedForEnvToken(ref.host, session.cwd, signal);
+		await assertGitlabHostTrustedForEnvToken(ref.host, cwd, signal);
 		return { host: ref.host, scope: "group", ref };
 	}
-	const cwd = await resolveActiveRepoCwd(session.cwd, session.settings);
 	if (vcs.git(cwd)) {
 		try {
 			const defaultProject = await resolveDefaultGitlabProjectMemoized(cwd, signal);
@@ -165,7 +163,7 @@ async function resolveListSearch(
 	expectedStates: string,
 ): Promise<{ scope: SearchScope; state: string; limit: number; query: string | undefined }> {
 	const scope = await resolveSearchScope(
-		session,
+		session.cwd,
 		normalizeOptionalString(params.repo),
 		normalizeOptionalString(params.group),
 		signal,
@@ -328,7 +326,7 @@ export async function executeSearchCode(
 	}
 	const query = requireNonEmpty(normalizeOptionalString(params.query), "query");
 	const scope = await resolveSearchScope(
-		session,
+		session.cwd,
 		normalizeOptionalString(params.repo),
 		normalizeOptionalString(params.group),
 		signal,
@@ -385,7 +383,7 @@ export async function executeSearchCommits(
 	const refName = normalizeOptionalString(params.ref);
 	const limit = resolveSearchLimit(params.limit);
 	const scope = await resolveSearchScope(
-		session,
+		session.cwd,
 		normalizeOptionalString(params.repo),
 		normalizeOptionalString(params.group),
 		signal,

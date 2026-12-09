@@ -13,7 +13,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
 import { resourceText } from "../helpers/resource-text";
 
 let tempDir: string;
@@ -665,7 +664,6 @@ describe("GitHub URLs without a repository", () => {
 		["pr://77/diff", "Pull Request Diff: owner/example#77"],
 	])("resolves %s in the session's active child checkout", async (url, expected) => {
 		const repoDir = path.join(tempDir, "repo");
-		await $`git init --quiet --template= ${repoDir}`.quiet();
 		vi.spyOn(github, "text").mockImplementation(async (cwd, args) => {
 			if (args[0] === "repo" && cwd === repoDir) return "https://github.com/owner/example";
 			if (args[0] === "pr" && args[1] === "diff" && args.includes("owner/example")) {
@@ -684,7 +682,7 @@ describe("GitHub URLs without a repository", () => {
 			} as never;
 		});
 
-		const result = await InternalUrlRouter.instance().resolve(url, { cwd: tempDir, settings: Settings.isolated() });
+		const result = await InternalUrlRouter.instance().resolve(url, { cwd: tempDir, activeRepoRoot: repoDir });
 		expect(result.content).toContain(expected);
 	});
 });

@@ -1,6 +1,4 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { Settings } from "../config/settings";
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { github } from "../utils/github";
 import type { ToolSession } from ".";
 import type { GhToolDetails } from "./details/github";
@@ -283,11 +281,10 @@ export async function resolveSearchRepoScope(
 	repo: string | undefined,
 	query: string | undefined,
 	signal: AbortSignal | undefined,
-	settings?: Settings,
 ): Promise<string | undefined> {
 	if (repo) return repo;
 	if (query && REPO_SCOPE_QUALIFIER_PATTERN.test(query)) return undefined;
-	return tryResolveCurrentRepo(await resolveActiveRepoCwd(cwd, settings), signal);
+	return tryResolveCurrentRepo(cwd, signal);
 }
 
 /** Whether `query` already carries an unquoted, non-negated `repo:<slug>` token (slugs compare case-insensitively). */
@@ -472,13 +469,7 @@ async function resolveDatedSearch(
 	const dateField = resolveSearchDateField(command, params.dateField);
 	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
 	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
-	const repo = await resolveSearchRepoScope(
-		session.cwd,
-		normalizeOptionalString(params.repo),
-		displayQuery,
-		signal,
-		session.settings,
-	);
+	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
 	return { limit, displayQuery, repo, scope: searchScope(repo, displayQuery) };
 }
 
@@ -529,13 +520,7 @@ export async function executeSearchCode(
 		throw new ToolError("search_code does not support since/until; GitHub code search has no date qualifier.");
 	}
 	const limit = resolveSearchLimit(params.limit);
-	const repo = await resolveSearchRepoScope(
-		session.cwd,
-		normalizeOptionalString(params.repo),
-		query,
-		signal,
-		session.settings,
-	);
+	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), query, signal);
 	const scope = searchScope(repo, query);
 	const apiQuery = composeSearchQuery([query, scope.qualifier]);
 	const args = buildGhApiSearchArgs("code", apiQuery, limit, {

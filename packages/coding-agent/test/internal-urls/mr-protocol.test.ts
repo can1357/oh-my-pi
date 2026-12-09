@@ -2,13 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
 import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
 
 const diffText = `diff --git a/src/one.ts b/src/one.ts
 --- a/src/one.ts
@@ -127,7 +125,6 @@ describe("mr:// diff family", () => {
 
 	it("resolves the short form against the project glab reports for the session cwd", async () => {
 		const repoDir = path.join(tempDir, "repo");
-		await $`git init --quiet --template= ${repoDir}`.quiet();
 		vi.spyOn(gitlab, "json").mockImplementation(async (cwd, args) => {
 			if (args[0] === "repo") {
 				if (cwd !== repoDir) throw new Error("not a git repository");
@@ -141,7 +138,7 @@ describe("mr:// diff family", () => {
 		const direct = await router.resolve("mr://7/diff", { cwd: repoDir });
 		expect(direct.content).toContain("# Merge Request Diff: git.own.example/acme/platform/api!7 (2 files)");
 
-		const context = { cwd: tempDir, settings: Settings.isolated() };
+		const context = { cwd: tempDir, activeRepoRoot: repoDir };
 		await expect(router.resolve("mr://git.own.example/acme/platform/api/7/diff", context)).rejects.toThrow(
 			/Refusing to send GitLab token environment variables/,
 		);

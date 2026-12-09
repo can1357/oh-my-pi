@@ -19,7 +19,7 @@ import {
 	encodeProjectPath,
 	glabApiJson,
 	glabApiPaginatedWithMeta,
-	resolveGitlabReadProject,
+	resolveGitlabProject,
 } from "./gl-common";
 import * as mr from "./gl-mr";
 import { executeMrCheckout, executeMrPush } from "./gl-mr-checkout";
@@ -142,12 +142,7 @@ async function executeFileRead(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const { cwd, ref } = await resolveGitlabReadProject(
-		session,
-		normalizeOptionalString(params.repo),
-		undefined,
-		signal,
-	);
+	const ref = await resolveGitlabProject(session.cwd, normalizeOptionalString(params.repo), undefined, signal);
 	const rawPath = normalizeOptionalString(params.path);
 	if (rawPath?.startsWith("/")) {
 		throw new ToolError("path must be repository-relative");
@@ -157,7 +152,7 @@ async function executeFileRead(
 	const encodedProject = encodeProjectPath(ref.path);
 	const listTree = async (dirPath: string | undefined, treeUrl: string, emptyIsMissing: boolean) => {
 		const { items, truncated } = await glabApiPaginatedWithMeta<GlTreeEntryApi>(
-			cwd,
+			session.cwd,
 			ref.host,
 			`projects/${encodedProject}/repository/tree`,
 			{ path: dirPath, ref: branchOrRef },
@@ -185,7 +180,7 @@ async function executeFileRead(
 	let file: GlFileApi;
 	try {
 		file = await glabApiJson<GlFileApi>(
-			cwd,
+			session.cwd,
 			ref.host,
 			`projects/${encodedProject}/repository/files/${encodeURIComponent(filePath)}`,
 			{ query: { ref: revision } },

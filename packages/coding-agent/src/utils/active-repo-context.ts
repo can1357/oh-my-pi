@@ -4,8 +4,6 @@ import * as path from "node:path";
 
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
-import type { Settings } from "../config/settings";
-import { cfgGitChildRepoDiscovery } from "../modes/settings";
 import type { ActiveRepoContext } from "../modes/view-model/status-line/host";
 
 function buildContext(cwd: string, repoRoot: string): ActiveRepoContext {
@@ -162,10 +160,4 @@ export function resolveActiveRepoContextSync(cwd: string): ActiveRepoContext | n
 	const resolvedCwd = path.resolve(cwd);
 	if (insideRepository(resolvedCwd)) return null;
 	return findSingleDirectChildRepoSync(resolvedCwd);
-}
-
-/** Working directory for an implicit repository lookup, not for workspace-relative paths. */
-export async function resolveActiveRepoCwd(cwd: string, settings?: Settings): Promise<string> {
-	if (!settings || !cfgGitChildRepoDiscovery.get(settings)) return cwd;
-	return (await resolveActiveRepoContext(cwd))?.repoRoot ?? cwd;
 }

@@ -15,7 +15,6 @@ import * as path from "node:path";
 import type { VcsCommitDetails, VcsDiffOptions, VcsGitRepo, VcsHeadState, VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
-import { resolveActiveRepoCwd } from "../utils/active-repo-context";
 import { resolveCwd } from "./forge-diff";
 import type {
 	InternalResource,
@@ -535,13 +534,6 @@ async function resolveTag(
 	return buildResource(url, lines.join("\n"), { immutable: false });
 }
 
-async function resolveGitRepo(cwd: string, context: ResolveContext | undefined): Promise<VcsGitRepo | null> {
-	const repo = vcs.git(cwd);
-	if (repo) return repo;
-	const repoCwd = await resolveActiveRepoCwd(cwd, context?.settings);
-	return repoCwd === cwd ? null : vcs.git(repoCwd);
-}
-
 /**
  * Handler for `git://` URLs: repository overview, commits, branches, and tags.
  */
@@ -556,7 +548,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
-		const repo = await resolveGitRepo(cwd, context);
+		const repo = vcs.git(cwd);
 		if (!repo) {
 			throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
 		}
@@ -578,7 +570,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {
 		try {
-			const repo = await resolveGitRepo(resolveCwd(context), context);
+			const repo = vcs.git(resolveCwd(context));
 			if (!repo) return [];
 			const signal = context?.signal;
 			const [branches, commits, tags] = await Promise.all([
