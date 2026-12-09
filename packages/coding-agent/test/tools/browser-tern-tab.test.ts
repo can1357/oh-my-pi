@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import { pathToFileURL } from "node:url";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import {
@@ -676,10 +677,16 @@ describe("TernTab on an unresponsive page", () => {
 });
 
 describe("TernTab screenshots", () => {
-	const png = encodeRawPng(new Uint8Array(3), 1, 1, 3).toBase64();
+	const pngBytes = encodeRawPng(new Uint8Array(3), 1, 1, 3);
+	const png = pngBytes.toBase64();
+	let jpeg: Promise<string> | undefined;
+	const jpegBase64 = () => (jpeg ??= new Bun.Image(pngBytes).jpeg({ quality: 80 }).toBase64());
 
 	async function screenshotTab(cwd?: string): Promise<TernTab> {
-		daemon = await startFakeDaemon(op => (op.op === "capture" ? { ok: { data: png } } : empty));
+		daemon = await startFakeDaemon(async op => {
+			if (op.op !== "capture") return empty;
+			return { ok: { data: op.format === "jpeg" ? await jpegBase64() : png } };
+		});
 		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
 		beginRun(tab, 5_000, cwd);
@@ -693,11 +700,26 @@ describe("TernTab screenshots", () => {
 			const tab = await screenshotTab(temp.path());
 			const dest = temp.join("view.png");
 			const result = await tab.page.screenshot({ encoding, path: encoding === "binary" ? "view.png" : dest });
-			const saved = await fs.readFile(dest);
+			const saved = Buffer.from(await Bun.file(dest).arrayBuffer());
 			expect(saved.toString("base64")).toBe(png);
 			expect(result).toEqual(encoding === "binary" ? saved : saved.toString("base64"));
 		},
 	);
+
+	it("saves JPEG for a .jpg destination unless an explicit type is set", async () => {
+		using temp = TempDir.createSync("omp-tern-page-shot-");
+		const tab = await screenshotTab(temp.path());
+		const fileUrl = pathToFileURL(temp.join("view.jpg")).href.replace(/\.jpg$/, "%2Ejpg");
+		const jpegBytes = Buffer.from(await jpegBase64(), "base64");
+		for (const [opts, filename, bytes] of [
+			[{ path: "implicit.jpg" }, "implicit.jpg", jpegBytes],
+			[{ path: "explicit.jpg", type: "png" }, "explicit.jpg", pngBytes],
+			[{ path: fileUrl }, "view.jpg", jpegBytes],
+		] as const) {
+			await tab.page.screenshot(opts);
+			expect<Buffer>(Buffer.from(await Bun.file(temp.join(filename)).arrayBuffer())).toEqual(bytes);
+		}
+	});
 
 	it("rejects page.screenshot() to a missing directory without creating it", async () => {
 		using temp = TempDir.createSync("omp-tern-page-shot-");
@@ -708,6 +730,7 @@ describe("TernTab screenshots", () => {
 
 	it.each([
 		["clip", { clip: { x: 0, y: 0, width: 1, height: 1 } }],
+		["selector", { selector: "body" }],
 		["type", { type: "webp" }],
 		["quality", { quality: 80 }],
 	] as const)("refuses unsupported page.screenshot() option %s", async (option, opts) => {

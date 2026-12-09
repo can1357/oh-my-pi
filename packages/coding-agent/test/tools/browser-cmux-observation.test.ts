@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	cmuxSnapshotToObservation,
 	mapWaitUntil,
@@ -104,9 +105,9 @@ describe("cmux observation and RPC helpers", () => {
 });
 
 describe("cmux page screenshots", () => {
-	function screenshotTab(cwd: string): CmuxTab {
-		const { tab } = cmuxTab();
-		tab.setRunContext({
+	function screenshotTab(cwd: string) {
+		const fixture = cmuxTab();
+		fixture.tab.setRunContext({
 			timeoutMs: 5_000,
 			deadline: Date.now() + 5_000,
 			signal: new AbortController().signal,
@@ -114,14 +115,14 @@ describe("cmux page screenshots", () => {
 			output: new RunOutput(),
 			screenshots: [],
 		});
-		return tab;
+		return fixture;
 	}
 
 	it.each(["binary", "base64"] as const)(
 		"writes a page.screenshot() capture and returns the same bytes as %s",
 		async encoding => {
 			using temp = TempDir.createSync("omp-cmux-page-shot-");
-			const tab = screenshotTab(temp.path());
+			const { tab } = screenshotTab(temp.path());
 			const dest = temp.join("view.png");
 			const result = await tab.page.screenshot({
 				encoding,
@@ -129,15 +130,44 @@ describe("cmux page screenshots", () => {
 				path: encoding === "binary" ? "view.png" : dest,
 				type: "png",
 			});
-			const saved = await fs.readFile(dest);
+			const saved = Buffer.from(await Bun.file(dest).arrayBuffer());
 			expect(saved.toString("base64")).toBe(PNG);
 			expect(result).toEqual(encoding === "binary" ? saved : saved.toString("base64"));
 		},
 	);
 
+	it.each([
+		["without a path", undefined],
+		["with a path", "view.png"],
+	] as const)("scrolls to the selector before capturing the viewport %s", async (_, filename) => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab, calls } = screenshotTab(temp.path());
+		const result = await tab.page.screenshot({ selector: "#below-fold", path: filename, encoding: "base64" });
+		expect(calls.map(([method, params]) => [method, params])).toEqual([
+			["browser.scroll_into_view", { surface_id: "s", selector: "#below-fold" }],
+			["browser.screenshot", { surface_id: "s" }],
+		]);
+		expect(result).toBe(PNG);
+		if (filename !== undefined) {
+			const dest = temp.join(filename);
+			expect(Buffer.from(await Bun.file(dest).arrayBuffer()).toString("base64")).toBe(PNG);
+		}
+	});
+
+	it("rejects JPEG inferred from a decoded file URL but honors an explicit PNG type", async () => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab } = screenshotTab(temp.path());
+		const dest = temp.join("view.jpg");
+		const fileUrl = pathToFileURL(dest).href.replace(/\.jpg$/, "%2Ejpg");
+		await expect(tab.page.screenshot({ path: fileUrl })).rejects.toThrow(/type "jpeg"/);
+		await expect(Bun.file(dest).exists()).resolves.toBe(false);
+		await tab.page.screenshot({ path: fileUrl, type: "png" });
+		expect(Buffer.from(await Bun.file(dest).arrayBuffer()).toString("base64")).toBe(PNG);
+	});
+
 	it("rejects page.screenshot() to a missing directory without creating it", async () => {
 		using temp = TempDir.createSync("omp-cmux-page-shot-");
-		const tab = screenshotTab(temp.path());
+		const { tab } = screenshotTab(temp.path());
 		await expect(tab.page.screenshot({ path: "missing/view.png" })).rejects.toThrow(/ENOENT/);
 		await expect(fs.stat(temp.join("missing"))).rejects.toThrow(/ENOENT/);
 	});
@@ -147,10 +177,9 @@ describe("cmux page screenshots", () => {
 		["type", { type: "jpeg" }],
 		["type inferred from path", { path: "view.jpg" }],
 		["quality", { quality: 80 }],
-		["selector", { selector: "body" }],
 	] as const)("refuses unsupported page.screenshot() option %s", async (option, opts) => {
 		using temp = TempDir.createSync("omp-cmux-page-shot-");
-		const tab = screenshotTab(temp.path());
+		const { tab } = screenshotTab(temp.path());
 		const result = tab.page.screenshot({ encoding: "binary", ...opts });
 		await expect(result).rejects.toBeInstanceOf(ToolError);
 		await expect(result).rejects.toThrow(new RegExp(`\\b${option.split(" ", 1)[0]}\\b`));
