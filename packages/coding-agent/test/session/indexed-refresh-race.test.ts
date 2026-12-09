@@ -3,8 +3,9 @@
  * `OMP_TEST_SQL_POSTGRES_URL` names a database, on the in-memory Redis double, and on Redis when `OMP_TEST_REDIS_URL`
  * names a server. The metadata read parks after the backend answered it, so its rows predate the change, which
  * completes before the read returns. More cases queue a write as the refresh starts, race a write, a delete or a move
- * that the backend rejects, write and then remove a path another store created, and leave a write in flight when the
- * read returns.
+ * that the backend rejects, write and then remove a path another store created, leave a write in flight when the read
+ * returns, confirm an atomic write or a delete with artifacts during the read, and leave a write in flight on a path
+ * whose earlier change the backend confirmed.
  */
 import { describe, expect, it } from "bun:test";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
@@ -27,7 +28,9 @@ const source = "/sessions/race/source.jsonl";
 const destination = "/sessions/race/destination.jsonl";
 const third = "/sessions/race/third.jsonl";
 const peer = "/sessions/race/peer.jsonl";
+const artifact = "/sessions/race/source/artifact.txt";
 const oldBody = "old\n";
+const midBody = "middle bytes\n";
 const newBody = "new durable bytes\n";
 const peerBody = "peer\n";
 const peerLarge = "peer rewrote this file to be much larger\n";
@@ -60,6 +63,9 @@ class ReadGate {
 	}
 }
 
+/** A call the next {@link RaceBackend.reject} fails: a removal, a move or a full-content publish before it changes anything, or a full-content publish after its content landed. */
+type Rejection = "remove" | "move" | "write" | "write-after";
+
 /** One shared backend; every store it opens reads its metadata through {@link hold}'s gate. */
 interface RaceBackend extends AsyncDisposable {
 	open(): Promise<IndexedSessionStorage>;
@@ -67,8 +73,8 @@ interface RaceBackend extends AsyncDisposable {
 	hold(): HeldRead;
 	/** Park the next full-content publish before it reaches the backend. */
 	holdPublish(): HeldRead;
-	/** Make the next removal, or the next move, fail before it changes anything. */
-	reject(kind: "remove" | "move"): void;
+	/** Make the next call of that kind fail. */
+	reject(kind: Rejection): void;
 }
 
 function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): RaceBackend {
@@ -76,17 +82,29 @@ function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): RaceBackend
 	const table = `omp_race_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const gate = new ReadGate();
 	const publishGate = new ReadGate();
-	let rejection: "remove" | "move" | undefined;
+	let rejection: Rejection | undefined;
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
 		async unsafe(query, values) {
-			if (query.startsWith(`INSERT INTO ${table} (path, content, mtime_ms, title`)) await publishGate.passed();
-			if (query.startsWith(`UPDATE ${table} SET content`)) await publishGate.passed();
+			const publish =
+				query.startsWith(`INSERT INTO ${table} (path, content, mtime_ms, title`) ||
+				query.startsWith(`UPDATE ${table} SET content`);
+			if (publish) {
+				await publishGate.passed();
+				if (rejection === "write") {
+					rejection = undefined;
+					throw new Error("the backend rejected the write");
+				}
+			}
 			if (rejection === "remove" && query.startsWith("DELETE")) {
 				rejection = undefined;
 				throw new Error("the backend rejected the removal");
 			}
 			const rows = await raw.unsafe(query, values);
+			if (publish && rejection === "write-after") {
+				rejection = undefined;
+				throw new Error("the connection dropped after the write landed");
+			}
 			if (query.startsWith("SELECT path,")) await gate.passed();
 			return rows;
 		},
@@ -115,12 +133,24 @@ function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): RaceBackend
 function redisBackend(client: RedisSessionStorageClient, prefix: string, dispose: () => Promise<void>): RaceBackend {
 	const gate = new ReadGate();
 	const publishGate = new ReadGate();
-	let rejection: "remove" | "move" | undefined;
+	let rejection: Rejection | undefined;
 	const sourceKey = `${prefix}file:${source}`;
 	const gated: RedisSessionStorageClient = {
 		async send(command, args) {
-			if (args[0]?.startsWith("-- OMP_WRITE_FULL")) await publishGate.passed();
-			return client.send(command, args);
+			const publish = args[0]?.startsWith("-- OMP_WRITE_FULL") === true;
+			if (publish) {
+				await publishGate.passed();
+				if (rejection === "write") {
+					rejection = undefined;
+					throw new Error("the backend rejected the write");
+				}
+			}
+			const result = await client.send(command, args);
+			if (publish && rejection === "write-after") {
+				rejection = undefined;
+				throw new Error("the connection dropped after the write landed");
+			}
+			return result;
 		},
 		get: key => client.get(key),
 		getrange: (key, start, end) => client.getrange(key, start, end),
@@ -206,6 +236,21 @@ function observe(storage: IndexedSessionStorage): Record<string, { size: number 
 				confirmed: storage.existsConfirmedSync(path),
 			},
 		]),
+	);
+}
+
+/** {@link observe}, with each indexed path's mtime as well. */
+function observeWithMtime(
+	storage: IndexedSessionStorage,
+): Record<string, { size: number | null; mtimeMs: number | null; confirmed: boolean }> {
+	return Object.fromEntries(
+		[source, destination, third, peer].map(path => {
+			const stat = storage.existsSync(path) ? storage.statSync(path) : undefined;
+			return [
+				path,
+				{ size: stat?.size ?? null, mtimeMs: stat?.mtimeMs ?? null, confirmed: storage.existsConfirmedSync(path) },
+			];
+		}),
 	);
 }
 
@@ -390,6 +435,102 @@ for (const { name, skip, open } of BACKENDS) {
 			publish.release.resolve();
 			expect(await settle(storage.drain())).toMatchObject({ name: "SessionWriteConflictError" });
 			expect(observe(storage)).toEqual(observe(await backend.open()));
+		}, 30_000);
+
+		// A change confirmed during the read keeps its entry, whichever way the backend confirmed it.
+		it("an atomic write confirmed during the read is kept", async () => {
+			await using backend = open();
+			const storage = await seed(backend, false);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			await storage.writeTextAtomic(source, newBody);
+			held.release.resolve();
+			await refreshing;
+			expect(storage.statSync(source).size).toBe(byteLength(newBody));
+			expect(observeWithMtime(storage)).toEqual(observeWithMtime(await backend.open()));
+		}, 30_000);
+
+		it("an atomic write whose publish failed after the content landed is confirmed by its readback and kept", async () => {
+			await using backend = open();
+			const storage = await seed(backend, false);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			backend.reject("write-after");
+			await storage.writeTextAtomic(source, newBody);
+			held.release.resolve();
+			await refreshing;
+			expect(storage.statSync(source).size).toBe(byteLength(newBody));
+			expect(observeWithMtime(storage)).toEqual(observeWithMtime(await backend.open()));
+		}, 30_000);
+
+		it("a session deleted with its artifacts stays deleted", async () => {
+			await using backend = open();
+			const storage = await backend.open();
+			await storage.writeText(source, oldBody);
+			await storage.writeText(artifact, "artifact\n");
+			await (await backend.open()).writeText(peer, peerBody);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			await storage.deleteSessionWithArtifacts(source, {
+				historyDbPath: ":memory:",
+				statsDbPath: ":memory:",
+				recapJournalPath: ":memory:",
+			});
+			held.release.resolve();
+			await refreshing;
+			const withArtifact = (indexed: IndexedSessionStorage) => ({
+				...indexedSizes(indexed),
+				[artifact]: indexed.existsSync(artifact) ? indexed.statSync(artifact).size : null,
+			});
+			const durable = { [source]: null, [destination]: null, [peer]: byteLength(peerBody), [artifact]: null };
+			expect(withArtifact(storage)).toEqual(durable);
+			expect(withArtifact(await backend.open())).toEqual(durable);
+		}, 30_000);
+
+		// A confirmed change and a change still in flight: the pending change rolls back to the confirmed entry, which the
+		// rows predate, not to the row.
+		it("a confirmed write, then a second write in flight across the merge and rejected, keeps the confirmed write", async () => {
+			await using backend = open();
+			const storage = await seed(backend, false);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			await storage.writeText(source, midBody);
+			const publish = backend.holdPublish();
+			backend.reject("write");
+			storage.writeTextSync(source, newBody);
+			await publish.started.promise;
+			held.release.resolve();
+			await refreshing;
+			// In flight, the index shows the pending write, as it does when no refresh runs.
+			expect(storage.statSync(source).size).toBe(byteLength(newBody));
+			publish.release.resolve();
+			expect(await settle(storage.drain())).toBeInstanceOf(Error);
+			expect(storage.statSync(source).size).toBe(byteLength(midBody));
+			expect(observeWithMtime(storage)).toEqual(observeWithMtime(await backend.open()));
+		}, 30_000);
+
+		it("a confirmed delete, then a write in flight across the merge and rejected, stays deleted", async () => {
+			await using backend = open();
+			const storage = await seed(backend, false);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			await storage.unlink(source);
+			const publish = backend.holdPublish();
+			backend.reject("write");
+			storage.writeTextSync(source, newBody);
+			await publish.started.promise;
+			held.release.resolve();
+			await refreshing;
+			expect(storage.statSync(source).size).toBe(byteLength(newBody));
+			publish.release.resolve();
+			expect(await settle(storage.drain())).toBeInstanceOf(Error);
+			expect(storage.existsSync(source)).toBe(false);
+			expect(observeWithMtime(storage)).toEqual(observeWithMtime(await backend.open()));
 		}, 30_000);
 	});
 }
