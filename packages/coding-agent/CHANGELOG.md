@@ -59,6 +59,7 @@
 - A session transcript deleted from outside omp while the session is open (for example with `rm`) is now recreated in full on the next save, instead of later turns going to the deleted file and being lost when omp exits ([#22160](https://github.com/can1357/oh-my-pi/pull/22160) by [@itsvedantkumar](https://github.com/itsvedantkumar))
 - Starting or resuming a session no longer hangs at `resolveActiveRepoContext` when the working directory contains a dead network mount (for example a stale ovnfs checkout in `/tmp`); the repository lookup now gives up after 5 seconds ([#22147](https://github.com/can1357/oh-my-pi/pull/22147) by [@yigithanyigit](https://github.com/yigithanyigit)).
 - `omp size-bench` no longer underestimates models that reason even with reasoning disabled: they get room to finish their answer, and replies cut off before answering are reported as unscored instead of counting as refusals or wrong guesses.
+- Fixed `omp --restore` relaunching a completed subagent whose parent journal already contains its result ([#22126](https://github.com/can1357/oh-my-pi/pull/22126) by [@brainage04](https://github.com/brainage04))
 
 ## [19.4.9] - 2026-12-08
 
@@ -175,9 +176,6 @@
 - Fixed print, RPC, ACP and SDK sessions without a UI sending background-job widget and caption model requests on `wait` or `proc://` reads (an explicit `async.widgets: true` still asks for them), and print and SDK sessions naming an untitled session after a todo replan although nothing displays the title ([#22063](https://github.com/can1357/oh-my-pi/pull/22063) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
-### Fixed
-
-- Fixed `omp --restore` relaunching a completed subagent whose parent journal already contains its result ([#22126](https://github.com/can1357/oh-my-pi/pull/22126) by [@brainage04](https://github.com/brainage04))
 
 ## [19.4.8] - 2026-12-07
 
