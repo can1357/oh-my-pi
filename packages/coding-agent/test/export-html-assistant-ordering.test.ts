@@ -286,4 +286,140 @@ describe("HTML export assistant content ordering", () => {
 		expect(sidebar(rendered)).toEqual(["assistant: root", "user: branch-b", "user: branch-a"]);
 		expect(inPath(rendered)).toEqual([true, true, false]);
 	});
+
+	test("shows billed empty and aborted attempts with their costs in the export", () => {
+		const entries = [
+			messageEntry("prompt", null, { role: "user", content: "continue" }),
+			messageEntry("empty", "prompt", {
+				role: "assistant",
+				content: [],
+				stopReason: "stop",
+				usage: { input: 1, cost: { total: 0.03 } },
+			}),
+			messageEntry("premium", "empty", {
+				role: "assistant",
+				content: [],
+				stopReason: "stop",
+				usage: { premiumRequests: 1, cost: { total: 0 } },
+			}),
+			messageEntry("aborted", "premium", {
+				role: "assistant",
+				content: [text("partial answer")],
+				stopReason: "aborted",
+				usage: { output: 1, cost: { total: 0.018 } },
+			}),
+			messageEntry("unbilled", "aborted", {
+				role: "assistant",
+				content: [],
+				stopReason: "stop",
+				usage: { input: 0, output: 0, cost: { total: 0 } },
+			}),
+			messageEntry("follow-up", "unbilled", { role: "user", content: "next" }),
+		];
+		const rendered = renderExportViewer(entries, "follow-up", { immediateTimers: true });
+		const cardText = (id: string) => rendered.document.getElementById(`entry-${id}`)?.textContent;
+		expect(treeStatus(rendered)).toBe("5 / 6 rows");
+		expect(cardText("empty")).toContain("No visible response");
+		expect(cardText("empty")).toContain("$0.030000");
+		expect(cardText("premium")).toContain("No visible response");
+		expect(cardText("premium")).not.toContain("$0.000000");
+		expect(cardText("aborted")).toContain("partial answer");
+		expect(cardText("aborted")).toContain("Aborted attempt");
+		expect(cardText("aborted")).toContain("$0.018000");
+		expect(cardText("unbilled")).not.toContain("No visible response");
+	});
+
+	test("marks a billed attempt below the display precision instead of showing zero", () => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("tiny", null, {
+					role: "assistant",
+					content: [],
+					stopReason: "stop",
+					usage: { input: 1, cost: { total: 0.0000001 } },
+				}),
+				messageEntry("follow-up", "tiny", { role: "user", content: "next" }),
+			],
+			"follow-up",
+			{ immediateTimers: true },
+		);
+		const card = rendered.document.getElementById("entry-tiny")?.textContent;
+		expect(card).toContain("< $0.000001");
+		expect(card).not.toContain("$0.000000");
+	});
+
+	test.each([
+		{ name: "token-limited", stopReason: "length", content: [] },
+		{ name: "redacted-only", stopReason: "stop", content: [{ type: "redactedThinking", data: "opaque" }] },
+	])("labels billed $name attempts with no rendered content", ({ stopReason, content }) => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("attempt", null, {
+					role: "assistant",
+					content,
+					stopReason,
+					usage: { output: 1, cost: { total: 0.03 } },
+				}),
+				messageEntry("follow-up", "attempt", { role: "user", content: "next" }),
+			],
+			"follow-up",
+			{ immediateTimers: true },
+		);
+		const card = rendered.document.getElementById("entry-attempt")?.textContent;
+		expect(card).toContain("No visible response");
+		expect(card).toContain("$0.030000");
+		expect(treeStatus(rendered)).toBe("2 / 2 rows");
+	});
+
+	test("labels billed empty tool-use attempts and leaves billed thinking-only and cost-only turns unlabelled", () => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("prompt", null, { role: "user", content: "go" }),
+				messageEntry("tool-use", "prompt", {
+					role: "assistant",
+					content: [],
+					stopReason: "toolUse",
+					usage: { input: 5, cost: { total: 0.03 } },
+				}),
+				messageEntry("thinking", "tool-use", {
+					role: "assistant",
+					content: [{ type: "thinking", thinking: "pondering" }],
+					stopReason: "stop",
+					usage: { output: 1, cost: { total: 0.01 } },
+				}),
+				messageEntry("cost-only", "thinking", {
+					role: "assistant",
+					content: [],
+					stopReason: "stop",
+					usage: { input: 0, output: 0, cost: { total: 0.02 } },
+				}),
+				messageEntry("follow-up", "cost-only", { role: "user", content: "next" }),
+			],
+			"follow-up",
+			{ immediateTimers: true },
+		);
+		const cardText = (id: string) => rendered.document.getElementById(`entry-${id}`)?.textContent;
+		expect(cardText("tool-use")).toContain("No visible response");
+		expect(cardText("thinking")).not.toContain("No visible response");
+		expect(cardText("cost-only")).not.toContain("No visible response");
+		expect(cardText("cost-only")).not.toContain("$0.020000");
+	});
+
+	test("keeps the error style on billed aborted attempts", () => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("prompt", null, { role: "user", content: "go" }),
+				messageEntry("aborted", "prompt", {
+					role: "assistant",
+					content: [text("partial")],
+					stopReason: "aborted",
+					usage: { output: 1, cost: { total: 0.018 } },
+				}),
+			],
+			"aborted",
+			{ immediateTimers: true },
+		);
+		const label = rendered.document.querySelector("#entry-aborted .error-text");
+		expect(label?.textContent).toContain("Aborted attempt");
+	});
 });
