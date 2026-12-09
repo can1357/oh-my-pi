@@ -663,7 +663,7 @@ describe("spotlight raw reads and path lists", () => {
 		// A shown line maps to its original line; a gap marker to the run it hides.
 		map.forEach((entry, k) => {
 			if (typeof entry === "number") expect(model[k]).toContain(lines[entry - 1]);
-			else if (entry) expect(model[k]).toContain("… [");
+			else if (entry) expect(model[k]).toMatch(/^\s*(?:… \[|↺ :)/);
 		});
 	});
 
@@ -685,7 +685,7 @@ describe("spotlight raw reads and path lists", () => {
 
 		const text = resultText(await new ReadTool(shaped.session).execute("list", { path: "raw.py;raw.py" }));
 
-		expect(text).not.toContain("as shown before");
+		expect(text).not.toContain("↺ :");
 	});
 });
 
@@ -1113,14 +1113,17 @@ describe("spotlight shaping of any tool", () => {
 		const again = await agentCall(fakeTool("board", NEXT_BOARD), run, "t2");
 
 		expect(resultText(again)).toBe(
-			[
-				"board: 10 open, 2 done",
-				"… [10 lines as shown before: read local://0.log:2-11]",
-				"- [done] add the edit gate setting",
-			].join("\n"),
+			["board: 10 open, 2 done", "↺ :2-11", "- [done] add the edit gate setting", "[cut: local://0.log]"].join("\n"),
 		);
 		const entry = entries(run.manager, SPOTLIGHT_ENTRY.shape)[1];
 		expect(entry).toMatchObject({ toolCallId: "t2", steps: ["seen"], stats: { short: 1, seenLines: 10 } });
+		const original = spotlightDetails(again.details)?.original;
+		expect(original?.url).toBe("local://0.log");
+		expect(await readArtifactText(run.manager, "local://0.log")).toBe(NEXT_BOARD);
+
+		const retry = await agentCall(fakeTool("board", NEXT_BOARD), run, "t3");
+		expect(resultText(retry)).toBe(NEXT_BOARD);
+		expect(resultText(await agentCall(fakeTool("board", NEXT_BOARD), run, "t4"))).toContain("↺ :");
 	});
 
 	it("keeps an edit error's revealed lines whole when their text appeared earlier", async () => {
@@ -1161,8 +1164,22 @@ describe("spotlight shaping of any tool", () => {
 
 		expect(resultText(result)).toContain("Edit preview:");
 		// The last row stays, as the last line of any changed output does.
-		expect(resultText(result)).toMatch(/… \[9 lines as shown before: read \S+:2-10\]\n {2}24: /);
+		expect(resultText(result)).toMatch(/^↺ :2-10\n {2}24: /m);
 		expect(resultText(result).length).toBeLessThan(text.length / 2);
+	});
+
+	it("collapses a repeated command after an intervening edit, even when the edit echoed the same rows", async () => {
+		const run = await experimentSession(ranked());
+		await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1");
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(NEXT_BOARD));
+		const command = new BashTool(run.session);
+		const args = { command: "./board-status" };
+		expect(resultText(await command.execute("b1", args))).toContain("↺ :2-11");
+
+		const preview = ["Edit preview:", ...OPEN, "Updated board.txt"].join("\n");
+		const edit = await agentCall(fakeTool("edit", preview), run, "e1", { path: "board.txt" });
+		expect(resultText(edit)).toContain("↺ :2-11");
+		expect(resultText(await command.execute("b2", args))).toContain("↺ :2-11");
 	});
 
 	it("passes a short result whole when its runs already shown are too short to pay for a marker", async () => {
@@ -1206,9 +1223,7 @@ describe("spotlight shaping of any tool", () => {
 		const board = fakeTool("board", BOARD.join("\n"));
 		const next = fakeTool("board", NEXT_BOARD);
 		context.push(shown("t1", await agentCall(board, run, "t1")), call("t2"));
-		expect(resultText(await agentCall(next, run, "t2"))).toMatch(
-			/… \[10 lines as shown before: read local:\/\/\d+\.log:2-11\]/,
-		);
+		expect(resultText(await agentCall(next, run, "t2"))).toContain("↺ :2-11");
 
 		// A compaction leaves its summary and the new turn: the boards are gone from the context.
 		context = [{ role: "user", content: "Summary: the board was triaged.", timestamp: 0 }, call("t3")];
@@ -1225,7 +1240,7 @@ describe("spotlight shaping of any tool", () => {
 		await agentCall(fakeTool("board", BOARD.join("\n")), run, "t1");
 		const sibling = await agentCall(fakeTool("board", NEXT_BOARD), run, "t2");
 
-		expect(resultText(sibling)).toMatch(/… \[10 lines as shown before: read local:\/\/\d+\.log:2-11\]/);
+		expect(resultText(sibling)).toContain("↺ :2-11");
 	});
 
 	it("shapes and journals only the tools spotlight.experiment.tools names", async () => {

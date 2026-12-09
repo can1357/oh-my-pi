@@ -9,8 +9,6 @@
  * the headings of the lines it shows (`grep`'s `# dir/` and `## file`). Their short results pass whole, but for runs
  * of lines already seen that pay for their marker.
  */
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
@@ -33,10 +31,10 @@ import { lineIndex, matchLine } from "./align";
 import { isPageBack, isTestRun, namesSource, printsFiles, runsAgent, runsProgram, SOURCE_PATH } from "./command";
 import { foldBashDocs, foldReadDoc } from "./docs";
 import { shapeDumpOutput, shapeDumpRead } from "./dumps";
-import { AGAIN_CHARS, indentOfFirst, MARKER, norm, words } from "./lines";
-import { outlineBash, outlineRead } from "./outline";
+import { AGAIN_CHARS, indentOfFirst, MARKER, norm, WITNESS_CHARS, words } from "./lines";
+import { outlineBash, outlineRead, settleFoldRecovery, trackReadRecovery } from "./outline";
 import { alignedTo, bump, headTail, noteRank, noteWhy, type Origin, type Run, scoreLines } from "./run";
-import { noteCall, noteShown, type ShapeState } from "./state";
+import { type CallCuts, noteCall, noteShown, type ShapeState } from "./state";
 import { shapeTestRun } from "./test-runs";
 import { fileSpans, runSpan, type SourcePeak, type Span, type View } from "./view";
 import {
@@ -54,7 +52,6 @@ import {
 	isGrid,
 	keepHeadings,
 	type Window,
-	type Witnessed,
 	witnessedRuns,
 } from "./window";
 
@@ -94,12 +91,9 @@ function commit(run: Run): void {
 
 /** Shortest run of already-seen lines that collapses. */
 const SEEN_RUN = 4;
-/**
- * In a short result (which passes whole otherwise), a run of already-seen lines collapses from this many lines, and
- * only when its text is at least {@link SEEN_MARGIN} characters longer than its marker: shorter runs save too little
- * to be worth the agent's look at a marker.
- */
+/** Short results of generic tools can collapse from three qualifying lines instead of four. */
 const SHORT_SEEN_RUN = 3;
+/** Minimum character saving per merged seen marker, in addition to the whole-result token savings gate. */
 const SEEN_MARGIN = 80;
 /**
  * A word of the call's intent names a line for a cut to choose first when it is in at most this many of the result's
@@ -206,15 +200,6 @@ interface Base {
 	recovery: boolean;
 }
 
-async function realPath(cwd: string, file: string): Promise<string> {
-	const abs = path.resolve(cwd, file);
-	try {
-		return await fs.realpath(abs);
-	} catch {
-		return abs;
-	}
-}
-
 /**
  * The base layers: code reads outlined, docs folded, test runs cut to failures; anything else down the dump path.
  * `read` results go through the same steps on the file's lines.
@@ -224,7 +209,7 @@ async function base(run: Run, subject: Subject): Promise<Base> {
 	if (input.read) {
 		let recovery = false;
 		if (SOURCE_PATH.test(input.read.path)) {
-			const o = await outlineRead(run, await realPath(run.cwd, input.read.path), READ_WHOLE);
+			const o = await outlineRead(run, READ_WHOLE);
 			if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
 			recovery = o.recovery;
 		}
@@ -324,15 +309,16 @@ function runLines(spans: readonly Span[] | null, i: number, j: number): [number,
  * them says no commit vanished without trace. Up to four are named by hash prefix and subject
  * (` (2 commits: 3102b08 "fix(task): …", 9b72b7e "…")`), more by hash prefix alone (at most twelve named).
  */
-function commitNote(hidden: readonly string[]): string {
+function commitNote(lines: readonly string[], from: number, to: number): string {
 	const commits: { hash: string; subject?: string }[] = [];
-	hidden.forEach((line, i) => {
-		if (!COMMIT.test(line)) return;
+	for (let i = from; i < to; i++) {
+		const line = lines[i];
+		if (!COMMIT.test(line)) continue;
 		let k = i + 1;
-		while (k < hidden.length && (!hidden[k].trim() || /^[A-Z][A-Za-z]*:/.test(hidden[k]))) k++;
-		const subject = k < hidden.length && !COMMIT.test(hidden[k]) ? hidden[k].trim() : undefined;
+		while (k < to && (!lines[k].trim() || /^[A-Z][A-Za-z]*:/.test(lines[k]))) k++;
+		const subject = k < to && !COMMIT.test(lines[k]) ? lines[k].trim() : undefined;
 		commits.push({ hash: line.slice(7, 14), subject });
-	});
+	}
 	if (!commits.length) return "";
 	const named =
 		commits.length <= 4
@@ -344,9 +330,25 @@ function commitNote(hidden: readonly string[]): string {
 	return ` (${commits.length === 1 ? "1 commit" : `${commits.length} commits`}: ${listed})`;
 }
 
-/** A collapsed run of already-seen lines and the read that brings them back, so the agent never reruns the call. */
-const seenMarker = (count: number, url: string, [a, z]: [number, number], note = "") =>
-	`… [${count} ${count === 1 ? "line" : "lines"} as shown before${note}: read ${url}:${a}-${z}]`;
+/** Range in the current file or footer's copy. Compacted data gaps retain their explicit read address. */
+function rangeMarker(
+	read: ShapeInput["read"],
+	view: View,
+	i: number,
+	j: number,
+	kind: "seen" | "gap",
+	dataUrl?: string,
+): string {
+	const [a, z] = runLines(view.spans, i, j);
+	const indent = !read
+		? ""
+		: view.spans
+			? indentOfFirst(read.lines, a - read.firstLine, z - read.firstLine + 1)
+			: indentOfFirst(view.lines, i, j);
+	if (dataUrl) return `${indent}… [${j - i} lines: read ${dataUrl}:${a}-${z}]`;
+	const marker = kind === "seen" ? `↺ :${a}-${z}` : `… [${a}-${z}]`;
+	return indent + marker + commitNote(view.lines, i, j);
+}
 
 /**
  * The last line of a result whose gaps (`… [A-B]`) or capped lines number lines of a saved copy: the copy's URL. The
@@ -401,69 +403,31 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 	return keep;
 }
 
-/**
- * Runs of already-seen lines that shaping may collapse ({@link witnessedRuns}). An `edit` result's rows the call itself
- * wrote are in the agent's context as its own arguments: they collapse to a marker that keeps their new line numbers.
- */
-function seenRuns(run: Run, lines: readonly string[], minRun: number, keep: readonly boolean[]): Witnessed {
-	return witnessedRuns(lines, run.state.seen, minRun, keep);
-}
-
-/** `seen.mask` without the runs whose text (newlines included) is shorter than their marker plus {@link SEEN_MARGIN}. */
-function payingRuns(lines: readonly string[], seen: Witnessed): boolean[] {
-	const out = [...seen.mask];
+/** Qualify passages by their witnessed pairs, then charge one marker per contiguous omission. */
+function payingRuns(run: Run, view: View, minRun: number, keep: readonly boolean[]): boolean[] {
+	const { lines } = view;
+	const mask = witnessedRuns(lines, run.state.seen, minRun, keep);
 	for (let i = 0; i < lines.length;) {
-		if (!out[i]) {
+		if (!mask[i]) {
 			i++;
 			continue;
 		}
-		let j = i + 1;
-		let chars = lines[i].length + 1;
-		while (j < lines.length && out[j] && !seen.starts[j]) chars += lines[j++].length + 1;
-		if (chars < seenMarker(j - i, COUNTED_COPY, [i + 1, j]).length + 1 + SEEN_MARGIN) out.fill(false, i, j);
+		let j = i;
+		let chars = 0;
+		while (j < lines.length && mask[j]) chars += lines[j++].length + 1;
+		if (chars < rangeMarker(run.input.read, view, i, j, "seen").length + 1 + SEEN_MARGIN) mask.fill(false, i, j);
 		i = j;
 	}
-	return out;
+	return mask;
 }
 
-/**
- * A short result's view with every run of ≥ 3 already-seen lines that pays for its marker ({@link payingRuns})
- * collapsed to one marker naming the read that brings the lines back.
- */
-async function collapseSeen(run: Run, view: View, steps: string[]): Promise<View> {
-	const keep = seenKeeps(run, view.lines);
-	const seen = seenRuns(run, view.lines, SHORT_SEEN_RUN, keep);
-	if (!seen.mask.includes(true)) return view;
-	const mask = payingRuns(view.lines, seen);
-	if (!mask.includes(true)) return view;
-	noteWhy(
-		run,
-		viewOrigin(run, view) ?? alignedTo(run, view.lines),
-		mask.map(m => (m ? "r" : undefined)),
-	);
-	const target = cutTarget(run, view);
-	const lines: string[] = [];
-	const spans: Span[] = [];
-	let omitted = 0;
-	for (let i = 0; i < view.lines.length;) {
-		if (!mask[i]) {
-			lines.push(view.lines[i]);
-			spans.push(view.spans?.[i] ?? null);
-			i++;
-			continue;
-		}
-		let j = i + 1;
-		while (j < view.lines.length && mask[j] && !seen.starts[j]) j++;
-		lines.push(
-			`${run.input.read ? indentOfFirst(view.lines.slice(i, j)) : ""}${seenMarker(j - i, target.url, runLines(target.spans, i, j), commitNote(view.lines.slice(i, j)))}`,
-		);
-		spans.push(view.spans && runSpan(view.spans, i, j));
-		omitted += j - i;
-		i = j;
-	}
-	bump(run, "seenLines", omitted);
-	steps.push("seen");
-	return { lines, spans: view.spans && spans };
+/** Does enough of this distinct set recur to identify an intentional re-read? */
+function overlaps(candidate: ReadonlySet<string>, previous: ReadonlySet<string>, share: number): boolean {
+	const required = Math.max(REASK_LINES, Math.ceil(candidate.size * share));
+	if (Math.min(candidate.size, previous.size) < required) return false;
+	let matches = 0;
+	for (const line of candidate) if (previous.has(line) && ++matches >= required) return true;
+	return false;
 }
 
 /**
@@ -481,7 +445,7 @@ function viewOrigin(run: Run, view: View): Origin | undefined {
 }
 
 /**
- * The base layers, then the valve: already-seen runs collapse except in edit results ({@link seenRuns}); lines over
+ * The base layers, then the valve: paying runs of already-seen lines collapse; lines over
  * 400 characters keep 280, and a result over 3.9k (the agent's own program output past 7.8k) is cut to ~3k, except
  * outlines, source reads, sub-agent reports (`task`, `wait`, `omp -p`), edit results and `pr://` / `issue://` threads
  * up to 12k, and pictures. Output repeating one line shape is cut to the lines that differ, its ends, and a line naming
@@ -492,28 +456,35 @@ async function shapeSubject(
 	run: Run,
 	subject: Subject,
 	previewChars: number,
+	mode: "short" | "full",
 ): Promise<{ view: View; steps: string[] }> {
 	const { input, state } = run;
 	const command = input.command ?? "";
-	const b = await base(run, subject);
-	const steps = [...b.steps];
-	const lines = input.tool === "read" ? [...b.view.lines] : b.view.lines.map(l => l.replace(NP_SCALAR, "$1"));
-	const spans = b.view.spans;
-	const unwrapped = lines.some((l, i) => l !== b.view.lines[i]);
-
-	// A rerun of a long command brings back the lines its last cut hid too; only a narrow result is the agent asking.
-	let again = b.recovery;
-	if (!again && state.hidden.size && lines.reduce((chars, l) => chars + l.length + 1, 0) <= EXEMPT_MAX) {
-		const distinct = new Set(lines.map(norm).filter(l => l.length >= AGAIN_CHARS));
-		let n = 0;
-		for (const l of distinct) if (state.hidden.has(l)) n++;
-		again = n >= REASK_LINES && n >= distinct.size * 0.2;
+	const short = mode === "short";
+	const b = short ? { view: subject.view, steps: [], recovery: false } : await base(run, subject);
+	// A full rerun also brings back previously hidden lines. Only narrow results qualify by content.
+	if (
+		b.recovery ||
+		(state.hidden.size &&
+			input.text.length <= EXEMPT_MAX &&
+			overlaps(new Set(subject.view.lines.map(norm).filter(l => l.length >= AGAIN_CHARS)), state.hidden, 0.2))
+	) {
+		bump(run, "reasks");
+		return { view: subject.view, steps: [] };
 	}
-	if (again) bump(run, "reasks");
-
+	const steps = [...b.steps];
+	const lines = short
+		? b.view.lines
+		: input.tool === "read"
+			? [...b.view.lines]
+			: b.view.lines.map(l => l.replace(NP_SCALAR, "$1"));
+	const spans = b.view.spans;
+	const view = { lines, spans };
+	const unwrapped = lines !== b.view.lines && lines.some((l, i) => l !== b.view.lines[i]);
 	const keep = seenKeeps(run, lines);
-	const { mask: witnessed, starts } = seenRuns(run, lines, again ? Math.min(SEEN_RUN, 2) : SEEN_RUN, keep);
-	const width = lines.map(l => (!again && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
+	if (short && !witnessed.includes(true)) return { view, steps };
+	const width = lines.map(l => (!short && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -550,7 +521,7 @@ async function shapeSubject(
 				? OUTLINE_WHOLE
 				: EXEMPT_MAX;
 	const exempt = ((folded || sourceRead || report || diff) && shown <= exemptMax) || isGrid(lines);
-	const cut = !again && !exempt && shown > VALVE_OVER * scale * (program ? PROGRAM_SCALE : 1);
+	const cut = !short && !exempt && shown > VALVE_OVER * scale * (program ? PROGRAM_SCALE : 1);
 	// Scalars unwrapped above no longer equal their base lines; the view's own lines still do.
 	const origin = viewOrigin(run, b.view) ?? alignedTo(run, b.view.lines);
 	// Why the valve shows or hides each line; undefined: shown, as the base layers decided.
@@ -622,14 +593,14 @@ async function shapeSubject(
 		const reason = why[i];
 		return reason === undefined || reasonShows(reason);
 	};
-	const capped = !again && lines.some((l, i) => show(i) && l.length > MAX_LINE);
+	const capped = !short && lines.some((l, i) => show(i) && l.length > MAX_LINE);
 	if (!cut && !capped && !witnessed.includes(true)) {
 		return { view: unwrapped ? { lines, spans } : b.view, steps };
 	}
 
 	if (cut && lines[0]?.startsWith("[display only:")) lines[0] = lines[0].replace(VERBATIM, "]");
 	// Every line hidden past here gets an address, seen ones included: a marker the agent cannot follow costs a rerun.
-	const target = cutTarget(run, { lines, spans });
+	const target = cutTarget(run, view);
 	keepUnaddressed(why, target.spans, witnessed);
 	noteWhy(run, origin, why);
 	if (frame) {
@@ -648,14 +619,13 @@ async function shapeSubject(
 	const outSpans: Span[] = [];
 	let hidden = 0;
 	let omitted = 0;
-	let bare = 0;
 	let shortened = 0;
 	// Rows of a compacted view begin with values (`317|item317|…`): a bare `… [A-B]` beside them reads as data.
 	const addressGaps = b.steps.includes("dump");
 	for (let i = 0; i < lines.length;) {
 		if (show(i)) {
 			const l = lines[i];
-			if (!again && l.length > MAX_LINE) {
+			if (!short && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
 				out.push(
 					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
@@ -667,27 +637,21 @@ async function shapeSubject(
 			continue;
 		}
 		let j = i + 1;
-		// Back to back seen runs are two passages of the context: one marker would read as one.
-		while (j < lines.length && !show(j) && !(starts[j] && witnessed[j - 1])) j++;
-		// A run the window hid holds a line not seen before, short ones included: it is a gap, not "as shown before".
+		while (j < lines.length && !show(j)) j++;
 		let fresh = false;
 		for (let k = i; k < j; k++) {
-			if (witnessed[k]) continue;
-			fresh = true;
-			if (norm(lines[k]).length >= AGAIN_CHARS) run.hid.add(norm(lines[k]));
-		}
-		const [a, z] = runLines(target.spans, i, j);
-		// A read's markers sit at the code's depth; in command output an indented marker reads as part of the text.
-		const indent = input.read ? indentOfFirst(lines.slice(i, j)) : "";
-		if (fresh) {
-			if (addressGaps) out.push(`${indent}… [${j - i} lines: read ${target.url}:${a}-${z}]`);
-			else {
-				out.push(`${indent}… [${a}-${z}]${commitNote(lines.slice(i, j))}`);
-				bare++;
+			const key = norm(lines[k]);
+			if (key.length >= WITNESS_CHARS && !MARKER.test(lines[k])) run.collapsed.add(key);
+			if (!witnessed[k]) {
+				fresh = true;
+				if (key.length >= AGAIN_CHARS) run.hid.add(key);
 			}
+		}
+		if (fresh) {
+			out.push(rangeMarker(input.read, view, i, j, "gap", addressGaps ? target.url : undefined));
 			hidden += j - i;
 		} else {
-			out.push(`${indent}${seenMarker(j - i, target.url, [a, z], commitNote(lines.slice(i, j)))}`);
+			out.push(rangeMarker(input.read, view, i, j, "seen"));
 			omitted += j - i;
 		}
 		outSpans.push(spans && runSpan(spans, i, j));
@@ -727,7 +691,7 @@ async function shapeSubject(
 		}
 	}
 	// A read's numbers are its file's own lines, which the shape rule says: only a saved copy needs naming.
-	if ((bare || shortened) && !target.spans) {
+	if ((hidden || omitted || shortened) && !target.spans) {
 		out.push(cutFooter(target.url));
 		outSpans.push(null);
 	}
@@ -761,8 +725,8 @@ export async function shapeResult(
 	holdout = false,
 	plain?: { text: string; tokens: number; widthCut?: boolean },
 ): Promise<ShapeOutcome> {
-	noteCall(state, ctx, input.tool, input.command ?? "", input.toolCallId);
-	const block = await shapeBlock(input, ctx, scorer, state, sink, signal, holdout, plain);
+	const cuts = noteCall(state, ctx, input.tool, input.command ?? "", input.toolCallId);
+	const block = await shapeBlock(input, ctx, scorer, state, cuts, sink, signal, holdout, plain);
 	block.settle();
 	return block.outcome;
 }
@@ -796,6 +760,7 @@ export async function shapeBlock(
 	ctx: CallContext,
 	scorer: Scorer,
 	state: ShapeState,
+	cuts: CallCuts,
 	sink: ShapeSink,
 	signal?: AbortSignal,
 	holdout = false,
@@ -828,6 +793,7 @@ export async function shapeBlock(
 		heat: Array.from<number | null>({ length: own.length }).fill(null),
 		why: Array.from<SpotlightReason | undefined>({ length: own.length }),
 		hid: new Set(),
+		collapsed: new Set(),
 		folds: new Map(),
 	};
 	let text = input.text;
@@ -835,21 +801,22 @@ export async function shapeBlock(
 	if (pageBack) bump(run, "pageBacks");
 	else if (rawRead) bump(run, "rawReads");
 	else if (wholeRead) bump(run, "wholeReads");
-	else if (short) {
-		bump(run, "short");
-		if (subject) {
-			const view = await collapseSeen(run, subject.view, steps);
-			if (steps.length) text = view.lines.join("\n");
-		}
-	} else if (subject) {
+	else if (subject) {
+		if (short) bump(run, "short");
 		const shaped = await shapeSubject(
 			run,
 			subject,
 			Math.min(input.text.length, plain?.text.length ?? input.text.length),
+			short ? "short" : "full",
 		);
-		steps = shaped.steps;
-		if (steps.length) text = subject.before + shaped.view.lines.join("\n") + subject.after;
+		if (input.text.length <= EXEMPT_MAX && cuts.previous && overlaps(run.collapsed, cuts.previous, 0.5)) {
+			bump(run, "reasks");
+		} else {
+			steps = shaped.steps;
+			if (steps.length) text = subject.before + shaped.view.lines.join("\n") + subject.after;
+		}
 	} else if (input.read) bump(run, "unlocated");
+	if (!subject && input.read && state.folded.size) await trackReadRecovery(run);
 	// A changed command output leads with how the command ended: a cut can hide the lines that say so.
 	if (text !== input.text && input.exitCode !== undefined && !input.read) {
 		text = `[exit code ${input.exitCode}]\n${text}`;
@@ -892,8 +859,17 @@ export async function shapeBlock(
 		outcome,
 		settle: () => {
 			// What the cut hid and folded joins the session only now: a failed save above threw before the state changed.
-			if (applied) commit(run);
-			noteShown(state, applied ? text : (plain?.text ?? input.text), input.toolCallId);
+			const shown = applied ? text : (plain?.text ?? input.text);
+			if (applied) {
+				commit(run);
+				if (cuts.current) for (const key of run.collapsed) cuts.current.add(key);
+			}
+			if (run.recoveries) {
+				const kept =
+					shown === input.text ? undefined : applied ? outcome.lines?.kept : traceUnchanged(input, shown).kept;
+				settleFoldRecovery(run, kept);
+			}
+			noteShown(state, shown, input.toolCallId);
 		},
 	};
 }
@@ -915,15 +891,17 @@ export function traceUnchanged(input: ShapeInput, shown: string): ShapedLines {
 	);
 }
 
-/** A gap marker: a line of shaping standing for a hidden run (`… [lines A-B]`, `… [N lines: …]`, `… [A-B]`). */
-const GAP = /^\s*… \[/;
+/** A gap or seen marker stands for a hidden run in the trace rather than a single original line. */
+const GAP = /^\s*(?:… \[|↺ :\d+-\d+\b)/;
 
 /**
  * The run a gap marker names: how many lines it hides and, when it names them by number (`… [lines A-B]`, `… [A-B]`,
  * `… [N lines: read T:A-B]`), the first and last and where they are numbered (`T`; none for a bare range).
  */
 function gapRun(marker: string): { count: number; range?: [number, number]; target?: string } | undefined {
-	const bare = /^\s*… \[(?:lines )?(\d+)-(\d+)\](?: \(\d+ commits?: [^)]*\))?$/.exec(marker);
+	const bare =
+		/^\s*↺ :(\d+)-(\d+)(?: \(\d+ commits?: .*\))?$/.exec(marker) ??
+		/^\s*… \[(?:lines )?(\d+)-(\d+)\](?: \(\d+ commits?: .*\))?$/.exec(marker);
 	if (bare) return { count: Number(bare[2]) - Number(bare[1]) + 1, range: [Number(bare[1]), Number(bare[2])] };
 	const count = /^\s*… \[(\d+) (?:lines?|rows)\b/.exec(marker);
 	if (!count) return undefined;

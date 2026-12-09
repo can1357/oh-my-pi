@@ -3551,18 +3551,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 
 					content = [{ type: "text", text: outputText }];
-					if (
-						!rawSelector &&
-						!firstLineExceedsLimit &&
-						collectedLines.length > 0 &&
-						shapingExperiment(this.session)
-					) {
-						const shown = displayLines.map((line, i) =>
-							formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
-						);
+					const experiment = shapingExperiment(this.session);
+					if (experiment && collectedLines.length && (!rawSelector || experiment.shapeState.folded.size)) {
+						// Raw windows never shape, but their displayed rows can recover previously folded code.
+						const shown = rawSelector
+							? displayLines
+							: displayLines.map((line, i) =>
+									formatSingleLine(startLineDisplay + i, line, shouldAddHashLines, shouldAddLineNumbers),
+								);
 						// Shaping replaces the window where it appears verbatim in the text; a window the text
 						// renders otherwise is shaped as plain text.
-						if (outputText.includes(shown.join("\n"))) {
+						if (rawSelector || outputText.includes(shown.join("\n"))) {
 							(details as ReadDetailsWithWindow)[kSpotlightWindow] = {
 								path: resolvedDisplayPath,
 								lines: collectedLines,
