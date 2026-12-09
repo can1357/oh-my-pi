@@ -396,9 +396,8 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 			const at = disabled.indexOf(id);
 			if (off && at === -1) disabled.push(id);
 			else if (!off && at !== -1) disabled.splice(at, 1);
-			return true;
 		},
-		getLockedDisabledExtensions: () => ({ ids: new Set(), owner: "global config" }),
+		getDisabledExtensionsOwner: () => undefined,
 		getProviders: () => provs,
 		loadExtensions: async ids =>
 			all().map(ext =>

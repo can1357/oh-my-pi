@@ -6,13 +6,13 @@ import { type Extension, type ExtensionProvider } from "./types";
 export interface ExtensionDashboardRuntime {
 	/** Effective disabled ids, every settings layer merged. */
 	getDisabledExtensions(): string[];
+	/** Adds or removes `id` in the global disable list, leaving its other entries as they are. */
+	setExtensionDisabled(id: string, disabled: boolean): void;
 	/**
-	 * Adds or removes `id` in the global disable list. Returns `false`, leaving the global list as it
-	 * was, when a higher settings layer keeps `id`'s effective state from following.
+	 * Display name of the layer above the global config whose list replaces the global one (e.g.
+	 * "project config"), so global writes do not take effect; `undefined` when the global list applies.
 	 */
-	setExtensionDisabled(id: string, disabled: boolean): boolean;
-	/** Disabled ids a global write cannot re-enable, and the settings layer that owns the effective list. */
-	getLockedDisabledExtensions(): { ids: ReadonlySet<string>; owner: string };
+	getDisabledExtensionsOwner(): string | undefined;
 	getProviders(): readonly ExtensionProvider[];
 	loadExtensions(disabledIds: string[]): Promise<Extension[]>;
 	toggleProvider(providerId: string): boolean;
