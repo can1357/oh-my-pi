@@ -6816,8 +6816,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		) {
 			this.ensureWorkingRow();
 		}
-		// A yielded run still waiting on outside work gets its row back naming the wait.
-		if (cleared) this.#eventController.restoreAsyncWait();
+		// A run still waiting on outside work or its advisors gets its row back naming the wait.
+		if (cleared) this.#eventController.restoreWaitLabel();
 		// Synced regardless: Stop also follows `session.isStreaming`, which clears after the submission returns.
 		this.#syncComposerState();
 		return cleared;

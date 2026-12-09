@@ -97,6 +97,12 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The primary loop is parked at a turn boundary until the listed advisors
+	// catch up on their review (`advisor.syncBacklog`); the matching end follows
+	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
+	// advisors are not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }

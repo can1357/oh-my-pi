@@ -4411,6 +4411,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#wakeSources();
 	}
 
+	/** Named advisors the run is parked on at a turn boundary (see `advisor_catchup_start`); else undefined. */
+	get advisorCatchup(): readonly string[] | undefined {
+		return this.#advisors.catchupAdvisors;
+	}
+
 	#wakeSources(): WakeSources | undefined {
 		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
 		const jobs = new Set<string>();
