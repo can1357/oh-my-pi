@@ -17,6 +17,10 @@
 
 - Canary builds now clean up native addon caches left by older releases, as release builds do
 
+### Fixed
+
+- On Windows, a WPF `scroll` with both `dx` and `dy` no longer throws `InputFailed` when one axis is at its end and the other has no UI Automation scroll container under the point: nothing is sent and it throws `BackgroundUnavailable`, so by default the scroll reruns with a real wheel in takeover.
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

@@ -624,6 +624,9 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
+		// A requested axis with no scroll container keeps an unsent scroll for
+		// the real wheel, even when the other axis is already at its end.
+		let mut unserved = false;
 		for (across, notches, per_notch) in axes {
 			if notches == 0 || per_notch == 0 {
 				continue;
@@ -690,6 +693,7 @@ impl Win32Ax {
 						format!("no WPF scroll container under the point for the {axis} scroll"),
 					));
 				}
+				unserved = true;
 				continue;
 			};
 			// An ineligible route still leaves the scroll to takeover. Once a
@@ -744,7 +748,7 @@ impl Win32Ax {
 				}
 			}
 		}
-		run.finish(eligible)
+		run.finish(eligible, unserved)
 	}
 }
 
@@ -930,8 +934,15 @@ impl<N: Fn() -> Instant> ScrollRun<N> {
 		DesktopError::new(code, format!("{reason}; nothing was sent"))
 	}
 
-	fn finish(&self, eligible: bool) -> CoreResult<bool> {
+	fn finish(&self, eligible: bool, unserved: bool) -> CoreResult<bool> {
 		if eligible && !self.sent {
+			if unserved {
+				return Err(self.failure(
+					ErrorCode::BackgroundUnavailable,
+					"one axis is already at its end and the other has no scroll container under the \
+					 point",
+				));
+			}
 			return Err(DesktopError::input_failed("already at the end; nothing was sent"));
 		}
 		Ok(self.sent)
@@ -2227,6 +2238,15 @@ public static class Fixture {
 	}
 
 	#[test]
+	fn a_mixed_wpf_scroll_with_an_axis_without_a_container_falls_back_only_unsent() {
+		// One axis's container is at its end; the other requested axis has none.
+		for (sent, expected) in [(false, Err(ErrorCode::BackgroundUnavailable)), (true, Ok(true))] {
+			let run = ScrollRun { cutoff: None, now: Instant::now, sent };
+			assert_eq!(run.finish(true, true).map_err(|error| error.code), expected, "sent: {sent}");
+		}
+	}
+
+	#[test]
 	fn wpf_scroll_deadline_and_offset_readback() {
 		use std::cell::Cell;
 
@@ -2308,7 +2328,13 @@ public static class Fixture {
 					Ok(())
 				},
 			);
-			let result = result.and_then(|moved| if moved { Ok(true) } else { run.finish(true) });
+			let result = result.and_then(|moved| {
+				if moved {
+					Ok(true)
+				} else {
+					run.finish(true, false)
+				}
+			});
 			assert_eq!(result.map_err(|error| error.code), expected, "{case}");
 			assert_eq!((read_count.get(), send_count.get()), (reads, sends), "{case}");
 		}
