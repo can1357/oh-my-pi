@@ -44,10 +44,10 @@
 
 ### Fixed
 
-- A subagent that answers a message or a typed prompt after it has finished, without a new `yield` or final text, no longer shows as failed in the tray and fleet receipts (which offered Retry) while its answer reached the waker; such a turn fails only on an error, an abort, an unanswered tool result or a finalize throw ([#22348](https://github.com/can1357/oh-my-pi/pull/22348) by [@joswha](https://github.com/joswha))
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
 - SDK task, Vibe, and extension subagents now save and reopen their transcripts through the parent session’s custom storage, so child history survives a restart along with the parent ([#22327](https://github.com/can1357/oh-my-pi/issues/22327))
+- A subagent that answers a message or a typed prompt after it has finished, without a new `yield` or final text, no longer shows as failed in the tray and fleet receipts (which offered Retry) while its answer reached the waker; such a turn fails only on an error, an abort, an unanswered tool result or a finalize throw ([#22348](https://github.com/can1357/oh-my-pi/pull/22348) by [@joswha](https://github.com/joswha))
 - Prewalk no longer keeps telling the model to continue after read-only turns: the continue nudge fires at most twice per task, so a task that never edits stops instead of looping ([#22247](https://github.com/can1357/oh-my-pi/pull/22247) by [@flyzstu](https://github.com/flyzstu))
 - A reply streamed after an extension's displayed message, a hook message, a file mention or an IRC card now renders below it instead of above it until the turn ends ([#22245](https://github.com/can1357/oh-my-pi/pull/22245) by [@YibaiMeng](https://github.com/YibaiMeng))
 - Daemons that escaped a running background job's tree, such as Chrome's double-forked crashpad handler, are no longer listed as leftovers while that job runs; they are reported once the job ends
