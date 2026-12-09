@@ -12,7 +12,7 @@
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { formatRawSseIsoTime, type RawSseDebugBuffer } from "../../../debug/raw-sse-buffer";
+import { formatRawSseIsoTime, type RawSseSource } from "../../../debug/raw-sse-buffer";
 import { copyToClipboard } from "../../../utils/clipboard";
 import { formatTooltipKey } from "../../keys/hints";
 import "../../styles/apps/raw-sse/look";
@@ -122,7 +122,7 @@ export function RawSseMain(props: { readonly model: RawSseViewerModel }): JSXNod
  */
 export async function presentRawSseViewer(
 	shell: FullscreenShell,
-	buffer: RawSseDebugBuffer,
+	buffer: RawSseSource,
 	onStatus: (message: string) => void,
 ): Promise<void> {
 	await presentFullscreen(shell, screen => {

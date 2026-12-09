@@ -291,16 +291,10 @@ export function RequestLine(props: {
 
 /**
  * The session's latest request, every fact refreshed each second, following
- * each new request as it is sent (`/debug request`). `monitor` is undefined for
- * a session homed on another thread.
+ * each new request as it is sent (`/debug request`).
  */
-export function RequestReport(props: { readonly monitor: RequestMonitor | undefined }): JSXNode {
+export function RequestReport(props: { readonly monitor: RequestMonitor }): JSXNode {
 	const monitor = props.monitor;
-	if (!monitor) {
-		return (
-			<text spans={[{ t: "This session runs on another thread; its requests are traced there.", s: "muted" }]} />
-		);
-	}
 	const tick = signal(0);
 	const bump = (): void => tick.set(untrack(tick) + 1);
 	const timer = setInterval(bump, TICK_MS);

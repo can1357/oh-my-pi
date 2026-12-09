@@ -20,8 +20,6 @@ import type { Settings } from "../config/settings";
 import { buildSampleImage } from "../modes/view-model/apps/debug/protocol-probe";
 import { collectTerminalState, formatTerminalState } from "../modes/view-model/apps/debug/terminal-info";
 import { cfgTuiHyperlinks, cfgTuiTextSizing } from "../modes/settings";
-import type { AgentSession } from "../session/agent-session";
-import type { SessionManager } from "../session/session-manager";
 import { type FullscreenShell, presentFullscreen } from "../ui/apps/fullscreen";
 import { LogViewer, LogViewerModel } from "../ui/apps/log-viewer";
 import { ProtocolProbe } from "../ui/apps/protocol-probe";
@@ -34,7 +32,6 @@ import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
 import { collectMemoryStats, type ProfilerSession, startCpuProfile } from "./profiler";
-import { resolveRawSseDebugBuffer } from "./raw-sse-buffer";
 import { getRemoteDebugger, type RemoteDebuggerInfo, startRemoteDebuggerServer } from "./remote-debugger";
 import {
 	clearArtifactCache,
@@ -46,7 +43,7 @@ import {
 import { collectSystemInfo, formatSystemInfo } from "./system-info";
 import { ARTIFACT_CACHE_MAX_AGE_DAYS, DEBUG_TOOLS, type DebugTool, isDebugTool } from "./menu";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import { RequestReport } from "../ui/transcript/messages/request-line";
+import { RequestReport, requestDiagnostics } from "../ui/transcript/messages/request-line";
 
 /**
  * What the debug tools use from the interactive session (the C2 interactive
@@ -56,10 +53,8 @@ export interface DebugHost {
 	readonly shell: FullscreenShell;
 	readonly composer: Pick<Composer, "addKeyHandler">;
 	readonly hud: { readonly status: Pick<StatusHudModel, "row"> };
-	readonly session: AgentSession;
-	/** The session the transcript shows (a focused subagent, else the main session). */
+	/** The session the transcript shows (a focused subagent, else the main session); every session-scoped tool reads it. */
 	readonly viewSession: AgentViewSession;
-	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
 	readonly planModeEnabled: boolean;
 	readonly toolOutputExpanded: boolean;
@@ -228,9 +223,10 @@ export class DebugTools {
 			const result = await this.#working("Generating report…", async () => {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					rawSseText: await this.#rawSseText(),
+					requestText: this.#requestText(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
 				});
@@ -259,11 +255,12 @@ export class DebugTools {
 
 	async #dumpReport(): Promise<void> {
 		try {
-			const result = await this.#working("Creating report bundle…", () =>
+			const result = await this.#working("Creating report bundle…", async () =>
 				createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					rawSseText: await this.#rawSseText(),
+					requestText: this.#requestText(),
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -274,13 +271,14 @@ export class DebugTools {
 
 	async #memoryReport(): Promise<void> {
 		try {
-			const result = await this.#working("Collecting memory statistics…", setLabel => {
+			const result = await this.#working("Collecting memory statistics…", async setLabel => {
 				const memoryStats = collectMemoryStats();
 				setLabel("Creating report bundle…");
 				return createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					rawSseText: await this.#rawSseText(),
+					requestText: this.#requestText(),
 					memoryStats,
 				});
 			});
@@ -332,7 +330,7 @@ export class DebugTools {
 	}
 
 	async #viewRawSse(): Promise<void> {
-		await presentRawSseViewer(this.#host.shell, resolveRawSseDebugBuffer(this.#host.session), message =>
+		await presentRawSseViewer(this.#host.shell, this.#host.viewSession.rawSseDebugBuffer, message =>
 			this.#host.showStatus(message, { dim: true }),
 		);
 		if (this.#fromMenu) await this.#host.showDebugSelector();
@@ -391,7 +389,7 @@ export class DebugTools {
 		const suppressed = isNotificationSuppressed(Bun.env);
 		if (!suppressed && driver) {
 			const notification: TerminalNotification = {
-				title: this.#host.sessionManager.getSessionName() || "omp",
+				title: this.#host.viewSession.sessionManager.getSessionName() || "omp",
 				body: "Terminal protocol test",
 				type: "test",
 				actions: "focus",
@@ -421,7 +419,7 @@ export class DebugTools {
 	}
 
 	async #openArtifacts(): Promise<void> {
-		const sessionFile = this.#host.sessionManager.getSessionFile();
+		const sessionFile = await this.#viewSessionFile();
 		if (!sessionFile) {
 			this.#host.showWarning("No active session file.");
 			return;
@@ -478,15 +476,28 @@ export class DebugTools {
 		}
 	}
 
-	#rawSseText(): string | undefined {
-		const rawSseText = resolveRawSseDebugBuffer(this.#host.session).toRawText();
+	async #rawSseText(): Promise<string | undefined> {
+		const rawSseText = await this.#host.viewSession.rawSseText();
 		return rawSseText.trim().length > 0 ? rawSseText : undefined;
+	}
+
+	/** The viewed session's latest request facts, as `/debug request` reports them. */
+	#requestText(): string | undefined {
+		const trace = this.#host.viewSession.requests.last;
+		return trace ? requestDiagnostics(trace) : undefined;
+	}
+
+	/** The viewed session's file after its writer flushed (a worker-homed session buffers there). */
+	async #viewSessionFile(): Promise<string | undefined> {
+		const manager = this.#host.viewSession.sessionManager;
+		await manager.flush();
+		return manager.getSessionFile();
 	}
 
 	#resolvedSettings(): Record<string, unknown> {
 		return {
-			model: this.#host.session.model?.id,
-			thinkingLevel: this.#host.session.thinkingLevel,
+			model: this.#host.viewSession.model?.id,
+			thinkingLevel: this.#host.viewSession.thinkingLevel,
 			planModeEnabled: this.#host.planModeEnabled,
 			toolOutputExpanded: this.#host.toolOutputExpanded,
 			hideThinkingBlock: this.#host.hideThinkingBlock,

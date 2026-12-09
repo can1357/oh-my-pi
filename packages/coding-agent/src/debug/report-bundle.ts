@@ -66,6 +66,8 @@ export interface ReportBundleOptions {
 	workProfile?: WorkProfile;
 	/** Raw provider SSE diagnostics captured by the session buffer */
 	rawSseText?: string;
+	/** Diagnostics of the session's latest provider request (`/debug request`'s facts) */
+	requestText?: string;
 }
 
 export interface ReportBundleResult {
@@ -93,6 +95,7 @@ export interface DebugLogSource {
  * - config.json: Resolved settings
  * - profile.cpuprofile: CPU profile (performance report only)
  * - raw-sse.txt: Recent raw provider SSE diagnostics (when captured)
+ * - request.txt: Latest provider request's phase, timing, retries and headers (when one was traced)
  * - profile.md: Markdown CPU profile (performance report only)
  * - memory.json: Numeric process and heap statistics (memory report only)
  * - work.folded: Work profile folded stacks (work report only)
@@ -128,6 +131,12 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	if (options.rawSseText && options.rawSseText.trim().length > 0) {
 		data["raw-sse.txt"] = options.rawSseText;
 		files.push("raw-sse.txt");
+	}
+
+	// Latest provider request's diagnostics
+	if (options.requestText && options.requestText.trim().length > 0) {
+		data["request.txt"] = options.requestText;
+		files.push("request.txt");
 	}
 
 	// Session file

@@ -113,6 +113,58 @@ describe("RequestMonitor.finish", () => {
 	});
 });
 
+describe("RequestMonitor.mirror", () => {
+	it("follows a remote trace: begins on a new id, syncs its facts, and ends on its final state", () => {
+		setSystemTime(new Date(T));
+		const home = new RequestMonitor();
+		const restart = vi.fn();
+		const mirror = new RequestMonitor();
+		const seen: number[] = [];
+		mirror.subscribe(trace => seen.push(trace.id));
+
+		const source = home.begin(model);
+		source.instrument({}).onSseEvent?.(frame("message_start"));
+		mirror.mirror(source.capture(), restart);
+
+		expect(mirror.live?.id).toBe(source.id);
+		expect(seen).toEqual([source.id]);
+		expect(mirror.live?.frames).toBe(1);
+
+		// A milestone on the home thread arrives as a synced fact.
+		void source.instrument({}).onResponse?.({ status: 200, headers: {}, requestId: "req_1" });
+		mirror.mirror(source.capture(), restart);
+		expect(mirror.live?.response).toMatchObject({ status: 200, requestId: "req_1" });
+
+		// Restart is forwarded home instead of failing a local attempt twice.
+		expect(mirror.live?.restart()).toBe(true);
+		expect(restart).toHaveBeenCalledTimes(1);
+		expect(mirror.live?.restart()).toBe(false);
+
+		// The final state ends the mirror but stays visible as the last request.
+		home.finish(reply());
+		mirror.mirror(source.capture(), restart);
+		expect(mirror.live).toBeUndefined();
+		expect(mirror.last?.id).toBe(source.id);
+		expect(mirror.last?.endedAt).toBeDefined();
+	});
+
+	it("does not surface a trace that ended before it was observed", () => {
+		setSystemTime(new Date(T));
+		const home = new RequestMonitor();
+		const source = home.begin(model);
+		home.finish(reply());
+
+		const mirror = new RequestMonitor();
+		const seen: number[] = [];
+		mirror.subscribe(trace => seen.push(trace.id));
+		mirror.mirror(source.capture(), () => {});
+
+		expect(mirror.live).toBeUndefined();
+		expect(mirror.last?.endedAt).toBeDefined();
+		expect(seen).toEqual([]);
+	});
+});
+
 describe("RequestTrace", () => {
 	it("resets the attempt's response when the provider retries, and counts the wait into the next attempt", () => {
 		const { trace, hooks, at } = begin();

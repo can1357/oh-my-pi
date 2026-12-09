@@ -2476,7 +2476,7 @@ export class InputController {
 			return;
 		}
 		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
-		if (this.ctx.viewSession.requests?.live) {
+		if (this.ctx.viewSession.requests.live) {
 			this.restartRequest();
 			return;
 		}
