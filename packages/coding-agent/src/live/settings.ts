@@ -152,6 +152,19 @@ export const cfgLiveApiKey = register({
 	},
 });
 
+export const cfgLiveHoldContextWhileUserSpeaks = register({
+	id: "live.holdContextWhileUserSpeaks",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Hold Results While Speaking",
+		description:
+			"Hold delegated results, progress and updates for the live voice while you speak; they follow 700 ms after your turn ends (3 s without new words, 15 s at most), updates also wait for the voice to stop speaking",
+	},
+});
+
 export const cfgLiveSleepPrevention = register({
 	id: "live.sleepPrevention",
 	type: "enum",
