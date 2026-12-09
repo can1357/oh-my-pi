@@ -23,7 +23,7 @@ const lockedDirs: string[] = [];
 let temp: TempDir;
 let root: string;
 beforeEach(async () => {
-	temp = TempDir.createSync("@omp-fallback-");
+	temp = TempDir.createSync("omp-fallback-");
 	root = await fs.realpath(temp.path());
 });
 afterEach(async () => {

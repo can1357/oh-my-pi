@@ -3,7 +3,7 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { PROPOSE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/details/resolve";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { toolEnd, useControllerEnv } from "../../helpers/ucodingagen14";
+import { sessionEvents, toolEnd, useControllerEnv } from "../../helpers/ucodingagen14";
 
 useControllerEnv();
 
@@ -22,21 +22,21 @@ const proposeCommandEnd = (exitCode: number) =>
 	});
 
 function fixture() {
-	let listener: ((event: AgentSessionEvent) => void | Promise<void>) | undefined;
+	const events = sessionEvents();
 	const executionTurn = Promise.withResolvers<void>();
 	const handlePlanApproval = vi.fn((_details: unknown) => executionTurn.promise);
 	const ctx = createInteractiveModeContext({
-		session: {
-			subscribe: fn => {
-				listener = fn;
-				return () => {};
-			},
-		},
+		session: { subscribe: events.subscribe },
 		handlePlanApproval,
 	});
 	const controller = new EventController(ctx);
 	controller.subscribeToAgent();
-	return { controller, handlePlanApproval, executionTurn, dispatch: listener! };
+	/** Emit `event` from the session and wait until the controller has handled it. */
+	const dispatch = async (event: AgentSessionEvent) => {
+		events.emit(event);
+		await controller.runSerialized(async () => {});
+	};
+	return { controller, handlePlanApproval, executionTurn, dispatch };
 }
 
 describe("EventController plan-approval dispatch", () => {

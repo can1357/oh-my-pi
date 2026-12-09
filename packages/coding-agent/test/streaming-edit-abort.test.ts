@@ -40,7 +40,7 @@ describe("streaming edits", () => {
 	test.each(["final-only custom", "revised custom", "revised JSON"])(
 		"previews and writes the authoritative edit for %s arguments",
 		async delivery => {
-			const temp = TempDir.createSync("@stream-final-args-");
+			const temp = TempDir.createSync("stream-final-args-");
 			try {
 				const tool = new EditTool(fileToolSession(temp.path(), Settings.isolated()), "sloppy");
 				const patch = (path: string, value: string) =>
@@ -80,7 +80,7 @@ describe("streaming edits", () => {
 	);
 
 	test("executes revised arguments instead of the cached streamed edit", async () => {
-		const temp = TempDir.createSync("@stream-revision-");
+		const temp = TempDir.createSync("stream-revision-");
 		try {
 			const file = temp.join("sample.jl");
 			const initial = "value = original\n";
@@ -104,7 +104,7 @@ describe("streaming edits", () => {
 	});
 
 	test.each(["patch", "replace"] as const)("aborts only on actionable native %s previews", async mode => {
-		const temp = TempDir.createSync("@stream-preview-");
+		const temp = TempDir.createSync("stream-preview-");
 		try {
 			const path = "sample.txt";
 			await Bun.write(temp.join(path), "alpha\n");

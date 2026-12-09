@@ -37,6 +37,19 @@ export function foreignSessionInfoToSessionInfo(info: ForeignSessionInfo): Sessi
 	};
 }
 
+/** Record where a conversation came from before saving the copy. */
+export function recordForeignSessionImport(
+	manager: SessionManager,
+	info: Pick<ForeignSessionInfo, "source" | "id" | "path"> & { cwd?: string },
+): void {
+	manager.appendCustomEntry("foreign_session_import", {
+		source: info.source,
+		sourceId: info.id,
+		sourcePath: info.path,
+		...(info.cwd === undefined ? {} : { sourceCwd: info.cwd }),
+	});
+}
+
 /** Import and persist one foreign session under a fresh OMP session identity. */
 export async function persistForeignSession(
 	store: ForeignSessionStore,
@@ -44,12 +57,7 @@ export async function persistForeignSession(
 	options?: { fallbackCwd?: string; sessionDir?: string; suppressBreadcrumb?: boolean },
 ): Promise<SessionManager> {
 	const imported = await store.load(info);
-	imported.appendCustomEntry("foreign_session_import", {
-		source: info.source,
-		sourceId: info.id,
-		sourcePath: info.path,
-		sourceCwd: info.cwd,
-	});
+	recordForeignSessionImport(imported, info);
 	if (options?.fallbackCwd && !(await directoryExists(imported.getCwd()))) {
 		await imported.moveTo(options.fallbackCwd);
 	}

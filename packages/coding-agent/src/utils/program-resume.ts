@@ -18,7 +18,6 @@
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
  */
-import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -105,7 +104,7 @@ export function buildResumeArgv(
 }
 
 function signBody(body: string, token: string): string {
-	const mac = crypto.createHash("sha256").update(`${body}:${token}`).digest("hex");
+	const mac = Bun.SHA256.hash(`${body}:${token}`, "hex");
 	return `${OSC_7577}${body}:mac=${mac}${ST}`;
 }
 

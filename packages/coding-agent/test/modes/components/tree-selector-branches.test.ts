@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { mountTreeSelector, treeListRows } from "../../helpers/tree-selector";
-import { messageChain, messageNode } from "../../helpers/ucodingagen12";
+import { messageChain, messageNode, treeNode } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -47,6 +47,93 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		expect(rows.some(row => row.includes("user: add tests"))).toBe(true);
+	});
+
+	it("lists no branch for usage records and extension state journaled off the branch", () => {
+		const { root, fork, answer, runThem } = branched();
+		// A subagent's usage under a mid-conversation entry, a usage record chained to another, a session exit on the
+		// last reply, and extension state as a second root: none is a branch the user can tell apart or wants.
+		treeNode({ type: "model_usage", purpose: "task" }, fork);
+		treeNode({ type: "model_usage", purpose: "task" }, treeNode({ type: "model_usage", purpose: "title" }, answer));
+		treeNode({ type: "custom", customType: "session_exit" }, runThem);
+		const spotlight = treeNode({ type: "custom", customType: "spotlight:session" });
+		const rows = treeListRows(
+			{ roots: [spotlight, root], currentLeafId: runThem.entry.id, initialFilterMode: "branches" },
+			{ columns: 120, rows: 40 },
+		);
+		// A regression adds a "nothing new yet" end per record, a lane each, and drops the root split row.
+		expect(rows.some(row => row.includes("nothing new yet"))).toBe(false);
+		expect(rows.filter(row => row.includes("•"))).toHaveLength(3);
+		expect(rows[0]).toContain("after “refactor”");
+	});
+
+	it("ends the current branch on the bookkeeping entry the session sits on, not past it", () => {
+		const { root, runThem } = branched();
+		// Moved back onto a session exit that has an activation after it.
+		const exit = treeNode({ type: "custom", customType: "session_exit" }, runThem);
+		treeNode({ type: "custom", customType: "session_activation" }, exit);
+		const rows = treeListRows(
+			{ roots: [root], currentLeafId: exit.entry.id, initialFilterMode: "branches" },
+			{ columns: 120, rows: 40 },
+		);
+		// A regression ends `run them` on the activation and adds the exit as a "nothing new yet" end beside it.
+		expect(rows.some(row => row.includes("nothing new yet"))).toBe(false);
+		expect(rows.filter(row => row.includes("•"))).toHaveLength(3);
+	});
+
+	it("switches to an inactive branch with the extension state it left behind", () => {
+		const { root, runThem, table } = branched();
+		const hud = treeNode({ type: "custom", customType: "todo_hud_state" }, table);
+		// Usage journaled off the branch records the leaf it stayed on: no state to restore.
+		treeNode({ type: "model_usage", purpose: "task", activeLeafId: table.entry.id }, hud);
+		const picked: string[] = [];
+		const term = mountTreeSelector(
+			{
+				roots: [root],
+				currentLeafId: runThem.entry.id,
+				initialFilterMode: "branches",
+				onSelect: id => picked.push(id),
+			},
+			{ columns: 120, rows: 40 },
+		);
+		try {
+			term.press("end");
+			term.press("enter");
+			// A regression lands on `table-driven`'s reply, dropping the HUD state off the active path.
+			expect(picked).toEqual([hud.entry.id]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("Alt+B from an inactive branch takes its row when a usage record is the entry's first child", () => {
+		const root = messageNode("user", "refactor");
+		const fork = messageNode("assistant", "ok", root);
+		const current = messageChain(fork, ["user", "add tests"], ["assistant", "added tests"]);
+		const prompt = messageNode("user", "table-driven", fork);
+		treeNode({ type: "model_usage", purpose: "task", activeLeafId: current.entry.id }, prompt);
+		const reply = messageNode("assistant", "rewrote as a table", prompt);
+		const picked: string[] = [];
+		const term = mountTreeSelector(
+			{
+				roots: [root],
+				currentLeafId: current.entry.id,
+				initialFilterMode: "no-tools",
+				onSelect: id => picked.push(id),
+			},
+			{ columns: 120, rows: 40 },
+		);
+		try {
+			// The prompt sits above its reply, the last entry listed.
+			term.press("end");
+			term.press("up");
+			term.press("alt+b");
+			term.press("enter");
+			// A regression loses the row under the usage record and selects another branch.
+			expect(picked).toEqual([reply.entry.id]);
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("draws a leaf moved back onto a split as that split's row, opening no lane for it", () => {
