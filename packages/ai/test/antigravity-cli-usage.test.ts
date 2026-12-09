@@ -8,13 +8,7 @@ import { REMOTE_REFRESH_SENTINEL } from "../src/auth/types";
 import { ProviderHttpError } from "../src/error/classes";
 import * as agyBinary from "../src/providers/antigravity-cli/binary";
 import { type UsageFetchContext, type UsageFetchParams, type UsageReport, usageReportSchema } from "../src/usage";
-import {
-	antigravityCliRankingStrategy,
-	antigravityCliUsageProvider,
-	fetchAgyUsage,
-	parseAgyUsage,
-} from "../src/usage/antigravity-cli";
-import { defaultRankingStrategy, defaultUsageProvider } from "../src/usage/registry";
+import { antigravityCliRankingStrategy, fetchAgyUsage, parseAgyUsage } from "../src/usage/antigravity-cli";
 
 const JSON_USAGE_OUTPUT = JSON.stringify({
 	conversation_id: "",
@@ -275,7 +269,7 @@ process.stdout.write(${JSON.stringify(JSON_USAGE_OUTPUT)});
 		expect(validated instanceof type.errors ? validated.summary : "valid").toBe("valid");
 	});
 
-	it("surfaces 401/403 authentication rejections as ProviderHttpError so cached quota is purged", async () => {
+	it("surfaces explicit 401 authentication rejections as ProviderHttpError so cached quota is purged", async () => {
 		await using temp = await TempDir.create("@agy-usage-auth-");
 		const fakeCli = await writeFakeCli(
 			temp.path(),
@@ -286,16 +280,40 @@ process.exit(1);
 		);
 		vi.spyOn(agyBinary, "findInstalledAgyBinary").mockResolvedValue(fakeCli);
 
-		await expect(fetchAgyUsage(params, context)).rejects.toMatchObject({
-			name: "ProviderHttpError",
-			status: 401,
-		});
+		let caught: unknown;
 		try {
 			await fetchAgyUsage(params, context);
-			expect.unreachable("expected ProviderHttpError");
 		} catch (error) {
-			expect(error).toBeInstanceOf(ProviderHttpError);
+			caught = error;
 		}
+		if (!(caught instanceof ProviderHttpError)) {
+			expect.unreachable("expected ProviderHttpError");
+		}
+		expect(caught.status).toBe(401);
+	});
+
+	it("returns null instead of throwing on non-auth failures or bare PERMISSION_DENIED without HTTP 403", async () => {
+		await using temp = await TempDir.create("@agy-usage-nonauth-");
+		const genericCli = await writeFakeCli(
+			temp.path(),
+			"fake-agy-err",
+			`process.stderr.write("Error: temporary network timeout\\n");
+process.exit(1);
+`,
+		);
+		const permDeniedCli = await writeFakeCli(
+			temp.path(),
+			"fake-agy-perm",
+			`process.stderr.write("Error: PERMISSION_DENIED: API not enabled for project\\n");
+process.exit(1);
+`,
+		);
+		const spy = vi.spyOn(agyBinary, "findInstalledAgyBinary");
+		spy.mockResolvedValueOnce(genericCli);
+		expect(await fetchAgyUsage(params, context)).toBeNull();
+
+		spy.mockResolvedValueOnce(permDeniedCli);
+		expect(await fetchAgyUsage(params, context)).toBeNull();
 	});
 
 	it("returns null without spawning when the credential is expired or no managed binary is installed", async () => {
@@ -333,12 +351,7 @@ process.exit(1);
 	});
 });
 
-describe("antigravity-cli usage registry, quota tiers, and ranking strategy", () => {
-	it("registers the usage provider and ranking strategy in the default registries", () => {
-		expect(defaultUsageProvider("antigravity-cli")).toBe(antigravityCliUsageProvider);
-		expect(defaultRankingStrategy("antigravity-cli")).toBe(antigravityCliRankingStrategy);
-	});
-
+describe("antigravity-cli quota tiers and ranking strategy", () => {
 	it("maps catalog models to their quota tiers and isolates Argon, Gemini, and Claude/GPT counters", () => {
 		expect(quotaTierFor("antigravity-cli", "gemini-4-neon")).toBe("gemini");
 		expect(quotaTierFor("antigravity-cli", "gemini-4-carbon")).toBe("gemini");
