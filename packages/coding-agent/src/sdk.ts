@@ -6094,6 +6094,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 			showsTitle: options.showsTitle === true && !isSubagentSession,
+			onRegisterSessionWorktree: (worktreePath, opts) => bashCdTrust.registerSessionWorktree(worktreePath, opts),
 		});
 		hasSession = true;
 		session.captureInitialToolSignature();

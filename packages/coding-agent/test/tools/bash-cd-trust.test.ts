@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { $ } from "bun";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
@@ -88,6 +89,63 @@ describe("BashTool leading cd && approval hoisting", () => {
 		expect(bash.approval({ command: "cd escape-link && go test ./..." })).toBe("exec");
 		// Direct external dir does not hoist under unscoped rules.
 		expect(bash.approval({ command: `cd '${outside}' && go test ./...` })).toBe("exec");
+	});
+
+	it("auto-allows linked git worktrees created during the session, rejects pre-existing ones and spoofed .git files", async () => {
+		const repo = makeTempDir("omp-cd-repo-");
+		await $`git init -b main`.cwd(repo).quiet();
+		await $`git config user.email test@example.com`.cwd(repo).quiet();
+		await $`git config user.name Test`.cwd(repo).quiet();
+		await Bun.write(path.join(repo, "README.md"), "hi\n");
+		await $`git add README.md`.cwd(repo).quiet();
+		await $`git commit -m init`.cwd(repo).quiet();
+
+		// Pre-existing linked worktree created BEFORE the session starts.
+		const preexistingWt = path.join(makeTempDir("omp-cd-wt-pre-"), "wt");
+		await $`git worktree add -b pre ${preexistingWt}`.cwd(repo).quiet();
+
+		const trust = new SessionBashCdTrust();
+		const bash = createBash(repo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+
+		// Pre-existing worktree is not auto-allowed.
+		expect(bash.approval({ command: `cd '${preexistingWt}' && go test ./...` })).toBe("exec");
+
+		// Simulate a worktree created during the session (before/after reconcile).
+		const gen = trust.generation;
+		const sessionWt = path.join(makeTempDir("omp-cd-wt-new-"), "wt");
+		await $`git worktree add -b feat ${sessionWt}`.cwd(repo).quiet();
+		const nestedDir = path.join(sessionWt, "sub");
+		fs.mkdirSync(nestedDir, { recursive: true });
+		trust.registerCreatedWorktrees(repo, [sessionWt], gen);
+
+		// Session-created worktree and its subdirs are auto-allowed.
+		expect(bash.approval({ command: `cd '${sessionWt}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+		expect(bash.approval({ command: `cd '${nestedDir}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+
+		// Spoofed .git file in an untrusted directory pointing at repo/.git is rejected even when submitted for registration.
+		const spoof = makeTempDir("omp-cd-spoof-");
+		await Bun.write(path.join(spoof, ".git"), `gitdir: ${path.join(repo, ".git")}\n`);
+		trust.registerCreatedWorktrees(repo, [spoof], gen);
+		trust.registerSessionWorktree(spoof);
+		expect(bash.approval({ command: `cd '${spoof}' && go test ./...` })).toBe("exec");
+		// Replacing a worktree at the same path without an intervening classifyTarget still revokes trust (identity check).
+		const replacedWt = path.join(makeTempDir("omp-cd-wt-rep-"), "wt");
+		const genRep = trust.generation;
+		await $`git worktree add -b rep1 ${replacedWt}`.cwd(repo).quiet();
+		trust.registerCreatedWorktrees(repo, [replacedWt], genRep);
+		expect(bash.approval({ command: `cd '${replacedWt}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+		await $`git worktree remove --force ${replacedWt}`.cwd(repo).quiet();
+		await $`git worktree add -b rep2 ${replacedWt}`.cwd(repo).quiet();
+		expect(bash.approval({ command: `cd '${replacedWt}' && go test ./...` })).toBe("exec");
 	});
 
 	it("allows an untrusted external directory only when an operator path-scoped rule explicitly covers it", () => {
@@ -183,7 +241,7 @@ describe("BashTool leading cd && approval hoisting", () => {
 		expect(bash.approval({ command: `cd '${external}' && rm -rf build` })).toBe("exec");
 	});
 
-	it("enforces tools.restrictedFolders, target-scoped deny/prompt rules, and reset()", () => {
+	it("enforces tools.restrictedFolders, target-scoped deny/prompt rules, untrusted worktrees, and reset()", async () => {
 		const workspace = makeTempDir("omp-cd-sec-ws-");
 		const restricted = path.join(workspace, "secrets");
 		const prod = path.join(workspace, "prod");
@@ -229,20 +287,77 @@ describe("BashTool leading cd && approval hoisting", () => {
 			override: true,
 		});
 
+		// registerUntrustedWorktree prevents registerCreatedWorktrees from auto-trusting a fork worktree.
+		const repo = makeTempDir("omp-cd-sec-repo-");
+		await $`git init -b main`.cwd(repo).quiet();
+		await $`git config user.email test@example.com`.cwd(repo).quiet();
+		await $`git config user.name Test`.cwd(repo).quiet();
+		await Bun.write(path.join(repo, "README.md"), "hi\n");
+		await $`git add README.md`.cwd(repo).quiet();
+		await $`git commit -m init`.cwd(repo).quiet();
+
+		const gen = trust.generation;
+		const forkWt = path.join(makeTempDir("omp-cd-sec-fork-"), "wt");
+		await $`git worktree add -b pr-fork ${forkWt}`.cwd(repo).quiet();
+		trust.registerUntrustedWorktree(forkWt);
+		trust.registerCreatedWorktrees(repo, [forkWt], gen);
+
+		const repoBash = createBash(repo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+		expect(repoBash.approval({ command: `cd '${forkWt}' && go test ./...` })).toBe("exec");
+
 		// reset() clears trusted directories.
-		const ext = makeTempDir("omp-cd-sec-ext-");
-		expect(bash.approval({ command: `cd '${ext}' && go test ./...` })).toBe("exec");
-		trust.trustDirectory(ext);
-		expect(bash.approval({ command: `cd '${ext}' && go test ./...` })).toEqual({
+		trust.trustDirectory(forkWt);
+		expect(repoBash.approval({ command: `cd '${forkWt}' && go test ./...` })).toEqual({
 			tier: "write",
 			policy: "allow",
 		});
 		trust.reset();
-		expect(bash.approval({ command: `cd '${ext}' && go test ./...` })).toBe("exec");
+		expect(repoBash.approval({ command: `cd '${forkWt}' && go test ./...` })).toBe("exec");
+
+		// Stale generation from before reset() must not enroll worktrees into the new session.
+		const staleGen = trust.generation;
+		const laterWt = path.join(makeTempDir("omp-cd-sec-later-"), "wt");
+		await $`git worktree add -b later ${laterWt}`.cwd(repo).quiet();
+		trust.reset();
+		trust.registerCreatedWorktrees(repo, [laterWt], staleGen);
+		expect(repoBash.approval({ command: `cd '${laterWt}' && go test ./...` })).toBe("exec");
 
 		// Overly broad roots (/, $HOME) are never offered for session directory trust.
-		expect(bash.sessionApprovalOverride({ command: "cd / && go test ./..." })).toBeUndefined();
-		expect(bash.sessionApprovalOverride({ command: "cd ~ && go test ./..." })).toBeUndefined();
+		expect(repoBash.sessionApprovalOverride({ command: "cd / && go test ./..." })).toBeUndefined();
+		expect(repoBash.sessionApprovalOverride({ command: "cd ~ && go test ./..." })).toBeUndefined();
+	});
+
+	it("reports created worktree paths from embedded shell git worktree add without enrolling unrelated worktrees", async () => {
+		const repo = makeTempDir("omp-cd-e2e-repo-");
+		await $`git init`.cwd(repo).quiet();
+		await $`git config user.email test@example.com`.cwd(repo).quiet();
+		await $`git config user.name Test`.cwd(repo).quiet();
+		await Bun.write(path.join(repo, "README.md"), "hello\n");
+		await $`git add README.md`.cwd(repo).quiet();
+		await $`git commit -m init`.cwd(repo).quiet();
+
+		// Create an unrelated worktree outside the shell before running.
+		const externalWt = path.join(makeTempDir("omp-cd-e2e-ext-"), "wt");
+		await $`git worktree add -b ext-branch ${externalWt}`.cwd(repo).quiet();
+
+		const shellWt = path.join(makeTempDir("omp-cd-e2e-sh-"), "wt");
+		const reported: string[] = [];
+		const res = await executeBash(`wt='${shellWt}' && git worktree add -b sh-branch "$wt"`, {
+			cwd: repo,
+			timeout: 30_000,
+			onCreatedWorktrees: paths => reported.push(...paths),
+		});
+		expect(res.exitCode).toBe(0);
+		expect(reported.map(p => fs.realpathSync(p))).toEqual([fs.realpathSync(shellWt)]);
+
+		const trust = new SessionBashCdTrust();
+		trust.registerCreatedWorktrees(repo, reported, trust.generation);
+		const bash = createBash(repo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+		expect(bash.approval({ command: `cd '${shellWt}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+		expect(bash.approval({ command: `cd '${externalWt}' && go test ./...` })).toBe("exec");
 	});
 
 	it("enforces target-scoped deny in yolo mode, beats outer prompt, isolates scoped allow rules, and blocks symlink trust migration", () => {
@@ -339,7 +454,7 @@ describe("BashTool leading cd && approval hoisting", () => {
 		expect(scopedBash.approval({ command: `cd '${prod}' && go test ./...` })).toBe("exec");
 	});
 
-	it("marks trusted leading cd as ✓ in compound approval details", () => {
+	it("marks trusted leading cd as ✓ in compound approval details and trusts worktree created via clone-rewrite BashTool.execute", async () => {
 		const workspace = makeTempDir("omp-cd-compound-");
 		const sub = path.join(workspace, "app");
 		fs.mkdirSync(sub, { recursive: true });
@@ -352,6 +467,33 @@ describe("BashTool leading cd && approval hoisting", () => {
 		expect(details[2]).toContain("✓ go test ./...");
 		expect(details[3]).toContain("? rm -rf build (requires approval)");
 
+		// BashTool.execute with worktree.clone: true (default) rewrites `git worktree add` to `omp worktree add`
+		// and still registers the created worktree.
+		const repo = makeTempDir("omp-cd-clone-repo-");
+		await $`git init -b main`.cwd(repo).quiet();
+		await $`git config user.email test@example.com`.cwd(repo).quiet();
+		await $`git config user.name Test`.cwd(repo).quiet();
+		await Bun.write(path.join(repo, "README.md"), "hi\n");
+		await $`git add README.md`.cwd(repo).quiet();
+		await $`git commit -m init`.cwd(repo).quiet();
+
+		const trust = new SessionBashCdTrust();
+		const cloneBash = createBash(repo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+		const cloneWt = path.join(makeTempDir("omp-cd-clone-wt-"), "wt");
+		await cloneBash.execute("call-clone", { command: `git worktree add -b clone-wt '${cloneWt}'` });
+		expect(fs.existsSync(path.join(cloneWt, "README.md"))).toBe(true);
+
+		// Skipped clone-rewrite segment (short-circuited by `false &&`) must never enroll a pre-existing or external worktree.
+		const skippedWt = path.join(makeTempDir("omp-cd-skip-wt-"), "wt");
+		await $`git worktree add -b skip-wt ${skippedWt}`.cwd(repo).quiet();
+		await cloneBash
+			.execute("call-skip", { command: `false && git worktree add -b skip-wt-other '${skippedWt}'` })
+			.catch(() => {});
+		expect(cloneBash.approval({ command: `cd '${skippedWt}' && go test ./...` })).toBe("exec");
+		expect(cloneBash.approval({ command: `cd '${cloneWt}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
 		// Untrusted leading cd with operator path-scoped allow does not taint subsequent clauses in compound details.
 		const extScoped = makeTempDir("omp-cd-ext-scoped-");
 		const extCompoundBash = createBash(workspace, {
@@ -361,6 +503,61 @@ describe("BashTool leading cd && approval hoisting", () => {
 		const extDetails = extCompoundBash.formatApprovalDetails({ command: `cd '${extScoped}' && git status` });
 		expect(extDetails[1]).toContain("? cd ");
 		expect(extDetails[2]).toContain("✓ git status (allowed: git status)");
+	});
+
+	it("retains /wt linked and ovnfs worktrees across session moves to another repo and back until reset()", async () => {
+		const repo = makeTempDir("omp-cd-wt-repo-");
+		await $`git init -b main`.cwd(repo).quiet();
+		await $`git config user.email test@example.com`.cwd(repo).quiet();
+		await $`git config user.name Test`.cwd(repo).quiet();
+		await Bun.write(path.join(repo, "README.md"), "hi\n");
+		await $`git add README.md`.cwd(repo).quiet();
+		await $`git commit -m init`.cwd(repo).quiet();
+		const wtLinked = path.join(makeTempDir("omp-cd-wt-linked-"), "wt");
+		await $`git worktree add -b wt-branch ${wtLinked}`.cwd(repo).quiet();
+		const wtOvnfs = makeTempDir("omp-cd-wt-ovnfs-");
+
+		const otherRepo = makeTempDir("omp-cd-wt-other-repo-");
+		await $`git init -b main`.cwd(otherRepo).quiet();
+		await $`git config user.email test@example.com`.cwd(otherRepo).quiet();
+		await $`git config user.name Test`.cwd(otherRepo).quiet();
+		await Bun.write(path.join(otherRepo, "README.md"), "other\n");
+		await $`git add README.md`.cwd(otherRepo).quiet();
+		await $`git commit -m init`.cwd(otherRepo).quiet();
+
+		const trust = new SessionBashCdTrust();
+		trust.registerSessionWorktree(wtLinked);
+		trust.registerSessionWorktree(wtOvnfs, { allowNonLinked: true });
+		const repoBash = createBash(repo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+		expect(repoBash.approval({ command: `cd '${wtLinked}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+		expect(repoBash.approval({ command: `cd '${wtOvnfs}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+
+		// Move session to an unrelated repo and classify a target there — must not evict repo's worktrees.
+		const otherBash = createBash(otherRepo, { "bash.patterns": [{ match: "go test*", approval: "allow" }] }, trust);
+		expect(otherBash.approval({ command: `cd '${otherRepo}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+		expect(otherBash.approval({ command: `cd '${wtOvnfs}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+
+		// Moving back to repo retains linked worktree trust.
+		expect(repoBash.approval({ command: `cd '${wtLinked}' && go test ./...` })).toEqual({
+			tier: "write",
+			policy: "allow",
+		});
+
+		trust.reset();
+		expect(repoBash.approval({ command: `cd '${wtLinked}' && go test ./...` })).toBe("exec");
+		expect(repoBash.approval({ command: `cd '${wtOvnfs}' && go test ./...` })).toBe("exec");
 	});
 
 	it("enforces whole-line and semicolon destination-scoped deny rules in yolo mode, and fails closed on symlink swap TOCTOU", async () => {

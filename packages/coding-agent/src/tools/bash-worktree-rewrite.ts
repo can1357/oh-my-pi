@@ -7,7 +7,15 @@ function shellQuote(value: string): string {
 	return BARE_SAFE.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-function rewriteSegment(text: string, ompCmd: readonly string[]): string | undefined {
+export interface RewrittenWorktreeTarget {
+	cwd?: string;
+	path: string;
+}
+
+function rewriteSegment(
+	text: string,
+	ompCmd: readonly string[],
+): { command: string; target: RewrittenWorktreeTarget } | undefined {
 	if (SHELL_EXPANSION.test(text)) return undefined;
 	const tokenLists = tokenizeShellSegments(text);
 	if (tokenLists.length !== 1) return undefined;
@@ -49,22 +57,42 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 	if (detach) argv.push("--detach");
 	if (quiet) argv.push("-q");
 	argv.push("--", ...positionals);
-	return argv.map(shellQuote).join(" ");
+	return {
+		command: argv.map(shellQuote).join(" "),
+		target: { ...(cwd ? { cwd } : {}), path: positionals[0] },
+	};
+}
+
+/** Route supported `git worktree add` segments through omp and report their target paths. */
+export function rewriteGitWorktreeAddWithTargets(
+	command: string,
+	ompCmd: readonly string[],
+): { command: string; targets: RewrittenWorktreeTarget[] } {
+	const segments = extractFlatShellCommandSegments(command);
+	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) {
+		return { command, targets: [] };
+	}
+
+	let cursor = 0;
+	let result = "";
+	const targets: RewrittenWorktreeTarget[] = [];
+	for (const segment of segments) {
+		const start = command.indexOf(segment.text, cursor);
+		if (start < 0) return { command, targets: [] };
+		result += command.slice(cursor, start);
+		const rewritten = rewriteSegment(segment.text, ompCmd);
+		if (rewritten) {
+			result += rewritten.command;
+			targets.push(rewritten.target);
+		} else {
+			result += segment.text;
+		}
+		cursor = start + segment.text.length;
+	}
+	return { command: result + command.slice(cursor), targets };
 }
 
 /** Route supported `git worktree add` segments through omp (clone-first materialization); anything else is left to git. */
 export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]): string {
-	const segments = extractFlatShellCommandSegments(command);
-	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) return command;
-
-	let cursor = 0;
-	let result = "";
-	for (const segment of segments) {
-		const start = command.indexOf(segment.text, cursor);
-		if (start < 0) return command;
-		result += command.slice(cursor, start);
-		result += rewriteSegment(segment.text, ompCmd) ?? segment.text;
-		cursor = start + segment.text.length;
-	}
-	return result + command.slice(cursor);
+	return rewriteGitWorktreeAddWithTargets(command, ompCmd).command;
 }

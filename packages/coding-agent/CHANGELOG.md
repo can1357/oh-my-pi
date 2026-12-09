@@ -11,7 +11,8 @@
 - JavaScript eval cells can cancel individual tool calls with `tool.<name>(args, { signal })` without stopping the cell or its other calls. Cancellation also stops a running shell command, and an already-aborted signal prevents the call from starting ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
 - Inspect repositories with `git://status`, `git://log`, and `git://` diff ranges (`..` and `...`), with `?stat=1` and `?path=` filters. Use `read` with `rev` to inspect files or directories at a Git revision without checking it out ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield), [#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 
-- `bash.patterns` allow rules now auto-approve commands prefixed with `cd <path> &&` when `<path>` is inside the workspace, an operator `path`-scoped rule, or a directory approved via the new `Trust <dir> for this session` prompt option; `tools.restrictedFolders` also checks leading `cd` targets ([#22284](https://github.com/can1357/oh-my-pi/pull/22284) by [@asuffield](https://github.com/asuffield)).
+- `bash.patterns` allow rules now auto-approve commands prefixed with `cd <path> &&` when `<path>` is inside the workspace, a worktree created during the session (including `/wt`), an operator `path`-scoped rule, or a directory approved via the new `Trust <dir> for this session` prompt option; `tools.restrictedFolders` also checks leading `cd` targets ([#22284](https://github.com/can1357/oh-my-pi/pull/22284), [#22305](https://github.com/can1357/oh-my-pi/pull/22305) by [@asuffield](https://github.com/asuffield)).
+
 ### Changed
 
 - Hashline edit errors show surrounding lines that can be used immediately to retry the edit. An edit header with no operations now lists the supported operation forms.

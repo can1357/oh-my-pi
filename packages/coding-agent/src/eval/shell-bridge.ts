@@ -19,7 +19,7 @@ import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { recordEvalChange } from "./touch-log";
-import { executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -114,8 +114,10 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
-	const result = await executeBash(command, {
-		cwd: session.cwd,
+	const startCwd = session.cwd;
+	const trustGeneration = session.bashCdTrust?.generation ?? 0;
+	const result: BashResult = await executeBash(command, {
+		cwd: startCwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
@@ -161,6 +163,9 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			}
 			chunks.push(chunk);
 			length += chunk.length;
+		},
+		onCreatedWorktrees: paths => {
+			session.bashCdTrust?.registerCreatedWorktrees(startCwd, paths, trustGeneration);
 		},
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);

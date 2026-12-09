@@ -1460,6 +1460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #autoTitle: boolean;
 	/** The host shows this session's title (see {@link AgentSessionConfig.showsTitle}). */
 	readonly #showsTitle: boolean;
+	readonly #onRegisterSessionWorktree?: (worktreePath: string, options?: { allowNonLinked?: boolean }) => void;
 	#titleGenerationInFlightFor: string | undefined;
 	/** First-message auto-title that may be retried from conversation context.
 	 *  Once the operator's message has been declined — by the title model (too
@@ -3039,6 +3040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
+		this.#onRegisterSessionWorktree = config.onRegisterSessionWorktree;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
@@ -14906,6 +14908,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+	}
+
+	/** Register a worktree created by `/wt` for session-scoped bash `cd &&` trust. */
+	registerSessionWorktree(worktreePath: string, options?: { allowNonLinked?: boolean }): void {
+		this.#onRegisterSessionWorktree?.(worktreePath, options);
 	}
 
 	// =========================================================================

@@ -833,6 +833,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			}
 			const failure = await relocateHeadlessSession(runtime, worktree.path);
 			if (failure) return failure;
+			runtime.session.registerSessionWorktree(worktree.path, { allowNonLinked: Boolean(worktree.ovnfs) });
 			const cwd = runtime.sessionManager.getCwd();
 			if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
 			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
