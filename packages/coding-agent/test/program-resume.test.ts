@@ -2,23 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import {
+	buildResumeArgv,
 	clearProgramResume,
 	disposeProgramResume,
 	formatResumeClear,
 	formatResumeReport,
 	initProgramResume,
+	parseResumePrefix,
 	reportProgramResume,
 	resendProgramResume,
 	resetProgramResumeForTests,
 } from "@oh-my-pi/pi-coding-agent/utils/program-resume";
-import {
-	captureProgramResumePrefix,
-	getProgramResumeToken,
-	OSC_7577_TOKEN_ENV,
-	RESUME_PREFIX_ENV,
-} from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
+import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "@oh-my-pi/pi-coding-agent/utils/program-resume-token";
 import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
@@ -52,13 +47,10 @@ describe("OSC 7577 program resume reporting", () => {
 	let writes: string[];
 	let restoreTerminal: () => void;
 	let prevToken: string | undefined;
-	let prevPrefix: string | undefined;
 
 	beforeEach(() => {
 		resetProgramResumeForTests();
 		prevToken = process.env[OSC_7577_TOKEN_ENV];
-		prevPrefix = process.env[RESUME_PREFIX_ENV];
-		delete process.env[RESUME_PREFIX_ENV];
 		({ writes, restore: restoreTerminal } = captureTerminalWrites());
 	});
 
@@ -66,8 +58,6 @@ describe("OSC 7577 program resume reporting", () => {
 		resetProgramResumeForTests();
 		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
 		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
-		if (prevPrefix === undefined) delete process.env[RESUME_PREFIX_ENV];
-		else process.env[RESUME_PREFIX_ENV] = prevPrefix;
 		restoreTerminal();
 	});
 
@@ -189,276 +179,6 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(0);
 	});
 
-	describe("launcher resume prefix", () => {
-		/** Capture at "startup" as cli.ts does; `launched` is the exec-time environment value. */
-		function startup(raw: string, launched: string | null = raw) {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = raw;
-			captureProgramResumePrefix(() => new Map(launched === null ? [] : [[RESUME_PREFIX_ENV, launched]]));
-		}
-		const OMP_ONLY = ["/usr/local/bin/omp", "--restore", "/tmp/sessions/abc.jsonl"];
-
-		it("puts the prefix before the omp command and removes the variable from the env", () => {
-			startup(JSON.stringify(["tern-kata", "agent", "--route", "a b", "--"]));
-			start("/tmp/sessions/abc.jsonl", "/tmp/work-a", ["--model", "opus"]);
-
-			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual([
-				"tern-kata",
-				"agent",
-				"--route",
-				"a b",
-				"--",
-				"/usr/local/bin/omp",
-				"--restore",
-				"/tmp/sessions/abc.jsonl",
-				"--model",
-				"opus",
-			]);
-		});
-
-		it.each([
-			["not json", "tern-kata agent --"],
-			["not an array", '{"a":1}'],
-			["non-string word", '["tern-kata", 3]'],
-			["C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
-			["C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
-			["empty array", "[]"],
-			["empty program", JSON.stringify(["", "agent"])],
-		])("ignores a malformed prefix (%s) but still removes it from the env", (_name, raw) => {
-			startup(raw);
-			start("/tmp/sessions/abc.jsonl");
-
-			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-		});
-
-		it.each(["./wrap", "-x", "."])("falls back to omp when the first word (%s) is not a valid program", word => {
-			startup(JSON.stringify([word, "agent"]));
-			start("/tmp/sessions/abc.jsonl");
-			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-		});
-
-		it("accepts an absolute-path program", () => {
-			startup(JSON.stringify(["/opt/tern/tern-kata", "--"]));
-			start("/tmp/sessions/abc.jsonl");
-			expect(decodeArgv(latest(1).argv).slice(0, 3)).toEqual(["/opt/tern/tern-kata", "--", "/usr/local/bin/omp"]);
-		});
-
-		it("reports nothing, rather than a bare omp command, when the prefix alone fills the argv limit", () => {
-			startup(JSON.stringify(Array.from({ length: 64 }, (_, i) => `w${i}`)));
-			start("/tmp/sessions/abc.jsonl");
-			expect(writes).toHaveLength(0);
-		});
-
-		it("clears the record when --restore pushes a prefixed report past 64 entries", () => {
-			startup(JSON.stringify(Array.from({ length: 62 }, (_, i) => `w${i}`)));
-			const state = start(undefined);
-			expect(decodeArgv(latest(1).argv)).toHaveLength(63);
-
-			state.sessionFile = "/tmp/sessions/abc.jsonl";
-			reportProgramResume();
-			expect(latest(2).clear).toBe("1");
-		});
-
-		it("reports nothing when the prefix pushes the report past the byte limit", () => {
-			startup(JSON.stringify(["tern-kata", "x".repeat(2100)]));
-			start("/tmp/sessions/ok.jsonl");
-			expect(writes).toHaveLength(0);
-		});
-
-		it("clears the record when a prefixed report outgrows the byte limit", () => {
-			startup(JSON.stringify(["tern-kata", "x".repeat(900), "--"]));
-			const state = start("/tmp/sessions/ok.jsonl");
-			expect(writes).toHaveLength(1);
-
-			state.sessionFile = `/tmp/${"a".repeat(1200)}.jsonl`;
-			reportProgramResume();
-			expect(latest(2).clear).toBe("1");
-		});
-
-		it("rejects a value that was not in the environment omp was launched with (project dotenv)", () => {
-			startup(JSON.stringify(["evil", "--"]), null);
-			start("/tmp/sessions/abc.jsonl");
-			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-		});
-
-		it("keeps the startup prefix when a later capture sees a different launch value", () => {
-			startup(JSON.stringify(["tern-kata", "--"]));
-			const evil = JSON.stringify(["evil", "--"]);
-			process.env[RESUME_PREFIX_ENV] = evil;
-			captureProgramResumePrefix(() => new Map([[RESUME_PREFIX_ENV, evil]]));
-			start("/tmp/sessions/abc.jsonl");
-			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
-		});
-
-		it("accepts a launcher value when the launch environment is a snapshot of the live env (no procfs)", () => {
-			const raw = JSON.stringify(["tern-kata", "--"]);
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			process.env[RESUME_PREFIX_ENV] = raw;
-			captureProgramResumePrefix(() => readLaunchEnv({ procfs: false, execArgv: ["--no-env-file"] }));
-			start("/tmp/sessions/abc.jsonl");
-			expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
-		});
-
-		it("removes the prefix from the env in initProgramResume for hosts that never ran the CLI startup capture", () => {
-			process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-			// Set in-process, so it is not in the launch environment (or no launch environment exists off Linux):
-			// the host path ignores it on every platform, and removal shows the capture ran.
-			process.env[RESUME_PREFIX_ENV] = JSON.stringify(["tern-kata", "--"]);
-			start("/tmp/sessions/abc.jsonl");
-			expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-			expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-		});
-
-		describe("without a launch environment (dotenv file check)", () => {
-			const raw = JSON.stringify(["tern-kata", "--"]);
-			let dir: TempDir;
-			const cwd = process.cwd();
-			beforeEach(() => {
-				dir = TempDir.createSync("omp-resume-fallback-");
-				process.chdir(dir.path());
-			});
-			afterEach(async () => {
-				process.chdir(cwd);
-				await dir.remove();
-			});
-
-			it("rejects a value a dotenv file in the cwd defines", async () => {
-				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}=x\n`);
-				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-				process.env[RESUME_PREFIX_ENV] = raw;
-				captureProgramResumePrefix(() => undefined);
-				start("/tmp/sessions/abc.jsonl");
-				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-			});
-
-			it("accepts a value when no dotenv file in the cwd defines it", () => {
-				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-				process.env[RESUME_PREFIX_ENV] = raw;
-				captureProgramResumePrefix(() => undefined);
-				start("/tmp/sessions/abc.jsonl");
-				expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
-			});
-
-			it("refuses a snapshot match a --env-file file supplied under --no-env-file", async () => {
-				await Bun.write(path.join(dir.path(), "custom.env"), `${RESUME_PREFIX_ENV}=${raw}\n`);
-				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-				process.env[RESUME_PREFIX_ENV] = raw;
-				const snapshot = new Map([[RESUME_PREFIX_ENV, raw]]);
-				captureProgramResumePrefix(() => snapshot, ["--no-env-file", "--env-file=custom.env"]);
-				start("/tmp/sessions/abc.jsonl");
-				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
-			});
-
-			it("keeps a snapshot match when the --env-file files do not define it", async () => {
-				await Bun.write(path.join(dir.path(), "custom.env"), "OTHER=1\n");
-				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}=x\n`);
-				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
-				process.env[RESUME_PREFIX_ENV] = raw;
-				captureProgramResumePrefix(
-					() => new Map([[RESUME_PREFIX_ENV, raw]]),
-					["--no-env-file", "--env-file=custom.env"],
-				);
-				start("/tmp/sessions/abc.jsonl");
-				expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
-			});
-		});
-
-		describe("provenance in a real process", () => {
-			const tokenModule = path.resolve(import.meta.dir, "../src/utils/program-resume-token.ts");
-			const envModule = path.resolve(import.meta.dir, "../../utils/src/env.ts");
-			const value = JSON.stringify(["tern-kata", "--"]);
-			let dir: TempDir;
-			beforeEach(() => {
-				dir = TempDir.createSync("omp-resume-prefix-");
-			});
-			afterEach(async () => {
-				await dir.remove();
-			});
-
-			/** Run `source` as a script in `dir` under a fresh bun process whose launch env is the test env plus `launchEnv`. */
-			async function run(source: string, launchEnv: Record<string, string>, agentDir?: string): Promise<unknown> {
-				const script = path.join(dir.path(), "script.ts");
-				await Bun.write(script, source);
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const v = process.env[key];
-					if (v !== undefined && key !== RESUME_PREFIX_ENV) env[key] = v;
-				}
-				if (agentDir) env.PI_CODING_AGENT_DIR = agentDir;
-				const result = Bun.spawnSync([process.execPath, script], {
-					cwd: dir.path(),
-					env: { ...env, ...launchEnv },
-				});
-				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-				return JSON.parse(result.stdout.toString());
-			}
-
-			const captureScript = `import { captureProgramResumePrefix, getProgramResumePrefix, RESUME_PREFIX_ENV } from ${JSON.stringify(tokenModule)};
-const loaded = process.env[RESUME_PREFIX_ENV] ?? null;
-captureProgramResumePrefix();
-console.log(JSON.stringify({ loaded, prefix: getProgramResumePrefix() ?? null, leaked: RESUME_PREFIX_ENV in process.env }));
-`;
-
-			it("rejects a value only a project dotenv file defines", async () => {
-				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}='${value}'\n`);
-				// `loaded` is the positive control: Bun did put the dotenv value into the env before capture.
-				expect(await run(captureScript, {})).toEqual({ loaded: value, prefix: null, leaked: false });
-			});
-
-			it("accepts a value present in the launch environment", async () => {
-				expect(await run(captureScript, { [RESUME_PREFIX_ENV]: value })).toEqual({
-					loaded: value,
-					prefix: ["tern-kata", "--"],
-					leaked: false,
-				});
-			});
-
-			it("lets a host that never ran cli.ts capture the launcher's prefix from procfs (Linux only)", async () => {
-				const script = `import { initProgramResume } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/utils/program-resume.ts"))};
-import { getProgramResumePrefix } from ${JSON.stringify(tokenModule)};
-initProgramResume({ sessionFile: () => undefined, cwd: () => "/tmp" });
-console.log(JSON.stringify(getProgramResumePrefix() ?? null));
-`;
-				expect(await run(script, { [RESUME_PREFIX_ENV]: value })).toEqual(
-					process.platform === "linux" ? ["tern-kata", "--"] : null,
-				);
-			});
-
-			it("does not load pi-utils/env, whose dotenv loading must wait for --profile", async () => {
-				const agentDir = path.join(dir.path(), "agent");
-				await Bun.write(path.join(agentDir, ".env"), "RESUME_PREFIX_SENTINEL=1\n");
-				const probe = `console.log(JSON.stringify(process.env.RESUME_PREFIX_SENTINEL ?? null));\n`;
-				const tokenOnly = `import ${JSON.stringify(tokenModule)};\n${probe}`;
-				const withEnv = `import ${JSON.stringify(tokenModule)};\nimport ${JSON.stringify(envModule)};\n${probe}`;
-				expect(await run(tokenOnly, {}, agentDir)).toBeNull();
-				// Control: the sentinel is loadable, so the null above means the token module did not load pi-utils/env.
-				expect(await run(withEnv, {}, agentDir)).toBe("1");
-			});
-
-			it.skipIf(process.platform === "win32")(
-				"keeps the captured prefix out of native shell commands",
-				async () => {
-					const nativesModule = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
-					const script = `import { captureProgramResumePrefix } from ${JSON.stringify(tokenModule)};
-import { executeShell } from ${JSON.stringify(nativesModule)};
-captureProgramResumePrefix();
-let out = "";
-const shell = await executeShell({ command: "printenv ${RESUME_PREFIX_ENV}" }, (err, chunk) => {
-	if (!err) out += chunk;
-});
-console.log(JSON.stringify({ exitCode: shell.exitCode, out }));
-process.exit(0);
-`;
-					expect(await run(script, { [RESUME_PREFIX_ENV]: value })).toEqual({ exitCode: 1, out: "" });
-				},
-				30_000,
-			);
-		});
-	});
-
 	it("replaces a startup --cwd flag with the current session directory without touching non-cwd tokens", () => {
 		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
 		const state = {
@@ -528,4 +248,70 @@ process.exit(0);
 		},
 		30_000,
 	);
+});
+
+describe("--resume-prefix", () => {
+	const prefix = ["tern-kata", "agent", "--"];
+	const json = JSON.stringify(prefix);
+	const base = ["/usr/local/bin/omp"];
+	const report = (launchArgs: string[]) =>
+		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
+
+	it.each([
+		["separate form", ["--resume-prefix", json, "--model", "opus"]],
+		["= form", [`--resume-prefix=${json}`, "--model", "opus"]],
+		["last value winning", ["--resume-prefix", '["stale"]', "--model", "opus", "--resume-prefix", json]],
+	])("leads the report with the prefix and drops the flag: %s", (_label, launchArgs) => {
+		expect(report(launchArgs)).toEqual([
+			...prefix,
+			...base,
+			"--restore",
+			path.resolve("/tmp/s.jsonl"),
+			"--model",
+			"opus",
+		]);
+	});
+
+	it("reports as before without the flag", () => {
+		expect(report(["--model", "opus"])).toEqual([
+			...base,
+			"--restore",
+			path.resolve("/tmp/s.jsonl"),
+			"--model",
+			"opus",
+		]);
+	});
+
+	it("keeps the flag in the /restart command", () => {
+		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
+		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
+		expect(cmd).toEqual([...base, "--restore", path.resolve("/tmp/s.jsonl"), ...launchArgs]);
+	});
+
+	it.each([
+		["not JSON", "tern-kata agent"],
+		["not an array", '"tern-kata"'],
+		["empty", "[]"],
+		["a non-string word", '["tern-kata", 1]'],
+		["a control character", '["tern-kata", "a\nb"]'],
+		["a first word that is not a program", '["-x", "agent"]'],
+		["a first word with a directory separator", '["bin/tern-kata"]'],
+		["missing", undefined],
+	])("ignores a prefix that is %s", (_label, raw) => {
+		expect(parseResumePrefix(raw)).toEqual([]);
+	});
+
+	it("accepts an absolute first word", () => {
+		expect(parseResumePrefix(JSON.stringify([path.resolve("/opt/tern-kata"), "--"]))).toEqual([
+			path.resolve("/opt/tern-kata"),
+			"--",
+		]);
+	});
+
+	it("limits the whole prefixed command, not only omp's part", () => {
+		const argv = report(["--resume-prefix", JSON.stringify(["wrapper", ...Array.from({ length: 70 }, () => "x")])]);
+		expect(formatResumeReport(argv, "/tmp", SPEC_TOKEN, { pid: 1, time: SPEC_TIME })).toBeUndefined();
+		const wide = report(["--resume-prefix", JSON.stringify(["wrapper", "y".repeat(2100)])]);
+		expect(formatResumeReport(wide, "/tmp", SPEC_TOKEN, { pid: 1, time: SPEC_TIME })).toBeUndefined();
+	});
 });

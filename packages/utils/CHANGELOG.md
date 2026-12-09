@@ -2,14 +2,6 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Moved `parseEnvFile`, `isValidEnvName` and `isSafeEnvValue` to `@oh-my-pi/pi-utils/launch-env`; the package root and `@oh-my-pi/pi-utils/env` no longer export them ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi)).
-
-### Added
-
-- Added `@oh-my-pi/pi-utils/launch-env`, which reads the launch environment and Bun's dotenv file list without loading any `.env` on import ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi)).
-
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

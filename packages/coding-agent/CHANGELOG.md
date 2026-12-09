@@ -4,7 +4,7 @@
 
 ### Added
 
-- `OMP_RESUME_PREFIX` (a JSON array of argv words) lets a launcher that wraps omp keep its wrapper in front of omp in the OSC 7577 resume report (also across `/restart`), so a restored session comes back inside the wrapper; a value only a dotenv file sets is ignored ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
+- Added the hidden `--resume-prefix '<json argv array>'` launch flag for a launcher that wraps omp: the OSC 7577 resume report starts with those words instead of omp, the flag stays in the argv across `/restart`, and `/fork pane|window` drops it; a malformed value is ignored ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
 
 ### Fixed
 

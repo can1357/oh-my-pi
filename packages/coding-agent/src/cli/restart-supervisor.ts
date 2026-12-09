@@ -1,5 +1,6 @@
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
+import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 
 // The child is started from the physical binary, but /restart must still follow
 // a launcher path that has since been repointed to a new build.
@@ -48,9 +49,11 @@ export function restartLauncherArgv0(): string {
 }
 
 /** Hand the resume command to the supervisor before the interactive runtime exits. */
-export function requestSupervisedRestart(cmd: string[], env: NodeJS.ProcessEnv): Promise<void> | undefined {
+export function requestSupervisedRestart(cmd: string[], resumeToken: string | undefined): Promise<void> | undefined {
 	if (launcherArgv0 === undefined) return undefined;
 	if (!process.send || !process.connected) throw new Error("Restart launcher disconnected");
+	const env = { ...process.env };
+	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	const request: Restart = { type: "restart", cmd, cwd: process.cwd(), env };
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	process.send(request, error => (error ? reject(error) : resolve()));
@@ -58,8 +61,10 @@ export function requestSupervisedRestart(cmd: string[], env: NodeJS.ProcessEnv):
 }
 
 /** Own the terminal command's lifetime without loading the interactive runtime. */
-export async function superviseRestarts(cmd: string[], env: NodeJS.ProcessEnv): Promise<number> {
+export async function superviseRestarts(cmd: string[], resumeToken: string | undefined): Promise<number> {
 	const launcher = process.argv0;
+	const env = { ...process.env };
+	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	let launch: Launch = { cmd, env };
 	for (;;) {
 		let replacement: Restart | undefined;

@@ -50,6 +50,7 @@ const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"--config": true,
 	"--only-mcp": true,
 	"--prepaint": true,
+	"--resume-prefix": true,
 };
 
 /** What a launch argv says about the first frame. */

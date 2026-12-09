@@ -210,7 +210,7 @@ import {
 	initProgramResume,
 	reportProgramResume,
 } from "../utils/program-resume";
-import { getProgramResumePrefix, getProgramResumeToken, programResumeChildEnv } from "../utils/program-resume-token";
+import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
@@ -6591,12 +6591,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
-		const resumePrefix = getProgramResumePrefix();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
-		const restartEnv = programResumeChildEnv();
 		try {
-			const handoff = requestSupervisedRestart(cmd, restartEnv);
+			const handoff = requestSupervisedRestart(cmd, resumeToken);
 			if (handoff) {
 				await handoff;
 				await postmortem.quit();
@@ -6609,7 +6607,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (process.platform !== "win32") {
 			try {
-				execReplace(cmd[0], cmd, restartEnv, []); // never returns on success
+				const env: Record<string, string> = {};
+				for (const key in process.env) {
+					const value = process.env[key];
+					if (value !== undefined) env[key] = value;
+				}
+				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
+				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+				execReplace(cmd[0], cmd, env, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
 			}
@@ -6619,7 +6624,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken || resumePrefix ? { env: restartEnv } : {}),
+				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

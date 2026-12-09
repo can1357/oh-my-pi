@@ -9,11 +9,11 @@ import {
 	filterChildShellEnv,
 	filterProcessEnv,
 	getDbBusyTimeoutMs,
+	parseEnvFile,
 	setInteractiveHost,
 	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
 } from "@oh-my-pi/pi-utils/env";
-import { parseEnvFile } from "@oh-my-pi/pi-utils/launch-env";
 
 const tempDirs: string[] = [];
 const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");

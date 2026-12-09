@@ -44,7 +44,7 @@ async function createJournal(cwd: string): Promise<string> {
 	}
 }
 
-test("two terminal restarts reopen the journal, keep the launcher resume prefix, and retain no previous runtime", async () => {
+test("two terminal restarts reopen the journal, keep the --resume-prefix launch flag, and retain no previous runtime", async () => {
 	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
@@ -56,6 +56,8 @@ test("two terminal restarts reopen the journal, keep the launcher resume prefix,
 		"--no-context-files",
 		"--prepaint=off",
 		`--resume=${file}`,
+		"--resume-prefix",
+		JSON.stringify(resumePrefix),
 	];
 	if (process.platform !== "win32") args.unshift(path.join(import.meta.dir, "fixtures/restart-supervisor.ts"));
 
@@ -73,7 +75,6 @@ test("two terminal restarts reopen the journal, keep the launcher resume prefix,
 					TERM: "xterm-256color",
 					PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
 					OSC7577_TOKEN: "supervised-restart-token-0123",
-					OMP_RESUME_PREFIX: JSON.stringify(resumePrefix),
 				},
 				cols: 100,
 				rows: 40,

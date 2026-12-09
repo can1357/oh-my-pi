@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,13 +16,6 @@ import { resolveRestartCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-c
 import * as natives from "@oh-my-pi/pi-natives";
 import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
-import {
-	captureProgramResumePrefix,
-	captureProgramResumeToken,
-	OSC_7577_TOKEN_ENV,
-	RESUME_PREFIX_ENV,
-	resetProgramResumeTokenForTests,
-} from "../src/utils/program-resume-token";
 import { createModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode restart", () => {
@@ -31,14 +24,10 @@ describe("InteractiveMode restart", () => {
 	let sessionManager: SessionManager;
 	let session: AgentSession | undefined;
 	const originalArgv = process.argv;
-	let prevPrefix: string | undefined;
-	let prevToken: string | undefined;
 	let originalProjectDir: string;
 	let relaunch: string[] = [];
 
 	beforeEach(async () => {
-		prevPrefix = process.env[RESUME_PREFIX_ENV];
-		prevToken = process.env[OSC_7577_TOKEN_ENV];
 		initTheme();
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("omp-restart-");
@@ -50,11 +39,6 @@ describe("InteractiveMode restart", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		resetProgramResumeTokenForTests();
-		if (prevPrefix === undefined) delete process.env[RESUME_PREFIX_ENV];
-		else process.env[RESUME_PREFIX_ENV] = prevPrefix;
-		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
-		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
 		process.argv = originalArgv;
 		await session?.dispose();
 		session = undefined;
@@ -75,11 +59,6 @@ describe("InteractiveMode restart", () => {
 
 	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
 	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
-		return parseArgs(replacementCommand(await runRestart(argv, beforeRestart)));
-	}
-
-	/** Run `/restart` with `argv`, stopping at the process-replacement boundary. */
-	async function runRestart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -107,20 +86,10 @@ describe("InteractiveMode restart", () => {
 		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
 		vi.spyOn(postmortem, "quit").mockResolvedValue();
 		await mode.restart();
-		return { exec, spawn };
-	}
-
-	function replacementCommand({
-		exec,
-		spawn,
-	}: {
-		exec: Mock<typeof natives.execReplace>;
-		spawn: Mock<typeof Bun.spawn>;
-	}): string[] {
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		relaunch = command;
-		return command.slice(resolveRestartCmd().length);
+		return parseArgs(command.slice(resolveRestartCmd().length));
 	}
 
 	/** Open what the restarted process would resume and check it is the journal `file`/`id` with `messages`. */
@@ -198,48 +167,6 @@ describe("InteractiveMode restart", () => {
 		expect(sessionManager.isSessionOnDisk()).toBe(false);
 		if (!file) throw new Error("expected allocated journal path");
 		expect(await Bun.file(file).exists()).toBe(false);
-	});
-
-	it("hands the launcher resume prefix to the replacement process without prepending it to the relaunch", async () => {
-		const raw = JSON.stringify(["tern-kata", "agent", "--"]);
-		process.env[RESUME_PREFIX_ENV] = raw;
-		captureProgramResumePrefix(() => new Map([[RESUME_PREFIX_ENV, raw]]));
-		expect(process.env[RESUME_PREFIX_ENV]).toBeUndefined();
-
-		// The mocked execReplace returns, so the Bun.spawn fallback runs too and both branches are observed.
-		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
-		expect(spawn.mock.calls[0]?.[0]).not.toContain("tern-kata");
-		expect(spawn.mock.calls[0]?.[1]?.env?.[RESUME_PREFIX_ENV]).toBe(raw);
-		if (process.platform !== "win32") {
-			expect(exec.mock.calls[0]?.[1]).not.toContain("tern-kata");
-			expect(exec.mock.calls[0]?.[2]?.[RESUME_PREFIX_ENV]).toBe(raw);
-		}
-	});
-
-	it("passes no explicit env to the spawn fallback when nothing was captured", async () => {
-		const { spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
-		expect(spawn.mock.calls[0]?.[1]).not.toHaveProperty("env");
-	});
-
-	it("forwards the captured OSC 7577 token to the replacement process", async () => {
-		const token = "dummy-token-replace-me";
-		process.env[OSC_7577_TOKEN_ENV] = token;
-		captureProgramResumeToken();
-		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
-
-		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
-		expect(spawn.mock.calls[0]?.[1]?.env?.[OSC_7577_TOKEN_ENV]).toBe(token);
-		if (process.platform !== "win32") expect(exec.mock.calls[0]?.[2]?.[OSC_7577_TOKEN_ENV]).toBe(token);
-	});
-
-	it("does not forward a prefix a dotenv file put into the environment after startup", async () => {
-		// A token makes /restart pass an explicit env to the spawn fallback; without one the replacement never reports.
-		process.env[OSC_7577_TOKEN_ENV] = "dummy-token-replace-me";
-		captureProgramResumeToken();
-		process.env[RESUME_PREFIX_ENV] = JSON.stringify(["evil", "--"]);
-		const { exec, spawn } = await runRestart(["--model", "anthropic/claude-sonnet-4-5"]);
-		expect(spawn.mock.calls[0]?.[1]?.env).not.toHaveProperty(RESUME_PREFIX_ENV);
-		if (process.platform !== "win32") expect(exec.mock.calls[0]?.[2]).not.toHaveProperty(RESUME_PREFIX_ENV);
 	});
 
 	it("replaces a relative --cwd with the resolved directory and preserves home launches across restart", async () => {

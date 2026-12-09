@@ -3,17 +3,19 @@
  * (https://www.superlogical.com/rex/docs/build/program-resume).
  *
  * When the host terminal supplies `OSC7577_TOKEN`, omp captures it in memory
- * and removes it from `process.env` and the OS environment, so the native shell, PTYs and
- * spawns given an explicit env do not inherit it (a `Bun.spawn` without one still passes
- * Bun's launch snapshot). As the session starts, persists
+ * and removes it from `process.env` and the OS environment so child processes
+ * (tools, subagents, shells, MCP/LSP servers) never inherit it. As the session starts, persists
  * to disk, switches, forks, or changes working directory, omp reports its
  * exact `--restore` command and working directory authenticated with SHA-256.
  *
  * Per protocol:
  * - User-initiated quit (`shutdown()`) sends `clear=1` so the exited session
  *   is not brought back on the next terminal restart.
- * - `/restart` does NOT send `clear=1` and forwards the captured token and launcher
- *   prefix only to the replacement omp process on the same PTY.
+ * - `/restart` does NOT send `clear=1` and forwards the captured token only to
+ *   the replacement omp process on the same PTY.
+ * - A launcher that wraps omp passes `--resume-prefix '<json argv array>'`; the report then
+ *   starts with those words and leaves the flag out. Only the launcher writes omp's argv, so
+ *   no source check is needed. `/restart` keeps the flag, so the replacement reports it too.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
@@ -21,17 +23,12 @@
 import * as path from "node:path";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { getActiveProfile, isTerminalHeadless } from "@oh-my-pi/pi-utils";
-import { readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
 import { restartArgv } from "../cli/flag-tables";
 import { resolveRestartCmd } from "../subprocess/worker-client";
 
 import {
-	captureProgramResumePrefix,
 	captureProgramResumeToken,
-	getProgramResumePrefix,
 	getProgramResumeToken,
-	hasControlChar,
-	isValidProgram,
 	resetProgramResumeTokenForTests,
 } from "./program-resume-token";
 
@@ -41,6 +38,15 @@ const ST = "\x1b\\";
 const MAX_SEQUENCE_BYTES = 2048;
 /** Protocol minimum `argv` element count limit. */
 const MAX_ARGV_ELEMENTS = 64;
+/** Whether `text` contains a control character forbidden by OSC 7577 (U+0000–U+001F, U+007F, U+0080–U+009F). */
+function hasControlChar(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+	}
+	return false;
+}
+
 /** Live session metadata read when emitting OSC 7577 resume reports. */
 export interface ProgramResumeSource {
 	/** Resolved session file path when materialized on disk (`isSessionOnDisk()`), else undefined. */
@@ -49,7 +55,7 @@ export interface ProgramResumeSource {
 	cwd(): string;
 	/** Optional override for process.argv.slice(2), for tests. */
 	launchArgs?(): string[];
-	/** Optional override for the omp executable command, for tests; the launcher prefix is still prepended. */
+	/** Optional override for the base executable command, for tests. */
 	baseCmd?(): string[];
 	/** Optional clock override returning Unix seconds, for tests. */
 	nowSeconds?(): number;
@@ -72,35 +78,66 @@ const runtime: {
 };
 
 /**
+ * Parse the `--resume-prefix` value: a JSON array of argv words whose first word may start an
+ * OSC 7577 command and none has a control character. Anything else yields `[]`; length is left
+ * to the report size limits.
+ */
+export function parseResumePrefix(raw: string | undefined): string[] {
+	if (raw === undefined) return [];
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(value) || value.length === 0) return [];
+	const words: unknown[] = value;
+	if (!words.every((word): word is string => typeof word === "string" && !hasControlChar(word))) return [];
+	return isValidProgram(words[0]) ? words : [];
+}
+
+/**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
  * current working directory (when `--cwd` was supplied at launch), and optional
  * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
+ * With `report`, the launcher's `--resume-prefix` words lead the command and the flag is
+ * left out of the kept flags; otherwise (`/restart`) the flag stays in the argv.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
 	cwd: string,
-	options?: { launchArgs?: string[]; baseCmd?: string[] },
+	options?: { launchArgs?: string[]; baseCmd?: string[]; report?: boolean },
 ): string[] {
 	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
 	const dropped = new Map<string, string>();
+	const flags = restartArgv(
+		launchArgs,
+		{
+			"--cwd": true,
+			...(options?.report ? { "--resume-prefix": true } : undefined),
+			...(activeProfile ? { "--profile": true } : undefined),
+		},
+		dropped,
+	);
 	const cmd = [
+		...(options?.report ? parseResumePrefix(dropped.get("--resume-prefix")) : []),
 		...(options?.baseCmd ?? resolveRestartCmd()),
 		// `--restore <file>` goes directly after the base command so trust rules can match
 		// `<base> --restore <under-pattern>` with kept launch flags following (OSC 7577).
 		...(sessionFile ? ["--restore", path.resolve(sessionFile)] : []),
-		...restartArgv(
-			launchArgs,
-			{
-				"--cwd": true,
-				...(activeProfile ? { "--profile": true } : undefined),
-			},
-			dropped,
-		),
+		...flags,
 	];
 	if (dropped.get("--cwd")) cmd.push("--cwd", path.resolve(cwd));
 	if (activeProfile) cmd.push("--profile", activeProfile);
 	return cmd;
+}
+
+function isValidProgram(arg0: string): boolean {
+	if (!arg0 || hasControlChar(arg0)) return false;
+	if (path.isAbsolute(arg0)) return true;
+	const hasSep = process.platform === "win32" ? /[/\\:]/.test(arg0) : arg0.includes("/");
+	return !hasSep && !arg0.startsWith("-") && arg0 !== "." && arg0 !== "..";
 }
 
 function signBody(body: string, token: string): string {
@@ -161,9 +198,6 @@ function writeClearNow(): void {
  */
 export function initProgramResume(source: ProgramResumeSource): void {
 	captureProgramResumeToken();
-	// No-op after the CLI's startup capture. A host that never ran cli.ts has already had pi-utils/env load dotenv
-	// files into process.env, so only the exec-time procfs snapshot (Linux) can tell the launcher's value apart.
-	captureProgramResumePrefix(() => readLaunchEnv({ snapshot: false }) ?? new Map());
 	runtime.source = source;
 	runtime.disposed = false;
 	runtime.reportedKey = undefined;
@@ -183,7 +217,8 @@ export function reportProgramResume(): void {
 	const cwd = path.resolve(runtime.source.cwd());
 	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
-		baseCmd: [...(getProgramResumePrefix() ?? []), ...(runtime.source.baseCmd?.() ?? resolveRestartCmd())],
+		baseCmd: runtime.source.baseCmd?.(),
+		report: true,
 	});
 	const key = JSON.stringify({ argv, cwd });
 	if (key === runtime.reportedKey) return;
