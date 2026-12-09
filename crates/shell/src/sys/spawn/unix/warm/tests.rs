@@ -281,7 +281,7 @@ fn a_relative_interpreter_keeps_its_virtual_environment() {
 	let dir = dir.path().canonicalize().unwrap();
 	assert!(
 		Command::new(OsStr::from_bytes(&python))
-			.args(["-m", "venv", "--without-pip", "."])
+			.args(["-I", "-m", "venv", "--without-pip", "."])
 			.current_dir(&dir)
 			.status()
 			.unwrap()
