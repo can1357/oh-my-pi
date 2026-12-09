@@ -20,6 +20,10 @@
  *   published one, `replace` when the list was rebuilt: compaction, branch
  *   switch, `replaceMessages`);
  * - every run-state transition, unconditionally (registry status sync);
+ * - every provider request's facts, unconditionally: its begin and milestones
+ *   at once, its counters once a second while live, so main's debug tools
+ *   (`/debug request`, report bundles, `omp debug`) see every agent's request
+ *   without focusing it;
  * - while main watches it (`watch(true)`): the full event stream, plus the
  *   view state and the entry list (a full `view` snapshot when the watch
  *   starts, then `entries` deltas and `viewPatch` diffs in the same flush as
@@ -215,7 +219,7 @@ export class SessionPublisher {
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
 	readonly #unsubscribeRequests: () => void;
-	/** The request whose facts main mirrors this watch; undefined when no request is followed. */
+	/** The request whose facts main mirrors; undefined when no request is live. */
 	#requestTrace: RequestTrace | undefined;
 	#requestUnsubscribe: (() => void) | undefined;
 	#requestTimer: Timer | undefined;
@@ -280,17 +284,13 @@ export class SessionPublisher {
 		}
 	}
 
-	/** Start or stop forwarding the full event stream, the view state, and the live request's facts. */
+	/** Start or stop forwarding the full event stream and the view state. */
 	watch(on: boolean): void {
 		this.#watched = on;
 		if (on) {
 			this.flush();
-			// A request already in flight (or the one that just ended) is worth mirroring at once.
-			const last = this.session.requests.last;
-			if (last) this.#followRequest(last);
 			return;
 		}
-		this.#stopFollowingRequest();
 		this.#view = undefined;
 		this.#viewSources = undefined;
 		this.#streamBase = undefined;
@@ -326,17 +326,8 @@ export class SessionPublisher {
 		return this.session.rawSseDebugBuffer.toRawText();
 	}
 
+	/** Mirror the begun request's facts to main until it ends. */
 	#onRequestBegin(trace: RequestTrace): void {
-		if (!this.#watched) return;
-		this.#followRequest(trace);
-	}
-
-	/** Mirror `trace`'s facts to main; an ended trace is sent once and not followed. */
-	#followRequest(trace: RequestTrace): void {
-		if (trace === this.#requestTrace) {
-			this.#publishRequest(trace);
-			return;
-		}
 		this.#stopFollowingRequest();
 		this.#requestTrace = trace;
 		if (trace.endedAt === undefined) {

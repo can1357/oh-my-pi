@@ -6,12 +6,14 @@
  *
  * Everything runs against a {@link DebugHost}: the interactive session's
  * shell (overlays, driver), composer, status HUD and transcript, shaped after
- * the interactive mode context so the context passes as the host.
+ * the interactive mode context so the context passes as the host. Session
+ * tools (transcript, artifacts, raw SSE viewer) read the viewed session;
+ * `request` and the report bundles cover every agent of the process.
  */
 import * as fs from "node:fs/promises";
 import * as url from "node:url";
 import { getWorkProfile } from "@oh-my-pi/pi-natives";
-import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeRendering, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { isNotificationSuppressed, type TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatBytes, getSessionsDir } from "@oh-my-pi/pi-utils";
@@ -31,6 +33,7 @@ import { SelectCard } from "../ui/overlays/panels/select-card";
 import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
+import { liveAgents, snapshotAgents } from "./agents";
 import { collectMemoryStats, type ProfilerSession, startCpuProfile } from "./profiler";
 import { getRemoteDebugger, type RemoteDebuggerInfo, startRemoteDebuggerServer } from "./remote-debugger";
 import {
@@ -42,8 +45,9 @@ import {
 } from "./report-bundle";
 import { collectSystemInfo, formatSystemInfo } from "./system-info";
 import { ARTIFACT_CACHE_MAX_AGE_DAYS, DEBUG_TOOLS, type DebugTool, isDebugTool } from "./menu";
+import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import { RequestReport, requestDiagnostics } from "../ui/transcript/messages/request-line";
+import { type RequestRow, requestReportRows } from "../ui/transcript/messages/request-line";
 
 /**
  * What the debug tools use from the interactive session (the C2 interactive
@@ -108,6 +112,53 @@ function Framed(props: { readonly text: string }): JSXNode {
 							<rule key="bottom" />,
 						]
 			}
+		</col>
+	);
+}
+
+/** Refresh cadence of `/debug request`. */
+const REQUESTS_TICK_MS = 1_000;
+
+/** An agent's heading in `/debug request`: its id, kind and status, and whether the transcript shows it. */
+function agentHeading(ref: AgentRef, viewed: boolean): RequestRow {
+	const name = ref.displayName === ref.id ? ref.id : `${ref.id} (${ref.displayName})`;
+	return [
+		{ t: name, s: "accent" },
+		{ t: ` · ${ref.kind} · ${ref.status}${viewed ? " · viewing" : ""}`, s: "dim" },
+	];
+}
+
+/**
+ * `/debug request`: the latest provider request of every live agent (main,
+ * subagents at any depth, advisors), every fact refreshed each second; agents
+ * join and leave as their sessions open and close.
+ */
+export function AgentRequests(props: {
+	readonly viewed: AgentViewSession;
+	/** Defaults to the process-wide registry. */
+	readonly registry?: AgentRegistryApi;
+}): JSXNode {
+	const tick = signal(0);
+	const timer = setInterval(() => tick.set(untrack(tick) + 1), REQUESTS_TICK_MS);
+	timer.unref?.();
+	onCleanup(() => clearInterval(timer));
+	return (
+		<col role="omp.debug.request">
+			{() => {
+				tick();
+				const now = Date.now();
+				return liveAgents(props.registry).flatMap(({ ref, session }, index) => {
+					const trace = session.requests.last;
+					const rows: readonly RequestRow[] = trace
+						? requestReportRows(trace, now)
+						: [[{ t: "No request yet: the next one it sends shows here.", s: "muted" }]];
+					return [
+						...(index > 0 ? [<spacer key={`${ref.id}:gap`} />] : []),
+						<text key={`${ref.id}:head`} spans={agentHeading(ref, session === props.viewed)} />,
+						...rows.map((row, line) => <text key={`${ref.id}:${line}`} spans={[...row]} />),
+					];
+				});
+			}}
 		</col>
 	);
 }
@@ -225,8 +276,7 @@ export class DebugTools {
 				return createReportBundle({
 					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: await this.#rawSseText(),
-					requestText: this.#requestText(),
+					agents: await snapshotAgents(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
 				});
@@ -259,8 +309,7 @@ export class DebugTools {
 				createReportBundle({
 					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: await this.#rawSseText(),
-					requestText: this.#requestText(),
+					agents: await snapshotAgents(),
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -277,8 +326,7 @@ export class DebugTools {
 				return createReportBundle({
 					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: await this.#rawSseText(),
-					requestText: this.#requestText(),
+					agents: await snapshotAgents(),
 					memoryStats,
 				});
 			});
@@ -336,10 +384,13 @@ export class DebugTools {
 		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
-	/** The viewed session's latest provider request, refreshed live until the report closes. */
+	/** Every live agent's latest provider request, refreshed until the report closes. */
 	#viewRequest(): void {
-		const monitor = this.#host.viewSession.requests;
-		this.#host.showCommandReport({ title: "Live provider request", body: () => <RequestReport monitor={monitor} /> });
+		const viewed = this.#host.viewSession;
+		this.#host.showCommandReport({
+			title: "Live provider requests",
+			body: () => <AgentRequests viewed={viewed} />,
+		});
 	}
 
 	async #startRemoteDebugger(): Promise<void> {
@@ -474,17 +525,6 @@ export class DebugTools {
 		} catch (err) {
 			this.#host.showError(`Failed to clear cache: ${errorText(err)}`);
 		}
-	}
-
-	async #rawSseText(): Promise<string | undefined> {
-		const rawSseText = await this.#host.viewSession.rawSseText();
-		return rawSseText.trim().length > 0 ? rawSseText : undefined;
-	}
-
-	/** The viewed session's latest request facts, as `/debug request` reports them. */
-	#requestText(): string | undefined {
-		const trace = this.#host.viewSession.requests.last;
-		return trace ? requestDiagnostics(trace) : undefined;
 	}
 
 	/** The viewed session's file after its writer flushed (a worker-homed session buffers there). */
