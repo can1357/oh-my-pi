@@ -371,7 +371,7 @@ describe("StepSummarizer requests", () => {
 	const failure = (errorStatus: number, errorMessage: string) =>
 		({ role: "assistant", content: [], stopReason: "error", errorStatus, errorMessage }) as never;
 
-	function summarizer(onUnavailable: (message: string) => void): StepSummarizer {
+	function summarizer(onUnavailable: (message: string) => boolean): StepSummarizer {
 		return new StepSummarizer({
 			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
 			registry,
@@ -384,7 +384,7 @@ describe("StepSummarizer requests", () => {
 		const complete = vi
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValue(failure(402, "402 Insufficient Balance (type=insufficient_balance_error)"));
-		const onUnavailable = vi.fn();
+		const onUnavailable = vi.fn((_message: string) => true);
 		const service = summarizer(onUnavailable);
 
 		expect(await service.summarize(step)).toBeUndefined();
@@ -396,9 +396,21 @@ describe("StepSummarizer requests", () => {
 		expect(onUnavailable.mock.calls[0]?.[0]).toContain("402 Insufficient Balance");
 	});
 
+	it("offers a rejection again until it was shown, then stops", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(failure(402, "402 Insufficient Balance"));
+		// The first two failures land while the owner is out of view; the third is shown.
+		const shown = [false, false, true];
+		const onUnavailable = vi.fn((_message: string) => shown.shift() ?? true);
+		const service = summarizer(onUnavailable);
+
+		for (let attempt = 0; attempt < 5; attempt++) await service.summarize(step);
+
+		expect(onUnavailable).toHaveBeenCalledTimes(3);
+	});
+
 	it("stays quiet for transient failures", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(failure(500, "500 Internal Server Error"));
-		const onUnavailable = vi.fn();
+		const onUnavailable = vi.fn((_message: string) => true);
 
 		expect(await summarizer(onUnavailable).summarize(step)).toBeUndefined();
 

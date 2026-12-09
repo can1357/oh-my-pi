@@ -79,14 +79,17 @@ export interface StepSummarizerDeps {
 	/**
 	 * The session's side-request option preparation (`AgentSession.prepareSimpleStreamOptions`): applies
 	 * `providers.maxInFlightRequests` and the session's stream hooks, since captions run beside its stream.
+	 * A caption on the session's provider then shares that provider's slots with the conversation: under a cap
+	 * the agent's next request can queue behind a caption, for as long as the caption's own timeout allows.
 	 */
 	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
 	/**
-	 * Told once per summarizer when the caption model's provider rejects the
-	 * account (bad key, no credit, usage limit), since every later step would
-	 * fail the same way and leave its row uncaptioned.
+	 * Told when the caption model's provider rejects the account (bad key, no credit, usage limit), since
+	 * every later step would fail the same way and leave its row uncaptioned. Returns whether the message
+	 * was shown: one that was not (the owner is out of view) is offered again when a later caption fails,
+	 * and a shown one is not repeated.
 	 */
-	onUnavailable?: (message: string) => void;
+	onUnavailable?: (message: string) => boolean;
 }
 
 /**
@@ -455,13 +458,12 @@ export class StepSummarizer {
 		}
 	}
 
-	/** Surface an account-level rejection once; transient failures stay in the debug log. */
+	/** Surface an account-level rejection once it is shown; transient failures stay in the debug log. */
 	#reportIfUnavailable(error: unknown, modelLabel: string | undefined, detail: string | undefined): void {
 		if (this.#reportedUnavailable || !this.#deps.onUnavailable || !AIError.isAuthRetryableError(error)) return;
-		this.#reportedUnavailable = true;
 		const source = modelLabel ?? "The step summary model";
 		const reason = detail ? `: ${detail}` : "";
-		this.#deps.onUnavailable(
+		this.#reportedUnavailable = this.#deps.onUnavailable(
 			`Step summaries are failing: ${source} rejected the request${reason}. Fix that account or assign another model to the tiny role.`,
 		);
 	}

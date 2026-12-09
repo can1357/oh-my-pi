@@ -1002,7 +1002,7 @@ export const cfgDisplayStepSummaries = register({
 		group: "Display",
 		label: "Step Summaries",
 		description:
-			"Caption each tool-calling step in plain English above its usage row (needs Show Token Usage). One small request per step to the tiny role's model, which may be another provider unless models.offline is on. It carries your request, clipped tool output, and the model's thinking",
+			"Caption each tool-calling step in plain English above its usage row (needs Show Token Usage). One small request per step to the tiny role's model, which may be another provider unless models.offline is on. It carries your request, clipped tool output, and the model's thinking. Where providers.maxInFlightRequests caps that provider, a caption holds a slot the agent's next request can wait for (up to 15 s)",
 	},
 });
 

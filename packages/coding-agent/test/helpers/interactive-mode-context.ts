@@ -180,6 +180,8 @@ export function createSessionStub(
 		isRunActive: false,
 		wakeSources: undefined,
 		waitForRunEnd: async () => {},
+		settleInFlightMessagePersistence: async () => {},
+		addDisposer: vi.fn(),
 		getAsyncJobSnapshot: () => null,
 		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
