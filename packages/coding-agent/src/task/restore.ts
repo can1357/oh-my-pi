@@ -8,11 +8,12 @@
  * a second crash; older interrupted work is not restarted.
  * Every persisted subagent transcript under the session ({@link collectSubSessions})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
- * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
- * more monitored turn as a background job of its parent: the lifecycle reviver
- * rebuilds it from its transcript, {@link runSubagentFollowUpTurn} goes on with the
- * cut-off turn and drives it to `yield` (then through the steps a stepped run had not
- * sent yet), and the parent receives the result as the
+ * tombstone), did not already deliver a terminal result for that run
+ * ({@link completedRunCutoffs}) and can be revived (a `session_init` contract, not
+ * isolated) runs one more monitored turn as a background job of its parent: the
+ * lifecycle reviver rebuilds it from its transcript, {@link runSubagentFollowUpTurn}
+ * goes on with the cut-off turn and drives it to `yield` (then through the steps a
+ * stepped run had not sent yet), and the parent receives the result as the
  * ordinary `async-result` of a job with the subagent's id, the id its first run's
  * job had, so a parent waiting on that job finds it again. A parent whose own
  * restored turn was cut off in the `task` call that spawned such subagents does not
@@ -28,6 +29,7 @@ import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import {
 	type ContinuingSubagents,
 	hasRestorableTurn,
@@ -128,6 +130,154 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 }
 
 /**
+ * Statuses that prove a run ended with a result the parent holds. `cancelled` is
+ * absent: a cancelled job never delivers an `async-result` (`AsyncJobManager` sets
+ * its result text and returns, and the failure path enqueues only when the status
+ * is not `cancelled`), and a `wait`/`proc` snapshot that shows it carries no
+ * result, so a cancelled child still restores.
+ *
+ * `failed` is final: the parent already holds that result, and a revival that
+ * itself failed delivers one too, so a later restore does not retry it. The
+ * parent can message the child again to run it anew.
+ */
+const TERMINAL_JOB_STATUSES: Readonly<Record<string, true>> = { completed: true, failed: true };
+
+/** The agent and settle time of a delivered task job whose run ended, else undefined. */
+function endedRunOf(job: unknown): { agentId: string; endedAt: number } | undefined {
+	if (typeof job !== "object" || job === null) return undefined;
+	const record = job as { agentId?: unknown; endTime?: unknown; status?: unknown; type?: unknown };
+	// Only a task job's agent id names a subagent transcript; a background bash job has none.
+	if (record.type !== "task" || typeof record.agentId !== "string" || record.agentId === "") return undefined;
+	if (typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) return undefined;
+	if (typeof record.endTime !== "number" || !Number.isFinite(record.endTime)) return undefined;
+	return { agentId: record.agentId, endedAt: record.endTime };
+}
+
+/**
+ * The agent and settle time of a task job a `wait`/`proc` snapshot reports as ended. Taking the
+ * result through a snapshot supersedes its `async-result` push, so this is the only record of
+ * it. `agentUrlId` is the agent whose transcript the job ran, else the job id names it.
+ */
+function snapshotRunOf(job: unknown): { agentId: string; endedAt: number } | undefined {
+	if (typeof job !== "object" || job === null) return undefined;
+	const record = job as {
+		agentUrlId?: unknown;
+		id?: unknown;
+		settledAtMs?: unknown;
+		status?: unknown;
+		type?: unknown;
+	};
+	if (record.type !== "task" || typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) {
+		return undefined;
+	}
+	const agentId = typeof record.agentUrlId === "string" && record.agentUrlId !== "" ? record.agentUrlId : record.id;
+	if (
+		typeof agentId !== "string" ||
+		agentId === "" ||
+		typeof record.settledAtMs !== "number" ||
+		!Number.isFinite(record.settledAtMs)
+	) {
+		return undefined;
+	}
+	return { agentId, endedAt: record.settledAtMs };
+}
+
+type EndedRun = { agentId: string; endedAt: number };
+
+/** Every task run `entry` records as ended: an `async-result` delivery, or a `wait`/`proc` result. */
+function endedRunsIn(entry: SessionEntry): EndedRun[] {
+	const runs: EndedRun[] = [];
+	const add = (ended: EndedRun | undefined) => {
+		if (ended) runs.push(ended);
+	};
+	const delivery =
+		entry.type === "custom_message"
+			? entry
+			: entry.type === "message" && entry.message.role === "custom"
+				? entry.message
+				: undefined;
+	if (delivery) {
+		if (delivery.customType !== ASYNC_RESULT_MESSAGE_TYPE) return runs;
+		const jobs = (delivery.details as { jobs?: unknown } | undefined)?.jobs;
+		if (Array.isArray(jobs)) for (const job of jobs) add(endedRunOf(job));
+	} else if (entry.type === "message" && entry.message.role === "toolResult") {
+		const details = entry.message.details as { jobs?: unknown; proc?: { jobs?: unknown; job?: unknown } } | undefined;
+		if (Array.isArray(details?.jobs)) for (const job of details.jobs) add(snapshotRunOf(job));
+		if (Array.isArray(details?.proc?.jobs)) for (const job of details.proc.jobs) add(snapshotRunOf(job));
+		add(snapshotRunOf(details?.proc?.job));
+	}
+	return runs;
+}
+
+/**
+ * When each subagent's run last ended, from the parent journal: a delivered
+ * `async-result`, or a `wait`/`proc` result that handed the parent the job's
+ * `completed` or `failed` snapshot (which supersedes the delivery), is the
+ * parent's own record that the run ended. The time is the job's own `endTime`, not the
+ * delivery's, because a delivery can be built long after the job settled, and a
+ * child woken in between has transcript entries between the two.
+ *
+ * A child whose process died without recording an exit (a reboot, a SIGKILL, a
+ * power loss) leaves a transcript that still ends mid-turn, so
+ * {@link hasRestorableTurn} reads it as interrupted. A clean dispose is not that
+ * case: parking a kept-alive subagent disposes it in `AgentLifecycleManager.park`,
+ * which records a `session_exit` of kind `normal` when the session has a turn to
+ * account for, and `hasRestorableTurn` refuses that.
+ * The parent's journal is the only record that such a run ended. A child that
+ * woke again afterward has a newer transcript entry, and {@link findRevivals}
+ * keeps restoring it.
+ *
+ * A journal written before deliveries carried `status`, `agentId` and `endTime`
+ * cannot prove a run ended, so such an entry is not a cutoff: a finished child
+ * from that era still restores, the way it did before this check existed.
+ */
+function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, number> {
+	const cutoffs = new Map<string, number>();
+	for (const entry of entries) {
+		for (const ended of endedRunsIn(entry)) {
+			const previous = cutoffs.get(ended.agentId);
+			if (previous === undefined || ended.endedAt > previous) cutoffs.set(ended.agentId, ended.endedAt);
+		}
+	}
+	return cutoffs;
+}
+
+/**
+ * `entries` on the path from the root to `leafId`: the branch a session is on, not its
+ * rewound-away ones. A cyclic `parentId` chain in a corrupt journal stops at its first repeat.
+ */
+function activeBranch(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const seen = new Set<string>();
+	const branch: SessionEntry[] = [];
+	let entry = leafId === null ? undefined : byId.get(leafId);
+	while (entry && !seen.has(entry.id)) {
+		seen.add(entry.id);
+		branch.push(entry);
+		entry = entry.parentId === null ? undefined : byId.get(entry.parentId);
+	}
+	return branch.reverse();
+}
+
+/** Timestamp of a transcript's last entry, in ms, or undefined when it has none. */
+function lastEntryAt(entries: readonly SessionEntry[]): number | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const at = Date.parse(entries[index]!.timestamp);
+		if (Number.isFinite(at)) return at;
+	}
+	return undefined;
+}
+
+/**
+ * Whether a subagent transcript's run ended before `cutoff`: the parent delivered
+ * the job's terminal result and the child wrote nothing after the job settled.
+ */
+function runEndedBefore(lastAt: number | undefined, cutoff: number | undefined): boolean {
+	if (cutoff === undefined) return false;
+	return lastAt === undefined || lastAt <= cutoff;
+}
+
+/**
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
  */
@@ -144,6 +294,21 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 	});
+	// Active branches: a delivery on a rewound-away branch is not in its parent's context.
+	const mainEntries = session.sessionManager.getBranch();
+	const cutoffsByJournal = new Map<string, Map<string, number>>();
+	const cutoffsOf = (key: string | null): Map<string, number> => {
+		const journal = key ?? "";
+		let cutoffs = cutoffsByJournal.get(journal);
+		if (!cutoffs) {
+			const parent = key === null ? undefined : subSessions[key];
+			cutoffs = completedRunCutoffs(
+				key === null ? mainEntries : activeBranch(parent?.entries ?? [], parent?.leafId ?? null),
+			);
+			cutoffsByJournal.set(journal, cutoffs);
+		}
+		return cutoffs;
+	};
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
 	const revivals: Revival[] = [];
@@ -155,6 +320,10 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			continue;
 		}
 		const id = sub.agentId;
+		if (runEndedBefore(lastEntryAt(sub.entries), cutoffsOf(sub.parent).get(id))) {
+			logger.debug("Subagent run already ended; not restored", { id });
+			continue;
+		}
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {

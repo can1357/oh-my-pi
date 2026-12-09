@@ -162,12 +162,16 @@ describe("AsyncJobManager", () => {
 	test("a delivery retried after eviction keeps the snapshotted structured output, images, and native metadata", async () => {
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
 		let sinkCalls = 0;
+		let settledAt: number | undefined;
 		const delivered: unknown[] = [];
 		const manager = new AsyncJobManager({
 			retentionMs: 25,
 			onJobComplete: async (jobId, text, job) => {
 				sinkCalls += 1;
-				if (sinkCalls === 1) throw new Error("simulated delivery failure");
+				if (sinkCalls === 1) {
+					settledAt = job?.endTime;
+					throw new Error("simulated delivery failure");
+				}
 				expect(manager.getJob(jobId)).toBeUndefined();
 				const message = buildAsyncResultBatchMessage([
 					{ jobId, result: text, job, durationMs: job ? Date.now() - job.startTime : undefined, epoch: 0 },
@@ -209,9 +213,11 @@ describe("AsyncJobManager", () => {
 					label: "agent task",
 					schema: STRUCTURED,
 					durationMs: expect.any(Number),
+					endTime: settledAt,
 				},
 			},
 		]);
+		expect(settledAt).toBeNumber();
 	});
 
 	test("defers retained artifacts cleanup until this job's delivery settles (PR #10625)", async () => {
