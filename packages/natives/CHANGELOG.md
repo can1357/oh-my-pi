@@ -9,6 +9,7 @@
 ### Added
 
 - Embedded shell callers can track individual background jobs, read their output by absolute line number, receive exit and output events without keeping the process alive, and cancel a job independently.
+- `setsid` in the embedded shell, which has no system binary on macOS: it runs its command detached like `nohup`, surviving the shell's cancel and teardown, and `setsid -f` returns at once and leaves the command running. `PI_DISABLE_SETSID_BUILTIN` hands it to the system binary.
 
 ### Fixed
 
