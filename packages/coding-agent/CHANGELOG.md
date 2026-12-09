@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `/extensions` toggles silently doing nothing when the project config sets `disabledExtensions`: the dashboard now names the config that owns the list, and toggles no longer copy project entries into the global config ([#22380](https://github.com/can1357/oh-my-pi/issues/22380))
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes

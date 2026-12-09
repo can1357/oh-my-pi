@@ -110,6 +110,8 @@ export class ExtensionDashboardModel {
 					this.inspectorScroll = 0;
 				},
 				onToggle: (id, enabled) => this.#toggleExtension(id, enabled),
+				// MCP servers switch in mcp.json; every other item goes through `disabledExtensions`.
+				toggleBlocked: ext => (ext.id.startsWith("mcp:") ? undefined : runtime.disabledExtensionsLock()),
 				onMasterToggle: id => this.#toggleProvider(id),
 				masterSwitchProvider: null,
 				mcpSource: runtime.mcpSource,
@@ -228,16 +230,8 @@ export class ExtensionDashboardModel {
 			void this.#toggleMcp(id, enabled);
 			return;
 		}
-		const disabled = this.runtime.getDisabledExtensions().slice();
-		const at = disabled.indexOf(id);
-		if (enabled && at !== -1) {
-			disabled.splice(at, 1);
-			this.runtime.setDisabledExtensions(disabled);
-		} else if (!enabled && at === -1) {
-			disabled.push(id);
-			this.runtime.setDisabledExtensions(disabled);
-		}
-		this.#applyDisabled(disabled);
+		this.runtime.setExtensionDisabled(id, !enabled);
+		this.#applyDisabled(this.runtime.getDisabledExtensions());
 		void this.#reload();
 	}
 
@@ -259,12 +253,9 @@ export class ExtensionDashboardModel {
 			logger.warn("Failed to apply MCP toggle to live manager", { name, enabled, error: String(error) });
 		}
 		// A legacy `mcp:<name>` disable flag must not outlive a re-enable.
-		const stored = this.runtime.getDisabledExtensions().slice();
-		const at = stored.indexOf(id);
-		if (enabled && at !== -1) {
-			stored.splice(at, 1);
-			this.runtime.setDisabledExtensions(stored);
-			this.#applyDisabled(stored);
+		if (enabled && this.runtime.getDisabledExtensions().includes(id)) {
+			this.runtime.setExtensionDisabled(id, false);
+			this.#applyDisabled(this.runtime.getDisabledExtensions());
 		}
 		await this.#reload();
 	}
@@ -436,6 +427,8 @@ export class ExtensionDashboardModel {
 	footerText(): string {
 		const pages = `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}`;
 		const close = keyGlyph(canonicalKeyId(appInterruptKeys()[0] ?? "escape"));
-		return ` ${selectNavGlyphs()}: navigate · ${keyGlyph("space")}: toggle · ${keyGlyph("left")}/${keyGlyph("right")}: provider · ${pages}: inspector · ${this.expandGlyph}: expand · ${close}: close`;
+		const blocked = this.list.selectedSwitch()?.blocked;
+		const toggle = blocked ? `can't toggle: ${blocked}` : `${keyGlyph("space")}: toggle`;
+		return ` ${selectNavGlyphs()}: navigate · ${toggle} · ${keyGlyph("left")}/${keyGlyph("right")}: provider · ${pages}: inspector · ${this.expandGlyph}: expand · ${close}: close`;
 	}
 }

@@ -172,6 +172,12 @@ entries, and entries expanded from configured directories (under OMP Extension
 Packages) — and toggles the same ids. Configured file paths have no row because
 the list cannot disable them.
 
+Dashboard toggles add or remove one id in the global `disabledExtensions`
+(`~/.omp/agent/config.yml`). Like other arrays, a project (`.omp/config.yml`) or
+`--config` list replaces the global one, so while either sets
+`disabledExtensions` (even to `[]`) the dashboard refuses item toggles and names
+the config that owns the list; edit that file instead.
+
 ### Live source changes
 
 In the main session, changes to `extensions` or `disabledExtensions`, and a

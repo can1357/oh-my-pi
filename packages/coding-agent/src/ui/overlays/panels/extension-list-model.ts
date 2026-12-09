@@ -38,6 +38,8 @@ export interface ExtensionListCallbacks {
 	getProviders?: () => readonly ExtensionProvider[];
 	onSelectionChange?: (extension: Extension | null) => void;
 	onToggle?: (extensionId: string, enabled: boolean) => void;
+	/** Why the embedding cannot flip `extension`'s switch, or `undefined` when it can. */
+	toggleBlocked?: (extension: Extension) => string | undefined;
 	onMasterToggle?: (providerId: string) => void;
 	masterSwitchProvider?: string | null;
 	mcpSource?: MCPRuntimeSource;
@@ -267,11 +269,8 @@ export class ExtensionListModel {
 	activateSelected(): void {
 		const row = this.selectedRow();
 		if (row?.type === "master") this.callbacks.onMasterToggle?.(row.providerId);
-		else if (row?.type === "extension") {
-			// A shadowed copy shares the winner's id: toggling it would flip the winner.
-			if (isShadowedExtension(row.item) || this.masterDisabled()) return;
+		else if (row?.type === "extension" && !this.selectedSwitch()?.blocked)
 			this.callbacks.onToggle?.(row.item.id, row.item.state === "disabled");
-		}
 		this.touch();
 	}
 
@@ -371,7 +370,8 @@ export class ExtensionListModel {
 		const on = row.item.state !== "disabled";
 		if (isShadowedExtension(row.item)) return { on, blocked: "Shadowed by another source" };
 		if (this.masterDisabled()) return { on, blocked: "Provider disabled" };
-		return { on };
+		const blocked = this.callbacks.toggleBlocked?.(row.item);
+		return blocked ? { on, blocked } : { on };
 	}
 
 	#pickerItem(

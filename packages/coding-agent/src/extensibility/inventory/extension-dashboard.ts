@@ -4,8 +4,16 @@ import { type Extension, type ExtensionProvider } from "./types";
 
 /** Runtime operations remain owned by the embedding application. */
 export interface ExtensionDashboardRuntime {
+	/** Effective `disabledExtensions`, across every config layer. */
 	getDisabledExtensions(): string[];
-	setDisabledExtensions(ids: string[]): void;
+	/** Adds (`disabled`) or removes `id` in the global `disabledExtensions`, leaving its other entries as they are. */
+	setExtensionDisabled(id: string, disabled: boolean): void;
+	/**
+	 * Why item toggles cannot change the effective `disabledExtensions` — a layer above the global
+	 * config (project config, `--config`, session override) replaces the global list — or
+	 * `undefined` when they can.
+	 */
+	disabledExtensionsLock(): string | undefined;
 	getProviders(): readonly ExtensionProvider[];
 	loadExtensions(disabledIds: string[]): Promise<Extension[]>;
 	toggleProvider(providerId: string): boolean;

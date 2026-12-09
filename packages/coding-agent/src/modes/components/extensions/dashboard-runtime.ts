@@ -30,7 +30,19 @@ export function createExtensionDashboardRuntime(options: {
 	const { cwd, settings, extensionRoots, mcpManager, eventBus, onMcpToolsChanged, browserMcpFilterEnabled } = options;
 	return {
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
-		setDisabledExtensions: ids => cfgDisabledExtensions.set(settings, ids),
+		setExtensionDisabled: (id, disabled) => cfgDisabledExtensions.setMember(settings, id, { member: disabled }),
+		disabledExtensionsLock() {
+			switch (cfgDisabledExtensions.provenance(settings)) {
+				case "project":
+					return "disabledExtensions is set in the project config";
+				case "overlay":
+					return "disabledExtensions is set by --config";
+				case "runtime":
+					return "disabledExtensions is overridden for this session";
+				default:
+					return undefined;
+			}
+		},
 		getProviders: getAllProvidersInfo,
 		loadExtensions: disabledIds =>
 			loadAllExtensions(cwd, disabledIds, extensionRoots?.(), mcpManager?.getBuiltinDrops()),
