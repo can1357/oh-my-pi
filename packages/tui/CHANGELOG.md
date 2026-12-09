@@ -2,19 +2,100 @@
 
 ## [Unreleased]
 
-### Breaking Changes
+### Fixed
 
-- `TerminalIdentity.glyphs` moved to `TerminalCapabilities.glyphs`: a Glyph Protocol confirmation now notifies `onCapabilities` listeners
+- Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Fixed images scaled to fit a width or height cap being squeezed horizontally to whole columns instead of keeping their aspect ratio ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+
+## [19.4.10] - 2026-12-09
+
 ### Changed
 
-- Improved terminal rendering throughput and responsiveness by writing POSIX TTY frames asynchronously with backpressure, trimming unstyled trailing spaces, shifting synchronized inline and fullscreen scroll regions, and caching Markdown, diff hunk, and fullscreen transcript layout work ([#21365](https://github.com/can1357/oh-my-pi/pull/21365) by [@asuffield](https://github.com/asuffield)).
+- JSON views display long arrays more compactly: scalar values appear ten per row, boolean arrays use a ■/□ strip and show counts and positions of the less common value when collapsed, and arrays spanning more than 50 rows are grouped into index ranges with previews.
 
 ### Fixed
 
-- Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).
-- A reactive value or effect that was disposed while it was mid-refresh (for example, when a `For`/`Index` list entry is removed) no longer runs its function or refreshes its remaining sources ([#21248](https://github.com/can1357/oh-my-pi/pull/21248) by [@eggpeat](https://github.com/eggpeat))
-- Rex now receives desktop notification text instead of a terminal bell and shows colored curly underlines on typos ([#21313](https://github.com/can1357/oh-my-pi/pull/21313) by [@paulodearaujo](https://github.com/paulodearaujo)).
-- Inline images in Warp are no longer squashed into strips: Warp now uses the iTerm2 image protocol ([#21109](https://github.com/can1357/oh-my-pi/issues/21109), [#21238](https://github.com/can1357/oh-my-pi/pull/21238) by [@koeria](https://github.com/koeria))
+- Fixed a pre-painted hyperlink splitting when its OSC 8 target contains Markdown-sensitive characters, such as `@` in an email-like path ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
+- Fixed an issue on Windows where the TUI could freeze and stop responding to keyboard input, including Esc, if the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Added `Host.renew()` to replace the document in Tern’s main view on the next frame and start at the end of the new document instead of preserving the previous scroll position.
+
+### Fixed
+
+- Fixed an issue where exiting while terminal output was backed up could hang or leave synchronized output enabled ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed `visibleWidth` to measure Indic conjuncts and other complex-script clusters consistently with text slicing and truncation, preventing terminal rows from misaligning or overflowing ([#22037](https://github.com/can1357/oh-my-pi/issues/22037)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed old terminal frames, with the transcript rows they rendered, staying in memory after later frames replaced them ([#22011](https://github.com/can1357/oh-my-pi/pull/22011) by [@H4vC](https://github.com/H4vC))
+- Fixed omp falling back to 16 colors in a Windows console started outside a Windows Terminal shell (Win+R, shortcuts), which drew thinking text in the same color as the answer
+- Fixed Tern native resume showing a blank transcript when rendered text contained a lone UTF-16 surrogate; such characters are now sent as U+FFFD ([#21891](https://github.com/can1357/oh-my-pi/issues/21891))
+
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
+- Fixed the mouse wheel recalling composer history instead of scrolling the terminal in inline sessions on terminals that honor alternate scroll (DEC 1007) on the normal screen, such as Kaku: it is now set only while the alternate screen is up ([#21897](https://github.com/can1357/oh-my-pi/issues/21897))
+
+## [19.4.5] - 2026-12-05
+
+- Fixed prompts replayed after a scrollback clear losing their OSC 133 marks, except in VS Code ([#21752](https://github.com/can1357/oh-my-pi/pull/21752) by [@rafi](https://github.com/rafi))
+- Fixed closing the terminal producing a spurious "Cleanup callback failed: setRawMode failed" error on exit ([#21755](https://github.com/can1357/oh-my-pi/issues/21755), [#21774](https://github.com/can1357/oh-my-pi/pull/21774) by [@koeria](https://github.com/koeria))
+
+### Added
+
+- Native surfaces send program stylesheets registered with `installNativeStylesheet` to terminals with the `styles` feature, for the `el` nodes components describe; `nativeFeature(name)` reports a native terminal's features
+
+### Fixed
+
+- Fixed closing the terminal producing a spurious "Cleanup callback failed: setRawMode failed" error on exit ([#21755](https://github.com/can1357/oh-my-pi/issues/21755), [#21774](https://github.com/can1357/oh-my-pi/pull/21774) by [@koeria](https://github.com/koeria))
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- A terminal started from Kitty (Zed, VS Code, iTerm2) is no longer detected as Kitty, and terminals omp does not recognize by name (Hyper, Apple Terminal, Tabby, mintty) no longer take the identity of the terminal they were launched from
+- Fixed inline images showing as empty rows in Zed's terminal when Zed was launched from a Ghostty shell ([#21733](https://github.com/can1357/oh-my-pi/pull/21733) by [@Adrastopoulos](https://github.com/Adrastopoulos))
+- Fixed iTerm2 images turning into blank placeholder blocks past `tui.maxInlineImages`; iTerm2 images now stay drawn and are no longer capped ([#13675](https://github.com/can1357/oh-my-pi/issues/13675), [#21565](https://github.com/can1357/oh-my-pi/pull/21565) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
+## [19.4.3] - 2026-12-04
+
+### Fixed
+
+- Fixed resizes in Herdr desktop app terminals erasing their scrollback and replaying the whole transcript; they now repaint in place ([#21099](https://github.com/can1357/oh-my-pi/issues/21099), [#21569](https://github.com/can1357/oh-my-pi/pull/21569) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed streamed thinking, tool output and edits sometimes never appearing in Tern: when Tern loses an update, the transcript is sent again in place
+- Fixed output from other programs writing to the same terminal corrupting omp's escape sequences mid-write: large writes now end only between sequences
+- Fixed stray program output (a library's `console.log`, native diagnostics, inherited child processes) appearing on screen or corrupting the display while omp runs; it now goes to the omp log until omp hands the terminal back
+- Fixed the mouse wheel not scrolling full-screen pages without mouse reporting (`/changelog`, `/tools` and other long reports) in iTerm2, which only sends wheel arrow keys on the alternate screen once the app enables alternate scroll (DEC 1007)
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- Moved `TerminalIdentity.glyphs` to `TerminalCapabilities.glyphs`. Glyph Protocol confirmations now notify `onCapabilities` listeners.
+
+### Changed
+
+- Improved terminal rendering speed and responsiveness, especially when scrolling or displaying Markdown, diffs, and full-screen transcripts ([#21365](https://github.com/can1357/oh-my-pi/pull/21365) by [@asuffield](https://github.com/asuffield)).
+
+### Fixed
+
+- Fixed multiline pastes in tmux with `extended-keys` enabled so they preserve line breaks without inserting stray characters or corrupting the display ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).
+- Reactive values and effects now stop immediately if disposed during a refresh, such as when a `For` or `Index` list entry is removed ([#21248](https://github.com/can1357/oh-my-pi/pull/21248) by [@eggpeat](https://github.com/eggpeat)).
+- Rex now shows desktop notification text instead of ringing the terminal bell and marks typos with colored wavy underlines ([#21313](https://github.com/can1357/oh-my-pi/pull/21313) by [@paulodearaujo](https://github.com/paulodearaujo)).
+- Fixed inline images in Warp appearing as compressed strips by using the iTerm2 image protocol ([#21109](https://github.com/can1357/oh-my-pi/issues/21109), [#21238](https://github.com/can1357/oh-my-pi/pull/21238) by [@koeria](https://github.com/koeria)).
 
 ## [19.4.1] - 2026-12-01
 

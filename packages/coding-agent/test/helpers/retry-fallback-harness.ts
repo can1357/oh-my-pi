@@ -353,7 +353,7 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 	const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(key => [key, process.env[key]] as const);
 
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-retry-fallback-");
+		tempDir = TempDir.createSync("pi-retry-fallback-");
 		initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		for (const provider of [

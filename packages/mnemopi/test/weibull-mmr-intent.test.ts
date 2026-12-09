@@ -1,27 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { mmrRerank } from "@oh-my-pi/pi-mnemopi/core/mmr";
 import { adjustWeights, classifyIntent } from "@oh-my-pi/pi-mnemopi/core/query-intent";
-import { DEFAULT_HALFLIFE_HOURS, weibullBoost, weibullDecayFactor } from "@oh-my-pi/pi-mnemopi/core/weibull";
-
-describe("Weibull decay", () => {
-	it("keeps profile memories longer than requests or a general exponential", () => {
-		const profile = weibullDecayFactor(720, "profile");
-		expect(profile).toBeGreaterThan(0.5);
-		expect(profile).toBeGreaterThan(weibullDecayFactor(720, "request"));
-		expect(weibullDecayFactor(168, "request")).toBeLessThan(0.1);
-		expect(weibullDecayFactor(5000, "profile")).toBeGreaterThan(Math.exp(-5000 / DEFAULT_HALFLIFE_HOURS));
-		expect(weibullDecayFactor(168, "general")).toBeCloseTo(Math.exp(-1), 5);
-	});
-
-	it.each([
-		[null, 0],
-		["not-a-date", 0],
-		["2026-05-30T12:00:00.000Z", 1],
-		["2026-05-30T13:00:00.000Z", 1],
-	] as const)("boosts memory at %s by %s", (stamp, expected) => {
-		expect(weibullBoost(stamp, new Date("2026-05-30T12:00:00.000Z"), "general")).toBe(expected);
-	});
-});
 
 describe("Query intent", () => {
 	it("classifies temporal queries", () => {

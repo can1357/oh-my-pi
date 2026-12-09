@@ -8,7 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { DownloadManager } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import { DownloadManager, responseFilename } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
@@ -115,7 +115,7 @@ describe("browser open options CDP helpers", () => {
 			expect(error).toBeInstanceOf(ToolError);
 			expect(error).toMatchObject({
 				message: expect.stringContaining(
-					"downloads" in option ? "cannot choose where Chrome saves downloads" : "Security domain",
+					"downloads" in option ? "cannot point a tab's downloads at a folder" : "Security domain",
 				),
 			});
 			expect(getTab(name)).toBeUndefined();
@@ -146,7 +146,7 @@ describe("browser open options CDP helpers", () => {
 		};
 		const browser = { target: () => ({ createCDPSession: async () => session }) } as unknown as Browser;
 		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
-		const downloads = new DownloadManager(browser, page, "tab", { perTab, pageEvents: false });
+		const downloads = new DownloadManager(browser, page, "tab", { perTab, relay: false, notice: () => true });
 		const complete = async (
 			guid: unknown,
 			filePath: string | undefined,
@@ -169,6 +169,16 @@ describe("browser open options CDP helpers", () => {
 		};
 		return { directory, elsewhere, downloads, complete, guidFile, report: path.join(directory, "report.txt") };
 	}
+
+	it("names a fetched file after its Content-Disposition, else its URL, as a plain file name", () => {
+		expect(responseFilename(`attachment; filename*=UTF-8''hesap%20hareketleri.xls; filename="x.xls"`, "")).toBe(
+			"hesap hareketleri.xls",
+		);
+		expect(responseFilename('inline; filename="ekstre \\"mart\\".pdf"', "")).toBe('ekstre "mart".pdf');
+		expect(responseFilename("attachment; filename=../../etc/passwd", "")).toBe("passwd");
+		expect(responseFilename(null, "https://bank.example/files/statement%201.pdf?id=3")).toBe("statement 1.pdf");
+		expect(responseFilename("attachment", "https://bank.example/")).toBe("download");
+	});
 
 	it("moves only a file saved under its download GUID, under the last segment of the suggested name", async () => {
 		const { elsewhere, complete, guidFile, report } = await fakeDownloads();
@@ -290,7 +300,7 @@ describe("browser open options CDP helpers", () => {
 		});
 		const controller = new AbortController();
 		controller.abort(new Error("cancelled"));
-		expect(await rejectionOf(downloads.wait(controller.signal))).toBe(controller.signal.reason);
+		expect(await rejectionOf(downloads.wait({ signal: controller.signal }))).toBe(controller.signal.reason);
 		// A second enable runs the same steps, so an enable the wait started has failed by now, inside this test, where
 		// Bun fails it if nothing handled the rejection.
 		expect(await rejectionOf(downloads.enable())).toBeInstanceOf(Error);
@@ -300,90 +310,187 @@ describe("browser open options CDP helpers", () => {
 		const enabling = Promise.withResolvers<void>();
 		const { downloads } = await fakeDownloads(() => enabling.promise);
 		const controller = new AbortController();
-		const waiting = rejectionOf(downloads.wait(controller.signal));
+		const waiting = rejectionOf(downloads.wait({ signal: controller.signal }));
 		const reason = new Error("cancelled");
 		controller.abort(reason);
 		expect(await waiting).toBe(reason);
 		enabling.resolve();
 	});
 
-	/** A relay tab's downloads: page events on each frame's session, and `OMP.downloadPath` answered by `savedPath`. */
-	function fakePageDownloads(savedPath: (guid: string) => Promise<unknown>) {
-		const fakeSession = () => {
-			const listeners = new Map<string, (event: unknown) => void>();
-			return {
-				listeners,
-				on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
-				off: (event: string) => listeners.delete(event),
-				send: (_method: string, params: { guid: string }) => savedPath(params.guid),
-			};
+	/**
+	 * A relay tab's downloads: the relay's root-session `OMP.*` events for tab `PAGEx.1`, and its answer to each
+	 * `OMP.*` command from `answer`.
+	 */
+	function fakeRelayDownloads(answer: (method: string, params: Record<string, unknown>) => unknown = () => ({})) {
+		const listeners = new Map<string, (event: unknown) => void>();
+		const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+		const notices: string[] = [];
+		const connection = {
+			send: async (method: string, params: Record<string, unknown>) => {
+				sent.push({ method, params });
+				return answer(method, params);
+			},
+			createSession: () => undefined,
+			on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
+			off: (event: string) => listeners.delete(event),
 		};
-		const main = { _id: "main", client: fakeSession() };
-		const frame = { _id: "frame", client: fakeSession() };
-		const frames = [main, frame];
-		const pageListeners = new Map<string, () => void>();
 		const page = {
-			frames: () => frames,
-			mainFrame: () => main,
-			on: (event: string, listener: () => void) => pageListeners.set(event, listener),
-			off: (event: string) => pageListeners.delete(event),
+			frames: () => [{ url: () => "https://bank.example/statements" }],
+			mainFrame: () => undefined,
+			on: () => undefined,
+			off: () => undefined,
 		} as unknown as Page;
-		const downloads = new DownloadManager({} as Browser, page, "tab", { perTab: false, pageEvents: true });
-		const emit = (event: string, params: object) => main.client.listeners.get(`Page.${event}`)!(params);
-		const begin = (guid: string) =>
-			emit("downloadWillBegin", {
-				guid,
-				url: `https://example.com/${guid}.csv`,
-				suggestedFilename: guid,
-				frameId: "main",
-			});
-		return { downloads, frame, frames, pageListeners, emit, begin };
+		const browser = { _connection: connection } as unknown as Browser;
+		const downloads = new DownloadManager(browser, page, "PAGEx.1", {
+			perTab: false,
+			relay: true,
+			notice: text => {
+				notices.push(text);
+				return true;
+			},
+		});
+		const item = (overrides: Record<string, unknown>) => ({
+			id: 7,
+			url: "https://bank.example/export?id=1",
+			finalUrl: "https://bank.example/export?id=1",
+			referrer: "https://bank.example/statements",
+			filename: "",
+			mime: "text/csv",
+			totalBytes: 8,
+			fileSize: -1,
+			bytesReceived: 0,
+			state: "in_progress",
+			danger: "safe",
+			startTime: "2026-12-03T10:00:00.000Z",
+			...overrides,
+		});
+		const emit = (download: Record<string, unknown>, targetId = "PAGEx.1") =>
+			listeners.get("OMP.download")!({ targetId, download });
+		return { downloads, sent, notices, listeners, item, emit };
 	}
 
-	it("fails the next wait on a relay download whose saved file was not found before any wait", async () => {
-		const asked = Promise.withResolvers<void>();
-		const { downloads, emit, begin } = fakePageDownloads(async () => {
-			asked.resolve();
-			throw new Error("the omp relay extension in this browser predates download tracking");
-		});
+	it("resolves a relay wait with Chrome's download item and lists it, from the relay's events alone", async () => {
+		const saved = path.join(await tempDir("omp-relay-item-"), "statement.csv");
+		await Bun.write(saved, "a,b\n1,2\n");
+		const { downloads, sent, item, emit } = fakeRelayDownloads();
 		await downloads.start();
-		begin("r");
-		emit("downloadProgress", { guid: "r", state: "completed", receivedBytes: 5 });
-		await asked.promise;
-		// Let the lookup's rejection settle before anything waits.
-		await Bun.sleep(0);
+		const waiting = downloads.wait();
+		await downloads.arming;
+		// Listening from the start, the tab first asks for what came while no worker drove it; the wait then arms it.
+		expect(sent[0]).toMatchObject({ method: "OMP.armDownloads", params: { targetId: "PAGEx.1", armed: false } });
+		expect(sent[1]).toMatchObject({
+			method: "OMP.armDownloads",
+			params: { targetId: "PAGEx.1", armed: true, wait: true, frames: ["https://bank.example/statements"] },
+		});
+		emit(item({}));
+		emit(
+			item({
+				filename: saved,
+				suggestedFilename: "statement.csv",
+				state: "complete",
+				bytesReceived: 8,
+				fileSize: 8,
+			}),
+		);
+		const expected = {
+			path: saved,
+			suggestedFilename: "statement.csv",
+			filename: "statement.csv",
+			url: "https://bank.example/export?id=1",
+			finalUrl: "https://bank.example/export?id=1",
+			mimeType: "text/csv",
+			bytes: 8,
+			state: "complete" as const,
+		};
+		expect(await waiting).toEqual(expected);
+		expect(downloads.list()).toEqual([expected]);
+	});
+
+	it("moves a relay download where the wait asked, after asking Chrome for its name", async () => {
+		const chromeFolder = await tempDir("omp-relay-chrome-");
+		const wanted = await tempDir("omp-relay-wanted-");
+		const saved = path.join(chromeFolder, "march.csv");
+		await Bun.write(saved, "data");
+		const { downloads, sent, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const waiting = downloads.wait({ dir: wanted, filename: "march.csv" });
+		await downloads.arming;
+		expect(sent.at(-1)?.params).toMatchObject({ wait: true, filename: "march.csv" });
+		emit(item({ filename: saved, state: "complete", fileSize: 4 }));
+		const download = await waiting;
+		expect(download.path).toBe(path.join(wanted, "march.csv"));
+		expect(await Bun.file(download.path).text()).toBe("data");
+		expect(downloads.list()[0]?.path).toBe(download.path);
+	});
+
+	it("resolves a relay wait with an interrupted download and Chrome's reason, and lists it", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const waiting = downloads.wait();
+		await downloads.arming;
+		emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
+		const download = await waiting;
+		expect(download).toMatchObject({ path: "", state: "interrupted", error: "NETWORK_FAILED", bytes: 3 });
+		expect(downloads.list()).toEqual([download]);
+	});
+
+	it("reports a download Chrome refused as blocked", async () => {
+		const { downloads, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		emit(item({ state: "interrupted", error: "FILE_BLOCKED" }));
+		expect(await downloads.wait()).toMatchObject({ state: "blocked", error: "FILE_BLOCKED" });
+	});
+
+	it("fails a relay wait at once when Chrome's multiple-downloads setting blocks the site", async () => {
+		const { downloads, sent } = fakeRelayDownloads(method =>
+			method === "OMP.armDownloads"
+				? { setting: { origin: "https://bank.example", setting: "block", changed: false } }
+				: {},
+		);
+		await downloads.start();
 		const error = await rejectionOf(downloads.wait());
 		expect(error).toBeInstanceOf(ToolError);
-		expect((error as ToolError).message).toContain("predates download tracking");
+		expect((error as ToolError).message).toContain(
+			"blocked by the multiple-downloads setting for https://bank.example",
+		);
+		expect(sent.map(command => [command.method, command.params.wait])).toEqual([
+			["OMP.armDownloads", undefined],
+			["OMP.armDownloads", true],
+		]);
+	});
+
+	it("tells the user once when a wait lets the site download without Chrome's prompt", async () => {
+		const { downloads, notices } = fakeRelayDownloads(() => ({
+			setting: { origin: "https://bank.example", setting: "allow", changed: true },
+		}));
+		await downloads.start();
+		const controller = new AbortController();
+		const first = rejectionOf(downloads.wait({ signal: controller.signal }));
+		await downloads.arming;
+		controller.abort(new Error("done"));
+		await first;
+		const again = new AbortController();
+		const second = rejectionOf(downloads.wait({ signal: again.signal }));
+		await downloads.arming;
+		again.abort(new Error("done"));
+		await second;
+		expect(notices.filter(text => text.includes("https://bank.example"))).toHaveLength(1);
+	});
+
+	it("takes no other tab's relay downloads, and names what it saw when its wait times out", async () => {
+		const { downloads, listeners, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const since = Date.now();
+		emit(item({ state: "complete", filename: "/elsewhere/other.csv" }), "PAGEx.2");
+		listeners.get("OMP.downloadSeen")!({
+			targetId: "PAGEx.1",
+			url: "https://other.example/report.pdf",
+			reason: "it started in another tab omp drives",
+		});
 		expect(downloads.list()).toEqual([]);
-	});
-
-	it("gives waiters relay downloads in the order they ended while a lookup is still out", async () => {
-		const saved = path.join(await tempDir("omp-relay-order-"), "a.csv");
-		await Bun.write(saved, "a");
-		const lookup = Promise.withResolvers<unknown>();
-		const { downloads, emit, begin } = fakePageDownloads(() => lookup.promise);
-		await downloads.start();
-		const first = downloads.wait();
-		const second = rejectionOf(downloads.wait());
-		begin("a");
-		begin("b");
-		emit("downloadProgress", { guid: "a", state: "completed", receivedBytes: 1 });
-		emit("downloadProgress", { guid: "b", state: "canceled", receivedBytes: 0 });
-		lookup.resolve({ filePath: saved });
-		expect((await first).path).toBe(saved);
-		expect(String(await second)).toContain("Download canceled: https://example.com/b.csv");
-	});
-
-	it("stops hearing a relay frame's session once the frame detaches", async () => {
-		const { downloads, frame, frames, pageListeners } = fakePageDownloads(async () => ({}));
-		await downloads.start();
-		expect([...frame.client.listeners.keys()]).toEqual(["Page.downloadWillBegin", "Page.downloadProgress"]);
-		frames.pop();
-		pageListeners.get("framedetached")!();
-		expect(frame.client.listeners.size).toBe(0);
-		await downloads.close();
-		expect(pageListeners.size).toBe(0);
+		expect(downloads.timeoutNote(since)).toBe(
+			"a download of https://other.example/report.pdf started but is not this tab's: it started in another tab omp drives",
+		);
 	});
 });
 
@@ -677,6 +784,39 @@ await Promise.withResolvers().promise;`;
 		expect(path.dirname(tracked.path)).toStartWith(path.join(os.tmpdir(), "omp-downloads-"));
 		expect(tracked.bytes).toBe(payload.byteLength);
 		expect(new Uint8Array(await Bun.file(tracked.path).arrayBuffer())).toEqual(payload);
+	});
+
+	it("names and moves a download where the wait asks, and saves a PDF the tab opens as its download", async () => {
+		const pdf =
+			"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+		const server = serve(url => {
+			if (url.pathname === "/file") return attachment();
+			if (url.pathname === "/statement.pdf")
+				return new Response(pdf, { headers: { "content-type": "application/pdf" } });
+			return html(`${LINK}<a id="pdf" href="/statement.pdf">statement</a>`);
+		});
+		const { run, open } = browserHost();
+		const name = `download-${crypto.randomUUID()}`;
+		await open({ name, url: server.url.href });
+		const wanted = await tempDir();
+		const placed = (await run(
+			name,
+			`const pending = tab.waitForDownload({ dir: ${JSON.stringify(wanted)}, filename: "renamed.bin", timeout: 5000 }); await tab.click('#download'); return await pending;`,
+		)) as { path: string; filename: string; state: string };
+		expect(placed).toMatchObject({
+			path: path.join(wanted, "renamed.bin"),
+			filename: "renamed.bin",
+			state: "complete",
+		});
+		expect(new Uint8Array(await Bun.file(placed.path).arrayBuffer())).toEqual(payload);
+
+		const saved = (await run(
+			name,
+			"const pending = tab.waitForDownload({ timeout: 8000 }); await tab.click('#pdf'); return await pending;",
+		)) as { path: string; mimeType: string; state: string };
+		tempDirs.push(path.dirname(saved.path));
+		expect(saved).toMatchObject({ state: "complete" });
+		expect(await Bun.file(saved.path).text()).toBe(pdf);
 	});
 
 	it("answers a click beside a direct waitForDownload with a run that downloads the file", async () => {

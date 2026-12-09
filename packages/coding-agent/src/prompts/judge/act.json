@@ -1,6 +1,6 @@
 {
 	"target": {
-		"instructions": "Which element of `candidates` carries out `intent` on the screen `page` names? Each candidate is an element on screen: `label` is its own text, `near` the text of the card or block around it, `in` the named container holding it, `under` the last heading above it, `url` a link's destination, `value` its current value, `image` that it shows a picture. Elements with the same label differ by `near`, `in` and `under`. Answer `none` when no candidate carries out `intent`.",
+		"instructions": "Which element of `candidates` carries out `intent` on the screen `page` names? Each candidate is an element on screen: `label` is its own text, `near` the text of the card or block around it, `in` the named container holding it, `under` the last heading above it, `menu` the menu items it sits under (outermost first; an item of a closed menu is listed too, and is opened by hovering them), `url` a link's destination, `value` its current value, `image` that it shows a picture. Elements with the same label differ by `near`, `in`, `under` and `menu`. When `intent` names a menu or parent (`under X`, `X › Y`), the element is an item inside it, never X itself. Answer `none` when no candidate carries out `intent`.",
 		"criteria": {
 			"none": "No element of `candidates` carries out `intent`."
 		}

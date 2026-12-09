@@ -512,12 +512,25 @@ function resolveContentCapture(value: TelemetryContentCapture | undefined): Reso
 	return "none";
 }
 
-/** Prefer the active span; inherit a fallback parent without discarding active context values. */
+/**
+ * Prefer the active span, then a configured fallback, then the launcher's W3C
+ * context. Inheriting a parent keeps the active context's other values.
+ */
 export function resolveSpanParentContext(active: OtelContext, fallback: OtelContext | undefined): OtelContext {
-	if (!fallback) return active;
-	const { trace, isSpanContextValid } = otelApi();
+	const { createTraceState, trace, isSpanContextValid } = otelApi();
 	const activeSpan = trace.getSpanContext(active);
 	if (activeSpan && isSpanContextValid(activeSpan)) return active;
+	if (!fallback) {
+		const traceparent = process.env.TRACEPARENT?.trim();
+		if (!traceparent) return active;
+		const { parseTraceParent } = require("@opentelemetry/core") as typeof OtelCore;
+		const remote = parseTraceParent(traceparent);
+		if (!remote) return active;
+		remote.isRemote = true;
+		const tracestate = process.env.TRACESTATE;
+		if (tracestate) remote.traceState = createTraceState(tracestate);
+		return trace.setSpanContext(active, remote);
+	}
 	const fallbackSpan = trace.getSpanContext(fallback);
 	const parent =
 		fallbackSpan && isSpanContextValid(fallbackSpan) ? trace.setSpanContext(active, fallbackSpan) : active;
@@ -1893,12 +1906,13 @@ export interface InstrumentedChatSpanOptions {
  * active span → `finishChatSpan` on success, `failChatSpan` on throw.
  *
  * Short-circuits when `telemetry` is `undefined` so cost / overhead stays at
- * zero for installations without an OTEL SDK.
+ * zero for installations without an OTEL SDK. `onAttempt` sees every
+ * completion, including failures a `retry` replaces, for billing.
  */
 export async function instrumentedCompleteSimple<TApi extends Api>(
 	model: Model<TApi>,
 	ctx: Context,
-	options: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
+	{ onAttempt, ...options }: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
 	span: InstrumentedChatSpanOptions,
 ): Promise<AssistantMessage> {
 	const { telemetry, parent, oneshotKind } = span;
@@ -1945,11 +1959,13 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				// oneshots. `getResponseHeaders` hands the failed attempt's headers to
 				// the retry layer — an AssistantMessage carries none, so this is what
 				// makes `retry-after` on a real 429/529 actually honored.
-				const runOnce = () => {
+				const runOnce = async () => {
 					// Clear first so a previous attempt's `retry-after` can never be
 					// reused for a later failure that arrived without headers.
 					capturedHeaders = undefined;
-					return complete(model, ctx, { ...options, onResponse: captureOnResponse });
+					const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+					onAttempt?.(message);
+					return message;
 				};
 				const message = span.retry
 					? await retryTransientCompletion(runOnce, {
@@ -2044,6 +2060,7 @@ export function finishExecuteToolSpan(
 		readonly status?: ToolStatus;
 		readonly errorMessage?: string;
 		readonly errorObject?: unknown;
+		readonly sanitizeText?: (text: string) => string;
 		readonly toolCallId: string;
 		readonly toolName: string;
 	},
@@ -2066,6 +2083,10 @@ export function finishExecuteToolSpan(
 		toolName: options.toolName,
 	});
 	const status: ToolStatus = options.status ?? (options.isError ? "error" : "ok");
+	const error = options.errorObject instanceof Error ? options.errorObject : undefined;
+	const sanitize = options.sanitizeText;
+	const errorName = error && (sanitize ? sanitize(error.name) : error.name);
+	const errorMessage = error && (sanitize ? sanitize(error.message) : error.message);
 	let errorType: string | undefined;
 	// `status` is the source of truth for the wire-level `error.type`. The
 	// underlying `errorObject` (if any) still gets a `recordException` so the
@@ -2073,21 +2094,26 @@ export function finishExecuteToolSpan(
 	// category (`tool_blocked`, `tool_aborted`, …) instead of the JS class
 	// name. This keeps dashboards groupable on one column.
 	if (status !== "ok") {
-		errorType =
-			status === "error" && options.errorObject instanceof Error
-				? options.errorObject.name || "Error"
-				: STATUS_ERROR_TYPE[status];
+		errorType = status === "error" && error ? errorName || "Error" : STATUS_ERROR_TYPE[status];
 		span.setAttribute(GenAIAttr.ErrorType, errorType);
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
-		const msg =
-			options.errorObject instanceof Error ? options.errorObject.message : (options.errorMessage ?? errorType);
+		const msg = errorMessage ?? options.errorMessage ?? errorType;
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
 		span.setStatus({ code: SPAN_STATUS_OK });
 	}
-	if (options.errorObject instanceof Error) {
-		span.recordException(options.errorObject);
+	if (error) {
+		if (sanitize) {
+			const stack = error.stack;
+			span.recordException({
+				name: errorName ?? "Error",
+				message: errorMessage ?? "",
+				stack: stack && sanitize(stack),
+			});
+		} else {
+			span.recordException(error);
+		}
 	}
 	telemetry?.collector.endTool(span, { status, errorType });
 	span.end();
@@ -2321,7 +2347,8 @@ export function runInActiveSpan<T>(
 ): Promise<T> {
 	if (!span) return fn();
 	const { context, trace } = otelApi();
-	const parentContext = resolveSpanParentContext(context.active(), fallbackParent);
+	const active = context.active();
+	const parentContext = fallbackParent ? resolveSpanParentContext(active, fallbackParent) : active;
 	return context.with(trace.setSpan(parentContext, span), fn);
 }
 

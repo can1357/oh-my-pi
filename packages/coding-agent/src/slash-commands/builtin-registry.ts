@@ -8,12 +8,14 @@ import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
 	buildArgumentCompletions,
+	buildCompactArgumentCompletions,
+	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
-	buildModelSelectorCompletions,
+	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
@@ -71,6 +73,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
 			return command.description;
@@ -89,14 +92,17 @@ function materializeTuiBuiltinSlashCommand(
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
 	const { subcommands, inlineHint } = cmd;
-	// `/mcp` and `/effort` narrow their declarative lists to live session
-	// state so the dropdown never offers a value the handler would reject.
+	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
+	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {
 		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands && runtime && cmd.name === "effort") {
 		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
 		materialized.getInlineHint = buildEffortInlineHint(runtime);
+	} else if (subcommands && runtime && cmd.name === "compact") {
+		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
@@ -107,8 +113,8 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.name === "switch"
-						? buildModelSelectorCompletions(runtime)
+					: runtime && cmd.modelArgument
+						? buildModelRoleCompletions(runtime)
 						: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
@@ -158,7 +164,12 @@ export async function executeBuiltinSlashCommand(
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(
+				runtime.ctx.composer,
+				runtime.input?.richText ?? parsed.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
 		} else {
 			clearSubmittedText(runtime);
 		}

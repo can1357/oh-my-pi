@@ -1,4 +1,5 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -26,7 +27,7 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "./path-utils";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { toPathList } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
@@ -147,6 +148,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			},
 		);
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] =>
+		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
@@ -201,8 +204,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		params: typeof findSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
 			const keys = undeclared.map(key => `\`${key}\``).join(", ");
@@ -318,6 +323,12 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
+			// An empty result after delimiter recovery split one entry must say so,
+			// or a parsing effect reads as proof of absence (issue #12179).
+			const splitNote =
+				rawPatternInputs.length > effectivePaths.length && effectivePaths.some(entry => /\s/.test(entry))
+					? `\`path\` was split into ${rawPatternInputs.length} entries: ${rawPatternInputs.map(entry => `\`${entry}\``).join(", ")}; to match a space inside one name, use \`?\``
+					: undefined;
 
 			const buildResult = (
 				files: string[],
@@ -339,6 +350,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					// absence — never emit the definitive "No files found" claim next
 					// to a timeout notice (the two statements contradict each other).
 					const parts = opts?.timedOut ? [] : ["No files found matching pattern"];
+					if (splitNote) parts.push(splitNote);
 					if (notice) parts.push(notice);
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up

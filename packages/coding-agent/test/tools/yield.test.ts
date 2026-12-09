@@ -287,6 +287,30 @@ describe("YieldTool", () => {
 			expect(result.details).toEqual({ data: { n: 4 }, status: "success", error: undefined });
 		});
 
+		it("pinpoints a trailing brace in JSON-string data and asks for the object itself", async () => {
+			const tool = makeTool({ type: "object", properties: { answer: { type: "string" } }, required: ["answer"] });
+			const json = JSON.stringify({ answer: 'a quote " and a brace } before a trailing \\' });
+			const submission = tool.execute("call-malformed-data", { data: `${json}}` });
+			await expect(submission).rejects.toThrow(/`data` is a string of malformed JSON/);
+			await expect(submission).rejects.toThrow(
+				new RegExp(`complete after ${json.length} characters, but more follow.*"}"`),
+			);
+			await expect(submission).rejects.toThrow(/Send `data` as the object itself/);
+		});
+
+		it("does not prescribe an array when malformed JSON-string data could match an object branch", async () => {
+			const tool = makeTool({
+				anyOf: [
+					{ type: "array", items: { type: "number" } },
+					{ type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+				],
+			});
+			const submission = tool.execute("call-malformed-union-data", { data: '{"n":4}}' });
+			await expect(submission).rejects.toThrow(/Send `data` as the object or array itself, not a JSON string/);
+			const corrected = await tool.execute("call-corrected-union-data", { data: { n: 4 } });
+			expect(corrected.details).toMatchObject({ status: "success", data: { n: 4 } });
+		});
+
 		it("arg validation serializes object payloads for string-typed output fields", () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			expect(
@@ -412,9 +436,9 @@ describe("YieldTool", () => {
 		it("validates per-label sub-schemas with retry feedback and resets the budget after a valid section (#3870)", async () => {
 			const tool = makeTool(REVIEW_SCHEMA);
 			const finding = { title: "bug", body: "details" };
-			await expect(tool.execute("call-bad-1", { type: ["findings"], data: "just text" } as never)).rejects.toThrow(
-				/Section "findings" does not match schema.*2 retry attempt\(s\) remain/,
-			);
+			const prose = tool.execute("call-bad-1", { type: ["findings"], data: "just text" } as never);
+			await expect(prose).rejects.toThrow(/Section "findings" does not match schema.*2 retry attempt\(s\) remain/);
+			await expect(prose).rejects.not.toThrow(/JSON string/);
 			await expect(
 				tool.execute("call-bad-2", { type: ["findings"], data: JSON.stringify({ findings: [finding] }) } as never),
 			).rejects.toThrow(/1 retry attempt\(s\) remain/);
@@ -570,6 +594,19 @@ describe("YieldTool", () => {
 				/Section "findings" does not match schema: review\/summary: must be at most 3 characters/,
 			);
 			await expect(invalid).rejects.toThrow(/`data`.*decoded value.*not a JSON string/);
+		});
+
+		it("reports malformed JSON-string sections without treating an invalid prefix as a complete array", async () => {
+			const tool = makeTool({
+				type: "object",
+				properties: { rows: { type: "array", items: { type: "array", items: { type: "number" } } } },
+			});
+			const submission = tool.execute("call-malformed-section", { type: ["rows"], data: " [1,]]" });
+			await expect(submission).rejects.toThrow(
+				/Section "rows" does not match schema.*`data` is a string of malformed JSON: JSON Parse error/,
+			);
+			await expect(submission).rejects.toThrow(/Send `data` as the array itself/);
+			await expect(submission).rejects.not.toThrow(/but more follow/);
 		});
 
 		it("keeps a string section's own violations when its text happens to parse as JSON", async () => {

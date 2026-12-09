@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
+import type { LspIdentitySplit } from "./mux/protocol";
 import type { WatchedFilesForwarder } from "./watched-files";
 
 // =============================================================================
@@ -369,6 +370,8 @@ export interface LspTransport {
 	readonly pid?: number;
 	/** Present and true on daemon-shared links; `lsp reload` uses it to request a shared-server restart. */
 	readonly sharedMux?: boolean;
+	/** Daemon-shared links only: why the daemon started a new identity next to a unit of the same command. */
+	readonly identitySplit?: LspIdentitySplit;
 	kill(): void;
 	peekStderr(): string;
 }
@@ -466,12 +469,19 @@ export interface LspClient {
 	startedAt?: number;
 	/** Serializes outbound JSON-RPC writes to the server process. */
 	writeQueue: Promise<void>;
-	/** Tracks active work-done progress tokens from the server */
-	activeProgressTokens: Set<string | number>;
+	/** Open work-done progress tasks from the server (`$/progress` begun, not yet ended), by token. */
+	activeProgressTokens: Map<string | number, LspWorkProgress>;
 	/** Resolves when the server's initial project loading completes (or after timeout) */
 	projectLoaded: Promise<void>;
 	/** Call to signal that project loading has completed */
 	resolveProjectLoaded: () => void;
+}
+
+/** A work-done progress task a server has begun and not yet ended (e.g. project import, indexing). */
+export interface LspWorkProgress {
+	title: string;
+	message?: string;
+	percentage?: number;
 }
 
 /** LSP `FileChangeType` values for workspace/didChangeWatchedFiles notifications. */

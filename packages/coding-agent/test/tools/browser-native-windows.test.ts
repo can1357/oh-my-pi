@@ -1,6 +1,11 @@
 import { describe, expect, test, vi } from "bun:test";
 import type { DesktopRosterWindow } from "@oh-my-pi/pi-natives";
-import { FrontTab, NativeWindowWatch, readTabFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/native-windows";
+import {
+	FrontTab,
+	type NativeCallOptions,
+	NativeWindowWatch,
+	readTabFrame,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/native-windows";
 import * as nativeWindows from "@oh-my-pi/pi-coding-agent/tools/browser/native-windows";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
@@ -54,11 +59,18 @@ function watchWith(
 		async () => (front = fronts.length > 0 ? fronts.shift() : front),
 		() => rosters.shift(),
 		browserPid,
+		async () => [],
+		{ describe: async () => undefined },
 	);
 }
 
-async function call(watch: NativeWindowWatch, before = false, after = false): Promise<string[]> {
-	watch.beginCall(before);
+async function call(
+	watch: NativeWindowWatch,
+	before = false,
+	after = false,
+	options: NativeCallOptions = {},
+): Promise<string[]> {
+	watch.beginCall(before, options);
 	return await watch.endCall(after);
 }
 
@@ -256,13 +268,74 @@ describe("browser native-window report", () => {
 	const picker = [pickerAt(), TAB_WINDOW];
 	const bubble = [win(38, { x: 120, y: 90, width: 320, height: 180 }), TAB_WINDOW];
 	test.each([
-		[picker, "popup list or picker", "computer.screenshot() shows it (window 31, 240x180)"],
-		[[sheet, TAB_WINDOW], "a dialog over the tab", "computer.window(32) (600x420)"],
-	] as const)("reports %j with the computer tool handle", async (roster, kind, handle) => {
-		const lines = await call(watchWith([tab, [...roster]]));
+		[picker, "popup list or picker", "popup 31 (240x180)", "computer.screenshot() shows it"],
+		[[sheet, TAB_WINDOW], "a dialog over the tab", "popup 32 (600x420)", "computer.window(32)"],
+	] as const)("reports %j with the computer tool handle when it has one", async (roster, kind, handle, computer) => {
+		const lines = await call(watchWith([tab, [...roster]]), false, false, { computer: true });
 		expect(lines).toHaveLength(1);
 		expect(lines[0]).toContain(kind);
 		expect(lines[0]).toContain(handle);
+		expect(lines[0]).toContain(computer);
+		const [plain] = await call(watchWith([tab, [...roster]]));
+		expect(plain).toContain(handle);
+		expect(plain).not.toContain("computer.");
+	});
+
+	test("names a popup to the running call as soon as it shows, with its accessibility text", async () => {
+		const prompt = win(38, { x: 120, y: 90, width: 320, height: 180 });
+		let roster = [TAB_WINDOW];
+		const described: string[] = [];
+		const watch = new NativeWindowWatch(
+			async () => FRAME,
+			async () => true,
+			() => roster,
+			BROWSER,
+			async () => [],
+			{
+				describe: async id => {
+					described.push(id);
+					return {
+						title: "Download multiple files",
+						text: "This site tried to download multiple files automatically",
+						buttons: ["Allow", "Block"],
+						page: false,
+					};
+				},
+			},
+		);
+		const shown = Promise.withResolvers<string>();
+		watch.beginCall(false, { notice: text => (shown.resolve(text), true) });
+		roster = [prompt, TAB_WINDOW];
+		const text = await shown.promise;
+		expect(described).toEqual(["38"]);
+		expect(text).toContain("During this call");
+		expect(text).toContain("Chrome's multiple-downloads prompt");
+		expect(text).toContain('"This site tried to download multiple files automatically"');
+		expect(text).toContain('Buttons: "Allow", "Block"');
+		expect(text).toContain("browser.allowDownloads(origin)");
+		expect(text).toContain('browser.answerChromeDialog("38", "<button>")');
+		expect(text).not.toContain("computer.");
+		// Named once: the call's end does not repeat it.
+		expect(await watch.endCall()).toEqual([]);
+	});
+
+	test("hands a popup named after the call stopped taking notices to its result", async () => {
+		let roster = [TAB_WINDOW];
+		const watch = new NativeWindowWatch(
+			async () => FRAME,
+			async () => true,
+			() => roster,
+			BROWSER,
+			async () => [],
+			{ describe: async () => "denied" },
+		);
+		const asked = Promise.withResolvers<void>();
+		watch.beginCall(false, { notice: () => (asked.resolve(), false) });
+		roster = [win(38, { x: 120, y: 90, width: 320, height: 180 }), TAB_WINDOW];
+		await asked.promise;
+		const lines = await watch.endCall();
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("lacks macOS Accessibility permission");
 	});
 
 	test("ignores other apps' windows, system prompts and invisible overlays", async () => {
@@ -386,7 +459,7 @@ describe("browser native-window report", () => {
 		expect(await call(watch)).toEqual([]);
 		const [line] = await call(watch);
 		expect(line).toStartWith(
-			"The browser opened a dialog over the tab (print, save, sign-in, passkey or permission) after the previous browser call returned.",
+			"After the previous browser call returned, the browser showed a dialog over the tab outside the page: popup 38 (320x180).",
 		);
 		expect(await call(watch)).toEqual([]);
 	});
@@ -423,7 +496,7 @@ describe("browser native-window report", () => {
 		const watch = watchWith([tab, tab, tab, [panel, TAB_WINDOW]]);
 		await call(watch);
 		const [line] = await call(watch, true, true);
-		expect(line).toContain("a floating panel during this call");
+		expect(line).toContain("During this call, the browser showed a floating panel");
 	});
 
 	test("asks the tab list while a dialog keeps the page from answering", async () => {
@@ -600,8 +673,8 @@ describe("front tab by the browser's tab list", () => {
 			() => rosters.shift(),
 			BROWSER,
 		);
-		const [line] = await call(watch);
-		expect(line).toContain("computer.window(42)");
+		const [line] = await call(watch, false, false, { computer: true });
+		expect(line).toContain("popup 42");
 	});
 
 	test("takes no proof from the screen origin, an ambiguous match or a window of another or unknown process", async () => {

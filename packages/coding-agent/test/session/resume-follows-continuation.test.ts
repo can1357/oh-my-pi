@@ -5,7 +5,11 @@ import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import {
+	findRpcOpenSessionTarget,
+	openRpcSession,
+	type RpcOpenSessionSession,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { findSessionContinuation, type SessionContinuation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -55,8 +59,8 @@ let agentDir: TempDir;
 let tempDir: TempDir;
 
 beforeEach(() => {
-	agentDir = TempDir.createSync("@omp-resume-continuation-agent-");
-	tempDir = TempDir.createSync("@omp-resume-continuation-");
+	agentDir = TempDir.createSync("omp-resume-continuation-agent-");
+	tempDir = TempDir.createSync("omp-resume-continuation-");
 	setAgentDir(agentDir.join("agent"));
 });
 
@@ -255,7 +259,8 @@ async function rpcOpens(): Promise<string[]> {
 		newSession: async () => true,
 		switchSession: async (sessionPath: string) => switchedTo.push(sessionPath) > 0,
 	} as unknown as RpcOpenSessionSession;
-	expect((await openRpcSession(host, tempDir.path())).resumed).toBe(true);
+	const target = await findRpcOpenSessionTarget(host, { sessionDir: tempDir.path() });
+	expect((await openRpcSession(host, target)).resumed).toBe(true);
 	return switchedTo;
 }
 
@@ -490,7 +495,7 @@ describe("--resume of a session that continued in a sibling file", () => {
 		const { original, continuation } = await moveOff();
 		const byId = await argsFor("id", original);
 		// Another session's journal now sits at the original's path.
-		using otherDir = TempDir.createSync("@omp-resume-continuation-other-");
+		using otherDir = TempDir.createSync("omp-resume-continuation-other-");
 		await Bun.write(original, await Bun.file(await createSession(otherDir)).text());
 		const otherId = await readSessionHeaderId(original);
 		expect(otherId).not.toBe(byId.resume);

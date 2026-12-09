@@ -244,6 +244,8 @@ const telemetryConfigCodec: RpcCodec<AgentTelemetryConfig> = {
 	decode: data => {
 		ensureWorkerContextManager();
 		if (typeof data !== "object" || data === null) return data;
+		// Root worker spans inherit the captured context on main, not the worker's launcher env.
+		Reflect.set(data, "parentContext", otelApi().ROOT_CONTEXT);
 		for (const key of DETACHED_HOOKS) {
 			const hook: unknown = Reflect.get(data, key);
 			if (typeof hook !== "function") continue;

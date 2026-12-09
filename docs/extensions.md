@@ -256,7 +256,30 @@ pi.registerProvider("google-generative-ai", {
 
 These overrides last only while the registration is active. Unregistering the provider or unloading the extension restores the built-in behavior. Subagents in worker threads run these hooks on the main thread. Thread-local stream state, such as `providerSessionState`, stays in the worker.
 
-Extension-registered providers (`registerProvider`) can supply `fetchDynamicModels` for runtime model discovery; these fetches are hard-bounded to a 15-second timeout (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS` in `model-provider-discovery.ts`) so a hung endpoint cannot stall discovery.
+#### Lending credentials
+
+`credentials` adds OAuth logins that something else keeps fresh, such as a CLIProxyAPI server or a vault, to a provider's pool. They sit beside the logins omp stores or its auth broker serves and are selected, rotated, and rate-limited the same way:
+
+```ts
+pi.registerProvider("openai-codex", {
+	credentials: {
+		list: async () => [{ key: "team.json", credential: { access, expires, email, accountId } }],
+		fetch: async key => readLogin(key), // current tokens, or null once the login is gone
+		pollMs: 60_000,
+	},
+});
+```
+
+- omp never persists a lent login, never sends it to an auth broker, and never refreshes it: the row holds no refresh token. When its access token is within the provider's refresh window, or the provider rejects it, omp calls `fetch(key)` and uses the token returned. If the source fails, returns the same token, or returns an expired one, omp keeps an unexpired token in service and otherwise skips the login for a while. A source failure never disables a login.
+- `list()` runs at registration, every `pollMs` (default 60 s), and on credential revalidation. Logins it stops listing leave the pool. A failed listing keeps the logins it listed before. Startup does not wait for the first listing, so a provider whose only logins are lent has none for the first moments, and a credential-scoped catalog such as `openai-codex` is only discovered once a login exists.
+- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists.
+- A lent login for an account omp already holds is hidden behind the stored one. Fill `email` and the provider's org or account fields the way its `/login` would, so the accounts match (`openai-codex`: `accountId` and `orgId` set to the ChatGPT account id; `anthropic`: `accountId`, `orgId` set to the organization UUID, `orgName`).
+- Disabling a lent login, or logging out of its provider, hides it until its source lends a different access token. Its rate-limit blocks stay in memory.
+- Usage for lent logins is probed from this machine, never through the broker; `omp usage` and the status line show them beside the broker's accounts.
+
+Sources run on the main thread. Subagent workers use their logins through the main thread's credential pool.
+
+Extension-registered providers (`registerProvider`) can supply `fetchDynamicModels` for runtime model discovery; these fetches are hard-bounded to a 15-second timeout (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS` in `model-provider-discovery.ts`) so a hung endpoint cannot stall discovery. A successful roster is cached for two hours before the next fetch; a failed or partial one is retried after five minutes.
 
 A provider's `apiKey` (a literal key or an environment variable name) normally overrides any stored OAuth or `/login` credential for that provider. When the registration also supplies `oauth`, `apiKey` becomes a fallback instead: the key the user saved with `/login` wins, and `apiKey` is used only when no stored login credential exists. This keeps an unset env-var name from being sent as the literal key. Registering a built-in provider id with both `oauth` and a gateway `apiKey` therefore lets a stored upstream credential take precedence over the gateway key.
 
@@ -438,15 +461,18 @@ Handlers and tool `execute` receive `ctx` with:
 - `models` (read-only model query — see below)
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
 - `getContextUsage()`
-- `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
+- `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
+- `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context; a running task job carries `completionPercent` (0–100), the subagent's latest self-estimate from `task.completionProbe`, once it reports one
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape with `options` re-measured for the tier currently selected in the slider, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
+- `resolveToolApproval(approvalId, answer)`: answer the pending tool approval whose `tool_approval_requested` event carried `approvalId` (`"once" | "session" | "deny" | { grant, always }`, as in the approval dialog); the host's dialog closes and notes that an extension answered. Returns `false` when the call is not pending (unknown, already answered, aborted, or not `answerable`) or the prompt does not offer the answer
+- `getPendingToolApprovals()`: approvals still awaiting an answer, oldest first, in the `tool_approval_requested` shape, with the call's live `signal`
 - `openPlanReview()`: open the interactive plan review on the newest plan file, like `/plan-review`; resolves `true` once a review awaits an answer, without waiting for a choice. An already-open review is kept rather than replaced. Unlike `/plan-review` it never aborts work: it resolves `false`, silently, while the agent is streaming or compacting, when plan mode is inactive, or when no non-empty plan file exists
-- `sessionModes` (interactive TUI sessions only; `undefined` in print, JSON, RPC, ACP, and subagents): direct control of the built-in plan, vibe, goal, and loop modes without slash commands or dialogs. `getState()` returns a detached snapshot (`plan`/`goal`: `inactive | active | paused`, `vibe`: `inactive | active`, `loop`: `inactive | active | paused`, plus the plan file and goal objective/budget), so an extension that loaded late can read the current state. `set(request)` runs one explicit transition: `{ mode: "plan" | "vibe", action: "enter" | "exit" }`, `{ mode: "goal", action: "enter", objective, tokenBudget? }`, `{ mode: "goal", action: "pause" | "resume" | "drop" }`, `{ mode: "loop", action: "enter", prompt?, limit?, condition? }`, or `{ mode: "loop", action: "exit" }`. Requesting a state that already holds returns `{ ok: true, changed: false }`. Refusals return `{ ok: false, code, message, state }` with `code` `busy` (a turn, compaction, or another mode transition is running; the session is still restoring its saved modes, as during `session_start` or a session switch; or a completed goal is still being torn down), `conflict` (another mode blocks it, as with the slash commands), `disabled` (`extensionHandlers.modeControl` off, or `plan.enabled` / `goal.enabled` off), or `invalid_request`. No transition submits a prompt — send one separately; goal continuation and loop repetition start once the next turn ends. Loop `prompt` is the text repeated after each turn (without it, the user's next typed prompt); on an active loop it replaces that text, and `enter` on a paused loop resumes it. Plan `exit` leaves plan mode fully, restoring tools and model, without approving the plan or deleting its draft. Setting `extensionHandlers.modeControl: false` refuses every `set()` while `getState()` and `mode_changed` keep working.
+- `sessionModes` (interactive TUI sessions only; `undefined` in print, JSON, RPC, ACP, and subagents): direct control of the built-in plan, vibe, goal, and loop modes without slash commands or dialogs. `getState()` returns a detached snapshot (`plan`/`vibe`: `inactive | active`, `goal`/`loop`: `inactive | active | paused`, plus the plan file and goal objective/budget), so an extension that loaded late can read the current state. `set(request)` runs one explicit transition: `{ mode: "plan" | "vibe", action: "enter" | "exit" }`, `{ mode: "goal", action: "enter", objective, tokenBudget? }`, `{ mode: "goal", action: "pause" | "resume" | "drop" }`, `{ mode: "loop", action: "enter", prompt?, limit?, condition? }`, or `{ mode: "loop", action: "exit" }`. Requesting a state that already holds returns `{ ok: true, changed: false }`. Refusals return `{ ok: false, code, message, state }` with `code` `busy` (a turn, compaction, or another mode transition is running; the session is still restoring its saved modes, as during `session_start` or a session switch; or a completed goal is still being torn down), `conflict` (another mode blocks it, as with the slash commands), `disabled` (`extensionHandlers.modeControl` off, or `plan.enabled` / `goal.enabled` off), or `invalid_request`. No transition submits a prompt — send one separately; goal continuation and loop repetition start once the next turn ends. Loop `prompt` is the text repeated after each turn (without it, the user's next typed prompt); on an active loop it replaces that text, and `enter` on a paused loop resumes it. Plan `exit` leaves plan mode fully, restoring tools and model, without approving the plan or deleting its draft. Setting `extensionHandlers.modeControl: false` refuses every `set()` while `getState()` and `mode_changed` keep working.
 
    ```ts
    pi.registerCommand("mission", {
@@ -459,10 +485,14 @@ Handlers and tool `execute` receive `ctx` with:
    ```
 
 - `getSystemPrompt()`
+- `skills` — the session's skills, read-only and live (reflects skill reloads and re-pointing); skills hidden from the listing are included
+- `hideSkill(name)` / `unhideSkill(name)` — hide a skill (exact name) from the system prompt's `<skills>` listing and from the skill notices, for this session only (never persisted). A hidden skill stays loadable: `/skill:<name>` and `skill://<name>` keep working. Subagents spawned afterwards see it hidden too. Before the first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable (provider cache intact) until its next rebuild, and a skill shown again is announced by the skill notice
 - `isProjectTrusted()` — always `true`; OMP does not ask for per-directory trust before loading project inputs
 - `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
+- `startAsyncJob(label, run, options?)` (optional; absent without a session job manager; see below)
+- `startAgent(spec, run)` (optional; absent without a session job manager; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
 - `annotations`: `/annotate` as an API, for boards and remote clients. `submit({ source, notes, deliver?, review?, focus? })` builds the feedback `/annotate` would and delivers it without any UI; `open({ source, deliver?, focus? })` mounts the annotation overlay on the source and resolves with the operator's notes (`undefined` when dismissed; `mode === "tui"` only). Text sources are `{ kind: "text", text, label? }`, `{ kind: "file", path }` (resolved against the live session cwd), or `{ kind: "last" }`; diff sources are `{ kind: "diff", diff, label? }`, `{ kind: "uncommitted" }`, or `{ kind: "pr", ref }` (`ref` is a GitHub PR or GitLab MR URL, `pr://owner/repo/N`, or `mr://<host>/<group>/<project>/N/diff`). `review`/`focus` apply to diff sources only (a type error on text sources). Text notes are `{ note, line?, quote? }` (1-based; whole-source when omitted, and the quoted line is filled in); diff notes are `{ path, note, line?, side?, occurrence?, rawLine? }` (`side` defaults to `"new"`; `rawLine` is the diff row including its `+`/`-`/space prefix). Notes that do not match their source reject rather than being dropped. `text` and `diff` sources are frozen snapshots of what you pass; `file`, `last`, `uncommitted`, and `pr` are re-read at call time and line numbers are matched against the current content, so pass `quote`/`rawLine` to reject a note (naming it) when that content drifted. `deliver` defaults to `"auto"`: pasteable notes go into the composer when the interactive TUI editor is available and are sent otherwise; an LLM review request (`review: true` on a diff) is always sent. Sending uses `pi.sendUserMessage` and queues as a follow-up while the agent is streaming. `"paste"`/`"send"` force a channel and `"none"` only returns `text`. The result is discriminated by `kind`: `"text"` carries `TextReviewAnnotation[]` and, after `open`, `editedText` when the operator replaced the source in the external editor (the feedback then refers to that text); `"diff"` carries `CodeReviewAnnotation[]` and `review` (whether `text` is an LLM review request). Both carry the rendered `text` and the `delivered` channel.
   Explicit paste requires `ctx.ui.supportsEditor === true`: the TUI and non-headless RPC expose composers; ACP and no-op UI contexts do not. Supplied diffs used for LLM review reject above 50,000 characters or 20 reviewable files before delivery, and `open` rejects such a patch before mounting the overlay; split larger patches into smaller requests. Notes-only submissions do not have this review-prompt bound.
@@ -495,6 +525,62 @@ Hooks may start a side turn, including from delayed callbacks. Only `context`, `
 Tool calls are always discarded rather than executed. Pass `tools: false` to remove tool definitions after context transforms and set `toolChoice: "none"` at the provider boundary. Omitting it preserves `/btw`'s tool catalog for prompt-cache reuse; disabling it may reduce cache hits. Bedrock Converse rejects tool opt-out if the transformed history still contains tool calls or results. Existing context/provider hooks still run. It is not a sandbox or a guarantee that arbitrary extension hooks have no side effects. Model inference consumes the configured provider's resources. `dedupeReply` defaults to `true`, collapses runs of more than three identical lines, and caps the returned reply at 4 KiB. Set it to `false` to disable those transformations; `replyText` is still trimmed. Callers should use `replyText` for the final result.
 
 Use `history` only for detached prior side-turn messages; it is cloned with `structuredClone`, so pass cloneable message data. A `conversationKey` keeps related side turns on one provider lineage. Rotate it after cancellation or failure before retrying. A side turn also rejects with a retryable error if its session or exact model instance changes before dispatch; callers should retry from a new current-context snapshot rather than reuse the old one.
+
+### Agent-visible jobs (`ctx.startAsyncJob`)
+
+`ctx.startAsyncJob(label, run, options?)` runs `run` as a background job of the session's agent (also when called from an advisor's tool hooks) and returns its job id at once. The job is listed by `wait`, `proc://` and the job list like a native background job. Cancelling it (`cancel`, the job list, `ctx.cancelAsyncJob`) aborts `signal`; the string `run` resolves to is delivered to the agent as the job's result, and a rejection fails the job with its message. A result or message larger than `tools.artifactSpillThreshold` (50 KB by default) keeps its head and tail and links the full text, saved as a session artifact, as a `bash` result does.
+
+```ts
+const jobId = ctx.startAsyncJob?.(
+	"remote build",
+	async ({ signal, isShutdown, reportProgress }) => {
+		const build = await queue.submit(target, { signal });
+		for await (const line of build.log()) await reportProgress(line);
+		return await build.summary();
+	},
+	{ intent: "Build the release on the build farm" },
+);
+```
+
+`options.intent` is the one-line purpose job views show next to the label. The label and intent are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `reportProgress(text)` replaces the job's progress text, which job views show as its output while it runs; only its last 50 KB (at most 3000 lines) is kept. `signal` also aborts when the session ends; `isShutdown()` is then `true`, so work running elsewhere can be left to finish rather than cancelled. `startAsyncJob` throws when the session's running-job limit (`async.maxJobs`) is reached. Jobs are not persisted: they end with the session.
+
+### Agents that run elsewhere (`ctx.startAgent`)
+
+`ctx.startAgent(spec, run)` shows an agent the extension drives elsewhere (a remote host, a job queue, another harness) as a subagent of the session's agent, the way a background `task` spawn is shown. It resolves with `{ id, jobId, close }` once the agent is registered.
+
+```ts
+const { id } = await ctx.startAgent!(
+	{
+		name: "RemoteReviewer",
+		agent: "reviewer",
+		description: "Review PR 42 on the review farm",
+		task: "Review PR 42",
+		model: "remote/review-model",
+		onMessage: ({ from, text }) => farm.steer(runId, `${from}: ${text}`),
+	},
+	async ({ signal, isShutdown, append, setActivity }) => {
+		const run = await farm.start(runId, { signal });
+		for await (const event of run.events()) {
+			if (event.message) append(event.message); // user, assistant and tool-result messages
+			if (event.activity) setActivity(event.activity);
+		}
+		return await run.report();
+	},
+);
+```
+
+- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript, and the tray's stop kills it.
+- omp keeps its transcript from the messages `run` appends, beside the session's other subagent transcripts. `agent://<id>`, `history://<id>`, the Agent Hub transcript view and RPC `get_subagent_messages` read it during and after the run, and after a restart. Tokens, requests, cost, tool counts and active time in its progress come from the appended assistant messages and its turns.
+- `run`'s string is its result, written to `agent://<id>` and delivered to the agent; a rejection fails it. Both are capped like `startAsyncJob`'s. `run` should honour `signal`; a turn ends at its abort either way, and a late result is dropped.
+- Messages sent while a turn runs reach `spec.onMessage`: from agents (`write agent://<id>`, peer messaging, with `broadcast: true` for a main-agent broadcast) and from the operator (Agent Hub chat, the tray composer, collab chat, RPC `steer_subagent`, with `from: "user"` and `operator: true`). Throwing there fails that send with the error; without `onMessage` the agent refuses direct messages mid-turn. A broadcast it cannot take (no `onMessage`, or between turns) is dropped rather than reported as failed. The agent cannot message back: its results reach its owner as job results, and a peer `wait`ing on a reply from it is told so.
+- omp records what the operator types to it as a user message in its transcript; set `spec.recordOperatorMessages: false` when the remote side echoes those into what `run` appends. Messages from other agents are not recorded; `append` them if the remote side does not.
+- Without `spec.onFollowUp`, the agent is parked once `run` settles: its transcript stays readable, but it cannot be revived or messaged. Start a new agent to continue.
+- With `spec.onFollowUp(message, turn)`, a turn that completes or fails leaves the agent idle, with no timeout. A direct or operator message to an idle agent starts the next turn: a new `task` job running `onFollowUp`, appending to the same transcript and delivering its result to the owner like the first. A message sent while a turn is ending is refused with a retry hint. RPC `steer_subagent`, like for local subagents, reaches only a running turn.
+- `close()` ends the agent for good, parked rather than killed, for when its remote side is gone or done: a running turn is cancelled (its result dropped), an idle agent stops taking messages.
+- Any other cancel or kill ends it as `aborted`. When the top-level session ends, a running turn's `signal` aborts with `isShutdown()` `true` and the agent, running or idle, is parked without a kill. When a subagent's session ends (its run finished or it was killed), its extension's running turns are cancelled like its other jobs and end `aborted`, while idle ones are parked. If the extension runs in a subagent worker that dies, its agents are parked (or aborted without a transcript).
+- `name` is cleaned and made unique like a `task` subagent's name; `agent` (the type label beside the name), `description` and `model` are display-only and cut to one line (a model named by appended assistant messages replaces `model`).
+
+`startAgent` rejects, leaving nothing registered, when the session's running-job limit is reached.
 
 ### Live voice on your own peer (`ctx.startLive`)
 
@@ -712,21 +798,32 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 ### Tool lifecycle
 
-- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by concurrency scheduling, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
+- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
-- `tool_approval_requested` / `tool_approval_resolved` (observability; emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs)
+- `tool_approval_requested` / `tool_approval_resolved` (emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs; see [Answering tool approvals](#answering-tool-approvals))
 
 `tool_call` and `tool_result` identify the call with `toolCallId`. When a JS or Python eval cell or kernel-defined tool calls a session tool, both events also carry `parentToolCallId`: the ID of the invocation that made the nested call, not the ID of the eval that defined the tool. Direct calls omit this field.
 
 `tool_result` is middleware-style: handlers run in extension order and each sees prior modifications. Distinct non-blank `additionalContext` from every handler is preserved in registration order (repeats, compared ignoring surrounding whitespace, are dropped) and delivered before that call's `tool_call` context.
+
+### Answering tool approvals
+
+An extension can answer the approval prompts a user would otherwise answer at the host, for example to relay them to a phone:
+
+- `tool_approval_requested` carries the rendered `prompt` (`full`, `compact`, the `session` label when the call can be approved for the session, and `always-ask-cached` `grants`) and `safetyChecks`. Answer with `ctx.resolveToolApproval(event.approvalId, answer)`. `session` and grant answers have the same effect as in the dialog: a session approval, or a grant recorded for the session or (`always: true`) across sessions.
+- The first answer wins. The host's dialog stays open alongside the extension; when the extension answers first the dialog closes and the host shows a notice, and a later `resolveToolApproval` call returns `false`. `tool_approval_resolved` reports `by: "local" | "extension"` (`local` also covers aborts and headless refusals), and the session journal's `tool_approval_resolved` entry records the same `by`.
+- The dialog opens after every `tool_approval_requested` handler returns, so hand long work (a remote round-trip) off instead of awaiting it. A `resolveToolApproval` call made inside the handler answers before any dialog opens; the host still shows that an extension answered. The event carries the call's `signal`: when the call is aborted, the host stops waiting on handlers at once and the prompt closes, so a later `resolveToolApproval` returns `false`; pass the signal to remote work so it stops too. An answer that arrives while the turn is being aborted is discarded and the call takes the abort path. That holds even when `resolveToolApproval` returned `true`. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite it: `approved`, in the event and in the journal, reports the answer, and the call's tool result shows the abort.
+- Extensions only race a dialog the user can see. `tool_approval_requested` reports `answerable: false`, and `resolveToolApproval` returns `false`, for hosts without a UI (print, JSON, `--no-ui`, where the call fails closed as before), for calls with provider safety checks, and for prompts raised by `tools.restrictedFolders`; only the host answers those.
+- Answers are keyed by `approvalId`, which is unique within the runner; the provider's `toolCallId` is reported for information only, since concurrent agent loops sharing a runner (advisors) can reuse it. `tool_approval_resolved` carries the same id.
+- `getPendingToolApprovals()` lists what is still open, for an extension that loaded or reconnected late. Each entry keeps its live `signal`, so remote work started from a listing stops when the call is aborted. Approvals an eval prelude asks for are reported, listed and answerable the same way as a tool's, with the prelude's name as `toolName`.
 
 ### Plan review lifecycle
 
 - `plan_review_requested` reports an interactive plan review with its `reviewId`, session, title, plan path and content, plus the choices in display order. Choice ids are stable (`execute`, `compact`, `keep`, `refine`, `save`); labels may change, and `keep` carries the current token count measured against the context window of the tier selected when the review opened (moving the slider re-measures it; read `ctx.getPendingPlanReview()` for the current state). An extension can answer it with `ctx.resolvePlanReview(...)` while the terminal picker stays live; the first answer wins. `save` writes the plan under the default file name without opening the path prompt and leaves the review open, still answerable (it fires no `plan_review_resolved`). The overlay shows Refine only while the plan has comments; `refine` with `input.feedback` is accepted either way.
 - An approval answered by an extension runs on the tier named by `input.role`, or the one currently selected in the overlay's model slider when `role` is omitted; `plan_review_requested` lists the selectable `tiers` (`role`, `provider`, `model`, and `thinkingLevel` when the role pins one; absent when fewer than two resolve). The approval executes the plan as it is at pick time: in-overlay edits if any, otherwise the plan file re-read from disk. That can differ from the reported `planContent`; an extension may write the plan file before answering to execute its own revision.
 - Tier order follows the configured role cycle, not the selected tier. The slider initially selects `default` when available; a remote `input.role` updates the displayed tier and commits the answer, preventing later terminal input from changing it.
-- `plan_review_resolved` reports how that review closed, with the selected choice id (or `undefined` when dismissed or cancelled by a session switch, a replacement review, or shutdown) and `by: "local" | "extension"`. It fires when the overlay actually closes, after every `plan_review_requested` handler has returned, so `plan_review_requested` handlers should hand off long work (a remote round-trip, a `ctx.ui` dialog) instead of awaiting it.
+- `plan_review_resolved` reports how that review closed, with the selected choice id (or `undefined` when dismissed or cancelled by a session switch, a replacement review, or shutdown) and `by: "local" | "extension"`. An operator answering the host's mirrored picker from a writable collab guest counts as `"local"`, not an extension answer. The event fires when the overlay actually closes, after every `plan_review_requested` handler has returned, so `plan_review_requested` handlers should hand off long work (a remote round-trip, a `ctx.ui` dialog) instead of awaiting it.
 
 ### Mode lifecycle
 
@@ -788,6 +885,8 @@ Current runtime note: `ExtensionRunner.emitResourcesDiscover(...)` is implemente
 ## Tool authoring details
 
 `registerTool` uses `ToolDefinition` from `types.ts`. Its `parameters` field accepts omptype schemas; the injected TypeBox compatibility shim remains available for legacy extensions.
+
+For tools mounted as shell commands after `cd`, a top-level string property marked `"x-omp-path": "cwd"` receives the shell's working directory when omitted; mark it only when the tool resolves its relative paths against that property. If a top-level JSON Schema property such as `path` refers to a remote repository rather than a local filesystem, give it `"x-omp-path": false` to exempt it from the shell's working-directory check.
 
 Prefer registration in the factory, but tools discovered later (for example in
 `session_start`) are also mounted into the live registry. Registrations made
@@ -1075,7 +1174,10 @@ decorations, a submit transform and the shape. They replace the removed
 `setWidget` shows a widget above or below the editor (`placement: "aboveEditor" |
 "belowEditor"`): string arrays show up to 10 content lines plus a truncation notice;
 a factory `(ui, theme) => …` returns pi-tui nodes or a rows object. Pass `undefined`
-to remove a widget; setting a key again replaces it in place.
+to remove a widget; setting a key again replaces it in place. Widgets and
+`onTerminalInput` listeners belong to the conversation: `/new`, `/resume` and
+`ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
+`session_switch` handler. Forks and branches keep them.
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).
@@ -1110,11 +1212,12 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `classifyMultiplexer(env)` to
+Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
+multiplexer, else Herdr in a Herdr desktop terminal) to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
-optional shell confirmation. Both helpers are exported by
+optional shell confirmation. These helpers are exported by
 `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
 `pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
@@ -1148,6 +1251,15 @@ Targets are provider-native IDs/refs, with different meanings by placement:
 - Herdr pane placement targets a pane ID and defaults to `HERDR_PANE_ID`; tab
   placement targets a workspace ID and defaults to `HERDR_WORKSPACE_ID`. The
   destination must be in an active Herdr pane or workspace.
+- In a Herdr desktop app terminal (herdr-core, `HC_TERMINAL_ID`, no `HERDR_*`
+  pane identity), Herdr launches go through `hc` instead. Pane placement targets a
+  herdr-core terminal address and joins its tab, defaulting to `HC_TERMINAL_ID`;
+  tab placement targets a Herdr space ID and defaults to the calling terminal's
+  space. Both read the `herdr.space`/`herdr.tab` labels with `hc get` and label the
+  new terminal with them; the app chooses its position, so `direction`, `focus`,
+  and `label` are rejected, as are another machine's `machine/id` targets.
+  `detectTerminalLaunchMultiplexer(env)` resolves such a terminal to Herdr, while
+  `classifyMultiplexer(env)` stays null there (the TUI renders it as a direct terminal).
 - Orca pane splits resolve `ORCA_PANE_KEY` to the current terminal handle;
   detection requires both `ORCA_PANE_KEY` and `ORCA_WORKTREE_ID`. Tab creation
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
@@ -1185,7 +1297,10 @@ Herdr `pane run` types text into the destination's interactive shell, so the
 adapter writes the POSIX-quoted argv to a private, self-deleting `/bin/sh` script
 under the temp directory and types only its absolute path. Any interactive shell
 that runs a bare path (POSIX shells, fish, Nushell) launches the exact argv, so
-Herdr requests take no `shellGrammar`. Herdr launches are rejected on Windows.
+Herdr requests take no `shellGrammar`. In a Herdr desktop terminal the same line is
+typed with `hc send` into a new shell started by `hc run --bg --no-parent`, so the
+command gets the user's shell environment rather than the core's; `result.id` is the
+new terminal's address. Herdr launches are rejected on Windows.
 
 CMUX `--command` and Orca `terminal split`/`terminal create`
 submit shell command text to the destination's interactive shell rather than
@@ -1428,6 +1543,19 @@ pi.on("session_start", (_event, ctx) => {
 ```
 
 `addKeyHandler` and `addDecorator` return their removal. There is one submit transform: setting it replaces the previous one, `undefined` removes it.
+
+The composer's Vim state, the same inputs the built-in `vim` status-line segment draws from, is readable too:
+
+```ts
+const composer = ctx.ui.composer;
+const show = (state: ExtensionComposerVimState) =>
+	ctx.ui.setStatus("vim", state.mode === null ? undefined : `${state.mode.toUpperCase()} ${state.pending}`);
+// { mode: "insert" | "normal" | "visual" | "visual-line" | "replace" | null, pending: "2d", selectedLines: 0 }
+if (composer) show(composer.vimState());
+// Called on every change of mode, pending command (`2d`, `"a`) or Visual selection height (not for
+// the current state); mode is null while Vim is off (`tui.vimMode`). Returns its removal.
+const stop = composer?.onVimChange(show);
+```
 
 ## Custom message renderer
 

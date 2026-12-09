@@ -70,7 +70,7 @@ async function emitProbeSpan(): Promise<void> {
 	assert.ok(isTelemetryExportEnabled(), "OTLP trace provider did not register");
 
 	// Startup context must not change on later runs or from an in-process env mutation.
-	process.env.TRACEPARENT = "invalid";
+	process.env.TRACEPARENT = malformed ? `00-${traceId}-${parentId}-01` : "invalid";
 	process.env.OMP_TRACE_TAGS = '["late-change"]';
 	const config = createTelemetryExportConfig({ attributes: { "test.extra": "extension-attr" } });
 	const span = startInvokeAgentSpan(resolveTelemetry(config, "test-conversation"), createMockModel());

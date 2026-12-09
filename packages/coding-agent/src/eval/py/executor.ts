@@ -3,6 +3,7 @@ import * as path from "node:path";
 
 import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ArtifactAllocator } from "../../tools/streaming-output";
+import type { Settings } from "../../config/settings";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
@@ -40,10 +41,9 @@ import {
 	PythonKernel,
 	type PythonPreludeSource,
 } from "./kernel";
-import type { TouchScopeVars } from "../touch-hook/env";
-import { openCellTouchLog } from "../touch-log";
+import { type CellTouchLog, openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
-import { resolveExplicitPythonRuntime } from "./runtime";
+import { envPassthroughKey, resolveExplicitPythonRuntime } from "./runtime";
 import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
 
 export type PythonKernelMode = "session" | "per-call";
@@ -94,6 +94,8 @@ export interface PythonExecutorOptions {
 	 * session's settings). Skips automatic runtime discovery when set.
 	 */
 	interpreter?: string;
+	/** The calling session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
+	settings?: Settings;
 	/** Restart the kernel before executing */
 	reset?: boolean;
 	/** Session file path for accessing task outputs */
@@ -138,12 +140,8 @@ export interface PythonExecutorOptions {
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
 	bridge?: { url: string; token: string };
-	/** @internal The cell's touch channel (`PI_TOUCH_SOCK`), set by `executePython`. */
-	touchSock?: string;
-	/** @internal The cell's touch log worktree scope (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`), set by `executePython`. */
-	touchScope?: TouchScopeVars | null;
-	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
-	syncFileChanges?: () => Promise<void>;
+	/** @internal Host collector and writer route for this Python cell. */
+	touchLog?: CellTouchLog;
 }
 
 export interface PythonKernelExecutor {
@@ -248,16 +246,22 @@ const formatKernelTimeoutAnnotation = formatSessionKernelTimeoutAnnotation;
 // Kernel start helpers
 // ---------------------------------------------------------------------------
 
+/** The `eval.envPassthrough.*` environment each kernel started with, for kernels started with session settings. */
+const kernelEnvKeys = new WeakMap<PythonKernel, string>();
+
 async function startKernel(cwd: string, options: PythonExecutorOptions): Promise<PythonKernel> {
 	requireRemainingTimeoutMs(options.deadlineMs);
-	return await PythonKernel.start({
+	const kernel = await PythonKernel.start({
 		cwd,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
+		settings: options.settings,
 		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
+	if (options.settings) kernelEnvKeys.set(kernel, envPassthroughKey(options.settings));
+	return kernel;
 }
 
 async function replaceSessionKernel(
@@ -348,7 +352,14 @@ async function acquireLiveSessionKernel(
 ): Promise<PythonKernel> {
 	while (context.sessions.get(session.sessionKey) === session) {
 		const kernel = session.kernel;
-		if (kernel.isAlive()) {
+		// The environment is fixed at kernel start: a retained kernel started under other
+		// `eval.envPassthrough.*` values is restarted, so added variables appear and removed ones go.
+		const startedEnv = kernelEnvKeys.get(kernel);
+		const stale =
+			startedEnv !== undefined &&
+			options.settings !== undefined &&
+			startedEnv !== envPassthroughKey(options.settings);
+		if (kernel.isAlive() && !stale) {
 			reportKernelAlive(session, kernel, options.toolSession);
 			return kernel;
 		}
@@ -396,7 +407,7 @@ async function executeWithKernel(
 
 async function ensureKernelAvailable(cwd: string, options: PythonExecutorOptions): Promise<void> {
 	const availability = await waitForPromiseWithCancellation(
-		checkPythonKernelAvailability(cwd, options.interpreter),
+		checkPythonKernelAvailability(cwd, options.interpreter, { settings: options.settings }),
 		options,
 		PythonExecutionCancelledError,
 	);
@@ -431,9 +442,9 @@ async function executePerCall(code: string, cwd: string, options: PythonExecutor
 const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutorOptions, PythonResult, PythonSession>({
 	languageLabel: "Python",
 	cancelledErrorClass: PythonExecutionCancelledError,
-	buildSessionKey: (sessionId, cwd, interpreter) => {
+	buildSessionKey: (sessionId, cwd, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
-		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, options.interpreter)}`;
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
 	startKernel,
@@ -578,14 +589,12 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd);
+	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, options?.parentToolCallId);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
 		deadlineMs,
-		touchSock: touchLog?.sock,
-		touchScope: touchLog?.scope,
-		syncFileChanges: touchLog?.sync,
+		touchLog,
 	};
 
 	try {

@@ -9,12 +9,12 @@ const MAX_PROMPT_TITLE_ROWS = 3;
 const PROMPT_TITLE_CHROME_COLUMNS = 4;
 
 /**
- * `prefix` and `question` flattened onto one line, wrapped to the terminal's width and cut to
+ * `prefix` and `question` flattened onto one line, wrapped to the terminal's `columns` and cut to
  * {@link MAX_PROMPT_TITLE_ROWS} rows (the last ends in `…` when cut). For terminal rendering only:
  * native hosts get the question whole ({@link HookEditorOptions.question}).
  */
-export function boundPromptTitle(prefix: string, question: string): string {
-	const width = Math.max(1, (process.stdout.columns ?? 80) - PROMPT_TITLE_CHROME_COLUMNS);
+export function boundPromptTitle(prefix: string, question: string, columns: number): string {
+	const width = Math.max(1, columns - PROMPT_TITLE_CHROME_COLUMNS);
 	const flat = replaceTabs(`${prefix}${question}`).replace(/\s+/g, " ").trim();
 	const wrapped = wrapTextWithAnsi(flat, width);
 	if (wrapped.length <= MAX_PROMPT_TITLE_ROWS) return wrapped.join("\n");

@@ -95,7 +95,7 @@ let unregisterLogSink: (() => void) | undefined;
 let traceStartup: TraceStartup | undefined;
 
 interface TraceStartup {
-	readonly parentContext?: Context;
+	readonly parentContext: Context;
 	readonly attributes: Attributes;
 	readonly agentName: string;
 }
@@ -117,7 +117,7 @@ function readTraceStartup(): TraceStartup {
 	const userId = $env.OMP_TRACE_USER_ID?.trim();
 	if (userId) attributes["user.id"] = userId;
 	return {
-		parentContext: trace.getSpanContext(extracted) ? extracted : undefined,
+		parentContext: extracted,
 		attributes,
 		agentName: $env.OMP_TRACE_AGENT_NAME?.trim() || "omp",
 	};

@@ -16,6 +16,8 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { telemetryThreadService } from "../../src/thread/services/telemetry";
 import { RemoteSpan, RemoteTracer } from "../../src/thread/services/telemetry-remote";
 
+process.env.TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
 /** Span ids the worker observed, for comparison with main's exported spans. */
 export interface TelemetryRunReport {
 	remoteTracer: boolean;
