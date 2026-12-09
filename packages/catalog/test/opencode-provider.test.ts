@@ -112,18 +112,21 @@ test.each([
 	["opencode-zen", "muse-ember-1.0", ZEN_V1],
 	["opencode-zen", "muse-ember-1.1-free", ZEN_V1],
 	["opencode-go", "muse-ember-1.2", GO_V1],
-] as const)("%s serves %s with Muse Ember's minimal..max effort ladder on Responses", (provider, id, baseUrl) => {
-	const model = buildModel(modelSpec(id, "openai-responses", provider, { baseUrl, contextWindow: 1_048_576 }));
-	expect(model.thinking?.mode).toBe("effort");
-	expect(getSupportedEfforts(model)).toEqual([
-		Effort.Minimal,
-		Effort.Low,
-		Effort.Medium,
-		Effort.High,
-		Effort.XHigh,
-		Effort.Max,
-	]);
-});
+] as const)(
+	"%s serves %s with Muse Ember's minimal..max effort ladder on Responses (#22339)",
+	(provider, id, baseUrl) => {
+		const model = buildModel(modelSpec(id, "openai-responses", provider, { baseUrl, contextWindow: 1_048_576 }));
+		expect(model.thinking?.mode).toBe("effort");
+		expect(getSupportedEfforts(model)).toEqual([
+			Effort.Minimal,
+			Effort.Low,
+			Effort.Medium,
+			Effort.High,
+			Effort.XHigh,
+			Effort.Max,
+		]);
+	},
+);
 
 describe("Shared models.dev catalog fallback", () => {
 	const rawModel = (id: string, fields: Partial<ModelsDevModel> = {}) => ({
@@ -736,7 +739,7 @@ describe("OpenCode provider discovery", () => {
 		// Unbundled future Muse Spark revisions stay on /responses (#10610).
 		["opencode-go", "muse-spark-1.4-contributor", "openai-responses", GO_V1, false],
 		["opencode-zen", "muse-spark-1.4-contributor-free", "openai-responses", ZEN_V1, false],
-		// Muse Ember routes to /responses across revisions; exact ids invalidate stale completions caches.
+		// Muse Ember routes to /responses across revisions; exact ids invalidate stale completions caches (#22339).
 		["opencode-go", "muse-ember-1.1-free", "openai-responses", GO_V1, true],
 		["opencode-go", "muse-ember-1.1", "openai-responses", GO_V1, false],
 		["opencode-zen", "muse-ember-1.0", "openai-responses", ZEN_V1, true],

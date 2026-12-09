@@ -357,7 +357,7 @@ behavior {
 	// OpenCode Go: models.dev's npm hints misroute these (#887, #1617); the
 	// responses pins are gateway-verified (deepseek-v4-flash 2026-08-08;
 	// muse-spark per opencode.ai/docs/go/#endpoints, #8957, #10610;
-	// muse-ember per opencode.ai/docs/zen/#endpoints and /inference/go/v1/models).
+	// muse-ember per opencode.ai/docs/zen/#endpoints and /inference/go/v1/models, #22339).
 	// subq-savant-1.4-free is Responses-only; the chat-completions bridge
 	// rejects an assistant tool_calls item with a 400 input/N/output.
 	api-routes provider="opencode-go" {
