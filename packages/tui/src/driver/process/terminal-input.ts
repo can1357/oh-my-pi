@@ -29,7 +29,7 @@ import type {
 	TerminalPort,
 	TerminalStdinListenerMap,
 } from "../io";
-import { isTernPane, isWindowsTerminal, TERMINAL_PROFILES } from "../caps/identity";
+import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
 import { windowsTerminalCellAspect } from "../caps/windows-terminal";
 import {
 	type Env,
@@ -360,7 +360,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
-		this.#windowsTerminal = isWindowsTerminal(env);
+		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);

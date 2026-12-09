@@ -65,8 +65,8 @@ export function fitImage(
 	const maxRows = bounds.maxRows === undefined ? undefined : Math.max(1, Math.floor(bounds.maxRows));
 	if (maxColumns === undefined && maxRows === undefined) {
 		return {
-			columns: Math.max(1, Math.ceil(w / cell.w)),
-			rows: Math.max(1, Math.ceil(h / cell.h)),
+			columns: Math.max(1, Math.ceil(w / cell.w - 1e-9)),
+			rows: Math.max(1, Math.ceil(h / cell.h - 1e-9)),
 			widthPx: Math.max(1, Math.round(w * sx)),
 			heightPx: Math.max(1, Math.round(h * sy)),
 		};
