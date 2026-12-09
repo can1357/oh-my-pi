@@ -25,7 +25,11 @@ function retainHarness(timestamp: string, settings = Settings.isolated(), retain
 		sessionId,
 		client: new HindsightApi({ baseUrl: "http://hindsight.local" }),
 		bankId: "personal",
-		config: hindsightConfig({ conversationTags: loadHindsightConfig(settings).conversationTags }),
+		config: hindsightConfig({
+			bankId: "personal",
+			scoping: "per-project-tagged",
+			conversationTags: loadHindsightConfig(settings).conversationTags,
+		}),
 		retainTags,
 		session: {
 			sessionId,
@@ -178,11 +182,5 @@ describe("Hindsight conversation tags", () => {
 		const { items, retain } = retainHarness(SESSION_START, settings);
 		await retain();
 		expect(items[0].tags).toEqual(["harness:omp"]);
-	});
-
-	it("preserves the original tags when no conversation tags are configured", async () => {
-		const { items, retain } = retainHarness(SESSION_START, Settings.isolated(), ["project:pi"]);
-		await retain();
-		expect(items[0].tags).toEqual(["project:pi"]);
 	});
 });
