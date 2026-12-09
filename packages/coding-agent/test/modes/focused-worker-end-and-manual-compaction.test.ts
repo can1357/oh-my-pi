@@ -548,6 +548,22 @@ describe("focused worker end, manual compaction, and focus round-trip", () => {
 			expect(restored?.spec.startedAt).toBe(original.startedAt);
 			expect(h.ctx.working).toBe("compaction");
 
+			// One compaction ended and the next began while another view was shown: the running one returns.
+			await h.focusController.unfocus();
+			workerB.emit({
+				type: "auto_compaction_end",
+				action: "shake",
+				result: undefined,
+				aborted: false,
+				willRetry: false,
+			});
+			workerB.emit({ type: "auto_compaction_start", reason: "threshold", action: "snapcompact" });
+			h.workingCalls.length = 0;
+			await h.focusController.focusAgent("WorkerB");
+			const next = h.workingCalls.findLast(call => call.kind === "compaction");
+			expect(next?.spec.label).not.toBe(original.label);
+			expect(next?.spec.label).toContain("Auto-snapcompact");
+
 			// Compaction ended while another view was shown: no stale row on return.
 			await h.focusController.unfocus();
 			workerB.state.isCompacting = false;

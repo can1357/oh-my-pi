@@ -145,6 +145,7 @@ function focusHarness(): FocusHarness {
 			retargetView() {},
 			compactionWorkingSpec: () => undefined,
 			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {

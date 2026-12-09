@@ -425,6 +425,8 @@ export class EventController {
 	#viewCompacting = false;
 	/** Each session's live compaction row: label and start time survive focus round-trips. */
 	readonly #compactionWorkingSpecs = new WeakMap<AgentViewSession, CompactionWorkingRow>();
+	/** Subagent sessions {@link watchCompactionRows} already follows. */
+	readonly #compactionRowsWatched = new WeakSet<AgentViewSession>();
 	/** Counts main's `agent_start`s: a settle queued for an older run is superseded by a newer one. */
 	#mainRunGeneration = 0;
 	/** Counts main's `agent_end`s: a run closed without one was abandoned by a transition or dispose. */
@@ -3192,9 +3194,36 @@ export class EventController {
 		}
 		this.#viewCompacting = true;
 		this.#syncTerminalProgress();
+		// `watchCompactionRows` usually recorded this start already; reuse it so the row's clock agrees.
+		const view = this.ctx.viewSession;
+		const tracked = this.#compactionWorkingSpecs.get(view);
+		if (tracked?.kind === "compaction") {
+			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() });
+			return;
+		}
 		const spec = this.#buildAutoCompactionSpec(event);
-		this.#compactionWorkingSpecs.set(this.ctx.viewSession, { kind: "compaction", spec });
+		this.#compactionWorkingSpecs.set(view, { kind: "compaction", spec });
 		this.ctx.showWorking("compaction", spec);
+	}
+
+	/**
+	 * Keep a subagent's compaction row current from its own events while it is off screen, so
+	 * focusing back after one compaction ended and the next began shows the running one. Once per
+	 * session; the session drops the listener when it is disposed. Main is tracked by its run watcher.
+	 */
+	watchCompactionRows(session: AgentViewSession): void {
+		if (session === this.ctx.session || this.#compactionRowsWatched.has(session)) return;
+		this.#compactionRowsWatched.add(session);
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") {
+				this.#compactionWorkingSpecs.set(session, {
+					kind: "compaction",
+					spec: this.#buildAutoCompactionSpec(event),
+				});
+			} else if (event.type === "auto_compaction_end") {
+				this.clearStaleAutoCompactionSpec(session);
+			}
+		});
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
