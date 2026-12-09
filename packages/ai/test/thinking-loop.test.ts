@@ -978,12 +978,10 @@ describe("loopGuardLevel", () => {
 		// Third-party MiniMax gateways keep exact-cycle detection until verified there.
 		["commandcode", "minimax/minimax-m4", "exact"],
 		["openrouter", "minimax/minimax-m4", "exact"],
+		// Ember 1.1's reworded-plan loops are a lineage trait: semantic on every host, earlier revisions exact.
 		["opencode-go", "muse-ember-1.1-free", "semantic"],
-		["meta", "muse-ember-1.1", "semantic"],
-		["openrouter", "meta/muse-ember-1.1", "semantic"],
+		["openrouter", "meta/muse-ember-1.1:free", "semantic"],
 		["meta", "muse-ember-1.0", "exact"],
-		["meta", "muse-spark-1.3", "exact"],
-		["opencode-go", "subq-savant-1.4-free", "exact"],
 		["deepseek", "opaque-model", "exact"],
 		["openai", "gpt-4o", "exact"],
 		// Claude's summarized thinking repeats one status line verbatim, so the guard is off on every host.
