@@ -493,7 +493,7 @@ describe("Whisper language detection in live sessions", () => {
 	 * A multilingual Whisper double. Its pipeline emulates transformers.js generation of
 	 * the decoder prompt: with `language` it takes that language; with `logits_processor`
 	 * it greedily generates the prompt from `decoder_input_ids`, scoring German first iff
-	 * the audio holds German speech. Any separate model forward is counted. The runtime
+	 * the audio holds German speech. Any separate model forward is counted. The model
 	 * finishes loading once `loaded` settles.
 	 */
 	function fakeWhisper(loaded: Promise<void> = Promise.resolve()) {
@@ -539,11 +539,15 @@ describe("Whisper language detection in live sessions", () => {
 			{ model },
 		);
 		spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cpu"]);
-		const transformers = { env: {}, LogLevel: { ERROR: 0 }, pipeline: async () => pipeline };
-		spyOn(workerRuntime, "loadTransformersRuntime").mockImplementation(async () => {
-			await loaded;
-			return transformers;
-		});
+		const transformers = {
+			env: {},
+			LogLevel: { ERROR: 0 },
+			pipeline: async () => {
+				await loaded;
+				return pipeline;
+			},
+		};
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
 		return record;
 	}
 
@@ -586,11 +590,11 @@ describe("Whisper language detection in live sessions", () => {
 		expect(whisper.forwards).toBe(0);
 	});
 
-	it("loads Whisper's ONNX runtime before the Sherpa VAD shares its process", async () => {
+	it("loads the Whisper model before the Sherpa VAD shares its process", async () => {
 		// Windows binds Sherpa's and onnxruntime-node's same-named `onnxruntime.dll` to
 		// whichever loads first; only Whisper's newer copy can serve both.
-		const whisperRuntime = Promise.withResolvers<void>();
-		fakeWhisper(whisperRuntime.promise);
+		const whisperLoaded = Promise.withResolvers<void>();
+		fakeWhisper(whisperLoaded.promise);
 		const sherpaLoad = spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
 		const h = harness();
 		h.start("order", whisperKey);
@@ -598,7 +602,7 @@ describe("Whisper language detection in live sessions", () => {
 		h.stop("order");
 		for (let i = 0; i < 5; i++) await nextTurn();
 		expect(sherpaLoad).not.toHaveBeenCalled();
-		whisperRuntime.resolve();
+		whisperLoaded.resolve();
 		expect(await h.done("order")).toBe("hello");
 		expect(sherpaLoad).toHaveBeenCalledTimes(1);
 	});
