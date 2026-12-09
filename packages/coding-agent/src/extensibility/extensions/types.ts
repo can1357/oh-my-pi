@@ -294,6 +294,8 @@ export interface ExtensionUIDialogOptions {
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
 	 */
 	approval?: boolean;
+	/** Short heading shown on `formDialog` / `SwipeDeckDialog` headers instead of the default "Ask". */
+	title?: string;
 }
 
 /** Raw terminal input listener for extensions. */
