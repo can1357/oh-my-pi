@@ -46,6 +46,7 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
@@ -2310,17 +2311,24 @@ export class CommandController {
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
-		if (session.isBackgroundCompacting || (background && session.isCompacting)) {
+		if (
+			session.isBackgroundCompacting ||
+			(background && session.isCompacting) ||
+			// A foreground `/compact` already running on this session (the composer stays usable while
+			// another view is focused).
+			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
+		) {
 			this.ctx.showWarning("Context compaction is already in progress");
 			return "failed";
 		}
 		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
 		const inView = () =>
-			!background || (this.ctx.viewSession === session && this.ctx.sessionManager.getSessionId() === sessionId);
+			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
 		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
 		const label = background ? `${verb} in the background` : verb;
 		const startedAt = Date.now();
+		let manualSpec: WorkingSpec | undefined;
 		if (background) {
 			// The composer stays free: the run takes the status row only while no turn holds it.
 			this.ctx.hud.status.background.run.set({
@@ -2329,12 +2337,16 @@ export class CommandController {
 				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
 			});
 		} else {
-			this.ctx.showWorking("maintenance", {
+			manualSpec = {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
-			});
+			};
+			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
+			if (this.ctx.viewSession === session) {
+				this.ctx.showWorking("maintenance", manualSpec);
+			}
 		}
 
 		let outcome: CompactionOutcome = "ok";
@@ -2342,8 +2354,14 @@ export class CommandController {
 			try {
 				await session.compact(instructions, options);
 			} finally {
-				if (background) this.ctx.hud.status.background.run.set(undefined);
-				else this.ctx.clearWorking("maintenance");
+				if (background) {
+					this.ctx.hud.status.background.run.set(undefined);
+				} else {
+					if (manualSpec) this.ctx.eventController.clearManualCompactionSpec(session, manualSpec);
+					if (this.ctx.viewSession === session) {
+						this.ctx.clearWorking("maintenance");
+					}
+				}
 			}
 			if (inView()) {
 				this.ctx.rebuildChatFromMessages();
