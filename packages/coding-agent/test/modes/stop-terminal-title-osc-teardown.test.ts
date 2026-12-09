@@ -159,6 +159,20 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		expect(stdoutWrites.join("")).toBe("");
 	});
 
+	it("clears OSC 7501 and pops the title on stop() after init() rejects past the title push", async () => {
+		vi.spyOn(session.sessionManager, "onSessionNameChanged").mockImplementation(() => {
+			throw new Error("startup failed");
+		});
+		await expect(mode.init({ suppressWelcomeIntro: true, startupRun: true })).rejects.toThrow("startup failed");
+		expect(mode.isInitialized).toBe(false);
+
+		const offset = term.memory.output.length;
+		mode.stop();
+		const out = driverOutputSince(offset);
+		expect(countOccurrences(out, OSC_7501_CLEAR)).toBe(1);
+		expect(countOccurrences(out, TITLE_CLEAR_AND_POP)).toBe(1);
+	});
+
 	it("does not pop title or clear OSC 7501 when an uninitialized non-owner mode calls stop()", async () => {
 		await mode.init({ suppressWelcomeIntro: true, startupRun: true });
 		setRunStatus({ state: "working" });

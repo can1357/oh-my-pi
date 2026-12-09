@@ -6254,6 +6254,16 @@ export class InteractiveMode implements InteractiveModeContext {
 	stop(): void {
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
+		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
+		// hold, working rows clearing) would otherwise publish run states into a terminal being handed back.
+		if (this.#ownsTerminalChrome) {
+			this.#ownsTerminalChrome = false;
+			disposeProgramResume();
+			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
+			disposeTerminalTitleState();
+			disposeProgramStatus();
+			popTerminalTitle();
+		}
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();
@@ -6301,14 +6311,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#disposeInlineImageLimits?.();
 		this.#disposeInlineImageLimits = undefined;
 		this.#hideSessionInfo();
-		if (this.#ownsTerminalChrome) {
-			this.#ownsTerminalChrome = false;
-			disposeProgramResume();
-			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
-			disposeTerminalTitleState();
-			disposeProgramStatus();
-			popTerminalTitle();
-		}
 		if (this.#ownsStartedUi) {
 			void this.shell.stop().catch(error => {
 				logger.warn("Terminal hand-back failed during stop", { error: errorMessage(error) });
@@ -6543,12 +6545,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearTimeout(stillClosingTimer);
 		}
 
-		if (this.#ownsTerminalChrome) {
-			if (options?.clearResume) clearProgramResume();
-			else {
-				reportProgramResume();
-				disposeProgramResume();
-			}
+		// A user quit removes the record even after an earlier stop() latched reporting off. `/restart`
+		// re-reports first: dispose may have just persisted the session, so the record gains its `--restore`.
+		if (options?.clearResume) clearProgramResume();
+		else {
+			reportProgramResume();
+			disposeProgramResume();
 		}
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
