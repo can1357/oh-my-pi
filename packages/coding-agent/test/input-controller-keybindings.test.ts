@@ -591,14 +591,16 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		Object.assign(t.fn.sessionManager, { getCwd: () => tempDir.path(), getArtifactsDir: () => tempDir.path() });
 		const node = fakeNode("editor");
 		const attachImage = vi.fn<(image: ImageContent) => void>();
-		if (options.acceptImages) Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn() } });
+		const insertText = vi.fn<(text: string) => void>();
+		if (options.acceptImages)
+			Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn(), insertText } });
 		t.setFocused(node);
 		/** The source path of the single image the prompt received. */
 		const attachedSource = () => {
 			expect(attachImage).toHaveBeenCalledTimes(1);
 			return imageAttachmentSource(attachImage.mock.calls[0]![0])?.path;
 		};
-		return { ...t, attachImage, attachedSource };
+		return { ...t, attachImage, insertText, attachedSource };
 	}
 
 	async function writePng(name: string): Promise<string> {
@@ -693,7 +695,9 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		const videoPath = tempDir.join("clip.mp4");
 		await new InputController(t.ctx).handleImagePathPaste(videoPath);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
-		expect(t.fn.shell.paste).toHaveBeenCalledWith(videoPath);
+		// Typed into the prompt, never pasted again: the prompt would read the path as a path paste, forever.
+		expect(t.insertText).toHaveBeenCalledWith(videoPath);
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.attachImage).not.toHaveBeenCalled();
 	});
 
@@ -858,6 +862,36 @@ describe("InputController paste into an ask form", () => {
 		expect(t.fn.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
 		expect(t.editor.pendingImages).toHaveLength(0);
 		expect(t.model.data()).toEqual({ answer: "" });
+	});
+
+	it("types a video path dropped into a field that takes images, never pasting it again", async () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
+		let dropped: Promise<void> | undefined;
+		const model = new HtmlFormModel(parseHtmlForm(`<form><label>Answer <input name="answer"></label></form>`), {
+			onSubmit: () => {},
+			onCancel: () => {},
+			onPasteImage: () => void controller.handleImagePaste(),
+			onPasteImagePath: path => {
+				dropped = controller.handleImagePathPaste(path);
+			},
+		});
+		const node = fakeNode();
+		const target = {
+			node,
+			attachImage: vi.fn(),
+			setText: vi.fn(),
+			insertText: (text: string) => model.insertText(text),
+		};
+		Object.assign(t.ctx, { promptPasteTarget: target });
+		t.setFocused(node);
+		// A re-paste would reach the form as a fresh path paste and loop without yielding (the shell mock does not forward it).
+		const path = "/Users/me/Videos/Screen Recording 2026-12-09 at 12.01.37.mov";
+		model.paste(path);
+		await dropped;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(model.data()).toEqual({ answer: path });
 	});
 });
 

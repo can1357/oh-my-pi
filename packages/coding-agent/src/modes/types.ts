@@ -561,6 +561,8 @@ export interface InteractiveModeContext {
 		/** `dims`: the pasted image's size, for its `[Image #N, WxH]` marker. */
 		attachImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): void;
 		setText(text: string): void;
+		/** Type `text` at the caret as it is, never read as a pasted path: how a refused path paste lands. */
+		insertText(text: string): void;
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
