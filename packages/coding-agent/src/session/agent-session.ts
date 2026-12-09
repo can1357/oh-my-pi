@@ -9983,7 +9983,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#abortUnwinds.delete(handoff.promise)) handoff.resolve();
 		};
 		try {
-			const queued = this.hasInterruptibleInput;
+			// Input on its way into the next request counts here: the abort requeues it, and its
+			// own drain must resume the run with it rather than a second continuation racing it.
+			const queued =
+				this.hasInterruptibleInput || this.agent.peekDeliveringMessages().some(isDisplayableQueuedMessage);
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued, detachTools: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
@@ -12867,9 +12870,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether an empty submit should interrupt the streaming turn: displayable input is
 	 *  queued, or live steering sits in the in-flight response, which the abort requeues
-	 *  for the continuation turn. */
+	 *  for the continuation turn. Input already on its way into the next request does not
+	 *  count: that request carries it, and interrupting would only restart it. */
 	get hasInterruptibleInput(): boolean {
-		return this.queuedMessageCount > 0 || this.agent.peekUndeliveredQueuedMessages().some(isDisplayableQueuedMessage);
+		return this.queuedMessageCount > 0 || this.agent.peekLiveSteeredMessages().some(isDisplayableQueuedMessage);
 	}
 
 	/** Chip texts for the queue display. Input the agent already took stays listed, first in its
