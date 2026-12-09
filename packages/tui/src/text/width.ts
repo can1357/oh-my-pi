@@ -21,7 +21,8 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, SgrState, tokens } from "./ansi";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
+import { SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
