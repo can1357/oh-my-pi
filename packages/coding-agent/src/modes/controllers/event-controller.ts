@@ -494,14 +494,13 @@ export class EventController {
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
 	/**
-	 * Caption service for {@link #stepSummaryOwner}, built on its first captioned step
-	 * (`display.stepSummaries`) and rebuilt when the view moves to another session or the
-	 * session itself changes (`/new`, switching saved sessions), so credentials, secret
-	 * obfuscation, and earlier-caption context never cross sessions.
+	 * Caption services (`display.stepSummaries`) by the session whose steps they caption, each built on its
+	 * first captioned step so credentials, secret obfuscation, and earlier-caption context never cross
+	 * sessions. A focus move keeps them, so a caption in flight still lands in its own session; an owner whose
+	 * session was replaced under it (`/new`, switching saved sessions) gets a fresh one, and
+	 * {@link resetMainRun} and {@link dispose} drop them all.
 	 */
-	#stepSummarizer: StepSummarizer | undefined = undefined;
-	#stepSummaryOwner: AgentSession | undefined = undefined;
-	#stepSummarySessionId: string | undefined = undefined;
+	readonly #stepSummarizers = new Map<AgentSession, { sessionId: string; summarizer: StepSummarizer }>();
 	/** Captioners of standalone usage rows awaiting their step's caption, by assistant-message timestamp; drained at `turn_end`. */
 	#uncaptionedUsageRows = new Map<number, (summary: string) => void>();
 	/**
@@ -670,9 +669,7 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#stepSummarizer?.dispose();
-		this.#stepSummarizer = undefined;
-		this.#stepSummaryOwner = undefined;
+		this.#disposeStepSummarizers();
 		this.#stepRequest = undefined;
 		this.#uncaptionedUsageRows.clear();
 	}
@@ -1414,6 +1411,7 @@ export class EventController {
 	 */
 	resetMainRun(): void {
 		this.#mainRunGeneration++;
+		this.#disposeStepSummarizers();
 		this.#mainRunning = false;
 		this.#mainCompacting = false;
 		this.clearStaleAutoCompactionSpec(this.ctx.session);
@@ -1688,11 +1686,7 @@ export class EventController {
 		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
-		// Captions still in flight belong to the previous transcript.
-		this.#stepSummarizer?.dispose();
-		this.#stepSummarizer = undefined;
-		this.#stepSummaryOwner = undefined;
-		this.#stepSummarySessionId = undefined;
+		// Captions in flight stay with their own sessions and persist there; only the rows they would draw on are gone.
 		this.#stepRequest = undefined;
 		this.#uncaptionedUsageRows.clear();
 		this.#pinnedErrorComponent = undefined;
@@ -2239,10 +2233,11 @@ export class EventController {
 
 	/**
 	 * Caption a finished tool-calling step on its standalone usage row and persist the
-	 * caption for replay. Fire-and-forget: the caption lands whenever the
-	 * request returns, and is dropped if the view moved to another session or `/tree` or a
-	 * rewind left the step off the selected branch. A step whose usage was folded into a
-	 * compact read group has no registered row and gets no request.
+	 * caption for replay. Fire-and-forget: the caption lands whenever the request returns.
+	 * It is persisted while the step is still on its session's selected branch (not after `/tree` or a
+	 * rewind left it off), whatever the view shows; only a view still on that session draws it live,
+	 * and any other rebuilds it from the entry. A step whose usage was folded into a compact read group
+	 * has no registered row and gets no request, nor does one the user interrupted.
 	 */
 	#captionStep(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
 		const message = event.message;
@@ -2257,27 +2252,31 @@ export class EventController {
 		const owner = this.ctx.viewSession;
 		// Remote-focused views do not expose their provider metadata or secret obfuscator.
 		if (!owner || !isLocalAgentSession(owner) || !owner.modelRegistry || !owner.agent) return;
-		if (this.#stepSummaryOwner !== owner || this.#stepSummarySessionId !== owner.sessionId) {
-			this.#stepSummarizer?.dispose();
-			this.#stepSummaryOwner = owner;
-			this.#stepSummarySessionId = owner.sessionId;
-			this.#stepSummarizer = new StepSummarizer({
-				settings: owner.settings,
-				registry: owner.modelRegistry,
+		// Esc mid tool batch still ends the step with `toolUse` and abort-error results: nothing worth a caption.
+		if (owner.isAborting) return;
+		let entry = this.#stepSummarizers.get(owner);
+		if (!entry || entry.sessionId !== owner.sessionId) {
+			entry?.summarizer.dispose();
+			entry = {
 				sessionId: owner.sessionId,
-				getSessionProvider: () => owner.model?.provider,
-				metadataResolver: provider => owner.agent.metadataForProvider(provider),
-				obfuscator: () => owner.obfuscator,
-				costGate: () => owner.costGate,
-				telemetry: () => owner.agent.telemetry,
-				prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
-				onUnavailable: message => {
-					if (this.ctx.viewSession === owner) this.ctx.showWarning(message);
-				},
-			});
+				summarizer: new StepSummarizer({
+					settings: owner.settings,
+					registry: owner.modelRegistry,
+					sessionId: owner.sessionId,
+					getSessionProvider: () => owner.model?.provider,
+					metadataResolver: provider => owner.agent.metadataForProvider(provider),
+					obfuscator: () => owner.obfuscator,
+					costGate: () => owner.costGate,
+					telemetry: () => owner.agent.telemetry,
+					prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
+					onUnavailable: message => {
+						if (this.ctx.viewSession === owner) this.ctx.showWarning(message);
+					},
+				}),
+			};
+			this.#stepSummarizers.set(owner, entry);
 		}
-		const summarizer = this.#stepSummarizer;
-		if (!summarizer) return;
+		const { summarizer } = entry;
 		const sessionManager = owner.sessionManager;
 		const sessionFile = sessionManager.getSessionFile();
 		// The entry the step ended on: its usage record hangs off it, and it tells a moved leaf from an advanced one.
@@ -2289,19 +2288,31 @@ export class EventController {
 			role: "tiny",
 			usageOnly: true,
 		});
-		void summarizer.summarize({ message, toolResults: event.toolResults, request }, recordUsage).then(summary => {
-			if (!summary) return;
-			if (this.ctx.viewSession !== owner || sessionManager.getSessionFile() !== sessionFile) return;
-			// Appending writes onto the current leaf: only while the step is still on its branch.
-			if (stepLeafId !== null) {
-				let id = sessionManager.getLeafId();
-				while (id !== null && id !== stepLeafId) id = sessionManager.getEntry(id)?.parentId ?? null;
-				if (id === null) return;
-			}
-			caption(summary);
-			const data: StepSummaryEntryData = { messageTimestamp: message.timestamp, summary };
-			sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, data);
-		});
+		void summarizer
+			.summarize({ message, toolResults: event.toolResults, request }, recordUsage)
+			.then(summary => {
+				if (!summary || sessionManager.getSessionFile() !== sessionFile) return;
+				// Appending writes onto the current leaf: only while the step is still on its branch.
+				if (stepLeafId !== null) {
+					let id = sessionManager.getLeafId();
+					while (id !== null && id !== stepLeafId) id = sessionManager.getEntry(id)?.parentId ?? null;
+					if (id === null) return;
+				}
+				const data: StepSummaryEntryData = { messageTimestamp: message.timestamp, summary };
+				sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, data);
+				if (this.ctx.viewSession === owner) caption(summary);
+			})
+			// A caption is best effort: a failure here must not become an unhandled rejection.
+			.catch(error => {
+				logger.debug("step-summary: caption dropped", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+	}
+
+	#disposeStepSummarizers(): void {
+		for (const { summarizer } of this.#stepSummarizers.values()) summarizer.dispose();
+		this.#stepSummarizers.clear();
 	}
 
 	async #restartAssistantStream(message: AgentMessage): Promise<void> {

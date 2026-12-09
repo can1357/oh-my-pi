@@ -109,13 +109,21 @@ describe("UiHelpers.renderSessionContext step captions", () => {
 		},
 	];
 
-	/** The usage row of `bashTurn` rebuilt from a session that stored a caption for the turn stamped `USAGE_TS`. */
-	function rebuiltUsageRow(stepSummaries: boolean): string | undefined {
+	/**
+	 * The usage row of `bashTurn` rebuilt from a session that stored a caption for the turn stamped `USAGE_TS`;
+	 * on an abandoned branch (the prompt was rewound and re-run) when `abandoned`.
+	 */
+	function rebuiltUsageRow(stepSummaries: boolean, abandoned = false): string | undefined {
 		const sessionManager = SessionManager.inMemory(process.cwd());
-		sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, {
-			messageTimestamp: USAGE_TS,
-			summary: "Ran the build checks",
-		});
+		const caption = { messageTimestamp: USAGE_TS, summary: "Ran the build checks" };
+		if (abandoned) {
+			const prompt = sessionManager.appendMessage({ role: "user", content: "run the checks", timestamp: 1 });
+			sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, caption);
+			sessionManager.branch(prompt);
+			sessionManager.appendMessage({ role: "user", content: "run the checks again", timestamp: 2 });
+		} else {
+			sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, caption);
+		}
 		const ctx = createInteractiveModeContext({
 			sessionManager,
 			settings: Settings.isolated({ "display.showTokenUsage": true, "display.stepSummaries": stepSummaries }),
@@ -134,6 +142,12 @@ describe("UiHelpers.renderSessionContext step captions", () => {
 
 	it("leaves the usage row bare while display.stepSummaries is off", () => {
 		const row = rebuiltUsageRow(false);
+		expect(row).toContain(USAGE_TS_LABEL);
+		expect(row).not.toContain("Ran the build checks");
+	});
+
+	it("does not show a caption stored on an abandoned branch for a re-run step with the same stamp", () => {
+		const row = rebuiltUsageRow(true, true);
 		expect(row).toContain(USAGE_TS_LABEL);
 		expect(row).not.toContain("Ran the build checks");
 	});

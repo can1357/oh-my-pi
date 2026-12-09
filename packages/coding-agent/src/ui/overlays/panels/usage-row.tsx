@@ -9,6 +9,7 @@ import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
 import "../../styles/panels/usage-row";
 
@@ -89,16 +90,13 @@ export function usageMetrics(props: UsageRowProps): UsageMetric[] {
 /** Leads a step caption in the accent color so the italic caption reads apart from transcript prose. */
 export const STEP_SUMMARY_MARKER = "›";
 
-/** Widest caption shown, in cells; the caption prompt asks for 12 words. */
-const STEP_SUMMARY_MAX_WIDTH = 120;
-
 /**
  * A caption made display-safe: control sequences and line breaks stripped, cut to
- * {@link STEP_SUMMARY_MAX_WIDTH} cells. `undefined` when nothing is left to show.
+ * {@link STEP_CAPTION_MAX_WIDTH} cells. `undefined` when nothing is left to show.
  */
 function stepCaption(summary: string | undefined): string | undefined {
 	if (!summary) return undefined;
-	return truncate(sanitizeStatusText(summary), STEP_SUMMARY_MAX_WIDTH) || undefined;
+	return truncate(sanitizeStatusText(summary), STEP_CAPTION_MAX_WIDTH) || undefined;
 }
 
 /** A step caption as TSP spans: accent marker, then the caption in muted italics. */

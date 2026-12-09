@@ -8,6 +8,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
+import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
 import type { UsageMetric } from "../../overlays/panels/usage-row";
 import { termOf } from "./common";
 
@@ -25,8 +26,8 @@ function metricLines(node: UiNode, cx: PaintContext): string[] {
 
 defineRolePainter("row", "omp.usage.turn", (node, cx): Block => ({ rows: ["", ...metricLines(node, cx)] }));
 
-/** Wide enough for the marker and a full caption ({@link STEP_SUMMARY_MAX_WIDTH} cells) on one painted row. */
-const CAPTION_PAINT_WIDTH = 128;
+/** The marker, its space, and a full caption ({@link STEP_CAPTION_MAX_WIDTH} cells) on one painted row. */
+const CAPTION_PAINT_WIDTH = STEP_CAPTION_MAX_WIDTH + 8;
 
 defineRolePainter("col", "omp.usage.step", (node, cx): Block => {
 	const [caption, metrics] = node.children();
