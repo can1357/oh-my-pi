@@ -23,7 +23,7 @@ const kLinkTargets = Symbol("linkTargets");
 const kHrefs = Symbol("linkHrefs");
 
 type SessionWithTargets = { [kLinkTargets]?: ReadonlyMap<string, string> };
-type TextWithHrefs = TextContent & { [kHrefs]?: { text: string; hrefs: readonly string[] } };
+type TextWithHrefs = TextContent & { [kHrefs]?: { digest: string; hrefs: readonly string[] } };
 
 /** Distinct hyperlink destinations of a Markdown document (images and code excluded). */
 function markdownLinkUrls(text: string): string[] {
@@ -41,8 +41,12 @@ function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
 		if (content.type !== "text") continue;
 		const block: TextWithHrefs = content;
 		let memo = block[kHrefs];
-		if (memo?.text !== block.text) {
-			memo = { text: block.text, hrefs: markdownLinkUrls(block.text) };
+		const text = block.text;
+		// The block survives model compaction in the session ledger. A second
+		// copy here would keep cold history resident for the transcript's lifetime.
+		const digest = new Bun.CryptoHasher("sha256").update(Buffer.from(text, "utf16le")).digest("hex");
+		if (memo?.digest !== digest) {
+			memo = { digest, hrefs: markdownLinkUrls(text) };
 			block[kHrefs] = memo;
 		}
 		for (const href of memo.hrefs) hrefs.add(href);

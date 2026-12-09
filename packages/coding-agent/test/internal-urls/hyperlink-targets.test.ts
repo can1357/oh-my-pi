@@ -11,7 +11,10 @@ import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/typ
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { refreshAssistantMessageLinkTargets } from "@oh-my-pi/pi-coding-agent/session/transcript/link-targets";
+import {
+	assistantMessageLinkTargets,
+	refreshAssistantMessageLinkTargets,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/link-targets";
 import { rewriteLinkDestinations } from "../../src/ui/transcript/messages/links";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -86,6 +89,26 @@ describe("resource links in assistant replies", () => {
 
 	afterEach(async () => {
 		await fs.rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("revalidates a long text block after its link changes or disappears", async () => {
+		await Bun.write(path.join(tempDir, "first.txt"), "first");
+		await Bun.write(path.join(tempDir, "other.txt"), "other");
+		const prefix = "Historical prose. ".repeat(16_384);
+		const block = { type: "text" as const, text: `${prefix}[File](first.txt)` };
+		const message = { role: "assistant", content: [block] } as unknown as AssistantMessage;
+		const host = {
+			viewSession: {},
+			resolveAssistantMessageLinkHrefs: (hrefs: readonly string[]) =>
+				resolveMarkdownLinkHrefs(hrefs, { cwd: tempDir }),
+		};
+		const links = async () =>
+			assistantMessageLinkTargets(message, await refreshAssistantMessageLinkTargets(host, [message]));
+		expect([...(await links()).keys()]).toEqual(["first.txt"]);
+		block.text = `${prefix}[File](other.txt)`;
+		expect([...(await links()).keys()]).toEqual(["other.txt"]);
+		block.text = prefix;
+		expect([...(await links()).keys()]).toEqual([]);
 	});
 
 	it("expands labeled, reference, and table links to real local and spill files", async () => {

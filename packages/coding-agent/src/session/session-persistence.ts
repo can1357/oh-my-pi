@@ -9,6 +9,7 @@ import {
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
+import { coldStringStamp, isColdStringProperty } from "./cold-payload-store";
 import type { FileEntry } from "./session-entries";
 
 const MAX_PERSIST_CHARS = 500_000;
@@ -40,14 +41,25 @@ export function isPersistenceTruncatedString(value: unknown): value is string {
 	return typeof value === "string" && value.endsWith(TRUNCATION_NOTICE);
 }
 
+/**
+ * Whether `key` holds a string, without reading a string that is paged out: a
+ * paged property is known to be one, and reading it would pull it back from
+ * the scratch file just to answer a type question.
+ */
+function hasStringProperty(value: object, key: string): boolean {
+	if (!(key in value)) return false;
+	if (isColdStringProperty(value, key)) return true;
+	const property: unknown = Reflect.get(value, key);
+	return typeof property === "string";
+}
+
 export function isImageBlock(value: unknown): value is { type: "image"; data: string; mimeType?: string } {
 	return (
 		typeof value === "object" &&
 		value !== null &&
 		"type" in value &&
 		(value as { type?: string }).type === "image" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
+		hasStringProperty(value, "data")
 	);
 }
 
@@ -59,8 +71,7 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 	return (
 		typeof value === "object" &&
 		value !== null &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string" &&
+		hasStringProperty(value, "data") &&
 		(isImageBlock(value) || ("mimeType" in value && isImageMimeType((value as { mimeType?: unknown }).mimeType)))
 	);
 }
@@ -80,13 +91,18 @@ export function isExternalizableImagePosition(
 	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
 }
 
-function shouldExternalizeImagePayload(
-	value: unknown,
-	key: string | undefined,
-): value is { data: string; mimeType?: string } {
-	if (!isExternalizableImagePosition(value, key)) return false;
-	if (isBlobRef(value.data) || value.data.length < BLOB_EXTERNALIZE_THRESHOLD) return false;
-	return true;
+/**
+ * `{ ...source, [key]: replacement }` that never reads `source[key]`: a paged
+ * string must not be pulled back from the scratch file only to be replaced by
+ * the blob ref minted from it.
+ */
+function withReplacedOwnProperty(source: object, key: string, replacement: unknown): Record<PropertyKey, unknown> {
+	const copy: Record<PropertyKey, unknown> = {};
+	for (const childKey of Reflect.ownKeys(source)) {
+		if (!Object.getOwnPropertyDescriptor(source, childKey)?.enumerable) continue;
+		copy[childKey] = childKey === key ? replacement : Reflect.get(source, childKey);
+	}
+	return copy;
 }
 
 /** True for a non-empty string — marks signature/encrypted fields whose block must persist verbatim. */
@@ -95,7 +111,9 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 interface ExternalizedImage {
-	readonly data: string;
+	readonly key: string;
+	/** What identified the string when the ref was minted; a paged string is never remembered. */
+	readonly token: object | string;
 	readonly mimeType: string | undefined;
 	readonly ref: string;
 }
@@ -108,24 +126,44 @@ interface ExternalizedImage {
  * payload's current data and mime type, so a payload mutated in place is
  * externalized afresh; keying by store keeps a ref minted into one blob dir
  * from being reused for another.
+ *
+ * The memo remembers what identifies the data, never a copy of it: a paged
+ * base64 is identified by the cold store's assignment stamp, which changes on
+ * every setter call, so a hit costs no read of the scratch file and no hash. A
+ * string the cold store does not hold is identified by its own identity — the
+ * payload holds it anyway, and once the property is paged the next persist
+ * mints afresh from the stamp and lets go of it.
  */
 const externalizedImageRefs = new WeakMap<BlobStore, WeakMap<object, ExternalizedImage>>();
 
-function externalizeImagePayloadSync(
+/**
+ * The blob ref `payload[key]` persists as, or `undefined` when it stays inline
+ * (not a string, already a ref, or below the threshold). Mints the blob on a
+ * miss; both the rewrite check and the rewrite itself go through here, so a
+ * paged base64 is read from the scratch file once per assignment, never once
+ * per pass.
+ */
+function blobRefForImagePayload(
 	blobStore: BlobStore,
 	payload: object,
-	data: string,
+	key: string,
 	mimeType: string | undefined,
-): string {
+): string | undefined {
 	let refs = externalizedImageRefs.get(blobStore);
 	const cached = refs?.get(payload);
-	if (cached && cached.data === data && cached.mimeType === mimeType) return cached.ref;
+	const stamp = coldStringStamp(payload, key);
+	const token: object | string = stamp ?? Reflect.get(payload, key);
+	if (cached && cached.key === key && cached.token === token && cached.mimeType === mimeType) return cached.ref;
+	// A miss reads the string — the only read of a paged base64, since a hit
+	// above answers from the stamp alone.
+	const data: unknown = stamp === undefined ? token : Reflect.get(payload, key);
+	if (typeof data !== "string" || isBlobRef(data) || data.length < BLOB_EXTERNALIZE_THRESHOLD) return undefined;
 	const ref = externalizeImageDataSync(blobStore, data, mimeType);
 	if (!refs) {
 		refs = new WeakMap();
 		externalizedImageRefs.set(blobStore, refs);
 	}
-	refs.set(payload, { data, mimeType, ref });
+	refs.set(payload, { key, token, mimeType, ref });
 	return ref;
 }
 
@@ -156,7 +194,8 @@ function externalizeCursorHistoryRecords(entry: FileEntry, blobStore: BlobStore)
 	if (!persisted) {
 		let changed = false;
 		const records = payload.records.map(record => {
-			if (record.length < BLOB_EXTERNALIZE_THRESHOLD || isBlobRef(record)) return record;
+			// UTF-8 blobs cannot represent lone surrogates; JSON preserves them.
+			if (record.length < BLOB_EXTERNALIZE_THRESHOLD || isBlobRef(record) || !record.isWellFormed()) return record;
 			changed = true;
 			return blobStore.putSync(Buffer.from(record, "utf8")).ref;
 		});
@@ -207,10 +246,10 @@ function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: 
 		: { ...persisted, withoutThinking: { ...view, archive: viewArchive } };
 }
 
-function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boolean {
-	if (persistenceNodeNeedsRewrite(archive.frames, SNAPCOMPACT_FRAMES_KEY)) return true;
+function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>, blobStore: BlobStore): boolean {
+	if (persistenceNodeNeedsRewrite(archive.frames, blobStore, SNAPCOMPACT_FRAMES_KEY)) return true;
 	const view = archive.withoutThinking;
-	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive);
+	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive, blobStore);
 }
 
 function isEncryptedOpenAiCompactionItem(value: unknown): value is Record<string, unknown> {
@@ -287,19 +326,15 @@ function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): Fil
  */
 function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
 	if (obj === null || obj === undefined) return obj;
-	if (
-		typeof obj === "object" &&
-		"type" in obj &&
-		obj.type === "image_generation_call" &&
-		"result" in obj &&
-		typeof obj.result === "string" &&
-		!isBlobRef(obj.result) &&
-		obj.result.length >= BLOB_EXTERNALIZE_THRESHOLD
-	) {
-		return { ...obj, result: externalizeImagePayloadSync(blobStore, obj, obj.result, undefined) };
-	}
-	if (shouldExternalizeImagePayload(obj, key)) {
-		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
+	if (typeof obj === "object" && obj !== null) {
+		if ("type" in obj && obj.type === "image_generation_call" && "result" in obj) {
+			const ref = blobRefForImagePayload(blobStore, obj, "result", undefined);
+			if (ref !== undefined) return withReplacedOwnProperty(obj, "result", ref);
+		}
+		if (isExternalizableImagePosition(obj, key)) {
+			const ref = blobRefForImagePayload(blobStore, obj, "data", obj.mimeType);
+			if (ref !== undefined) return withReplacedOwnProperty(obj, "data", ref);
+		}
 	}
 	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/
 	// `arguments` no longer matches its signature and a truncated
@@ -388,7 +423,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		// change (jsonlEvents presence, oversized/image/signature strings).
 		// The common persisted entry is already clean and returns here with
 		// zero array/tuple allocation; only a dirty node pays for the rebuild.
-		if (!persistenceNodeNeedsRewrite(obj)) return obj;
+		if (!persistenceNodeNeedsRewrite(obj, blobStore)) return obj;
 		let changed = false;
 		const entries: Array<readonly [string, unknown]> = [];
 		for (const childKey in obj) {
@@ -436,7 +471,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
  * pass exactly — a false negative silently keeps oversized content, so when
  * in doubt this must return true.
  */
-function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
+function persistenceNodeNeedsRewrite(obj: unknown, blobStore: BlobStore, key?: string): boolean {
 	if (obj === null || obj === undefined) return false;
 	if (typeof obj === "string") {
 		if (
@@ -453,8 +488,8 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		for (const item of obj) {
 			if (
 				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
+					? persistenceNodeNeedsRewrite(item, blobStore, key)
+					: persistenceNodeNeedsRewrite(item, blobStore, key)
 			)
 				return true;
 		}
@@ -464,28 +499,21 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		if ("jsonlEvents" in obj) return true;
 		// Externalize shapes rewrite (not verbatim): check before the
 		// atomic/verbatim classification below.
-		if (typeof obj === "object" && "type" in obj) {
-			const typed = obj as Record<string, unknown>;
-			if (
-				typed.type === "image_generation_call" &&
-				"result" in typed &&
-				typeof typed.result === "string" &&
-				!isBlobRef(typed.result) &&
-				typed.result.length >= BLOB_EXTERNALIZE_THRESHOLD
-			) {
-				return true;
-			}
+		if ("type" in obj && obj.type === "image_generation_call" && "result" in obj) {
+			if (blobRefForImagePayload(blobStore, obj, "result", undefined) !== undefined) return true;
 		}
-		if (shouldExternalizeImagePayload(obj, key)) return true;
+		if (isExternalizableImagePosition(obj, key)) {
+			if (blobRefForImagePayload(blobStore, obj, "data", obj.mimeType) !== undefined) return true;
+		}
 		if (isAtomicPersistenceNode(obj, key)) return false;
 		for (const childKey in obj) {
 			if (!Object.hasOwn(obj, childKey)) continue;
 			const value = (obj as Record<string, unknown>)[childKey];
 			if (isSnapcompactArchiveSlot(key, childKey, value)) {
-				if (snapcompactArchiveNeedsRewrite(value)) return true;
+				if (snapcompactArchiveNeedsRewrite(value, blobStore)) return true;
 				continue;
 			}
-			if (persistenceNodeNeedsRewrite(value, childKey)) return true;
+			if (persistenceNodeNeedsRewrite(value, blobStore, childKey)) return true;
 		}
 		return false;
 	}

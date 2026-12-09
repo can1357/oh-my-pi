@@ -15,6 +15,7 @@ import {
 	directoryIsMissing,
 	getBlobsDir,
 	getProjectDir,
+	getSessionPayloadsDir,
 	getSessionsDir,
 	isEexist,
 	isEnoent,
@@ -40,6 +41,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
+import { ColdPayloadStore } from "./cold-payload-store";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1196,6 +1198,9 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	#cold: ColdPayloadStore | undefined;
+	/** Entries whose string leaves the cold store pages right now. */
+	#pagedEntries = new WeakSet<object>();
 
 	/** File reflects all current entries; appends can go incrementally. */
 	#fileIsCurrent = false;
@@ -1350,6 +1355,8 @@ export class SessionManager {
 		this.#persist = persist;
 		this.#storage = storage;
 		this.#blobs = new BlobStore(getBlobsDir());
+		// The app data directory is disk-backed by default; /tmp may be tmpfs.
+		if (persist) this.#cold = new ColdPayloadStore(getSessionPayloadsDir());
 		this.#origin = parseSessionOrigin($env.PI_SESSION_ORIGIN);
 
 		if (persist && sessionDir) this.#storage.ensureDirSync(this.#sessionDir);
@@ -1854,7 +1861,43 @@ export class SessionManager {
 		return this.#writer;
 	}
 
+	/**
+	 * Bring every entry's paging state in line with what a context build kept.
+	 *
+	 * The entries a build kept stay ordinary data: the agent loop, the provider
+	 * converters and the TUI read those objects directly, so a storage
+	 * optimization must not turn their reads into disk I/O. Everything else —
+	 * what a compaction retired, and every entry off the active branch — is
+	 * paged into the cold store, and an entry that becomes kept again (a rewind,
+	 * a branch switch, a model that reads an older compaction) is released back
+	 * to ordinary data before the caller receives the context.
+	 *
+	 * The pass is one shallow lookup per entry; only an entry whose state
+	 * changes is walked.
+	 */
+	#pageColdHistory(liveEntryIds: ReadonlySet<string>): void {
+		const cold = this.#cold;
+		if (!cold) return;
+		for (const entry of this.#entries) {
+			const paged = this.#pagedEntries.has(entry);
+			if (liveEntryIds.has(entry.id)) {
+				if (!paged) continue;
+				// Only once the entry is ordinary data again does it stop being history.
+				cold.release(entry);
+				this.#pagedEntries.delete(entry);
+				continue;
+			}
+			if (paged) continue;
+			this.#pagedEntries.add(entry);
+			cold.adopt(entry);
+		}
+	}
+
 	#lineFor(entry: FileEntry): string {
+		// A retired entry can be edited in place (history rewrites replace whole
+		// subtrees and push array members), so persist is where the new leaves of
+		// an already paged entry are paged too. A kept entry stays ordinary data.
+		if (this.#pagedEntries.has(entry)) this.#cold?.adopt(entry);
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
 	#recordDurableAppend(line: string): void {
@@ -3730,6 +3773,8 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		this.#cold?.clearCache();
+		this.#cold = undefined;
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
 		this.#closeWriterEventually();
@@ -4707,12 +4752,20 @@ export class SessionManager {
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
+	 *
+	 * Whatever a model context does not keep is history: it is paged into the
+	 * cold store here, and what such a build keeps again is released back to
+	 * ordinary data before the caller can read it. A display transcript reads
+	 * history through the cold store and leaves that state to the model context,
+	 * whose entries the agent loop, the provider converters and the TUI hold.
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 		});
+		if (!options?.transcript && context.liveEntryIds) this.#pageColdHistory(context.liveEntryIds);
+		return context;
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */

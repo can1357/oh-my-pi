@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { ColdPayloadStore, isColdStringProperty } from "@oh-my-pi/pi-coding-agent/session/cold-payload-store";
 import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
@@ -135,6 +136,38 @@ describe("session image persistence", () => {
 		const mutatedRef = persistedRef(first);
 		expect(mutatedRef).not.toBe(ref);
 		expect(first.getSync(parseBlobRef(mutatedRef) ?? "")?.toString("base64")).toBe(image.data);
+	});
+
+	it("reads a paged image once per assignment and never again while it is unchanged", () => {
+		// Only the base64 (2000 chars) is paged: every other string of the entry stays in memory,
+		// so the store's read count is exactly the reads of the image.
+		const cold = new ColdPayloadStore(path.join(root.path(), "cold"), { minimumChars: 1500, hotBytes: 0 });
+		const store = newStore();
+		const image = png(b64(1500, 9));
+		const entry = toolResult([image]);
+		cold.adopt(entry);
+		expect(isColdStringProperty(image, "data")).toBe(true);
+		const persistedRef = () =>
+			String(imagePayloads(prepareEntryForPersistence(entry, store) as SessionMessageEntry)[0]);
+
+		const ref = persistedRef();
+		expect(isBlobRef(ref)).toBe(true);
+		expect(cold.stats.reads).toBe(1);
+		// The rewrite check and the rewrite itself both ask again; neither may page the base64 back in.
+		expect(persistedRef()).toBe(ref);
+		expect(persistedRef()).toBe(ref);
+		expect(cold.stats.reads).toBe(1);
+
+		const mutated = b64(1500, 10);
+		image.data = mutated;
+		const mutatedRef = persistedRef();
+		expect(mutatedRef).not.toBe(ref);
+		expect(cold.stats.reads).toBe(2);
+		// The expected base64, not `image.data`: reading the property would itself page it back in.
+		expect(store.getSync(parseBlobRef(mutatedRef) ?? "")?.toString("base64")).toBe(mutated);
+		expect(persistedRef()).toBe(mutatedRef);
+		expect(cold.stats.reads).toBe(2);
+		cold.close();
 	});
 });
 

@@ -1220,6 +1220,11 @@ export function getBlobsDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "blobs", "data");
 }
 
+/** Get the session payload scratch directory (~/.omp/agent/session-payloads). */
+export function getSessionPayloadsDir(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, "session-payloads", "data");
+}
+
 /** Get the custom themes directory (~/.omp/agent/themes). */
 export function getCustomThemesDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "themes");
