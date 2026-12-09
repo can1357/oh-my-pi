@@ -2560,8 +2560,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#quiesceVibeForSessionSwitch();
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
-		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
-		this.#modesRestored = true;
+		{
+			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
+			using _hold = this.#holdModeChanges();
+			await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
+			this.#modesRestored = true;
+		}
 
 		// Brand-new sessions (no context, no explicit mode) may start in plan mode. Not part of the switch
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
