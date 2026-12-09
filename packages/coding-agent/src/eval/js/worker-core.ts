@@ -319,7 +319,7 @@ export class WorkerCore {
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId, output }),
-			callTool: (name, args) => this.#callTool(active, name, args),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
 		for (const notice of this.#lateRejections.splice(0)) hooks.onText(notice);
 		if (this.#omittedLateRejections > 0) {
@@ -367,7 +367,7 @@ export class WorkerCore {
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId: msg.runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId: msg.runId, output }),
-			callTool: (name, args) => this.#callTool(active, name, args),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
 
 		try {
@@ -422,10 +422,21 @@ export class WorkerCore {
 		}
 	}
 
-	async #callTool(active: ActiveRun, name: string, args: unknown): Promise<unknown> {
+	async #callTool(active: ActiveRun, name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.#pendingTools.set(id, { resolve, reject });
+		// The cell's own abort signal for this call (e.g. a codemode script ending or timing out) cancels the
+		// host-side call: the host aborts that call's controller and the reply then settles `promise`.
+		const cancel = (): void => {
+			if (!this.#pendingTools.has(id)) return;
+			try {
+				this.#transport.send({ type: "tool-cancel", id, runId: active.runId });
+			} catch {
+				// Transport gone: the pending call is failed by close/release.
+			}
+		};
+		signal?.addEventListener("abort", cancel, { once: true });
 		try {
 			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
 		} catch (error) {
@@ -452,6 +463,8 @@ export class WorkerCore {
 				error.stack = `${error.stack ?? error.message}\n    at ${call} (${active.filename})`;
 			}
 			throw error;
+		} finally {
+			signal?.removeEventListener("abort", cancel);
 		}
 	}
 
