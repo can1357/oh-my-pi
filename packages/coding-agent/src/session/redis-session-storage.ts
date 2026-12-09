@@ -15,8 +15,10 @@ import type { SessionTitleUpdate } from "./session-title-slot";
  * `EVAL` with the storage's Lua scripts, each named on its first line: a write
  * (`OMP_WRITE_FULL`), append (`OMP_APPEND`), title update (`OMP_UPDATE_TITLE`),
  * move (`OMP_MOVE`) or delete (`OMP_REMOVE`) checks the marker in its script.
- * Listing an enabled path index sends `OMP_READ_INDEX` with `EVAL_RO` (or
- * `EVAL`), and the operator methods send their own scripts.
+ * Listing an enabled path index sends `OMP_READ_INDEX` with `EVAL_RO` (or `EVAL`)
+ * once per page of at most 500 paths: five declared keys and one argument, the
+ * page's `ZRANGEBYLEX` lower bound, which excludes the previous page's last path.
+ * The operator methods send their own scripts.
  * An indexed directory delete may repeat read-only discovery before its atomic deletion.
  */
 export interface RedisSessionStorageClient {
@@ -52,6 +54,9 @@ export interface RedisSessionStorageOptions {
 
 const DEFAULT_PREFIX = "omp:sessions:";
 const DEFAULT_SCAN_COUNT = 500;
+// Match the existing batch scale while bounding every enabled read script's work,
+// including size, mtime and title fields. This is independent of SCAN's count hint.
+const INDEX_PAGE_SIZE = 500;
 const MARKER_GET_DENIED = "OMP_INDEX_MARKER_GET_DENIED";
 const REMOVE_ATTEMPTS = 6;
 
@@ -116,7 +121,10 @@ if count == nil then return {"${INDEX_REBUILD}", "uncounted"} end
 local paths = redis.call("ZCARD", KEYS[2])
 local sizes = redis.call("HLEN", KEYS[3])
 if count ~= paths or count ~= sizes then return {"${INDEX_REBUILD}", "incomplete"} end
-return {redis.call("ZRANGE", KEYS[2], 0, -1), redis.call("HGETALL", KEYS[3])}`;
+local page = redis.call("ZRANGEBYLEX", KEYS[2], ARGV[1], "+", "LIMIT", 0, ${INDEX_PAGE_SIZE})
+if #page == 0 then return {page, {}, {}, {}} end
+return {page, redis.call("HMGET", KEYS[3], unpack(page)),
+	redis.call("HMGET", KEYS[4], unpack(page)), redis.call("HMGET", KEYS[5], unpack(page))}`;
 
 /**
  * Preflight every index/metadata type and write permission before publishing
@@ -478,6 +486,27 @@ function indexedSize(path: string, row: string): number {
 	return size;
 }
 
+/** Unicode scalar order equals UTF-8 byte order, unlike JavaScript's UTF-16 string comparison. */
+function compareIndexPaths(left: string, right: string): number {
+	let a = 0;
+	let b = 0;
+	while (a < left.length && b < right.length) {
+		const x = left.codePointAt(a)!;
+		const y = right.codePointAt(b)!;
+		if (x !== y) return x - y;
+		a += x > 0xffff ? 2 : 1;
+		b += y > 0xffff ? 2 : 1;
+	}
+	return left.length - right.length;
+}
+
+/** HMGET's nil fields can arrive as null or false, depending on the adapter's protocol. */
+function indexField(raw: unknown): string | undefined {
+	if (raw === null || raw === undefined || raw === false) return undefined;
+	if (typeof raw !== "string") throw new Error("Unexpected Redis path index reply");
+	return raw;
+}
+
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
 }
@@ -498,6 +527,25 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
 	} catch {
 		return undefined;
 	}
+}
+
+function sessionIndexEntry(
+	path: string,
+	size: number,
+	rawMtime: string | undefined,
+	rawTitle: string | undefined,
+	fallbackMtimeMs: number,
+): SessionStorageIndexEntry {
+	const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
+	const title = decodeTitleMeta(rawTitle);
+	return {
+		path,
+		size,
+		mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs,
+		title: title?.title,
+		titleSource: title?.source,
+		titleUpdatedAt: title?.updatedAt,
+	};
 }
 
 /**
@@ -652,29 +700,13 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
+		const indexed = await this.#indexedEntries();
+		if (indexed) return indexed;
 		const filePrefix = this.#fileKey("");
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
 		const titles: Record<string, string> = titleRaw ?? {};
-		const entry = (path: string, size: number, fallbackMtimeMs: number): SessionStorageIndexEntry => {
-			const rawMtime = meta[path];
-			const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
-			const title = decodeTitleMeta(titles[path]);
-			return {
-				path,
-				size,
-				mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs,
-				title: title?.title,
-				titleSource: title?.source,
-				titleUpdatedAt: title?.updatedAt,
-			};
-		};
-		const indexed = await this.#indexedSizes();
-		if (indexed) {
-			const fallbackMtimeMs = Date.now();
-			return Array.from(indexed, ([path, size]) => entry(path, size, fallbackMtimeMs));
-		}
 		const seen = new Set<string>();
 		// An observed marker's fallback must scan the same literal prefix as its fill.
 		// Preserve the disabled listing's existing glob behavior.
@@ -683,72 +715,102 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 		const fallbackMtimeMs = Date.now();
 		return Promise.all(
-			Array.from(seen, async key =>
-				entry(key.slice(filePrefix.length), await this.#client.strlen(key), fallbackMtimeMs),
-			),
+			Array.from(seen, async key => {
+				const path = key.slice(filePrefix.length);
+				return sessionIndexEntry(path, await this.#client.strlen(key), meta[path], titles[path], fallbackMtimeMs);
+			}),
 		);
 	}
 
 	/**
-	 * Index rows when a counted done marker agrees with both collection lengths,
-	 * else null for the scan. The marker read here is only a hint: the read script
-	 * checks completeness in its own command. A user refused index access scans too.
+	 * Index rows only while every page's counted done marker agrees with both
+	 * collection lengths, else null for the whole scan. The marker read here is
+	 * only a hint; each script checks completeness. A user refused index access scans too.
 	 */
-	async #indexedSizes(): Promise<Map<string, number> | null> {
+	async #indexedEntries(): Promise<SessionStorageIndexEntry[] | null> {
 		const state = await this.#readMarker();
 		if (state === null) return null;
 		this.#indexSeen = state !== "";
 		if (!state.startsWith("done:")) return null;
-		let result: unknown;
-		try {
-			result = await this.#readIndex();
-		} catch (error) {
-			if (keyPermissionRefused(error) || commandPermissionRefused(error, "eval") || commandMissing(error, "eval"))
-				return null;
-			throw error;
-		}
-		if (result === null || result === false) return null;
-		if (Array.isArray(result) && result.length === 2 && result[0] === INDEX_REBUILD) {
-			logger.warn(
-				`Redis path index of prefix ${this.#prefix} is ${String(result[1])}; listing by file scan. Upgrade every index writer to the counted format, then disable and enable the path index to rebuild it (docs/session.md).`,
-			);
-			return null;
-		}
-		if (!Array.isArray(result) || result.length !== 2 || !Array.isArray(result[0]) || !Array.isArray(result[1]))
-			throw new Error("Unexpected Redis path index reply");
-		const paths: unknown[] = result[0];
-		const fields: unknown[] = result[1];
-		const rows = new Map<string, string>();
-		for (let i = 0; i < fields.length; i += 2) rows.set(String(fields[i]), String(fields[i + 1]));
-		const sizes = new Map<string, number>();
-		const missing: Promise<void>[] = [];
-		for (const raw of paths) {
-			const path = String(raw);
-			const row = rows.get(path);
-			if (row !== undefined) sizes.set(path, indexedSize(path, row));
-			else
-				missing.push(
-					this.#client.strlen(this.#fileKey(path)).then(size => {
-						sizes.set(path, size);
-					}),
+		const entries: SessionStorageIndexEntry[] = [];
+		const missing: SessionStorageIndexEntry[] = [];
+		// One refused `EVAL_RO` per listing: its later pages send `EVAL`, and the next
+		// listing tries `EVAL_RO` again, so it notices a later grant.
+		const walk = { evalRoRefused: false };
+		let cursor: string | undefined;
+		for (;;) {
+			let result: unknown;
+			try {
+				result = await this.#readIndex(cursor, walk);
+			} catch (error) {
+				if (keyPermissionRefused(error) || commandPermissionRefused(error, "eval") || commandMissing(error, "eval"))
+					return null;
+				throw error;
+			}
+			// A later refusal discards the entire walk, never merging it into the scan.
+			if (result === null || result === false) return null;
+			if (Array.isArray(result) && result.length === 2 && result[0] === INDEX_REBUILD) {
+				logger.warn(
+					`Redis path index of prefix ${this.#prefix} is ${String(result[1])}; listing by file scan. Upgrade every index writer to the counted format, then disable and enable the path index to rebuild it (docs/session.md).`,
 				);
+				return null;
+			}
+			if (!Array.isArray(result) || result.length !== 4 || !result.every(Array.isArray))
+				throw new Error("Unexpected Redis path index reply");
+			const [paths, sizes, mtimes, titles] = result as unknown[][];
+			if (
+				paths.length > INDEX_PAGE_SIZE ||
+				sizes.length !== paths.length ||
+				mtimes.length !== paths.length ||
+				titles.length !== paths.length
+			)
+				throw new Error("Unexpected Redis path index reply");
+			for (let i = 0; i < paths.length; i++) {
+				const path = paths[i];
+				if (typeof path !== "string") throw new Error("Unexpected Redis path index reply");
+				if (cursor !== undefined && compareIndexPaths(path, cursor) <= 0)
+					throw new Error("Non-progressing Redis path index reply");
+				const size = indexField(sizes[i]);
+				const entry = sessionIndexEntry(
+					path,
+					size === undefined ? 0 : indexedSize(path, size),
+					indexField(mtimes[i]),
+					indexField(titles[i]),
+					Number.NaN,
+				);
+				entries.push(entry);
+				if (size === undefined) missing.push(entry);
+				cursor = path;
+			}
+			if (paths.length < INDEX_PAGE_SIZE) break;
 		}
-		await Promise.all(missing);
-		return sizes;
+		// Start no per-file work until every page has passed: a discarded walk has
+		// nothing outstanding that could reject after the fallback has returned.
+		await Promise.all(
+			missing.map(async entry => {
+				entry.size = await this.#client.strlen(this.#fileKey(entry.path));
+			}),
+		);
+		const fallbackMtimeMs = Date.now();
+		for (const entry of entries) if (!Number.isFinite(entry.mtimeMs)) entry.mtimeMs = fallbackMtimeMs;
+		return entries;
 	}
 
 	/**
 	 * The read script is side-effect free. `EVAL_RO` lets a read-only key grant run it;
 	 * `EVAL` serves Redis 6, which has no `EVAL_RO`, and a user refused `EVAL_RO`.
+	 * The store keeps a missing `EVAL_RO`; a refusal lasts only for `walk`.
 	 */
-	async #readIndex(): Promise<unknown> {
-		const args = [READ_INDEX_SCRIPT, "3", ...this.#indexKeys()];
-		if (!this.#evalRoMissing) {
+	async #readIndex(cursor: string | undefined, walk: { evalRoRefused: boolean }): Promise<unknown> {
+		const lower = cursor === undefined ? "-" : `(${cursor}`;
+		const args = [READ_INDEX_SCRIPT, "5", ...this.#indexKeys(), this.#metaKey(), this.#titleMetaKey(), lower];
+		if (!this.#evalRoMissing && !walk.evalRoRefused) {
 			try {
 				return await this.#client.send("EVAL_RO", args);
 			} catch (error) {
 				if (commandMissing(error, "eval_ro")) this.#evalRoMissing = true;
-				else if (!commandPermissionRefused(error, "eval_ro")) throw error;
+				else if (commandPermissionRefused(error, "eval_ro")) walk.evalRoRefused = true;
+				else throw error;
 			}
 		}
 		return this.#client.send("EVAL", args);

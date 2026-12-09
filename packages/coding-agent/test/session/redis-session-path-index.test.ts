@@ -290,6 +290,272 @@ async function expectCountedFiles(admin: RedisClient, prefix: string, files: Lis
 	expect((await admin.get(`${prefix}path-index`))?.match(/:count:(\d+)$/)?.[1]).toBe(String(count));
 }
 
+/** More than one fixed reader page, without changing SCAN's existing test hint. */
+const pagedPaths = Array.from({ length: 501 }, (_, i) => `/s/bulk/paged-${String(i).padStart(4, "0")}.jsonl`);
+
+async function seedPagedFiles(admin: RedisClient, prefix: string, paths: string[]): Promise<void> {
+	for (const path of paths) {
+		await admin.set(`${prefix}file:${path}`, `${path}\n`);
+		await admin.hset(`${prefix}meta`, path, "2000");
+	}
+}
+
+/**
+ * Hold the actual second server page before execution. Record real replies, not
+ * fabricated adapter rows: the store's path-keyed in-memory index would hide an
+ * inclusive cursor's duplicates. Count only the command that serves pages: Redis 6
+ * first answers `EVAL_RO` as unknown, so counting it would pause before the first page.
+ */
+function pausingPagedReader(raw: RedisClient, major: number) {
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const replies: unknown[][][] = [];
+	let pages = 0;
+	const observing = new Proxy(raw, {
+		get(target, property) {
+			if (property === "send") {
+				return async (command: string, args: string[]) => {
+					const page = command === (major >= 7 ? "EVAL_RO" : "EVAL") && args[0]?.startsWith("-- OMP_READ_INDEX\n");
+					if (page && ++pages === 2) {
+						reached.resolve();
+						await release.promise;
+					}
+					const reply: unknown = await target.send(command, args);
+					if (page && Array.isArray(reply) && reply.every(Array.isArray)) replies.push(reply);
+					return reply;
+				};
+			}
+			const member: unknown = Reflect.get(target, property, target);
+			return typeof member === "function" ? member.bind(target) : member;
+		},
+	});
+	const recording = tracked(observing);
+	return {
+		...recording,
+		replies,
+		release,
+		paused: (running: Promise<unknown>) =>
+			Promise.race([
+				reached.promise,
+				running.then(() => {
+					throw new Error("the listing finished without reaching its second page");
+				}),
+			]),
+	};
+}
+
+describe.skipIf(!redisUrl)("RedisSessionStorage paged index on Redis", () => {
+	it("index loss between pages discards earlier sizes and metadata before a whole scan", async () => {
+		await using s = await openRedis();
+		await seedPagedFiles(s.admin, s.prefix, pagedPaths);
+		await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix });
+		const early = "/s/a/1.jsonl";
+		// Balanced but non-corresponding rows exercise the existing missing-size
+		// repair too. No STRLEN may start for a walk that will be discarded.
+		await s.admin.hdel(`${s.prefix}sizes`, "/s/a/2.jsonl");
+		await s.admin.hset(`${s.prefix}sizes`, "/s/bulk/orphan.jsonl", "0");
+		const gate = pausingPagedReader(s.writer, s.major);
+		const opening = RedisSessionStorage.create({ client: gate.client, prefix: s.prefix, scanCount });
+		const settled = opening.then(
+			storage => ({ storage, error: undefined }),
+			(error: unknown) => ({ storage: undefined, error }),
+		);
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			try {
+				await gate.paused(opening);
+				expect(sent(gate.calls, 0, "STRLEN", "SCAN", "HGETALL")).toEqual([]);
+				await s.storage.writeText(early, "changed after page one ✓\n");
+				await s.storage.updateSessionTitle(early, { title: "After page one", source: "user", updatedAt: "t2" });
+				await s.admin.send("ZREM", [`${s.prefix}paths`, "/s/c/6.jsonl"]);
+			} finally {
+				gate.release.resolve();
+				await settled;
+			}
+			const outcome = await settled;
+			expect(outcome.error).toBeUndefined();
+			if (!outcome.storage) throw outcome.error;
+			const reader = outcome.storage;
+			expect(reader.statSync(early).size).toBe(Buffer.byteLength("changed after page one ✓\n"));
+			expect(reader.statSync(early).mtimeMs).toBe(s.storage.statSync(early).mtimeMs);
+			expect(JSON.parse((await reader.readText(early)).split("\n")[0])).toMatchObject({
+				title: "After page one",
+				source: "user",
+				updatedAt: "t2",
+			});
+			expect(reader.existsSync("/s/c/6.jsonl")).toBe(true);
+			const files = await s.stored();
+			// Title overlays affect readText, not the stored file bytes or its stat.
+			for (const [path, file] of Object.entries(files)) expect(reader.statSync(path).size).toBe(file.size);
+			expect(sent(gate.calls, 0, "SCAN").length).toBeGreaterThan(0);
+			expect(
+				warn.mock.calls.some(
+					([message]) =>
+						message.includes(s.prefix) &&
+						message.includes("incomplete") &&
+						message.includes("disable and enable"),
+				),
+			).toBe(true);
+			await s.setWriterIndexAccess(false);
+			expectRestartRefusal(await rejectionOf(reader.writeText("/s/a/refused.jsonl", "refused\n")), s.prefix);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("writes between pages list every stable path exactly once despite deletion before the cursor", async () => {
+		await using s = await openRedis();
+		await seedPagedFiles(s.admin, s.prefix, pagedPaths);
+		await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix });
+		const deleted = "/s/a/1.jsonl";
+		const stable = [...Object.keys(legacy), ...pagedPaths].filter(path => path !== deleted);
+		const gate = pausingPagedReader(s.reader, s.major);
+		const opening = RedisSessionStorage.create({ client: gate.client, prefix: s.prefix, scanCount });
+		const settled = opening.then(
+			storage => ({ storage, error: undefined }),
+			(error: unknown) => ({ storage: undefined, error }),
+		);
+		try {
+			await gate.paused(opening);
+			await s.storage.unlink(deleted);
+			await s.storage.writeText("/s/c/new-after-cursor.jsonl", "new after cursor\n");
+			await s.storage.writeText("/s/a/2.jsonl", "rewritten between pages\n");
+		} finally {
+			gate.release.resolve();
+			await settled;
+		}
+		const outcome = await settled;
+		const returned = gate.replies.flatMap(reply => reply[0] as string[]);
+		const counts = new Map<string, number>();
+		for (const path of returned) counts.set(path, (counts.get(path) ?? 0) + 1);
+		const occurrenceErrors = stable.filter(path => counts.get(path) !== 1).map(path => [path, counts.get(path) ?? 0]);
+		expect(occurrenceErrors).toEqual([]);
+		expect(outcome.error).toBeUndefined();
+		if (!outcome.storage) throw outcome.error;
+		for (const path of stable) expect(outcome.storage.existsSync(path)).toBe(true);
+		expect(outcome.storage.existsSync("/s/c/new-after-cursor.jsonl")).toBe(true);
+		// Every returned path was seeded or written while the walk ran.
+		const allowed = new Set([...stable, deleted, "/s/c/new-after-cursor.jsonl"]);
+		expect(returned.filter(path => !allowed.has(path))).toEqual([]);
+		expect(sent(gate.calls, 0, "SCAN", "STRLEN", "HGETALL")).toEqual([]);
+	});
+
+	it("page boundaries preserve prefix extensions and UTF-8 order with bounded metadata reads", async () => {
+		await using s = await openRedis();
+		await deleteMatching(s.admin, `${s.prefix}*`);
+		const x = "/s/bulk/x.jsonl";
+		const extension = `${x}.1`;
+		const replacement = "/s/bulk/\uFFFD.jsonl";
+		const astral = "/s/bulk/😀.jsonl";
+		const paths = [
+			...Array.from({ length: 499 }, (_, i) => `/s/bulk/boundary-${String(i).padStart(4, "0")}.jsonl`),
+			x,
+			extension,
+			...Array.from({ length: 498 }, (_, i) => `/s/bulk/y-${String(i).padStart(4, "0")}.jsonl`),
+			replacement,
+			astral,
+		];
+		await seedPagedFiles(s.admin, s.prefix, paths);
+		await s.admin.hdel(`${s.prefix}meta`, x);
+		await s.admin.hset(`${s.prefix}meta`, extension, "not a timestamp");
+		await s.admin.hset(
+			`${s.prefix}title`,
+			x,
+			JSON.stringify({ title: "At boundary", source: "user", updatedAt: "t1" }),
+		);
+		await s.admin.hset(`${s.prefix}title`, replacement, "not JSON");
+		const orphan = `${x}.0`;
+		await s.admin.hset(`${s.prefix}meta`, orphan, "3000");
+		await s.admin.hset(`${s.prefix}title`, orphan, JSON.stringify({ title: "Orphan", updatedAt: "t0" }));
+		await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix });
+		const gate = pausingPagedReader(s.reader, s.major);
+		const before = Date.now();
+		const opening = RedisSessionStorage.create({ client: gate.client, prefix: s.prefix, scanCount });
+		const settled = opening.then(
+			storage => ({ storage, error: undefined }),
+			(error: unknown) => ({ storage: undefined, error }),
+		);
+		try {
+			await gate.paused(opening);
+		} finally {
+			gate.release.resolve();
+			await settled;
+		}
+		const outcome = await settled;
+		expect(outcome.error).toBeUndefined();
+		if (!outcome.storage) throw outcome.error;
+		const reader = outcome.storage;
+		expect(reader.listFilesSync("/s/bulk", "*").sort()).toEqual([...paths].sort());
+		expect(gate.replies.map(reply => reply[0].length)).toEqual([500, 500, 1]);
+		expect((gate.replies[0][0] as string[]).at(-1)).toBe(x);
+		expect((gate.replies[1][0] as string[]).at(-1)).toBe(replacement);
+		for (const reply of gate.replies) {
+			expect(reply).toHaveLength(4);
+			for (const fields of reply) expect(fields).toHaveLength(reply[0].length);
+		}
+		for (const path of [x, extension]) {
+			expect(reader.statSync(path).mtimeMs).toBeGreaterThanOrEqual(before);
+			expect(reader.statSync(path).mtimeMs).toBeLessThanOrEqual(Date.now());
+		}
+		expect(reader.statSync(replacement).mtimeMs).toBe(2000);
+		expect(reader.statSync(astral).size).toBe(Buffer.byteLength(`${astral}\n`));
+		expect(reader.existsSync(orphan)).toBe(false);
+		expect(JSON.parse((await reader.readText(x)).split("\n")[0])).toMatchObject({
+			title: "At boundary",
+			updatedAt: "t1",
+		});
+		expect(await reader.readText(replacement)).toBe(`${replacement}\n`);
+		const peer = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix });
+		await peer.unlink(astral);
+		const start = gate.replies.length;
+		await reader.refresh();
+		expect(reader.listFilesSync("/s/bulk", "*").sort()).toEqual(paths.filter(path => path !== astral).sort());
+		// An exact multiple terminates with an empty page, without a zero-field HMGET.
+		expect(gate.replies.slice(start).map(reply => reply[0].length)).toEqual([500, 500, 0]);
+		expect(sent(gate.calls, 0, "SCAN", "STRLEN", "HGETALL")).toEqual([]);
+	});
+
+	it("an EVAL-only paged listing tries EVAL_RO once, and a refresh retries only a refusal", async () => {
+		await using s = await openRedis();
+		await seedPagedFiles(s.admin, s.prefix, pagedPaths);
+		// Sorted after the first 500 paths, so the second page reads its title.
+		const titled = "/s/bulk/paged-0500.jsonl";
+		await s.admin.hset(`${s.prefix}title`, titled, JSON.stringify({ title: "Second page", updatedAt: "t1" }));
+		await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix });
+		// docs/session.md: Redis 7's EVAL grant refuses EVAL_RO; Redis 6's grant is EVAL-only.
+		const rules = s.major >= 7 ? [`~${s.prefix}*`, "+@read", "+@connection", "+eval", "-eval_ro"] : s.readerRules;
+		const { user, client } = await s.connectAs("reader-eval", rules);
+		expect(await rejectionOf(client.send("EVAL_RO", ["return 1", "0"]))).toMatchObject({
+			message: expect.stringMatching(s.major >= 7 ? /^NOPERM .*'eval_ro' command/i : /^ERR unknown command/i),
+		});
+		const readScripts: string[] = [];
+		const { client: observed, calls } = tracked(client, call => {
+			if (call.args[0]?.startsWith("-- OMP_READ_INDEX\n")) readScripts.push(call.command);
+		});
+		const reader = await RedisSessionStorage.create({ client: observed, prefix: s.prefix, scanCount });
+		expect(readScripts).toEqual(["EVAL_RO", "EVAL", "EVAL"]);
+		const paths = [...Object.keys(legacy), ...pagedPaths].sort();
+		expect(dirs.flatMap(dir => reader.listFilesSync(dir, "*")).sort()).toEqual(paths);
+		const sizes = paths.map(path => Buffer.byteLength(path in legacy ? legacy[path] : `${path}\n`));
+		const mtimes = paths.map(path => (path in legacy ? 1000 : 2000));
+		expect(paths.map(path => reader.statSync(path).size)).toEqual(sizes);
+		expect(paths.map(path => reader.statSync(path).mtimeMs)).toEqual(mtimes);
+		expect(JSON.parse((await reader.readText(titled)).split("\n")[0])).toMatchObject({
+			title: "Second page",
+			updatedAt: "t1",
+		});
+		const added = "/s/c/after-first-listing.jsonl";
+		await s.storage.writeText(added, "after the first listing\n");
+		// A grant after a refusal reaches the same store's next listing; Redis 6 keeps its missing command.
+		if (s.major >= 7) await s.admin.send("ACL", ["SETUSER", user, "+eval_ro"]);
+		const walked = readScripts.length;
+		await reader.refresh();
+		expect(readScripts.slice(walked)).toEqual(s.major >= 7 ? ["EVAL_RO", "EVAL_RO"] : ["EVAL", "EVAL"]);
+		expect(reader.statSync(added).size).toBe(Buffer.byteLength("after the first listing\n"));
+		expect(sent(calls, 0, "SCAN", "STRLEN", "HGETALL")).toEqual([]);
+	});
+});
+
 describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 	for (const session of ["/s/a/2.jsonl", "/s/a/日本[?]😀.jsonl"]) {
 		it(`a counted done directory delete of ${session} atomically removes a peer-renamed child and preserves siblings`, async () => {
