@@ -4111,30 +4111,12 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort
 	}
 }
 
-let nextSubagentLifecycleSeq = 0;
-const latestSubagentLifecycleSeqByBus = new WeakMap<EventBus, Map<string, number>>();
-
-function distinctLifecycleBuses(eventBus?: EventBus, subagentEventBus?: EventBus): EventBus[] {
-	if (eventBus && subagentEventBus && eventBus !== subagentEventBus) {
-		return [eventBus, subagentEventBus];
-	}
-	const bus = eventBus ?? subagentEventBus;
-	return bus ? [bus] : [];
-}
-
-function getBusLifecycleSeqMap(bus: EventBus): Map<string, number> {
-	let map = latestSubagentLifecycleSeqByBus.get(bus);
-	if (!map) {
-		map = new Map();
-		latestSubagentLifecycleSeqByBus.set(bus, map);
-	}
-	return map;
-}
-
+/** A published `started` frame: republishes it, or settles it when finalization never did. */
 interface StartedSubagentLifecycle {
-	readonly payload: SubagentLifecyclePayload;
 	republishStarted(): void;
+	/** Finalization published the settled frame; the fallback does nothing after this. */
 	markSettled(): void;
+	/** Settle the run on both buses unless finalization already did, so trackers never stay `started`. */
 	emitFallbackSettled(status: SubagentRunEnd, description?: string): void;
 }
 
@@ -4160,71 +4142,20 @@ function emitSubagentStarted(
 		sessionFile: start.sessionFile,
 		index: start.index,
 	};
-	const targetBuses = distinctLifecycleBuses(options.eventBus, options.subagentEventBus);
-	let seq = 0;
+	const emit = (frame: SubagentLifecyclePayload) =>
+		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
+	emit(payload);
 	let settled = false;
-	const emitStartedFrame = (frame: SubagentLifecyclePayload): void => {
-		seq = ++nextSubagentLifecycleSeq;
-		settled = false;
-		const emittedBuses: EventBus[] = [];
-		for (const bus of targetBuses) {
-			const seqMap = getBusLifecycleSeqMap(bus);
-			seqMap.set(start.id, seq);
-			emittedBuses.push(bus);
-			try {
-				bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
-			} catch (error) {
-				settled = true;
-				for (const emitted of emittedBuses) {
-					const emittedMap = latestSubagentLifecycleSeqByBus.get(emitted);
-					if (emittedMap?.get(start.id) !== seq) continue;
-					emittedMap.delete(start.id);
-					try {
-						emitted.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...payload, status: "failed" });
-					} catch {
-						// Best-effort rollback on already-emitted buses.
-					}
-				}
-				throw error;
-			}
-		}
-	};
-	emitStartedFrame(payload);
 	return {
-		payload,
-		republishStarted() {
-			emitStartedFrame({ ...payload });
-		},
-		markSettled() {
+		// A fresh object: observers dedupe frames by identity across both buses.
+		republishStarted: () => emit({ ...payload }),
+		markSettled: () => {
 			settled = true;
-			for (const bus of targetBuses) {
-				const map = latestSubagentLifecycleSeqByBus.get(bus);
-				if (map?.get(start.id) === seq) {
-					map.delete(start.id);
-				}
-			}
 		},
 		emitFallbackSettled(status, description) {
 			if (settled) return;
 			settled = true;
-			const frame: SubagentLifecyclePayload = {
-				...payload,
-				status,
-				...(description !== undefined ? { description } : {}),
-			};
-			for (const bus of targetBuses) {
-				const map = latestSubagentLifecycleSeqByBus.get(bus);
-				if (map?.get(start.id) !== seq) continue;
-				map.delete(start.id);
-				try {
-					bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
-				} catch (error) {
-					logger.warn("Subagent fallback lifecycle settlement failed", {
-						id: start.id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}
+			emit({ ...payload, status, ...(description !== undefined ? { description } : {}) });
 		},
 	};
 }
