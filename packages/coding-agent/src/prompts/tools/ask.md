@@ -1,4 +1,4 @@
-Ask the user to fill in one HTML form; blocks until they submit or cancel.
+Ask the user to fill in one HTML form; blocks until they submit or cancel unless `async: true`.
 
 Ask only for materially different tradeoffs the user must decide.
 Default: act using code/config/docs/history and conventions.
@@ -30,6 +30,9 @@ Several viable choices: pick conservative/standard, proceed, state choice.
   - Answers: `true`/`false` per card name; skipped cards omitted; notes listed apart, each under its card's verdict.
   - `<booldeck yes="Fix" no="Ignore">` relabels both sides.
   - A form with <booldeck> holds only cards: no other controls.
+- `async: true`: returns immediately with a `proc://<id>` handle while the form opens non-blockingly; answers arrive automatically on submit (Cancel settles only the ask without aborting the turn). Continue unblocked work, or end your turn when only async asks remain. Cancel an unanswered async ask with `write proc://<id>/kill`.
+- `timeout`: optional auto-submit timeout in seconds (`async: true` has no default auto-timeout unless `timeout` is given).
+- `title`: optional short heading shown on the form card.
 - Example, a choice with context and a number:
 ```html
 <form>

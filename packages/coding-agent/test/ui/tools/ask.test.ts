@@ -72,3 +72,22 @@ test("a streaming ask draws its svg on a terminal with images, redrawing it as i
 		}
 	});
 });
+
+test("renders asyncJobId as neutral status", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const asyncCall = new ToolCall({
+		id: "ask-async",
+		name: "ask",
+		presenter: askPresenter,
+		args: { html: "<form><input name='a'></form>", async: true, title: "DB Choice" },
+	});
+	asyncCall.updateResult(
+		{
+			content: [{ type: "text", text: "Async ask dispatched" }],
+			details: { answers: [], asyncJobId: "ask-db-1" },
+		},
+		false,
+	);
+	const asyncText = plainToolRows(asyncCall, env).join("\n");
+	expect(asyncText).toContain("Dispatched async ask (ask-db-1)");
+});

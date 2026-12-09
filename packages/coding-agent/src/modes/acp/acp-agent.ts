@@ -854,12 +854,14 @@ export function createAcpExtensionUiContext(
 		const form = parseHtmlForm(html);
 		const { properties, required } = formElicitationSchema(form);
 		let timedOut = false;
+		const formMessage = formContext(form).join("\n\n") || "Fill in the form";
+		const heading = dialogOptions?.title?.trim();
 		const content = await elicitFormFromAcpClient(
 			connection,
 			getSessionId(),
 			"formDialog",
 			// Section titles and captions already title the field properties ({@link formContext}).
-			formContext(form).join("\n\n") || "Fill in the form",
+			heading ? `${heading}\n\n${formMessage}` : formMessage,
 			properties,
 			required.length > 0 ? required : undefined,
 			{
