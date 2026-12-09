@@ -194,6 +194,14 @@ describe("searchResumeSessions", () => {
 		expect(result.hits[1]!.score).toBeCloseTo(0.665, 4);
 		expect(result.hits[0]!.excerpt).toContain("oauth");
 		expect(result.hits[1]!.excerpt).toContain("pkce");
+		const stage1State = judge.requests[0]?.state;
+		const stage1Sessions =
+			stage1State && typeof stage1State === "object" && "sessions" in stage1State
+				? (stage1State.sessions as Record<string, unknown>)
+				: undefined;
+		const stage1Card = String(Object.values(stage1Sessions ?? {})[0] ?? "");
+		expect(stage1Card).toMatch(/\d+(m|h|d|w|mo|y) ago|just now/);
+		expect(stage1Card).not.toMatch(/\d{4,}y ago/);
 	});
 
 	it("falls back to smol-only two-stage rerank when no native judge is configured and drops hallucinated IDs", async () => {

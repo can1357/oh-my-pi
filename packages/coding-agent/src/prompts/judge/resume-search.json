@@ -1,8 +1,16 @@
 {
 	"card": {
-		"instructions": "Is session {{key}} likely the session the user wants to resume for the query \"{{query}}\"? Judge from its title, folder, date, recap, prompts, and excerpts in `sessions`; apply `criteria.card`."
+		"instructions": "Semantic resume search over coding-agent sessions: judge whether session {{key}} is likely the session the user wants to resume for the query \"{{query}}\" based on its title, folder, date, recap, prompts, and excerpts in `sessions`.",
+		"criteria": {
+			"true": "Plausibly the session the user is trying to resume based on its title, folder, date, recap, prompts, or transcript excerpts. Favor recall.",
+			"false": "Unrelated topic, folder, recap, and excerpts."
+		}
 	},
 	"passage": {
-		"instructions": "Does transcript passage {{key}} contain discussion, debugging, or implementation matching the user's resume search \"{{query}}\"? Apply `criteria.passage`."
+		"instructions": "Semantic resume search over coding-agent session transcripts: verify whether transcript passage {{key}} contains discussion, debugging, or implementation matching the user's resume search \"{{query}}\".",
+		"criteria": {
+			"true": "Substantively discusses, debugs, or implements what the user is searching for.",
+			"false": "Unrelated discussion or merely superficial keyword overlap."
+		}
 	}
 }

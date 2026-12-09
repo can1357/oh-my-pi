@@ -22,7 +22,16 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatAge, isRecord, logger, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	formatAge,
+	isRecord,
+	logger,
+	parseJsonWithRepair,
+	prompt,
+	sanitizeText,
+	truncate,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleSelection } from "../config/model-resolver";
@@ -33,6 +42,7 @@ import {
 	type SessionHistoryMatcher,
 	SessionSearch,
 	type SessionSelectorEntry,
+	type SessionSemanticSearcher,
 } from "../modes/view-model/overlays/session-selector";
 import resumeSearchQuestions from "../prompts/judge/resume-search.json" with { type: "json" };
 import expandPromptTemplate from "../prompts/session/resume-search-expand.md" with { type: "text" };
@@ -88,21 +98,6 @@ const CARD_WEIGHT = 0.35;
 const PASSAGE_WEIGHT = 0.65;
 
 const QUESTIONS = judgeQuestions(resumeSearchQuestions);
-
-const CARD_CRITERIA = {
-	no: "Unrelated topic, folder, recap, and excerpts.",
-	yes: "Plausibly the session the user is trying to resume based on its title, folder, date, recap, prompts, or transcript excerpts. Favor recall.",
-};
-
-const PASSAGE_CRITERIA = {
-	no: "Unrelated discussion or merely superficial keyword overlap.",
-	yes: "Substantively discusses, debugs, or implements what the user is searching for.",
-};
-
-const TASK_CARDS =
-	"Semantic resume search over coding-agent sessions: judge whether each session card matches what the user wants to resume.";
-const TASK_PASSAGES =
-	"Semantic resume search over coding-agent session transcripts: verify whether each transcript passage matches the user's search.";
 
 export interface ResumeSearchHit {
 	readonly path: string;
@@ -168,11 +163,6 @@ function sanitizeLine(text: string): string {
 	return flattenLine(sanitizeText(text)).trim();
 }
 
-function clip(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
-}
-
 function sortedRecord<T>(record: Record<string, T>): Record<string, T> {
 	const out: Record<string, T> = {};
 	for (const key of Object.keys(record).sort()) out[key] = record[key]!;
@@ -192,7 +182,7 @@ function stripJsonFence(raw: string): string {
 }
 function parseExpandedKeywords(raw: string, originalQuery: string): string[] {
 	try {
-		const parsed = JSON.parse(stripJsonFence(raw)) as unknown;
+		const parsed = parseJsonWithRepair<unknown>(stripJsonFence(raw));
 		const items = Array.isArray(parsed)
 			? parsed
 			: isRecord(parsed) && Array.isArray(parsed.keywords)
@@ -225,7 +215,7 @@ interface ParsedRerankItem {
 function parseRerankResponse(raw: string, validIds: ReadonlySet<string>): ParsedRerankItem[] | undefined {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(stripJsonFence(raw));
+		parsed = parseJsonWithRepair<unknown>(stripJsonFence(raw));
 	} catch {
 		return undefined;
 	}
@@ -243,7 +233,7 @@ function parseRerankResponse(raw: string, validIds: ReadonlySet<string>): Parsed
 		if (typeof id !== "string" || !validIds.has(id)) continue;
 		if (typeof score !== "number" || !Number.isFinite(score)) continue;
 		const clampedScore = Math.max(0, Math.min(1, score));
-		const cleanReason = typeof reason === "string" ? clip(sanitizeLine(reason), 140) : undefined;
+		const cleanReason = typeof reason === "string" ? truncate(sanitizeLine(reason), 140) : undefined;
 		const prev = bestById.get(id);
 		if (!prev || clampedScore > prev.score) {
 			bestById.set(id, { id, score: clampedScore, reason: cleanReason || undefined });
@@ -297,7 +287,7 @@ async function resolveSmolRunner(options: ResumeSearchOptions): Promise<SmolRunn
 		if (response.stopReason === "aborted") {
 			throw new DOMException(`smol completion aborted on ${modelName}`, "AbortError");
 		}
-		return response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		return textContent(response.content);
 	};
 }
 
@@ -341,30 +331,29 @@ function buildSessionCard(
 ): string {
 	const lines: string[] = [];
 	const title = sanitizeLine(session.title ?? "") || sanitizeLine(session.firstMessage) || session.id;
-	lines.push(`title: ${clip(title, 120)}`);
-	const meta: string[] = [
-		`date: ${session.modified.toISOString().slice(0, 10)} (${formatAge(session.modified.getTime())})`,
-	];
+	lines.push(`title: ${truncate(title, 120)}`);
+	const ageSeconds = Math.max(1, Math.floor((Date.now() - session.modified.getTime()) / 1000));
+	const meta: string[] = [`date: ${session.modified.toISOString().slice(0, 10)} (${formatAge(ageSeconds)})`];
 	if (cwd === undefined && session.cwd) {
-		meta.push(`folder: ${clip(sanitizeLine(shortenPath(session.cwd)), 60)}`);
+		meta.push(`folder: ${truncate(sanitizeLine(shortenPath(session.cwd)), 60)}`);
 	}
 	lines.push(meta.join(" · "));
 	if (recap) {
-		lines.push(`recap: ${clip(sanitizeLine(recap), 200)}`);
+		lines.push(`recap: ${truncate(sanitizeLine(recap), 200)}`);
 	}
 	const first = sanitizeLine(session.firstMessage);
 	if (first && first !== title) {
-		lines.push(`first: ${clip(first, 160)}`);
+		lines.push(`first: ${truncate(first, 160)}`);
 	}
 	const lastPrompt = sanitizeLine(session.lastPrompt ?? "");
 	if (lastPrompt && lastPrompt !== first && lastPrompt !== title) {
-		lines.push(`last: ${clip(lastPrompt, 120)}`);
+		lines.push(`last: ${truncate(lastPrompt, 120)}`);
 	}
 	if (excerpts.length > 0) {
 		const joined = excerpts.slice(0, 2).map(sanitizeLine).filter(Boolean).join(" | ");
-		if (joined) lines.push(`excerpts: ${clip(joined, 180)}`);
+		if (joined) lines.push(`excerpts: ${truncate(joined, 180)}`);
 	}
-	return clip(lines.join("\n"), CARD_MAX_CHARS);
+	return truncate(lines.join("\n"), CARD_MAX_CHARS);
 }
 
 interface SimpleMessage {
@@ -403,7 +392,7 @@ function buildPassagesForSession(
 ): SessionPassage[] {
 	if (messages.length === 0) {
 		if (!recap) return [];
-		return [{ text: clip(`recap: ${sanitizeLine(recap)}`, PASSAGE_MAX_CHARS) }];
+		return [{ text: truncate(`recap: ${sanitizeLine(recap)}`, PASSAGE_MAX_CHARS) }];
 	}
 	// Group consecutive user+assistant messages into turn windows.
 	const windows: { text: string; hitCount: number; index: number }[] = [];
@@ -422,7 +411,7 @@ function buildPassagesForSession(
 			// Keep windows aligned around 1-2 turns so distinct topics separate cleanly.
 			if (parts.length >= 2 && msg.role === "assistant") break;
 		}
-		const windowText = clip(parts.join("\n"), PASSAGE_MAX_CHARS);
+		const windowText = truncate(parts.join("\n"), PASSAGE_MAX_CHARS);
 		let hitCount = 0;
 		for (const wq of wordQueries) {
 			if (wq.test(windowText)) hitCount++;
@@ -463,11 +452,11 @@ function buildPassagesForSession(
 	return selectedIndices.map((idx, pos) => {
 		let text = windows[idx]!.text;
 		if (pos === 0 && recap) {
-			const header = `recap: ${clip(sanitizeLine(recap), 220)}\n`;
+			const header = `recap: ${truncate(sanitizeLine(recap), 220)}\n`;
 			if (header.length + text.length <= PASSAGE_MAX_CHARS) {
 				text = `${header}${text}`;
 			} else {
-				text = clip(`${header}${text}`, PASSAGE_MAX_CHARS);
+				text = truncate(`${header}${text}`, PASSAGE_MAX_CHARS);
 			}
 		}
 		return { text };
@@ -477,14 +466,14 @@ function buildPassagesForSession(
 function extractExcerptFromPassage(text: string, wordQueries: readonly WordQuery[]): string {
 	for (const wq of wordQueries) {
 		if (wq.locate(text)) {
-			return clip(sanitizeLine(matchingExcerpt(text, wq)), 160);
+			return truncate(sanitizeLine(matchingExcerpt(text, wq)), 160);
 		}
 	}
 	const bodyLines = text
 		.split("\n")
 		.map(line => line.replace(/^\[(?:user|assistant)\]\s*/i, "").trim())
 		.filter(line => line.length > 0 && !line.startsWith("recap:"));
-	return clip(sanitizeLine(bodyLines[0] ?? text), 160);
+	return truncate(sanitizeLine(bodyLines[0] ?? text), 160);
 }
 
 export async function searchResumeSessions(options: ResumeSearchOptions): Promise<ResumeSearchResult> {
@@ -760,10 +749,8 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 				batch,
 				request: {
 					state: {
-						criteria: { card: CARD_CRITERIA },
 						query,
 						sessions: sortedRecord(sessionsRecord),
-						task: TASK_CARDS,
 						today,
 					},
 					questions: sortedRecord(questionsRecord),
@@ -918,7 +905,8 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 				id: s.candidate.session.id,
 				score: s.cardScore,
 				excerpt:
-					s.candidate.excerpts[0] ?? (s.candidate.recap ? clip(sanitizeLine(s.candidate.recap), 160) : undefined),
+					s.candidate.excerpts[0] ??
+					(s.candidate.recap ? truncate(sanitizeLine(s.candidate.recap), 160) : undefined),
 				reason: s.reason,
 				backend: activeBackend,
 			}));
@@ -1010,7 +998,7 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 					const s = item.survivor.candidate.session;
 					passagesRecord[item.key] = {
 						session: item.survivor.candidate.cardId,
-						title: clip(sanitizeLine(s.title ?? s.firstMessage) || s.id, 100),
+						title: truncate(sanitizeLine(s.title ?? s.firstMessage) || s.id, 100),
 						text: item.passage.text,
 					};
 					questionsRecord[item.key] = renderQuestion(QUESTIONS.passage, { key: item.key, query });
@@ -1019,10 +1007,8 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 					batch,
 					request: {
 						state: {
-							criteria: { passage: PASSAGE_CRITERIA },
 							passages: sortedRecord(passagesRecord),
 							query,
-							task: TASK_PASSAGES,
 							today,
 						},
 						questions: sortedRecord(questionsRecord),
@@ -1062,7 +1048,7 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 				if (finalScore < threshold) continue;
 				const fallbackExcerpt =
 					survivor.candidate.excerpts[0] ??
-					(survivor.candidate.recap ? clip(sanitizeLine(survivor.candidate.recap), 160) : undefined);
+					(survivor.candidate.recap ? truncate(sanitizeLine(survivor.candidate.recap), 160) : undefined);
 				hits.push({
 					path: survivor.candidate.session.path,
 					id: survivor.candidate.session.id,
@@ -1094,8 +1080,8 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 			const passages = passagesByCardId.get(survivor.candidate.cardId) ?? [];
 			const title = sanitizeLine(survivor.candidate.session.title ?? survivor.candidate.session.firstMessage);
 			const body = [
-				`title: ${clip(title || survivor.candidate.session.id, 100)}`,
-				...(survivor.candidate.recap ? [`recap: ${clip(sanitizeLine(survivor.candidate.recap), 180)}`] : []),
+				`title: ${truncate(title || survivor.candidate.session.id, 100)}`,
+				...(survivor.candidate.recap ? [`recap: ${truncate(sanitizeLine(survivor.candidate.recap), 180)}`] : []),
 				...passages.map((p, i) => `passage ${i + 1}:\n${p.text}`),
 			].join("\n");
 			return { id: survivor.candidate.cardId, text: body };
@@ -1148,4 +1134,41 @@ export async function searchResumeSessions(options: ResumeSearchOptions): Promis
 	}
 
 	return mapStage1FallbackHits(false);
+}
+
+export interface ResumeSemanticSearcherOptions extends Omit<
+	ResumeSearchOptions,
+	"query" | "sessions" | "signal" | "onProgress" | "historyMatcher"
+> {
+	readonly beforeSearch?: () => Promise<void>;
+	readonly getHistoryMatcher?: () => SessionHistoryMatcher | undefined;
+}
+
+export function createResumeSemanticSearcher(
+	options: ResumeSemanticSearcherOptions | (() => ResumeSemanticSearcherOptions),
+): SessionSemanticSearcher {
+	return async ({ query, sessions, scope, signal, onProgress }) => {
+		const { cwd, beforeSearch, getHistoryMatcher, ...rest } = typeof options === "function" ? options() : options;
+		await beforeSearch?.();
+		let historyMatcher: SessionHistoryMatcher | undefined;
+		try {
+			historyMatcher = getHistoryMatcher?.();
+		} catch {
+			historyMatcher = undefined;
+		}
+		const result = await searchResumeSessions({
+			...rest,
+			query,
+			sessions,
+			cwd: scope === "folder" ? cwd : undefined,
+			historyMatcher,
+			signal,
+			onProgress,
+		});
+		return {
+			hits: result.hits,
+			backend: result.backend,
+			notice: result.notice,
+		};
+	};
 }
