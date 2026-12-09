@@ -109,6 +109,7 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
@@ -2464,11 +2465,8 @@ function resolveProviderUsageTotal(reports: UsageReport[]): number {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme): string {
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window") return "";
-	if (normalizedLabel.includes(normalizedWindow)) return "";
-	return uiTheme.fg("dim", `(${windowLabel})`);
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
 /** ` (org · plan)` suffix for providers whose orgName is an organization. */
