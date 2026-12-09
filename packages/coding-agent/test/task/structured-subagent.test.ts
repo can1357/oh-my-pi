@@ -544,6 +544,25 @@ describe("structured subagent dispatch", () => {
 		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
 	});
 
+	it("forwards a restricted parent's extension-tool opt-in to its children (#20291)", async () => {
+		mockDiscovery();
+		const preparedExtensions = [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: () => {}, error: null }];
+		const options = captureDispatch();
+		for (const runSession of [
+			Object.assign(session(), { preparedExtensions, restrictToolNames: true, allowRestrictedExtensionTools: true }),
+			Object.assign(session(), { preparedExtensions, restrictToolNames: true }),
+		]) {
+			await settle({ session: runSession });
+		}
+
+		expect(options[0]).toMatchObject({
+			restrictToolNames: true,
+			allowRestrictedExtensionTools: true,
+			preloadedPreparedExtensions: preparedExtensions,
+		});
+		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
+	});
+
 	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
 		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
 		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
@@ -686,7 +705,7 @@ describe("structured subagent artifacts and results", () => {
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
-		using dir = TempDir.createSync("@omp-structured-subagent-");
+		using dir = TempDir.createSync("omp-structured-subagent-");
 		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
 		const completed = {
 			...result(),
@@ -893,7 +912,7 @@ describe("session upstream routing inheritance", () => {
 		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
-		using dir = TempDir.createSync("@omp-subagent-upstream-");
+		using dir = TempDir.createSync("omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({

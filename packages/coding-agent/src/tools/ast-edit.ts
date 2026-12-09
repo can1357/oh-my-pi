@@ -1,4 +1,5 @@
 import type { AstEditToolDetails } from "./details/ast-edit";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -168,6 +169,8 @@ type AstEditSchemaInfer = typeof astEditSchema.infer;
 
 export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolDetails> {
 	readonly name = "ast_edit";
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` path needs none) (#22180). */
+	readonly effect = "write";
 	/** Strictest write decision ({@link strictestApproval}) over every path; "write" when none is given. */
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const paths = isRecord(args) ? args.paths : undefined;
@@ -259,8 +262,10 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		params: AstEditSchemaInfer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstEditToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstEditToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.write);
+		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const ops = params.ops.map((entry, index) => {
 				if (entry.pat.length === 0) {

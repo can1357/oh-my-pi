@@ -40,7 +40,7 @@ describe("memories/storage", () => {
 	let dbPath: string;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@test-memories-storage-");
+		tempDir = TempDir.createSync("test-memories-storage-");
 		dbPath = tempDir.join("state.db");
 	});
 
@@ -156,6 +156,8 @@ describe("memories/storage", () => {
 				getSessionDir: () => sessionDir,
 				getSessionId: () => "current-thread",
 				getCwd: () => PROJECT_CWD,
+				getBranch: () => [],
+				appendCustomEntry: () => "",
 			},
 			settings,
 			model,

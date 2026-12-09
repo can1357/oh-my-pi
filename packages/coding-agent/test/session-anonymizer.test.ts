@@ -250,6 +250,17 @@ describe("SessionAnonymizer", () => {
 		expect(at(result, "mountedTools")).toEqual(["ast_grep", tools[2]]);
 	});
 
+	test("replaces a session_init's skill names with placeholders shared by its hidden-skill list", () => {
+		const result = anonymizer.entry({
+			type: "session_init",
+			skills: ["acme-deploy", "invoiceParser"],
+			hiddenSkills: ["invoiceParser"],
+		});
+		expect(at(result, "skills")).toEqual([ph("acme-deploy"), ph("invoiceParser")]);
+		expect(at(result, "hiddenSkills")).toEqual([ph("invoiceParser")]);
+		expect(at(result, "skills", 0)).toMatch(PLACEHOLDER);
+	});
+
 	test("rewrites shell commands keeping programs, known flags, operators, and env references", () => {
 		const acme = ph("acme");
 		expect(

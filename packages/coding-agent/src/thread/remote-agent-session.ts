@@ -78,6 +78,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -103,6 +104,7 @@ import {
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -214,6 +216,7 @@ function emptyViewState(): SessionViewState {
 		contextUsageRevision: 0,
 		contextUsage: undefined,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
 		hasInterruptibleInput: false,
@@ -274,6 +277,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
+	/** Request traces stay on the worker that sends the requests. */
+	readonly requests = undefined;
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
@@ -307,6 +312,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
+	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -373,6 +379,13 @@ export class RemoteAgentSession implements AgentViewSession {
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
 			appendModelUsage: (usage, owner) => this.#notify("appendModelUsage", toWireData(usage), owner),
+			recordPredictionOffers: (leafId, choices) => {
+				const { sessionFile, sessionId } = this.#state;
+				if (!sessionFile) return undefined;
+				const turnId = this.#entryIndex.predictionTurnId(leafId);
+				return turnId === undefined ? undefined : recordPredictionOffers(sessionFile, sessionId, turnId, choices);
+			},
+			recordPredictionAcceptance,
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
@@ -505,6 +518,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
+	}
+
+	get isRetryRequestInFlight(): boolean {
+		return this.#view.isRetryRequestInFlight;
 	}
 
 	get retryAttempt(): number {
@@ -732,7 +749,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#builtInTools.has(name);
 	}
 
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } {
+	getQueuedMessages(): QueueSnapshot {
 		return this.#view.queuedMessages;
 	}
 
@@ -758,7 +775,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: { ...chips, steering: withoutIndex(chips.steering, chip) },
+				queuedMessages: {
+					...chips,
+					steering: withoutIndex(chips.steering, chip),
+					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
+				},
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
@@ -767,7 +788,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: { ...chips, followUp: withoutIndex(chips.followUp, chip) },
+				queuedMessages: {
+					...chips,
+					followUp: withoutIndex(chips.followUp, chip),
+					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
+				},
 			};
 		} else {
 			return undefined;
@@ -849,6 +874,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationStateListeners.add(listener);
+		return () => {
+			this.#speculationStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -896,6 +928,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
+	#emitSpeculationChange(): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#speculationStateListeners]) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("RemoteAgentSession speculation listener threw", {
+					key: this.instanceKey,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
@@ -909,6 +955,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
@@ -917,15 +964,22 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
 		this.tokenRate.apply(tokenRate);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
 	applyViewPatch(patch: Partial<SessionViewState>): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
@@ -1000,6 +1054,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#speculationStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

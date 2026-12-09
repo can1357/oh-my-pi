@@ -21,6 +21,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
@@ -192,15 +193,84 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(text).toContain("FAKE:PIPED");
 	});
 
+	it("redirects a large result whole, not its display spill (#21396)", async () => {
+		const json = JSON.stringify({ label: "payload", data: "x".repeat(120_000) });
+		const emptySchema = type({});
+		const large = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "large",
+			label: "Large",
+			description: "Returns JSON past the artifact spill threshold.",
+			parameters: emptySchema,
+			async execute() {
+				return { content: [{ type: "text", text: json }] };
+			},
+		});
+		const out = path.join(cwd, "out.json");
+
+		const { result } = await run(new BashTool(bashSession([large])), `large > '${out}'`, agentContext());
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(out).text()).toBe(`${json}\n`);
+	});
+
+	it("keeps a tool's notices out of its stdout when the caller passes no context", async () => {
+		const emptySchema = type({});
+		const limited = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "limited",
+			label: "Limited",
+			description: "Returns rows with a result-limit notice.",
+			parameters: emptySchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "row" }],
+					details: { meta: { limits: { resultLimit: { reached: 1, suggestion: 2 } } } },
+				};
+			},
+		});
+		const out = path.join(cwd, "out.txt");
+		const tool = new BashTool(bashSession([limited], { getToolContext: agentContext }));
+
+		await run(tool, `limited > '${out}'`);
+
+		expect(await Bun.file(out).text()).toBe("row\n");
+	});
+
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
+		const { result, text } = await run(
+			new BashTool(bashSession([flagTool("fake", executed)])),
+			"fake --flag v --help",
+		);
 
 		expect(text).toContain("--flag");
 		expect(executed).toEqual([]);
 		expect(result.details?.toolCommands).toEqual([
 			expect.objectContaining({ tool: "fake", mode: "help", exitCode: 0 }),
 		]);
+	});
+
+	it("resolves paths from the shell directory after cd unless a tool cwd was supplied", async () => {
+		const reader: Tool = {
+			name: "reader",
+			label: "Reader",
+			description: "Reads a file relative to its working directory.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, path: { type: "string" } },
+				required: ["path"],
+			},
+			async execute(_id, args) {
+				const { cwd: base, path: file } = args as { cwd?: string; path: string };
+				return { content: [{ type: "text", text: await Bun.file(path.resolve(base ?? cwd, file)).text() }] };
+			},
+		};
+		await Bun.write(path.join(cwd, "input.txt"), "session directory\n");
+		await Bun.write(path.join(cwd, "subdir", "input.txt"), "shell directory\n");
+		const bash = new BashTool(bashSession([reader]));
+		const implicit = await run(bash, "cd subdir && reader --path input.txt");
+		expect(implicit.text).toContain("shell directory");
+		const explicit = await run(bash, `cd subdir && reader --cwd '${cwd}' --path input.txt`);
+		expect(explicit.text).toContain("session directory");
 	});
 
 	it("attaches a tool's image to the bash result and saves it to a linked file", async () => {

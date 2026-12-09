@@ -2,6 +2,7 @@ import { afterEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
@@ -25,7 +26,7 @@ function registerRoot(dir: TempDir) {
 }
 
 it("agent:// resolves a depth-2 subagent's .md output while its session is live and artifact-manager-adopted", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// A depth-1 subagent's OWN children are written under its own
@@ -60,7 +61,7 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 });
 
 it("agent:// nested child is the dotted host; a slash on the parent is a JSON path, never a hierarchy hop", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// Parent subagent adopts the root ArtifactManager; its own children are
@@ -91,7 +92,7 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 });
 
 it("agent:// path form extracts JSON by key and array index", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir } = registerRoot(dir);
 	await Bun.write(
 		path.join(rootArtifactsDir, "Worker.md"),
@@ -112,7 +113,7 @@ it("agent:// path form extracts JSON by key and array index", async () => {
 });
 
 it("agent:// path extraction prefers the <id>.json sidecar over the markdown body", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir } = registerRoot(dir);
 	// Non-JSON body proves the fallback path could not have produced the answer.
 	await Bun.write(path.join(rootArtifactsDir, "Worker.md"), "schema_violation summary text");
@@ -135,7 +136,7 @@ it("agent:// path extraction prefers the <id>.json sidecar over the markdown bod
 });
 
 it("agent:// marks a published output as the previous run while the agent streams a newer turn", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 	const published = JSON.stringify({ status: "partial", summary: "run budget ran out" });
 	await Bun.write(path.join(rootArtifactsDir, "Visuals.md"), published);
@@ -161,4 +162,38 @@ it("agent:// marks a published output as the previous run while the agent stream
 	const settled = await handler.resolve(new URL("agent://Visuals") as never);
 	expect(settled.content).toBe(published);
 	expect((await router.target("agent://Visuals"))?.kind).toBe("file");
+});
+
+it("does not list peer instances to a subagent with peer messaging off (#20963)", async () => {
+	const handler = new AgentProtocolHandler();
+	const peers = (peerMessaging: boolean, identity: { taskDepth: number; advisor?: boolean } = { taskDepth: 1 }) => {
+		const settings = Settings.isolated({ "task.crossInstance": true, "task.peerMessaging": peerMessaging });
+		return handler.resolve(new URL("agent://peers") as never, { session: { settings, ...identity } } as never).then(
+			resource => resource.content,
+			(error: Error) => error.message,
+		);
+	};
+	expect(await peers(true)).toContain("No other omp instances");
+	expect(await peers(false)).not.toContain("No other omp instances");
+	// An advisor shares the primary's depth 0 but is a subagent all the same.
+	expect(await peers(false, { taskDepth: 0, advisor: true })).not.toContain("No other omp instances");
+	expect(await peers(false, { taskDepth: 0 })).toContain("No other omp instances");
+});
+
+it("leaves out the messaging guidance when the session cannot message other agents (#20963)", () => {
+	const handler = new AgentProtocolHandler();
+	const host = {
+		skillUriAccess: false,
+		ruleCount: 0,
+		securityEnabled: false,
+		settingsApproval: false,
+		outReplies: false,
+		subagent: true,
+	};
+	expect(handler.promptDoc(host)).toContain("write = message");
+	expect(handler.promptDoc({ ...host, crossInstanceAgents: true })).toContain("agent://peers");
+	const quiet = handler.promptDoc({ ...host, crossInstanceAgents: true, agentMessaging: false });
+	expect(quiet).not.toContain("write = message");
+	expect(quiet).not.toContain("agent://peers");
+	expect(quiet).toContain("latest completed output");
 });

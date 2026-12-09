@@ -81,7 +81,7 @@ function makeCompleteStub(text: string) {
 
 let artifacts: TempDir;
 beforeEach(() => {
-	artifacts = TempDir.createSync("@vision-fallback-");
+	artifacts = TempDir.createSync("vision-fallback-");
 });
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -395,6 +395,8 @@ describe("ImageDescriptions", () => {
 		let requests = 0;
 		const hang = (async (_model, _context, options) => {
 			requests++;
+			// Saving the image can outlast the 30 ms timeout; a real request rejects on an already-aborted signal.
+			if (options?.signal?.aborted) throw options.signal.reason;
 			const { promise, reject } = Promise.withResolvers<never>();
 			options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
 			return promise;

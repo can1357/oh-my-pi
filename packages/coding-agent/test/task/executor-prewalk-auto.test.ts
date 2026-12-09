@@ -20,7 +20,7 @@ import {
 
 const MOCK_API_SOURCE = "test/executor-prewalk-auto";
 const ASSIGNMENT = "trace the sync engine, then fix the stale cursor";
-const workspace = useMockWorkspace("@omp-prewalk-auto-spawn-", MOCK_API_SOURCE, { headless: true });
+const workspace = useMockWorkspace("omp-prewalk-auto-spawn-", MOCK_API_SOURCE, { headless: true });
 
 type Route = "prewalk" | "primary" | "direct";
 

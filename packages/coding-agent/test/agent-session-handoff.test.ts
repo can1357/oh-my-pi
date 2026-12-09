@@ -209,7 +209,7 @@ describe("AgentSession handoff", () => {
 	const countEvents = (eventType: AgentSessionEvent["type"]) => events.filter(e => e.type === eventType).length;
 
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-handoff-shared-");
+		sharedDir = TempDir.createSync("pi-handoff-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
@@ -223,7 +223,7 @@ describe("AgentSession handoff", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-handoff-");
+		tempDir = TempDir.createSync("pi-handoff-");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		obfuscator = new SecretObfuscator([{ type: "plain", content: HANDOFF_SECRET }]);
 		build();
@@ -330,7 +330,7 @@ describe("AgentSession handoff", () => {
 		expect(hasCompaction()).toBe(false);
 	});
 
-	it("obfuscates custom instructions before generating a handoff", async () => {
+	it("masks custom instructions and keeps the echoed secret masked in the handoff", async () => {
 		const placeholder = obfuscator.obfuscate(HANDOFF_SECRET);
 		const spy = mockHandoff(`## Goal\nKeep ${placeholder}`);
 
@@ -340,8 +340,10 @@ describe("AgentSession handoff", () => {
 		const trailingText = JSON.stringify(spy.mock.calls[0]?.[0].messages.at(-1)?.content);
 		expect(trailingText).toContain(`preserve ${placeholder}`);
 		expect(trailingText).not.toContain(HANDOFF_SECRET);
-		expect(result.summary).toContain(HANDOFF_SECRET);
-		expect(result.summary).not.toContain(placeholder);
+		expect(result.summary).toContain(`Keep ${placeholder}`);
+		expect(result.summary).not.toContain(HANDOFF_SECRET);
+		expect(lastCompaction().summary).toContain(`Keep ${placeholder}`);
+		expect(lastCompaction().summary).not.toContain(HANDOFF_SECRET);
 	});
 
 	it("obfuscates the previous summary and snapcompact archive text but preserves opaque replay data", async () => {

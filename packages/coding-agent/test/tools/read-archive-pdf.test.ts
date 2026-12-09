@@ -50,7 +50,7 @@ function makeSession(cwd: string): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({ "images.autoResize": false, "read.renderMarkdown": true }),
+		settings: Settings.isolated({ "images.noAutoResize": true, "read.renderMarkdown": true }),
 	};
 }
 
@@ -73,7 +73,7 @@ describe("PDF archive members", () => {
 	const read = (path: string, signal?: AbortSignal) => tool.execute("read", { path }, signal);
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@read-archive-pdf-");
+		temp = await TempDir.create("read-archive-pdf-");
 		savedEnv = ENV_KEYS.map(key => process.env[key]);
 		setAgentDir(temp.join("agent"));
 		tool = new ReadTool(makeSession(temp.path()));

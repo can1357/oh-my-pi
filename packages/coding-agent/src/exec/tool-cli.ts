@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
 /** One invocation of a tool command in the embedded shell. */
 export interface ToolCliRequest {
@@ -70,17 +71,13 @@ interface SchemaLeaf {
 	schema: JsonObject;
 }
 
-function isObject(value: unknown): value is JsonObject {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function createJsonObject(): JsonObject {
 	return Object.create(null);
 }
 
 function cloneJsonValue(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(cloneJsonValue);
-	if (!isObject(value)) return value;
+	if (!isRecord(value)) return value;
 	const clone = createJsonObject();
 	for (const name in value) {
 		if (Object.hasOwn(value, name)) clone[name] = cloneJsonValue(value[name]);
@@ -91,7 +88,7 @@ function cloneJsonValue(value: unknown): unknown {
 /** Restore ordinary JSON object prototypes without invoking legacy __proto__ setters. */
 function materializeJsonValue(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(materializeJsonValue);
-	if (!isObject(value)) return value;
+	if (!isRecord(value)) return value;
 	const materialized: JsonObject = {};
 	for (const name in value) {
 		if (!Object.hasOwn(value, name)) continue;
@@ -126,7 +123,7 @@ function scalarKind(schema: JsonObject): ScalarKind {
 		case "object":
 			return "object";
 		case "array":
-			return isObject(schema.items) ? scalarKind(schema.items) : "fallback";
+			return isRecord(schema.items) ? scalarKind(schema.items) : "fallback";
 		default:
 			return "fallback";
 	}
@@ -134,7 +131,7 @@ function scalarKind(schema: JsonObject): ScalarKind {
 
 /** Protocol intent is harness-owned rather than a model-authored CLI argument. */
 function hasProtocolIntent(schema: unknown): boolean {
-	if (!isObject(schema) || !isObject(schema.properties) || !isObject(schema.properties.i)) return false;
+	if (!isRecord(schema) || !isRecord(schema.properties) || !isRecord(schema.properties.i)) return false;
 	return schema.properties.i.description === "Short present-participle intent for this call.";
 }
 
@@ -144,7 +141,7 @@ function resolvePointer(root: unknown, reference: string): unknown {
 	let value = root;
 	for (const encoded of reference.slice(2).split("/")) {
 		const key = encoded.replaceAll("~1", "/").replaceAll("~0", "~");
-		if (isObject(value)) {
+		if (isRecord(value)) {
 			if (!Object.hasOwn(value, key)) return undefined;
 			value = value[key];
 		} else if (Array.isArray(value)) {
@@ -177,8 +174,8 @@ function mergeRequired(target: JsonObject, value: unknown, union: boolean): void
 }
 
 function mergeProperties(target: JsonObject, value: unknown): void {
-	if (!isObject(value)) return;
-	const properties = isObject(target.properties) ? target.properties : createJsonObject();
+	if (!isRecord(value)) return;
+	const properties = isRecord(target.properties) ? target.properties : createJsonObject();
 	for (const name in value) {
 		if (Object.hasOwn(value, name)) properties[name] = value[name];
 	}
@@ -196,7 +193,7 @@ function mergeSchema(target: JsonObject, source: JsonObject, unionRequired: bool
 }
 
 function isNullSchema(schema: unknown): boolean {
-	if (!isObject(schema)) return false;
+	if (!isRecord(schema)) return false;
 	if (schemaType(schema) === "null") return true;
 	return Array.isArray(schema.enum) && schema.enum.length > 0 && schema.enum.every(value => value === null);
 }
@@ -219,12 +216,12 @@ function combineAlternatives(alternatives: JsonObject[]): JsonObject {
 
 	const properties = createJsonObject();
 	for (const alternative of alternatives) {
-		if (!isObject(alternative.properties)) continue;
+		if (!isRecord(alternative.properties)) continue;
 		for (const name in alternative.properties) {
 			if (!Object.hasOwn(alternative.properties, name)) continue;
 			const child = alternative.properties[name];
 			const existing = properties[name];
-			properties[name] = isObject(existing) && isObject(child) ? combineAlternatives([existing, child]) : child;
+			properties[name] = isRecord(existing) && isRecord(child) ? combineAlternatives([existing, child]) : child;
 		}
 	}
 	if (Object.keys(properties).length > 0) {
@@ -247,7 +244,7 @@ function combineAlternatives(alternatives: JsonObject[]): JsonObject {
 }
 
 function normalizeNode(root: unknown, schema: unknown, resolving: Set<string>): unknown {
-	if (!isObject(schema)) return schema;
+	if (!isRecord(schema)) return schema;
 	const result = createJsonObject();
 	if (typeof schema.$ref === "string" && !resolving.has(schema.$ref)) {
 		const target = resolvePointer(root, schema.$ref);
@@ -255,13 +252,13 @@ function normalizeNode(root: unknown, schema: unknown, resolving: Set<string>): 
 			resolving.add(schema.$ref);
 			const normalized = normalizeNode(root, target, resolving);
 			resolving.delete(schema.$ref);
-			if (isObject(normalized)) mergeSchema(result, normalized, true);
+			if (isRecord(normalized)) mergeSchema(result, normalized, true);
 		}
 	}
 	if (Array.isArray(schema.allOf)) {
 		for (const part of schema.allOf) {
 			const normalized = normalizeNode(root, part, resolving);
-			if (isObject(normalized)) mergeSchema(result, normalized, true);
+			if (isRecord(normalized)) mergeSchema(result, normalized, true);
 		}
 	}
 	for (const key of ["anyOf", "oneOf"]) {
@@ -269,7 +266,7 @@ function normalizeNode(root: unknown, schema: unknown, resolving: Set<string>): 
 		const alternatives = schema[key]
 			.map(part => normalizeNode(root, part, resolving))
 			.filter(part => !isNullSchema(part))
-			.filter(isObject);
+			.filter(isRecord);
 		if (alternatives.length === 1) mergeSchema(result, alternatives[0]!, false);
 		else if (alternatives.length > 1) mergeSchema(result, combineAlternatives(alternatives), false);
 	}
@@ -287,7 +284,7 @@ function normalizeNode(root: unknown, schema: unknown, resolving: Set<string>): 
 			continue;
 		}
 		let normalized = value;
-		if (key === "properties" && isObject(value)) {
+		if (key === "properties" && isRecord(value)) {
 			const properties = createJsonObject();
 			for (const name in value) {
 				if (Object.hasOwn(value, name)) properties[name] = normalizeNode(root, value[name], resolving);
@@ -306,9 +303,9 @@ function normalizeNode(root: unknown, schema: unknown, resolving: Set<string>): 
 /** Resolve local refs and fold schema combinators into the effective CLI shape. */
 export function normalizeToolCliSchema(schema: unknown): Record<string, unknown> {
 	const normalized = normalizeNode(schema, schema, new Set());
-	const output = isObject(normalized) ? normalized : createJsonObject();
+	const output = isRecord(normalized) ? normalized : createJsonObject();
 	if (hasProtocolIntent(schema)) {
-		if (isObject(output.properties)) {
+		if (isRecord(output.properties)) {
 			delete output.properties.i;
 			delete output.properties.notrunc;
 		}
@@ -325,7 +322,7 @@ function collectLeaves(
 	propertyPath: string[],
 	leaves: SchemaLeaf[],
 ): void {
-	if (!isObject(schema.properties)) return;
+	if (!isRecord(schema.properties)) return;
 	const required = new Set(
 		Array.isArray(schema.required) ? schema.required.filter((name): name is string => typeof name === "string") : [],
 	);
@@ -333,14 +330,14 @@ function collectLeaves(
 		if (!Object.hasOwn(schema.properties, name)) continue;
 		if (propertyPath.length === 0 && (name === "help" || name === "json")) continue;
 		const rawChild = schema.properties[name];
-		if (!isObject(rawChild)) continue;
+		if (!isRecord(rawChild)) continue;
 		const requiredHere = parentRequired && required.has(name);
 		propertyPath.push(name);
-		if (isObject(rawChild.properties)) {
+		if (isRecord(rawChild.properties)) {
 			collectLeaves(rawChild, requiredHere, propertyPath, leaves);
 		} else {
 			const repeatable = schemaType(rawChild) === "array";
-			const itemSchema = repeatable && isObject(rawChild.items) ? rawChild.items : rawChild;
+			const itemSchema = repeatable && isRecord(rawChild.items) ? rawChild.items : rawChild;
 			const values = Array.isArray(itemSchema.enum) ? itemSchema.enum : undefined;
 			const kind = scalarKind(rawChild);
 			leaves.push({
@@ -434,21 +431,21 @@ function valueUsage(leaf: SchemaLeaf): string {
  * object, so an item field stays required even when its array is optional.
  */
 function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean): string {
-	if (!isObject(schema.properties)) return "";
+	if (!isRecord(schema.properties)) return "";
 	const requiredNames = Array.isArray(schema.required) ? schema.required : [];
 	let rendered = "";
 	for (const name in schema.properties) {
 		if (!Object.hasOwn(schema.properties, name)) continue;
 		const field = schema.properties[name];
-		if (!isObject(field)) continue;
+		if (!isRecord(field)) continue;
 		const fieldPath = `${prefix}.${name}`;
 		const fieldRequired = required && requiredNames.includes(name);
-		if (isObject(field.properties)) {
+		if (isRecord(field.properties)) {
 			rendered += objectFieldsHelp(field, fieldPath, fieldRequired);
 			continue;
 		}
 		const array = schemaType(field) === "array";
-		const item = array && isObject(field.items) ? field.items : field;
+		const item = array && isRecord(field.items) ? field.items : field;
 		rendered += `      ${fieldPath} ${Array.isArray(item.enum) ? formatEnum(item.enum) : KIND_USAGE[scalarKind(item)]}`;
 		if (array) rendered += "[]";
 		if (typeof field.description === "string") rendered += `  ${field.description}`;
@@ -466,7 +463,7 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 	const leaves = cli.leaves;
 	const flagNames = new Set(leaves.map(leaf => flagName(leaf.path)));
 	const reservedFields = ["help", "json"].filter(
-		name => isObject(normalized.properties) && Object.hasOwn(normalized.properties, name),
+		name => isRecord(normalized.properties) && Object.hasOwn(normalized.properties, name),
 	);
 	let rendered = `${definition.name} — ${definition.description ?? "session tool"}\n\nUsage:\n  ${definition.name}`;
 	for (const leaf of leaves.filter(candidate => candidate.positional)) rendered += ` <${leaf.path[0]}>`;
@@ -492,7 +489,7 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 			if (leaf.required) rendered += "  (required)";
 			if (leaf.repeatable) rendered += "  (repeatable)";
 			rendered += "\n";
-			if (leaf.repeatable && isObject(leaf.schema.items)) rendered += objectFieldsHelp(leaf.schema.items, "", true);
+			if (leaf.repeatable && isRecord(leaf.schema.items)) rendered += objectFieldsHelp(leaf.schema.items, "", true);
 		}
 	}
 	if (reservedFields.length > 0) {
@@ -507,7 +504,7 @@ export function renderToolHelp(definition: ToolCliDefinition): string {
 function valueAt(root: JsonObject, propertyPath: string[]): unknown {
 	let value: unknown = root;
 	for (const segment of propertyPath) {
-		if (!isObject(value) || !Object.hasOwn(value, segment)) return undefined;
+		if (!isRecord(value) || !Object.hasOwn(value, segment)) return undefined;
 		value = value[segment];
 	}
 	return value;
@@ -517,7 +514,7 @@ function insertValue(root: JsonObject, propertyPath: string[], value: unknown, r
 	let target = root;
 	for (const parent of propertyPath.slice(0, -1)) {
 		const child = target[parent];
-		if (Object.hasOwn(target, parent) && isObject(child)) {
+		if (Object.hasOwn(target, parent) && isRecord(child)) {
 			target = child;
 		} else {
 			const nested = createJsonObject();
@@ -540,7 +537,7 @@ function deepMerge(target: JsonObject, source: JsonObject): void {
 		if (!Object.hasOwn(source, name)) continue;
 		const value = source[name];
 		const existing = target[name];
-		if (Object.hasOwn(target, name) && isObject(existing) && isObject(value)) deepMerge(existing, value);
+		if (Object.hasOwn(target, name) && isRecord(existing) && isRecord(value)) deepMerge(existing, value);
 		else target[name] = cloneJsonValue(value);
 	}
 }
@@ -609,7 +606,7 @@ function coerce(leaf: SchemaLeaf, raw: string, source: string): unknown {
 		if (match !== undefined) return match;
 		throw new ToolCliUsageError(`invalid value for \`${source}\`; expected an enum member`);
 	}
-	const kindSchema = leaf.repeatable && isObject(leaf.schema.items) ? leaf.schema.items : leaf.schema;
+	const kindSchema = leaf.repeatable && isRecord(leaf.schema.items) ? leaf.schema.items : leaf.schema;
 	switch (scalarKind(kindSchema)) {
 		case "string":
 			return raw;
@@ -630,7 +627,7 @@ function coerce(leaf: SchemaLeaf, raw: string, source: string): unknown {
 		case "object":
 			try {
 				const value: unknown = JSON.parse(raw);
-				if (isObject(value)) return cloneJsonValue(value);
+				if (isRecord(value)) return cloneJsonValue(value);
 			} catch {
 				// The common error below carries the schema-derived expected type.
 			}
@@ -682,7 +679,7 @@ function bindSource(
 	} catch {
 		parsed = undefined;
 	}
-	if (isObject(parsed)) {
+	if (isRecord(parsed)) {
 		const target = soleObjectTarget(leaves);
 		if (
 			target &&
@@ -701,7 +698,7 @@ function bindSource(
 }
 
 function validateRequired(schema: JsonObject, value: unknown, propertyPath: string[] = []): void {
-	if (!isObject(value)) return;
+	if (!isRecord(value)) return;
 	if (Array.isArray(schema.required)) {
 		for (const name of schema.required) {
 			if (typeof name === "string" && !Object.hasOwn(value, name)) {
@@ -709,11 +706,11 @@ function validateRequired(schema: JsonObject, value: unknown, propertyPath: stri
 			}
 		}
 	}
-	if (!isObject(schema.properties)) return;
+	if (!isRecord(schema.properties)) return;
 	for (const name in schema.properties) {
 		if (!Object.hasOwn(schema.properties, name)) continue;
 		const childSchema = schema.properties[name];
-		if (Object.hasOwn(value, name) && isObject(childSchema)) {
+		if (Object.hasOwn(value, name) && isRecord(childSchema)) {
 			validateRequired(childSchema, value[name], [...propertyPath, name]);
 		}
 	}
@@ -766,7 +763,7 @@ export async function parseToolArgs(
 					`invalid JSON for \`--json\`${error instanceof Error ? `: ${error.message}` : ""}`,
 				);
 			}
-			if (!isObject(parsed)) throw new ToolCliUsageError("`--json` must be a JSON object");
+			if (!isRecord(parsed)) throw new ToolCliUsageError("`--json` must be a JSON object");
 			deepMerge(output, parsed);
 			continue;
 		}
@@ -797,8 +794,15 @@ export async function parseToolArgs(
 			if (negative && inline !== undefined) {
 				throw new ToolCliUsageError(`invalid value for \`${argument}\`; expected a flag without a value`);
 			}
-			const value = inline === undefined ? !negative : coerce(leaf, inline, argument);
-			insertValue(overrides, leaf.path, value, false);
+			let value = inline;
+			if (value === undefined && !negative) {
+				const next = argv[index + 1];
+				if (next === "true" || next === "false") {
+					value = next;
+					index += 1;
+				}
+			}
+			insertValue(overrides, leaf.path, value === undefined ? !negative : coerce(leaf, value, argument), false);
 			continue;
 		}
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
@@ -819,12 +823,21 @@ export async function parseToolArgs(
 	}
 	validateRequired(normalized, output);
 	const materialized = materializeJsonValue(output);
-	if (!isObject(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
+	if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
 	return materialized;
 }
 
 function errorResult(name: string, message: string, exitCode: number): ToolCliResult {
 	return { stdout: "", stderr: `${name}: ${message}\n`, exitCode };
+}
+
+/** Whether the command line requests help before the end-of-options marker. */
+export function requestsToolHelp(argv: readonly string[]): boolean {
+	for (const argument of argv) {
+		if (argument === "--") return false;
+		if (argument === "-h" || argument === "--help") return true;
+	}
+	return false;
 }
 
 /** Execute one tool command invocation against a live host. */
@@ -836,10 +849,7 @@ export async function runToolCli(
 	const name = request.name;
 	const argv = request.argv;
 	try {
-		if (argv.some(argument => argument === "-h" || argument === "--help")) {
-			if (argv.length !== 1) {
-				return errorResult(name, "--help cannot be combined with invocation arguments", 2);
-			}
+		if (requestsToolHelp(argv)) {
 			return { stdout: renderToolHelp(await host.definition(name)), stderr: "", exitCode: 0 };
 		}
 		const definition = await host.definition(name);

@@ -40,7 +40,7 @@ export function useTempDirs(): (prefix?: string) => string {
 	const dirs: TempDir[] = [];
 	afterEach(() => Promise.all(dirs.splice(0).map(dir => dir.remove())));
 	return (prefix = "pi-natives-") => {
-		const dir = TempDir.createSync(`@${prefix}`);
+		const dir = TempDir.createSync(`${prefix}`);
 		dirs.push(dir);
 		return dir.path();
 	};

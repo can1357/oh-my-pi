@@ -1,11 +1,13 @@
 /**
  * The session picker's terminal look (`term.look = "omp.sessions"`; the
- * rename card `omp.overlay.sessions` too): compact titles with a trailing age
- * and a detail line: the session's folder across projects, then any search
- * excerpt. A delete question or rename form replaces the list; the fullscreen
- * picker keeps its key hints on the last rows.
+ * rename card `omp.overlay.sessions` too): compact titles with a trailing
+ * age, size and model and a detail line: the session's folder across projects,
+ * then any search excerpt. A delete question or rename form replaces the list;
+ * the fullscreen picker keeps its key hints on the last rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { SessionFamilyShape } from "../../../modes/view-model/overlays/session-families";
+import { graphRow, laneGuide } from "./fork-graph";
 import type { SessionSelectorEntry } from "../../../modes/view-model/overlays/session-selector";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
@@ -32,10 +34,23 @@ export type SessionsLookRow = {
 	readonly detailHits: readonly (readonly [number, number])[];
 	readonly age: string;
 	readonly size: string;
+	/** `provider/model` of the session's last assistant reply; empty when it is not known. */
+	readonly model: string;
 	readonly current: boolean;
 	readonly pinned: boolean;
 	readonly status?: string;
-	readonly fork: boolean;
+	/** What made the session a fork of its parent (`Fork` when unrecorded); absent when it has no parent. */
+	readonly fork?: string;
+	/** Its place in an unfolded family's fork tree, drawn indented under the family's heading. */
+	readonly shape?: SessionFamilyShape;
+	/** On an unfolded family's first row: the family's row as it reads folded, drawn above the tree. */
+	readonly heading?: { readonly title: string; readonly detail: string };
+	/** The splits of the family's conversation tree its branch leads out of, drawn above it top to bottom. */
+	readonly splits?: readonly {
+		readonly shape: SessionFamilyShape;
+		readonly label: string;
+		readonly detail?: string;
+	}[];
 };
 
 /** The look's term facts. */
@@ -63,6 +78,9 @@ export type SessionsLookTerm = PickerTerm & {
 };
 
 type SessionStatusLook = readonly [tone: string, symbol: string, label: string];
+/** Title columns a session row keeps before its model label takes any room. */
+const MIN_TITLE_BESIDE_MODEL = 24;
+
 const STATUS: Readonly<Record<string, SessionStatusLook>> = {
 	interrupted: ["warning", "status.warning", "interrupted"],
 	aborted: ["muted", "status.aborted", "aborted"],
@@ -137,6 +155,21 @@ function listRows(
 	const ids: (string | undefined)[] = [];
 	const sessions = term.sessions;
 	const showDetails = budget >= 2;
+	/** Line counts of what is drawn above a row, top to bottom: its family heading, then each split it leads out of. */
+	const contextGroups = (row: SessionsLookRow): number[] => [
+		...(row.heading ? [1 + Number(showDetails)] : []),
+		...(row.splits ?? []).map(split => 1 + Number(showDetails && Boolean(split.detail))),
+	];
+	/**
+	 * How many of `groups` stay above the selected row when only `room` lines are left: a row taller than the list
+	 * keeps its own lines and the context nearest them, dropping whole groups (a split keeps its label) from the top.
+	 */
+	const keptGroups = (groups: readonly number[], room: number): number => {
+		let lines = groups.reduce((sum, size) => sum + size, 0);
+		let drop = 0;
+		while (lines > room && drop < groups.length) lines -= groups[drop++]!;
+		return groups.length - drop;
+	};
 	const selectedIndex = Math.max(
 		0,
 		sessions.findIndex(row => row.path === selectedId),
@@ -158,7 +191,13 @@ function listRows(
 		selectedIndex,
 		budget,
 		last?.key === key ? last.start : undefined,
-		i => 1 + Number(showDetails && Boolean(at(i).detail)),
+		i => {
+			const row = at(i);
+			const main = 1 + Number(showDetails && Boolean(row.detail));
+			const groups = contextGroups(row);
+			const kept = i === selectedIndex ? groups.slice(groups.length - keptGroups(groups, budget - main)) : groups;
+			return main + kept.reduce((sum, size) => sum + size, 0);
+		},
 	);
 	if (last?.start !== start || last.key !== key) state.set({ start, key });
 	const overflow = start > 0 || end < sessions.length;
@@ -181,23 +220,72 @@ function listRows(
 	};
 	for (let i = start; i < end; i++) {
 		const row = at(i);
-		const lead = i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
+		// The family heading and the splits the row leads out of, drawn above it, one group each.
+		const context: string[][] = [];
+		if (row.heading) {
+			const heading = row.heading;
+			const group = [`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`];
+			if (showDetails) group.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
+			context.push(group);
+		}
+		// A family's tree sits indented under its heading.
+		const indent = row.shape ? "  " : "";
+		for (const split of row.splits ?? []) {
+			const guide = graphRow(theme, split.shape.cells, false, true);
+			const group = [`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`];
+			if (showDetails && split.detail) {
+				const below = laneGuide(theme, split.shape);
+				group.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
+			}
+			context.push(group);
+		}
+		const own = 1 + Number(showDetails && Boolean(row.detail));
+		const kept =
+			i === selectedIndex
+				? keptGroups(
+						context.map(group => group.length),
+						budget - own,
+					)
+				: context.length;
+		for (const line of context.slice(context.length - kept).flat()) {
+			rows.push(line);
+			ids.push(row.id);
+		}
+		const lead = `${i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  "}${indent}`;
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
 		let badges = row.current ? ` ${theme.style("accent", "current")}` : "";
-		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} fork`)}`;
+		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} ${row.fork.toLowerCase()}`)}`;
+		const guide = row.shape ? graphRow(theme, row.shape.cells, row.current) : "";
+		const detailGuide = row.shape ? laneGuide(theme, row.shape) : "";
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
-		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? metadata : row.size;
+		// The model joins the trailing metadata only with what the title can spare beyond a
+		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
+		const modelRoom =
+			rowWidth -
+			gutter -
+			visibleWidth(pin) -
+			visibleWidth(badges) -
+			MIN_TITLE_BESIDE_MODEL -
+			visibleWidth(metadata) -
+			3;
+		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
+		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
-		const titleWidth = Math.max(4, mainWidth - gutter - visibleWidth(pin) - visibleWidth(badges));
+		const titleWidth = Math.max(
+			4,
+			mainWidth - gutter - indent.length - visibleWidth(guide) - visibleWidth(pin) - visibleWidth(badges),
+		);
 		const title = theme.style("strong", mark(row.title, titleWidth, tokenHits(row.title, term.tokens)));
-		const main = `${lead}${pin}${title}${badges}`;
+		const main = `${lead}${guide}${pin}${title}${badges}`;
 		rows.push(withFacts ? `${truncate(main, mainWidth, "", true)} ${dim(trail)}` : truncate(main, rowWidth));
 		ids.push(row.id);
 		if (showDetails && row.detail) {
-			rows.push(`  ${dim(mark(row.detail, rowWidth - gutter, row.detailHits))}`);
+			rows.push(
+				`  ${indent}${detailGuide}${dim(mark(row.detail, rowWidth - gutter - indent.length - visibleWidth(detailGuide), row.detailHits))}`,
+			);
 			ids.push(row.id);
 		}
 	}

@@ -1,11 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -20,7 +21,9 @@ import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import { stalledWaiters } from "../session/stalled-waiters";
+import { RpcTimeoutError } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
@@ -142,6 +145,8 @@ interface PendingReplies {
 	stalled: string[];
 	/** Agents asked whose turn ended without an answer, or that are gone. */
 	stopped: string[];
+	/** Agents asked that an extension runs elsewhere: they cannot message back; their turn results go to their owner. */
+	elsewhere: string[];
 }
 
 /**
@@ -159,7 +164,7 @@ interface PendingReplies {
  */
 function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
-	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [] };
+	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
@@ -172,6 +177,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 			continue;
 		}
 		const ref = registry.get(to);
+		if (ref?.runsElsewhere) {
+			replies.elsewhere.push(to);
+			continue;
+		}
 		const session = ref?.session;
 		const via = session ? registry.awaits.blockedVia(to, senderId, sentAt) : undefined;
 		if (!ref || !session) replies.stopped.push(to);
@@ -253,6 +262,9 @@ function noReplyText(replies: PendingReplies): string {
 	if (replies.stopped.length > 0) {
 		return `${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`;
 	}
+	if (replies.elsewhere.length > 0) {
+		return `${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`;
+	}
 	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
 }
 
@@ -284,6 +296,16 @@ function elapsedReport(
 /** Whether `session` has the `wait` tool active, so prompts may point blocked callers at it. */
 export function hasWaitTool(session: ToolSession): boolean {
 	return session.isToolActive?.("wait") ?? true;
+}
+
+/**
+ * Swallow a sync read main did not answer in time, from a check a timer or listener runs while a
+ * wait blocks. On a worker every job row and registry read is a sync call to main; thrown from there,
+ * the timeout is an uncaught error that ends the worker and fails every agent homed on it.
+ */
+function skipLateRead(error: unknown, what: string): void {
+	if (!(error instanceof RpcTimeoutError)) throw error;
+	logger.warn(`${what} skipped: main did not answer in time`, { error: error.message });
 }
 
 /**
@@ -321,8 +343,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly interruptible = true;
 	readonly handlesToolInterrupt = true;
 	readonly approval = "read";
-	/** Starts after earlier calls of its batch settle, so a job a same-batch `task` or `bash` call registers is waited on. */
-	readonly concurrency = "exclusive";
+	/** Later calls of its batch (reading `proc://`/`agent://` output) wait for it like for a write. */
+	readonly effect = "write";
 	readonly loadMode = "essential";
 	readonly intent = "optional";
 	#idle: IdleStreak | undefined;
@@ -359,7 +381,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		_params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
+		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
+		try {
+			const earlier = earlierCalls(context, signal, everyCall);
+			if (earlier) await earlier;
+		} catch (error) {
+			// An interrupt (queued before this call, or landing while earlier calls run) ends the wait through the
+			// drain path below, which this call must run to consume the wake.
+			if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
+		}
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
@@ -379,15 +411,38 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		// Refreshes owned-service tracking only; jobs are in-process, so a hung
 		// daemon must not turn every wait into an error.
-		if (cfgLaunchEnabled.get(this.session.settings)) {
+		const awaitRefresh = async (pending: Promise<unknown>): Promise<void> => {
 			try {
-				await listServicesTolerant(this.session, signal);
+				await pending;
 			} catch (error) {
 				// An interrupt landing during the refresh (most often the notice
 				// of the job this wait is for) ends the wait as one landing just
 				// after it does: the checks below and the aborted wake path.
 				if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
 			}
+		};
+		// Set while the refresh is still out after a job settled first.
+		let pendingRefresh: Promise<unknown> | undefined;
+		if (cfgLaunchEnabled.get(this.session.settings)) {
+			const refresh = listServicesTolerant(this.session, signal);
+			let refreshed = false;
+			void refresh.then(
+				() => {
+					refreshed = true;
+				},
+				() => {
+					refreshed = true;
+				},
+			);
+			// A job that settles while the daemon is still being reached ends the wait without it (#16303).
+			const settled = (manager?.getRunningJobs({ ownerId: senderId }) ?? []).map(job =>
+				job.promise.then(
+					() => {},
+					() => {},
+				),
+			);
+			await awaitRefresh(Promise.race([refresh, ...settled]));
+			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
 			if (handOff) {
 				await handOff;
@@ -405,6 +460,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				settledAtEntry,
 			});
 		}
+		// Nothing settled to return: service state decides what is left to wait for.
+		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
 		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
 		if (cycle) {
@@ -421,15 +478,18 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (jobs.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
-				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [] };
+				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 			if (replies.from.length === 0) {
 				// An idle poll, not a failure: flagged so the loop guard keeps counting
 				// across it, unless an interrupt (news for the model) landed meanwhile,
 				// the text names an agent asked that can no longer answer, or an agent
 				// waited on is stalled (only the caller's message wakes it).
-				const askedStuck = [...replies.blocked.map(({ id }) => id), ...replies.onUser, ...replies.stopped].some(
-					id => id !== replies.parent,
-				);
+				const askedStuck = [
+					...replies.blocked.map(({ id }) => id),
+					...replies.onUser,
+					...replies.stopped,
+					...replies.elsewhere,
+				].some(id => id !== replies.parent);
 				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
 				// Jobs whose rows are gone read as missing; say where their results went.
 				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
@@ -508,7 +568,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const unsubscribers: Array<() => void> = [];
 		if (replyWait) {
 			const checkReplies = () => {
-				const replies = pendingReplies(messaging);
+				let replies: PendingReplies;
+				try {
+					replies = pendingReplies(messaging);
+				} catch (error) {
+					// The next change checks again; the reply wait's window ends it otherwise.
+					skipLateRead(error, "Reply check");
+					return;
+				}
 				if (replies.from.length > 0) return;
 				noReply = replies;
 				replyGone.resolve();
@@ -553,10 +620,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			if (onUpdate && manager && jobs.length > 0) {
 				const emitProgress = () => {
 					progressTimer = undefined;
-					onUpdate({
-						content: [{ type: "text", text: "" }],
-						details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
-					});
+					try {
+						onUpdate({
+							content: [{ type: "text", text: "" }],
+							details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
+						});
+					} catch (error) {
+						// The card keeps its last job lines until the next change.
+						skipLateRead(error, "Wait progress");
+					}
 				};
 				const changed = () => {
 					// A worker may receive an in-flight notification after it unsubscribed.

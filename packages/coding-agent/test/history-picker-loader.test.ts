@@ -11,7 +11,7 @@ import { useModeHarness } from "./helpers/ucodingagen28";
 const LOADER = "Loading the session history";
 const PICKER = "pick the point to continue from";
 
-const h = useModeHarness("@pi-history-loader-", 32);
+const h = useModeHarness("pi-history-loader-", 32);
 afterEach(() => vi.restoreAllMocks());
 
 /** Append `count` prompt/answer exchanges to the session's branch. */

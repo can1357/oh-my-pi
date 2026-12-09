@@ -120,6 +120,8 @@ The writer (`FrameWriter`):
    the shell never writes over the last history row.
 2. Anchors the mutable viewport immediately below history.
 3. Normalizes and width-fits rows, writes only changed rows with autowrap off.
+   Trailing spaces that paint nothing (no background, underline, inverse,
+   strike, overline or open hyperlink) become an erase to the line end.
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
@@ -134,8 +136,17 @@ line, line feeds on the bottom row push them into scrollback, surviving rows
 shift into place with DL/IL (never deleting on the top row, which Terminal.app
 archives into scrollback), and only rows that still differ are rewritten. Every
 intermediate screen is the previous frame scrolled or shifted, never a row
-beside its stale copy or an erased band awaiting repaint. Frames with images or
+beside its stale copy or an erased band awaiting repaint. With synchronized
+output the terminal shows only whole frames, so the same shifting skips the
+stale-copy clears; it runs when history scrolls in, the viewport shrinks, or at
+least three rows changed and two of them only moved. Frames with images or
 OSC 66 text keep the plain row-rewrite path.
+
+On the alternate screen a frame whose changed rows mostly moved by the same
+distance scrolls them in place: DECSTBM margins around the changed band, DL or
+IL, margins reset, then only rows that still differ from the scrolled screen
+are rewritten. Images, Kitty placements and raster anchors keep the row
+rewrite.
 
 Visible overlays are screen-coordinate content. They composite over the
 viewport and never become history.
@@ -143,6 +154,19 @@ viewport and never become history.
 The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
+
+On a TTY (a Windows console included) the process sink queues writes and hands
+them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+handling. A write that cannot take the rest of the queue ends between escape
+sequences (past a line end or a string terminator, or before a CSI; ConPTY
+pieces follow the same rule), and TSP messages go out in chunks that fit one
+write, so another process writing to the terminal lands between sequences, never
+inside one. While more than 64 KiB wait, the driver holds frames and repaints once
+the queue drains. A crash or hard exit cannot await the queue: a running
+session drops the stale frame backlog (a short tail still goes out), closes
+whatever the cut left open without moving the cursor, and tears down afresh; a
+stop already in progress writes its queued teardown out synchronously, since it
+cannot be produced again.
 
 ### 2.1 Viewport allocation
 
@@ -260,8 +284,9 @@ a loss).
 The raw default is `preserve`; the coding agent sets `rebuild`. A replay keeps
 the commit frontier and acknowledges only after the write returned.
 
-In-place resize (Warp by default outside multiplexers/ConPTY, or forced with
-`PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
+In-place resize (by default: Warp outside multiplexers/ConPTY, Herdr panes,
+and Herdr desktop terminals outside multiplexers and native Windows ConPTY; or
+forced with `PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
 settles. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
 See [runtime resize details](./tui-runtime-internals.md#resize).
 

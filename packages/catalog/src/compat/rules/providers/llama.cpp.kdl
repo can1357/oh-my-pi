@@ -1,6 +1,12 @@
 // Provider-wire compat for "llama.cpp".
 
 provider "llama.cpp" {
+	endpoint-type "engine" {
+		// llamafile bundles llama-server; its fields follow the bundled llama.cpp.
+		alias "llamafile" "llama-server"
+		detect server="llama.cpp"
+		detect owned-by="llamacpp"
+	}
 	supports-store #false
 	supports-developer-role #false
 	supports-reasoning-effort #false
@@ -18,14 +24,20 @@ provider "llama.cpp" {
 		// reaches the wire, so the ladder is a single on-rung beside off.
 		thinking-efforts "high"
 		thinking-format "qwen"
-		reasoning-disable-mode "qwen-enable-thinking-false"
 		qwen-preserve-thinking #true
 
 		revision ">=3.8" {
 			supports-reasoning-effort #true
 			template-reasoning-effort #true
-			thinking-efforts "low" "medium" "xhigh"
 			thinking-requires-effort #true
+		}
+		// Template effort vocabulary: Qwen 3.8 takes low/medium/xhigh; Qwen4
+		// takes low/high/xhigh and raises on `medium`.
+		revision ">=3.8 <4" {
+			thinking-efforts "low" "medium" "xhigh"
+		}
+		revision ">=4" {
+			thinking-efforts "low" "high" "xhigh"
 		}
 	}
 }

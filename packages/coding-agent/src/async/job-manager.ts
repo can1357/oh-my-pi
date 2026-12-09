@@ -66,7 +66,7 @@ const DEFAULT_MAX_RUNNING_JOBS = 15;
 export const ASYNC_JOB_MANAGER_SHUTDOWN_REASON = Symbol("AsyncJobManager shutdown");
 
 /** Kind of work a managed job runs; drives job-row badges and delivery labels. */
-export type AsyncJobType = "bash" | "task" | "eval";
+export type AsyncJobType = "bash" | "task" | "eval" | "extension";
 
 /** Settled job-body payload: delivery text plus its parsed structured output. */
 export interface AsyncJobRunResult {
@@ -175,10 +175,12 @@ export interface AsyncJob {
 	/** Latest tool-render details reported by the running job. */
 	latestDetails?: AsyncJobDetails;
 	/**
-	 * Registry id of the agent that registered the job (e.g. "Main",
-	 * "AuthLoader"). Used by scoped cancel/list APIs so a subagent's teardown
-	 * does not cancel its parent's jobs. Undefined for callers that don't
-	 * supply an id (e.g. legacy tests, SDK consumers without an agent context).
+	 * Registry id of the agent that owns the job (e.g. "Main", "AuthLoader"):
+	 * the one that registered it, or the parent a finishing subagent handed it
+	 * to ({@link AsyncJobManagerApi.transferJobs}). Used by scoped cancel/list
+	 * APIs so a subagent's teardown does not cancel its parent's jobs, and to
+	 * route the result. Undefined for callers that don't supply an id (e.g.
+	 * legacy tests, SDK consumers without an agent context).
 	 */
 	ownerId?: string;
 	/**
@@ -437,6 +439,12 @@ export interface AsyncJobManagerApi {
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
+	/**
+	 * Re-own running jobs to `ownerId`: its delivery sink receives their results and its scoped
+	 * list, wait and cancel calls see them. A finishing subagent hands its jobs to its parent this
+	 * way. Returns the ids moved; settled and unknown ids are skipped.
+	 */
+	transferJobs(jobIds: string[], ownerId: string): string[];
 	/** Evict settled jobs matching the filter now; returns how many. */
 	evictCompletedJobs(filter?: AsyncJobFilter): number;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
@@ -461,6 +469,29 @@ export interface AsyncJobManagerApi {
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
 function distinctJobIds(jobIds: string[]): string[] {
 	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+}
+
+/** Holders a job-limit refusal names before counting the rest as "N more". */
+const MAX_LISTED_JOB_HOLDERS = 8;
+
+/**
+ * `"Main" 20, "Scout" 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by id. Ownerless jobs
+ * get their own clause so no owner id can pass for them.
+ */
+function formatJobHolders(jobs: Iterable<AsyncJob>): string {
+	const holders = new Map<string, number>();
+	let ownerless = 0;
+	for (const job of jobs) {
+		if (job.status !== "running" || job.queued) continue;
+		if (job.ownerId === undefined) ownerless++;
+		else holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
+	}
+	const sorted = [...holders].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
+	const parts = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${JSON.stringify(holder)} ${count}`);
+	if (sorted.length > parts.length) parts.push(`${sorted.length - parts.length} more`);
+	const listed = parts.join(", ");
+	if (ownerless === 0) return listed;
+	return listed ? `${listed}; ${ownerless} without an owner` : `${ownerless} without an owner`;
 }
 
 export class AsyncJobManager implements AsyncJobManagerApi {
@@ -613,8 +644,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
 		if (activeCount >= maxRunningJobs) {
+			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
-				`Background job limit reached (${maxRunningJobs}). Wait for running jobs to finish or cancel one.`,
+				`Background job limit reached (${maxRunningJobs}). Running: ${formatJobHolders(this.#jobs.values())}. Wait for running jobs to finish or cancel one.`,
 			);
 		}
 
@@ -981,6 +1013,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#cancelJobs(filter, reason);
 	}
 
+	transferJobs(jobIds: string[], ownerId: string): string[] {
+		const moved: string[] = [];
+		for (const id of distinctJobIds(jobIds)) {
+			const job = this.#jobs.get(id);
+			if (job?.status !== "running") continue;
+			job.ownerId = ownerId;
+			moved.push(id);
+			this.#notifyJobsChanged(id);
+		}
+		return moved;
+	}
+
 	#cancelJobs(filter?: AsyncJobFilter, reason?: unknown): void {
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "running") continue;
@@ -1264,9 +1308,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 
 		const base = sanitizeJobSlug(request.slug) ?? deriveJobSlug(request.type, request.label, request.command);
-		if (!this.#jobs.has(base) && !this.#usedAutoIds.has(base)) return base;
+		// A one-word id (`test`, `sleep`) reads as a prose word wherever a reply mentions it, so it is
+		// always numbered (`test-1`); a two-word id (`bun-test`) is distinct as is.
+		const oneWord = !base.includes("-");
+		if (!oneWord && !this.#jobs.has(base) && !this.#usedAutoIds.has(base)) return base;
 
-		let suffix = 2;
+		let suffix = oneWord ? 1 : 2;
 		let candidate = `${base}-${suffix}`;
 		while (this.#jobs.has(candidate) || this.#usedAutoIds.has(candidate)) {
 			suffix += 1;

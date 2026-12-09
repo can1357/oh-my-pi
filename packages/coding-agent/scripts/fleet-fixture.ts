@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { createSurface, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
-import type { TspFrame } from "@oh-my-pi/pi-wire";
+import type { TspFrame, TspTapeCommand } from "@oh-my-pi/pi-wire";
 import { FakeTern, ManualClock } from "../../tui/test/native/fake-tern";
 import type { AsyncJob } from "../src/async/job-manager";
 import { fleetMarks } from "../src/modes/fleet-threads";
@@ -25,7 +25,6 @@ import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
-import { mentionChipAtomizer } from "../src/ui/composer/mention-chips";
 import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
@@ -51,6 +50,18 @@ interface Call {
 	readonly isError?: boolean;
 	readonly added?: number;
 	readonly removed?: number;
+	/** The programs a bash call runs. */
+	readonly commands?: readonly Command[];
+}
+
+/** One program a bash call runs, from minute `from` to minute `to` (running past now). */
+interface Command {
+	readonly name: string;
+	readonly label: string;
+	readonly from: number;
+	readonly to: number;
+	readonly runs?: number;
+	readonly isError?: boolean;
 }
 
 /** One agent of the scenario. */
@@ -106,7 +117,18 @@ const AGENTS: readonly Agent[] = [
 				added: 26,
 				removed: 23,
 			},
-			{ tool: "bash", args: "cargo test -p stencil-tern prefs", argsKey: "command", from: 9.5, to: 11.5 },
+			{
+				tool: "bash",
+				args: "cargo build -p stencil-tern 2>&1 | tail -3 && cargo test -p stencil-tern prefs",
+				argsKey: "command",
+				from: 9.5,
+				to: 11.5,
+				commands: [
+					{ name: "cargo", label: "cargo build -p stencil-tern 2>&1", from: 9.52, to: 10.6 },
+					{ name: "tail", label: "tail -3", from: 9.52, to: 10.6 },
+					{ name: "cargo", label: "cargo test -p stencil-tern prefs", from: 10.6, to: 11.48 },
+				],
+			},
 		],
 	},
 	{
@@ -128,11 +150,15 @@ const AGENTS: readonly Agent[] = [
 			},
 			{
 				tool: "bash",
-				args: "cargo check -p stencil-tern",
+				args: "rg -n 'fn scale' crates/tern/src/view/charts; cargo check -p stencil-tern",
 				argsKey: "command",
 				from: 4.2,
 				to: 5.4,
 				isError: true,
+				commands: [
+					{ name: "rg", label: "rg -n 'fn scale' crates/tern/src/view/charts", from: 4.21, to: 4.22 },
+					{ name: "cargo", label: "cargo check -p stencil-tern", from: 4.22, to: 5.39, isError: true },
+				],
 			},
 		],
 	},
@@ -154,7 +180,17 @@ const AGENTS: readonly Agent[] = [
 				added: 31,
 				removed: 12,
 			},
-			{ tool: "bash", args: "cargo test -p stencil-tern phone", argsKey: "command", from: 8, to: 99 },
+			{
+				tool: "bash",
+				args: "cargo build -p stencil-tern && cargo test -p stencil-tern phone",
+				argsKey: "command",
+				from: 8,
+				to: 99,
+				commands: [
+					{ name: "cargo", label: "cargo build -p stencil-tern", from: 8.02, to: 9.6 },
+					{ name: "cargo", label: "cargo test -p stencil-tern phone", from: 9.6, to: 99 },
+				],
+			},
 		],
 	},
 	{
@@ -190,6 +226,17 @@ const AGENTS: readonly Agent[] = [
 		cost: 0.41,
 		calls: [
 			{ tool: "read", args: "crates/kit/src/components/dialog.rs", argsKey: "path", from: 9, to: 9.3 },
+			{
+				tool: "bash",
+				args: `for f in crates/tern/styles/*.css; do rg -c 'border-radius' "$f"; done; python3 - <<'PY'`,
+				argsKey: "command",
+				from: 9.32,
+				to: 9.47,
+				commands: [
+					{ name: "rg", label: `rg -c 'border-radius' "$f"`, from: 9.33, to: 9.37, runs: 14 },
+					{ name: "python3", label: "python3 - <<'PY'", from: 9.37, to: 9.46 },
+				],
+			},
 			{
 				tool: "edit",
 				args: "crates/tern/styles/dialog.css",
@@ -249,6 +296,23 @@ const JOBS: readonly Job[] = [
 
 const at = (minute: number): number => Math.round(T0 + minute * MIN);
 
+/** The programs `call` has started by `now`, as its progress frames carry them. */
+function commandsAt(call: Call, now: number): TspTapeCommand[] | undefined {
+	return call.commands
+		?.filter(command => at(command.from) <= now)
+		.map(command => {
+			const done = command.to < 99 && at(command.to) <= now;
+			return {
+				t0: at(command.from),
+				...(done ? { t1: at(command.to) } : {}),
+				state: !done ? "run" : command.isError ? "err" : "ok",
+				name: command.name,
+				label: command.label,
+				...(command.runs ? { runs: command.runs } : {}),
+			};
+		});
+}
+
 /** Agent `agent`'s observer session at time `now`, its calls so far and the one it is in. */
 function sessionAt(agent: Agent, now: number): ObservableSession {
 	const ended = agent.end && at(agent.end.at) <= now ? agent.end : undefined;
@@ -271,6 +335,7 @@ function sessionAt(agent: Agent, now: number): ObservableSession {
 					currentToolArgs: current.args,
 					currentToolArgsKey: current.argsKey,
 					currentToolStartMs: at(current.from),
+					currentToolCommands: commandsAt(current, now),
 				}
 			: {}),
 		recentTools: done
@@ -283,6 +348,7 @@ function sessionAt(agent: Agent, now: number): ObservableSession {
 				isError: call.isError,
 				added: call.added,
 				removed: call.removed,
+				commands: commandsAt(call, now),
 				endMs: at(call.to),
 			})),
 		recentOutput: ended && agent.output ? [agent.output] : [],
@@ -407,7 +473,9 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		retryAgent: () => {},
 		retryJob: () => {},
 		cancelJob: () => {},
-		openThread: () => false,
+		openThread: () => {},
+		canOpenThread: () => false,
+		sheetJobs: () => new Set(),
 		showTape: () => {},
 	};
 	const feed = new TrayFeed(host, model);
@@ -433,7 +501,7 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	);
 	return {
 		status: id => known.get(id)?.status,
-		marks: text => fleetMarks(text, known),
+		marks: (text, taken) => fleetMarks(text, known, taken),
 		openMention: () => {},
 		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
@@ -677,8 +745,10 @@ async function main(): Promise<void> {
 		id === "UxDialogs" ? { status: "running", doing: "running · Edit prefs.css" } : undefined,
 	);
 	// As the live composer: the leading mention is a chip.
-	composer.setAtomizer(mentionChipAtomizer({ localAgentLabel: id => id }));
-	composer.setCollapsedText("agent://UxDialogs tighten the footer gap to 8px");
+	composer.setRichText([
+		{ type: "mention", url: "agent://UxDialogs", category: "chat", label: "UxDialogs", agent: "UxDialogs" },
+		" tighten the footer gap to 8px",
+	]);
 	written.push(
 		write(
 			dir,

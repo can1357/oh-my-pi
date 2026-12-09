@@ -22,6 +22,10 @@ You are operating on a piece of work assigned to you by the main agent.
 # Working Tree
 You are working in an isolated working tree at `{{worktree}}` for this sub-task.
 You NEVER modify files outside this tree or in the original repository.
+{% elif cwd %}
+# Working Directory
+File tools resolve relative paths against `{{cwd}}`, inherited from the agent that spawned you; `cd` in bash does not change that.
+Assignment names another directory, checkout, worktree, or workspace? Use absolute paths inside it for every path-like field, overriding "Prefer relative paths".
 {% endif %}
 
 {% if ircSelfId %}
@@ -90,6 +94,11 @@ While work remains, you MUST continue with another tool call — investigate, ed
 No `yield` tool exists: ROLE mentions of `yield`, sections, or output fields describe what your final message covers.
 
 Giving up is a last resort. If truly blocked, your final message MUST describe what you tried and the exact blocker.
+{% endif %}
+{% if pendingJobs == "handoff" %}
+Bash jobs you started that still run when you finish pass to your parent with your result; `wait` for any whose outcome your result needs.
+{% elif pendingJobs == "block" %}
+You cannot end a turn while a background job you own runs: `wait` for it or cancel it (`proc://<id>/kill`) first.
 {% endif %}
 You NEVER give up due to uncertainty, missing information obtainable via tools or repo context, or needing a design decision you can derive yourself.
 

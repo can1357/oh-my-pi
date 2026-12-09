@@ -25,6 +25,7 @@ import { DEFAULT_FILE_LIMIT, GrepTool, MULTI_FILE_PER_FILE_MATCHES } from "../sr
 
 import { cfgEditFuzzyMatch, cfgEditFuzzyThreshold } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgReadDefaultLimit } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { toolWireSchema } from "@oh-my-pi/pi-ai";
 
 function getTextOutput(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
 	return result.content
@@ -587,7 +588,12 @@ describe("Coding Agent Tools", () => {
 			const openers = Array.from({ length: depth }, (_, i) => `${" ".repeat(i)}if (c${i} && ${"y".repeat(1000)}) {`);
 			const closers = Array.from({ length: depth }, (_, i) => `${" ".repeat(depth - 1 - i)}}`);
 			const nested = put("deep-nesting.ts", `${[...openers, ...closers].join("\n")}\n`);
-			const { run } = await spillSession({ "tools.artifactHeadBytes": 8, "tools.artifactTailBytes": 8 });
+			// This suite pins replace mode, so turn line numbers on: row prefixes and block context only exist on numbered rows.
+			const { run } = await spillSession({
+				"tools.artifactHeadBytes": 8,
+				"tools.artifactTailBytes": 8,
+				readLineNumbers: true,
+			});
 
 			// Row prefixes on thousands of short rows must not tip the page into middle elision.
 			const page = await run(`${shortRows}:1-3000`);
@@ -1042,7 +1048,7 @@ describe("Coding Agent Tools", () => {
 
 			const pixels = await toolWith(
 				ReadTool,
-				{ "images.autoResize": false },
+				{ "images.noAutoResize": true },
 				{ getActiveModel: () => visionModel },
 			).execute("read", { path: testFile });
 			expect(pixels.content[0]?.type).toBe("text");
@@ -1260,7 +1266,7 @@ describe("Coding Agent Tools", () => {
 	});
 
 	describe("bash tool", () => {
-		function autoBackgroundBash(thresholdMs: number) {
+		function autoBackgroundBash(thresholdMs: number, maxTimeout = 0) {
 			const deliveries: Array<{ jobId: string; text: string }> = [];
 			const asyncJobManager = new AsyncJobManager({
 				onJobComplete: async (jobId, text) => {
@@ -1270,7 +1276,11 @@ describe("Coding Agent Tools", () => {
 			closers.push(() => asyncJobManager.dispose());
 			const tool = toolWith(
 				BashTool,
-				{ "bash.autoBackground.enabled": true, "bash.autoBackground.thresholdMs": thresholdMs },
+				{
+					"bash.autoBackground.enabled": true,
+					"bash.autoBackground.thresholdMs": thresholdMs,
+					"tools.maxTimeout": maxTimeout,
+				},
 				{ getSessionId: () => "test-session", asyncJobManager },
 			);
 			return { tool, asyncJobManager, deliveries };
@@ -1361,6 +1371,7 @@ describe("Coding Agent Tools", () => {
 
 			const result = await tool.execute("bash", { command: "echo short" });
 			expect(getTextOutput(result)).toContain("short");
+			expect(getTextOutput(result)).not.toContain("[backgrounded as ");
 			expect(result.details?.timeoutSeconds).toBe(300);
 			expect(result.details?.async).toBeUndefined();
 			await asyncJobManager.waitForAll();
@@ -1387,7 +1398,9 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.async?.type).toBe("bash");
 			// Auto-backgrounded after its foreground wait: the deadline counts the job's whole run, not time left.
 			expect(getTextOutput(result)).toContain("[backgrounded as ");
-			expect(getTextOutput(result)).toContain("killed at 3600s total");
+			// The job is still running here, so the notice states its deadline, never a kill that already happened (#21227).
+			expect(getTextOutput(result)).toContain("deadline 3600s total");
+			expect(getTextOutput(result)).not.toContain("killed at 3600s total");
 
 			const updatesAtBackground = updates.length;
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
@@ -1399,34 +1412,41 @@ describe("Coding Agent Tools", () => {
 			expect(jobFrames.at(-1)?.text).toContain("done");
 		});
 
-		it("backgrounds a running command when the steering signal fires mid-wait", async () => {
-			// High threshold: only the steering signal can background this.
-			const { tool, asyncJobManager } = autoBackgroundBash(60_000);
-			const steering = new AbortController();
-			steering.abort();
+		it.each([
+			{ maxTimeout: 0, deadline: "no deadline" },
+			{ maxTimeout: 7, deadline: "deadline 7s total" },
+		])(
+			"preserves the steer reason and effective deadline for timeout zero with cap $maxTimeout",
+			async ({ maxTimeout, deadline }) => {
+				const { tool, asyncJobManager } = autoBackgroundBash(60_000, maxTimeout);
+				const steering = new AbortController();
+				steering.abort();
 
-			const result = await tool.execute(
-				"steer",
-				{ command: "printf 'start\\n'; sleep 0.05; printf 'done\\n'" },
-				undefined,
-				undefined,
-				{
-					...createTestToolContext([]),
-					toolCall: {
-						batchId: "batch-1",
-						index: 0,
-						total: 1,
-						toolCalls: [{ id: "steer", name: "bash" }],
-						steeringSignal: steering.signal,
+				const result = await tool.execute(
+					"steer",
+					{ command: "printf 'start\\n'; sleep 0.05; printf 'done\\n'", timeout: 0 },
+					undefined,
+					undefined,
+					{
+						...createTestToolContext([]),
+						toolCall: {
+							batchId: "batch-1",
+							index: 0,
+							total: 1,
+							toolCalls: [{ id: "steer", name: "bash" }],
+							steeringSignal: steering.signal,
+						},
 					},
-				},
-			);
-			// The steer backgrounds the command instead of killing it.
-			expect(result.details?.async?.state).toBe("running");
-			expect(getTextOutput(result)).toContain("(incoming message)");
-			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
-			expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
-		});
+				);
+				// The steer backgrounds the command instead of killing it.
+				expect(result.details?.async?.state).toBe("running");
+				expect(getTextOutput(result)).toContain(
+					`(incoming message), ${deadline}; result arrives as follow-up; never poll]`,
+				);
+				const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
+				expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
+			},
+		);
 
 		it("should background instead of timing out when auto-background wait exceeds the effective timeout", async () => {
 			const { tool, asyncJobManager, deliveries } = autoBackgroundBash(60_000);
@@ -1476,6 +1496,20 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.timeoutDisabled).toBeUndefined();
 			expect(result.details?.timeoutSeconds).toBe(7);
 			expect(getTextOutput(result)).toContain("[timeout clamped: 0s → 7s]");
+		});
+
+		// #21328: the schema names the configured ceiling so the model can request an attainable timeout.
+		// Assert on the wire schema the model actually receives, not the builder object.
+		it("advertises the tools.maxTimeout ceiling in the wire schema", () => {
+			const capped = toolWith(BashTool, { "tools.maxTimeout": 7 });
+			const cappedProps = (toolWireSchema(capped).properties ?? {}) as {
+				timeout?: { description?: string };
+			};
+			expect(cappedProps.timeout?.description).toContain("effective ceiling 7s");
+			const uncappedProps = (toolWireSchema(bashTool).properties ?? {}) as {
+				timeout?: { description?: string };
+			};
+			expect(uncappedProps.timeout?.description).not.toContain("effective ceiling");
 		});
 
 		it("should respect timeout", async () => {

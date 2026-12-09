@@ -29,7 +29,7 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
 const gatewayModel: Model = { ...baseModel, transport: "pi-native", baseUrl: "http://gateway.internal" };
@@ -268,11 +268,20 @@ describe("Agent", () => {
 			executed.push(value);
 			if (value === "first") for (const message of steers()) agent.steer(message);
 		};
-		const echo = valueTool("echo", onExecute, { concurrency: "exclusive", interruptible: true });
+		const echo = valueTool("echo", onExecute, {
+			interruptible: true,
+			// Each call follows the calls before it, so the steer the first queues aborts the second.
+			async execute(_toolCallId, params, signal, _onUpdate, context) {
+				await earlierSettledOf(context)(() => true);
+				signal?.throwIfAborted();
+				onExecute(params.value);
+				return { content: [{ type: "text", text: `echo:${params.value}` }], details: { value: params.value } };
+			},
+		});
 		const { agent } = mockAgent(
 			[callsTo("echo", "first", "second"), { content: ["done"] }, { content: ["done"] }],
 			{ tools: [echo] },
-			{ interruptMode: "immediate" },
+			{ interruptMode: "immediate", getToolContext: withToolCall },
 		);
 		const events = record(agent);
 
@@ -811,6 +820,44 @@ describe("Agent", () => {
 		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
 
+	it("masks Cursor results before and after the host callback", async () => {
+		const secret = "private-cursor-value";
+		const redact = (text: string) => text.replaceAll(secret, "@@keyed@@");
+		const call = cursorCall("cursor-tool-private");
+		const observed: ToolResultMessage[] = [];
+		const agent = scriptedAgent(
+			(stream, options) => {
+				const original: ToolResultWithAdditionalContext = {
+					...resultFor(call, `original ${secret}`),
+					[TOOL_RESULT_ADDITIONAL_CONTEXT]: `context ${secret}`,
+				};
+				void options?.cursorOnToolResult?.(original);
+				finish(stream, createAssistantMessage([call]));
+			},
+			{
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: redact(block.text) } : block,
+					),
+				}),
+				sanitizeToolText: redact,
+				cursorOnToolResult: async message => {
+					observed.push(message);
+					return resultFor(call, `override ${secret}`);
+				},
+			},
+		);
+
+		await agent.prompt("trigger");
+
+		expect(observed).toMatchObject([{ content: [{ type: "text", text: "original @@keyed@@" }] }]);
+		expect(agent.state.messages.slice(-2)).toMatchObject([
+			{ role: "toolResult", content: [{ type: "text", text: "override @@keyed@@" }] },
+			{ role: "developer", content: [{ type: "text", text: "context @@keyed@@" }] },
+		]);
+	});
+
 	it.each(["done", "end"] as const)(
 		"gives a follow-up queued during a Cursor turn that turn's results and passive context (%s)",
 		async ending => {
@@ -953,6 +1000,7 @@ describe("Agent", () => {
 		// the tool sees the cooperative steering signal before the abort lands.
 		const started = Promise.withResolvers<void>();
 		let steeringSignal: AbortSignal | undefined;
+		let detachSignal: AbortSignal | undefined;
 		const work = emptyTool<Record<string, never>>("work", async (_toolCallId, _params, signal) => {
 			const outcome = Promise.withResolvers<string>();
 			steeringSignal?.addEventListener("abort", () => outcome.resolve("detached"), { once: true });
@@ -967,6 +1015,7 @@ describe("Agent", () => {
 				interruptMode: "wait",
 				getToolContext: call => {
 					steeringSignal = call?.steeringSignal;
+					detachSignal = call?.detachSignal;
 					return {};
 				},
 			},
@@ -978,6 +1027,9 @@ describe("Agent", () => {
 		await running;
 
 		expect(toolResults(agent)[0]).toMatchObject({ isError: false, content: [{ type: "text", text: "detached" }] });
+		// A tool that cannot observe the cooperative signal first (its wait starts after the
+		// detach and the abort landed together) decides from the request itself.
+		expect(detachSignal?.aborted).toBe(true);
 	});
 
 	it.each(["done", "fail"] as const)(

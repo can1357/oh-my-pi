@@ -86,7 +86,7 @@ describe("task sibling prompt-cache routing", () => {
 	 * yield; all others answer with text.
 	 */
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
-		const directory = TempDir.createSync("@omp-task-cache-");
+		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 		const authStorage = await AuthStorage.create(directory.join("auth.db"));
 		cleanups.push(() => directory.remove().catch(() => {}));
@@ -527,8 +527,10 @@ describe("task sibling prompt-cache routing", () => {
 		await alt.prompt("Warm the alternate session.");
 		const altFile = alt.sessionManager.getSessionFile();
 		if (!altFile) throw new Error("Expected a persisted alternate session");
-		// Release the file so the switched child can claim it.
-		await alt.dispose();
+		// Release the file so the switched child can claim it. Closing only the manager keeps
+		// the alternate session alive: disposing a main session tears down the global agent
+		// lifecycle, which disposes the adopted Task child under test.
+		await alt.sessionManager.close();
 
 		expect(await child.switchSession(altFile, { onCwdChange: async () => false })).toBe(false);
 		expect(child.sessionManager.getSessionFile()).toBe(childFile);

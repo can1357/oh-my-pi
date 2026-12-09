@@ -8,7 +8,7 @@ import { handleApi } from "@oh-my-pi/omp-stats/server";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-model-usage-");
+installStatsTestIsolation("pi-stats-model-usage-");
 
 const USAGE = {
 	input: 11,
