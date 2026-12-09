@@ -46,7 +46,7 @@
 
 ### Fixed
 
-- Fixed `refresh()` on SQL- and Redis-backed session storage bringing back a session's old size, or a session it had just deleted or moved, when the same storage changed that session during the refresh (by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `refresh()` on SQL- and Redis-backed session storage bringing back a session's old size, or a session it had just deleted or moved, when the same storage changed that session during the refresh ([#22376](https://github.com/can1357/oh-my-pi/pull/22376) by [@sjawhar](https://github.com/sjawhar)).
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Dropping a video into an `ask` free-text field inserts its path instead of freezing the form.
