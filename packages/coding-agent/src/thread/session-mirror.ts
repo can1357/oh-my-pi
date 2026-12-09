@@ -284,6 +284,7 @@ export interface SessionViewState {
 	/** Tool calls emitted by the current run (kept live by a mid-turn transcript rebuild). */
 	runToolCallIds: string[];
 	systemPrompt: string[];
+	activeRepoRoot?: string;
 	skills: Skill[];
 	/** TTSR rules; null when the session has no TTSR manager. */
 	rules: Rule[] | null;
