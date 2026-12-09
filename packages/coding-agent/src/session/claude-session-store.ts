@@ -11,7 +11,7 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { directoryExists, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
+import { directoryIsEnterable, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { recordForeignSessionImport } from "./foreign-session-import";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
@@ -410,14 +410,17 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 		const file = path.resolve(transcript);
 		const destination = path.resolve(cwd);
 		if (path.extname(file) !== ".jsonl") throw new Error(`Not a Claude transcript file: ${file}`);
-		if (!(await directoryExists(destination))) throw new Error(`Working directory does not exist: ${destination}`);
+		// The session adopts this directory as its cwd, so it must be one the process can enter.
+		if (!(await directoryIsEnterable(destination))) {
+			throw new Error(`Working directory is missing or cannot be entered: ${destination}`);
+		}
 		const id = path.basename(file, ".jsonl");
 		const { manager, sourceCwd } = await this.#loadTranscript(file, destination, await readTitleSidecar(file, id));
 		if (!manager.getEntries().some(entry => entry.type === "message")) {
 			throw new Error(`No conversation messages in Claude transcript: ${file}`);
 		}
 		recordForeignSessionImport(manager, { source: this.source, id, path: file, cwd: sourceCwd });
-		await manager.moveTo(destination);
+		await manager.moveTo(destination, options?.sessionDir);
 		return manager.persistCopy(options);
 	}
 
