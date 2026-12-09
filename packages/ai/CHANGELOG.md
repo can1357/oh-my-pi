@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Added
 
 - Raw stream observers registered with `onSseEvent` now receive SSE keep-alive comments as frames with `comment` set.
