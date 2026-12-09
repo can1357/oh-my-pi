@@ -385,7 +385,7 @@ describe("openai-completions compatibility", () => {
 		it("sends reasoning_effort:max for the real Z.AI max tier and enables tool streaming", async () => {
 			const payload = await capturePayload(zaiGlm52, withRead, { reasoning: "max", maxTokens: 65_536 });
 			expectFields(payload, {
-				thinking: { type: "enabled" },
+				thinking: { type: "enabled", clear_thinking: false },
 				reasoning_effort: "max",
 				tool_stream: true,
 				max_tokens: 65_536,
@@ -402,7 +402,7 @@ describe("openai-completions compatibility", () => {
 			});
 			const payload = await capturePayload(glm54, withRead, { reasoning: "max", maxTokens: 200_000 });
 			expectFields(payload, {
-				thinking: { type: "enabled" },
+				thinking: { type: "enabled", clear_thinking: false },
 				reasoning_effort: "max",
 				tool_stream: true,
 				max_tokens: 131_072,
@@ -421,6 +421,73 @@ describe("openai-completions compatibility", () => {
 		it("bakes the honest [high, max] Z.AI GLM-5.2 ladder with no effortMap", () => {
 			expect(zaiGlm52.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
 			expect(zaiGlm52.thinking?.effortMap).toBeUndefined();
+		});
+
+		describe("preserved thinking (thinking.clear_thinking: false)", () => {
+			// docs.z.ai/guides/capabilities/thinking-mode, "Preserved thinking": before GLM-5.4 the standard API
+			// endpoint clears earlier reasoning unless the request sets `thinking.clear_thinking: false`.
+			const zaiThinking = async (
+				spec: Partial<ModelSpec<"openai-completions">> &
+					Pick<ModelSpec<"openai-completions">, "id" | "provider" | "baseUrl">,
+				options: OpenAICompletionsOptions,
+			) => {
+				const model = completionsModel({
+					reasoning: true,
+					compat: { thinkingFormat: "zai", reasoningContentField: "reasoning_content" },
+					...spec,
+				});
+				return (await capturePayload(model, withRead, options)).thinking;
+			};
+			const zaiHost = { provider: "zai", baseUrl: "https://api.z.ai/api/paas/v4" };
+
+			it("is sent to GLM 4.7 on the standard Z.AI endpoint", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.7" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is sent for a local alias whose wire model is GLM 4.7", async () => {
+				const thinking = await zaiThinking(
+					{ ...zaiHost, id: "review-alias", requestModelId: "glm-4.7" },
+					{ reasoning: "high" },
+				);
+				expect(thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is sent to the bundled Z.AI coding endpoint model", async () => {
+				const model = getBundledModel<"openai-completions">("zai", "glm-5.3-flash");
+				const payload = await capturePayload(model, withRead, { reasoning: "high" });
+				expect(payload.thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is sent to Zhipu's bundled coding endpoint model", async () => {
+				const model = getBundledModel<"openai-completions">("zhipu-coding-plan", "glm-5.3");
+				expect(model.compat.thinkingFormat).toBe("zai");
+				const payload = await capturePayload(model, withRead, { reasoning: "high" });
+				expect(payload.thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is left out when thinking is disabled on a Z.AI host", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.7" }, { disableReasoning: true });
+				expect(thinking).toEqual({ type: "disabled" });
+			});
+
+			it("is left out for a GLM 4.7 on a host that is neither Z.AI nor Zhipu", async () => {
+				const thinking = await zaiThinking(
+					{ provider: "custom", baseUrl: "https://gateway.example.com/v1", id: "glm-4.7" },
+					{ reasoning: "high" },
+				);
+				expect(thinking).toEqual({ type: "enabled" });
+			});
+
+			it("is left out for a model that is not GLM on a Z.AI host", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "qwen-4.8" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled" });
+			});
+
+			it("is left out for GLM models before 4.7", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.6" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled" });
+			});
 		});
 	});
 
