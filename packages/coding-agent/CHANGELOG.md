@@ -26,6 +26,11 @@
 - Added `omp spot` to rank and highlight lines in a file or piped input using Stencil Spotlight. Use `--query` to rank for a goal, `--json` for raw scores, and `--name` to label input.
 - Added `omp render-system` to inspect the system prompt for a fresh session or pipe it into `omp spot`. It supports print mode, model and template selection, context exclusions, and viewing individual or all tool prompts.
 - Added `omp mv --virtual` to transfer sessions, prompt history, and recaps after moving a project directory yourself. Existing sessions at the destination are preserved.
+- Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
+- `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
+- `generate_image` works with an Antigravity CLI login, after the API-key image providers
+- ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
+- Added `hindsight.conversationTags` to label synced Hindsight conversations without changing manual memory writes or recall ([#22282](https://github.com/can1357/oh-my-pi/pull/22282) by [@jerviscui](https://github.com/jerviscui)).
 
 ### Changed
 
