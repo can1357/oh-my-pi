@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A hashline `edit` spanning several files reports every file whose header tag is missing, stale, unknown or issued for another file in one rejection instead of only the first, hands back the current tag of each file, and, when several files are refused, lists only the edited lines of a file whose lines the session already displayed ([#22020](https://github.com/can1357/oh-my-pi/issues/22020))
 - ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
 - The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
