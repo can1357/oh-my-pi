@@ -106,6 +106,25 @@ test.each([
 	expect(model.compat?.disabledThinking).toBe("disabled");
 });
 
+test.each([
+	["opencode-go", "muse-ember-1.1", GO_V1],
+	["opencode-go", "muse-ember-1.1-free", GO_V1],
+	["opencode-zen", "muse-ember-1.0", ZEN_V1],
+	["opencode-zen", "muse-ember-1.1-free", ZEN_V1],
+	["opencode-go", "muse-ember-1.2", GO_V1],
+] as const)("%s serves %s with Muse Ember's minimal..max effort ladder on Responses", (provider, id, baseUrl) => {
+	const model = buildModel(modelSpec(id, "openai-responses", provider, { baseUrl, contextWindow: 1_048_576 }));
+	expect(model.thinking?.mode).toBe("effort");
+	expect(getSupportedEfforts(model)).toEqual([
+		Effort.Minimal,
+		Effort.Low,
+		Effort.Medium,
+		Effort.High,
+		Effort.XHigh,
+		Effort.Max,
+	]);
+});
+
 describe("Shared models.dev catalog fallback", () => {
 	const rawModel = (id: string, fields: Partial<ModelsDevModel> = {}) => ({
 		id,
@@ -685,6 +704,10 @@ describe("OpenCode provider discovery", () => {
 		["opencode-go", "muse-spark-1.2-contributor", { tool_call: true }, "openai-responses", GO_V1],
 		["opencode-go", "muse-spark-1.3-contributor", { tool_call: true }, "openai-responses", GO_V1],
 		["opencode-zen", "muse-spark-1.3-contributor-free", { tool_call: true }, "openai-responses", ZEN_V1],
+		["opencode-go", "muse-ember-1.1", { tool_call: true }, "openai-responses", GO_V1],
+		["opencode-go", "muse-ember-1.1-free", { tool_call: true }, "openai-responses", GO_V1],
+		["opencode-zen", "muse-ember-1.0", { tool_call: true }, "openai-responses", ZEN_V1],
+		["opencode-zen", "muse-ember-1.1-free", { tool_call: true }, "openai-responses", ZEN_V1],
 		// #17031
 		["opencode-go", "gemini-4-argon", { tool_call: true }, "google-generative-ai", GO_V1],
 		["opencode-go", "gemini-4-argon-contributor", { tool_call: true }, "google-generative-ai", GO_V1],
@@ -713,6 +736,12 @@ describe("OpenCode provider discovery", () => {
 		// Unbundled future Muse Spark revisions stay on /responses (#10610).
 		["opencode-go", "muse-spark-1.4-contributor", "openai-responses", GO_V1, false],
 		["opencode-zen", "muse-spark-1.4-contributor-free", "openai-responses", ZEN_V1, false],
+		// Muse Ember routes to /responses across revisions; exact ids invalidate stale completions caches.
+		["opencode-go", "muse-ember-1.1-free", "openai-responses", GO_V1, true],
+		["opencode-go", "muse-ember-1.1", "openai-responses", GO_V1, false],
+		["opencode-zen", "muse-ember-1.0", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.1-free", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.2", "openai-responses", ZEN_V1, false],
 		// #12359, #12030
 		["opencode-go", "union-alpha", "anthropic-messages", "https://opencode.ai/inference/go", true],
 		["opencode-zen", "union-alpha", "anthropic-messages", ZEN, true],
