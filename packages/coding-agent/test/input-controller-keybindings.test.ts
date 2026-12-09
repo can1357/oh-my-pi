@@ -4,6 +4,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
@@ -160,7 +161,7 @@ describe("InputController keybinding setup", () => {
 	] as const)(
 		"%s on the retry key, keeping the draft and its attachments",
 		async (_name, overrides, retried, status) => {
-			const target = { retry: vi.fn(async () => status !== "Nothing to retry") };
+			const target = { retry: vi.fn(async () => status !== "Nothing to retry"), requests: new RequestMonitor() };
 			const focused = "focusedAgentId" in overrides;
 			const { ctx, editor, press, session } = wired({
 				ctx: focused ? { ...overrides, viewSession: target } : overrides,
