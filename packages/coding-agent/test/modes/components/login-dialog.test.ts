@@ -58,7 +58,7 @@ describe("login dialog", () => {
 			const screen = term.screen().join("\n");
 			expect(screen).toContain(title);
 			expect(screen).not.toContain(`Login to ${title}`);
-			expect(screen).not.toContain("client_id");
+			expect(screen).toContain("accounts.example.com");
 			expect(screen).toContain(prompt);
 			expect(cellGrid(term.rows()).some(row => row.some(cell => cell.link === url))).toBe(true);
 			expect(opened).toEqual([url]);

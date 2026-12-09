@@ -28,11 +28,20 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				content.push("");
 				sectionStart = content.length;
 				break;
-			case "url":
-				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, cx.width)) {
+			case "url": {
+				const label = cx.hyperlinks ? piece.label : undefined;
+				for (const row of wrap(label ?? piece.url, cx.width)) {
 					links.push(theme.fg("accent", link(piece.url, row)));
 				}
+				// The raw URL stays selectable so a terminal selection can copy it
+				// even when the label is not the URL itself (grouped logins).
+				if (label) {
+					for (const row of wrap(piece.url, cx.width)) {
+						links.push(theme.fg("dim", link(piece.url, row)));
+					}
+				}
 				break;
+			}
 			case "text": {
 				for (const row of wrap(
 					theme.fg(piece.style, piece.href ? link(piece.href, piece.text) : piece.text),
