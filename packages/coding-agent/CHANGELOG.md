@@ -61,6 +61,7 @@
 - A bash or eval call that changes many files (such as an `rm -rf` of a large tree) no longer bloats memory and the transcript with a card per file: it shows cards for the first 32 changed files (up to 256 KiB of diffs) and a `+N more files changed` line for the rest
 - Fixed the working row staying on `Waiting for background work` with nothing left to wait for: a running `/tan` no longer holds the main session's turn open, and a paused turn ends as soon as its last background result is delivered or dropped
 - Fixed live dictation with a cached Whisper model failing on Windows with `LoadLibrary failed` when the voice activity detector loaded first ([#22342](https://github.com/can1357/oh-my-pi/issues/22342))
+- `/tan` no longer adds an "Assignment" todo the tan cannot complete when it lacks the `todo` tool (e.g. `todo.enabled: false`)
 - The working row no longer names a finished tool beside the final answer: it shows `Working…` once a reply without tool calls ends, and names the advisor review while the run waits for it ([#20313](https://github.com/can1357/oh-my-pi/issues/20313))
 - EPUB, PowerPoint, and Excel conversion preserves numeric-looking text and reports malformed XML with the name of the archive member
 - Terminal hyperlinks in pasted text and tool output keep their labels without leaking the hidden URL into session titles or plain-text previews
