@@ -82,6 +82,7 @@ import {
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionChunk,
@@ -144,10 +145,12 @@ import {
 	withOpenAIPromptCacheBreakpoint,
 	openAIRawSseObserver,
 	withStainlessTimeout,
+	wrapToolResultAsJson,
 } from "./openai-shared";
 import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
+	type DemotedReasoningOptions,
 	isSameModelTurn,
 	transformMessages,
 } from "./transform-messages";
@@ -1137,6 +1140,7 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -2568,7 +2572,10 @@ function buildParams(
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools);
+	const messages = convertMessages(model, context, compat, emittedTools, {
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
+	});
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2799,6 +2806,7 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
+	options?: DemotedReasoningOptions,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2818,6 +2826,7 @@ export function convertMessages(
 			duplicateToolCallIdSuffixPrefix,
 			targetCompat: compat,
 			declaredToolNames,
+			...options,
 		},
 	);
 
@@ -3261,9 +3270,12 @@ export function convertMessages(
 						: hasImages
 							? "(see attached image)"
 							: "";
+				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
-					content: toolResultContent.toWellFormed(),
+					content: compat.wrapToolResultJson
+						? wrapToolResultAsJson(rawToolContent, toolMsg.isError)
+						: rawToolContent,
 					tool_call_id: normalizeMistralToolId(resolvedToolCallId, compat.requiresMistralToolIds),
 				};
 				if (compat.requiresToolResultName && toolMsg.toolName) {

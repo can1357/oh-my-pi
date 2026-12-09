@@ -368,5 +368,6 @@ export class ModelWorkerHost<
 		}
 		this.pending.clear();
 		this.#options.failStreams?.(error);
+		this.#downloads.failAllOpen(error.message);
 	}
 }

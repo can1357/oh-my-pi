@@ -34,7 +34,7 @@ describe("ModelRegistry LiteLLM usage registration", () => {
 		await storage.credentials.reload();
 		return storage;
 	};
-	const fx = useRegistryFixture("@omp-litellm-usage-", () =>
+	const fx = useRegistryFixture("omp-litellm-usage-", () =>
 		openAuth(new SqliteAuthCredentialStore(new Database(":memory:"))),
 	);
 	const ambient = new Map<string, string | undefined>();

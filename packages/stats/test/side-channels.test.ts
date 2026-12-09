@@ -6,7 +6,7 @@ import type { AgentType, MessageStats, UsageAttributionTotals } from "@oh-my-pi/
 import { message, USAGE } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-side-channels-");
+installStatsTestIsolation("pi-stats-side-channels-");
 
 /** One stored model call: an assistant turn without `purpose`, a `model_usage` row with one. */
 const call = (entryId: string, agentType: AgentType, tokens: number, purpose?: string, native = false): MessageStats =>

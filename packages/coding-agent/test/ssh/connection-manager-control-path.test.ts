@@ -48,7 +48,7 @@ async function callsFor(destination: string): Promise<string[]> {
 }
 
 beforeAll(async () => {
-	binDir = TempDir.createSync("@omp-ssh-control-path-");
+	binDir = TempDir.createSync("omp-ssh-control-path-");
 	fakeSsh = binDir.join("ssh");
 	logPath = binDir.join("calls.log");
 	userMaster = binDir.join("user-master");

@@ -183,6 +183,8 @@ export interface SchemeHost {
 	subagent: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 }
 
 /**

@@ -4,7 +4,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { git } from "../helpers/ucodingagen14";
 
 describe("git show byte stream", () => {
-	const repo = TempDir.createSync("@omp-git-show-stream-");
+	const repo = TempDir.createSync("omp-git-show-stream-");
 	const content = Buffer.from(`${Array.from({ length: 2_000 }, (_, index) => `line ${index} 🚀`).join("\n")}\n`);
 
 	beforeAll(async () => {

@@ -1,0 +1,98 @@
+---
+group: Get started
+slug: best-practices
+title: Best practices
+lede: Write prompts that land on the first pass, verify changes reliably, and keep long sessions sharp.
+---
+
+Good results with omp come less from clever wording and more from giving clear constraints, a real verification step, and clean context. These habits save turns on both small fixes and multi-file refactors.
+
+## Write prompts with four parts
+
+A prompt that includes a **goal**, **context**, **constraints**, and **done-when** usually finishes in one pass instead of four.
+
+Weak prompt:
+
+```text
+Fix the retry bug in the HTTP client.
+```
+
+Strong prompt:
+
+```text
+Fix the retry bug where 429 responses ignore the Retry-After header.
+Context: client code is in src/http/client.ts and tests are in test/http/client.test.ts.
+Constraints: keep the public fetchWithRetry signature unchanged and do not add dependencies.
+Done when: a new test covers both delta-seconds and HTTP-date Retry-After headers and `bun test test/http/client.test.ts` passes.
+```
+
+You do not need to paste file contents — pointing omp to the right area and stating what must not change is enough.
+
+## Plan before large changes
+
+Use [Plan mode](/docs/plan) (`/plan` or `Alt+Shift+P`) whenever a task touches several files, alters a schema or API, or has multiple valid designs.
+
+In Plan mode, omp inspects the repository without editing files and writes a concrete plan for you to review. Catching a wrong assumption in a 20-line plan takes seconds; unwinding edits across ten files takes minutes. Once you approve the plan, omp implements it step by step.
+
+For tasks that benefit from a stronger planner and a faster implementer, enable [Prewalk](/docs/prewalk) to pair your `plan` model with your everyday coding model automatically.
+
+## Keep standing instructions in context files
+
+Do not repeat the same build commands, style rules, or architectural quirks in every prompt. Run `/init` to draft a starter `AGENTS.md`, or create `.omp/AGENTS.md` for project background and `.omp/RULES.md` for short rules that must hold on every turn (including in subagents).
+
+Keep context files concise. Every line in `AGENTS.md` is sent on every turn:
+
+| Put this in… | When… |
+|---|---|
+| [Context files](/docs/context-files) (`AGENTS.md`, `RULES.md`) | The rule applies to almost every task in the repo |
+| [Skills](/docs/skills) | The workflow is detailed and only needed occasionally (migrations, release checklists) |
+| [Stream rules](/docs/ttsr) | The model keeps repeating a specific mistake and should be corrected only when it happens |
+| [Prompt templates](/docs/prompt-templates) | You run the same parameterized prompt repeatedly |
+
+## Verify every change
+
+Never stop at "looks right." Give omp a fast, local check to run — a focused unit test, typecheck, or linter target — rather than the entire test suite on every edit.
+
+Before wrapping up a change:
+
+- Open `/git` to read the split diff and stage hunks, or run `/review` for an automated review of your local diff or a pull request.
+- Run `/commit` when you are working in a tree alongside your own edits or other tools: it stages and commits only the changes omp and its subagents made.
+- If a check fails, let omp read the failure output and fix the root cause instead of patching around symptoms.
+
+See [Code review](/docs/review) and [Commits & git](/docs/commit).
+
+## Delegate when work actually splits
+
+Keep your main session focused on one thread of work and offload side tracks:
+
+- **Quick side question without cluttering context:** use `/btw` (or start a message with `?`) for an answer that stays outside your main transcript, or `/tan` for a short exploratory tangent.
+- **Parallel independent work:** ask omp to fan out independent investigations or edits across [Subagents](/docs/subagents) (for example, auditing three packages in parallel). Press `Alt+A` to open Agent Hub, watch progress, or steer a worker.
+- **Objective, unattended iteration:** use [Goals & loops](/docs/goal) (`/goal` or `/loop --until <command>`) when you have an automated pass/fail command such as a test suite or benchmark.
+- **Continuous second-opinion review:** enable [Advisor](/docs/advisor) on sensitive refactors so a second model flags gaps while you work.
+
+## Match the model to the task
+
+You do not need your slowest, most expensive model for every turn:
+
+- Use `/switch` (`Alt+P`) to swap models for the current session without changing your global default (`/model` or `Alt+M`).
+- Press `Shift+Tab` or run `/effort` to raise reasoning effort on hard debugging and lower it on mechanical edits.
+- Toggle `/fast` or `/ultrafast` for quick iterations, and `/slow` when you want your deeper reasoning role.
+- Save combinations of roles and thinking levels with `/modelpreset` so you can switch setups in one command.
+- Use one-word **magic keywords** directly inside a prompt when you want a per-turn boost — such as `ultrathink` for maximum reasoning, `chillax` for minimum effort, or `orchestrate` for multi-agent dispatch. See [Prompt templates & keywords](/docs/prompt-templates) for the full list and how to toggle them.
+
+See [Models & roles](/docs/roles) and [Speed, usage & cost](/docs/usage).
+
+## Keep sessions lean
+
+Long, meandering transcripts degrade model focus and increase cost per turn.
+
+- **One task per session:** When you move to an unrelated task, start fresh with `/new` (or `/clear` to drop context while keeping the session).
+- **Compact or hand off early:** Auto-compaction kicks in before the window fills (capped at 690,000 tokens on million-token models), but running `/compact` or `/handoff` right after finishing a milestone gives you a cleaner summary than waiting until the limit.
+- **Rewind dead ends instead of arguing:** If a branch went wrong, open `/tree`, jump back to the last good turn, and try again with clearer constraints. The failed attempt disappears from active context while staying saved in history.
+
+## Related
+
+- [Plan mode](/docs/plan): review and refine an implementation plan before any code changes.
+- [Prompt templates & keywords](/docs/prompt-templates): reusable slash commands and magic keywords (`ultrathink`, `chillax`, `orchestrate`, `workflowz`, `jevify`).
+- [Context & compaction](/docs/context): manage context size, compaction methods, and clean handoffs.
+- [Session tree](/docs/session-tree): rewind mistakes and fork alternative approaches without losing history.

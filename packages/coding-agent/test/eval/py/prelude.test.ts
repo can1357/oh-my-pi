@@ -123,7 +123,7 @@ describe("python prelude", () => {
 			...Array.from({ length: 3000 }, (_, i) => `row ${i}`),
 			"",
 		].join("\n");
-		using tmp = TempDir.createSync("@omp-py-prelude-spill-");
+		using tmp = TempDir.createSync("omp-py-prelude-spill-");
 		await Bun.write(tmp.join("local", "7.log"), largeArtifact);
 		const out = tmp.join("out.txt");
 		const { output, requests } = await withBridge(

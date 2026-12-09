@@ -149,6 +149,7 @@ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	SessionFileMissingError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -2343,6 +2344,14 @@ export class SessionManager {
 		} catch (err) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			if (err instanceof SessionFileMissingError) {
+				// Deleted from outside while open. Republish every entry now: waiting
+				// for the next write would leave this one only in memory if the
+				// session ends first.
+				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: err.path });
+				this.#rewriteSynchronously();
+				return;
+			}
 			this.#noteDiskFailure(err);
 		}
 	}
@@ -5601,6 +5610,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
+			mcpServers: entry.mcpServers,
 			readSummarize: entry.readSummarize,
 			memory: entry.memory,
 			skills: entry.skills,

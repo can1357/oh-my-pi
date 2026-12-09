@@ -204,6 +204,21 @@ Unless `PI_DISABLE_UUTILS_BUILTINS` is truthy, the non-PTY native shell register
 
 Known differences from jq 1.8.2: `--debug-trace` prints no bytecode, unbounded recursion (`def f: 1 + f; f`) fails with `filter recursion too deep` instead of exhausting memory, and math builtins jq takes from the C library (`gamma`, `lgamma`, `j0`, …) may differ from it in the last digit.
 
+## Warm Python interpreters
+
+A `python`, `python3` or `python3.N` command does not wait for Python to start: the shell keeps an interpreter it started ahead of time, with the standard modules short scripts import (`json`, `re`, `subprocess`, `pathlib`, `typing`, …) already loaded, and hands it the command. That interpreter becomes the command's process, so every command still gets a process of its own: imports, patches, threads and memory never carry over to the next command, and the shell starts the next interpreter in the background. Output, exit status, tracebacks, `sys.argv`, `sys.path`, `__main__`, the standard streams, signals, umask and descriptors match a freshly started interpreter, and so do `ps`, `pgrep -f` and `pkill -f`. An interpreter waiting for a command shows as `omp: idle interpreter`.
+
+A waiting interpreter serves a command for the same interpreter binary, options and environment; per-command variables (`PI_*`, `OMP_*`, `PWD`, `OLDPWD`) may differ. These start Python the ordinary way instead:
+
+- the first command for an interpreter and environment, and one that arrives while the next interpreter is still starting;
+- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims);
+- interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
+- a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
+- `ulimit` limits, and Linux while file-change tracking is on;
+- `PI_DISABLE_WARM_PYTHON=1` in the command's environment.
+
+At most two interpreters wait at a time; one unused for 10 minutes exits.
+
 ## Shell config, direnv, and snapshot behavior
 
 At each call, the executor loads settings shell config (`shell`, `env`, optional `prefix`) and runs `applyDirenvPreflight()`.

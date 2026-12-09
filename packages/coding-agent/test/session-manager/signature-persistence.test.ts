@@ -50,7 +50,7 @@ function message<R extends AgentMessage["role"]>(session: SessionManager, role: 
 const blobFile = (bytes: Buffer) => Bun.file(path.join(getBlobsDir(), new Bun.SHA256().update(bytes).digest("hex")));
 
 describe("SessionManager signature persistence", () => {
-	const tempDir = TempDir.createSync("@pi-session-signature-persistence-");
+	const tempDir = TempDir.createSync("pi-session-signature-persistence-");
 	afterAll(() => tempDir.removeSync());
 	const oversized = "W".repeat(600_000);
 	const serverTool = (block: object) =>

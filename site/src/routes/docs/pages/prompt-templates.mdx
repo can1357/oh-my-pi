@@ -1,0 +1,214 @@
+---
+group: Customize
+slug: prompt-templates
+title: Prompt templates & keywords
+lede: Save a prompt you reuse as a slash command, and switch on built-in modes with a single word.
+---
+
+A prompt template is a Markdown file that becomes a slash command. Typing the command sends the file's text as your message, with any arguments filled in. Use one for a request you repeat: a review checklist, a release summary, a test plan.
+
+A magic keyword is a built-in word, such as `ultrathink`, that changes how omp handles the one message it appears in. You do not define keywords; you type them.
+
+Both act only when you type them. For instructions the model should pick up on its own, write a [skill](/docs/skills).
+
+## Create a template
+
+Create `.omp/prompts/review-change.md` in your project:
+
+```md
+---
+description: Review one area of the project for correctness
+---
+
+Review the code related to $1.
+
+Focus on: $@[2:]
+
+List concrete findings first, with file and line references. Then list
+remaining risks and missing tests. Do not change files.
+```
+
+Start a new session in that project and type:
+
+```text
+/review-change authentication "error handling" tests
+```
+
+The file name becomes the command, `/review-change`. omp replaces `$1` with `authentication` and `$@[2:]` with `error handling tests`, then sends the result as your message. The `description` shows next to the command when you type `/`.
+
+## Where templates go
+
+| Scope | Location |
+|---|---|
+| Project | `.omp/prompts/` in the directory you start omp from |
+| User | `~/.omp/agent/prompts/` |
+
+Any `.md` file in these folders, or in a subfolder, becomes a command. Only the file name counts: `prompts/frontend/review.md` and `prompts/backend/review.md` both define `/review`, so give each file a unique name.
+
+If the file has no `description`, omp shows the first line of the body instead.
+
+Templates load when a session starts. After you add or edit one, start a new session.
+
+## Pass arguments
+
+Text after the command name is split into arguments at spaces. Quotes keep words together, and the quote marks are removed.
+
+For `/review-change payments "retry behavior" tests`:
+
+| Placeholder | Becomes |
+|---|---|
+| `$1`, `$2`, `$3` | `payments`, `retry behavior`, `tests` |
+| `$@` or `$ARGUMENTS` | `payments retry behavior tests` |
+| `$@[2:]` | Everything from the second argument on: `retry behavior tests` |
+| `$@[2:1]` | One argument, starting at the second: `retry behavior` |
+
+Positions start at 1. A placeholder with no matching argument becomes empty.
+
+If the template has no argument placeholder at all, omp adds whatever you typed after the command to the end of the prompt, after a blank line. A template that only says `Summarize the requested part of this project.` still receives `src/auth` when you run `/summarize src/auth`.
+
+An apostrophe inside a word, as in `don't`, is kept as typed. There is no backslash escape; to pass an argument that contains one kind of quote, wrap it in the other kind.
+
+## Add defaults and conditions
+
+For more than plain substitution, templates support Jinja-style tags. These values are available:
+
+| Value | Contains |
+|---|---|
+| `args` | The list of arguments. `args[0]` is the first one. |
+| `arguments` | All arguments joined with spaces. `ARGUMENTS` is the same. |
+
+```md
+---
+description: Draft a test plan for a feature
+---
+
+Draft a test plan for {{ args[0] | default("the current change") }}.
+
+{% if args %}
+Cover these areas:
+{% for area in args %}
+- {{ area }}
+{% endfor %}
+{% endif %}
+```
+
+| Syntax | What it does |
+|---|---|
+| `{{ value }}` | Inserts a value. |
+| `{{ value \| default("text") }}` | Inserts the text when the value is missing or empty. |
+| `{{ args \| join(", ") }}` | Joins a list with a separator. |
+| `{{ args \| length }}` | Counts the items in a list. |
+| `{% if args %}`, `{% else %}`, `{% endif %}` | Includes a section only when a condition holds. |
+| `{% for a in args %}`, `{% endfor %}` | Repeats a section for each item. |
+| `{# note #}` | A comment that is left out of the prompt. |
+
+Note the two numbering schemes: `$1` is the first argument, and so is `args[0]`.
+
+Templates once used Handlebars syntax. Blocks such as `{{#if args}}` no longer work and stop the command with an error. Rewrite them:
+
+| Old | New |
+|---|---|
+| `{{#if a}}` ... `{{else}}` ... `{{/if}}` | `{% if a %}` ... `{% else %}` ... `{% endif %}` |
+| `{{#unless a}}` ... `{{/unless}}` | `{% if not a %}` ... `{% endif %}` |
+| `{{#each xs}}` ... `{{/each}}` | `{% for x in xs %}` ... `{% endfor %}` |
+| `{{arg 1}}` | `{{ args[0] }}` or `$1` |
+
+## Use a commands folder instead
+
+omp also turns Markdown files in a `commands` folder into slash commands. They use the same placeholders and tags. Choose this folder when you want any of the following:
+
+| Feature | `prompts/` | `commands/` |
+|---|---|---|
+| Location | `.omp/prompts/`, `~/.omp/agent/prompts/` | `.omp/commands/`, `~/.omp/agent/commands/` |
+| Subfolders | Scanned | Not scanned |
+| Same name in project and user folders | The user file wins | The project file wins |
+| Hint shown after the command name | No | `argument-hint` in the frontmatter |
+| Run as a side question | No | `side: true` in the frontmatter |
+| Pick up new files without a new session | No | Yes, with `/reload-plugins` |
+
+omp reads command files that other agents use, too: `.claude/commands/` and `.opencode/commands/` in the directory you start omp from, and `.agents/commands/` in your project or home directory. Plugins can bundle commands as well.
+
+A command with `side: true` is answered as a side question. The answer stays out of the transcript, and you can run the command while a turn is in progress without steering it. Use it for read-only questions about the session:
+
+```md
+---
+description: Situation report for this session
+argument-hint: "[focus]"
+side: true
+---
+
+Give a situation report. Focus on $ARGUMENTS if given, otherwise the whole session.
+```
+
+When several things share a command name, omp picks in this order: built-in commands, commands added by extensions, files in `commands`, then files in `prompts`.
+
+## Magic keywords
+
+Type one of these words anywhere in a prompt. omp adds hidden instructions for that message, and the word stays visible in what you sent.
+
+| Keyword | What it does |
+|---|---|
+| `ultrathink` | Asks for careful, step-by-step reasoning. With automatic thinking on, it also raises that turn to the highest level the model supports. |
+| `chillax` | Asks for brief reasoning. On models that accept a thinking level per message, it also drops to the lowest level the model supports. |
+| `orchestrate` | Tells omp to scope the whole task, hand independent parts to subagents in parallel, check each phase, and keep going until the request is done. |
+| `workflowz` | Tells omp to script a multi-agent workflow in code. Suited to broad research, reviews, and migrations. |
+| `jevify` | Tells omp to classify a long list in one batch with a fixed question, then read only the items that were flagged. Suited to commit audits and log triage. |
+
+```text
+ultrathink about the failure modes before changing this API
+chillax, the fix is a one-line config change
+orchestrate the migration described in docs/plan.md
+workflowz an adversarial review of the authentication changes
+jevify the last 200 commits for changes unrelated to the refactor
+```
+
+The prompt editor animates a keyword as you type it, so you can tell it was recognized.
+
+A keyword applies to the message that contains it and nothing after. There is one exception: if you have set a fixed thinking level, `chillax` lowers it until you change it again. If you use both `ultrathink` and `chillax` in one message, `chillax` decides the thinking level.
+
+### When a keyword counts
+
+Matching is strict, so that code and file names do not trigger a keyword by accident.
+
+- Use the exact lowercase spelling. `Ultrathink` does not count.
+- The word must stand alone. Punctuation and quotes may touch it: `orchestrate,` counts. `orchestrated`, `orchestrate.ts`, and `orchestrate()` do not.
+- A keyword inside inline code, a fenced code block, or an HTML tag is ignored.
+- A keyword in a prompt template counts, because omp checks the expanded prompt.
+- `orchestrate` needs subagents, `jevify` needs the eval tool, and `workflowz` needs both. A keyword does nothing when a tool it needs is off.
+
+### Turn keywords off
+
+Open `/settings` and go to **Interaction**, then **Magic Keywords**. Or use the shell:
+
+```sh
+omp config set magicKeywords.enabled false      # all keywords
+omp config set magicKeywords.ultrathink false   # one keyword
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `magicKeywords.enabled` | `true` | Turns all keywords on or off. |
+| `magicKeywords.ultrathink` | `true` | Turns `ultrathink` on or off. |
+| `magicKeywords.chillax` | `true` | Turns `chillax` on or off. |
+| `magicKeywords.orchestrate` | `true` | Turns `orchestrate` on or off. |
+| `magicKeywords.workflow` | `true` | Turns `workflowz` on or off. Note the key has no `z`. |
+| `magicKeywords.jevify` | `true` | Turns `jevify` on or off. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A template does not appear when you type `/`. | Check that the file ends in `.md` and is in `.omp/prompts/` of the directory you started omp from, or in `~/.omp/agent/prompts/`. Then start a new session. |
+| A template is hidden by another command. | A built-in command, an extension command, or a `commands` file has the same name. Rename the template. |
+| The project template does not override your user template. | In `prompts/`, the user file wins. Rename one, or move the project file to `.omp/commands/`, where the project file wins. |
+| Running a template fails with **Handlebars syntax is no longer supported**. | Replace block tags with the Jinja-style forms in the table above. |
+| An argument with spaces is split. | Wrap it in quotes: `/review-change auth "error handling"`. |
+| `$@` repeats the first argument. | `$@` is every argument. Use `$@[2:]` for the rest. |
+| A keyword does nothing. | Check the spelling and that it stands alone. Check that `magicKeywords.enabled` and the keyword's own setting are `true`. |
+
+## Related
+
+- [Skills](/docs/skills): playbooks the model loads on its own
+- [Slash commands](/docs/slash): the built-in commands
+- [Authoring extensions](/docs/extension-authoring): commands that run code instead of sending a prompt
+- [Subagents](/docs/subagents): what `orchestrate` delegates to

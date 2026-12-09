@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 function dbPath(): string {
-	tempDir = TempDir.createSync("@omp-agent-storage-compat-");
+	tempDir = TempDir.createSync("omp-agent-storage-compat-");
 	return tempDir.join("agent.db");
 }
 

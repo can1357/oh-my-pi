@@ -216,7 +216,7 @@ describe("queued user delivery policy", () => {
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
-		const dir = TempDir.createSync("@pi-queued-memory-");
+		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
