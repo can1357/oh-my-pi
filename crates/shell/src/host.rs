@@ -44,6 +44,7 @@ use crate::{
 };
 
 mod loopback;
+mod python;
 mod touch;
 mod urls;
 
@@ -511,13 +512,19 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
+	/// Start the external `spec` names, now, with the agent's
+	/// `PYTHONUNBUFFERED` only for a Python launcher ([`python`]). Text
+	/// routing and the observer see a spawn only once it succeeded.
 	fn launch(
 		&self,
-		mut spec: SpawnSpec<'_>,
+		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
+		let scoped = python::scoped_env(spec.path, spec.env);
+		let mut spec = match &scoped {
+			Some(env) => SpawnSpec { env, ..spec },
+			None => spec,
+		};
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))

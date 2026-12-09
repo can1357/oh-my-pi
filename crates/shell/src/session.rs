@@ -2408,6 +2408,29 @@ mod tests {
 		assert_eq!(c.stdout, "unset old\n");
 	}
 
+	/// The agent's `PYTHONUNBUFFERED` (`host/python.rs`) reaches a Python
+	/// launcher and no other program; a command's own value reaches every one.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_agents_pythonunbuffered_reaches_only_python_launchers() {
+		if std::process::Command::new("python3")
+			.args(["-c", ""])
+			.status()
+			.is_err()
+		{
+			return;
+		}
+		let mut s = session();
+		let options = RunOptions {
+			env: vec![("PYTHONUNBUFFERED".into(), "2".into())],
+			..RunOptions::new(
+				"/bin/sh -c 'echo \"${PYTHONUNBUFFERED-unset}\"'; PYTHONUNBUFFERED=1 /bin/sh -c 'echo \
+				 \"$PYTHONUNBUFFERED\"'; python3 -c 'import sys; print(sys.stdout.write_through)'",
+			)
+		};
+		let c = capture(&mut s, options).await;
+		assert_eq!(c.stdout, "unset\n1\nTrue\n", "stderr: {}", c.stderr);
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn cwd_override_applies_and_persists() {
 		let mut s = session();
