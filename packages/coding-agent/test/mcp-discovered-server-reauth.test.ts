@@ -8,7 +8,7 @@ import type { MCPHttpServerConfig, MCPStdioServerConfig } from "../src/mcp/types
 const name = "cloudflare:cloudflare-api";
 
 it("retains the discovered config and source for reauth even after connection fails", async () => {
-	using dir = TempDir.createSync("@omp-mcp-discovered-");
+	using dir = TempDir.createSync("omp-mcp-discovered-");
 	const manager = new MCPManager(dir.path());
 	const config: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: ["-e", "process.exit(0)"] };
 	const source: SourceMeta = {
@@ -30,7 +30,7 @@ it("retains the discovered config and source for reauth even after connection fa
 }, 15_000);
 
 it("persists the reauth OAuth override under a colon-namespaced server name", async () => {
-	using dir = TempDir.createSync("@omp-mcp-persist-");
+	using dir = TempDir.createSync("omp-mcp-persist-");
 	const file = dir.join("mcp.json");
 	const config: MCPHttpServerConfig = {
 		type: "http",

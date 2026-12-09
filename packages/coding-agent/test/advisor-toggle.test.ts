@@ -80,7 +80,7 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-advisor-toggle-");
+		tempDir = TempDir.createSync("pi-advisor-toggle-");
 		const testAgentDir = path.join(tempDir.path(), "agent");
 		await fs.mkdir(testAgentDir, { recursive: true });
 		setAgentDir(testAgentDir);
@@ -795,7 +795,7 @@ describe("AgentSession advisor toggle", () => {
 
 	/** A session with its own persisted manager and `extensionRunner`, one branchable entry and $0.50 advisor spend. */
 	async function branchableSession(extensionRunner: object) {
-		const branchDir = TempDir.createSync("@pi-advisor-branch-");
+		const branchDir = TempDir.createSync("pi-advisor-branch-");
 		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
 		const branchSession = newSession({
 			sessionManager: branchManager,

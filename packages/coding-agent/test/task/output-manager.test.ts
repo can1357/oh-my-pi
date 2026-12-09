@@ -12,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** A temp dir holding `files`, removed when disposed. */
 async function withFiles(files: string[], run: (dir: string) => Promise<void>): Promise<void> {
-	using tmp = TempDir.createSync("@omp-output-manager-");
+	using tmp = TempDir.createSync("omp-output-manager-");
 	for (const file of files) await Bun.write(path.join(tmp.path(), file), "prior");
 	await run(tmp.path());
 }

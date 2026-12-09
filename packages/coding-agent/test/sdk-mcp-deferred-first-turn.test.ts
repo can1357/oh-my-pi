@@ -97,7 +97,7 @@ function fakeServers() {
 
 async function createDeferredSession(options?: { deferStartupWork?: boolean }) {
 	const servers = fakeServers();
-	const kit = new LeanSessionKit("@pi-mcp-first-turn-", { keys: ["mock"] });
+	const kit = new LeanSessionKit("pi-mcp-first-turn-", { keys: ["mock"] });
 	cleanups.push(() => kit[Symbol.asyncDispose]());
 	const mock = createMockModel({ handler: { content: ["done"] } });
 	let turnsStarted = 0;

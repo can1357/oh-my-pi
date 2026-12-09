@@ -16,7 +16,7 @@ let cwd: string;
 let manager: AsyncJobManager;
 
 beforeEach(() => {
-	tmp = TempDir.createSync("@omp-bash-session-state-");
+	tmp = TempDir.createSync("omp-bash-session-state-");
 	cwd = tmp.path();
 	manager = new AsyncJobManager({});
 });

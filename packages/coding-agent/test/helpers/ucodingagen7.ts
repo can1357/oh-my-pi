@@ -117,7 +117,7 @@ export interface UploadSite {
 }
 
 export async function uploadSite(html: string, withLockedFile = false): Promise<UploadSite> {
-	const dir = await TempDir.create("@omp-browser-upload-");
+	const dir = await TempDir.create("omp-browser-upload-");
 	try {
 		for (const name of ["alpha", "beta"]) await Bun.write(dir.join(`${name}.txt`), name);
 		if (withLockedFile) {

@@ -8,8 +8,8 @@
  * synchronously (OAuth `getApiKey`, `modifyModels`) are `rpcSync`; a custom
  * `streamSimple` and a provider `stream` hook stay on main behind a
  * {@link MainStreamSimple}; `generateImage` and `webSearch` hooks run on main
- * (search against main's `AuthStorage` and registry); `usage` stays on main,
- * whose `AuthStorage` already serves it.
+ * (search against main's `AuthStorage` and registry); `usage` and `credentials`
+ * stay on main, whose `AuthStorage` already serves them.
  *
  * Worker side: {@link fromWireMirrorBatch} rebuilds the configs (a custom API
  * streams through main via {@link proxyStreamSimple}; a `fetch` override in its
@@ -161,7 +161,7 @@ function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): Ma
 }
 
 function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegistry): WireProviderConfig {
-	// Discovery runs on main, so `discoverModels` stays there with `usage`.
+	// Discovery runs on main, so `discoverModels` stays there with `usage` and `credentials`.
 	const {
 		streamSimple,
 		stream,
@@ -169,6 +169,7 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		webSearch,
 		discoverModels: _discover,
 		usage: _usage,
+		credentials: _credentials,
 		oauth,
 		...rest
 	} = config;

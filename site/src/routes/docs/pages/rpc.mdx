@@ -1,0 +1,553 @@
+---
+group: Build & integrate
+slug: rpc
+title: RPC
+lede: Start omp as a child process and drive a full session from any language by exchanging one JSON object per line.
+---
+
+RPC mode runs omp as a long-lived process with no terminal UI. Your program writes commands to its stdin and reads responses and events from its stdout, one JSON object per line. Anything that can start a process and parse JSON can use it.
+
+Use RPC when your program needs a session it can keep open: several prompts, streaming output, steering, cancelling, switching models, or answering approval requests. The nearest alternatives are narrower:
+
+| You want to | Use |
+| --- | --- |
+| Run one prompt and read the answer | [Headless & CI](/docs/headless): `omp -p` or `omp --mode json` |
+| Call omp from a Bun application in the same process | The [SDK](/docs/sdk) |
+| Connect an editor that speaks the Agent Client Protocol | [Editors (ACP)](/docs/acp) |
+| Drive a session from any language | RPC, this page |
+
+## Start omp in RPC mode
+
+```sh
+omp --mode rpc --no-session
+```
+
+`--no-session` keeps the conversation out of the session store. Leave it off to save the session like any other. The usual launch flags work here too: `--model`, `--cwd`, `--config`, `--approval-mode`, and the rest of the [CLI reference](/docs/cli).
+
+Start the process with three separate pipes:
+
+- **stdin**: you write commands, one JSON object per line, each ending in a newline.
+- **stdout**: omp writes responses, events, and requests. Nothing else appears there.
+- **stderr**: logs and diagnostics. Do not feed it to your JSON parser.
+
+The first line omp writes is a `ready` frame. Wait for it before you send anything.
+
+## Send a prompt and read the answer
+
+A complete exchange looks like this. `→` lines are what you send; the rest is what omp writes.
+
+```text
+  {"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864,"supportsBashExcludeFromContext":true}
+→ {"id":"p1","type":"prompt","message":"Reply with only the word ok"}
+  {"id":"p1","type":"response","command":"prompt","success":true}
+  {"type":"agent_start"}
+  {"type":"message_update","messageId":"msg-2","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"ok"},"message":{"role":"assistant","content":[]}}
+  {"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}
+  {"type":"prompt_result","id":"p1","agentInvoked":true,"status":"completed","sessionSettled":true}
+  {"type":"session_settled"}
+```
+
+Three things happen for every prompt:
+
+1. **A `response`** with your `id` says the prompt was accepted. It does not mean the work is done.
+2. **Events** stream while the agent works.
+3. **A `prompt_result`** with your `id` says how the prompt ended.
+
+Here is the same exchange as a client, using only the Python standard library:
+
+```python
+import json
+import subprocess
+
+proc = subprocess.Popen(
+    ["omp", "--mode", "rpc", "--no-session"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+
+def send(frame):
+    proc.stdin.write(json.dumps(frame) + "\n")
+    proc.stdin.flush()
+
+frames = (json.loads(line) for line in proc.stdout)
+
+ready = next(frames)
+if ready.get("type") != "ready":
+    raise RuntimeError(f"expected ready, got {ready!r}")
+
+send({"id": "p1", "type": "prompt", "message": "Reply with only the word ok"})
+
+text = []
+for frame in frames:
+    kind = frame.get("type")
+
+    if kind == "response" and frame.get("id") == "p1":
+        if not frame["success"]:
+            raise RuntimeError(frame["error"])
+        if frame.get("data", {}).get("agentInvoked") is False:
+            break  # a slash command handled it; no agent turn follows
+
+    elif kind == "message_update":
+        event = frame["assistantMessageEvent"]
+        if event["type"] == "text_delta":
+            text.append(event["delta"])
+
+    elif kind == "prompt_result" and frame.get("id") == "p1":
+        if frame["status"] != "completed":
+            detail = frame.get("error", {}).get("message", frame["status"])
+            raise RuntimeError(f"prompt failed: {detail}")
+        break
+
+proc.stdin.close()      # tells omp to shut down
+for _ in frames:        # keep reading until omp closes stdout
+    pass
+proc.wait()
+
+print("".join(text))
+```
+
+This client is the minimum. It skips requests that omp can send to you, which a real host must answer; see [Answer requests from omp](#answer-requests-from-omp).
+
+## Know when a prompt is done
+
+Give every command an `id`. omp echoes it on the `response` and on the `prompt_result`, and those are the only reliable way to match answers to questions. Do not rely on the order in which frames arrive.
+
+A prompt ends in one of two ways:
+
+- The `response` carries `"data": {"agentInvoked": false}`. A slash command handled the prompt on the spot. No `prompt_result` follows.
+- A `prompt_result` frame arrives with the same `id`.
+
+| `prompt_result` field | Meaning |
+| --- | --- |
+| `status` | `completed`, `aborted`, or `error`. |
+| `error` | Present with `status: "error"`: `message`, `retryable`, and when known `provider`, `model`, `httpStatus`. `code: "cost_cap"` means the session reached its spending limit. |
+| `agentInvoked` | `false` when the prompt finished without an agent turn. |
+| `sessionSettled` | `true` when nothing is left running. `false` when a background job or subagent can still wake the agent. |
+
+A failed provider request is not a failed command. The `response` still says `success: true`; the failure shows up as `prompt_result.status: "error"`.
+
+**Answered versus finished.** `prompt_result` means the agent has answered. If the agent started background jobs or subagents, their results can start further turns afterwards. omp writes one `session_settled` frame when nothing can wake the session again. Show the answer on `prompt_result`; wait for `session_settled` before you shut down or recycle the process.
+
+## Follow the work as it happens
+
+| Event | Use it to |
+| --- | --- |
+| `message_update` | Stream output. `assistantMessageEvent.type` is `text_delta`, `thinking_delta`, or a tool-call step. |
+| `message_start`, `message_end` | Get each complete message. `message_end` is the authoritative version. |
+| `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | Show which tool is running, its progress, and its result. |
+| `agent_start`, `agent_end` | Mark a run. `agent_end` with `isTerminal: false` means the run continues. |
+| `auto_retry_start`, `auto_compaction_start` | Explain a pause: omp is retrying a request or shrinking the context. |
+| `queue_update` | Show the messages waiting to be delivered. |
+| `notice` | Show an informational, warning, or error message. |
+
+Each `message_start`, `message_update`, and `message_end` carries a `messageId` that stays the same for one message.
+
+Keep the messages you receive in `message_end`. Do not treat `agent_end.messages` as the transcript: for a large run, omp leaves out messages it already sent you.
+
+Ignore event types you do not know. New ones are added over time. To receive only the events you handle, send `set_event_filter` with a list of event names.
+
+## Send more input while the agent works
+
+| Command | What it does |
+| --- | --- |
+| `steer` | Delivers a message to the running turn at its next safe point. |
+| `follow_up` | Queues a message for when the agent would otherwise stop. |
+| `prompt` with `streamingBehavior` | Same as above, chosen per prompt: `"steer"` or `"followUp"`. |
+
+```json
+{"id":"s1","type":"steer","message":"Skip the migration files."}
+```
+
+A plain `prompt` sent while your earlier prompt is still running fails unless it has `streamingBehavior`.
+
+`queue_update` events list what is waiting. To take a queued message back, send `remove_queued_message` with its text and its queue (`"steering"` or `"followUp"`).
+
+## Cancel work
+
+| Command | What it stops |
+| --- | --- |
+| `abort` | The running turn. Prompts that were still open end with `status: "aborted"`. |
+| `abort_and_prompt` | The running turn, then starts a new prompt in one step. |
+| `abort_and_restore_queue` | The running turn, and returns your queued messages so you can put them back in an input box. |
+| `abort_retry` | A pending automatic retry. |
+| `abort_bash` | A shell command you started with the `bash` command. |
+
+## Answer requests from omp
+
+Some frames on stdout are questions for your host. Each has an `id`, and omp waits until you reply with that `id`. Keep reading stdout while your own commands are pending, or a turn can stall on a question you never saw.
+
+### Approvals and dialogs
+
+When a tool call needs approval, or an extension opens a dialog, omp sends an `extension_ui_request`:
+
+```json
+{"type":"extension_ui_request","id":"ui_7","method":"confirm","title":"Confirm","message":"Continue?","timeout":30000}
+```
+
+Reply on stdin:
+
+```json
+{"type":"extension_ui_response","id":"ui_7","confirmed":true}
+```
+
+| `method` | Reply with |
+| --- | --- |
+| `select` | `value`: the label of the chosen option. Tool approvals arrive as a `select` whose options are the approval choices. |
+| `confirm` | `confirmed`: `true` or `false`. |
+| `input`, `editor` | `value`: the text. |
+| `form` | `data`: the submitted fields by name. The request carries a whole HTML form in `html`. |
+| `notify`, `setStatus`, `setWidget`, `set_editor_text`, `open_url` | Nothing. These only inform you. |
+| `cancel` | Nothing. Close the dialog named by `targetId`. |
+
+To dismiss any question, reply with `"cancelled": true`.
+
+By default omp approves every tool call, so approval requests appear only when the user's settings or your `--approval-mode` flag ask for them. See [Tool approvals](/docs/approvals).
+
+How much omp asks depends on how you start it:
+
+| Start with | Dialogs you receive |
+| --- | --- |
+| `--mode rpc` | Tool approvals and extension dialogs. |
+| `--mode rpc-ui` | The above, plus questions the agent asks the user with its `ask` tool, sent as `form` requests. |
+| `--mode rpc --no-ui` | None, apart from the sign-in steps of a `login` you start. Extension dialogs take their default answer, and a tool call that needs approval is refused. |
+
+Choose `rpc-ui` only if your host can render a form. An unanswered `form` blocks the turn.
+
+### Your own tools
+
+Register tools that your host implements, and the agent can call them like any other tool:
+
+```json
+{"id":"t1","type":"set_host_tools","tools":[{"name":"lookup_ticket","description":"Fetch a support ticket by ID.","parameters":{"type":"object","properties":{"ticketId":{"type":"string"}},"required":["ticketId"],"additionalProperties":false}}]}
+```
+
+When the agent calls one, omp sends:
+
+```json
+{"type":"host_tool_call","id":"host_1","toolCallId":"toolu_123","toolName":"lookup_ticket","arguments":{"ticketId":"T-42"}}
+```
+
+Run the tool and reply with the same `id`:
+
+```json
+{"type":"host_tool_result","id":"host_1","result":{"content":[{"type":"text","text":"T-42 is open."}]}}
+```
+
+Add `"isError": true` at the top level to report a failure. Send `host_tool_update` frames with a `partialResult` to stream progress first. If omp sends `host_tool_cancel`, stop the call named by `targetId`.
+
+Sending `set_host_tools` again replaces the whole set.
+
+### Your own URL schemes
+
+`set_host_uri_schemes` lets your host serve virtual files. After you register a scheme such as `db`, a read of `db://users/42` arrives as a `host_uri_request`, and you answer with a `host_uri_result` that carries the `content`. Mark a scheme `writable` to receive writes too. The frame shapes are in the [reference](#requests-from-omp-and-their-replies).
+
+## Read and change session state
+
+| You want to | Send |
+| --- | --- |
+| See the model, thinking level, session file, queue, and context usage | `get_state` |
+| List models and switch | `get_available_models`, then `set_model` with `provider` and `modelId` |
+| Change the thinking level | `set_thinking_level` with `level` |
+| Start a fresh conversation in the same process | `new_session` |
+| Open a saved session | `switch_session` with `sessionPath` |
+| Bind the process to a directory of sessions and continue the newest | `open_session` with `sessionDir` |
+| Read the transcript | `get_messages_page`, following `nextCursor` until it is absent |
+| Compact the context now | `compact` |
+| List the slash commands a user can type | `get_available_commands` |
+| Run a shell command without involving the model | `bash` with `command` |
+| Sign in to a provider | `get_login_providers`, then `login` with `providerId` |
+
+`bash` runs alongside other commands, so its response can arrive after responses to commands you sent later.
+
+Changes you make with `set_model`, `set_thinking_level`, and the queue and retry commands apply to this session only. They do not edit the user's settings files.
+
+## Handle errors
+
+A command that fails returns an ordinary response, and the process keeps running:
+
+```json
+{"id":"m1","type":"response","command":"set_model","success":false,"error":"Model not found: provider/model"}
+```
+
+| Situation | What you see |
+| --- | --- |
+| A line that is not valid JSON | A failed response with `"command":"parse"` and no `id`. The next line is read normally. |
+| The provider request fails | `prompt_result` with `status: "error"`. |
+| An extension throws | An `extension_error` frame, not a response. |
+| A session you resume at startup has a model that is no longer available | A `notice` frame with `source: "session-model-restore"`, then omp exits with code `1` before `ready`. Pass `--model`, or start without `--resume` and use `open_session`. |
+| The session cannot be written to disk | A `notice` frame with `source: "session-persistence"`. |
+| omp exits unexpectedly | stdout closes. Treat every open request as unknown. |
+
+Some failures carry a machine-readable `code` next to `error`, such as `session_busy` and `stale_cursor` from `get_messages_page`. Branch on `code` when it is present instead of matching the message text.
+
+## Shut down
+
+Close omp's stdin. omp finishes the commands it already accepted, rejects any question it was waiting on, saves the session, and exits with code `0`. Keep reading stdout until it closes; omp waits for you to read its last frames.
+
+## Use a client library
+
+You do not have to write the transport yourself. These clients start the process, match responses to requests, handle large frames, and expose every command as a method.
+
+| Language | Package | Where |
+| --- | --- | --- |
+| TypeScript on Bun | `RpcClient` in `@oh-my-pi/pi-coding-agent` | `bun add @oh-my-pi/pi-coding-agent` |
+| Python | `omp-rpc`, imported as `omp_rpc` | `sdk/python/omp-rpc` in the [omp repository](https://github.com/can1357/oh-my-pi) |
+| Rust | `omp-rpc` crate | `sdk/rust/omp-rpc` in the repository |
+| Go | `github.com/can1357/oh-my-pi/sdk/go/omp-rpc` | `sdk/go/omp-rpc` in the repository |
+
+In TypeScript, tell the client which command to start:
+
+```ts
+import { RpcClient } from "@oh-my-pi/pi-coding-agent";
+
+const client = new RpcClient({ command: ["omp"], args: ["--no-session"] });
+await client.start();
+try {
+  await client.promptAndWait("Reply with just the word hello");
+  console.log(await client.getLastAssistantText());
+} finally {
+  await client.stop();
+}
+```
+
+In Python:
+
+```python
+from omp_rpc import RpcClient
+
+with RpcClient(provider="anthropic", model="claude-sonnet-4-5") as client:
+    turn = client.prompt_and_wait("Reply with just the word hello")
+    print(turn.require_assistant_text())
+```
+
+The repository also describes the whole protocol as a JSON Schema file, `rpc-wire.schema.json`, for generating a client in another language. It lists every command and frame, including the voice, dictation, and word-prediction commands that this page leaves out.
+
+## Limits
+
+- One process serves one session at a time. Run several processes for several concurrent sessions.
+- `@file` launch arguments are rejected. Put file references in the prompt text, or attach images with the `images` field.
+- omp does not generate a session title in RPC mode. Set one with `set_session_name`.
+- A goal does not continue on its own over RPC unless the `goal.continuationModes` setting includes `rpc`.
+- Extension features that draw in the terminal, such as custom components and editors, have no RPC equivalent.
+
+## Protocol reference
+
+Everything below is for people writing or debugging a client. If you use one of the client libraries, you can stop here.
+
+### Framing and large frames
+
+Every frame is one JSON object on one line. At startup the protocol is version 1: omp never writes a line longer than `maxFrameBytes` (1 MiB). A response that would be longer fails with `RPC response exceeded the transport limit`, and an oversized event has fields left out.
+
+To receive large frames intact, switch to version 2 right after `ready`:
+
+```json
+{"id":"protocol-1","type":"negotiate_protocol","protocolVersion":2}
+```
+
+After the success response, omp splits any oversized frame into a run of `rpc_chunk` frames:
+
+```json
+{"type":"rpc_chunk","chunkId":"rpc-1","index":0,"count":7,"byteLength":1600042,"data":"eyJ0eXBlIjoicmVzcG9uc2UiLC4uLn0="}
+```
+
+To reassemble one frame:
+
+1. Collect chunks with the same `chunkId` until you have `count` of them. `index` starts at `0` and has no gaps. No other frame interrupts the run.
+2. Base64-decode each `data` and concatenate in order. The total must equal `byteLength` and must not exceed `maxReassembledFrameBytes` (64 MiB).
+3. Decode the bytes as UTF-8 and parse them as one JSON object. Handle that object as if it had arrived on one line.
+
+Frames you send are never chunked. Keep each under `maxFrameBytes`.
+
+For long histories, page with `get_messages_page` rather than `get_messages`. It returns up to 100 messages by default (`limit` accepts 1 to 256). If a page fails with `code: "stale_cursor"`, start again without a cursor. If it fails with `code: "session_busy"`, wait until the session stops streaming.
+
+### Envelope
+
+Every command accepts an optional string `id`. Every command gets exactly one response:
+
+```text
+Success: { "id"?, "type": "response", "command": "<type>", "success": true, "data"? }
+Failure: { "id"?, "type": "response", "command": "<type>", "success": false, "error": "<text>", "code"? }
+```
+
+Commands run one at a time in the order received, with three exceptions that run alongside the rest: `bash`, replies to requests from omp, and the admission of `prompt` and `steer_subagent`.
+
+### Commands
+
+`?` marks an optional field.
+
+**Prompting and queue**
+
+| `type` | Fields | Response `data` |
+| --- | --- | --- |
+| `prompt` | `message`, `images?`, `streamingBehavior?` | `agentInvoked: false` when handled locally |
+| `steer` | `message`, `images?` | None |
+| `follow_up` | `message`, `images?` | None |
+| `abort` | None | None |
+| `abort_and_prompt` | `message`, `images?` | None |
+| `abort_and_restore_queue` | None | `steering`, `followUp`: the withdrawn messages |
+| `abort_and_deliver_queue` | None | `aborted` |
+| `resume` | None | None |
+| `remove_queued_message` | `message`, `queue` | `removed` |
+| `promote_queued_message` | `message` | `promoted` |
+| `set_steering_mode`, `set_follow_up_mode` | `mode`: `"all"` or `"one-at-a-time"` | None |
+| `set_interrupt_mode` | `mode`: `"immediate"` or `"wait"` | None |
+
+**Session**
+
+| `type` | Fields | Response `data` |
+| --- | --- | --- |
+| `get_state` | None | The session state object |
+| `get_session_stats` | None | Message counts, token totals, and cost |
+| `new_session` | `parentSession?` | `cancelled` |
+| `clear_context` | None | `droppedCount` |
+| `open_session` | `sessionDir`, `provider?`, `modelId?` | `cancelled`, `resumed`, `sessionId`, `sessionFile` |
+| `switch_session` | `sessionPath`, `provider?`, `modelId?` | `cancelled` |
+| `fork` | `entryId?` | `cancelled` |
+| `branch` | `entryId` | `text`, `cancelled` |
+| `navigate_tree` | `entryId`, `summarize?`, `customInstructions?` | `cancelled`, `editorText?` |
+| `set_label` | `entryId`, `label?` | None |
+| `set_session_name` | `name` | None |
+| `get_messages` | None | `messages` |
+| `get_messages_page` | `cursor?`, `limit?` | `messages`, `nextCursor?`, `totalMessages` |
+| `get_entries` | `since?` | `entries`, `leafId` |
+| `get_tree` | None | `tree`, `leafId` |
+| `get_branch_messages` | None | `messages` |
+| `get_last_assistant_text` | None | `text` |
+| `export_html` | `outputPath?` | `path` |
+| `compact` | `customInstructions?` | The compaction result |
+| `handoff` | `customInstructions?` | `savedPath?`, or `null` |
+| `set_auto_compaction`, `set_auto_retry` | `enabled` | None |
+| `abort_retry` | None | None |
+| `set_todos` | `phases` | `todoPhases` |
+| `goal` | `op`: `get`, `create`, `resume`, `pause`, or `drop`; `objective?`; `token_budget?` | `goal`, `state` |
+
+**Model**
+
+| `type` | Fields | Response `data` |
+| --- | --- | --- |
+| `get_available_models` | None | `models` |
+| `set_model` | `provider`, `modelId`, `thinkingLevel?`, `role?` | The selected model |
+| `cycle_model` | None | `model`, `thinkingLevel`, `isScoped`, or `null` |
+| `get_available_thinking_levels` | None | `levels` |
+| `set_thinking_level` | `level` | None |
+| `cycle_thinking_level` | None | `level`, or `null` |
+| `set_fast_mode`, `set_slow_mode` | `enabled` | `enabled` (and `active` for fast mode) |
+| `set_cache_warming` | `mode`: `"off"`, `"streaming"`, or `"idle"` | `mode` |
+
+**Host integration**
+
+| `type` | Fields | Response `data` |
+| --- | --- | --- |
+| `negotiate_protocol` | `protocolVersion: 2` | `protocolVersion` |
+| `set_event_filter` | `events` (a list of event names, or `null` for all), `messageUpdates?` | `events`, `messageUpdates` |
+| `set_host_tools` | `tools` | `toolNames` |
+| `set_host_uri_schemes` | `schemes` | `schemes` |
+| `set_ask_dialog` | `enabled` | `enabled` |
+| `get_available_commands` | None | `commands` |
+| `bash` | `command`, `excludeFromContext?` | Output, exit code, and truncation details |
+| `abort_bash` | None | None |
+| `get_login_providers` | None | `providers` |
+| `login` | `providerId` | `providerId` |
+| `get_logout_accounts` | `providerId` | `accounts` |
+| `logout` | `providerId`, `credentialId` | `remainingSource?` |
+
+**Subagents and side questions**
+
+| `type` | Fields | Response `data` |
+| --- | --- | --- |
+| `set_subagent_subscription` | `level`: `"off"`, `"progress"`, or `"events"` | `level` |
+| `get_subagents` | None | `subagents` |
+| `get_subagent_messages` | `subagentId?`, `sessionFile?`, `fromByte?` | `entries`, `messages`, `nextByte`, `reset` |
+| `steer_subagent` | `subagentId`, `message` | None |
+| `cancel_subagent` | `subagentId` | `cancelled` |
+| `btw` | `question`, `recordId?` | `record` |
+| `btw_cancel` | `recordId?` | `cancelled` |
+| `get_btw_history` | None | `records` |
+
+`images` is a list of objects with `type: "image"`, base64 `data`, and a `mimeType` such as `image/png`.
+
+Subagent frames are off by default. With `"progress"`, omp sends `subagent_lifecycle` and `subagent_progress` frames; with `"events"`, it also forwards each subagent's own events as `subagent_event`.
+
+### Frames omp writes
+
+| `type` | When | Main fields |
+| --- | --- | --- |
+| `ready` | Once, first | `protocolVersion`, `supportedProtocolVersions`, `maxFrameBytes`, `maxReassembledFrameBytes` |
+| `response` | Once per command | See [Envelope](#envelope) |
+| `prompt_result` | Once per prompt, unless its response already said `agentInvoked: false` | `id`, `status`, `agentInvoked`, `sessionSettled`, `error?` |
+| `session_settled` | When nothing can wake the session again | None |
+| `agent_start`, `agent_end` | A run starts or a model loop stops | `agent_end`: `messages`, `isTerminal`, `yielded`, `awaitingAsyncWork?` |
+| `turn_start`, `turn_end` | Around one model response | `turn_end`: `message`, `toolResults` |
+| `message_start`, `message_update`, `message_end` | Around one message | `messageId`, `message`; updates add `assistantMessageEvent` |
+| `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | Around one tool call | `toolCallId`, `toolName`, then `args`, `partialResult`, or `result` and `isError` |
+| `auto_compaction_start`, `auto_compaction_end`, `manual_compaction_start`, `manual_compaction_end` | Around a compaction | `reason`, `action`, `result?`, `aborted` |
+| `auto_retry_start`, `auto_retry_end` | Around a retry | `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `retry_fallback_applied`, `retry_fallback_succeeded` | A retry switched models | `from`, `to`, `role` |
+| `model_changed`, `thinking_level_changed` | The model or thinking level changed | Read the new values with `get_state` |
+| `queue_update` | The waiting messages changed | `steering`, `followUp` |
+| `goal_updated` | Goal state changed | `goal`, `state?` |
+| `notice` | The session has something to say | `level`, `message`, `source?` |
+| `available_commands_update` | At startup and when slash commands change | `commands` |
+| `command_output` | A locally handled slash command printed text | `text` |
+| `session_info_update`, `config_update` | A slash command changed the title, model, or thinking level | `title?`, `sessionId`; `model?`, `thinkingLevel?` |
+| `extension_error` | An extension threw | `extensionPath`, `event`, `error` |
+| `rpc_chunk` | Version 2, for an oversized frame | See [Framing and large frames](#framing-and-large-frames) |
+| `rpc_frame_error` | A frame could not fit even when chunked | `error`, `originalType?` |
+
+`assistantMessageEvent.type` is one of `start`, `text_start`, `text_delta`, `text_end`, `thinking_start`, `thinking_delta`, `thinking_end`, `image_end`, `toolcall_start`, `toolcall_delta`, `toolcall_end`, `done`, or `error`. Note the spelling `toolcall`, with no underscore.
+
+Messages have a `role`: `user`, `developer`, `assistant`, `toolResult`, `bashExecution`, `pythonExecution`, `custom`, `fileMention`, `branchSummary`, or `compactionSummary`. Assistant messages hold a `content` list of blocks with a `type` such as `text`, `thinking`, `toolCall`, or `image`, plus `usage` and `stopReason`. Keep fields and block types you do not recognize if you store messages. [Session format](/docs/session-format#message-entries) describes the same message shapes.
+
+### Requests from omp and their replies
+
+| omp writes | You reply |
+| --- | --- |
+| `extension_ui_request` with `id`, `method`, and the fields for that method | `extension_ui_response` with the same `id` and one of `value`, `confirmed`, `data`, `answers`, or `cancelled: true` |
+| `host_tool_call` with `id`, `toolCallId`, `toolName`, `arguments` | Optional `host_tool_update` frames with `id` and `partialResult`, then `host_tool_result` with `id` and `result` |
+| `host_tool_cancel` with `targetId` | Nothing. Stop that call. |
+| `host_uri_request` with `id`, `operation` (`read` or `write`), `url`, and `content` for writes | `host_uri_result` with `id`, and `content` for a read; or `isError: true` with `error` |
+| `host_uri_cancel` with `targetId` | Nothing. Stop that request. |
+
+Dialog fields by `method`:
+
+| `method` | Fields |
+| --- | --- |
+| `select` | `title`, `options` (labels), `optionDetails?`, `timeout?` |
+| `confirm` | `title`, `message`, `timeout?` |
+| `input` | `title`, `placeholder?`, `timeout?`, `secret?` |
+| `editor` | `title`, `prefill?` |
+| `form` | `html`, `timeout?` |
+| `ask` | `questions`, `timeout?`. Sent only after `set_ask_dialog` enables it; reply with `answers`. |
+| `notify` | `message`, `notifyType?` |
+| `setStatus` | `statusKey`, `statusText?` |
+| `setWidget` | `widgetKey`, `widgetLines?`, `widgetPlacement?` |
+| `set_editor_text` | `text` |
+| `open_url` | `url`, `launchUrl?`, `instructions?`. Sent during `login`; open `launchUrl` when it is present. |
+| `cancel` | `targetId` |
+
+When a request has a `timeout`, omp answers it with a default after that many milliseconds and sends a `cancel` so you can close the dialog. A later reply to it is ignored.
+
+A `form` reply must satisfy the form's own constraints, such as `required` and `pattern`. An invalid reply fails the tool call that asked.
+
+A tool definition for `set_host_tools` has `name`, `description`, `parameters` (a JSON Schema object), and optionally `label` and `hidden`. A scheme definition for `set_host_uri_schemes` has `scheme` (no `://`), and optionally `description`, `writable`, and `immutable`. Built-in schemes such as `local` and `skill` cannot be registered.
+
+### Client checklist
+
+1. Start one process per session and wait for `ready`.
+2. Write one JSON object per line and flush after each.
+3. Read stdout continuously, including while your commands are pending.
+4. Give every command a unique `id` and match on it.
+5. Treat `prompt_result` as "answered" and `session_settled` as "finished".
+6. Negotiate version 2 and reassemble chunks if large messages are possible.
+7. Answer every `extension_ui_request` that expects a reply, every `host_tool_call`, and every `host_uri_request`.
+8. Ignore frame types and fields you do not know.
+9. To stop, close stdin, read stdout to the end, and wait for the process to exit.
+
+## Related
+
+- [SDK](/docs/sdk): the same agent inside a Bun process, without a protocol
+- [Headless & CI](/docs/headless): one prompt and an exit code, for scripts
+- [Tool approvals](/docs/approvals): when omp asks before running a tool
+- [Session format](/docs/session-format): the saved session file your RPC sessions write

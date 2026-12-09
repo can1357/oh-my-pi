@@ -48,7 +48,7 @@ beforeEach(() => {
 	resetSettingsForTest();
 	// Close any leaked default Mnemopi instance so its SQLite handle doesn't lock temp DBs on Windows.
 	resetMemoryForTests();
-	tmp = TempDir.createSync("@memory-tools-");
+	tmp = TempDir.createSync("memory-tools-");
 	originalAgentDir = getAgentDir();
 	setAgentDir(tmp.join("agent"));
 });

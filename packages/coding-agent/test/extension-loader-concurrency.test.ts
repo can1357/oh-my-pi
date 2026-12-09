@@ -13,7 +13,7 @@ describe("extension loader concurrency (#7615)", () => {
 	let events: string[];
 
 	beforeEach(() => {
-		project = TempDir.createSync("@omp-ext-concurrency-");
+		project = TempDir.createSync("omp-ext-concurrency-");
 		events = [];
 		globals[KEY] = { events };
 	});

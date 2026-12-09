@@ -98,6 +98,7 @@ interface PendingSnapshot {
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
 	clearWorking: InteractiveModeContext["clearWorking"];
+	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun">;
 }
 
 /**
@@ -106,8 +107,9 @@ export interface GuestIdleReconcilerCtx {
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
  * (the live `state`-frame and welcome/resync reconciler) when the host reports `isStreaming === false`:
  * folds the in-flight active-time window into the per-session meter (so
- * `time_spent` stops ticking) and takes down the turn's `Working…` row if one
- * still shows. No-op when the host is still streaming.
+ * `time_spent` stops ticking), takes down the turn's `Working…` row if one
+ * still shows, and settles the run status and progress. No-op when the host is
+ * still streaming.
  *
  * Exported for direct unit testing.
  */
@@ -115,6 +117,7 @@ export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStrea
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
 	ctx.clearWorking("turn");
+	ctx.eventController.reconcileMainRun(false);
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
@@ -132,6 +135,7 @@ export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconc
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
 		ctx.ensureWorkingRow();
+		ctx.eventController.reconcileMainRun(true);
 		return;
 	}
 	reconcileGuestIdleHostState(ctx, false);
@@ -768,10 +772,11 @@ export class CollabGuestLink {
 	 * Feed a mirrored event through the same pipeline as a local session:
 	 * `message_update` joins the controller's coalesced streaming rebuild and
 	 * every other event runs serialized behind it, so a mirrored stream tail
-	 * cannot reorder (message_update → message_end → agent_end).
+	 * cannot reorder (message_update → message_end → agent_end). The host's run
+	 * is the guest's main run, so it drives the run status and progress too.
 	 */
 	#dispatchEvent(event: AgentSessionEvent): void {
-		this.#ctx.eventController.dispatchSessionEvent(event).catch(err => {
+		this.#ctx.eventController.dispatchMainEvent(event).catch(err => {
 			logger.warn("collab guest event dispatch failed", { type: event.type, error: String(err) });
 		});
 	}
@@ -967,8 +972,10 @@ export class CollabGuestLink {
 		this.#socket = null;
 		// The host's terminal `agent_end` may never arrive (leave mid-run,
 		// disconnect, `bye`): unlatch the pane before the local session takes
-		// over so extensions do not stay stuck on the host's last `agent_start`.
+		// over so extensions do not stay stuck on the host's last `agent_start`,
+		// and the run status and progress do not stay on the host's run.
 		this.#reconcileLifecycle(false);
+		this.#ctx.eventController.reconcileMainRun(false);
 		this.#restoration = this.#runRestoreLocalSession();
 		this.#ctx.collabController?.resumeAfterGuest(this.#restoration);
 		return this.#restoration;

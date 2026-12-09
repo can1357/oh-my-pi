@@ -28,14 +28,15 @@ const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /**
- * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
- * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
- * mixed-case or letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
+ * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
+ * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p`. Short mixed-case groups and digits between
+ * letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that shape.
  */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,}|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
+const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}[a-zA-Z])$/;
 // A readable name has at least one part with lowercase words in it.
 const NAME_WORD_RE = /[a-z]{3}/;
-const NAME_SEPARATOR_RE = /[-_.]+/;
+const NAME_SEPARATOR_RE = /[-_.]+|::/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;

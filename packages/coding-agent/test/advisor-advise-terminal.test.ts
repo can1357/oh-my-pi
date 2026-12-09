@@ -25,7 +25,7 @@ describe("advisor advise-only turn terminates the review", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-advise-terminal-");
+		tempDir = TempDir.createSync("pi-advisor-advise-terminal-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 	});
@@ -117,7 +117,7 @@ describe("advisor advise-only turn terminates the review", () => {
 
 describe("advisor silent review on Gemini", () => {
 	it("keeps Gemini 3.6 advisor context and accepts a silent review", async () => {
-		const temp = TempDir.createSync("@pi-advisor-gemini-silent-review-");
+		const temp = TempDir.createSync("pi-advisor-gemini-silent-review-");
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.keys.setRuntime("google", "test-key");
 		const registry = new ModelRegistry(auth);

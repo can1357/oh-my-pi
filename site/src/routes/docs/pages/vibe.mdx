@@ -1,0 +1,132 @@
+---
+group: Agents & collaboration
+slug: vibe
+title: Vibe mode
+lede: Turn your session into a director that hands work to persistent workers and checks what they deliver.
+---
+
+In vibe mode your main session stops editing and running commands. It becomes a director: it splits the job, hands each piece to a worker, reads the files the workers changed, and sends corrections. The workers do the searching, editing, and building.
+
+Each worker is a long-lived session with its own conversation. It remembers earlier instructions, so you can keep one worker on one workstream for the whole job.
+
+Use vibe mode for work with several independent workstreams that each take more than one round, such as a backend change, the matching frontend change, and a review of both. For a single hand-off inside a normal session, use ordinary [Subagents](/docs/subagents). For a small sequential edit, a plain prompt is simpler and cheaper.
+
+## Start vibe mode
+
+Enter the mode and give the first directive in one command:
+
+```text
+/vibe Update every caller of parseConfig() in packages/ui to the new signature, and separately redesign the retry logic in packages/server so it stops double-sending. Verify both before you report done.
+```
+
+Or run `/vibe` alone and describe the work in your next message.
+
+omp confirms with **Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.** The status line shows **Vibe** while the mode is on.
+
+## Pick the right kind of worker
+
+There are two kinds. Say which one you want, or let the director choose.
+
+| Worker | Use it for | Model |
+|---|---|---|
+| `fast` | Mechanical, well-specified, high-volume work: renames, boilerplate, applying a pattern that is already decided. | Your `smol` role |
+| `good` | Design, debugging, risky changes, and reviewing what a `fast` worker produced. | Your `task` role |
+
+A common pattern: draft with `fast`, then hand the result to `good` when the work stalls or needs judgment.
+
+To change the model behind either kind, reassign the role in `/model`, or open `/agents` and set a model on `sonic` (the `fast` worker) or `task` (the `good` worker). See [Models & roles](/docs/roles).
+
+## Direct the workers
+
+Talk to the director in plain language. It starts workers, sends them messages, waits for results, and stops them for you.
+
+A worker starts blank. It never sees your conversation with the director, so the director has to write each one a complete brief. Help it by stating, per workstream:
+
+- which files or subsystem the worker owns;
+- the outcome, and how to tell it is done;
+- what must not change;
+- what another workstream depends on.
+
+```text
+Run these in parallel:
+
+1. Fast worker: own packages/parser/src/ and update the call sites. Run the parser tests.
+2. Good worker: own packages/server/src/ and design the compatibility change. Do not touch parser files.
+
+When both finish, read their changes and check that the two sides agree.
+```
+
+Workers share your working tree. Two workers editing the same file can overwrite each other, so give each one its own files.
+
+While workers run, you can keep talking to the director:
+
+| You want to | Say |
+|---|---|
+| See all workers | "List the workers, with their state and model." |
+| Correct a worker | "Tell the parser worker to keep the legacy error code." |
+| Give a worker its next step | "When the server worker is idle, have it review the parser worker's changes." |
+| Stop one worker | "Kill the docs worker. We no longer need it." |
+
+A correction sent to a busy worker reaches it at its next step. If the worker cannot take it right then, omp queues it as that worker's next turn. An idle worker starts on it at once.
+
+Workers also appear in the Agent Hub (`Alt+A`), where you can read each one's transcript.
+
+## Check the work
+
+A finished worker turn means the turn ended, not that the work is right. The director's job is to verify: it reads the changed files and compares them with what you asked for. Ask for that explicitly when it matters:
+
+```text
+Before you report done, read every file the workers changed and have the good worker run the failing request again.
+```
+
+The director cannot run commands itself. Anything that needs a command, such as a test run, goes to a worker.
+
+## Stop
+
+| Action | What it does |
+|---|---|
+| Press `Esc` | Interrupts the director's current turn. Vibe mode stays on. |
+| Ask the director to kill a worker | Stops that worker and drops its queued messages. Other workers continue. |
+| Run `/vibe` again | Leaves the mode. omp stops the director's turn, kills every remaining worker, and restores your normal tools. |
+
+On exit omp reports **Vibe mode disabled. Killed 2 worker sessions.** with the actual count. Workers killed this way do not come back. Entering vibe mode again starts fresh workers.
+
+An idle worker is not gone. It is waiting for its next instruction and stays available until you kill it or leave the mode.
+
+## What you cannot do in vibe mode
+
+- **Plan mode and goal mode.** Vibe mode cannot be combined with either, including when they are paused. Exit the other mode first.
+- **Session changes.** Starting a new session, forking, moving, or handing off the session is refused with **Exit vibe mode first.**
+- **Direct edits.** The director has no edit or shell tools. To make a quick change yourself, leave the mode.
+
+## Resume a vibe session
+
+Vibe mode is saved with the session. When you resume a session that was in vibe mode, workers that had finished their turns come back idle with their conversations intact, and the director can keep using them.
+
+A worker turn that was running when omp stopped is not restarted. Ask the director what each worker last completed before you continue.
+
+## Cost and safety
+
+- Every worker is its own model session. Several workers running at once spend tokens at the same time, on top of the director's own usage. Kill workers whose workstream is done.
+- Workers are full coding agents. They edit files and run commands without asking you for approval on each call. The director being read-only does not make the workers read-only.
+- Commit or stash important work before a large run, so a bad result is easy to discard.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| **Exit plan mode first.** or **Plan mode is paused — run /plan again to fully exit.** | Leave plan mode completely, then run `/vibe`. |
+| **Exit goal mode first.** | Drop or finish the goal, then run `/vibe`. |
+| **Exit vibe mode first.** | Run `/vibe` to leave the mode, then retry the command. |
+| The mode is on but no worker starts. | Give the director a concrete workstream: files, outcome, and how to check it. |
+| A worker uses the wrong model. | Check the `smol` and `task` roles in `/model`, and the model set on `sonic` and `task` in `/agents`. |
+| A correction did not change the current step. | It was queued for the worker's next turn. Wait for the turn to end, or have the director kill the worker if continuing is unsafe. |
+| Two workers changed the same file. | Have the director stop one, pick a single owner for that file, and ask that worker to reconcile the result. |
+| After a restart a worker looks stuck. | Its last turn was interrupted and was not replayed. Have the director send it the remaining work. |
+
+## Related
+
+- [Subagents](/docs/subagents): delegate from a normal session, and use the Agent Hub
+- [Goals & loops](/docs/goal): let one agent pursue an objective on its own
+- [Plan mode](/docs/plan): agree on an approach before any code changes
+- [Models & roles](/docs/roles): set the models behind `fast` and `good` workers

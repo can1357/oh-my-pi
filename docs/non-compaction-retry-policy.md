@@ -263,6 +263,19 @@ Final failure surfacing:
 - Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream
 
+### ACP notifications
+
+ACP delivers retry progress through JSON-RPC extension notifications.
+
+| Method | Params |
+| --- | --- |
+| `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+
+`sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
+
+Error messages omit local HTTP request diagnostics. The agent buffers these live notifications until the client knows the session. Session replay reads the stored transcript.
+
 ## Permanent stop conditions
 
 Retry stops and will not auto-continue when any of these occur:
