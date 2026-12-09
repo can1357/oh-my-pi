@@ -12,6 +12,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { DownloadActivity } from "../../../src/downloads/activity";
 import type { ObservableSession } from "../../../src/task/session-observer-registry";
+import type { JobWidgetView } from "../../../src/tools/details/job-widget";
 import {
 	BackgroundCompactionModel,
 	DeferredCommand,
@@ -19,6 +20,12 @@ import {
 	EditorGap,
 	HookWidgets,
 	HookWidgetsModel,
+	JobLines,
+	type JobLineSource,
+	type JobLinesAbove,
+	JobLinesModel,
+	jobLines,
+	jobLinesLayout,
 	ProgressHud,
 	ProgressHudModel,
 	QueuedMessages,
@@ -146,6 +153,129 @@ describe("subagents HUD", () => {
 			[2, 2],
 			[4, 2],
 		]);
+	});
+});
+
+describe("job lines", () => {
+	const job = (id: string, extra: Partial<JobLineSource> = {}): JobLineSource => ({
+		id,
+		label: id,
+		startTime: NOW - 1000,
+		...extra,
+	});
+	const noWidget = (): undefined => undefined;
+	const model = (above: JobLinesAbove, sources: readonly JobLineSource[]): JobLinesModel => {
+		const built = new JobLinesModel(() => above);
+		built.lines.set(jobLines(sources, noWidget));
+		return built;
+	};
+
+	test("a line names the job by its intent and tails what its terminal would show last", () => {
+		const widget: JobWidgetView = {
+			title: "loadtest",
+			headline: { label: "decode", text: "186 tok/s" },
+			blocks: [],
+			state: "live",
+			updatedAt: 1,
+		};
+		const lines = jobLines(
+			[
+				job("late", { label: "bun run dev", holdsRun: false, progressText: "10%\r20%\r30%" }),
+				job("early", {
+					startTime: NOW - 9000,
+					label: "cargo check",
+					intent: "Final pi gates",
+					progressText: "Compiling\n\x1b[32m✓ No type errors\x1b[0m\r\n\n",
+				}),
+				job("figure", { startTime: NOW - 5000, progressText: "noise" }),
+				job("waiting", { startTime: NOW - 500, queued: true, progressText: "never shown" }),
+			],
+			source => (source.id === "figure" ? widget : undefined),
+		);
+		expect(lines.map(line => [line.id, line.name, line.tail, line.queued, line.holds])).toEqual([
+			["early", "Final pi gates", "✓ No type errors", false, true],
+			["figure", "figure", "decode 186 tok/s", false, true],
+			["late", "bun run dev", "30%", false, false],
+			["waiting", "waiting", "queued", true, true],
+		]);
+	});
+
+	test("over the cap the jobs the turn waits on win, then the newest; the rest are counted", () => {
+		const lines = jobLines(
+			[
+				job("server", { startTime: NOW - 9000, holdsRun: false }),
+				job("tests", { startTime: NOW - 5000 }),
+				job("watch", { startTime: NOW - 3000, holdsRun: false }),
+				job("lint", { startTime: NOW - 1000 }),
+			],
+			noWidget,
+		);
+		const ids = (picked: readonly { readonly id: string }[]): string[] => picked.map(line => line.id);
+		expect(jobLinesLayout(lines.slice(0, 2))).toEqual({ shown: lines.slice(0, 2), more: 0 });
+		const waited = jobLinesLayout(lines);
+		expect([ids(waited.shown), waited.more]).toEqual([["tests", "lint"], 2]);
+		// One job waited on: the newest observed one takes the other line, and start order holds.
+		const observed = jobLinesLayout(lines.filter(line => line.id !== "tests"));
+		expect([ids(observed.shown), observed.more]).toEqual([["watch", "lint"], 1]);
+	});
+
+	test("under a working row the jobs hang as a tree, clocks at the right; a click opens a job's sheet", () => {
+		const built = model("working", [
+			job("bg_1", { startTime: NOW - 47_300, intent: "Final pi gates", progressText: "No type errors" }),
+			job("bg_2", { queued: true }),
+			job("bg_3", { startTime: NOW - 720_000, holdsRun: false }),
+		]);
+		const { rows, block } = paint(() => <JobLines model={built} />);
+		expect(rows).toHaveLength(3);
+		expect(rows[0]).toMatch(/^ {2}├─ ⟳ Final pi gates ▸ No type errors {2,}47\.3s$/);
+		expect(rows[1]).toMatch(/^ {2}├─ ⏳ bg_2 ▸ queued {2,}1\.0s$/);
+		expect(rows[2]).toBe("  └─ +1 more");
+		// Both clocks end in the same cell.
+		expect(visibleWidth(rows[0]!)).toBe(visibleWidth(rows[1]!));
+		expect(block.hits?.map(hit => [hit.row, hit.act])).toEqual([
+			[0, "jobs.open=bg_1"],
+			[1, "jobs.open=bg_2"],
+			[2, "jobs.open"],
+		]);
+		const opened: (string | undefined)[] = [];
+		built.onOpen = id => opened.push(id);
+		createRoot(dispose => {
+			const [root] = resolveChildren(<JobLines model={built} />)();
+			const click = (act: string, value?: string): void =>
+				root?.handlers.onAction?.(act, { type: "action", key: "", act, value, mods: [] });
+			// A terminal folds the job into the act; Tern sends it as the act's value.
+			click("jobs.open=bg_1");
+			click("jobs.open", "bg_2");
+			click("jobs.open");
+			dispose();
+		});
+		expect(opened).toEqual(["bg_1", "bg_2", undefined]);
+	});
+
+	test("without a working row above the tree goes; with nothing above a blank row leads", () => {
+		const sources = [job("bg_1", { progressText: "ok" })];
+		expect(paint(() => <JobLines model={model("other", sources)} />).rows).toEqual([
+			expect.stringMatching(/^ {2}⟳ bg_1 ▸ ok {2,}1\.0s$/),
+		]);
+		expect(paint(() => <JobLines model={model("none", sources)} />).rows).toEqual([
+			"",
+			expect.stringMatching(/^ {2}⟳ bg_1 ▸ ok {2,}1\.0s$/),
+		]);
+	});
+
+	test("a narrow terminal drops the tail before it cuts the name, and keeps the clock", () => {
+		const built = model("working", [
+			job("bg_1", { startTime: NOW - 47_300, intent: "Final pi gates", progressText: "No type errors" }),
+		]);
+		const [row] = paint(() => <JobLines model={built} />, 24).rows;
+		expect(row).toMatch(/^ {2}└─ ⟳ Final pi…\s+47\.3s$/);
+		expect(visibleWidth(row!)).toBeLessThanOrEqual(24);
+	});
+
+	test("another agent's chat in view shows none of the main session's jobs", () => {
+		const built = model("working", [job("bg_1")]);
+		built.inView.set(false);
+		expect(paint(() => <JobLines model={built} />).rows).toEqual([]);
 	});
 });
 

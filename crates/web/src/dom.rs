@@ -50,6 +50,23 @@ impl Element {
 		self.children.start - 1
 	}
 
+	/// MathJax 2 stores equation source in inert script elements.
+	pub(crate) fn math_script(&self) -> Option<bool> {
+		if self.name() != "script" {
+			return None;
+		}
+		let content_type = self.attr("type")?;
+		let (mime, params) = content_type.split_once(';').unwrap_or((content_type, ""));
+		mime.trim().eq_ignore_ascii_case("math/tex").then(|| {
+			params.split(';').any(|param| {
+				param.split_once('=').is_some_and(|(key, value)| {
+					key.trim().eq_ignore_ascii_case("mode")
+						&& value.trim().eq_ignore_ascii_case("display")
+				})
+			})
+		})
+	}
+
 	/// Attribute value by lowercase name, including empty values.
 	pub fn attr(&self, key: &str) -> Option<&str> {
 		self
@@ -192,7 +209,7 @@ impl Tree {
 		let raw = match name {
 			"script" => Some(RawKind::ScriptData),
 			"style" | "xmp" | "listing" | "plaintext" => Some(RawKind::Rawtext),
-			"textarea" | "title" | "math" => Some(RawKind::Rcdata),
+			"textarea" | "title" => Some(RawKind::Rcdata),
 			_ => None,
 		};
 		// Past the nesting limit, flatten further elements into their parent

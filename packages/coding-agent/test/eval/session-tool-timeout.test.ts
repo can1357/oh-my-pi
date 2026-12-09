@@ -40,10 +40,7 @@ describe("eval delegated session tools", () => {
 			async () => {
 				const delegated = pendingTool("task");
 				const evalTool = new EvalTool(
-					sandbox.session(
-						{ "async.enabled": false },
-						{ getToolByName: name => (name === "task" ? delegated.tool : undefined) },
-					),
+					sandbox.session({}, { getToolByName: name => (name === "task" ? delegated.tool : undefined) }),
 				);
 				// Start the real worker/kernel outside the measured cell, so interpreter
 				// startup cannot hide whether the delegated call reached execution.

@@ -53,7 +53,7 @@ async function withSession(
 			agentDir: tempDir.path(),
 			authStorage,
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],

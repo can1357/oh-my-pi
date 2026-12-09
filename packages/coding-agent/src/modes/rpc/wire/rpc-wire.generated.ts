@@ -540,6 +540,16 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 }
 
+export interface PublishedShellJob {
+	id: string;
+	token: number;
+	label: string;
+	observeOnly: boolean;
+	streams: boolean;
+	pid?: number;
+	deadlineAt?: number;
+}
+
 export interface BashResult {
 	output: string;
 	cancelled: boolean;
@@ -548,6 +558,8 @@ export interface BashResult {
 	totalBytes: number;
 	outputLines: number;
 	outputBytes: number;
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: PublishedShellJob[];
 	exitCode?: number;
 	timedOut?: boolean;
 	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
@@ -896,7 +908,7 @@ export interface PromptAck {
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
 
-export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 
 export type CacheWarmingPhase = "streaming" | "idle";
 
@@ -1098,6 +1110,18 @@ export interface AdvisorYieldedEvent {
 	type: "advisor_yielded";
 }
 
+/** The primary loop is parked at a turn boundary until its advisors catch up on review. */
+export interface AdvisorCatchupStartEvent {
+	type: "advisor_catchup_start";
+	/** Named advisors being waited on; the default advisor is not listed. */
+	advisors: string[];
+}
+
+/** The wait announced by the matching `advisor_catchup_start` ended. */
+export interface AdvisorCatchupEndEvent {
+	type: "advisor_catchup_end";
+}
+
 /** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
@@ -1154,7 +1178,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
