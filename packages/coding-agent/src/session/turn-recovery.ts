@@ -121,16 +121,6 @@ const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
 const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
 const STREAM_STALL_ERROR_RE = /stream stall/i;
-const HTTP2_STREAM_RESET_ERROR_RE =
-	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)/i;
-// Gateway/provider closes a stream mid-generation without its terminal chunk
-// (openai-completions "finish_reason", openai/azure responses "terminal
-// response event", Codex "terminal completion event", Cursor "turnEnded" —
-// an HTTP/2 reset can settle as the stream end rather than the RST error).
-// Same transport-failure class as the stall/reset entries: retriable, and
-// eligible for preserved-turn continuation on resolved tool turns.
-const PREMATURE_STREAM_CLOSE_ERROR_RE =
-	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded)/i;
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -844,11 +834,13 @@ export class TurnRecovery {
 	 */
 	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
 		const id = this.#classifyRetryMessage(message);
+		const classificationMessage = message.errorClassificationMessage ?? message.errorMessage ?? "";
 		const socketClosed =
 			message.stopReason === "error" &&
 			AIError.retriable(id) &&
 			!this.#host.streamingEditAbortTriggered() &&
-			isUnexpectedSocketCloseMessage(message.errorMessage ?? "");
+			(isUnexpectedSocketCloseMessage(message.errorMessage ?? "") ||
+				AIError.CODEX_HTTP_BODY_READ_ERROR_PATTERN.test(classificationMessage));
 		if (!socketClosed && !AIError.isCodexSteerRejection(message) && !this.#isMidStreamTransportFailure(message, id)) {
 			this.#streamStallContinueCount = 0;
 			return false;
@@ -1934,12 +1926,12 @@ export class TurnRecovery {
 		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
 			return false;
 		}
+		const classificationMessage = message.errorClassificationMessage ?? errorMessage;
 		return (
-			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
-			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
-			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
-			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
-			PREMATURE_STREAM_CLOSE_ERROR_RE.test(errorMessage)
+			AIError.isTransientStreamDropError(classificationMessage) ||
+			AIError.isTransientStreamParseError(classificationMessage) ||
+			AIError.isStreamEnvelopeTruncationText(classificationMessage) ||
+			(classificationMessage !== errorMessage && AIError.isStreamEnvelopeTruncationText(errorMessage))
 		);
 	}
 	/**

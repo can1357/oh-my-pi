@@ -27,14 +27,13 @@ export function isTransientStatus(status: number | undefined): boolean {
 	return status !== undefined && (status === 408 || status === 429 || status >= 500);
 }
 
-// Provider-stream transient phrasings not covered by the shared
-// TRANSIENT_TRANSPORT_PATTERN (TLS record corruption, HTTP/2 peer stream
-// errors, upstream code 1302). The shared pattern already covers rate-limit /
-// overloaded / 5xx / timeout / first-event wording.
-const PROVIDER_TRANSIENT_EXTRA_PATTERN = /bad record mac|stream error.*received from peer|1302/i;
+// Provider-stream transient markers that stay scoped to provider-level retries
+// (upstream code 1302 and `type=server_error` envelopes; TLS record/HTTP2 peer
+// drops live in flags.ts).
+const PROVIDER_TRANSIENT_EXTRA_PATTERN = /1302/i;
 
 function isTransientTransportMessage(message: string): boolean {
-	return message.includes("tls: bad record mac") || message.includes("type=server_error");
+	return message.includes("type=server_error");
 }
 
 /**
