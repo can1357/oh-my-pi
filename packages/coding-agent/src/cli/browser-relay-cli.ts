@@ -120,6 +120,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	await registerRelayNativeHost(await registeredRelayExtensionIds());
 	console.log(`Installed the omp extension to ${dir}`);
 	const extensionId = extensionIdForPath(dir);
+	const browserName = preference === "auto" ? "Chrome" : relayBrowserName(preference);
 	const requestedProfile = args.chrome === false ? undefined : args.profile;
 	const target =
 		requestedProfile === undefined ? undefined : await resolveChromeInstallTarget(preference, requestedProfile);
@@ -128,10 +129,11 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 			? undefined
 			: target
 				? `${target.browser.name} (${requestedProfile})`
-				: `Chrome profile "${requestedProfile}"`;
+				: `${browserName} profile "${requestedProfile}"`;
 	const readProfiles = async () => {
 		if (target) return [await readUnpackedInstall(extensionId, target.browser, target.profileDir)];
-		return requestedProfile === undefined ? findUnpackedInstalls(extensionId) : [];
+		// A named browser is installed into whether or not another browser already loads the extension.
+		return requestedProfile === undefined ? findUnpackedInstalls(extensionId, {}, preference) : [];
 	};
 	let profiles = await readProfiles();
 
@@ -160,7 +162,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 			}
 		} catch (error) {
 			console.error(
-				`Could not register the extension in ${targetLabel ?? "Chrome"}: ${error instanceof Error ? error.message : String(error)}`,
+				`Could not register the extension in ${targetLabel ?? browserName}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}
@@ -177,7 +179,9 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	}
 	if (loaded.length > 0) {
 		console.log("");
-		console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
+		console.log(
+			`Optional: \`omp config set browser.relay true\` makes the browser tool drive this ${browserName} by default.`,
+		);
 		return;
 	}
 	const developerMode = profiles.some(profile => profile.developerMode);
@@ -185,7 +189,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	console.log(
 		targetLabel
 			? `To load the extension manually in ${targetLabel}:`
-			: "No Chrome profile has it loaded yet. Chrome reserves that for you, once:",
+			: `No ${browserName} profile has it loaded yet. ${browserName} reserves that for you, once:`,
 	);
 	console.log(
 		`  open chrome://extensions${developerMode ? "" : ", turn on Developer mode"}, click "Load unpacked" and pick ${dir}`,
@@ -193,5 +197,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	console.log(
 		"From then on omp updates and reloads it by itself. Its toolbar badge shows 'on' while its native host serves the relay.",
 	);
-	console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
+	console.log(
+		`Optional: \`omp config set browser.relay true\` makes the browser tool drive this ${browserName} by default.`,
+	);
 }
