@@ -136,7 +136,6 @@ async function toolSession(
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"bash.direnv": "off",
 			"read.summarize.minTotalLines": 0,
@@ -1392,7 +1391,7 @@ describe("spotlight session entry", () => {
 
 	it("starts nothing while the experiment is off", async () => {
 		const manager = SessionManager.inMemory(await tmpDir());
-		expect(startSpotlightExperiment(Settings.isolated({}), manager)).toBeUndefined();
+		expect(startSpotlightExperiment(Settings.isolated(), manager)).toBeUndefined();
 		expect(entries(manager, SPOTLIGHT_ENTRY.session)).toEqual([]);
 	});
 });

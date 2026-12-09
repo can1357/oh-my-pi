@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces `file`: it distinguishes a job's own output (`output`), a pipeline (`pipe`), and a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can track individual background jobs, read their output by absolute line number, receive exit and output events without keeping the process alive, and cancel a job independently.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

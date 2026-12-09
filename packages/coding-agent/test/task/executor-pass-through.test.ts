@@ -793,7 +793,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				"task.agentIdleTtlMs": 0,
 				// The child spawns the grandchild: the default depth (1) gives only the main session a `task` tool.
 				"task.maxRecursionDepth": 2,
-				"async.enabled": false,
 				"compaction.enabled": false,
 				"retry.enabled": false,
 				"todo.enabled": false,
@@ -843,6 +842,12 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 					});
 					await wakeRequested.promise;
 					await session.agent.waitForIdle();
+					const manager = session.asyncJobManager;
+					const job = manager?.getAllJobs({ ownerId: "Child" }).find(row => row.type === "task");
+					if (!manager || !job) throw new Error("The revived child did not schedule Grand");
+					manager.acknowledgeDeliveries([job.id]);
+					await job.promise;
+					expect(job.status, job.errorText).toBe("completed");
 				},
 				close: () => authStorage.close(),
 			};

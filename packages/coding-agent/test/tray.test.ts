@@ -87,6 +87,7 @@ function ref(id: string, status: AgentRecordLike["status"], createdAt = 0): Agen
 
 function job(id: string, overrides: Partial<AsyncJob> = {}): AsyncJob {
 	return {
+		generation: 1,
 		id,
 		type: "bash",
 		status: "running",

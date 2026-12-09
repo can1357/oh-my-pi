@@ -55,7 +55,7 @@ pub mod utmp;
 
 #[cfg(windows)]
 pub(crate) use crate::sys::spawn::break_console_groups;
-pub(crate) use crate::sys::{fs::host_path, pump::End, relay::Relays};
+pub(crate) use crate::sys::{fs::host_path, pump::{End, os::{OsPipe, pipe as pump_pipe}}, relay::Relays};
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,

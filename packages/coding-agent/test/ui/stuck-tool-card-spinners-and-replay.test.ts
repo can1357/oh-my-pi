@@ -338,17 +338,14 @@ describe("PR 3: tool-card spinners, clocks, and historical replay", () => {
 				hasUI: false,
 				getSessionFile: () => null,
 				getSessionSpawns: () => null,
-				settings: Settings.isolated({
-					"eval.autoBackground.enabled": true,
-					"eval.autoBackground.thresholdMs": 5,
-				}),
+				settings: Settings.isolated(),
 				asyncJobManager: manager,
 			} satisfies ToolSession);
 
 			const frames: EvalToolDetails[] = [];
 			const result = await tool.execute(
 				"eval-fail-1",
-				{ language: "js", code: "console.log('hi')" },
+				{ language: "js", code: "console.log('hi')", timeout: 1.05 },
 				undefined,
 				update => {
 					if (update.details) frames.push(update.details);

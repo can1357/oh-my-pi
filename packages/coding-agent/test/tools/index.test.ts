@@ -239,7 +239,7 @@ describe("createTools", () => {
 	});
 
 	it("grants wait to subagents when explicitly requested", async () => {
-		const settings = { "async.enabled": true };
+		const settings = {};
 		expect(await toolNames({}, settings, ["read", "wait"])).toContain("wait");
 		expect(await toolNames({ taskDepth: 1 }, settings, ["read", "wait"])).toContain("wait");
 	});

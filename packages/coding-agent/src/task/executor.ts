@@ -485,6 +485,8 @@ export function collectIrcPeerRoster(
 
 /** Options for subagent execution */
 export interface ExecutorOptions {
+	backgroundLifecycle?: CreateAgentSessionOptions["backgroundLifecycle"];
+	timedPromotion?: boolean;
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
@@ -2499,7 +2501,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
-							(activeSession?.wakeSources !== undefined || (stepsHeld && !yieldFailed))
+							(activeSession?.wakeSources !== undefined ||
+								(stepsHeld && !yieldFailed) ||
+								(activeSession?.getAsyncJobSnapshot?.({ recentLimit: 0 })?.running.length ?? 0) > 0)
 						) {
 							// Terminal yield while something can still wake the run, or
 							// a step's yield while later steps remain: park the run behind
@@ -3356,23 +3360,17 @@ async function driveSessionToResult(
 					await runYieldLadder();
 					if (
 						!monitor.yieldCalled() &&
-						(monitor.budgetStopRequested() ||
-							session.getLastAssistantMessage()?.stopReason === "error" ||
-							!session.isRunActive)
+						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
 					)
 						break;
 				}
 				// Let the parked yield's turn-stop session abort settle before
 				// prompting again (mirrors waitForBudgetStop).
 				await awaitAbortable(monitor.waitForYieldTurnStop());
-				if (!session.isRunActive) {
-					if (monitor.yieldCalled()) break;
-					continue;
-				}
 				const yielded = monitor.yieldCalled();
 				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
 				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
-					const running = session.getAsyncJobSnapshot()?.running ?? [];
+					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
 						const reminder = prompt.render(subagentJobsBlockTemplate, {
 							count: running.length,
@@ -3387,12 +3385,27 @@ async function driveSessionToResult(
 					}
 				}
 				if (pendingJobs?.mode === "handoff" && (yielded || !structured)) {
-					const jobs = session.handOffBashJobs(pendingJobs.parentId);
+					const jobs = session.handOffBashJobs?.(pendingJobs.parentId) ?? [];
 					if (jobs.length > 0) {
 						handedOffJobs.push(...jobs);
-						// Re-evaluate: the run ends unless something else can still wake it.
-						continue;
+						if (session.isRunActive) continue;
 					}
+				}
+				if (!session.isRunActive) {
+					// An isolated/no-parent subagent cannot leave a writer in a checkout
+					// that is about to disappear. Its finite strict deadline bounds this join.
+					if (!pendingJobs) {
+						const owned = session.asyncJobManager
+							?.getAllJobs({ ownerId: session.getAgentId() })
+							.filter(
+								job => job.status === "running" || (job.status === "cancelled" && job.endTime === undefined),
+							);
+						if (owned?.length) {
+							await awaitAbortable(Promise.all(owned.map(job => job.promise)));
+							continue;
+						}
+					}
+					break;
 				}
 				if (!yielded) {
 					await awaitAbortable(session.waitForRunEnd());
@@ -5951,6 +5964,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
+					backgroundLifecycle: options.backgroundLifecycle,
+					strictJobScope: pendingJobs?.mode !== "handoff",
+					timedPromotion: options.timedPromotion,
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
@@ -6394,6 +6410,27 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// refused launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
+				// A failed turn can bypass the finish/yield barrier. Keep an isolated
+				// checkout under its finite writers until their native deadlines/exit;
+				// disconnect is not a request to kill them.
+				if (
+					worktree !== undefined &&
+					options.backgroundLifecycle !== "interactive" &&
+					monitor.abortKind() !== "shutdown"
+				) {
+					const filter = { ownerId: id };
+					for (;;) {
+						const writers = jobManager
+							.getAllJobs(filter)
+							.filter(
+								job =>
+									job.origin === "shellChild" &&
+									(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
+							);
+						if (!writers.length) break;
+						await Promise.all(writers.map(job => job.promise));
+					}
+				}
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
 				if (!reap.settled) {
 					deferCleanup(reap.completion);

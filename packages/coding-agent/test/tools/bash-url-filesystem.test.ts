@@ -23,8 +23,6 @@ beforeEach(async () => {
 		getSessionFile: () => null,
 		localProtocolOptions,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 		}),
 		getClientBridge: () => undefined,
@@ -165,14 +163,14 @@ describe("bash writes to handler-written URLs", () => {
 			...session,
 			getSessionId: () => tempDir,
 			asyncJobManager: manager,
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
 		} as unknown as ToolSession;
 	});
 
 	afterEach(() => manager.dispose());
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
-		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true, timeout: 0 });
+		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
 
