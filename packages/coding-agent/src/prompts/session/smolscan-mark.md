@@ -24,7 +24,6 @@ The latest turn stays in context verbatim. It is shown for orientation only; do 
 Each cell has a random 6-character ID. A `turn` cell is a whole small turn. Large turns are split into a `dialogue` cell (user and assistant prose) and `tools` cells (tool calls and results). Collapsed cells show only extracted anchors: tools, files, commands, numbers, identifiers, errors.
 
 List ONLY the cells to keep, one per line: the bare ID, optionally followed by `=` and a JSON string note. No brackets, tags, fences, or commentary. Example:
-
 ```
 k3f9qa
 x7m2pd="Bench: median 14.2 ms, p99 28.9 ms after the cache fix in src/cache.ts"

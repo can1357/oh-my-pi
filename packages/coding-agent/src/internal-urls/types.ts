@@ -22,6 +22,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { MCPElicitHandler } from "../mcp/types";
 import type { SessionEntry } from "../session/session-entries";
+import type { SessionStorage } from "../session/session-storage";
 import type { ToolSession } from "../tools";
 import type { ParsedSelector } from "../tools/read-selector";
 import type { CoordinationDetails } from "../tools/details/wait";
@@ -314,6 +315,8 @@ export interface ResolveContext {
 	 * file: those handlers keep their existing in-memory behavior.
 	 */
 	sessionFile?: string;
+	/** Backend of the caller's session transcript and its task transcripts. */
+	sessionStorage?: SessionStorage;
 	/**
 	 * Calling session's stable session-manager id. Sessions that have no
 	 * session file yet (SDK, embedded, `-p`) are only addressable by this id,

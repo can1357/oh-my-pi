@@ -1646,6 +1646,11 @@ export class FileSessionStorage implements SessionStorage {
 	}
 }
 
+/** Returns the backend only when it cannot be replaced with plain file storage. */
+export function customSessionStorage(storage: SessionStorage | undefined): SessionStorage | undefined {
+	return storage && Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ? storage : undefined;
+}
+
 function matchesPattern(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
 	if (pattern.startsWith("*.")) {

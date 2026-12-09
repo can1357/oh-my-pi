@@ -3913,6 +3913,11 @@ export class SessionManager {
 		return this.#sessionDir;
 	}
 
+	/** Backend used to read and write this session's transcript and its child transcripts. */
+	getStorage(): SessionStorage {
+		return this.#storage;
+	}
+
 	/** Designated session storage roots, excluding the incidental parent of an opened file. */
 	getSessionStorageDirs(): readonly string[] {
 		return this.#sessionStorageDirs;

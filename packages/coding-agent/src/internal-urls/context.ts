@@ -55,6 +55,7 @@ export function sessionResolveContext(
 		signal: options.signal,
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
+		sessionStorage: session.sessionManager?.getStorage?.(),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),
