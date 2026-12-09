@@ -12,6 +12,8 @@ export interface TextPiece {
 	readonly t: string;
 	readonly s?: string;
 	readonly href?: string;
+	/** Click action overriding the segment's default; `""` leaves this piece non-interactive. */
+	readonly act?: string;
 }
 
 /** A named icon glyph (the first of several the preset has) in a style. */
@@ -27,6 +29,8 @@ export interface IconPiece {
 	/** Only the glyph's lead up to its first space (`◒ high` → `◒`). */
 	readonly lead?: boolean;
 	readonly href?: string;
+	/** Click action overriding the segment's default; `""` leaves this piece non-interactive. */
+	readonly act?: string;
 }
 
 /** Extension statuses (their SGR kept), joined by a dim dot, in the `s` color. */

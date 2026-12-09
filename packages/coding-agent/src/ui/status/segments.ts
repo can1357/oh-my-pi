@@ -113,17 +113,17 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 	if (facts.autoThinking) {
 		// Keep the auto indicator on a resolved level so it reads differently from a pinned one.
 		return [
-			{ icon: "thinking.autoPending", s },
-			{ t: facts.autoResolvedLevel ?? "auto", s },
+			{ icon: "thinking.autoPending", s, act: "thinking.cycle" },
+			{ t: facts.autoResolvedLevel ?? "auto", s, act: "thinking.cycle" },
 		];
 	}
 	const level = facts.thinkingLevel ?? "off";
 	if (level === "off")
 		return [
-			{ icon: "status.disabled", s },
-			{ t: "off", s },
+			{ icon: "status.disabled", s, act: "thinking.cycle" },
+			{ t: "off", s, act: "thinking.cycle" },
 		];
-	return [{ icon: `thinking.${level}`, else: level, s, space: "none" }];
+	return [{ icon: `thinking.${level}`, else: level, s, space: "none", act: "thinking.cycle" }];
 }
 
 /**
@@ -198,13 +198,14 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after", act: "thinking.cycle" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
 				else: `${resolved} `,
 				lead: true,
 				s: look,
+				act: "thinking.cycle",
 			});
 		}
 	} else pieces.push({ icon: "model", s: look });
@@ -222,7 +223,7 @@ function modelSeg(input: SegInput): SegView {
 		pieces.push({ icon, s: look, space: "before" });
 		spans.push(span(` ${input.symbols.icon(icon)}`, native));
 	}
-	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none" }, ...thinking);
+	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none", act: "" }, ...thinking);
 	const level = showLevel ? thinkingWord(facts) : undefined;
 	if (level !== undefined) spans.push(span(" · ", "dim"), span(level, thinkingToken(level)));
 	if (facts.slowModeLabel) {

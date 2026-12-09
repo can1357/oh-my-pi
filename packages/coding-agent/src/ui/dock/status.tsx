@@ -85,7 +85,7 @@ export class StatusHudModel {
 	readonly occupied: Accessor<boolean> = () =>
 		this.current() !== undefined ||
 		this.idleTrailer() !== undefined ||
-		(this.todo?.compact() === true && this.todo.window() !== undefined);
+		(this.todo?.folded() === true && this.todo.window() !== undefined);
 }
 
 /** See the module docs. */
@@ -124,6 +124,10 @@ export function StatusHud(props: { readonly model: StatusHudModel }): JSXNode {
 			align="center"
 			gap="sm"
 			term={{ status: model, role: "omp.hud.activity" }}
+			onAction={act => {
+				if (act === "todo.toggle") model.todo?.onToggle?.();
+				else if (act === "todo.close") model.todo?.onClose?.();
+			}}
 		>
 			{() => model.current() !== undefined && status}
 			{caption}

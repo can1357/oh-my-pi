@@ -504,7 +504,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
-				if (tracking === "off") backend.clearHover();
+				backend.setPointerActive(tracking !== "off");
 			},
 			scroll: by => backend.scroll(by),
 			openSearch: () => backend.openSearch(),

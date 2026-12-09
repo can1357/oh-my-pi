@@ -317,6 +317,10 @@ export interface ComposerOptions {
 	readonly imeSafeCursor?: boolean;
 	/** Symbol lookup for chip glyphs (the theme's `symbols.symbol`). */
 	readonly symbol?: (key: string) => string;
+	/** Called when the user clicks inside the composer area to restore keyboard focus to `field`. */
+	readonly onFocus?: () => void;
+	/** Suppresses terminal pointer hits while an overlay or blocking dock dialog holds input. */
+	readonly pointerBlocked?: Accessor<boolean>;
 	readonly onSubmit?: (text: string, richText: readonly RichTextPart[]) => void;
 }
 
@@ -2747,6 +2751,7 @@ export class Composer {
 			...(this.#borderFaint() ? { borderFaint: true } : {}),
 			...(this.#imeSafeCursor() && this.#caret() === "terminal" ? { imeSafeCursor: true } : {}),
 			...(this.#faint() ? { faint: true } : {}),
+			...(this.#options.pointerBlocked?.() ? { blocked: true } : {}),
 		}));
 
 		const modeChip = (): JSXNode => {
@@ -3132,6 +3137,8 @@ export class Composer {
 				onAction={(act, event) => {
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
+					} else if (act === "composer.focus") {
+						this.#options.onFocus?.();
 					} else if (act === "composer.to.clear") {
 						this.clearAddress();
 					} else if (!this.#actionHandlers.some(handler => handler(act, event.value))) {

@@ -13,10 +13,14 @@ import { propsOf, termOf } from "@oh-my-pi/pi-coding-agent/ui/styles/panels/comm
 import type { TspMenuEntry } from "@oh-my-pi/pi-wire";
 
 /** The fake-context members the btw controller reaches on the shell. */
-export function btwShellMembers(shell: Shell): Pick<InteractiveModeContext, "shell" | "present" | "transcriptBlocks"> {
+export function btwShellMembers(
+	shell: Shell,
+): Pick<InteractiveModeContext, "shell" | "present" | "transcriptBlocks" | "chromeBlocked"> {
 	return {
 		shell,
 		transcriptBlocks: new WeakMap(),
+		chromeBlocked: () =>
+			shell.overlays.open() || shell.dock.slot("approval").occupied() || shell.dock.slot("ask").occupied(),
 		present(factory, options?: PresentOptions): TranscriptBlock {
 			const block = options?.before
 				? shell.transcript.insertBefore(options.before, factory)

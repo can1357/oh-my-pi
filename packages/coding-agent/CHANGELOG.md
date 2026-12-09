@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added fullscreen terminal mouse hover and click interactions for status bar segments (model, thinking level, context usage, CWD copy, subagents, background jobs), the running `[stop]` control, TODO HUD, queued messages, `/btw` inline overlay, and composer focus recovery ([#22334](https://github.com/can1357/oh-my-pi/pull/22334) by [@ltlly](https://github.com/ltlly))
 - Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
 - Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
 - Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.

@@ -13059,13 +13059,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isUserAuthoredQueuedMessage,
 		);
 		const steering = [...sent, ...this.agent.peekSteeringQueue().filter(isUserAuthoredQueuedMessage)];
-		const followUp = [...this.agent.peekDeliveringMessages("followUp"), ...this.agent.peekFollowUpQueue()].filter(
-			isUserAuthoredQueuedMessage,
-		);
+		const deliveringFollowUp = this.agent.peekDeliveringMessages("followUp").filter(isUserAuthoredQueuedMessage);
+		const followUp = [...deliveringFollowUp, ...this.agent.peekFollowUpQueue().filter(isUserAuthoredQueuedMessage)];
 		return {
 			steering: steering.map(queueChipText),
 			followUp: followUp.map(queueChipText),
 			liveSteered: sent.length,
+			...(deliveringFollowUp.length > 0 ? { deliveringFollowUp: deliveringFollowUp.length } : {}),
 			richText: { steering: steering.map(queueChipRichText), followUp: followUp.map(queueChipRichText) },
 		};
 	}
@@ -13141,8 +13141,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	takeQueuedMessage(text: string, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
 		const index = this.#findQueuedUserMessage(selected, text);
-		if (index < 0) return undefined;
+		return index < 0 ? undefined : this.#takeQueuedUserAt(queue, selected, index);
+	}
 
+	/**
+	 * Remove the queued user message at visible snapshot index `visibleIndex` in `queue`
+	 * (accounting for leading live-steered/delivering entries); undefined when locked or out of range.
+	 */
+	takeQueuedMessageAt(queue: "steering" | "followUp", visibleIndex: number): RestoredQueuedMessage | undefined {
+		if (!Number.isInteger(visibleIndex) || visibleIndex < 0) return undefined;
+		const locked =
+			queue === "steering"
+				? [...this.agent.peekLiveSteeredMessages(), ...this.agent.peekDeliveringMessages("steering")].filter(
+						isUserAuthoredQueuedMessage,
+					).length
+				: this.agent.peekDeliveringMessages("followUp").filter(isUserAuthoredQueuedMessage).length;
+		if (visibleIndex < locked) return undefined;
+		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
+		const index = this.#findQueuedUserMessageAt(selected, visibleIndex - locked);
+		return index < 0 ? undefined : this.#takeQueuedUserAt(queue, selected, index);
+	}
+
+	#takeQueuedUserAt(
+		queue: "steering" | "followUp",
+		selected: readonly AgentMessage[],
+		index: number,
+	): RestoredQueuedMessage {
 		const removed = selected[index];
 		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
 		this.#reconcileQueuedMessageDrain();
@@ -13158,8 +13182,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	promoteQueuedMessage(text: string): boolean {
 		const followUp = this.agent.peekFollowUpQueue();
 		const index = this.#findQueuedUserMessage(followUp, text);
-		if (index < 0) return false;
+		return index < 0 ? false : this.#promoteFollowUpAt(followUp, index);
+	}
 
+	/**
+	 * Move the user follow-up at visible snapshot index `visibleIndex` (skipping leading
+	 * delivering entries) to the end of the steering queue; false when locked or out of range.
+	 */
+	promoteQueuedMessageAt(visibleIndex: number): boolean {
+		if (!Number.isInteger(visibleIndex) || visibleIndex < 0) return false;
+		const locked = this.agent.peekDeliveringMessages("followUp").filter(isUserAuthoredQueuedMessage).length;
+		if (visibleIndex < locked) return false;
+		const followUp = this.agent.peekFollowUpQueue();
+		const index = this.#findQueuedUserMessageAt(followUp, visibleIndex - locked);
+		return index < 0 ? false : this.#promoteFollowUpAt(followUp, index);
+	}
+
+	#promoteFollowUpAt(followUp: readonly AgentMessage[], index: number): boolean {
 		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
 		const message = promoted[promoted.length - 1];
 		// Plain user turns opt into model-side emphasis. Collab prompts are already
@@ -13174,6 +13213,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowQueuedMessageDrainRetry();
 		this.#scheduleIdleQueueDrain();
 		return true;
+	}
+
+	/** Locate the `pendingIndex`-th user-authored message inside `queue`; -1 when out of range. */
+	#findQueuedUserMessageAt(queue: readonly AgentMessage[], pendingIndex: number): number {
+		if (pendingIndex < 0) return -1;
+		let seen = 0;
+		for (let i = 0; i < queue.length; i++) {
+			if (!isUserAuthoredQueuedMessage(queue[i])) continue;
+			if (seen++ === pendingIndex) return i;
+		}
+		return -1;
 	}
 
 	/**

@@ -19,6 +19,7 @@ import { terminalPaddingX } from "../terminal-padding";
 import { FEED_MODEL_BADGE_WIDTH, previewLine } from "../../../utils/render-utils";
 import { keyLabel } from "../../keys/hints";
 import { type SubagentCall, type SubagentEntry, type SubagentHudModel, subagentLayout } from "../../dock/subagents";
+import { hoverHighlight } from "../hover";
 import { termOf } from "../messages/fill";
 import { styledModelBadge } from "../tools/agent-common";
 
@@ -98,17 +99,22 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 	const gap = content - visibleWidth(title) - visibleWidth(hint);
 	const rows = ["", `${pad}${hint && gap >= 2 ? `${title}${" ".repeat(gap)}${hint}` : title}`];
 	const hits: Hit[] = [];
+	const hoveredAct = cx.hovered(node)?.act;
 	const shown = entries.slice(0, layout.items);
 	const live = preview && shown.some(entry => entry.call?.live && entry.call.startedAt !== undefined);
 	const now = live ? cx.now() : 0;
 	shown.forEach((entry, index) => {
 		const last = index === shown.length - 1;
 		const top = rows.length;
+		const act = `subagents.focus=${entry.id}`;
+		const hovered = hoveredAct === act;
 		const branch = `${dim(symbols.symbol(last ? "tree.last" : "tree.branch"))} `;
-		rows.push(`${pad}${truncate(` ${branch}${headLine(theme, entry, rowWidth)}`, content, "")}`);
+		const head = truncate(` ${branch}${headLine(theme, entry, rowWidth)}`, content, "");
+		rows.push(`${pad}${hovered ? hoverHighlight(theme, head) : head}`);
 		if (preview && entry.call) {
 			const hang = last ? "   " : `${dim(symbols.symbol("tree.vertical"))}  `;
-			rows.push(`${pad}${truncate(` ${hang}${callLine(theme, entry.call, rowWidth, now)}`, content, "")}`);
+			const detail = truncate(` ${hang}${callLine(theme, entry.call, rowWidth, now)}`, content, "");
+			rows.push(`${pad}${hovered ? hoverHighlight(theme, detail) : detail}`);
 		}
 		hits.push({
 			row: top,
@@ -116,11 +122,13 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 			width: cx.width,
 			height: rows.length - top,
 			node,
-			act: `subagents.focus=${entry.id}`,
+			act,
 		});
 	});
 	if (layout.toggle) {
 		const label = layout.toggle === "expand" ? `… ${entries.length - layout.items} more — expand` : "… show less";
+		const hovered = hoveredAct === "subagents.toggle";
+		const line = truncate(` ${dim(label)}`, content, "");
 		hits.push({
 			row: rows.length,
 			col: 0,
@@ -129,9 +137,14 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 			node,
 			act: "subagents.toggle",
 		});
-		rows.push(`${pad}${truncate(` ${dim(label)}`, content, "")}`);
+		rows.push(`${pad}${hovered ? hoverHighlight(theme, line) : line}`);
 	}
-	return { rows, hits };
+	return {
+		rows,
+		hits: cx.pointer
+			? [{ row: 1, col: 0, width: cx.width, height: rows.length - 1, node, item: "panel" }, ...hits]
+			: hits,
+	};
 }
 
 defineRolePainter("col", "omp.hud.subagents", paintSubagents);

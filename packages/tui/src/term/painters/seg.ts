@@ -4,7 +4,7 @@
  * ellipsis, or at the start when the `term` look says `truncate: "start"`
  * (paths, whose tail is what matters).
  */
-import type { TspSegProps, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCommonProps, TspSegProps, TspTone } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import { truncate, truncateStart } from "../../text/width";
 import type { Theme } from "../../theme/contract";
@@ -17,7 +17,7 @@ export interface SegTermLook {
 	readonly truncate?: "start" | "end";
 }
 
-type SegProps = TspSegProps & { tone?: TspTone; term?: SegTermLook };
+type SegProps = TspSegProps & TspCommonProps & { tone?: TspTone; term?: SegTermLook };
 
 /** The segment's full row: icon (tinted by tone) and spans; "" when it shows nothing. */
 export function segText(theme: Theme, props: SegProps): string {
@@ -37,7 +37,12 @@ function paintSeg(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as SegProps;
 	const text = segText(cx.theme, props);
 	if (!text) return EMPTY_BLOCK;
-	return { rows: [cutSeg(text, cx.width, props.term, cx.theme.symbols.ellipsis)] };
+	let row = cutSeg(text, cx.width, props.term, cx.theme.symbols.ellipsis);
+	if (props.actions?.click && cx.hovered(node)) {
+		const fill = (cx.theme as { bgFill?: (color: string, text: string) => string }).bgFill;
+		row = fill ? fill.call(cx.theme, "selectedBg", row) : cx.theme.bg("selectedBg", row);
+	}
+	return { rows: [row] };
 }
 
 definePainter("seg", paintSeg);

@@ -12,7 +12,7 @@
  * - `omp.status.hook` (`text`): one extension status.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { statusRow } from "@oh-my-pi/pi-tui/term/painters/status";
@@ -36,6 +36,7 @@ import { BRAND_FADE_MS } from "../../status/facts";
 import type { IconPiece, LookPiece, SegLook } from "../../status/look";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import type { StatusBarLook, StatusHookLook, StatusPanelLook } from "../../status/status-line";
+import { hoverHighlight } from "../hover";
 
 /** Paints look pieces under one theme and session accent. */
 class LookPainter {
@@ -202,12 +203,56 @@ export function plainSeparator(style: StatusLineSeparatorStyle, theme: Theme): {
 	}
 }
 
+function pieceAction(piece: LookPiece, fallback: string | undefined): string | undefined {
+	if ("act" in piece && piece.act !== undefined) return piece.act || undefined;
+	return fallback;
+}
+
 function paintSegLook(node: UiNode, cx: PaintContext): Block {
-	const props = node.props() as { term?: SegLook };
+	const props = node.props() as { term?: SegLook; actions?: { readonly click?: string } };
 	const look = props.term;
 	if (!look) return EMPTY_BLOCK;
-	const row = new LookPainter(cx, look.title).row(look, cx.width);
-	return row ? { rows: [row] } : EMPTY_BLOCK;
+	const defaultAct = props.actions?.click;
+	const hasSubActions = look.pieces.some(piece => "act" in piece && piece.act !== undefined);
+	const painter = new LookPainter(cx, look.title);
+	if (!hasSubActions) {
+		const row = painter.row(look, cx.width);
+		if (!row) return EMPTY_BLOCK;
+		const styled = defaultAct && cx.hovered(node) ? hoverHighlight(cx.theme, row) : row;
+		return { rows: [styled] };
+	}
+
+	const hoveredAct = cx.hovered(node)?.act;
+	const renderedPieces: { readonly text: string; readonly width: number; readonly act: string | undefined }[] = [];
+	let col = 0;
+	const hits: Hit[] = [];
+	for (const piece of look.pieces) {
+		const raw = painter.piece(piece);
+		const w = visibleWidth(raw);
+		const act = pieceAction(piece, defaultAct);
+		if (w > 0 && act) {
+			const prev = hits.at(-1);
+			if (prev && prev.act === act && prev.col + prev.width === col) {
+				hits[hits.length - 1] = { ...prev, width: prev.width + w };
+			} else {
+				hits.push({ row: 0, col, width: w, height: 1, node, act });
+			}
+		}
+		renderedPieces.push({ text: raw, width: w, act });
+		col += w;
+	}
+	if (col === 0) return EMPTY_BLOCK;
+	const full = renderedPieces
+		.map(piece => (piece.act && hoveredAct === piece.act ? hoverHighlight(cx.theme, piece.text) : piece.text))
+		.join("");
+	const row = col <= cx.width ? full : truncate(full, cx.width, cx.theme.symbols.ellipsis);
+	const clipped: Hit[] = [];
+	for (const hit of hits) {
+		if (hit.col >= cx.width) continue;
+		const width = Math.min(hit.width, cx.width - hit.col);
+		if (width > 0) clipped.push(width === hit.width ? hit : { ...hit, width });
+	}
+	return clipped.length > 0 ? { rows: [row], hits: clipped } : { rows: [row] };
 }
 
 function paintBar(node: UiNode, cx: PaintContext): Block {

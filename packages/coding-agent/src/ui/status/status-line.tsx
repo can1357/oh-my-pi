@@ -144,7 +144,27 @@ export interface StatusLineProps {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
 	readonly placement: Accessor<StatusPlacement>;
+	/** Click action from a status segment (model, thinking, context, path, subagents, …). */
+	readonly onAction?: (act: string) => void;
 }
+
+/** Click actions owned by status-bar segments. */
+const STATUS_SEG_ACTIONS: Readonly<Record<string, string>> = {
+	model: "status.model",
+	context_pct: "status.context",
+	context_total: "status.context",
+	path: "status.path",
+	git: "status.git",
+	cost: "status.cost",
+	usage: "status.usage",
+	cache: "status.cache",
+	session: "status.cache",
+	session_name: "status.cache",
+	tree: "status.tree",
+	subagents: "status.subagents",
+	"subagent-badge": "status.subagents",
+	jobs: "status.jobs",
+};
 
 /** The status line's terminal chrome around a composer, drawn on demand. */
 export interface StatusChrome {
@@ -253,13 +273,23 @@ export function createStatusLine(props: StatusLineProps): {
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
-			const row = cx.paint(tops[attachment], width).rows[0];
-			return row ? { content: row, width: visibleWidth(row) } : undefined;
+			const block = cx.paint(tops[attachment], width);
+			const row = block.rows[0];
+			if (!row) return undefined;
+			return {
+				content: row,
+				width: visibleWidth(row),
+				...(block.hits && block.hits.length > 0 ? { hits: block.hits } : {}),
+			};
 		},
 		bottomBar: (cx, groups, width) => cx.paint(bottoms[groups], width).rows[0] ?? "",
 	};
 	const panel = (
-		<col role="omp.status.panel" term={(): StatusPanelLook => ({ placement: props.placement() })}>
+		<col
+			role="omp.status.panel"
+			term={(): StatusPanelLook => ({ placement: props.placement() })}
+			onAction={act => props.onAction?.(act)}
+		>
 			<status
 				key="bar"
 				ref={node => {
@@ -275,6 +305,7 @@ export function createStatusLine(props: StatusLineProps): {
 				<For each={keys}>
 					{key => {
 						const seg = () => byKey().get(key);
+						const click = STATUS_SEG_ACTIONS[key];
 						return (
 							<seg
 								key={key}
@@ -289,6 +320,7 @@ export function createStatusLine(props: StatusLineProps): {
 								icon={() => seg()?.icon}
 								tone={() => seg()?.tone}
 								title={() => seg()?.title}
+								actions={click ? { click } : undefined}
 								term={() => seg()?.look}
 							>
 								<Show when={() => seg()?.motion}>{motion => <SegMotionNode motion={motion} />}</Show>

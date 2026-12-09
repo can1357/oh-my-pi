@@ -317,6 +317,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			return editorAreaDialog;
 		}),
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
+		chromeBlocked: vi.fn(() => frame.chromeBlocked() || (editorAreaDialog !== undefined && !editorAreaDialog.closed)),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncExtensionLinks: vi.fn(),

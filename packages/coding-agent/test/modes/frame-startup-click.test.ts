@@ -8,6 +8,7 @@ import { AppFrame } from "../../src/modes/interactive/frame";
 import { predictedStatusLine } from "../../src/modes/interactive/status-prediction";
 import type { ComposerBarRoutes } from "../../src/ui/status/composer-facts";
 import { initTheme } from "../../src/ui/theme/service";
+import { createModeTerminal } from "../helpers/mode-terminal";
 import { nativeShell } from "../helpers/native-shell";
 
 const prediction = predictedStatusLine(
@@ -90,4 +91,40 @@ it("drops a click on the predicted bar when the mode stops before its input is r
 	frame.releaseStartupInput();
 	frame.releaseStartupInput({ replay: true });
 	expect(routes["status.model"]).not.toHaveBeenCalled();
+});
+
+it("replays a terminal startup click on status.path through terminalActions instead of native actions", async () => {
+	initTheme();
+	const term = createModeTerminal({ columns: 100, rows: 20 });
+	const frame = term.frame;
+	frame.screen.set("fullscreen");
+	frame.setShape("pi");
+	frame.setStatusLine(prediction, null);
+	await frame.start({ resizeScrollback: "rebuild" });
+	try {
+		await term.waitFor(rows => rows.some(row => row.includes("/tmp") && row.includes("Prophet 9")));
+		const lines = term.screen();
+		const row = lines.findIndex(line => line.includes("/tmp"));
+		expect(row).toBeGreaterThan(-1);
+		const col = Bun.stringWidth(lines[row]!.slice(0, lines[row]!.indexOf("/tmp")));
+		term.mouse({ x: col + 1, y: row, button: "left", action: "press" });
+		term.mouse({ x: col + 1, y: row, button: "left", action: "release" });
+		await term.settle();
+
+		const routes = sessionRoutes();
+		const copyPath = vi.fn();
+		frame.setStatusLine(prediction, {
+			actions: routes,
+			terminalActions: { "status.path": copyPath },
+		});
+		expect(copyPath).not.toHaveBeenCalled();
+		expect(routes["status.path"]).not.toHaveBeenCalled();
+
+		frame.releaseStartupInput({ replay: true });
+		expect(copyPath).toHaveBeenCalledTimes(1);
+		expect(routes["status.path"]).not.toHaveBeenCalled();
+	} finally {
+		await frame.shell.stop();
+		term.dispose();
+	}
 });

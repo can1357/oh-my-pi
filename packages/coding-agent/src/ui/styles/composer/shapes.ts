@@ -15,7 +15,7 @@
  * prompt, a chip docked on the top rule) and/or as a bar under the composer
  * (`bottomBar`, after a blank row when `bottomBarGap`).
  */
-import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { BoxGlyphs, Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
@@ -24,6 +24,8 @@ export interface ComposerStatusContent {
 	readonly content: string;
 	/** Cells of `content`. */
 	readonly width: number;
+	/** Hit regions inside `content`, relative to its left edge. */
+	readonly hits?: readonly Hit[];
 }
 
 /** Where a shape's top chrome carries the status line. */
@@ -121,6 +123,46 @@ export interface ComposerShape {
 	bottom?(cx: ComposerChromeContext): string | undefined;
 }
 
+/** Truncated content, visible width and starting column of a `top-rule-chip` status. */
+function topRuleChip(
+	cx: ComposerChromeContext,
+): { readonly content: string; readonly width: number; readonly col: number } | undefined {
+	const { width, status } = cx;
+	if (!status || status.width <= 0 || width <= 2) return undefined;
+	let content = status.content;
+	let chip = status.width;
+	if (chip > width - 2) {
+		content = truncate(content, width - 2);
+		chip = visibleWidth(content);
+	}
+	return { content, width: chip, col: Math.max(0, width - chip - 1) };
+}
+
+/** Where `shape`'s top chrome places `cx.status`, in cells from column 0; undefined when none is shown. */
+export function topStatusPlacement(
+	shape: ComposerShape,
+	cx: ComposerChromeContext,
+): { readonly col: number; readonly maxWidth: number } | undefined {
+	const status = cx.status;
+	if (!status || !status.content) return undefined;
+	switch (shape.statusAttachment) {
+		case "top-band":
+			return { col: 0, maxWidth: cx.width };
+		case "top-border": {
+			const fill = Math.max(0, cx.width - (cx.paddingX + 1) * 2);
+			const maxWidth =
+				status.width <= fill ? status.width : visibleWidth(truncate(status.content, Math.max(0, fill - 1)));
+			return { col: cx.paddingX + 1, maxWidth };
+		}
+		case "top-rule-chip": {
+			const chip = topRuleChip(cx);
+			return chip ? { col: chip.col, maxWidth: chip.width } : undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
 /** Paint a shape's content rows for surfaces that do not position a terminal caret. */
 export function composerRowLines(shape: ComposerShape, cx: ComposerRowContext): readonly string[] {
 	const rendered = shape.row(cx);
@@ -181,15 +223,10 @@ export function caretOverflow(shape: ComposerShape, paddingX: number): number {
 
 /** A full-width rule, with the status docked against its right end. */
 function topRule(cx: ComposerChromeContext): string {
-	const { box, width, status } = cx;
-	if (status && status.width > 0 && width > 2) {
-		let content = status.content;
-		let chip = status.width;
-		if (chip > width - 2) {
-			content = truncate(content, width - 2);
-			chip = visibleWidth(content);
-		}
-		return cx.border(box.horizontal.repeat(Math.max(0, width - chip - 1))) + content + cx.border(box.horizontal);
+	const { box, width } = cx;
+	const chip = topRuleChip(cx);
+	if (chip) {
+		return cx.border(box.horizontal.repeat(chip.col)) + chip.content + cx.border(box.horizontal);
 	}
 	return cx.border(box.horizontal.repeat(width));
 }
