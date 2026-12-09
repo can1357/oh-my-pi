@@ -114,7 +114,7 @@ function kindRows(
 		case "tree":
 			return treeRows(p.nodes as readonly TspTreeNode[] | undefined, cap);
 		case "json":
-			return Math.min(cap, jsonLines(p.value, typeof p.open === "number" ? p.open : 0).length);
+			return Math.min(cap, jsonLines(p.value, { open: typeof p.open === "number" ? p.open : 0 }).lines.length);
 		case "checklist": {
 			let rows = 0;
 			for (const phase of (p.phases as readonly { collapsed?: boolean; items: readonly unknown[] }[] | undefined) ??
