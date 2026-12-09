@@ -38,6 +38,8 @@
 - `tab.screenshot` retries once when the page has not committed a frame right after a navigation, scroll or resize
 - Tool command `--help` now lists map parameters as `<JSON_OBJECT>` flags, and those flags accept a JSON object ([#22307](https://github.com/can1357/oh-my-pi/issues/22307))
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
+- The connection line now shows when you open an agent whose request is already waiting or stalled
+- A reply whose stream answered and then sent nothing now keeps its "stream silent" note
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `/new`, `/resume` and extension session switches dropping the widgets and terminal input listeners extensions register in `session_switch`, clearing the outgoing ones even when the switch was cancelled, and leaving the previous session's widgets, focused subagent, or busy indicator behind ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
 - `/debug` now runs against the agent you are viewing instead of the main session only: report bundles (now including `request.txt`), the raw SSE viewer, `/debug request`, the connection line and F5 restart work for a focused subagent, including one running on a worker thread

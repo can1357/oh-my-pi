@@ -405,6 +405,7 @@ export class SessionFocusController {
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);
+			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
 				if (generation !== this.#attachGeneration) return;
 				await this.ctx.eventController.handleEvent(event);

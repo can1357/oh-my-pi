@@ -199,11 +199,21 @@ export class RequestTrace {
 		return this.#endedAt === undefined && (this.#restartPending || this.#stall.signal.aborted);
 	}
 
-	/** Longest silence between data frames up to `now`, the open one included. */
+	/** Longest silence between data frames up to `now`, the open one (since the last frame or the headers) included. */
 	longestSilence(now = Date.now()): number {
-		const end = this.#endedAt ?? now;
-		const open = this.#lastFrameAt === undefined ? 0 : end - this.#lastFrameAt;
+		const since = this.#silentSince;
+		const open = since === undefined ? 0 : (this.#endedAt ?? now) - since;
 		return Math.max(this.#longestGapMs, open);
+	}
+
+	/**
+	 * Since when the open stream has been silent: its latest data frame, or its
+	 * response headers when no frame followed them (a stream that answered and
+	 * then hung). The wait from headers to a first frame is the first-token time,
+	 * not silence.
+	 */
+	get #silentSince(): number | undefined {
+		return this.#lastFrameAt ?? this.#response?.at;
 	}
 
 	/** Data frames per second over the last `seconds` (at most 60) whole seconds up to `now`, oldest first. */
@@ -358,9 +368,8 @@ export class RequestTrace {
 	#recordRetry(retry: ProviderRetry): void {
 		if (this.#endedAt !== undefined) return;
 		// The failed attempt's last silence counts; the next attempt starts clean.
-		if (this.#lastFrameAt !== undefined) {
-			this.#longestGapMs = Math.max(this.#longestGapMs, retry.at - this.#lastFrameAt);
-		}
+		const since = this.#silentSince;
+		if (since !== undefined) this.#longestGapMs = Math.max(this.#longestGapMs, retry.at - since);
 		this.retries.push(retry);
 		this.#response = undefined;
 		this.#firstFrameAt = undefined;
