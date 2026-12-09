@@ -21,7 +21,7 @@ use fontdue::{Font, FontSettings, Metrics};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use resvg::usvg::fontdb::{FaceInfo, ID, Source, Stretch, Style, Weight};
-use ttf_parser::{Face, Tag, cmap};
+use ttf_parser::{Face, PlatformId, Tag, cmap};
 
 use crate::{svg::system_font_db, task};
 
@@ -57,46 +57,67 @@ const DIM_OFF: u32 = 0x0f;
 /// newline runs to it.
 const FULL_BLOCK: u32 = 0x2588;
 
+struct LoadedFace {
+	font: Font,
+	/// `cmap` bytes copied from the same font snapshot as `font`, so lookup IDs
+	/// stay aligned with `font`'s glyph table even if the file changes on disk.
+	cmap: Box<[u8]>,
+}
+
 struct SystemFace {
 	id:       ID,
 	/// Reject non-covering faces without loading all of their glyph outlines.
 	cmap:     OnceLock<Option<Box<[u8]>>>,
-	outlines: OnceLock<Option<Font>>,
+	outlines: OnceLock<Option<LoadedFace>>,
 }
 
 impl SystemFace {
 	fn covers(&self, chars: &[char]) -> bool {
-		let Some(table) = self
+		let Some(subtable) = self
 			.cmap
 			.get_or_init(|| read_cmap(self.id))
 			.as_deref()
 			.and_then(cmap::Table::parse)
+			.and_then(select_unicode_subtable)
 		else {
 			return false;
 		};
-		if !chars.iter().all(|&ch| {
-			table
-				.subtables
-				.into_iter()
-				.any(|subtable| subtable.is_unicode() && subtable.glyph_index(ch as u32).is_some())
-		}) {
+		if !chars
+			.iter()
+			.all(|&ch| unicode_glyph_index(subtable, ch).is_some())
+		{
 			return false;
 		}
 
-		self
+		let Some(loaded) = self
 			.outlines
 			.get_or_init(|| {
 				system_font_db().with_face_data(self.id, |data, collection_index| {
-					Font::from_bytes(data, FontSettings {
+					let cmap = Face::parse(data, collection_index)
+						.ok()?
+						.raw_face()
+						.table(Tag::from_bytes(b"cmap"))
+						.map(Box::from)?;
+					let font = Font::from_bytes(data, FontSettings {
 						collection_index,
 						load_substitutions: false,
 						..FontSettings::default()
 					})
-					.ok()
+					.ok()?;
+					Some(LoadedFace { font, cmap })
 				})?
 			})
 			.as_ref()
-			.is_some_and(|font| chars.iter().all(|&ch| glyph_metrics(font, ch).is_some()))
+		else {
+			return false;
+		};
+		let Some(subtable) = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)
+		else {
+			return false;
+		};
+		chars
+			.iter()
+			.all(|&ch| glyph_metrics(&loaded.font, subtable, ch).is_some())
 	}
 }
 
@@ -263,9 +284,41 @@ const fn needs_glyph(ch: char) -> bool {
 	ch as u32 != FULL_BLOCK && !ch.is_whitespace() && !ch.is_control()
 }
 
-fn glyph_metrics(font: &Font, ch: char) -> Option<(u16, Metrics)> {
-	let index = font.lookup_glyph_index(ch);
-	if index == 0 {
+/// Select the single preferred base Unicode `cmap` subtable per OpenType
+/// guidance: full-repertoire Unicode `(0,4)` / Windows `(3,10)` before BMP
+/// `(0,3)` / `(3,1)`, before other Unicode subtables, ignoring Format 14
+/// variation-sequence tables and non-Unicode (e.g. Mac Roman) tables.
+fn select_unicode_subtable(table: cmap::Table<'_>) -> Option<cmap::Subtable<'_>> {
+	table
+		.subtables
+		.into_iter()
+		.filter(|s| {
+			s.is_unicode()
+				&& !matches!(
+					s.format,
+					cmap::Format::UnicodeVariationSequences(_) | cmap::Format::MixedCoverage
+				)
+		})
+		.min_by_key(|s| match (s.platform_id, s.encoding_id) {
+			(PlatformId::Unicode, 4) | (PlatformId::Windows, 10) => 0u8,
+			(PlatformId::Unicode, 3) | (PlatformId::Windows, 1) => 1u8,
+			_ => 2u8,
+		})
+}
+
+fn unicode_glyph_index(subtable: cmap::Subtable<'_>, ch: char) -> Option<u16> {
+	// Look up glyph IDs from the selected Unicode subtable rather than
+	// `fontdue::Font::lookup_glyph_index`, which merges every cmap subtable in
+	// order and lets trailing Mac Roman tables overwrite U+0080..=U+00FF.
+	subtable
+		.glyph_index(ch as u32)
+		.map(|gid| gid.0)
+		.filter(|&index| index != 0)
+}
+
+fn glyph_metrics(font: &Font, subtable: cmap::Subtable<'_>, ch: char) -> Option<(u16, Metrics)> {
+	let index = unicode_glyph_index(subtable, ch)?;
+	if index >= font.glyph_count() {
 		return None;
 	}
 	let metrics = font.metrics_indexed(index, 1.0);
@@ -612,6 +665,7 @@ fn render_indexed(
 	height: usize,
 	content_height: usize,
 	font: &Font,
+	subtable: cmap::Subtable<'_>,
 	mut glyphs: HashMap<char, Glyph>,
 ) -> Vec<u8> {
 	let grid = layout.grid;
@@ -623,7 +677,15 @@ fn render_indexed(
 	let (ascent, line_height) = font
 		.horizontal_line_metrics(1.0)
 		.map_or((0.8, 1.0), |line| (line.ascent, (line.ascent - line.descent).max(1.0)));
-	let narrow_width = font.metrics('M', 1.0).advance_width.max(0.6);
+	let m_index = unicode_glyph_index(subtable, 'M')
+		.filter(|&index| index < font.glyph_count())
+		.unwrap_or(0);
+	let narrow_width = if font.glyph_count() > 0 {
+		font.metrics_indexed(m_index, 1.0).advance_width
+	} else {
+		0.0
+	}
+	.max(0.6);
 	for cell in layout {
 		if cell.ch as u32 == FULL_BLOCK {
 			fill_block(&mut pixels, width, grid, cell.x, cell.row);
@@ -828,17 +890,21 @@ fn render_snapcompact_png_sync(
 			"Frame size {size} cannot fit a {target_w}x{target_h} cell grid (repeat {repeat})"
 		)));
 	}
-	let font = SYSTEM_FONTS
+	let (font, subtable) = SYSTEM_FONTS
 		.faces
 		.get(options.font_id as usize)
-		.and_then(|face| face.outlines.get()?.as_ref())
+		.and_then(|face| {
+			let loaded = face.outlines.get()?.as_ref()?;
+			let subtable = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)?;
+			Some((&loaded.font, subtable))
+		})
 		.ok_or_else(|| {
 			Error::from_reason(format!("Unknown snapcompact font ID {}", options.font_id))
 		})?;
 	let mut glyphs = HashMap::new();
 	for ch in text.chars().filter(|&ch| needs_glyph(ch)) {
 		if let Entry::Vacant(entry) = glyphs.entry(ch) {
-			let (index, unit) = glyph_metrics(font, ch).ok_or_else(|| missing_glyph(ch))?;
+			let (index, unit) = glyph_metrics(font, subtable, ch).ok_or_else(|| missing_glyph(ch))?;
 			entry.insert(Glyph { index, unit, rasterized: None });
 		}
 	}
@@ -848,7 +914,7 @@ fn render_snapcompact_png_sync(
 	let layout = Layout::new(&text, &grid, doc, wide_cells, black_ink);
 	let content_height = layout.clone().used_rows() * grid.repeat * grid.cell_h;
 	let height = content_height.max(64);
-	let pixels = render_indexed(layout, size, height, content_height, font, glyphs);
+	let pixels = render_indexed(layout, size, height, content_height, font, subtable, glyphs);
 	Ok(STANDARD
 		.encode(encode_indexed_png(pixels, size, height)?)
 		.into())
@@ -988,5 +1054,116 @@ mod tests {
 		})
 		.unwrap_err();
 		assert!(err.reason.contains("columns"));
+	}
+
+	fn build_cmap(records: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+		let mut buf = Vec::new();
+		buf.extend_from_slice(&0u16.to_be_bytes());
+		buf.extend_from_slice(&(records.len() as u16).to_be_bytes());
+		let mut offset = 4u32 + (records.len() as u32) * 8;
+		for (platform, encoding, data) in records {
+			buf.extend_from_slice(&platform.to_be_bytes());
+			buf.extend_from_slice(&encoding.to_be_bytes());
+			buf.extend_from_slice(&offset.to_be_bytes());
+			offset += data.len() as u32;
+		}
+		for (_, _, data) in records {
+			buf.extend_from_slice(data);
+		}
+		buf
+	}
+
+	fn fmt6_subtable(first_code: u16, glyphs: &[u16]) -> Vec<u8> {
+		let mut out = Vec::new();
+		let len = 10u16 + (glyphs.len() as u16) * 2;
+		out.extend_from_slice(&6u16.to_be_bytes());
+		out.extend_from_slice(&len.to_be_bytes());
+		out.extend_from_slice(&0u16.to_be_bytes());
+		out.extend_from_slice(&first_code.to_be_bytes());
+		out.extend_from_slice(&(glyphs.len() as u16).to_be_bytes());
+		for &gid in glyphs {
+			out.extend_from_slice(&gid.to_be_bytes());
+		}
+		out
+	}
+
+	fn fmt12_subtable(groups: &[(u32, u32, u32)]) -> Vec<u8> {
+		let mut out = Vec::new();
+		let len = 16u32 + (groups.len() as u32) * 12;
+		out.extend_from_slice(&12u16.to_be_bytes());
+		out.extend_from_slice(&0u16.to_be_bytes());
+		out.extend_from_slice(&len.to_be_bytes());
+		out.extend_from_slice(&0u32.to_be_bytes());
+		out.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+		for &(start, end, start_gid) in groups {
+			out.extend_from_slice(&start.to_be_bytes());
+			out.extend_from_slice(&end.to_be_bytes());
+			out.extend_from_slice(&start_gid.to_be_bytes());
+		}
+		out
+	}
+
+	#[test]
+	fn unicode_subtable_prefers_full_repertoire_and_ignores_mac_roman() {
+		// Sorted cmap: Unicode BMP (0,3), Unicode Full (0,4), Mac Roman (1,0).
+		let buf = build_cmap(&[
+			(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])),
+			(0, 4, fmt12_subtable(&[(0x00b7, 0x00b7, 53), (0x00bb, 0x00bb, 52)])),
+			(1, 0, fmt6_subtable(0x00b7, &[98, 0, 0, 0, 99])),
+		]);
+		let table = cmap::Table::parse(&buf).expect("valid synthetic cmap");
+		let subtable = select_unicode_subtable(table).expect("unicode subtable");
+		assert_eq!(unicode_glyph_index(subtable, '·'), Some(53));
+		assert_eq!(unicode_glyph_index(subtable, '»'), Some(52));
+		assert_eq!(unicode_glyph_index(subtable, '\u{00B8}'), None);
+
+		// BMP-only Unicode followed by Mac Roman still resolves Unicode, never
+		// Mac Roman.
+		let bmp_only = build_cmap(&[
+			(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])),
+			(1, 0, fmt6_subtable(0x00b7, &[98, 0, 0, 0, 99])),
+		]);
+		let bmp_subtable =
+			select_unicode_subtable(cmap::Table::parse(&bmp_only).expect("valid cmap"))
+				.expect("unicode subtable");
+		assert_eq!(unicode_glyph_index(bmp_subtable, '·'), Some(43));
+		assert_eq!(unicode_glyph_index(bmp_subtable, '»'), Some(42));
+
+		// Unsupported Format 8 on (0,4) must not shadow a usable BMP table.
+		let fmt8 = 8u16.to_be_bytes().to_vec();
+		let with_fmt8 =
+			build_cmap(&[(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])), (0, 4, fmt8)]);
+		let fmt8_subtable =
+			select_unicode_subtable(cmap::Table::parse(&with_fmt8).expect("valid cmap"))
+				.expect("BMP fallback over unsupported format 8");
+		assert_eq!(unicode_glyph_index(fmt8_subtable, '·'), Some(43));
+		assert_eq!(unicode_glyph_index(fmt8_subtable, '»'), Some(42));
+	}
+
+	#[test]
+	fn glyph_metrics_rejects_out_of_range_cmap_ids_without_panicking() {
+		let Some(id) = resolve_font("A") else { return };
+		let font = &SYSTEM_FONTS.faces[id as usize]
+			.outlines
+			.get()
+			.and_then(Option::as_ref)
+			.expect("resolved face has outlines")
+			.font;
+		let oob_gid = font.glyph_count();
+		let buf = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[oob_gid]))]);
+		let subtable = select_unicode_subtable(cmap::Table::parse(&buf).expect("valid cmap"))
+			.expect("unicode subtable");
+		assert!(glyph_metrics(font, subtable, 'A').is_none());
+	}
+
+	#[test]
+	fn middle_dot_renders_distinct_from_summation() {
+		// On macOS Menlo, Mac Roman 0xB7 is U+2211 '∑'; fontdue's cmap merge
+		// mapped '·' (U+00B7) to the same glyph ID as '∑', producing identical
+		// PNGs.
+		let Some(id) = resolve_font("·∑") else {
+			return;
+		};
+		assert_ne!(render("·", options(64, id)), render("∑", options(64, id)));
 	}
 }
