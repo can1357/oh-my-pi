@@ -25,7 +25,7 @@
 
 ### Fixed
 
-- The welcome screen, resume picker and file and memory session lists now use the loaded identity and current title, retain compaction recaps for never-titled sessions, and omit files with a missing or rejected header, including zero-byte files the title index still names.
+- `getRecentSessions`, the resume picker and file and memory session lists now use the loaded identity and current title, retain compaction recaps for never-titled sessions, and omit files with a missing or rejected header, including zero-byte files the title index still names.
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `/new`, `/resume` and extension session switches dropping the widgets and terminal input listeners extensions register in `session_switch`, clearing the outgoing ones even when the switch was cancelled, and leaving the previous session's widgets, focused subagent, or busy indicator behind ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
