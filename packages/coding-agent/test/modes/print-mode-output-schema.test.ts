@@ -5,7 +5,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	type AgentSession,
+	PromptDroppedError,
+	type PromptOptions,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -191,6 +195,28 @@ describe("print mode with an output schema", () => {
 		expect(await run(mock)).toBe(0);
 		expect(stdout.join("")).toBe('{"answer":"late"}\n');
 		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("retries a reminder dropped before dispatch instead of giving up", async () => {
+		const mock = createMockModel({ responses: [prose("forgot the tool"), yieldCall({ answer: "late" })] });
+		const session = await open(mock, undefined);
+		const prompt = session.prompt.bind(session);
+		const reminders: string[] = [];
+		vi.spyOn(session, "prompt").mockImplementation((text: string, options?: PromptOptions) => {
+			if (options?.synthetic) reminders.push(text);
+			if (options?.synthetic && reminders.length === 1) throw new PromptDroppedError();
+			return prompt(text, options);
+		});
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SCHEMA,
+		});
+		expect(code).toBe(0);
+		expect(reminders).toHaveLength(2);
+		expect(reminders[1]).toBe(reminders[0]);
+		expect(stdout.join("")).toBe('{"answer":"late"}\n');
+		expect(stderr.join("")).not.toContain("reminder failed");
 	});
 
 	it("does not send reminders after a provider error", async () => {
