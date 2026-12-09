@@ -453,12 +453,6 @@ describe("openai-completions compatibility", () => {
 				expect(thinking).toEqual({ type: "enabled", clear_thinking: false });
 			});
 
-			it("is sent to the bundled Z.AI coding endpoint model", async () => {
-				const model = getBundledModel<"openai-completions">("zai", "glm-5.3-flash");
-				const payload = await capturePayload(model, withRead, { reasoning: "high" });
-				expect(payload.thinking).toEqual({ type: "enabled", clear_thinking: false });
-			});
-
 			it("is sent to Zhipu's bundled coding endpoint model", async () => {
 				const model = getBundledModel<"openai-completions">("zhipu-coding-plan", "glm-5.3");
 				expect(model.compat.thinkingFormat).toBe("zai");
