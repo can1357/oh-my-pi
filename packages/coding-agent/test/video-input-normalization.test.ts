@@ -74,6 +74,13 @@ describe("video input at the model boundary", () => {
 		expect((loaded!.content as { video?: { data?: string } }[])[0]!.video?.data).toBe(VIDEO_BYTES.toBase64());
 	});
 
+	test("re-reads the file over a truncated payload from an older session", async () => {
+		const image = await admission(await videoAttachment("legacy.mp4"));
+		const legacy = { ...image, video: { ...image.video!, data: "truncated-by-persistence" } };
+		const [loaded] = (await normalizeModelContextMessages([userMessage(legacy)], videoModel, false))!;
+		expect((loaded!.content as { video?: { data?: string } }[])[0]!.video?.data).toBe(VIDEO_BYTES.toBase64());
+	});
+
 	test("leaves the preview untouched for an image-only model", async () => {
 		const image = await admission(await videoAttachment("other.mp4"));
 		const [loaded] = (await normalizeModelContextMessages([userMessage(image)], imageModel, false))!;

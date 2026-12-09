@@ -329,7 +329,9 @@ async function attachVideoSource(image: ImageContent, cwd: string | undefined): 
  */
 async function loadVideoBytes(image: ImageContent, model: Model | undefined): Promise<ImageContent> {
 	const video = image.video;
-	if (!model?.input.includes("video") || !video?.path || video.data || video.url) return image;
+	// Prefer the file over any persisted bytes: an older session may carry a
+	// payload that session persistence already truncated.
+	if (!model?.input.includes("video") || !video?.path || video.url) return image;
 	try {
 		const file = Bun.file(video.path);
 		const stat = await file.stat();
@@ -433,13 +435,7 @@ export async function normalizeModelContextMessages(
 							(await memoizedStbImageNormalization(part, webpConversionResize(autoResize))) ??
 							createUndecodableStbImageOmission();
 						imageChanged = true;
-					} else if (
-						supportsVideo &&
-						videoAllowance > 0 &&
-						part.video?.path &&
-						!part.video.data &&
-						!part.video.url
-					) {
+					} else if (supportsVideo && videoAllowance > 0 && part.video?.path && !part.video.url) {
 						const loaded = await loadVideoBytes(part, model);
 						if (loaded !== part) {
 							next = loaded;
