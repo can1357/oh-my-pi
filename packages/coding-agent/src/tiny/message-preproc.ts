@@ -21,8 +21,6 @@ export const MAX_TINY_MESSAGE_CHARS = 2000;
 const MIN_STRIPPED_TITLE_CHARS = 12;
 /** Matches a fenced code block (3+ backticks), including an unterminated trailing fence. */
 const FENCED_CODE_BLOCK = /```+[\s\S]*?(?:```+|$)/g;
-/** Matches SGR ANSI escape sequences (colors/styles) that leak in from pasted terminal output. */
-const ANSI_ESCAPE = /\u001b\[[0-9;]*m/g;
 /** Matches a paired XML/HTML-ish block, e.g. `<user>…</user>` or a tool envelope. */
 const XML_BLOCK = /<([a-zA-Z][\w-]*)(?:\s[^>]*)?>[\s\S]*?<\/\1>/g;
 /** Matches a hex run long enough to be a full commit SHA rather than an ordinary word. */
@@ -58,11 +56,6 @@ export interface CleanMessageOptions {
 function windowEdges(message: string, edgeChars: number): string {
 	if (message.length <= edgeChars * 2) return message;
 	return `${message.slice(0, edgeChars)}${WINDOW_SEPARATOR}${message.slice(-edgeChars)}`;
-}
-
-/** Drop SGR ANSI escape sequences. */
-export function stripAnsi(message: string): string {
-	return message.replace(ANSI_ESCAPE, "");
 }
 
 /**
@@ -148,7 +141,7 @@ function collapseWhitespace(message: string): string {
  * between large code blocks is preserved.
  */
 export function cleanTinyMessage(message: string, options?: CleanMessageOptions): string {
-	const fenceStripped = stripCodeBlocks(stripAnsi(windowEdges(message, RAW_SCAN_EDGE_CHARS)), options);
+	const fenceStripped = stripCodeBlocks(Bun.stripANSI(windowEdges(message, RAW_SCAN_EDGE_CHARS)), options);
 	return collapseWhitespace(
 		shortenHashes(stripXmlBlocks(windowEdges(fenceStripped, CLEAN_WINDOW_EDGE_CHARS), options)),
 	);

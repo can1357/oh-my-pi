@@ -110,10 +110,9 @@ import {
 	type PageScreenshotOptions,
 	pageScreenshotType,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
 	screenshotArea,
 	screenshotQuality,
@@ -604,7 +603,7 @@ export class TernTab implements InProcessRunTab {
 	// Native reads: what the last observe's ids stand for, and the owner element of each frame path.
 	#observed = new Map<number, DomRef>();
 	readonly #frameRoots = new Map<string, DomRef>();
-	readonly #screenshotHistory = new Map<string, ScreenshotHistory>();
+	readonly #screenshotHistory = new ScreenshotHistory();
 	readonly #ariaBaselines = new Map<string, AriaSnapshotBaseline>();
 	readonly #recording = new RecordingController();
 
@@ -3640,14 +3639,8 @@ export class TernTab implements InProcessRunTab {
 		}
 		let change: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparison) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#screenshotHistory.set(scope, { png: comparison, revision });
-			change = { changed, revision, pixelChangeRatio };
-			if (!changed) return change;
+			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison, threshold);
+			if (!change.changed) return change;
 		}
 		const dest = await emitScreenshot(
 			{
