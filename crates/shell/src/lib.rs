@@ -72,8 +72,8 @@ pub mod taps;
 pub mod windows;
 
 pub use approval::{
-	ApprovalAndClause, ApprovalDialect, ApprovalSimpleCommand, BashApprovalAnalysis,
-	analyze_approval,
+	ApprovalAndClause, ApprovalCommandRef, ApprovalDialect, ApprovalSimpleCommand,
+	BashApprovalAnalysis, analyze_approval,
 };
 pub use child_session::{ChildSessionAction, child_session_action};
 pub use commands::{

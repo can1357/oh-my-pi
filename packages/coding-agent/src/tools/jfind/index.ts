@@ -24,7 +24,7 @@ import {
 import findDescription from "../../prompts/tools/find.md" with { type: "text" };
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
-import { resolveToolTier } from "../approval";
+import { resolveToolTier } from "../../permissions";
 import {
 	formatPathRelativeToCwd,
 	normalizePathLikeInput,

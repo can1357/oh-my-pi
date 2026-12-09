@@ -51,7 +51,7 @@ import {
 	resolveApprovalFromContext,
 	restrictedFolderReason,
 } from "./tools/approval";
-import { approvalTargetKey } from "./tools/approval-targets";
+import { approvalTargetKey } from "./permissions";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,

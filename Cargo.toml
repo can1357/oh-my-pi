@@ -10,6 +10,7 @@ members = [
    "crates/edit",
    "crates/iso",
    "crates/natives",
+   "crates/permissions",
    "crates/predict",
    "crates/shell",
    "crates/vcs",
@@ -266,6 +267,7 @@ omp-ast = { path = "crates/ast", default-features = false }
 omp-diff = { path = "crates/diff" }
 omp-edit = { path = "crates/edit" }
 omp-iso = { path = "crates/iso" }
+omp-permissions = { path = "crates/permissions" }
 omp-shell = { path = "crates/shell" }
 omp-predict = { path = "crates/predict" }
 omp-voice = { path = "crates/voice" }
@@ -443,6 +445,8 @@ prost = "0.14"
 xutf = "2.4.1"
 zstd = "0.14"
 fancy-regex = "0.19"
+regorus = { version = "0.15.0", default-features = false, features = ["arc", "ast", "std", "regex", "glob", "net", "semver", "base64", "urlquery", "time", "hex", "jsonpatch", "jsonschema", "graph", "cache", "opa-runtime"] }
+redb = "5.0.0"
 tiktoken-rs = "0.12"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 

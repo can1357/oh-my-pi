@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { EffectiveExtensionRoots } from "../../capability/types";
+import { cfgDisabledProviders } from "../../config/model-settings";
 import type { Settings } from "../../config/settings";
 import { cfgTodoBackend } from "../../tools/settings";
 import type { EventBus } from "../../utils/event-bus";
 import { cfgDisabledExtensions, cfgExtensions } from "../settings";
-import { discoverExtensionPaths, loadExtensions } from "./loader";
+import { type DiscoveredExtensionEntry, discoverExtensionEntries, loadExtensions } from "./loader";
 import { partitionStartupExtensions, recordStartupVerdicts } from "./startup-deferral";
 import type { LoadExtensionsResult } from "./types";
 
@@ -25,22 +26,39 @@ export interface ExtensionDiscoveryOptions {
  * Path-only counterpart of {@link loadSessionExtensions}. Subagents reuse the
  * parent's scan but bind their own ExtensionAPI (cwd, event bus, runtime).
  */
+export async function discoverSessionExtensionEntries(
+	options: ExtensionDiscoveryOptions,
+	cwd: string,
+	settings: Settings,
+): Promise<DiscoveredExtensionEntry[]> {
+	const roots = options.extensionRoots?.();
+	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
+	const explicitOnly = roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery;
+	const authority = settings.grantAuthority();
+	const configured = explicitOnly ? [] : (roots?.configured ?? cfgExtensions.get(settings));
+	const operatorConfiguredPaths = explicitOnly ? [] : cfgExtensions.get(authority);
+	const configuredLevel = roots?.configuredLevel ?? settings.extensionsSourceLevel();
+	const disabledExtensionIds = explicitOnly ? undefined : cfgDisabledExtensions.get(settings);
+	const operatorDisabledExtensionIds = explicitOnly ? undefined : cfgDisabledExtensions.get(authority);
+	const operatorDisabledProviders = explicitOnly ? undefined : cfgDisabledProviders.get(authority);
+	return discoverExtensionEntries(configured, cwd, disabledExtensionIds, {
+		ambient: !explicitOnly,
+		includeAmbientHooks: options.includeAmbientHooks,
+		configuredLevel,
+		explicitPaths: explicit,
+		operatorConfiguredPaths,
+		operatorDisabledExtensionIds,
+		operatorDisabledProviders,
+	});
+}
+
 export async function discoverSessionExtensionPaths(
 	options: ExtensionDiscoveryOptions,
 	cwd: string,
 	settings: Settings,
 ): Promise<string[]> {
-	const roots = options.extensionRoots?.();
-	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const explicitOnly = roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery;
-	const configuredPaths = explicitOnly
-		? [...explicit]
-		: [...explicit, ...(roots?.configured ?? cfgExtensions.get(settings))];
-	const disabledExtensionIds = explicitOnly ? undefined : cfgDisabledExtensions.get(settings);
-	return discoverExtensionPaths(configuredPaths, cwd, disabledExtensionIds, {
-		ambient: !explicitOnly,
-		includeAmbientHooks: options.includeAmbientHooks,
-	});
+	const entries = await discoverSessionExtensionEntries(options, cwd, settings);
+	return entries.map(entry => entry.path);
 }
 
 /**
@@ -57,19 +75,30 @@ export async function loadSessionExtensions(
 	settings: Settings,
 	eventBus: EventBus,
 	loadOptions: { deferStartupSafe?: boolean } = {},
-): Promise<LoadExtensionsResult & { deferredPaths: string[] }> {
-	const paths = await discoverSessionExtensionPaths(options, cwd, settings);
+): Promise<LoadExtensionsResult & { deferredPaths: DiscoveredExtensionEntry[] }> {
+	const entries = await discoverSessionExtensionEntries(options, cwd, settings);
+	const scopeByPath = new Map<string, "user" | "project">();
+	for (const entry of entries) {
+		if (entry.scope) scopeByPath.set(entry.path, entry.scope);
+	}
+	const paths = entries.map(entry => entry.path);
 	const storage = settings.getStorage();
 	const { eager, deferred } =
 		loadOptions.deferStartupSafe && storage
 			? await partitionStartupExtensions(storage, paths, cwd, cfgTodoBackend.get(settings))
 			: { eager: paths, deferred: [] };
-	const result = await logger.time("loadExtensions", loadExtensions, eager, cwd, eventBus);
+	const toEntry = (extPath: string): DiscoveredExtensionEntry => {
+		const scope = scopeByPath.get(extPath);
+		return scope ? { path: extPath, scope } : { path: extPath };
+	};
+	const eagerEntries = eager.map(toEntry);
+	const deferredEntries = deferred.map(toEntry);
+	const result = await logger.time("loadExtensions", loadExtensions, eagerEntries, cwd, eventBus);
 	if (storage) await recordStartupVerdicts(storage, result.extensions);
 	for (const { path, error } of result.errors) {
 		logger.error("Failed to load extension", { path, error });
 	}
-	return { ...result, deferredPaths: deferred };
+	return { ...result, deferredPaths: deferredEntries };
 }
 
 function requireTrustedModulePath(filePath: string, canonicalize: boolean): string {
@@ -100,5 +129,9 @@ export async function loadTrustedSessionExtensions(
 	// Recheck at use: a canonical file path becoming a directory must not
 	// cause Bun to import that directory's index implicitly.
 	for (const filePath of paths) requireTrustedModulePath(filePath, false);
-	return loadExtensions(paths, cwd, eventBus);
+	return loadExtensions(
+		paths.map(extPath => ({ path: extPath, scope: "user" as const })),
+		cwd,
+		eventBus,
+	);
 }

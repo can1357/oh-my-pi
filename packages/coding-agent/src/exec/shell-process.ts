@@ -16,7 +16,7 @@ import { LocalProtocolHandler, resolveLocalRoot } from "../internal-urls/local-p
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { ResolveContext } from "../internal-urls/types";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
-import { TIER_RANK } from "../tools/approval";
+import { TIER_RANK } from "../permissions";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { type ShellProcessSpec, shellProcessArgs } from "./shell-process-protocol";
 

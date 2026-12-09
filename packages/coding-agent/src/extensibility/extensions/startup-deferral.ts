@@ -23,7 +23,7 @@ import type { Extension } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v3:";
+const CACHE_PREFIX = "extension_startup:v4:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
@@ -80,6 +80,7 @@ export function canBindAfterStartup(extension: Extension): boolean {
 		extension.composerShapes.size === 0 &&
 		extension.fileWriteFallbackHandlers.length === 0 &&
 		extension.fileDeleteFallbackHandlers.length === 0 &&
+		(extension.inlinePolicies?.length ?? 0) === 0 &&
 		extension.assistantTextRenderers.length === 0 &&
 		extension.assistantThinkingRenderers.length === 0 &&
 		extension.linkSchemes.length === 0 &&

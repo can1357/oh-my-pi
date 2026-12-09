@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import type { ApprovalAnswerer, ApprovalMode } from "../tools/approval";
+import type { ApprovalAnswerer } from "../tools/approval";
+import type { ApprovalMode } from "../permissions";
 import type { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";

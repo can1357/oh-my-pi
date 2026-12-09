@@ -3,6 +3,16 @@
 // =============================================================================
 
 /**
+ * Permission policy and capability declarations in a plugin manifest or feature.
+ */
+export interface PluginPermissionConfig {
+	/** Rego policy files or directories (relative paths from package root) */
+	policies?: string[];
+	/** Declarative catalog of capability IDs exposed by this plugin's Rego library */
+	capabilities?: Record<string, { description: string; default?: "approve" | "prompt" | "deny" }>;
+}
+
+/**
  * Feature definition for selective plugin installation.
  * Features allow plugins to expose optional functionality.
  */
@@ -19,6 +29,8 @@ export interface PluginFeature {
 	hooks?: string[];
 	/** Additional command files provided by this feature */
 	commands?: string[];
+	/** Permission policy files/directories and capability catalog provided by this feature */
+	permissions?: PluginPermissionConfig;
 }
 
 /**
@@ -40,6 +52,8 @@ export interface PluginManifest {
 	extensions?: string[];
 	/** Command files (relative paths from package root) */
 	commands?: string[];
+	/** Permission policy files/directories and capability catalog provided by this plugin */
+	permissions?: PluginPermissionConfig;
 
 	/** Feature definitions for selective installation */
 	features?: Record<string, PluginFeature>;
