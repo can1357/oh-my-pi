@@ -29,7 +29,12 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				sectionStart = content.length;
 				break;
 			case "url":
-				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, cx.width)) {
+				// Grouped methods pass a browser-handoff label, but the rows are already
+				// OSC 8 links and the footer carries the "Open sign-in page" action, so the
+				// label would only add rows that push the real URL out of a short dialog.
+				// Draw the URL itself, exactly as the non-hyperlink path does, so a
+				// terminal selection always copies a URL and the block is one size.
+				for (const row of wrap(piece.url, cx.width)) {
 					links.push(theme.fg("accent", link(piece.url, row)));
 				}
 				break;
