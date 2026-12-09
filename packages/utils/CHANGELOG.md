@@ -12,6 +12,7 @@
 
 ### Changed
 
+- Markdown emphasis, link, and bracket matching ignores delimiters inside ANSI escape sequences ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
 - Hex colors now follow Bun’s palette mapping in 16- and 256-color terminals. Truecolor output and style resets are unchanged.
 
 ## [19.4.9] - 2026-12-08
