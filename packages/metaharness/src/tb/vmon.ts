@@ -19,7 +19,7 @@ import type { GuestArch, VmonConfig } from "./types";
 const API_REQUEST_TIMEOUT_MS = 5 * 60_000;
 /** Deadline of one file upload (the omp binary is ~100 MiB). */
 const UPLOAD_TIMEOUT_MS = 15 * 60_000;
-const GATEWAY_READY_TIMEOUT_MS = 60_000;
+const RELAY_READY_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_CHARS = 32 * 1024;
 /** Run commands with POSIX `sh` instead of the SDK's login bash, which resets PATH from `/etc/profile`. */
 const GUEST_SHELL = ["/bin/sh", "-c"];
@@ -180,8 +180,8 @@ async function collectFiles(root: string, dir: string, guestDir: string, entries
 	}
 }
 
-/** The guest relay process and its host-side connections to the local gateway. */
-interface Gateway {
+/** The guest relay process and its host-side connections to the tunnelled host services. */
+interface Tunnels {
 	handle: GuestProcess;
 	connections: Map<number, RelayConnection>;
 }
@@ -199,7 +199,7 @@ export class TrialVm {
 	readonly #sandbox: Sandbox;
 	readonly #env: Record<string, string>;
 	readonly #lifetimeMs: number;
-	#gateway: Gateway | null = null;
+	#tunnels: Tunnels | null = null;
 
 	private constructor(
 		sandbox: Sandbox,
@@ -311,18 +311,20 @@ export class TrialVm {
 	}
 
 	/**
-	 * Tunnel a guest loopback port to `localUrl` on this host and return the
-	 * guest-side URL. `runtime` is the uploaded omp binary, which runs the
-	 * relay as Bun; see `guest-relay.ts`.
+	 * Tunnel one guest loopback port to each of `localUrls` on this host and
+	 * return the guest-side URLs in the same order. `runtime` is the uploaded
+	 * omp binary, which runs the relay as Bun; see `guest-relay.ts`.
 	 */
-	async startGateway(localUrl: string, runtime: string): Promise<string> {
-		if (this.#gateway) throw new Error(`Gateway already attached to ${this.name}`);
-		const target = new URL(localUrl);
-		const targetPort = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
+	async startTunnels(localUrls: string[], runtime: string): Promise<string[]> {
+		if (this.#tunnels) throw new Error(`Tunnels already attached to ${this.name}`);
+		const targets = localUrls.map(localUrl => {
+			const url = new URL(localUrl);
+			return { url, port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) };
+		});
 		await this.copyTo(RELAY_SOURCE, RELAY_GUEST_PATH);
 
 		const connections = new Map<number, RelayConnection>();
-		const ready = Promise.withResolvers<number>();
+		const ready = Promise.withResolvers<number[]>();
 		let stderrTail = "";
 		const stdin = new StdinPipe(error => {
 			ready.reject(error);
@@ -330,15 +332,15 @@ export class TrialVm {
 			connections.clear();
 		});
 		const send = (frame: RelayFrame): void => stdin.write(`${JSON.stringify(frame)}\n`);
-		const open = (id: number): void => {
+		const open = (id: number, target: number): void => {
 			const connection = new RelayConnection(id);
 			connections.set(id, connection);
 			const closed = (): void => {
 				if (connections.delete(id)) send({ t: "end", id });
 			};
 			Bun.connect<RelayConnection>({
-				hostname: target.hostname,
-				port: targetPort,
+				hostname: targets[target].url.hostname,
+				port: targets[target].port,
 				data: connection,
 				socket: {
 					open(socket) {
@@ -358,10 +360,10 @@ export class TrialVm {
 			const frame = JSON.parse(line) as RelayFrame;
 			switch (frame.t) {
 				case "ready":
-					ready.resolve(frame.port);
+					ready.resolve(frame.ports);
 					break;
 				case "open":
-					open(frame.id);
+					open(frame.id, frame.target);
 					break;
 				case "data":
 					connections.get(frame.id)?.push(Buffer.from(frame.d, "base64"));
@@ -376,7 +378,7 @@ export class TrialVm {
 		});
 
 		const handle = await this.#sandbox.commands.run(
-			`exec ${quoteGuestShell(runtime)} ${quoteGuestShell(RELAY_GUEST_PATH)}`,
+			`exec ${quoteGuestShell(runtime)} ${quoteGuestShell(RELAY_GUEST_PATH)} ${targets.length}`,
 			{
 				...this.#commandOpts({ BUN_BE_BUN: "1" }, "/", this.#lifetimeMs),
 				background: true,
@@ -389,20 +391,22 @@ export class TrialVm {
 			},
 		);
 		stdin.attach(handle);
-		this.#gateway = { handle, connections };
+		this.#tunnels = { handle, connections };
 		void waitExitCode(handle)
 			.then(
-				code => new Error(`gateway relay exited with code ${code}: ${stderrTail.trim()}`),
+				code => new Error(`tunnel relay exited with code ${code}: ${stderrTail.trim()}`),
 				(error: unknown) => error,
 			)
 			.then(error => ready.reject(error));
 		const timer = setTimeout(
-			() => ready.reject(new Error(`gateway relay did not start within ${GATEWAY_READY_TIMEOUT_MS / 1_000}s`)),
-			GATEWAY_READY_TIMEOUT_MS,
+			() => ready.reject(new Error(`tunnel relay did not start within ${RELAY_READY_TIMEOUT_MS / 1_000}s`)),
+			RELAY_READY_TIMEOUT_MS,
 		);
 		try {
-			const port = await ready.promise;
-			return `${target.protocol}//127.0.0.1:${port}${target.pathname.replace(/\/+$/, "")}`;
+			const ports = await ready.promise;
+			return targets.map(
+				({ url }, index) => `${url.protocol}//127.0.0.1:${ports[index]}${url.pathname.replace(/\/+$/, "")}`,
+			);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -471,12 +475,12 @@ export class TrialVm {
 
 	/** Kill the sandbox; safe to call more than once. */
 	async rm(): Promise<void> {
-		const gateway = this.#gateway;
-		this.#gateway = null;
-		if (gateway) {
-			for (const connection of gateway.connections.values()) connection.end();
-			gateway.connections.clear();
-			await gateway.handle.kill().catch(() => false);
+		const tunnels = this.#tunnels;
+		this.#tunnels = null;
+		if (tunnels) {
+			for (const connection of tunnels.connections.values()) connection.end();
+			tunnels.connections.clear();
+			await tunnels.handle.kill().catch(() => false);
 		}
 		await this.#sandbox.kill().catch(() => {});
 	}

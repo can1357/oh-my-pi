@@ -107,8 +107,18 @@ export interface GatewayConfig {
 	token: string;
 	/** Provider ids routed through the gateway (derived from the model pool). */
 	providers: string[];
+	/** Host `models.yml` providers the gateway does not serve; null when every provider is gateway-served. */
+	forwarder: ForwarderConfig | null;
 	/** OpenRouter vendor-routing policy; benchmarks default to cheapest-provider `floor`. */
 	openrouterVariant: OpenRouterVariant;
+}
+
+/** The run's loopback credential forwarder for host-defined providers. */
+export interface ForwarderConfig {
+	/** Forwarder URL; each trial rewrites it to its guest-visible tunnel endpoint. Provider `id` lives under `/<id>`. */
+	url: string;
+	/** Guest `models.yml` provider definitions without credentials or `baseUrl`, keyed by provider id. */
+	providers: Record<string, Record<string, unknown>>;
 }
 
 /** Host paths of self-contained omp Linux binaries, keyed by guest architecture. */

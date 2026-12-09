@@ -2,14 +2,17 @@
  * Reverse TCP tunnel carried over one guest process's stdio.
  *
  * Vibemon sandboxes cannot open connections to the runner's host (private and
- * CGNAT ranges are always denied), so the host's loopback auth gateway is
- * reached the other way round: `vmon.ts` uploads this file and runs it with
- * the guest's omp binary as Bun (`BUN_BE_BUN=1`). It listens on guest
- * loopback; every accepted connection is relayed as frames to the host, which
- * dials the local gateway and relays the replies back on stdin.
+ * CGNAT ranges are always denied), so the host's loopback services (the auth
+ * gateway, the provider forwarder) are reached the other way round: `vmon.ts`
+ * uploads this file and runs it with the guest's omp binary as Bun
+ * (`BUN_BE_BUN=1`), passing the number of host targets. It listens on one
+ * guest loopback port per target; every accepted connection is relayed as
+ * frames to the host, which dials that target and relays the replies back on
+ * stdin.
  *
  * Frames are newline-delimited JSON:
- * - guest → host: `ready {port}`, `open {id}`, `data {id, d}`, `end {id}`
+ * - guest → host: `ready {ports}` (indexed by target), `open {id, target}`,
+ *   `data {id, d}`, `end {id}`
  * - host → guest: `data {id, d}`, `end {id}`
  *
  * `d` is base64. When run as a script, this file must stay self-contained:
@@ -19,8 +22,8 @@ import type { Socket } from "bun";
 
 /** One tunnel frame. */
 export type RelayFrame =
-	| { t: "ready"; port: number }
-	| { t: "open"; id: number }
+	| { t: "ready"; ports: number[] }
+	| { t: "open"; id: number; target: number }
 	| { t: "data"; id: number; d: string }
 	| { t: "end"; id: number };
 
@@ -88,29 +91,30 @@ if (import.meta.main) {
 		process.stdout.write(`${JSON.stringify(frame)}\n`);
 	};
 	let nextId = 0;
-	const server = Bun.listen<RelayConnection>({
-		hostname: "127.0.0.1",
-		port: 0,
-		socket: {
-			open(socket) {
-				const connection = new RelayConnection(nextId++);
-				socket.data = connection;
-				connections.set(connection.id, connection);
-				connection.attach(socket);
-				emit({ t: "open", id: connection.id });
+	const listen = (target: number): number =>
+		Bun.listen<RelayConnection>({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				open(socket) {
+					const connection = new RelayConnection(nextId++);
+					socket.data = connection;
+					connections.set(connection.id, connection);
+					connection.attach(socket);
+					emit({ t: "open", id: connection.id, target });
+				},
+				data(socket, chunk) {
+					emit({ t: "data", id: socket.data.id, d: chunk.toString("base64") });
+				},
+				drain(socket) {
+					socket.data.flush();
+				},
+				close(socket) {
+					if (connections.delete(socket.data.id)) emit({ t: "end", id: socket.data.id });
+				},
 			},
-			data(socket, chunk) {
-				emit({ t: "data", id: socket.data.id, d: chunk.toString("base64") });
-			},
-			drain(socket) {
-				socket.data.flush();
-			},
-			close(socket) {
-				if (connections.delete(socket.data.id)) emit({ t: "end", id: socket.data.id });
-			},
-		},
-	});
-	emit({ t: "ready", port: server.port });
+		}).port;
+	emit({ t: "ready", ports: Array.from({ length: Number(process.argv[2]) }, (_, target) => listen(target)) });
 
 	const onLine = splitLines(line => {
 		const frame = JSON.parse(line) as RelayFrame;

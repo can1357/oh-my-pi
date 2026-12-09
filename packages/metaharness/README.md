@@ -132,6 +132,14 @@ on the same URL.
   Bun) listens on guest loopback and carries each connection over its stdio
   to the runner, which dials the gateway. Provider credentials never enter
   task VMs.
+- **Host-defined providers.** The gateway ignores the host `models.yml`, so a
+  `--model` whose provider the gateway's `/v1/models` does not list but
+  `~/.omp/agent/models.yml` defines goes through a
+  per-run loopback forwarder instead. It resolves that provider's `headers`
+  and `apiKey` on the host and proxies to its real `baseUrl`; guests get the
+  definition through the same tunnel with `baseUrl` pointed at the forwarder
+  and no credentials. OAuth providers and per-model `headers`/`baseUrl` are
+  rejected at startup.
 
 Trial agents use a lean terminal tool allowlist, `edit.mode: replace`, and
 the same low-cost `openrouter/qwen/qwen3.7-flash` vision role; general
