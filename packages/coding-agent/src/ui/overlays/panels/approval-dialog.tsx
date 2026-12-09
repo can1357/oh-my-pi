@@ -237,9 +237,12 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!full) return false;
-					toggle();
-					return true;
+					// `app.tools.expand` also toggles the transcript's tool-output preview from
+					// any focus (#7837), so a pending edit's streamed preview stays expandable
+					// while this dialog holds the keyboard: toggle our details, then let the
+					// key bubble to the global handler (#22246).
+					if (full) toggle();
+					return false;
 				}
 				const draft = options.draft;
 				const editing = draft?.hasDraft();

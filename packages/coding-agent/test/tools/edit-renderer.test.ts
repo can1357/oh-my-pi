@@ -264,6 +264,21 @@ describe("edit tool card", () => {
 		}
 	});
 
+	it("keeps the expanded live preview on the bounded window", () => {
+		const diff = Array.from({ length: 40 }, (_, index) => `+window-line-${index + 1}`).join("\n");
+		const rendered = callText(
+			{ file_path: "/tmp/expanded-preview.ts", previewDiff: diff },
+			{ editMode: "replace", expanded: true, width: 200 },
+		);
+		// The live preview stays on 896c4bb17b7's viewport window even expanded: a
+		// taller card re-renders the whole diff on every frame while streaming, and
+		// rows past the viewport could not be reached in a short terminal anyway.
+		// The whole pending diff reviews in the approval dialog's Details.
+		expect(rendered).toContain("content above");
+		expect(rendered).toContain("window-line-40");
+		expect(rendered).not.toContain("window-line-1\n");
+	});
+
 	it("counts extra sloppy sections in the streaming call header", () => {
 		const input = "@@:open a.ts\n@@:find\nfoo\n@@:rep\n@@:open b.ts\n@@:find\nbar\n@@:rep";
 		const rendered = callText({ input }, { editMode: "sloppy" });
