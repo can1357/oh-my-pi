@@ -626,6 +626,32 @@ describe("session secret boundaries", () => {
 		expect(plainResultText).toBe(`got ${EPHEMERAL_SECRET}`);
 	});
 
+	it("keeps resolving minted placeholders on a branch taken after secrets.enabled is switched off", async () => {
+		const model = createMockModel();
+		const execute = bashEcho();
+		const target = await openSession(model, {}, ["bash"]);
+		const ephemeral = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
+		model.push(() => ({ content: [`Used ${ephemeral.placeholder}`] }));
+		await target.prompt("Turn 1", { richText: ["Keep ", { ...EPHEMERAL_ATOM, n: ephemeral.n }] });
+		model.push(() => ({ content: ["Turn 2 reply"] }));
+		await target.prompt("Turn 2");
+
+		cfgSecretsEnabled.set(target.settings, "off");
+		await waitFor(() => target.obfuscator?.obfuscates() === false);
+		const userEntries = target.sessionManager
+			.getBranch()
+			.filter(e => e.type === "message" && e.message.role === "user");
+		await target.branch(userEntries[userEntries.length - 1]!.id);
+
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
+		}));
+		model.push(() => ({ content: ["After branch"] }));
+		await target.prompt("Turn 3 after branch");
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(target.obfuscator?.obfuscates()).toBe(false);
+	});
+
 	it("preserves ephemeral pasted grants across branch(entryId) and branchFromBtw()", async () => {
 		const model = createMockModel();
 		const execute = bashEcho();
