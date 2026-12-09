@@ -2,15 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- A project's `disabledExtensions` now adds to the global list instead of replacing it, so an extension disabled globally stays disabled unless the project lists it in `enabledExtensions`; an empty project list (`disabledExtensions: []`) still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
+
 ### Added
 
 - Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
-
 - `enabledExtensions` setting: a project can turn back on an extension the global config disables ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
-
-### Changed
-
-- A project's `disabledExtensions` now adds to the global list instead of replacing it, so an extension disabled globally stays disabled unless the project lists it in `enabledExtensions`; an empty project list (`disabledExtensions: []`) still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 
 ### Fixed
 
