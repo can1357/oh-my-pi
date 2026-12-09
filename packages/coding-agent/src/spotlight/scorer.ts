@@ -11,7 +11,7 @@ const REQUEST_ITEM_TOKENS = 28_000;
 const CHARS_PER_TOKEN = 3;
 /** Tokens Spotlight spends framing each item. */
 const ITEM_OVERHEAD_TOKENS = 2;
-/** Request bodies stay under Spotlight's 1 MiB cap with room for JSON escaping. */
+/** Local batch budget in characters, independent of Spotlight's wire limit in bytes. */
 const REQUEST_BODY_CHARS = 512 * 1024;
 
 /** The score-free coin's scorer: answers null without asking Spotlight, so the no-score rules decide the cut. */

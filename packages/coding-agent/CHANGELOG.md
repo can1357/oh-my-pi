@@ -17,6 +17,7 @@
 
 ### Changed
 
+- Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
 - Tool args and JSON results (eval, MCP, yield) keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip, more than 50 rows show as index ranges, and containers past the shown depth fold to a one-line preview instead of `…`
 - Selector waits without an explicit `timeout` now fail fast when the selector still matches nothing, and their errors name the covering element and suggest `observe`/`ariaSnapshot` or `scrollIntoView`
 - Browser tool guidance now describes `observe`'s returned object and warns that `extract` can find nothing on search results and listings, that `waitForUrl` should match a short distinctive part, that `waitForText` matches case-insensitively as a substring of rendered text, and that `evaluate` should take a function instead of a code string
