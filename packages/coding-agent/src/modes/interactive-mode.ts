@@ -421,7 +421,6 @@ import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
 import { presentRawSseViewer } from "../ui/apps/raw-sse";
-import { resolveRawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { combine, type SettingValueOf } from "../config/registry";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import {
@@ -6876,7 +6875,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Show the viewed session's raw provider stream (a connection line's Open raw stream). */
 	async #openRawStream(): Promise<void> {
-		await presentRawSseViewer(this.shell, resolveRawSseDebugBuffer(this.viewSession), message =>
+		await presentRawSseViewer(this.shell, this.viewSession.rawSseDebugBuffer, message =>
 			this.showStatus(message, { dim: true }),
 		);
 	}

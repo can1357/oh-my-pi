@@ -1417,7 +1417,7 @@ export class EventController {
 	 */
 	watchRequests(session: AgentViewSession): void {
 		this.#unwatchRequests?.();
-		this.#unwatchRequests = session.requests?.subscribe(trace => {
+		this.#unwatchRequests = session.requests.subscribe(trace => {
 			void this.runSerialized(async () => {
 				// Queued work can outlive a focus change: only the viewed session's requests mount.
 				if (this.ctx.viewSession === session) this.#presentPendingReply(trace);
@@ -1967,7 +1967,7 @@ export class EventController {
 			this.#pendingReply = undefined;
 			// A reply restored mid-stream (focus) finds its request still live.
 			if (!view.request.peek()) {
-				const live = this.ctx.viewSession.requests?.live;
+				const live = this.ctx.viewSession.requests.live;
 				if (live && live.endedAt === undefined) view.request.set(live);
 			}
 			this.ctx.streaming = view;

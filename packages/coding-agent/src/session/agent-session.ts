@@ -1756,6 +1756,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The main loop's provider request in flight, traced for the transcript's connection line. */
 	readonly requests = new RequestMonitor();
 
+	/** The captured raw provider stream as text (`/debug dump`, the report bundle). */
+	async rawSseText(): Promise<string> {
+		return this.rawSseDebugBuffer.toRawText();
+	}
+
 	#resetPromptMaintenanceState(): void {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();

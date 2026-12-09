@@ -57,7 +57,9 @@ import type {
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
+import type { RequestTraceState } from "../session/request-trace";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -391,6 +393,12 @@ export type SessionHostProtocol = {
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
+	/** Fail the session's live request as a stream stall (the mirror's F5 / Abort & retry). */
+	restartRequest: RpcMethod<[], void>;
+	/** Forward the session's raw SSE capture to `sink` until the returned callable stops it. */
+	watchRawSse: RpcMethod<[sink: (delta: RawSseDebugDelta) => void], () => void>;
+	/** The session's captured raw SSE stream as text. */
+	rawSseText: RpcMethod<[], string>;
 };
 
 /**
@@ -408,6 +416,8 @@ export type SessionBridgeProtocol = {
 		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
 		void
 	>;
+	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */
+	request: RpcMethod<[key: string, state: RequestTraceState], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
 	/**
 	 * Watch started: the full view state, what main's entry list (kept across

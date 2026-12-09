@@ -47,7 +47,7 @@ function reply(content: AssistantMessage["content"], extra: Partial<AssistantMes
 /** A trace begun at `T`; `at(ms)` moves the clock to `T + ms`. */
 function trace() {
 	setSystemTime(new Date(T));
-	const traced = new RequestTrace(model);
+	const traced = RequestTrace.forModel(model);
 	traces.push(traced);
 	return { trace: traced, hooks: traced.instrument({}), at: (ms: number) => setSystemTime(new Date(T + ms)) };
 }
