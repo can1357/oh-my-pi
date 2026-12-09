@@ -147,7 +147,8 @@ class BracketDepths {
 		let skipFrom = skipped?.starts[0] ?? Infinity;
 		for (let i = 0; i < src.length; i++) {
 			if (i === skipFrom) {
-				// A skipped part never starts right after an escaping backslash: each starts at "`", "<", "(" or ESC.
+				// A skipped part never starts right after an escaping backslash: each starts at "`", "<", "(" or ESC,
+				// and a backslash escapes none of them.
 				const end = skipped!.ends[span]!;
 				depth.fill(level, i, end);
 				i = end - 1;
@@ -156,7 +157,7 @@ class BracketDepths {
 			}
 			depth[i] = level;
 			const code = src.charCodeAt(i);
-			if (code === 0x5c /* \ */) {
+			if (code === 0x5c /* \ */ && PUNCTUATION.test(src[i + 1] ?? "")) {
 				depth[++i] = level;
 			} else if (code === open) {
 				level++;

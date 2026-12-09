@@ -6,7 +6,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { SgrState, sgrParams } from "../ansi";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { visibleWidth } from "../width";
-import type { AnsiToken, MathToken, Token, Tokens } from "./lexer";
+import type { MathToken, Token, Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
 import type { MarkdownStyles } from "./styles";
 
@@ -159,12 +159,17 @@ function osc8(target: string, text: string): string {
 	return `\x1b]8;;${target}\x07${text}\x1b]8;;\x07`;
 }
 
+/** Re-open the prose style after a wrapper closed it, then the pre-painted input style over it. */
+function restoreStyle(ctx: InlineContext, sgr: SgrState): string {
+	return sgr.plain ? ctx.restore : ctx.restore + sgr.open();
+}
+
 function renderLink(env: InlineEnvironment, ctx: InlineContext, token: Tokens.Link, sgr: SgrState): string {
 	const { styles } = env;
 	const href = token.href;
 	if (env.extensionLink?.(href)) {
 		const label = styles.extensionLink(styles.underline(renderInline(env, token.tokens, ctx, sgr)));
-		return extensionLinkMarker(href, label) + ctx.restore;
+		return extensionLinkMarker(href, label) + restoreStyle(ctx, sgr);
 	}
 	const label = styles.link(styles.underline(renderInline(env, token.tokens, ctx, sgr)));
 	const target = env.linkTarget?.(href) ?? href;
@@ -177,7 +182,7 @@ function renderLink(env: InlineEnvironment, ctx: InlineContext, token: Tokens.Li
 		const url = styles.linkUrl(`(${href})`);
 		out += ` ${env.hyperlinks ? osc8(target, url) : url}`;
 	}
-	return out + ctx.restore;
+	return out + restoreStyle(ctx, sgr);
 }
 
 /** Open HTML lists while rendering a run of inline tokens. */
@@ -249,7 +254,7 @@ export function renderInline(
 					);
 					if (pendingBreak && !atLineStart(out)) lineBreak();
 					pendingBreak = false;
-					out += styles.code(code) + ctx.restore;
+					out += styles.code(code) + restoreStyle(ctx, sgr);
 					index = close;
 					break;
 				}
@@ -310,17 +315,17 @@ export function renderInline(
 				out += activeCtx().text((token as Tokens.Escape).text);
 				break;
 			case "strong":
-				out += styles.strong(renderInline(env, (token as Tokens.Strong).tokens, ctx, sgr)) + ctx.restore;
+				out += styles.strong(renderInline(env, (token as Tokens.Strong).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
 				break;
 			case "em":
-				out += styles.em(renderInline(env, (token as Tokens.Em).tokens, ctx, sgr)) + ctx.restore;
+				out += styles.em(renderInline(env, (token as Tokens.Em).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
 				break;
 			case "del":
-				out += styles.strike(renderInline(env, (token as Tokens.Del).tokens, ctx, sgr)) + ctx.restore;
+				out += styles.strike(renderInline(env, (token as Tokens.Del).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
 				break;
 			case "codespan": {
 				const code = decodeEntities((token as Tokens.Codespan).text);
-				out += (CODE_HEX.test(code) ? swatch(env, code) : styles.code(code)) + ctx.restore;
+				out += (CODE_HEX.test(code) ? swatch(env, code) : styles.code(code)) + restoreStyle(ctx, sgr);
 				break;
 			}
 			case "link":
@@ -338,7 +343,7 @@ export function renderInline(
 			case "checkbox":
 				break;
 			case "ansi": {
-				const raw = (token as unknown as AnsiToken).raw;
+				const raw = token.raw;
 				out += raw;
 				const params = sgrParams(raw);
 				if (params !== undefined) sgr.apply(params);

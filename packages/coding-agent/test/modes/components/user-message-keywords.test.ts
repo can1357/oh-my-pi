@@ -88,7 +88,7 @@ describe("user message bubble", () => {
 		const raw = rows.join("\n");
 		const chip = formatAtomChip({ type: "skill", name: "typescript", path: skillPath });
 		expect(Bun.stripANSI(raw)).toContain(`see ${chip.label} for example`);
-		const uri = fileUriForTerminal(skillPath, undefined, terminalIdentity().id)!;
+		const uri = fileUriForTerminal(skillPath, { line: 1 }, terminalIdentity().id)!;
 		expect(raw).toContain(`\x1b]8;;${uri}\x07`);
 		expect(raw).not.toContain("mailto:");
 		const cells = cellGrid(rows).flat();

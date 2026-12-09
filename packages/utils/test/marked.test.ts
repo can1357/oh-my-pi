@@ -415,6 +415,15 @@ describe("marked compatibility", () => {
 		expect(find(tokens, "em").length).toBe(1);
 		expect(find(tokens, "link").map(t => t.href)).toEqual(["https://e.com"]);
 	});
+
+	test("keeps a link label's closer when a literal backslash precedes an escape", () => {
+		const marked = new Marked();
+		const osc = "\x1b]8;;file:///a/SKILL.md\x07";
+		const tokens = marked.lexer(`[a \\${osc}b\x1b]8;;\x07](https://e.com)`);
+		const [link] = find(tokens, "link");
+		expect(link?.href).toBe("https://e.com");
+		expect(link?.raw.startsWith("[a ")).toBe(true);
+	});
 });
 
 describe("inline lexing stays linear on long paragraphs", () => {
