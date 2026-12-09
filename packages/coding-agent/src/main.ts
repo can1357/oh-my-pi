@@ -2169,6 +2169,7 @@ export async function runRootCommand(
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
+				...(parsedArgs.search !== undefined ? { initialQuery: parsedArgs.search, autoSemanticSearch: true } : {}),
 			});
 			resumeStartupWatchdog();
 			if (!picked) exitWithNotice(parsedArgs, "No session selected");
