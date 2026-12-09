@@ -46,7 +46,7 @@
 
 ### Fixed
 
-- Fixed Nix builds failing on missing npm dependencies; dependency installation now stays offline even when sandboxing is disabled.
+- Fixed Nix builds failing on missing npm dependencies; dependency installation now stays offline even when sandboxing is disabled ([#22367](https://github.com/can1357/oh-my-pi/pull/22367) by [@unDefFtr](https://github.com/unDefFtr)).
 - Codex and Kiro accounts added after model discovery now participate in load balancing and are eligible for `/ultrafast` when their plan supports it.
 - `omp git` AI staging includes imports and callers required by selected changes and stages new files before applying hunks ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Dropping a video into an `ask` free-text field inserts its path instead of freezing the form.
