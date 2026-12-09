@@ -701,7 +701,11 @@ async function runPrintModeCore(
 						failed = true;
 						// An abort print mode sent itself (forced section, deadline) rejects the prompt: not a failure.
 						const deadlinePassed = options.deadline !== undefined && Date.now() >= options.deadline;
-						if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
+						if (deadlinePassed && !signalTeardownActive() && !yielded) {
+							// The agent's own deadline abort can reject the prompt before print mode's timer fires.
+							deadlineExpired = true;
+							writeStderrLine("Error: --max-time reached before the model called yield.");
+						} else if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
 							writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
 						}
 					} finally {
@@ -783,7 +787,12 @@ async function runPrintModeCore(
 			schemaFailed = true;
 			// A signal ended the run before it could yield: postmortem owns that exit, not this diagnostic.
 			if (!signalTeardownActive()) {
-				writeStderrLine("Error: the model finished without calling yield; no result was produced.");
+				writeStderrLine(
+					// Without `async.printWake` nothing waited for a run paused on a background job.
+					session.isRunActive
+						? "Error: the run was still waiting on background jobs and produced no yield; nothing was printed."
+						: "Error: the model finished without calling yield; no result was produced.",
+				);
 			}
 		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
 			schemaFailed = true;

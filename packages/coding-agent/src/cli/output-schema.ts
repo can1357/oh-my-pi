@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
 import { buildOutputValidator } from "../tools/output-schema-validator";
-import { assertYieldEnforcesSchema } from "../tools/yield";
+import { assertYieldEnforcesSchema } from "../tools/yield-parameters";
 import { CliUsageError } from "./usage-error";
 
 /**
