@@ -2404,6 +2404,28 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Authored seeds**: `abliterated-model`, `abliterated-model-large-v2`, `abliterated-model-large`; bundle policy `fallback`. Limits, capabilities, and prices are authored alongside these rows.
 - Runtime manager: `abliterationModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## AMD Token Lab (`amd-tokenlab`)
+
+AMD Token Lab is the AMD AI Developer Program's free beta inference service: OpenAI-compatible Chat Completions at `https://api.tokenlab.amd.com/v1` with streaming and tool calls (no Responses API). Each key has a rate limit and a usage-point allowance; see [notebooks.amd.com/tokenlab](https://notebooks.amd.com/tokenlab).
+
+### Special casings
+
+- `/v1/models` lists each chat model with `context_length` and `architecture` modalities but no output cap or effort ladder, so the served catalog is an authored seed in `packages/catalog/src/compat/rules/providers/amd-tokenlab.kdl` (`bundle="always" precedence="seed"`) that live rows merge limits from. Discovery is authoritative (`dynamic-models-authoritative`), and the provider is in `STATIC_SEED_COMPLETE_PROVIDERS` so a retired id never returns from a previous snapshot.
+- The roster also lists aux-router rows (`Clef`, `d3`, `d3-flash`) whose only output modality is `decision`; the discovery filter drops rows that write no text.
+- Reasoning streams back on the message `reasoning` field; DeepSeek tool-call turns replayed with `reasoning_content` are accepted.
+- Every served model takes `reasoning_effort` and `none` disables reasoning (`reasoning_tokens: 0`), so thinking-off sends `none` (`reasoning-disable-mode "none-effort"`). Qwen3.8 27B accepts only `none`, `low`, `medium`, and `xhigh` (`high` answers 400) and is pinned to `reasoning_effort` rather than Qwen's `enable_thinking`. DeepSeek keeps the lineage's low/high/max ladder; Gemma 4 and MiniCPM get low/medium/high.
+- All rows are priced at 0.
+
+### Auth & usage
+
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/amd-tokenlab.kdl`. Environment key: `AMD_TOKENLAB_API_KEY`. Validation uses `models-endpoint`: `/v1/models` answers 401 without a key and with a rejected one (verified 2026-12-09), so the probe spends no usage points.
+
+### Catalog model handling
+
+- **Provider entry (`amd-tokenlab`)**: declares default model `DeepSeek-V4.1-Flash`. Model ids are served mixed-case (`Qwen3.8-27B`, `Gemma-4-31B-IT`) and sent as-is.
+- **Modalities**: DeepSeek V4.1 Flash, Qwen3.8 27B, Gemma 4 31B IT, and both MiniCPM-V models take images; DeepSeek V4 Flash and MiniCPM5 2B are text-only.
+- Runtime manager: `amdTokenLabModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## Apple Foundation Models (on-device) (`apple`)
 
 ### Special casings

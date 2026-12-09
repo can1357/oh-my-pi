@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the AMD Token Lab provider with DeepSeek V4.1 Flash, DeepSeek V4 Flash, Qwen3.8 27B, Gemma 4 31B, and MiniCPM models. Sign in with `/login amd-tokenlab` or set `AMD_TOKENLAB_API_KEY`
+
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))

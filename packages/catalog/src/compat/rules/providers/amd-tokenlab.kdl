@@ -1,0 +1,108 @@
+// Provider-wire compat for "amd-tokenlab": AMD Token Lab, the AMD AI Developer
+// Program's free beta inference service (https://notebooks.amd.com/tokenlab).
+// OpenAI-compatible Chat Completions at https://api.tokenlab.amd.com/v1 with
+// streaming and tool calls; there is no Responses API. Each key has a rate
+// limit and a usage-point allowance, so every row is priced at 0.
+//
+// Verified live 2026-12-09: the key-protected `/v1/models` lists the chat
+// models with `context_length` and `architecture` modalities but no output
+// caps or effort ladders, plus aux-router rows (`Clef`, `d3`, `d3-flash`)
+// whose only output modality is `decision`; `amdTokenLabModelManagerOptions`
+// drops rows that write no text. Requests accept `max_completion_tokens`,
+// `store`, `stream_options`, the `system` role, and `reasoning_effort`;
+// reasoning streams back on `reasoning`, and an assistant tool-call turn
+// replayed with `reasoning_content` is accepted.
+
+provider "amd-tokenlab" {
+	default-model "DeepSeek-V4.1-Flash"
+	env "AMD_TOKENLAB_API_KEY"
+	base-url "https://api.tokenlab.amd.com/v1"
+	// A successful `/v1/models` fetch is the served roster. Same-id rows on
+	// other hosts carry other deployments' limits and modalities, so the
+	// generator must never backfill from them.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="AMD Token Lab"
+
+	// The served catalog. `/v1/models` publishes no output caps or effort
+	// ladders, so these rows are the bundle in every regeneration and the
+	// reference discovery merges limits and modalities from.
+	seed api="openai-completions" base-url="https://api.tokenlab.amd.com/v1" bundle="always" precedence="seed" {
+		model "DeepSeek-V4.1-Flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=384000
+		}
+		model "DeepSeek-V4-Flash" name="DeepSeek V4 Flash" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=384000
+		}
+		model "Qwen3.8-27B" name="Qwen3.8 27B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=131072
+		}
+		model "Gemma-4-31B-IT" name="Gemma 4 31B IT" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+		model "MiniCPM-V-4.7-35B-A3B" name="MiniCPM-V 4.7 35B A3B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=32768
+		}
+		// Accepts tool calls, though tool use is less reliable at this size.
+		model "MiniCPM-V-4.7-1B" name="MiniCPM-V 4.7 1B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=200000 max-tokens=32768
+		}
+		model "MiniCPM5-2B" name="MiniCPM5 2B" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=131072
+		}
+	}
+
+	thinking-mode "effort"
+
+	// Every served model takes OpenAI `reasoning_effort`, and `none` turns
+	// reasoning off (verified: reasoning_tokens 0 on DeepSeek, Gemma, and
+	// MiniCPM). Qwen must not fall back to its native `enable_thinking`
+	// dialect, so it is pinned to `reasoning_effort` as well.
+	class "deepseek" {
+		reasoning-disable-mode "none-effort"
+	}
+	class "qwen" {
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+	}
+	class "gemma" {
+		reasoning-disable-mode "none-effort"
+	}
+	class "unknown" {
+		reasoning-disable-mode "none-effort"
+	}
+
+	// DeepSeek Flash keeps the lineage's wire-exact low/high/max ladder
+	// (classes/deepseek.kdl). Qwen3.8's template takes only none, low,
+	// medium, and xhigh: `high` answers 400. Gemma and MiniCPM accept the
+	// standard OpenAI tiers.
+	models "Qwen3.8-27B" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "medium" "xhigh"
+	}
+	models "Gemma-4-31B-IT" "MiniCPM-V-4.7-35B-A3B" "MiniCPM-V-4.7-1B" "MiniCPM5-2B" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "medium" "high"
+	}
+}

@@ -5671,6 +5671,24 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** AMD Token Lab: the live `/v1/models` chat roster merged onto the authored KDL seed. */
+export function amdTokenLabModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "amd-tokenlab",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("amd-tokenlab")!,
+		config,
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: entry => {
+			// The roster also lists aux routers whose only output is a `decision`.
+			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
+			return !Array.isArray(output) || output.length === 0 || output.includes("text");
+		},
+		mapModel: mapWithBundledReference,
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
