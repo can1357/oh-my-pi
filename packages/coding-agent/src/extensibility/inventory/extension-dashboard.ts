@@ -4,8 +4,15 @@ import { type Extension, type ExtensionProvider } from "./types";
 
 /** Runtime operations remain owned by the embedding application. */
 export interface ExtensionDashboardRuntime {
+	/** Effective disabled ids, every settings layer merged. */
 	getDisabledExtensions(): string[];
-	setDisabledExtensions(ids: string[]): void;
+	/**
+	 * Adds or removes `id` in the global disable list. Returns `false`, leaving the global list as it
+	 * was, when a higher settings layer keeps `id`'s effective state from following.
+	 */
+	setExtensionDisabled(id: string, disabled: boolean): boolean;
+	/** Disabled ids a global write cannot re-enable, and the settings layer that owns the effective list. */
+	getLockedDisabledExtensions(): { ids: ReadonlySet<string>; owner: string };
 	getProviders(): readonly ExtensionProvider[];
 	loadExtensions(disabledIds: string[]): Promise<Extension[]>;
 	toggleProvider(providerId: string): boolean;

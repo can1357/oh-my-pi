@@ -9,7 +9,13 @@ const EMPTY_STRING_ARRAY: string[] = [];
 
 export const cfgExtensions = register({ id: "extensions", type: "array", default: EMPTY_STRING_ARRAY });
 
-export const cfgDisabledExtensions = register({ id: "disabledExtensions", type: "array", default: EMPTY_STRING_ARRAY });
+/** Non-empty project and `--config` lists add to the global one instead of replacing it. */
+export const cfgDisabledExtensions = register({
+	id: "disabledExtensions",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	merge: "append",
+});
 
 // Skill registry (omp skill)
 export const cfgSkillsRegistryUrl = register({
