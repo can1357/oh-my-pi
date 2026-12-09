@@ -320,29 +320,46 @@ describe("print mode with an output schema", () => {
 		return { code, mock };
 	}
 
+	/** A job body that never finishes by itself: it fails once the manager cancels it. */
+	const untilCancelled = ({ signal }: { signal: AbortSignal }): Promise<string> => {
+		const gate = Promise.withResolvers<string>();
+		signal.addEventListener("abort", () => gate.reject(signal.reason));
+		return gate.promise;
+	};
+	/** Run `action` once the turn that records the first `yield` result has ended. */
+	const afterYield = (session: AgentSession, action: () => void): void => {
+		let yielded = false;
+		const off = session.subscribe(event => {
+			if (event.type === "tool_execution_end" && event.toolName === "yield") yielded = true;
+			if (!yielded || event.type !== "turn_end") return;
+			off();
+			action();
+		});
+	};
+
 	it("keeps a yield when only a passive job's result arrives after it", async () => {
 		const { code, mock } = await runWithJobs(
 			async session => {
 				const manager = session.asyncJobManager!;
 				// A holding job keeps the run open past the yield, so the stop boundary still injects passive results.
-				manager.register(
-					"bash",
-					"holding",
-					({ signal }) =>
-						new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
-					{
-						ownerId: "Main",
-					},
-				);
+				manager.register("bash", "holding", untilCancelled, { ownerId: "Main" });
+				const settled = Promise.withResolvers<void>();
+				const off = manager.onJobSettled(() => settled.resolve());
 				manager.register("bash", "passive", async () => "p-done", { ownerId: "Main", holdsRun: false });
-				await Bun.sleep(30);
+				await settled.promise;
+				off();
+				// The result is formatted before it queues for the next boundary.
+				while (!session.yieldQueue.hasDeliverable("passive-job-result")) {
+					// The delivery is formatted off the manager's event loop and emits no event when it queues.
+					await Bun.sleep(1);
+				}
 				// Once the yield is recorded the held run is woken by something other than a job result.
-				setTimeout(() => {
+				afterYield(session, () => {
 					void session.sendCustomMessage(
 						{ customType: "test-wake", content: "wake", display: false },
 						{ triggerTurn: true },
 					);
-				}, 60);
+				});
 			},
 			// Turn 1 is the wake; the passive result gets turn 2, where the holding job is cancelled (it delivers
 			// nothing) so the run ends there.
@@ -359,10 +376,10 @@ describe("print mode with an output schema", () => {
 
 	it("asks for a fresh yield when a holding job's result arrives after one", async () => {
 		const { code, mock } = await runWithJobs(async session => {
-			session.asyncJobManager!.register("bash", "holding", () => Bun.sleep(5).then(() => "h-done"), {
-				ownerId: "Main",
-			});
-			await Bun.sleep(30);
+			const done = Promise.withResolvers<string>();
+			session.asyncJobManager!.register("bash", "holding", () => done.promise, { ownerId: "Main" });
+			// The job finishes only once the yield is recorded, so its result arrives after it.
+			afterYield(session, () => done.resolve("h-done"));
 		});
 		expect(code).toBe(1);
 		expect(stdout.join("")).toBe("");
@@ -372,14 +389,8 @@ describe("print mode with an output schema", () => {
 
 	it("stops at a run still waiting on background jobs when async.printWake is off", async () => {
 		const { code, mock } = await runWithJobs(
-			async session => {
-				session.asyncJobManager!.register(
-					"bash",
-					"holding",
-					({ signal }) =>
-						new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
-					{ ownerId: "Main" },
-				);
+			session => {
+				session.asyncJobManager!.register("bash", "holding", untilCancelled, { ownerId: "Main" });
 			},
 			undefined,
 			() => prose("waiting on the job"),
