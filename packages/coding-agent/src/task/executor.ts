@@ -811,6 +811,13 @@ export interface FinalizeSubprocessOutputArgs {
 	outputSchema: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
+	/**
+	 * Nothing drove the turn to a result: it is an undriven turn of a kept-alive subagent (an IRC wake or a
+	 * focused-session prompt; see {@link attachIrcWakeTurnMonitor}), and no yield reminders ran. When it does not
+	 * yield, its output is a reply and stands as it is: neither an empty final message nor a missing yield fails it,
+	 * so its status agrees with its delivery, which fails such a turn only on an error, an abort or a finalize throw.
+	 */
+	undriven?: boolean;
 }
 
 interface FinalizeSubprocessOutputResult {
@@ -864,7 +871,7 @@ function buildSchemaViolationOutcome(
 
 export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): FinalizeSubprocessOutputResult {
 	let { rawOutput, exitCode, stderr } = args;
-	const { yieldItems, doneAborted, signalAborted, outputSchema } = args;
+	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
 	const mode = args.outputSchemaMode ?? "permissive";
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
@@ -958,6 +965,8 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			}
 		}
+	} else if (undriven) {
+		// A reply, not a result (see `undriven` above): the rules below are for a turn that was asked for one.
 	} else if (!usesYield(outputSchema)) {
 		// The final assistant message is the result verbatim; only an empty one fails.
 		if (exitCode === 0 && !rawOutput.trim()) {
@@ -3603,6 +3612,8 @@ interface FinalizeRunArgs {
 	 * and cancelled turns; the initial run is unaffected.
 	 */
 	followUpTurn?: boolean;
+	/** An undriven wake or prompt turn; see {@link FinalizeSubprocessOutputArgs.undriven}. */
+	undriven?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
 	startTime: number;
@@ -3641,6 +3652,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			outputSchema: args.outputSchema,
 			outputSchemaMode: args.outputSchemaMode,
 			outputSchemaSource: args.outputSchemaSource,
+			undriven: args.undriven,
 		});
 	} finally {
 		popLoopPhase();
@@ -3670,8 +3682,9 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// Write output artifact (input and jsonl already written in real-time).
 	// Compute output metadata for agent:// URL integration.
 	//
-	// Structured follow-ups need a real yield so conversational wakes cannot
-	// replace the accepted artifact with a missing-yield warning (issue #9518).
+	// Structured follow-ups need a real yield so a turn that did not yield (a
+	// conversational wake, or a driven follow-up that ended without one) cannot
+	// replace the accepted artifact (issue #9518).
 	// Message-result agents publish successful reports the parent or the user
 	// asked for, not conversational replies to peers or cancelled follow-ups.
 	let outputMeta: { lineCount: number; charCount: number } | undefined;
@@ -4360,11 +4373,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// even when the run-state mirror never delivers `idle`.
 				AgentRegistry.global().markResultAccepted(id, session, turnMonitor.yieldAcceptedAt());
 			}
-			// Read before finalization: a schema-bearing agent that answered in
-			// prose gets a missing-yield warning prepended to `result.output`.
-			// Like a first run's message result, the answer is the final report
-			// turn; the session's last assistant text stands in only when the
-			// monitor saw no assistant message, never for narration it set aside.
+			// The answer is the final report turn, as a first run's message result
+			// is; the session's last assistant text stands in only when the monitor
+			// saw no assistant message, never for narration it set aside.
 			const turnText =
 				turnMonitor.lastReportTurnText() ??
 				(turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ??
@@ -4397,6 +4408,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					parentToolCallId: options.parentToolCallId,
 					detached: true,
 					followUpTurn: true,
+					undriven: true,
 					publishMessageResult: ownerWoken || ownerPrompted || userPrompted,
 					// A cancelled wake job must not replace the accepted result.
 					signal: jobCancel.signal,
