@@ -212,14 +212,6 @@ interface Sentinel {
 	settle(): void;
 }
 
-function sameCapabilities(a: TerminalCapabilities, b: TerminalCapabilities): boolean {
-	for (const key in a) {
-		const field = key as keyof TerminalCapabilities;
-		if (JSON.stringify(a[field]) !== JSON.stringify(b[field])) return false;
-	}
-	return true;
-}
-
 export class ProcessTerminalInput implements TerminalInput {
 	readonly #port: TerminalPort;
 	readonly #stdin: TtyInput;
@@ -855,7 +847,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#update(patch: Partial<TerminalCapabilities>): void {
 		const next = { ...this.#capabilities, ...patch };
-		if (sameCapabilities(next, this.#capabilities)) return;
+		if (Bun.deepEquals(next, this.#capabilities)) return;
 		this.#capabilities = next;
 		for (const listener of this.#capabilityListeners) listener(next);
 	}

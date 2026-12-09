@@ -23,7 +23,7 @@ import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
 import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
-import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
+import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetView, Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
@@ -131,12 +131,14 @@ function jobManager(initial: AsyncJob[] = []) {
 
 function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, ObservableSession> } = {}) {
 	const items = signal<readonly TrayItem[]>([]);
+	const fleetJobs = signal<readonly TrayJob[]>([]);
 	const rows: FleetRow[] = [];
 	const acts: [string, string][] = [];
 	const sessions = overrides.sessions ?? new Map<string, ObservableSession>();
 	const observerListeners = new Set<() => void>();
 	const threads = new FleetThreads({
 		items,
+		fleetJobs,
 		observers: {
 			getSession: id => sessions.get(id),
 			onChange: listener => {
@@ -157,7 +159,7 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 	const observed = () => {
 		for (const listener of observerListeners) listener();
 	};
-	return { threads, items, rows, acts, observed };
+	return { threads, items, fleetJobs, rows, acts, observed };
 }
 
 describe("unfolded agents", () => {
@@ -435,18 +437,16 @@ describe("mention marks", () => {
 	it("mark an item only while the tray can open its mention, re-asked as the job manager changes", () => {
 		const jobs = jobManager([job("bench-1", "running")]);
 		// The tray opens a job's mention while the job manager holds it (its sheet lists it).
-		const { threads, items } = fleet({
+		const { threads, fleetJobs } = fleet({
 			jobs: () => jobs.manager,
 			openableMentions: refs => new Set([...refs].filter(ref => jobs.manager.getJob(ref))),
 		});
-		const jobItem = (status: "running" | "done") =>
-			({ item: "job", key: "job:bench-1", ref: "bench-1", name: "bench-1", status }) as unknown as TrayItem;
-		items.set([jobItem("running")]);
+		fleetJobs.set([{ ref: "bench-1", status: "running" }]);
 		createRoot(dispose => {
 			const marks = computed(() => threads.marks("bench-1 reports a regression"));
 			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "running" }]);
 			jobs.set([job("bench-1", "completed", { endTime: 2_000 })]);
-			items.set([jobItem("done")]);
+			fleetJobs.set([{ ref: "bench-1", status: "done" }]);
 			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "done" }]);
 			// Retention evicted it: its jobs sheet would say "no such job".
 			jobs.set([]);

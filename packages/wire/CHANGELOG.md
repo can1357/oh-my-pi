@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `isCompacting` and `isRetrying` to the collaboration `SessionState` API ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.9] - 2026-12-08
 
 ### Added

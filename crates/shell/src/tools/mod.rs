@@ -13,6 +13,8 @@
 //! - `nohup`: runs its command in a detached tree ([`Lineage::detached`]): the
 //!   shell's cancel spares it and the spawner leaves its externals running when
 //!   the shell is torn down.
+//! - `setsid`: util-linux's options over the same detached tree; `-f` answers
+//!   at once and leaves the tree running.
 //! - `git` (with `PI_SMART_GIT` or `PI_GIT_GUARD`): the [`crate::git`] layers
 //!   on a worker thread, then the git binary found on `PATH`, by absolute path
 //!   so it never resolves back to the tool.
@@ -37,6 +39,7 @@
 mod extra;
 mod git;
 mod nohup;
+mod setsid;
 mod time;
 mod timeout;
 mod urlmap;
@@ -71,21 +74,32 @@ const GIT: ToolRef = ToolRef(3);
 const EXTRA: ToolRef = ToolRef(4);
 const URLMAP: ToolRef = ToolRef(5);
 const TIME: ToolRef = ToolRef(6);
+const SETSID: ToolRef = ToolRef(7);
 
 /// pi's tools other than the extras, by name; [`ToolConfig::lookup`] offers
-/// `timeout`, `nohup` and `git` only when the session's switches turn them on.
-const TOOLS: [(&str, ToolRef); 5] =
-	[("time", TIME), ("timeout", TIMEOUT), ("urlmap", URLMAP), ("nohup", NOHUP), ("git", GIT)];
+/// `timeout`, `nohup`, `setsid` and `git` only when the session's switches
+/// turn them on.
+const TOOLS: [(&str, ToolRef); 6] = [
+	("time", TIME),
+	("timeout", TIMEOUT),
+	("urlmap", URLMAP),
+	("nohup", NOHUP),
+	("setsid", SETSID),
+	("git", GIT),
+];
 
 /// The switch that hands `nohup` to the system binary.
 const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
+
+/// The switch that hands `setsid` to the system binary.
+const SETSID_OFF: &str = "PI_DISABLE_SETSID_BUILTIN";
 
 /// The switch that hands `timeout` to the system binary.
 const TIMEOUT_OFF: &str = "PI_DISABLE_TIMEOUT_BUILTIN";
 
 /// The commands pi adds to bash's own builtins, sorted.
 ///
-/// `time`, `timeout`, `urlmap`, `nohup` and the extras [`ExtrasGate`]
+/// `time`, `timeout`, `urlmap`, `nohup`, `setsid` and the extras [`ExtrasGate`]
 /// offers, in a shell whose starting environment turns on the switches `on`
 /// names ([`flag_on`] of their values). Not `git`, whose layers wrap the
 /// binary.
@@ -98,6 +112,7 @@ pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 		.chain(["time", "urlmap"])
 		.chain((!on(TIMEOUT_OFF)).then_some("timeout"))
 		.chain((!on(NOHUP_OFF)).then_some("nohup"))
+		.chain((!on(SETSID_OFF)).then_some("setsid"))
 		.collect();
 	names.sort_unstable();
 	names
@@ -127,6 +142,9 @@ pub struct ToolConfig {
 	/// `nohup` is the tool (off with `PI_DISABLE_NOHUP_BUILTIN`: the system
 	/// binary runs).
 	pub nohup:          bool,
+	/// `setsid` is the tool (off with `PI_DISABLE_SETSID_BUILTIN`: the
+	/// system binary runs).
+	pub setsid:         bool,
 	/// `timeout` is the tool (off with `PI_DISABLE_TIMEOUT_BUILTIN`: the
 	/// system binary runs).
 	pub timeout:        bool,
@@ -168,6 +186,7 @@ impl ToolConfig {
 		let on = |name: &str| flag_on(var(name));
 		Self {
 			nohup: !on(NOHUP_OFF),
+			setsid: !on(SETSID_OFF),
 			timeout: !on(TIMEOUT_OFF),
 			git: GitLayers::from_env(var),
 			vfs,
@@ -187,6 +206,7 @@ impl ToolConfig {
 			.map(|&(_, tool)| tool);
 		match tool {
 			Some(NOHUP) => self.nohup.then_some(NOHUP),
+			Some(SETSID) => self.setsid.then_some(SETSID),
 			Some(TIMEOUT) => self.timeout.then_some(TIMEOUT),
 			Some(GIT) => self.git.any().then_some(GIT),
 			Some(tool) => Some(tool),
@@ -431,6 +451,7 @@ impl Tracked {
 
 #[cfg(unix)]
 impl ExtProc for Tracked {
+	fn take_custody(&mut self) { self.child.take_custody(); }
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
@@ -580,6 +601,7 @@ enum Tool {
 	Time(time::Time),
 	Timeout(timeout::Timeout),
 	Nohup(nohup::Nohup),
+	Setsid(setsid::Setsid),
 	Git(git::Git),
 	Extra(extra::Extra),
 	Urlmap(urlmap::Urlmap),
@@ -591,6 +613,7 @@ impl Tool {
 			TIME => Self::Time(time::Time::new(call)),
 			TIMEOUT => Self::Timeout(timeout::Timeout::new(call)),
 			NOHUP => Self::Nohup(nohup::Nohup::new(call)),
+			SETSID => Self::Setsid(setsid::Setsid::new(call)),
 			GIT => Self::Git(git::Git::new(call)),
 			EXTRA => Self::Extra(extra::Extra::new(call)),
 			URLMAP => Self::Urlmap(urlmap::Urlmap::new(&call, config)),
@@ -604,6 +627,7 @@ impl Tool {
 			Self::Time(t) => t.advance(api, turn),
 			Self::Timeout(t) => t.advance(api, turn),
 			Self::Nohup(t) => t.advance(api, turn),
+			Self::Setsid(t) => t.advance(api, turn),
 			Self::Git(t) => t.advance(api, turn),
 			Self::Extra(t) => t.advance(api, turn),
 			Self::Urlmap(t) => t.advance(api),
@@ -623,6 +647,7 @@ impl Tool {
 			Self::Time(t) => return t.on_done(run, status, signal, usage),
 			Self::Timeout(t) => &mut t.child,
 			Self::Nohup(t) => &mut t.child,
+			Self::Setsid(t) => &mut t.child,
 			Self::Git(t) => &mut t.child,
 			Self::Urlmap(t) => &mut t.child,
 			Self::Extra(t) => return t.on_done(run, status, signal),
@@ -635,6 +660,7 @@ impl Tool {
 			Self::Time(t) => &t.child,
 			Self::Timeout(t) => &t.child,
 			Self::Nohup(t) => &t.child,
+			Self::Setsid(t) => &t.child,
 			Self::Git(t) => &t.child,
 			Self::Extra(t) => &t.child,
 			Self::Urlmap(t) => &t.child,
@@ -653,9 +679,27 @@ impl Tool {
 	fn deadline(&self) -> Option<u64> {
 		match self {
 			Self::Timeout(t) => t.deadline(),
-			Self::Time(_) | Self::Nohup(_) | Self::Git(_) | Self::Extra(_) | Self::Urlmap(_) => None,
+			Self::Time(_)
+			| Self::Nohup(_)
+			| Self::Setsid(_)
+			| Self::Git(_)
+			| Self::Extra(_)
+			| Self::Urlmap(_) => None,
 		}
 	}
+}
+
+/// Where a tool's subshell runs ([`Child::start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+	/// In the caller's tree: the session's cancel and teardown end it.
+	Attached,
+	/// In a detached tree ([`Lineage::detached`]), standing for the command
+	/// the call runs as a program it `exec`s would (`nohup`, `setsid`): `$!`
+	/// of `nohup cmd &` is the program's pid.
+	Exec,
+	/// In a detached tree that runs on after the call answers (`setsid -f`).
+	Fork,
 }
 
 /// A tool's subshell: its run and label, and its status once it ended.
@@ -670,15 +714,15 @@ struct Child {
 
 impl Child {
 	/// Run `argv` (`"$@"`, so functions, builtins and externals run as
-	/// anywhere) in a subshell of the caller under a fresh label;
-	/// `redirect` is appended to the command (`>&2`).
+	/// anywhere) in a subshell of the caller under a fresh label, placed as
+	/// `placement` says; `redirect` is appended to the command (`>&2`).
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
 		turn: &mut Turn<'_>,
 		call: &ToolCall,
 		argv: Vec<BString>,
-		detached: bool,
+		placement: Placement,
 		redirect: &str,
 	) {
 		self.label = turn.labels.fresh(api.lineage().label);
@@ -694,13 +738,11 @@ impl Child {
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
 		self.status = None;
-		let lineage = Lineage { label: self.label, detached };
-		// `nohup` (the detached tool) execs its operand: its subshell stands
-		// for the command, so `$!` of `nohup cmd &` is the program's pid.
-		self.run = Some(if detached {
-			api.exec_subshell_in(script, lineage)
-		} else {
-			api.run_subshell_in(script, lineage)
+		let detached = placement != Placement::Attached;
+		let lineage = Lineage { label: self.label, detached, unit: None };
+		self.run = Some(match placement {
+			Placement::Exec => api.exec_subshell_in(script, lineage),
+			Placement::Attached | Placement::Fork => api.run_subshell_in(script, lineage),
 		});
 	}
 
@@ -908,13 +950,20 @@ mod tests {
 		let plain = config(&[]);
 		assert_eq!(plain.lookup("timeout".into()), Some(TIMEOUT));
 		assert_eq!(plain.lookup("nohup".into()), Some(NOHUP));
+		assert_eq!(plain.lookup("setsid".into()), Some(SETSID));
 		assert_eq!(plain.lookup("git".into()), None);
 		assert_eq!(plain.lookup("xargs".into()), Some(EXTRA));
 		assert_eq!(plain.lookup("sort".into()), None);
 		assert!(plain.native_extra("sort".into()).is_some());
-		let layered = config(&[("PI_GIT_GUARD", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")]);
+		let layered = config(&[
+			("PI_GIT_GUARD", "1"),
+			(NOHUP_OFF, "true"),
+			(SETSID_OFF, "true"),
+			(TIMEOUT_OFF, "true"),
+		]);
 		assert_eq!(layered.lookup("git".into()), Some(GIT));
 		assert_eq!(layered.lookup("nohup".into()), None);
+		assert_eq!(layered.lookup("setsid".into()), None);
 		assert_eq!(layered.lookup("timeout".into()), None);
 		let off = config(&[("PI_SMART_GIT", "false"), ("PI_GIT_GUARD", "0")]);
 		assert_eq!(off.lookup("git".into()), None);
@@ -936,11 +985,16 @@ mod tests {
 			.expect("runtime");
 		let candidates: Vec<&str> = omp_builtins::extras::extras()
 			.map(|(name, _)| name)
-			.chain(["time", "timeout", "nohup", "urlmap"])
+			.chain(["time", "timeout", "nohup", "setsid", "urlmap"])
 			.collect();
 		for pairs in [
 			&[][..],
-			&[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")],
+			&[
+				("PI_DISABLE_UUTILS_BUILTINS", "1"),
+				(NOHUP_OFF, "true"),
+				(SETSID_OFF, "true"),
+				(TIMEOUT_OFF, "true"),
+			],
 			&[("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"), ("PI_DISABLE_MV_BUILTIN", "0")],
 		] {
 			let env: Vec<(BString, BString)> =

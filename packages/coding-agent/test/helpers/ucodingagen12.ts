@@ -173,6 +173,8 @@ export function guestContext(overrides: ContextOverrides = {}): InteractiveModeC
 			dispatchSessionEvent: () => Promise.resolve(),
 			dispatchMainEvent: () => Promise.resolve(),
 			reconcileMainRun: () => {},
+			reconcileHostViewActivity: () => Promise.resolve(),
+			resetMainRun: () => {},
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: () => {},
 		},
