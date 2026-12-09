@@ -165,30 +165,53 @@ async function driveMount(drive: string, io: WtSettingsIo): Promise<string> {
 	return `/mnt/${drive.toLowerCase()}`;
 }
 
-async function wslLocalAppDataDirs(env: Env, io: WtSettingsIo): Promise<string[]> {
+/** Entries under `C:\Users` that are not user accounts. */
+const NON_ACCOUNT_DIRS: Record<string, true> = {
+	"all users": true,
+	default: true,
+	"default user": true,
+	public: true,
+	"desktop.ini": true,
+};
+
+interface LocalAppDataDirs {
+	dirs: string[];
+	/** True when `dirs` are every account on the machine rather than ours. */
+	guessed: boolean;
+}
+
+async function wslLocalAppDataDirs(env: Env, io: WtSettingsIo): Promise<LocalAppDataDirs> {
 	const local = env.LOCALAPPDATA;
-	if (local !== undefined && local.startsWith("/")) return [local];
+	if (local !== undefined && local.startsWith("/")) return { dirs: [local], guessed: false };
 	const drivePath = local === undefined ? null : /^([A-Za-z]):[\\/](.*)$/.exec(local);
 	if (drivePath !== null) {
 		const mount = await driveMount(drivePath[1], io);
-		return [path.posix.join(mount, ...drivePath[2].split(/[\\/]+/).filter(Boolean))];
+		return {
+			dirs: [path.posix.join(mount, ...drivePath[2].split(/[\\/]+/).filter(Boolean))],
+			guessed: false,
+		};
 	}
 	const users = path.posix.join(await driveMount("C", io), "Users");
 	let names: string[];
 	try {
-		names = await io.readDir(users);
+		names = (await io.readDir(users)).filter(name => NON_ACCOUNT_DIRS[name.toLowerCase()] !== true);
 	} catch (error) {
 		if (!isEnoent(error)) logger.debug("pi-tui: listing Windows users failed", { error: String(error) });
-		return [];
+		return { dirs: [], guessed: false };
 	}
-	// Another account's settings.json may be readable and newer, and built-in
-	// profile GUIDs are identical across accounts, so the WT_PROFILE_ID/mtime
-	// pick could choose the wrong user's settings: prefer our own account.
+	// Built-in profile GUIDs are identical across accounts, so the
+	// WT_PROFILE_ID/mtime pick cannot tell users apart: use the account named
+	// like ours. The Linux name often differs from the Windows one; then every
+	// account is a guess, trusted only when exactly one has WT settings.
 	const own = new Set(
 		[env.USER, env.USERNAME, env.LOGNAME].filter((n): n is string => n !== undefined).map(n => n.toLowerCase()),
 	);
 	const mine = names.filter(name => own.has(name.toLowerCase()));
-	return (mine.length > 0 ? mine : names).map(name => path.posix.join(users, name, "AppData", "Local"));
+	const guessed = mine.length === 0;
+	return {
+		dirs: (guessed ? names : mine).map(name => path.posix.join(users, name, "AppData", "Local")),
+		guessed,
+	};
 }
 
 function candidateFiles(local: string, join: (...parts: string[]) => string): string[] {
@@ -201,6 +224,12 @@ function candidateFiles(local: string, join: (...parts: string[]) => string): st
 interface ParsedSettings {
 	settings: Json;
 	mtimeMs: number;
+}
+
+interface Candidate {
+	file: string;
+	/** LocalAppData directory the file belongs to. */
+	local: string;
 }
 
 async function readSettings(file: string, io: WtSettingsIo): Promise<ParsedSettings | null> {
@@ -225,20 +254,41 @@ export async function windowsTerminalCellAspect(
 	io: WtSettingsIo = realIo,
 ): Promise<number | null> {
 	try {
-		let files: string[];
+		let candidates: Candidate[];
+		let guessed = false;
 		if (platform === "win32") {
 			const local = env.LOCALAPPDATA;
 			if (local === undefined) return null;
-			files = candidateFiles(local, path.win32.join);
+			candidates = candidateFiles(local, path.win32.join).map(file => ({ file, local }));
 		} else if (isWsl(env, platform)) {
-			files = (await wslLocalAppDataDirs(env, io)).flatMap(local => candidateFiles(local, path.posix.join));
+			const found = await wslLocalAppDataDirs(env, io);
+			guessed = found.guessed;
+			candidates = found.dirs.flatMap(local =>
+				candidateFiles(local, path.posix.join).map(file => ({ file, local })),
+			);
 		} else {
 			return null;
 		}
-		const parsed = (await Promise.all(files.map(file => readSettings(file, io)))).filter(
-			(entry): entry is ParsedSettings => entry !== null,
+		const read = await Promise.all(
+			candidates.map(async candidate => ({
+				local: candidate.local,
+				parsed: await readSettings(candidate.file, io),
+			})),
 		);
+		const parsed: ParsedSettings[] = [];
+		const accounts = new Set<string>();
+		for (const entry of read) {
+			if (entry.parsed === null) continue;
+			parsed.push(entry.parsed);
+			accounts.add(entry.local);
+		}
 		if (parsed.length === 0) return null;
+		if (guessed && accounts.size > 1) {
+			logger.debug("pi-tui: Windows Terminal settings found under several Windows accounts; ignoring them", {
+				accounts: [...accounts],
+			});
+			return null;
+		}
 		const profileId = env.WT_PROFILE_ID;
 		const matching =
 			profileId === undefined

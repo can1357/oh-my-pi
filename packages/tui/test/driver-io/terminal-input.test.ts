@@ -1095,4 +1095,29 @@ describe("ProcessTerminalInput Windows Terminal cell aspect", () => {
 		await wt.land(0, 0.8);
 		expect(h.input.capabilities.cellAspect).toBeNull();
 	});
+
+	it("survives a settings reader that rejects, at startup and on resize", async () => {
+		let reads = 0;
+		const h = setup({
+			...WT,
+			windowsTerminalCell: () => {
+				reads++;
+				return Promise.reject(new Error("unreadable"));
+			},
+		});
+		let ready = false;
+		const done = h.input.start().then(() => {
+			ready = true;
+		});
+		h.settle();
+		await drainMicrotasks();
+		expect(ready).toBe(true);
+		await done;
+		expect(h.input.capabilities.cellAspect).toBeNull();
+		resize(h.stdout, 120, 40);
+		h.clock.advance(250);
+		await drainMicrotasks();
+		expect(reads).toBe(2);
+		expect(h.input.capabilities.cellAspect).toBeNull();
+	});
 });

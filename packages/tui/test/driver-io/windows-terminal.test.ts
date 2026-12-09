@@ -168,6 +168,35 @@ describe("windowsTerminalCellAspect", () => {
 		expect(aspect).toBeCloseTo(1, 6);
 	});
 
+	it("uses the only Windows account with settings when the Linux name matches none", async () => {
+		const file = (user: string) => `/mnt/c/Users/${user}/AppData/Local/Microsoft/Windows Terminal/settings.json`;
+		const base = fakeIo({
+			[file("AdamW")]: { text: JSON.stringify(withDefaults({ cellWidth: "0.5", cellHeight: "1" })), mtimeMs: 1 },
+			[file("Public")]: { text: JSON.stringify(withDefaults({ cellWidth: "1", cellHeight: "1" })), mtimeMs: 2 },
+			[file("Default")]: { text: JSON.stringify(withDefaults({ cellWidth: "1", cellHeight: "1" })), mtimeMs: 3 },
+		});
+		const read: string[] = [];
+		const io: WtSettingsIo = {
+			...base,
+			readText: file => {
+				read.push(file);
+				return base.readText(file);
+			},
+		};
+		const aspect = await windowsTerminalCellAspect({ ...wslEnv, USER: "adam" }, "linux", io);
+		expect(aspect).toBeCloseTo(0.5, 6);
+		expect(read.some(f => f.includes("/Users/Public/") || f.includes("/Users/Default/"))).toBe(false);
+	});
+
+	it("returns null when the Linux name matches no account and several accounts have settings", async () => {
+		const file = (user: string) => `/mnt/c/Users/${user}/AppData/Local/Microsoft/Windows Terminal/settings.json`;
+		const io = fakeIo({
+			[file("alice")]: { text: JSON.stringify(withDefaults({ cellWidth: "0.5", cellHeight: "1" })), mtimeMs: 1 },
+			[file("bob")]: { text: JSON.stringify(withDefaults({ cellWidth: "1", cellHeight: "1" })), mtimeMs: 2 },
+		});
+		expect(await windowsTerminalCellAspect({ ...wslEnv, USER: "adam" }, "linux", io)).toBeNull();
+	});
+
 	it("reads LOCALAPPDATA directly on win32", async () => {
 		const file = "C:\\Users\\adam\\AppData\\Local\\Microsoft\\Windows Terminal\\settings.json";
 		const base = fakeIo({ [file]: { text: JSON.stringify(withDefaults({ cellHeight: "0.6" })), mtimeMs: 1 } });
