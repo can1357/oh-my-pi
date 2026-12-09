@@ -15,10 +15,10 @@ interface BrowserDefinition {
 	id: RelayBrowserId;
 	name: string;
 	darwin: string;
-	/** Linux user data directory under `$XDG_CONFIG_HOME`, and the launcher on `PATH` unless {@link linuxCommand} names it. */
+	/** Linux user data directory under `$XDG_CONFIG_HOME`, and the launcher on `PATH` unless {@link linuxCommands} names it. */
 	linux: string;
-	/** Linux launcher on `PATH` when it differs from {@link linux}. */
-	linuxCommand?: string;
+	/** Linux launchers on `PATH`, tried in order, when packages name them apart from {@link linux}. */
+	linuxCommands?: readonly string[];
 	/**
 	 * Windows install directory under Program Files, or `%LOCALAPPDATA%` for per-user installs; its user data is
 	 * `<win>/User Data` under `%LOCALAPPDATA%`.
@@ -82,6 +82,8 @@ const BROWSERS: readonly BrowserDefinition[] = [
 		name: "Brave",
 		darwin: "BraveSoftware/Brave-Browser",
 		linux: "BraveSoftware/Brave-Browser",
+		// Brave's deb and rpm packages install `brave-browser`; Arch and others, `brave`.
+		linuxCommands: ["brave-browser", "brave"],
 		win: "BraveSoftware/Brave-Browser",
 		winExe: "brave.exe",
 		linuxExe: "brave",
@@ -94,7 +96,8 @@ const BROWSERS: readonly BrowserDefinition[] = [
 		name: "Helium",
 		darwin: "net.imput.helium",
 		linux: "net.imput.helium",
-		linuxCommand: "helium",
+		// Helium's own packages install `helium`; the AUR package, `helium-browser`.
+		linuxCommands: ["helium", "helium-browser"],
 		win: "imput/Helium",
 		winExe: "chrome.exe",
 		linuxExe: "helium",
@@ -285,7 +288,13 @@ async function browserExecutable(
 	platform: NodeJS.Platform,
 	userDataDir: string,
 ): Promise<string | undefined> {
-	if (platform === "linux") return Bun.which(browser.linuxCommand ?? browser.linux) ?? undefined;
+	if (platform === "linux") {
+		for (const command of browser.linuxCommands ?? [browser.linux]) {
+			const executable = Bun.which(command);
+			if (executable) return executable;
+		}
+		return undefined;
+	}
 	let candidates: string[] = [];
 	if (platform === "darwin") {
 		const relative = path.join(browser.app, "Contents", "MacOS", browser.app.replace(/\.app$/, ""));
