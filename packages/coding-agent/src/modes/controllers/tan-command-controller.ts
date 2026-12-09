@@ -346,12 +346,15 @@ export class TanCommandController {
 						// its reminders would drag the tan back onto the parent's task.
 						// Replace it with the assignment as the only item, so todo
 						// reminders point at the tan's own work, and persist the edit so
-						// reloads agree.
-						const assignment: TodoPhase[] = [
-							{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] },
-						];
-						clone.setTodoPhases(assignment);
-						cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: assignment });
+						// reloads agree. Without the `todo` tool (e.g. `todo.enabled: false`)
+						// the tan could never close that item, so only drop the inherited list.
+						const phases: TodoPhase[] = clone.getEnabledToolNames().includes("todo")
+							? [{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] }]
+							: [];
+						if (phases.length > 0 || clone.getTodoPhases().length > 0) {
+							clone.setTodoPhases(phases);
+							cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+						}
 						const injectContextSwitch = () => {
 							const fork = clone;
 							if (!fork) return;
