@@ -24,6 +24,7 @@
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
+- Prewalk asks for its plan after the planning model's first turn instead of with the task, so `/prewalk`, `/prewalk restart` and auto-prewalk no longer demand a plan before any code was read
 
 ### Fixed
 
@@ -34,6 +35,7 @@
 - Fixed a stuck "Working…" row after a `/skill:` command is cancelled before its turn starts, and a missing one after a maintenance row clears mid-turn ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
 - Fixed collab guest sessions leaving stale retry, compaction, or terminal progress indicators active after the host goes idle or when leaving the room ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield))
 - Fixed a focused subagent's finished run leaving its tool and poll/todo cards spinning while the main session kept working, and compaction rows losing their label and elapsed time when you focus away and back ([#22274](https://github.com/can1357/oh-my-pi/pull/22274) by [@asuffield](https://github.com/asuffield))
+- Fixed prewalk asking for a todo list when `todo.enabled` is off: prewalk now adds the `todo` tool for its plan and keeps it until `/new`
 - Fixed startup failures and early shutdowns leaving the terminal title, spinner, and OSC 7501 status behind ([#22276](https://github.com/can1357/oh-my-pi/pull/22276) by [@asuffield](https://github.com/asuffield))
 - Fixed `commit.draft()` and `take()` failing with "Maximum call stack size exceeded" when a changed text file adds hundreds of thousands of lines
 - Fixed `commit` drafts over thousands of changed files keeping gigabytes of file text in memory for the rest of the session: older drafts now expire once the session's drafts hold more than 32M characters of file text (the newest draft always stays)
