@@ -130,7 +130,7 @@ export interface RgbaPixels {
  * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
  * other layout.
  */
-async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
+export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
 	const png = (await image.png({ compressionLevel: 0 }).bytes()) as Uint8Array<ArrayBuffer>;
 	const width = readUint32BE(png, 16);
 	const height = readUint32BE(png, 20);

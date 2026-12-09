@@ -15,9 +15,14 @@ const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
  * Split a byte stream on LF boundaries.
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
- * advances or drains. Line terminators are excluded.
+ * advances or drains. Line terminators are excluded. Set `requireTerminator`
+ * for protocols that must not dispatch an incomplete final line.
  */
-export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+export async function* readLines(
+	stream: ReadableStream<Uint8Array>,
+	signal?: AbortSignal,
+	options?: { requireTerminator?: boolean },
+): AsyncGenerator<Uint8Array> {
 	const buffer = new ConcatSink();
 	const source = abortableSource(stream, signal);
 	try {
@@ -26,7 +31,7 @@ export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: Ab
 				yield line;
 			}
 		}
-		if (!buffer.isEmpty) {
+		if (!options?.requireTerminator && !buffer.isEmpty) {
 			const tail = buffer.flush();
 			if (tail) {
 				buffer.clear();
@@ -649,7 +654,8 @@ export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecor
 			if (!entries) {
 				entries = ext;
 			} else {
-				entries.push(...ext);
+				// A batch after a malformed line may exceed the argument limit of push(...values).
+				for (const entry of ext) entries.push(entry);
 			}
 		}
 		if (error) {
