@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-## [19.4.9] - 2026-12-08
-
 ### Fixed
 
 - Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
 - Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 
 ## [19.4.8] - 2026-12-07
