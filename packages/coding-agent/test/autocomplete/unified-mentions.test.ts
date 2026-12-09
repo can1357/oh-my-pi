@@ -355,6 +355,11 @@ describe("PeerMentions", () => {
 		expect(inserts(locked)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
 		expect(locked.items[1]!.pickerItem.facts?.right).toBe("stencil · pid 7001");
 	});
+
+	it("finds live peers of every project by title once a query is typed", () => {
+		expect(inserts(source.querySync(ask("@ment")))).toEqual(["agent://7001"]);
+		expect(inserts(source.querySync(ask("@gone")))).toEqual([]);
+	});
 });
 
 describe("GithubMentionPart (the GitHub half of Git)", () => {

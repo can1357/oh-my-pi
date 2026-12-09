@@ -719,8 +719,9 @@ export class InputController {
 			attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")),
 		);
 		// A `/skill:<name>` of a known skill shows as a chip linking to its SKILL.md; a `^provider/id`
-		// mention of a taggable model as a model chip.
+		// mention of a taggable model as a model chip; an agent or session URL under its name.
 		composer.setRichTextParser({
+			mentionHost: this.ctx.session.mentionHost,
 			resolveSkill: name => this.ctx.skillCommands.get(getSkillSlashCommandName({ name }))?.filePath,
 			resolveModel: selector => this.ctx.session.resolveModelMention(selector),
 			resolveSecret: id => {
