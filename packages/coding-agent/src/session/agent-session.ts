@@ -1969,8 +1969,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// as visible advice once idle — mirroring abort's #extractInterruptedQueuedMessages —
 		// so they neither auto-resume the run the user stopped (a non-empty steer queue
 		// otherwise bypasses the latch in #canAutoContinueForFollowUp) nor linger to
-		// flush at the next prompt. Real user steers/follow-ups are left untouched.
-		if (this.#advisors.autoResumeSuppressed && !this.isStreaming) {
+		// flush at the next prompt. Real user steers/follow-ups are left untouched — and
+		// one queued while the interrupt's deliveries were still folding keeps the drain
+		// alive: the interrupt existed to admit it (issue: steering during an idle
+		// delivery folded the job result and stalled 17 minutes).
+		if (this.#advisors.autoResumeSuppressed && !this.isStreaming && !this.#hasQueuedUserMessages()) {
 			for (const card of this.#extractQueuedAdvisorCards()) {
 				this.#preserveAdvisorCard(card);
 			}
@@ -3083,8 +3086,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// results, launch completions, MCP/LSP/advisor asides) must not restart
 				// the run the user stopped. Fold them into context so the next deliberate
 				// prompt sees them — same policy as #resumeStrandedIrcAsides — until a later
-				// turn has ended on its own.
-				if (this.#advisors.autoResumeSuppressed && !this.#turnSettledSinceUserInterrupt) {
+				// turn has ended on its own. Two exceptions where the interruption is not a
+				// stop request: user input still queued behind the latch, and a steering
+				// message whose turn was aborted before it answered. Folding in either case
+				// strands the user's question with no wake until the next prompt.
+				if (
+					this.#advisors.autoResumeSuppressed &&
+					!this.#turnSettledSinceUserInterrupt &&
+					!this.#hasQueuedUserMessages() &&
+					!this.#hasUnansweredSteering()
+				) {
 					logger.debug("Background delivery folded into context without a turn", {
 						count: messages.length,
 						customTypes: messages.map(message => (message.role === "custom" ? message.customType : message.role)),
@@ -7057,6 +7068,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#runCheckScheduled = false;
 			this.#checkRun();
 		});
+	}
+
+	/** Whether a user-authored steer or follow-up waits in the agent's queues. */
+	#hasQueuedUserMessages(): boolean {
+		return (
+			this.agent.peekSteeringQueue().some(isUserAuthoredQueuedMessage) ||
+			this.agent.peekFollowUpQueue().some(isUserAuthoredQueuedMessage)
+		);
+	}
+
+	/**
+	 * Whether a steering message was handed to a turn that aborted without answering.
+	 * A queued steer is dequeued into the next turn (its `steering` marker survives in
+	 * the transcript); when that turn's model call is cut short, no answer reaches the
+	 * user and no queue entry remains to restart it. A background delivery must then
+	 * start a turn rather than fold into context, or the session stays silent until
+	 * the user prompts again.
+	 */
+	#hasUnansweredSteering(): boolean {
+		const messages = this.agent.state.messages;
+		const last = messages.at(-1);
+		if (!last || last.role !== "assistant" || last.stopReason !== "aborted") return false;
+		const content: unknown = (last as { content?: unknown }).content;
+		if (
+			Array.isArray(content) &&
+			content.some(block => {
+				if (!block || typeof block !== "object") return false;
+				const type = (block as { type?: unknown }).type;
+				return type === "text" || type === "toolCall";
+			})
+		) {
+			return false;
+		}
+		for (let index = messages.length - 2; index >= 0; index--) {
+			const message = messages[index];
+			if (message?.role === "user") return (message as { steering?: boolean }).steering === true;
+			if (message?.role === "assistant") break;
+		}
+		return false;
 	}
 
 	/**
