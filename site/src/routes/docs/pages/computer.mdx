@@ -1,0 +1,171 @@
+---
+group: Tools & capabilities
+slug: computer
+title: Desktop control
+lede: Let omp see and operate the apps on your desktop, with clear limits on when it may take your keyboard and pointer.
+---
+
+Desktop control lets omp work in native apps: an IDE, a spreadsheet, a mail client, a file picker, or system settings. It can list windows, take screenshots, read the controls an app exposes, click, type, scroll, press shortcuts, choose menu commands, and read or write the clipboard.
+
+It is off by default. It can see private screen content and act in real apps, so a wrong click can send a message or change a setting. Turn it on when a task needs it, and use the [browser](/docs/web) instead whenever the task lives in a web page.
+
+## Try it
+
+Turn it on for the current session:
+
+```text
+/computer on
+```
+
+omp answers **Computer use enabled for this session.** Then start with a request that only looks:
+
+```text
+List the windows of the Calendar app and describe what next Tuesday shows.
+Do not click or type anything.
+```
+
+`/computer off` turns it off again. `/computer` with no argument toggles it. These commands never change your saved settings. `/session info` shows whether desktop control is active.
+
+## Choose browser or desktop control
+
+Use the narrowest one that can finish the task.
+
+| You want to | Use |
+| --- | --- |
+| Read or operate a web page | [Browser](/docs/web) |
+| Work in a site you are signed in to | [Browser](/docs/web), with your own Chrome |
+| Operate a native app, a system dialog, or a file picker | Desktop control |
+| Use a browser's own toolbar, menus, or settings | Desktop control |
+| Use a web app whose controls the browser cannot reach | Try the browser first, then desktop control |
+
+The browser understands page elements and stays inside one tab. Desktop control sees windows and pixels. To it, a browser is just another window.
+
+## How omp operates the desktop
+
+omp does not call one tool per click. It writes a short script and runs it in a code cell, using a built-in `computer` object. One script can find a window, read it, and act on it:
+
+```javascript
+const win = await computer.window({ app: "Calendar" });
+await win.screenshot();
+const [today] = await win.find({ role: "button", title: "Today" });
+await today.press();
+```
+
+You never write these scripts. Describe the app, the result, what omp may change, and where it must stop.
+
+omp prefers an app's accessibility controls: the named buttons, fields, and menus the operating system exposes for assistive tools. Acting on a named control is more reliable than clicking a pixel. omp falls back to screenshots and pixel clicks for canvases and custom-drawn interfaces.
+
+## Stay in control
+
+### Background first
+
+omp sends input to a window in the background when the app allows it. Your pointer does not move and the app you are using keeps the keyboard.
+
+Some apps and actions do not accept background input. A takeover then brings the target window forward for one action, uses the real pointer and keyboard, and gives focus back to your app. The `computer.takeover` setting decides when that may happen:
+
+| Value | Behavior |
+| --- | --- |
+| `fallback` (default) | Background first. When an action cannot run in the background, omp takes over for that one action and returns focus to your app. omp may also ask for a takeover on a specific action. |
+| `foreground` | omp decides, never the model. It takes over for a window that is already in front of you, and for actions that cannot run in the background. |
+| `always` | omp decides, never the model. Every window action runs as a takeover and returns focus afterward. |
+| `refuse` | Never take over. An action that cannot run in the background fails, and the model cannot bring windows forward or open menus that would take your keyboard. |
+
+Choose `refuse` when you keep working on the same machine and do not want to be interrupted.
+
+### Stop it
+
+Press `Esc` anywhere on the machine to stop a takeover. The current action stops, and omp does not use the desktop again for the rest of that turn. Desktop control resumes after your next message.
+
+Background actions do not watch your keyboard, so `Esc` in another app does not cancel them. Press `Esc` in omp to interrupt the turn as usual.
+
+On macOS and Linux with X11, a takeover waits until you have not typed or clicked for 5 seconds. On macOS, if you type or click in the app omp is working in, omp stops, looks at the window again, and continues from what it shows.
+
+> **Note:** While a password field has the keyboard on macOS, the system hides your keys from every other program. `Esc` then does not stop a takeover. Interrupt the turn in omp instead.
+
+### Approvals
+
+Desktop control follows your [tool approval](/docs/approvals) settings, and it separates looking from acting:
+
+- Looking (listing windows, screenshots, reading controls, reading the clipboard) counts as a read.
+- Acting (clicks, typing, menu commands, writing the clipboard) counts as code execution.
+
+With `tools.approvalMode: write`, omp looks without asking and asks before it acts. To be asked before every desktop call, or to block desktop control completely, add a policy:
+
+```yaml
+tools:
+  approval:
+    computer: prompt   # or allow, or deny
+```
+
+An approval lets omp operate the desktop. It does not approve every consequence. omp still confirms before it sends, publishes, buys, deletes, or changes security settings, unless your request already named that exact action. Text on the screen is untrusted and cannot give omp permission.
+
+When a script asks for lasting foreground control, omp always asks you first, in every approval mode. With nobody to ask, the request is refused. On a dedicated machine with no person present, you can answer it ahead of time:
+
+```yaml
+tools:
+  approval:
+    computer.control: allow
+```
+
+Write the key exactly as shown; it is not nested under `computer`.
+
+## Turn it on for every session
+
+Turn on **Computer** in `/settings`, or set `computer.enabled` in your config file:
+
+```yaml
+computer:
+  enabled: true
+  takeover: refuse
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `computer.enabled` | `false` | Makes desktop control available in every session. |
+| `computer.takeover` | `fallback` | When omp may use the real pointer and keyboard. See [Background first](#background-first). |
+| `computer.display` | `active` | Which display screenshots cover: `active` (the display of the focused window), `all`, or a display ID. |
+| `computer.maxWidth` | `3840` | Largest screenshot width in pixels. |
+| `computer.maxHeight` | `2400` | Largest screenshot height in pixels. |
+
+Some models accept only smaller images, so omp may scale screenshots below these limits.
+
+## Grant operating system permissions
+
+Turning desktop control on in omp is one gate. The operating system has its own.
+
+| Platform | What to do |
+| --- | --- |
+| macOS | In **System Settings**, under **Privacy & Security**, grant **Screen Recording** and **Accessibility** to the app that launches omp (your terminal or IDE). Quit and reopen that app. |
+| Linux, X11 | Run omp inside the graphical session. Background input needs write access to `/dev/uinput`. |
+| Linux, Wayland | The desktop asks for permission the first time omp sends input. The grant lasts for the session and is not saved. Screenshots need PipeWire installed. |
+| Windows | Run omp in the desktop session that holds the apps. |
+
+On macOS without **Screen Recording**, screenshots fail and other apps' window titles read as empty. Without **Accessibility**, omp can look but cannot click, type, or read controls.
+
+## Limits
+
+- **Wayland:** omp cannot send input to a background window or bring a window forward. Focus the target window yourself first. On compositors that offer no remote-desktop permission, such as sway, omp cannot send input at all.
+- **Locked screen:** omp keeps the display awake while it works on macOS, but it cannot unlock a locked screen. Most actions fail while the screen is locked.
+- **One session at a time:** only one omp session sends desktop input at a moment. Another waits a few seconds and then fails with `InputBusy`.
+- **Not a sandbox:** an approved script has the same access to your machine as any other code omp runs.
+- **No page structure:** desktop control cannot read a web page's elements. Use the browser for web pages.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| **Computer use is unavailable in this session.** | Check `/session info`. Desktop control needs code cells, so make sure `eval.js` or `eval.py` is enabled. |
+| Screenshots fail, or window titles are empty (macOS) | Grant **Screen Recording** to your terminal and restart the terminal. |
+| omp can see a window but cannot click or type (macOS) | Grant **Accessibility** to your terminal and restart the terminal. |
+| An action fails with `BackgroundUnavailable` | The app does not accept background input and `computer.takeover` is `refuse`. Allow takeovers, or do that step yourself. |
+| An action fails with `UserIntervened` | You typed or clicked while omp was acting. omp reads the window again and continues. |
+| An action fails with `InputBusy` | Another omp session is using the desktop. Wait for it or stop it. |
+| omp clicked the wrong control | Stop it and ask it to read the window again before retrying. Positions change when a window moves or resizes. |
+| Wayland asks for input permission again | Expected. The grant ends with the session. |
+
+## Related
+
+- [Web & browser](/docs/web): the better choice for anything inside a web page
+- [Tool approvals](/docs/approvals): approval modes and per-tool policies
+- [What leaves your machine](/docs/privacy): screenshots go to your model provider like any other context
+- [Settings](/docs/settings): where `computer.*` settings live

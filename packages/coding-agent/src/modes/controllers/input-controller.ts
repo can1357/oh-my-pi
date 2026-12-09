@@ -538,6 +538,7 @@ export class InputController {
 						{
 							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
 						},
+						{ kind: "user" },
 					);
 					if (session.sessionId !== sessionId) return [];
 					if (choice === PASTED_SECRET_PLAIN) {
@@ -549,6 +550,8 @@ export class InputController {
 							? await this.ctx.showHookInput(
 									"Name to save for @s:<name>, or Esc / blank for session-only",
 									span.suggestedName ?? "e.g. stripe-api-key",
+									undefined,
+									{ kind: "user" },
 								)
 							: undefined;
 					if (session.sessionId !== sessionId) return [];
@@ -1160,7 +1163,10 @@ export class InputController {
 				aborted = true;
 			}
 			if (viewSession.isRetrying) {
-				safeAbort("retry", () => viewSession.abortRetry());
+				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
+				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
+				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
+				else cancelRetry();
 				aborted = true;
 			}
 			if (aborted) return;
@@ -3594,6 +3600,7 @@ export class InputController {
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
 				},
+				{ kind: "user" },
 			);
 		} catch (error) {
 			logger.warn("large-paste menu failed", { error: error instanceof Error ? error.message : String(error) });

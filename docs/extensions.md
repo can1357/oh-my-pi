@@ -256,6 +256,29 @@ pi.registerProvider("google-generative-ai", {
 
 These overrides last only while the registration is active. Unregistering the provider or unloading the extension restores the built-in behavior. Subagents in worker threads run these hooks on the main thread. Thread-local stream state, such as `providerSessionState`, stays in the worker.
 
+#### Lending credentials
+
+`credentials` adds OAuth logins that something else keeps fresh, such as a CLIProxyAPI server or a vault, to a provider's pool. They sit beside the logins omp stores or its auth broker serves and are selected, rotated, and rate-limited the same way:
+
+```ts
+pi.registerProvider("openai-codex", {
+	credentials: {
+		list: async () => [{ key: "team.json", credential: { access, expires, email, accountId } }],
+		fetch: async key => readLogin(key), // current tokens, or null once the login is gone
+		pollMs: 60_000,
+	},
+});
+```
+
+- omp never persists a lent login, never sends it to an auth broker, and never refreshes it: the row holds no refresh token. When its access token is within the provider's refresh window, or the provider rejects it, omp calls `fetch(key)` and uses the token returned. If the source fails, returns the same token, or returns an expired one, omp keeps an unexpired token in service and otherwise skips the login for a while. A source failure never disables a login.
+- `list()` runs at registration, every `pollMs` (default 60 s), and on credential revalidation. Logins it stops listing leave the pool. A failed listing keeps the logins it listed before. Startup does not wait for the first listing, so a provider whose only logins are lent has none for the first moments, and a credential-scoped catalog such as `openai-codex` is only discovered once a login exists.
+- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists.
+- A lent login for an account omp already holds is hidden behind the stored one. Fill `email` and the provider's org or account fields the way its `/login` would, so the accounts match (`openai-codex`: `accountId` and `orgId` set to the ChatGPT account id; `anthropic`: `accountId`, `orgId` set to the organization UUID, `orgName`).
+- Disabling a lent login, or logging out of its provider, hides it until its source lends a different access token. Its rate-limit blocks stay in memory.
+- Usage for lent logins is probed from this machine, never through the broker; `omp usage` and the status line show them beside the broker's accounts.
+
+Sources run on the main thread. Subagent workers use their logins through the main thread's credential pool.
+
 Extension-registered providers (`registerProvider`) can supply `fetchDynamicModels` for runtime model discovery; these fetches are hard-bounded to a 15-second timeout (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS` in `model-provider-discovery.ts`) so a hung endpoint cannot stall discovery. A successful roster is cached for two hours before the next fetch; a failed or partial one is retried after five minutes.
 
 A provider's `apiKey` (a literal key or an environment variable name) normally overrides any stored OAuth or `/login` credential for that provider. When the registration also supplies `oauth`, `apiKey` becomes a fallback instead: the key the user saved with `/login` wins, and `apiKey` is used only when no stored login credential exists. This keeps an unset env-var name from being sent as the literal key. Registering a built-in provider id with both `oauth` and a gateway `apiKey` therefore lets a stored upstream credential take precedence over the gateway key.
@@ -863,6 +886,8 @@ Current runtime note: `ExtensionRunner.emitResourcesDiscover(...)` is implemente
 
 `registerTool` uses `ToolDefinition` from `types.ts`. Its `parameters` field accepts omptype schemas; the injected TypeBox compatibility shim remains available for legacy extensions.
 
+For tools mounted as shell commands after `cd`, a top-level string property marked `"x-omp-path": "cwd"` receives the shell's working directory when omitted; mark it only when the tool resolves its relative paths against that property. If a top-level JSON Schema property such as `path` refers to a remote repository rather than a local filesystem, give it `"x-omp-path": false` to exempt it from the shell's working-directory check.
+
 Prefer registration in the factory, but tools discovered later (for example in
 `session_start`) are also mounted into the live registry. Registrations made
 inside a dispatched event handler are flushed before that handler completes;
@@ -1149,7 +1174,10 @@ decorations, a submit transform and the shape. They replace the removed
 `setWidget` shows a widget above or below the editor (`placement: "aboveEditor" |
 "belowEditor"`): string arrays show up to 10 content lines plus a truncation notice;
 a factory `(ui, theme) => …` returns pi-tui nodes or a rows object. Pass `undefined`
-to remove a widget; setting a key again replaces it in place.
+to remove a widget; setting a key again replaces it in place. Widgets and
+`onTerminalInput` listeners belong to the conversation: `/new`, `/resume` and
+`ctx.newSession`/`ctx.switchSession` remove them, so register them again in a
+`session_switch` handler. Forks and branches keep them.
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).

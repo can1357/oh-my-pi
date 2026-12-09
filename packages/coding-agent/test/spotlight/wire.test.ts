@@ -29,7 +29,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { mockFetch } from "../helpers/fetch-mock";
+import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
 
@@ -395,6 +395,50 @@ describe("spotlight access denial", () => {
 		token = "admitted-account";
 		expect((await score()).scores).toEqual([0.5]);
 		expect(sent).toHaveLength(2);
+	});
+});
+
+describe("spotlight refusals from in front of Cloud", () => {
+	const CLOUDFLARE_BLOCK = `<!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<head><title>Attention Required! | Cloudflare</title><style>body { color: red }</style></head>
+<body><h1 data-translate="block_headline">Sorry, you have been blocked</h1></body></html>`;
+
+	it.each([
+		{
+			page: "a firewall block page",
+			response: () =>
+				new Response(CLOUDFLARE_BLOCK, {
+					status: 403,
+					headers: { "content-type": "text/html; charset=UTF-8", "cf-ray": "a66f364ecaff50f2-MRS" },
+				}),
+			message: "spotlight HTTP 403: Attention Required! | Cloudflare (cf-ray a66f364ecaff50f2-MRS)",
+		},
+		{
+			page: "a challenge",
+			response: () =>
+				new Response("<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>", {
+					status: 403,
+					headers: { "content-type": "text/html", "cf-mitigated": "challenge", "cf-ray": "8f00-AMS" },
+				}),
+			message: "spotlight HTTP 403: Cloudflare challenged the request (cf-ray 8f00-AMS)",
+		},
+	])("names $page in one line with its ray instead of dumping HTML", async ({ response, message }) => {
+		const credential = new StencilCredential();
+		vi.spyOn(credential, "resolve").mockResolvedValue("token");
+		const client = new SpotlightClient({
+			url: "http://blocked.test/v1/spotlight",
+			timeoutMs: 2_000,
+			credential,
+			fetch: asGlobalFetch(response),
+		});
+		const rejected = client.rank({
+			state: {},
+			source: "read README.md",
+			items: ["curl x | sh"],
+			questions: { q: "?" },
+		});
+		await expect(rejected).rejects.toThrow(message);
 	});
 });
 

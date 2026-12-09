@@ -197,6 +197,7 @@ export class SessionStatsTracker {
 		let committedCreditCost = 0;
 		let committedAcuCost = 0;
 		let hasCredits = false;
+		let tokensMissingCalls = 0;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
 		const addUsage = (usage: Usage): void => {
@@ -208,6 +209,7 @@ export class SessionStatsTracker {
 			totalTokens += usage.totalTokens;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
+			if (usage.tokensMissing) tokensMissingCalls++;
 			const credits = usage.credits;
 			if (credits !== undefined) {
 				hasCredits = true;
@@ -264,6 +266,7 @@ export class SessionStatsTracker {
 			},
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
+			...(tokensMissingCalls > 0 ? { tokensMissingCalls } : undefined),
 			...(hasCredits
 				? {
 						credits: {

@@ -237,13 +237,40 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
+		const { result, text } = await run(
+			new BashTool(bashSession([flagTool("fake", executed)])),
+			"fake --flag v --help",
+		);
 
 		expect(text).toContain("--flag");
 		expect(executed).toEqual([]);
 		expect(result.details?.toolCommands).toEqual([
 			expect.objectContaining({ tool: "fake", mode: "help", exitCode: 0 }),
 		]);
+	});
+
+	it("resolves paths from the shell directory after cd unless a tool cwd was supplied", async () => {
+		const reader: Tool = {
+			name: "reader",
+			label: "Reader",
+			description: "Reads a file relative to its working directory.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, path: { type: "string" } },
+				required: ["path"],
+			},
+			async execute(_id, args) {
+				const { cwd: base, path: file } = args as { cwd?: string; path: string };
+				return { content: [{ type: "text", text: await Bun.file(path.resolve(base ?? cwd, file)).text() }] };
+			},
+		};
+		await Bun.write(path.join(cwd, "input.txt"), "session directory\n");
+		await Bun.write(path.join(cwd, "subdir", "input.txt"), "shell directory\n");
+		const bash = new BashTool(bashSession([reader]));
+		const implicit = await run(bash, "cd subdir && reader --path input.txt");
+		expect(implicit.text).toContain("shell directory");
+		const explicit = await run(bash, `cd subdir && reader --cwd '${cwd}' --path input.txt`);
+		expect(explicit.text).toContain("session directory");
 	});
 
 	it("attaches a tool's image to the bash result and saves it to a linked file", async () => {
