@@ -286,6 +286,16 @@ describe("collab registry", () => {
 		expect(host).not.toHaveProperty("inputKind");
 	});
 
+	it("lists a host waiting on an unrecognized input kind without exposing the kind", async () => {
+		const dir = await tempDir();
+		// @ts-expect-error A newer host can publish a kind this client does not know.
+		const f = makeFixture({ inputRequired: true, inputKind: "elicitation" });
+		await publish(dir, f);
+		const [host] = await listCollabHosts({ dir });
+		expect(host).toMatchObject({ instanceId: f.snapshot.instanceId, inputRequired: true });
+		expect(host).not.toHaveProperty("inputKind");
+	});
+
 	it("keeps both URLs and room secrets off disk even after resolving links", async () => {
 		const dir = await tempDir();
 		const f = makeFixture();

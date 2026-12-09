@@ -214,6 +214,7 @@ interface PendingCollabUiRequest {
 	/** Peers that were handed this dialog and can still answer it. */
 	recipients: Set<number>;
 	retainOnReconnect?: boolean;
+	ask?: boolean;
 }
 
 /**
@@ -381,9 +382,9 @@ export class CollabHost {
 
 	#inputKind(): CollabHostSnapshot["inputKind"] {
 		let kind: "ask" | "dialog" | null = null;
-		for (const { request } of this.#pendingUi.values()) {
+		for (const { request, ask } of this.#pendingUi.values()) {
 			if (request.kind === "select" && request.approval) return "approval";
-			if (request.ask) kind = "ask";
+			if (ask) kind = "ask";
 			else kind ??= "dialog";
 		}
 		return kind;
@@ -440,7 +441,7 @@ export class CollabHost {
 	requestGuestUi(
 		request: CollabUiRequestDraft,
 		signal?: AbortSignal,
-		options?: { retainOnReconnect?: boolean },
+		options?: { retainOnReconnect?: boolean; ask?: boolean },
 	): Promise<CollabGuestUiResult> | null {
 		if (!this.#guestTrafficAllowed() || signal?.aborted || this.#pendingUi.size >= MAX_PENDING_UI_REQUESTS)
 			return null;
@@ -470,6 +471,7 @@ export class CollabHost {
 			recipients,
 			settle,
 			retainOnReconnect: options?.retainOnReconnect,
+			ask: options?.ask,
 		});
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;

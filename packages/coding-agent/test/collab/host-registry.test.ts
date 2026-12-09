@@ -581,7 +581,7 @@ describe("collab host registry lifecycle (#6099)", () => {
 		host.requestGuestUi({ kind: "editor", title: "Instructions" }, dialog.signal);
 		expect((await listed())[0]).toMatchObject({ inputRequired: true, inputKind: "dialog" });
 		host.requestGuestUi({ kind: "select", approval: true, title: "Allow?", options: ["Yes"] }, approval.signal);
-		host.requestGuestUi({ kind: "editor", ask: true, title: "Which project?" }, ask.signal);
+		host.requestGuestUi({ kind: "editor", title: "Which project?" }, ask.signal, { ask: true });
 		expect((await listed())[0]?.inputKind).toBe("approval");
 		approval.abort();
 		expect((await listed())[0]?.inputKind).toBe("ask");
