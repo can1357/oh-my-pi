@@ -24,8 +24,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/live/routes";
 import { liveModelPickerItems } from "@oh-my-pi/pi-coding-agent/live/models";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
+import * as voiceTransport from "@oh-my-pi/pi-coding-agent/live/voice-transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import {
+	USER_TURN_HOLD_MS,
+	USER_TURN_MAX_HOLD_MS,
+	USER_TURN_STALE_MS,
+} from "@oh-my-pi/pi-coding-agent/live/user-turn-gate";
 import type { TspEvent, TspQuery, TspReply } from "@oh-my-pi/pi-wire";
 
 afterEach(() => {
@@ -283,6 +289,9 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			estimate?: { usdBudgetEquivalent: number; paidCreditsEquivalent: number };
 		};
 	}[] = [];
+	let nextConnectGate: PromiseWithResolvers<void> | undefined;
+	let streaming = false;
+	let delegations = 0;
 	const transports: {
 		options: LiveTransportOptions;
 		sent: LiveClientMessage[];
@@ -304,7 +313,11 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 		};
 		transports.push(record);
 		return {
-			connect: async () => {},
+			connect: async () => {
+				const gate = nextConnectGate;
+				nextConnectGate = undefined;
+				await gate?.promise;
+			},
 			setMuted: async () => {},
 			send: async (message: LiveClientMessage) => {
 				record.sent.push(message);
@@ -348,6 +361,9 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			settings: Settings.isolated({}),
 			sessionId: "s1",
 			messages: history,
+			get isStreaming() {
+				return streaming;
+			},
 			sessionManager: {
 				appendCustomEntry: (type: string, data: (typeof entries)[number]["data"]) => {
 					entries.push({ type, data });
@@ -358,7 +374,9 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 				emit = listener;
 				return () => {};
 			},
-			sendCustomMessage: async () => {},
+			sendCustomMessage: async () => {
+				delegations += 1;
+			},
 		} as unknown as LiveSessionControllerOptions["session"],
 		extractAssistantText: message => message.content.map(block => (block.type === "text" ? block.text : "")).join(""),
 		remoteAudio: remoteAudio ?? remote,
@@ -378,6 +396,11 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	});
 	return {
 		controller,
+		/** Holds the next transport's `connect()` until the returned gate resolves. */
+		deferNextConnect: () => {
+			nextConnectGate = Promise.withResolvers<void>();
+			return nextConnectGate;
+		},
 		entries,
 		transports,
 		remoteCalls,
@@ -388,6 +411,12 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 		onHost: hostRoute.promise,
 		terminal: () => terminal,
 		emit: (event: AgentSessionEvent) => emit!(event),
+		/** Whether the coding agent is mid-run when the next request arrives. */
+		setStreaming: (value: boolean) => {
+			streaming = value;
+		},
+		/** How many delegations reached the coding agent. */
+		delegations: () => delegations,
 	};
 }
 
@@ -511,4 +540,527 @@ describe("live media routes", () => {
 		);
 		await call.controller.stop();
 	});
+});
+
+describe("context held while the user speaks across a route switch", () => {
+	const settle = async () => {
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+	};
+	const contexts = (sent: LiveClientMessage[] | undefined) =>
+		(sent ?? [])
+			.filter(message => message.type !== "session.close")
+			.map(message => [
+				message.type,
+				"delegation_item_id" in message ? message.delegation_item_id : undefined,
+				"content" in message ? message.content[0]?.text : undefined,
+			]);
+
+	test("a held reply reaches the new call once, as an update without the old request id", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		first?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+		await settle();
+		expect(contexts(first?.sent)).toEqual([]);
+		expect(contexts(second?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a run ending right after the switch began cannot send the old request id", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		first?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		// The run ends after the switch was admitted but before its barrier retired the request.
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		await switching;
+		vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+		await settle();
+		expect(contexts(first?.sent)).toEqual([]);
+		expect(contexts(call.transports[1]?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a request created on the replacement media keeps its commentary and its final", async () => {
+		const call = await startRoutedCall(HOST);
+		const gate = call.deferNextConnect();
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		await settle();
+		const second = call.transports[1];
+		expect(second).toBeDefined();
+		// The new peer's data channel is up while its sideband still connects.
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d2", content: [{ type: "input_text", text: "Again" }] },
+		});
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		gate.resolve();
+		await switching;
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["delegation.context.append", "d2", "Reading the file."],
+			["delegation.context.append", "d2", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a candidate held across a switch keeps the newer pending request awaiting its own answer at the run's end", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		call.emit({ type: "message_start", message: assistant("Fixed on main.") });
+		call.emit({ type: "message_end", message: assistant("Fixed on main.") });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		// The agent is still running when the caller asks again on the new media.
+		call.setStreaming(true);
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d2", content: [{ type: "input_text", text: "Again" }] },
+		});
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		call.emit({ type: "message_start", message: assistant("Second answer.") });
+		call.emit({ type: "message_end", message: assistant("Second answer.") });
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+			["delegation.context.append", "d2", expect.stringContaining("Second answer.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("the same words spoken on the new media after an unfinished turn on the old one open the gate", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		second?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		call.emit({ type: "message_start", message: assistant("Background news.") });
+		call.emit({ type: "message_end", message: assistant("Background news.") });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS - 1);
+		await settle();
+		expect(contexts(second?.sent)).toEqual([]);
+		vi.advanceTimersByTime(1);
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Background news.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("overlapping switches release held context only after the last one, once the new user turn is over", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+		call.emit({ type: "message_start", message: assistant("Background news.") });
+		call.emit({ type: "message_end", message: assistant("Background news.") });
+		const gate1 = call.deferNextConnect();
+		const switching1 = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		await settle();
+		const gate2 = call.deferNextConnect();
+		const switching2 = call.controller.switchRoute({ kind: "host", inputDevice: MAC_MIC.id });
+		// The ordinary user hold runs out while both switches are open.
+		vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+		gate1.resolve();
+		await settle();
+		const third = call.transports[2];
+		expect(third).toBeDefined();
+		expect(contexts(call.transports[1]?.sent)).toEqual([]);
+		// The caller starts speaking on the final peer before its sideband is up.
+		third?.event({ type: "input_transcript.added", item: { text: "actually" } });
+		third?.event({ type: "turn.done", turn: { role: "user", transcript: "Actually." } });
+		gate2.resolve();
+		await switching1;
+		await switching2;
+		await settle();
+		expect(contexts(third?.sent)).toEqual([]);
+		vi.advanceTimersByTime(USER_TURN_HOLD_MS - 1);
+		await settle();
+		expect(contexts(third?.sent)).toEqual([]);
+		vi.advanceTimersByTime(1);
+		await settle();
+		expect(contexts(third?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Background news.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a timer firing while the new call connects does not send the old request id either", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		first?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+		await switching;
+		await settle();
+		expect(contexts(first?.sent)).toEqual([]);
+		expect(contexts(call.transports[1]?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("an answer held across a switch reaches the new call as an update when the run ends", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		call.emit({ type: "agent_end", messages: [draft] });
+		await settle();
+		expect(contexts(first?.sent)).toEqual([]);
+		expect(contexts(call.transports[1]?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("requests of two media that both close keep their own held answers even when they reuse an id", async () => {
+		const call = await startRoutedCall(HOST);
+		const gate1 = call.deferNextConnect();
+		const switching1 = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		await settle();
+		const gate2 = call.deferNextConnect();
+		// Two more switches wait behind the first: everything made on the media in between is doomed.
+		const switching2 = call.controller.switchRoute({ kind: "host", inputDevice: MAC_MIC.id });
+		const switching3 = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const first = call.transports[1];
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const draft = assistant("Fixed on the first media.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		gate1.resolve();
+		await settle();
+		const second = call.transports[2];
+		expect(second).toBeDefined();
+		// The second media gets the same id while the agent runs; its busy reply must not replace the held draft.
+		call.setStreaming(true);
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const busy = assistant("Second answer.");
+		call.emit({ type: "message_start", message: busy });
+		call.emit({ type: "message_end", message: busy });
+		gate2.resolve();
+		await switching1;
+		await switching2;
+		await switching3;
+		await settle();
+		expect(contexts(first?.sent)).toEqual([]);
+		expect(contexts(second?.sent)).toEqual([]);
+		expect(contexts(call.transports[3]?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on the first media.")],
+			["session.context.append", undefined, expect.stringContaining("Second answer.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a control result asked on media a queued switch closes does not reach the next call", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		const switching = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		first?.event({ type: "control.requested", call_id: "c1", control: { action: "status" } });
+		await switching;
+		await settle();
+		const results = call.transports.flatMap(transport => transport.sent).filter(m => m.type === "control.result");
+		expect(results).toEqual([]);
+		await call.controller.stop();
+	});
+
+	test("a request id the old media used again on the new media is a new request there", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Again" }] },
+		});
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["delegation.context.append", "d1", "Reading the file."],
+			["delegation.context.append", "d1", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+});
+
+describe("a refused or slow switch leaves held context intact", () => {
+	const settle = async () => {
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+	};
+	const contexts = (sent: LiveClientMessage[] | undefined) =>
+		(sent ?? [])
+			.filter(message => message.type !== "session.close")
+			.map(message => [
+				message.type,
+				"delegation_item_id" in message ? message.delegation_item_id : undefined,
+				"content" in message ? message.content[0]?.text : undefined,
+			]);
+	const delegate = (transport: { event(e: LiveServerEvent): void } | undefined) =>
+		transport?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+
+	test("a refused model switch keeps the streamed answer for its request", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		delegate(first);
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		await expect(call.controller.switchModel("xai/grok-voice-3.0")).rejects.toThrow("live.model");
+		call.emit({ type: "agent_end", messages: [draft] });
+		await settle();
+		expect(call.transports).toHaveLength(1);
+		expect(contexts(first?.sent)).toEqual([
+			["delegation.context.append", "d1", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a refused model switch keeps held progress and the final answer for their request", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		delegate(first);
+		first?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		await expect(call.controller.switchModel("xai/grok-voice-3.0")).rejects.toThrow("live.model");
+		vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+		await settle();
+		expect(contexts(first?.sent)).toEqual([
+			["delegation.context.append", "d1", expect.stringContaining("Reading the file.")],
+			["delegation.context.append", "d1", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a request made while a refused switch waits keeps its id", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		const switching = call.controller.switchModel("xai/grok-voice-3.0");
+		const refused = expect(switching).rejects.toThrow("live.model");
+		delegate(first);
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		call.emit({ type: "agent_end", messages: [draft] });
+		await refused;
+		await settle();
+		expect(contexts(first?.sent)).toEqual([
+			["delegation.context.append", "d1", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("an update held through a switch from a voice model is split for the call that receives it", async () => {
+		const call = await startRoutedCall(HOST);
+		await call.controller.switchRoute({ kind: "host" });
+		const grokClosing = Promise.withResolvers<void>();
+		const grokSent: LiveClientMessage[] = [];
+		vi.spyOn(voiceTransport, "VoiceTransport").mockImplementation(function () {
+			return {
+				connect: async () => {},
+				setMuted: async () => {},
+				send: async (message: LiveClientMessage) => void grokSent.push(message),
+				close: async () => grokClosing.promise,
+				usage: undefined,
+				sdpAnswer: undefined,
+				voice: "grok",
+			};
+		} as never);
+		await call.controller.switchModel("xai/grok-voice-3.0");
+		expect(call.controller.voiceModel).toBe("xai/grok-voice-3.0");
+
+		vi.useFakeTimers();
+		const codexBefore = call.transports.length;
+		const switching = call.controller.switchModel("openai/gpt-live-1.1");
+		await settle();
+		// The old call is still closing when the update arrives; the gate holds it for the switch.
+		const long = "Büro öffnet früh, Käse ist fertig. ".repeat(40);
+		const update = assistant(long);
+		call.emit({ type: "message_start", message: update });
+		call.emit({ type: "message_end", message: update });
+		vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS + 1);
+		await settle();
+		grokClosing.resolve();
+		await switching;
+		await settle();
+
+		const target = call.transports[codexBefore];
+		expect(grokSent).toEqual([]);
+		const frames = (target?.sent ?? []).filter(message => message.type === "session.context.append");
+		expect(frames.length).toBeGreaterThan(1);
+		for (const frame of frames) {
+			if (!("content" in frame)) throw new Error("not an append");
+			expect(new TextEncoder().encode(frame.content[0]!.text).byteLength).toBeLessThanOrEqual(500);
+		}
+		const text = frames.map(frame => ("content" in frame ? frame.content[0]!.text : "")).join("");
+		expect(text.split("Büro öffnet früh, Käse ist fertig.").length - 1).toBe(40);
+		await call.controller.stop();
+	});
+});
+
+describe("an aborted answer is never the held answer", () => {
+	test("its partial text does not reach the new call after a switch", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const partial = { ...assistant("Fixed on ma"), stopReason: "aborted" as const };
+		call.emit({ type: "message_start", message: partial });
+		call.emit({ type: "message_end", message: partial });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		call.emit({ type: "agent_end", messages: [partial] });
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+		const sentText = call.transports.flatMap(transport => transport.sent).filter(m => m.type !== "session.close");
+		expect(sentText).toEqual([]);
+		await call.controller.stop();
+	});
+});
+
+describe("a final that completes while a switch is queued", () => {
+	const settle = async () => {
+		for (let i = 0; i < 30; i += 1) await Promise.resolve();
+	};
+	const viewer = (id: string): LiveRoute => ({ kind: "remote", endpoint: id, label: id });
+	const appends = (transport: { sent: LiveClientMessage[] } | undefined) =>
+		(transport?.sent ?? []).filter(message => message.type === "session.context.append").length;
+
+	for (const delayed of ["remote answer", "connect"] as const) {
+		/** A host call, then viewer A, viewer B and (optionally) the host again, each held at `delayed` until released. */
+		async function run(backToHost: boolean) {
+			const answers: PromiseWithResolvers<void>[] = [];
+			const remote: RemoteAudioEndpoints = {
+				state: () => ({ endpoints: [] }),
+				offer: async call => `offer from ${call}`,
+				answer: async () => {
+					await answers.shift()?.promise;
+				},
+				mute: async () => {},
+				close: async () => {},
+			};
+			const call = routedCall(HOST, [], remote);
+			await call.controller.start();
+			vi.useFakeTimers();
+			const hold = () => {
+				if (delayed === "connect") return call.deferNextConnect();
+				const gate = Promise.withResolvers<void>();
+				answers.push(gate);
+				return gate;
+			};
+			const gateA = hold();
+			const switchA = call.controller.switchRoute(viewer("viewer-a"));
+			await settle();
+			const onA = call.transports[1];
+			onA?.event({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+			});
+			const draft = assistant("Fixed on main.");
+			call.emit({ type: "message_start", message: draft });
+			call.emit({ type: "message_end", message: draft });
+			const gateB = hold();
+			const switchB = call.controller.switchRoute(viewer("viewer-b"));
+			call.emit({ type: "agent_end", messages: [draft] });
+			const switchHost = backToHost ? call.controller.switchRoute({ kind: "host" }) : undefined;
+			gateA.resolve();
+			await settle();
+			return { call, onA, gateB, switchA, switchB, switchHost };
+		}
+
+		test(`it does not reach a speaking user on the new media (${delayed})`, async () => {
+			const { call, gateB, switchA, switchB } = await run(false);
+			const onB = call.transports[2];
+			onB?.event({ type: "input_transcript.added", item: { text: "and one more thing" } });
+			gateB.resolve();
+			await Promise.all([switchA, switchB]);
+			await settle();
+			expect(appends(onB)).toBe(0);
+			onB?.event({ type: "turn.done", turn: { role: "user", transcript: "and one more thing" } });
+			vi.advanceTimersByTime(USER_TURN_HOLD_MS - 1);
+			await settle();
+			expect(appends(onB)).toBe(0);
+			vi.advanceTimersByTime(2);
+			await settle();
+			expect(appends(onB)).toBe(1);
+			expect([call.transports[0], call.transports[1]].map(appends)).toEqual([0, 0]);
+			await call.controller.stop();
+		});
+
+		test(`it skips the medium a second queued switch replaces (${delayed})`, async () => {
+			const { call, gateB, switchA, switchB, switchHost } = await run(true);
+			gateB.resolve();
+			await Promise.all([switchA, switchB, switchHost]);
+			await settle();
+			vi.advanceTimersByTime(USER_TURN_HOLD_MS + 1);
+			await settle();
+			expect(call.transports.map(appends)).toEqual([0, 0, 0, 1]);
+			await call.controller.stop();
+		});
+	}
 });
