@@ -191,12 +191,7 @@ export function leftoverRoots(
 	return roots;
 }
 
-/**
- * SIGKILLs the families of the `&` leftovers; `nohup`'d processes and everything under them
- * survive. Returns the number of processes signalled.
- */
+/** SIGKILL all owned, unregistered leftover families, irrespective of SIGHUP disposition. */
 export function killLeftoverProcesses(leftovers: readonly LeftoverProcess[]): number {
-	const pids = leftovers.filter(proc => proc.kind === "&").map(proc => proc.pid);
-	if (pids.length === 0) return 0;
-	return killProcessFamily(pids, { spareHangupIgnoring: true });
+	return leftovers.length ? killProcessFamily(leftovers.map(proc => proc.pid)) : 0;
 }

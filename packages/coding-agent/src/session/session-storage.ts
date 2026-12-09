@@ -763,8 +763,16 @@ function projectMoveLockPath(): string {
 	return path.join(sessions, ".project-move");
 }
 
-/** Check draft ownership while the caller holds the project-move lock. */
-export function findActiveSessionDraft(affected: (cwd: string) => boolean): string | undefined {
+/**
+ * Check draft ownership while the caller holds the project-move lock.
+ * A marker lives as long as its lease, so it outlives the draft: ids in
+ * `materialized` have a journal on disk, whose header (not the marker's
+ * draft-time cwd) decides whether they are affected.
+ */
+export function findActiveSessionDraft(
+	affected: (cwd: string) => boolean,
+	materialized?: ReadonlySet<string>,
+): string | undefined {
 	const dir = sessionOwnersDir();
 	let names: string[];
 	try {
@@ -789,6 +797,7 @@ export function findActiveSessionDraft(affected: (cwd: string) => boolean): stri
 			);
 			if (
 				typeof draft.id === "string" &&
+				!materialized?.has(draft.id) &&
 				((typeof draft.cwd === "string" && affected(draft.cwd)) ||
 					(Array.isArray(draft.directories) &&
 						draft.directories.some(dir => typeof dir === "string" && affected(dir)))) &&
@@ -1635,6 +1644,11 @@ export class FileSessionStorage implements SessionStorage {
 			}
 		}
 	}
+}
+
+/** Returns the backend only when it cannot be replaced with plain file storage. */
+export function customSessionStorage(storage: SessionStorage | undefined): SessionStorage | undefined {
+	return storage && Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ? storage : undefined;
 }
 
 function matchesPattern(name: string, pattern: string): boolean {

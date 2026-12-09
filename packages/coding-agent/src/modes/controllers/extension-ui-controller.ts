@@ -49,6 +49,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -194,7 +195,8 @@ function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormD
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
 export class ExtensionUiController {
-	#extensionTerminalInputUnsubscribers = new Set<() => void>();
+	#extensionTerminalInputEntries = new Set<{ active: boolean; unsubscribe: () => void }>();
+	#unsubscribeBeforeSessionSwitch?: () => void;
 	#composerShapeDisposers: Array<() => void> = [];
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
@@ -298,6 +300,7 @@ export class ExtensionUiController {
 				},
 				vimState: () => this.#vimState(),
 				onVimChange: listener => {
+					const entry = { active: true, unsubscribe: () => {} };
 					const dispose = createRoot(disposeRoot => {
 						let initial = true;
 						effect(() => {
@@ -306,6 +309,7 @@ export class ExtensionUiController {
 								initial = false;
 								return;
 							}
+							if (!entry.active) return;
 							// A throwing extension listener must never abort the keystroke that changed the state.
 							untrack(() => {
 								try {
@@ -318,12 +322,14 @@ export class ExtensionUiController {
 						return disposeRoot;
 					});
 					// Torn down with the extension input listeners (session switch, shutdown), or by the caller.
-					const unsubscribe = (): void => {
-						this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
-						dispose();
+					entry.unsubscribe = dispose;
+					this.#extensionTerminalInputEntries.add(entry);
+					return (): void => {
+						entry.active = false;
+						if (this.#extensionTerminalInputEntries.delete(entry)) {
+							entry.unsubscribe();
+						}
 					};
-					this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
-					return unsubscribe;
 				},
 			},
 			get theme() {
@@ -362,6 +368,10 @@ export class ExtensionUiController {
 				{ signal },
 			);
 		});
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
+			this.#stageSessionSwitchTeardown(),
+		);
 
 		const extensionRunner = this.ctx.session.extensionRunner;
 		this.#syncExtensionComposerShapes();
@@ -427,15 +437,14 @@ export class ExtensionUiController {
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
-				this.ctx.clearTransientSessionUi();
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
 				if (!(await session.newSession({ parentSession: options?.parentSession }))) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
 				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
@@ -445,6 +454,9 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
@@ -467,7 +479,6 @@ export class ExtensionUiController {
 			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
-				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
 				const result = await session.switchSession(sessionPath, {
 					onModelFallback: warning => {
@@ -475,6 +486,9 @@ export class ExtensionUiController {
 					},
 				});
 				if (!result) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await this.#reloadTranscript();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
@@ -990,6 +1004,7 @@ export class ExtensionUiController {
 								node: askNode,
 								attachImage: (image, dims) => void model.attachImage(image, dims),
 								setText: text => void model.setBoxText(text),
+								insertText: text => model.insertText(text),
 							};
 							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
@@ -1028,11 +1043,11 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1058,7 +1073,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, { data: model.data() });
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1108,7 +1123,7 @@ export class ExtensionUiController {
 			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
 			[ASK_SKIP_CARD_OPTION],
 		);
-		const choice = await this.#requestGuestUiString(
+		const choice = await this.#requestGuestAsk(
 			host,
 			{
 				kind: "select",
@@ -1170,7 +1185,7 @@ export class ExtensionUiController {
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (field.multi && choice.value === ASK_NEXT_OPTION) {
 				return { kind: "answered", value: choiceValue(field, checked, other) };
@@ -1181,7 +1196,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestUiString(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1215,7 +1230,7 @@ export class ExtensionUiController {
 		let text = field.value;
 		let error: string | undefined;
 		while (true) {
-			const input = await this.#requestGuestUiString(
+			const input = await this.#requestGuestAsk(
 				host,
 				{
 					kind: "editor",
@@ -1315,6 +1330,7 @@ export class ExtensionUiController {
 							if (marker) editor?.paste(marker);
 						},
 						setText: text => editor?.setText(text),
+						insertText: text => editor?.paste(text),
 					};
 				return promise;
 			};
@@ -1430,12 +1446,12 @@ export class ExtensionUiController {
 						markableCount,
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestUiString(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
 			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
 			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
 			if (choice.value === ASK_OTHER_OPTION) {
-				const input = await this.#requestGuestUiString(
+				const input = await this.#requestGuestAsk(
 					host,
 					{
 						kind: "editor",
@@ -1470,13 +1486,14 @@ export class ExtensionUiController {
 		};
 	}
 
-	async #requestGuestUiString(
+	async #requestGuestAsk(
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
 	): Promise<GuestResult<string>> {
 		const remote = host.requestGuestUi(request, signal, {
 			retainOnReconnect: true,
+			ask: true,
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
@@ -1708,7 +1725,9 @@ export class ExtensionUiController {
 	 * (decoded again, it continues to the older listeners and the focused view; empty drops it).
 	 */
 	addExtensionTerminalInputListener(handler: TerminalInputHandler): () => void {
+		const entry = { active: true, unsubscribe: () => {} };
 		const unsubscribe = this.ctx.interceptInput(event => {
+			if (!entry.active) return false;
 			const data =
 				event.type === "key"
 					? event.key.raw
@@ -1723,20 +1742,65 @@ export class ExtensionUiController {
 				kitty: this.ctx.shell.host?.driver.capabilities.kittyKeyboard,
 			});
 		});
-		this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
+		entry.unsubscribe = unsubscribe;
+		this.#extensionTerminalInputEntries.add(entry);
 		return () => {
-			unsubscribe();
-			this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+			entry.active = false;
+			if (this.#extensionTerminalInputEntries.delete(entry)) {
+				entry.unsubscribe();
+			}
 		};
+	}
+
+	disposeSessionSwitchSubscription(): void {
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = undefined;
 	}
 
 	clearHookWidgets(): void {
 		this.ctx.hud.widgets.clear();
 	}
 
+	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
+	#stageSessionSwitchTeardown(): SessionUiTeardown {
+		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
+		for (const entry of outgoingListeners) {
+			entry.active = false;
+		}
+		const outgoingWidgets = this.ctx.hud.widgets.snapshot();
+		this.ctx.hud.widgets.clear();
+		return {
+			commit: () => {
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.delete(entry)) {
+						entry.unsubscribe();
+					}
+				}
+			},
+			rollback: () => {
+				for (const entry of Array.from(this.#extensionTerminalInputEntries)) {
+					if (!outgoingListeners.has(entry)) {
+						entry.active = false;
+						this.#extensionTerminalInputEntries.delete(entry);
+						entry.unsubscribe();
+					}
+				}
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.has(entry)) {
+						entry.active = true;
+					}
+				}
+				this.ctx.hud.widgets.restore(outgoingWidgets);
+			},
+		};
+	}
+
 	clearExtensionTerminalInputListeners(): void {
-		for (const unsubscribe of this.#extensionTerminalInputUnsubscribers) unsubscribe();
-		this.#extensionTerminalInputUnsubscribers.clear();
+		for (const entry of this.#extensionTerminalInputEntries) {
+			entry.active = false;
+			entry.unsubscribe();
+		}
+		this.#extensionTerminalInputEntries.clear();
 	}
 
 	showExtensionError(extensionPath: string, error: string): void {

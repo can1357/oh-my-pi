@@ -42,7 +42,8 @@ export interface RedisSessionStorageOptions {
 	/**
 	 * Key prefix applied to every Redis key this storage owns. Default `omp:sessions:`.
 	 * Trailing colon is preserved verbatim — set to a project-scoped prefix to share
-	 * one Redis instance between multiple agents.
+	 * one Redis instance between multiple agents. Redis glob characters in the prefix
+	 * (`*`, `?`, `[`, `]`, `\`) are literal, so `project[qa]:` owns only `project[qa]:` keys.
 	 */
 	prefix?: string;
 	/**
@@ -708,9 +709,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		const meta: Record<string, string> = metaRaw ?? {};
 		const titles: Record<string, string> = titleRaw ?? {};
 		const seen = new Set<string>();
-		// An observed marker's fallback must scan the same literal prefix as its fill.
-		// Preserve the disabled listing's existing glob behavior.
-		const pattern = `${this.#indexSeen ? literalGlob(filePrefix) : filePrefix}*`;
+		// Every fallback scan matches the prefix literally, as the fill does.
+		const pattern = `${literalGlob(filePrefix)}*`;
 		for await (const batch of this.#scanKeys(pattern)) for (const key of batch) seen.add(key);
 
 		const fallbackMtimeMs = Date.now();

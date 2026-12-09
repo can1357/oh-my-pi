@@ -76,6 +76,18 @@ test.each([
 	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 });
 
+test("opencode-go serves the free Savant SKU's wire-exact low/high/max ladder with the gateway's high default (#22272)", () => {
+	const model = buildModel(
+		modelSpec("subq-savant-1.4-free", "openai-responses", "opencode-go", {
+			baseUrl: GO_V1,
+			contextWindow: 1_000_000,
+		}),
+	);
+	expect(model.thinking?.mode).toBe("effort");
+	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	expect(model.thinking?.defaultLevel).toBe(Effort.High);
+});
+
 test.each([
 	["opencode-go", "https://opencode.ai/zen/go"],
 	["opencode-zen", ZEN],

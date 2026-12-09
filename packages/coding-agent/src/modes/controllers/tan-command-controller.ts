@@ -281,6 +281,8 @@ export class TanCommandController {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
+								backgroundLifecycle: session.backgroundLifecycle,
+								timedPromotion: session.timedPromotion,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,

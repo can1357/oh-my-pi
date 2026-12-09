@@ -49,7 +49,6 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 		),
 	);
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,

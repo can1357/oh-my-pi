@@ -366,6 +366,9 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 
 	const output = await readUrl(url, {
 		raw,
+		// The whole visible page, not the reader's main-content guess: measured on LexBench-Web-Fetch, auto
+		// selection kept 8/30 pages' required content, full 18/30.
+		mode: raw ? undefined : "full",
 		hidden: "reachable",
 		browser: !raw,
 		sites: !raw,

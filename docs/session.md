@@ -244,9 +244,10 @@ identified by `purpose`.
   entry's `parentId` (`title-fork`, `recap`, `btw`). `reply` is the raw reply
   before parsing, or the tool arguments as JSON when the call answered through
   a forced tool call. Either side is left out, never truncated, when it exceeds
-  4,000 characters (a diff, a transcript). Calls whose result the session
-  already stores (`compaction:<method>`, `branch-summary`, `web-search`,
-  `image-gen`, `image-describe`) journal usage and timing only. Compaction
+  4,000 characters (a diff, a transcript). Calls whose content or result the
+  session already stores (`compaction:<method>`, `branch-summary`, `web-search`,
+  `image-gen`, `image-describe`, `edit-repair`, `magic-edit`) journal usage and
+  timing only so file contents and edit diffs are not duplicated. Compaction
   purposes name the method that made the request: `compaction:remote`
   (provider-native compaction, including OpenAI `/responses/compact` and V2
   streaming), `compaction:soft` (local summary requests), `compaction:handoff`
@@ -724,9 +725,9 @@ For example, a counted prefix holds seven paths. If its path set and size hash a
 await RedisSessionStorage.enablePathIndex({ client: redis, prefix: "omp:sessions:" });
 ```
 
-The enabling step marks the prefix filling with a stable fill token and an expected count of zero before scanning its existing file keys in batches. From that point, all current writers maintain `<prefix>paths` (a sorted set) and `<prefix>sizes` (a hash of byte sizes) in the same script as each file mutation. Each script adjusts the marker count by its actual sorted-set additions and removals, including overwrites, self-moves and fill batches. It never resets the count from either collection. Readers continue scanning until the enabling step marks the fill done. Errors propagate; rerun the enabling step to finish an interrupted fill. Merely opening another writer does not finish it. The fill matches `<prefix>file:` literally, so the index holds only this prefix's keys even when the prefix contains `*`, `?`, `[`, `]` or `\`, which the disabled listing's `SCAN` pattern treats as glob syntax.
+The enabling step marks the prefix filling with a stable fill token and an expected count of zero before scanning its existing file keys in batches. From that point, all current writers maintain `<prefix>paths` (a sorted set) and `<prefix>sizes` (a hash of byte sizes) in the same script as each file mutation. Each script adjusts the marker count by its actual sorted-set additions and removals, including overwrites, self-moves and fill batches. It never resets the count from either collection. Readers continue scanning until the enabling step marks the fill done. Errors propagate; rerun the enabling step to finish an interrupted fill. Merely opening another writer does not finish it. The fill matches `<prefix>file:` literally, so the index holds only this prefix's keys even when the prefix contains `*`, `?`, `[`, `]` or `\`.
 
-While a marker is present, a fallback scan uses that same literal prefix, including after collection loss. Disabled listings retain their existing glob-pattern behavior.
+While a marker is present, a fallback scan uses that same literal prefix, including after collection loss. A listing with no marker matches the prefix literally too.
 
 After completion, a listing walks the path set in **pages of at most 500 paths**, in Redis's UTF-8 byte order. Each read script uses `ZRANGEBYLEX` after the last returned path, **exclusively**, and `HMGET` for only those paths' sizes, mtimes and titles. The fixed 500-path bound reuses the existing batch scale to limit each script's work, including metadata reads, so writers can run between pages. It is not a public option and does not change `scanCount`. A short page ends the walk; an exact multiple of 500 requires a final empty page, which sends no `HMGET`. A genuinely empty counted prefix returns empty without a scan or a report.
 

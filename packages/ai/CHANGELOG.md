@@ -4,17 +4,22 @@
 
 ### Added
 
+- Raw stream observers (`onSseEvent`) now receive SSE keep-alive comments as frames with `comment` set
+- Added usage probing for lent logins on this machine, never through the auth broker, shown in usage reports beside the broker's accounts
 - Image models honor `compat.extraBody` from `models.yml`, so provider-specific request fields such as SenseNova's `watermark: false` reach image generation and edit requests ([#22140](https://github.com/can1357/oh-my-pi/pull/22140) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google
 - Added image generation and editing through an Antigravity CLI login, using agy's built-in image tool
 - Added plan-off handling for Google AI Ultra: a grant without the plan scope stays signed in shown as off, and the next sign-in forces Google's consent screen
 - Added upgrade guidance when Google refuses an account without an eligible Google AI Ultra plan instead of treating the credential as dead
-- Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of the monthly allowance is left and when it resets
+- Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of each model's allowance is left and when it resets
 - Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
+- Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
 
 ### Changed
 
+- The auth gateway now relays Spotlight requests up to 32 MiB over HTTP or stdio, including zstd and gzip uploads
 - Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+- Gemini Interactions (Google AI Ultra) streams now fail as a retryable stall after 5 minutes without an event, instead of waiting up to an hour
 
 ### Fixed
 
