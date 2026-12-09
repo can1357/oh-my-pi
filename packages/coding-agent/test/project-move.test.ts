@@ -238,3 +238,38 @@ test("does not replace an existing folder or its saved session bucket", async ()
 	expect((await readSessionHeaderPrefix(other))?.header.cwd).toBe(destination);
 	expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
 });
+
+test("virtual move rebases OMP state for a directory the caller already moved", async () => {
+	const cwd = path.join(source, "nested");
+	const newCwd = path.join(destination, "nested");
+	const id = crypto.randomUUID();
+	const witness = `We ran this in ${cwd}`;
+	const journal = sessionFile(cwd, id);
+	const relocatedJournal = sessionFile(newCwd, id);
+	await Bun.write(
+		journal,
+		newJournal(
+			cwd,
+			id,
+			`${JSON.stringify({ type: "message", id: "aaaaaaaa", parentId: null, message: { role: "user", content: witness } })}\n`,
+		),
+	);
+	{
+		using db = new Database(getHistoryDbPath(agentDir));
+		db.run("CREATE TABLE history(prompt TEXT, cwd TEXT)");
+		db.run("INSERT INTO history VALUES (?, ?)", [witness, cwd]);
+	}
+	// The caller already relocated the directory; OMP only sees the new path.
+	await fs.rename(source, destination);
+
+	const moved = await cli("--virtual", source, destination);
+	expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
+	expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
+	expect(await Bun.file(path.join(newCwd, "keep.txt")).text()).toBe("workspace data");
+	expect(await Bun.file(journal).exists()).toBe(false);
+	expect((await readSessionHeaderPrefix(relocatedJournal))?.header.cwd).toBe(newCwd);
+	expect(getRow(getHistoryDbPath(agentDir), "SELECT prompt,cwd FROM history")).toEqual({
+		prompt: witness,
+		cwd: newCwd,
+	});
+});

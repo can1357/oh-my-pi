@@ -376,19 +376,34 @@ function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: R
 	}
 }
 
+/** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
+export interface ProjectMoveOptions {
+	/**
+	 * Rebase OMP's saved state to the new location without touching the directory:
+	 * the caller already moved it, so `source` may be gone and `destination` may
+	 * already exist.
+	 */
+	virtual?: boolean;
+}
+
 /** Move a directory and its current profile's local OMP session state without rewriting conversation text. */
-export async function moveProject(source: string, destination: string): Promise<string> {
+export async function moveProject(
+	source: string,
+	destination: string,
+	{ virtual = false }: ProjectMoveOptions = {},
+): Promise<string> {
 	const given = path.resolve(source);
 	const info = await lstat(given);
-	if (!info?.isDirectory()) throw new CliUsageError(`Source is not a directory: ${given}`);
-	const from = await fs.promises.realpath(given);
+	if (info && !info.isDirectory()) throw new CliUsageError(`Source is not a directory: ${given}`);
+	if (!info && !virtual) throw new CliUsageError(`Source is not a directory: ${given}`);
+	const from = info ? await fs.promises.realpath(given) : given;
 	const absoluteDest = path.resolve(destination);
 	const parent = await fs.promises.realpath(path.dirname(absoluteDest));
 	const to = path.join(parent, path.basename(absoluteDest));
-	await requireAbsent(to);
+	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
-	if ((await fs.promises.stat(parent)).dev !== info.dev)
+	if (!virtual && info && (await fs.promises.stat(parent)).dev !== info.dev)
 		throw new CliUsageError("Source and destination must be on the same filesystem");
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
@@ -535,7 +550,7 @@ export async function moveProject(source: string, destination: string): Promise<
 		);
 		for (const edit of edits) await publishEdit(edit, undo);
 		for (const move of buckets) await publishRename(move, undo);
-		await publishRename(roots[0], undo);
+		if (!virtual) await publishRename(roots[0], undo);
 		db.run("COMMIT");
 		movedPath = moveFile;
 		return to;
