@@ -586,4 +586,19 @@ describe("StepSummarizer requests", () => {
 		expect(sent).toContain("Earlier steps: yyyy");
 		expect(leaksSecret(sent, SECRET)).toBe(false);
 	});
+
+	it("resolves without a caption, rather than rejecting, when digest building throws", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(stop("Ran the build checks"));
+		const service = new StepSummarizer({
+			settings: Settings.isolated({ modelRoles: { tiny: "deepseek/deepseek-flash" } }),
+			registry,
+			sessionId: "s",
+			obfuscator: () => {
+				throw new Error("obfuscator unavailable");
+			},
+		});
+
+		expect(await service.summarize(step)).toBeUndefined();
+		expect(complete).not.toHaveBeenCalled();
+	});
 });

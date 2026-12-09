@@ -15,7 +15,6 @@
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, SimpleStreamOptions, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
@@ -26,7 +25,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import { splitPathAndSel } from "../tools/details/read";
-import { normalizeCaption, safeHead } from "../utils/caption";
+import { normalizeCaption, safeHead, STEP_CAPTION_MAX_WIDTH } from "../utils/caption";
 import { completeSideRequest, SideRequestError } from "../utils/side-request";
 
 const SYSTEM_PROMPT = prompt.render(stepSummaryPrompt);
@@ -44,8 +43,6 @@ export interface StepSummaryEntryData {
 const MAX_TOKENS = 512;
 /** A caption that lands later than this is not worth the wait. */
 const TIMEOUT_MS = 15_000;
-/** Longest caption shown; the prompt asks for 12 words. */
-const MAX_SUMMARY_CHARS = 120;
 /** Captions of earlier steps given as context, newest last. */
 const RECENT_SUMMARIES = 2;
 
@@ -218,15 +215,10 @@ function* blockTexts(content: AssistantMessage["content"], kind: "thinking" | "t
 	}
 }
 
-/**
- * The model's answer text. Codex-style backends can stream a `commentary`
- * preamble before the `final_answer` item; only the answer is the caption.
- */
+/** The model's reply: its last non-empty text block. */
 function replyText(content: AssistantMessage["content"]): string {
-	const texts = content.filter((block): block is TextContent => block.type === "text" && block.text.trim() !== "");
-	const answers = texts.filter(block => parseTextSignature(block.textSignature)?.phase === "final_answer");
-	if (answers.length > 0) return answers.map(block => block.text).join("\n");
-	return texts.at(-1)?.text ?? "";
+	const answer = content.findLast((block): block is TextContent => block.type === "text" && block.text.trim() !== "");
+	return answer?.text ?? "";
 }
 
 /** One tool call of a step as the digest template lays it out; every text field is already clipped. */
@@ -261,7 +253,7 @@ export function buildStepDigest(
 	if (!content.some(block => block.type === "toolCall")) return undefined;
 	const request = input.request ? clip(input.request, REQUEST_CHARS, mask) : "";
 	// The summarizer passes its last RECENT_SUMMARIES captions; clip anyway since the export takes any list.
-	const earlier = recent.slice(-RECENT_SUMMARIES).map(caption => clip(caption, MAX_SUMMARY_CHARS, mask));
+	const earlier = recent.slice(-RECENT_SUMMARIES).map(caption => clip(caption, STEP_CAPTION_MAX_WIDTH, mask));
 	const thinking = clipParts(blockTexts(content, "thinking"), " ", THINKING_CHARS, mask);
 	const said = clipParts(blockTexts(content, "text"), " ", TEXT_CHARS, mask);
 	// Field characters gathered so far: once they fill the digest, later calls are not read.
@@ -354,7 +346,7 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
 	const parts = [...searches];
 	if (read.length > 0) parts.push(`Read ${listNames(read)}`);
 	const caption = parts.map((part, index) => (index === 0 ? part : part[0]!.toLowerCase() + part.slice(1))).join("; ");
-	return caption.length <= MAX_SUMMARY_CHARS ? caption : `${safeHead(caption, MAX_SUMMARY_CHARS - 1)}…`;
+	return caption.length <= STEP_CAPTION_MAX_WIDTH ? caption : `${safeHead(caption, STEP_CAPTION_MAX_WIDTH - 1)}…`;
 }
 
 /**
@@ -364,7 +356,7 @@ export function localStepSummary(input: StepSummaryInput): string | undefined {
 export function normalizeStepSummary(reply: string): string | undefined {
 	// Emphasis and code marks go first so the label, quote, and period checks see bare text;
 	// `_` stays because captions name snake_case identifiers.
-	return normalizeCaption(reply.replace(/[*`]/g, ""), MAX_SUMMARY_CHARS);
+	return normalizeCaption(reply.replace(/[*`]/g, ""), STEP_CAPTION_MAX_WIDTH);
 }
 
 /** Per-session caption service. One instance per event controller; {@link dispose} cancels requests in flight. */
@@ -386,21 +378,21 @@ export class StepSummarizer {
 	 */
 	async summarize(input: StepSummaryInput, onUsage?: (reply: AssistantMessage) => void): Promise<string | undefined> {
 		if (this.#abort.signal.aborted) return undefined;
-		const at = input.message.timestamp;
-		const local = localStepSummary(input);
-		if (local) {
-			this.#remember(at, local);
-			return local;
-		}
-		const obfuscator = this.#deps.obfuscator?.();
-		// Each digest field is masked as it is read, before any cut can split a secret in two.
-		const mask = obfuscator?.obfuscates() ? (text: string) => obfuscator.obfuscate(text) : undefined;
-		// Captions of steps before this one, whatever order their requests finished in.
-		const earlier = this.#recent.filter(entry => entry.at < at).map(entry => entry.caption);
-		const digest = buildStepDigest(input, earlier, mask);
-		if (!digest) return undefined;
-		const { settings, registry, sessionId } = this.#deps;
 		try {
+			const at = input.message.timestamp;
+			const local = localStepSummary(input);
+			if (local) {
+				this.#remember(at, local);
+				return local;
+			}
+			const obfuscator = this.#deps.obfuscator?.();
+			// Each digest field is masked as it is read, before any cut can split a secret in two.
+			const mask = obfuscator?.obfuscates() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+			// Captions of steps before this one, whatever order their requests finished in.
+			const earlier = this.#recent.filter(entry => entry.at < at).map(entry => entry.caption);
+			const digest = buildStepDigest(input, earlier, mask);
+			if (!digest) return undefined;
+			const { settings, registry, sessionId } = this.#deps;
 			const signal = AbortSignal.any([this.#abort.signal, AbortSignal.timeout(TIMEOUT_MS)]);
 			// The digest carries the user's request and tool output, so it follows the session's
 			// credential redaction policy like its conversation requests.

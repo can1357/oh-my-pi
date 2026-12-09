@@ -14,7 +14,7 @@ import { StepSummarizer } from "@oh-my-pi/pi-coding-agent/step-summary/step-summ
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { initTheme } from "../../../src/ui/theme/service";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { createInteractiveModeContext, createSessionStub } from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => initTheme());
@@ -40,6 +40,25 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
+
+/**
+ * Rejections nothing handled while `run` and the event-loop turn after it ran; fatal in a real session.
+ * The runtime reports them once microtasks drain, so the turn boundary is what is awaited, not a duration.
+ */
+async function unhandledRejectionsDuring(run: () => Promise<void>): Promise<unknown[]> {
+	const seen: unknown[] = [];
+	const onRejection = (reason: unknown) => seen.push(reason);
+	process.on("unhandledRejection", onRejection);
+	try {
+		await run();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	} finally {
+		process.off("unhandledRejection", onRejection);
+	}
+	return seen;
+}
 
 const AGENT_START = { type: "agent_start" } as AgentSessionEvent;
 const AGENT_END = { type: "agent_end", messages: [] } as unknown as AgentSessionEvent;
@@ -186,6 +205,78 @@ describe("EventController step caption request", () => {
 		expect(requests).toEqual([]);
 	});
 
+	it("requests no caption for a step the user interrupted mid tool batch", async () => {
+		// Esc ends the step with `toolUse` and abort-error results while the run is still aborting.
+		const ctx = createInteractiveModeContext({ session: { isAborting: true } });
+		const controller = new EventController(ctx);
+		await controller.handleEvent(AGENT_START);
+		await controller.handleEvent(userMessage("Fix the flaky parser test"));
+
+		await runStep(controller, "a");
+
+		expect(usageBlocks(ctx)).toHaveLength(1);
+		expect(requests).toEqual([]);
+	});
+
+	it("does not let a failure while landing a caption escape as an unhandled rejection", async () => {
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		await controller.handleEvent(AGENT_START);
+		const unhandled = await unhandledRejectionsDuring(async () => {
+			vi.spyOn(StepSummarizer.prototype, "summarize").mockRejectedValue(new Error("digest could not be built"));
+			await runStep(controller, "a");
+		});
+
+		expect(unhandled).toEqual([]);
+	});
+
+	describe("its caption service", () => {
+		/** Every `summarize` call, with the service it ran on. */
+		function recordServices() {
+			const services: StepSummarizer[] = [];
+			vi.spyOn(StepSummarizer.prototype, "summarize").mockImplementation(async function (this: StepSummarizer) {
+				services.push(this);
+				return undefined;
+			});
+			return services;
+		}
+
+		it("is kept across a focus move, so a caption in flight is not aborted", async () => {
+			const services = recordServices();
+			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
+			const controller = new EventController(createInteractiveModeContext());
+			await controller.handleEvent(AGENT_START);
+			await runStep(controller, "a");
+
+			controller.resetTranscriptAnchors();
+			await runStep(controller, "b");
+
+			expect(dispose).not.toHaveBeenCalled();
+			expect(services).toHaveLength(2);
+			expect(services[1]).toBe(services[0]);
+		});
+
+		it("is replaced when its session is, and dropped when the main run is reset", async () => {
+			const services = recordServices();
+			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
+			const ctx = createInteractiveModeContext({ session: { sessionId: "first" } });
+			const controller = new EventController(ctx);
+			await controller.handleEvent(AGENT_START);
+			await runStep(controller, "a");
+
+			// `/new` or a resume keeps the session object and gives it another id.
+			Object.assign(ctx.session, { sessionId: "second" });
+			await runStep(controller, "b");
+			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose.mock.contexts[0]).toBe(services[0]);
+			expect(services[1]).not.toBe(services[0]);
+
+			controller.resetMainRun();
+			expect(dispose).toHaveBeenCalledTimes(2);
+			expect(dispose.mock.contexts[1]).toBe(services[1]);
+		});
+	});
+
 	describe("a caption that lands after the step ended", () => {
 		const userEntry = (text: string) => ({ role: "user" as const, content: text, timestamp: ++clock });
 
@@ -212,7 +303,17 @@ describe("EventController step caption request", () => {
 				await promise;
 				await Promise.resolve();
 			};
-			return { ctx, sessionManager, promptId, stepId, row: row!, captions, land, reportUsage: () => reportUsage };
+			return {
+				ctx,
+				controller,
+				sessionManager,
+				promptId,
+				stepId,
+				row: row!,
+				captions,
+				land,
+				reportUsage: () => reportUsage,
+			};
 		}
 
 		it("lands on the row and in the session while the step is still on the selected branch", async () => {
@@ -265,6 +366,33 @@ describe("EventController step caption request", () => {
 			const usage = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
 			expect(usage.map(entry => entry.parentId)).toEqual([stepId]);
 			expect(sessionManager.getLeafId()).toBe(promptId);
+		});
+
+		it("is persisted but not drawn while a focused subagent is showing, and the focus move leaves it running", async () => {
+			const { ctx, controller, sessionManager, row, captions, land } = await openStep();
+			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
+			const redraw = vi.spyOn(ctx.shell.transcript, "redraw");
+			const subagent = createSessionStub(sessionManager, settings);
+			Object.defineProperty(ctx, "viewSession", { get: () => subagent, configurable: true });
+			controller.resetTranscriptAnchors();
+
+			await land();
+
+			expect(captions()).toHaveLength(1);
+			expect(redraw).not.toHaveBeenCalled();
+			expect(blockText(row)).not.toContain("Ran the parser tests");
+			expect(dispose).not.toHaveBeenCalled();
+		});
+
+		it("does not let a failure while persisting it escape as an unhandled rejection", async () => {
+			const { sessionManager, land } = await openStep();
+			vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation(() => {
+				throw new Error("disk full");
+			});
+
+			const unhandled = await unhandledRejectionsDuring(land);
+
+			expect(unhandled).toEqual([]);
 		});
 	});
 });

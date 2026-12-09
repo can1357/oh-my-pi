@@ -5,6 +5,9 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { shortenEmbeddedPaths } from "./render-utils";
 
+/** Longest step caption, in characters written and in cells shown: the caption prompt asks for 12 words. */
+export const STEP_CAPTION_MAX_WIDTH = 120;
+
 /** The first `n` UTF-16 units of `text`, one fewer when the cut would split a surrogate pair. */
 export function safeHead(text: string, n: number): string {
 	if (text.length <= n) return text;
