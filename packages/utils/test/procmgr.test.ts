@@ -127,7 +127,7 @@ describe("refreshShellConfigCache", () => {
 		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
 	});
 
-	// The default list holds the Python kernel's provider keys; a configured list replaces it.
+	// The default list holds the Python kernel's provider keys; a configured list replaces it, and `[]` forwards all.
 	it("drops denied names from child shell envs and rebuilds a cached config when the list changes", async () => {
 		const project = tempProject("");
 		const result = await probe(
@@ -137,16 +137,35 @@ describe("refreshShellConfigCache", () => {
 				"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
 				"const byDefault = pick(getShellConfig().env);",
 				'const listed = pick(getShellConfig(undefined, { envRemove: ["OMP_DENY_PROBE_EXTRA"] }).env);',
+				"const optOut = pick(getShellConfig(undefined, { envRemove: [] }).env);",
 				"refreshShellConfigCache();",
 				"const refreshed = pick(getShellConfig().env);",
-				"process.stdout.write(JSON.stringify({ byDefault, listed, refreshed }));",
+				"process.stdout.write(JSON.stringify({ byDefault, listed, optOut, refreshed }));",
 			],
 		);
 		expect(result).toEqual({
 			byDefault: [null, "fake-extra"],
 			listed: ["fake-default-denied", null],
+			optOut: ["fake-default-denied", "fake-extra"],
 			refreshed: [null, "fake-extra"],
 		});
+	});
+
+	it("rebuilds a cached custom shell config when the list changes", async () => {
+		const project = tempProject("");
+		const customShell = path.join(project, "sh");
+		fs.writeFileSync(customShell, "");
+		const result = await probe(
+			project,
+			{ OPENAI_API_KEY: "fake-default-denied", OMP_DENY_PROBE_EXTRA: "fake-extra" },
+			[
+				"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
+				`const byDefault = pick(getShellConfig(${JSON.stringify(customShell)}).env);`,
+				`const listed = pick(getShellConfig(${JSON.stringify(customShell)}, { envRemove: ["OMP_DENY_PROBE_EXTRA"] }).env);`,
+				"process.stdout.write(JSON.stringify({ byDefault, listed }));",
+			],
+		);
+		expect(result).toEqual({ byDefault: [null, "fake-extra"], listed: ["fake-default-denied", null] });
 	});
 });
 
