@@ -256,6 +256,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"fireworks",
 		"openrouter",
 	]),
+	"zai-preserved-thinking": wire("zaiPreservedThinking", ["openai"]),
 	"zai-reasoning-effort-dialect": wire("zaiReasoningEffortDialect", ["openai"]),
 
 	// ── wire: anthropic-messages ──
