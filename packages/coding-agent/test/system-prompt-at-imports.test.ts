@@ -89,7 +89,6 @@ describe("system prompt file @-imports", () => {
 		authStorage.keys.setRuntime("openai", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"task.enableLsp": false,
 			"advisor.enabled": false,

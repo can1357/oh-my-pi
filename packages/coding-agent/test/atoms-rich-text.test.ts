@@ -12,6 +12,7 @@ import {
 	expandUnwrappedPastes,
 	formatAtomChip,
 	legacyTextToRichText,
+	type MentionChipHost,
 	obfuscateRichText,
 	parseTypedRichText,
 	richTextFromProviderText,
@@ -125,12 +126,14 @@ describe("structured RichText clipboard", () => {
 });
 
 describe("parser and secret projections", () => {
-	it("keeps a card-form session title's own icon instead of adding a second glyph", () => {
-		const title = "🧪 FLAKY: Fix flaky park tests";
-		const parts = parseTypedRichText("session://abc", { mentionHost: { sessionTitle: () => title } });
-		const atom = parts[0];
-		if (!atom || typeof atom === "string" || atom.type !== "mention") throw new Error("Expected session mention");
-		expect(formatAtomChip(atom, () => "default").label).toBe(title);
+	const card = "🧪 FLAKY: Fix flaky park tests";
+	it.each<[string, MentionChipHost]>([
+		["session://abc", { sessionTitle: () => card }],
+		["agent://4812", { peerTitle: () => card }],
+	])("names %s by its card-form title, keeping the title's own icon", (url, mentionHost) => {
+		const atom = parseTypedRichText(url, { mentionHost })[0];
+		if (!atom || typeof atom === "string" || atom.type !== "mention") throw new Error("Expected mention");
+		expect(formatAtomChip(atom, () => "default").label).toBe(card);
 	});
 
 	it("does not bind an unresolved secret, skill, model, or host URL", () => {

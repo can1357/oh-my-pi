@@ -1417,7 +1417,7 @@ export class EventController {
 	 */
 	watchRequests(session: AgentViewSession): void {
 		this.#unwatchRequests?.();
-		this.#unwatchRequests = session.requests?.subscribe(trace => {
+		this.#unwatchRequests = session.requests.subscribe(trace => {
 			void this.runSerialized(async () => {
 				// Queued work can outlive a focus change: only the viewed session's requests mount.
 				if (this.ctx.viewSession === session) this.#presentPendingReply(trace);
@@ -1450,6 +1450,18 @@ export class EventController {
 	#dropStalePendingReply(): void {
 		if (this.#pendingReply?.request.peek()?.endedAt === undefined) return;
 		this.#dropPendingReply();
+	}
+
+	/**
+	 * After a rebuild of `session`'s transcript that restored no streaming reply,
+	 * mount the reply view of its request in flight. Providers hold the reply's
+	 * `message_start` until its first content, so a request that is waiting or
+	 * stalled has no message to restore, only its trace.
+	 */
+	restorePendingReply(session: AgentViewSession): void {
+		const live = session.requests.live;
+		if (!live || live.endedAt !== undefined || this.ctx.viewSession !== session) return;
+		this.#presentPendingReply(live);
 	}
 
 	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
@@ -1967,7 +1979,7 @@ export class EventController {
 			this.#pendingReply = undefined;
 			// A reply restored mid-stream (focus) finds its request still live.
 			if (!view.request.peek()) {
-				const live = this.ctx.viewSession.requests?.live;
+				const live = this.ctx.viewSession.requests.live;
 				if (live && live.endedAt === undefined) view.request.set(live);
 			}
 			this.ctx.streaming = view;
@@ -3162,9 +3174,13 @@ export class EventController {
 					? "Auto-handoff"
 					: event.action === "shake"
 						? "Auto-shake"
-						: event.action === "snapcompact"
-							? "Auto-snapcompact"
-							: "Auto context-full maintenance";
+						: event.action === "spotlight"
+							? "Auto-spotlight"
+							: event.action === "smolscan"
+								? "Auto-smolscan"
+								: event.action === "snapcompact"
+									? "Auto-snapcompact"
+									: "Auto context-full maintenance";
 		return {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
@@ -3238,6 +3254,8 @@ export class EventController {
 		const isHandoffAction = event.action === "handoff";
 		const isRemoteAction = event.action === "remote";
 		const isShakeAction = event.action === "shake";
+		const isSpotlightAction = event.action === "spotlight";
+		const isSmolscanAction = event.action === "smolscan";
 		const isSnapcompactAction = event.action === "snapcompact";
 		if (event.aborted) {
 			this.ctx.showStatus(
@@ -3247,11 +3265,15 @@ export class EventController {
 						? "Auto server compaction cancelled"
 						: isShakeAction
 							? "Auto-shake cancelled"
-							: isSnapcompactAction
-								? "Auto-snapcompact cancelled"
-								: "Auto context-full maintenance cancelled",
+							: isSpotlightAction
+								? "Auto-spotlight cancelled"
+								: isSmolscanAction
+									? "Auto-smolscan cancelled"
+									: isSnapcompactAction
+										? "Auto-snapcompact cancelled"
+										: "Auto context-full maintenance cancelled",
 			);
-		} else if (isShakeAction) {
+		} else if (isShakeAction || isSpotlightAction) {
 			// Shake produces no CompactionResult; rebuild on success, suppress benign skips.
 			// The fallback path (`errorMessage` set, `skipped` false) means shake reclaimed
 			// some tokens before deciding the threshold still wasn't cleared — rebuild so

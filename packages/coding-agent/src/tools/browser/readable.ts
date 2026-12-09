@@ -145,10 +145,43 @@ function blockText(root: DomNs.Element): string {
 }
 
 /**
- * Extract readable content from raw HTML.
- * Tries Readability (article-isolation scoring) first. A page it finds no article in is rendered whole;
- * otherwise, and for a `selector`, a CSS selector chain over the same pre-parsed DOM is the fallback.
- * Returns null if no path yields usable content.
+ * Share of the page's text tokens the Readability article must hold to be returned instead of the whole page.
+ * On LexBench-Web-Fetch pages, articles that lost required content covered at most 84%, and kept ones at least 89%.
+ */
+const MIN_ARTICLE_COVERAGE = 0.85;
+
+function* coverageTokens(text: string): Iterable<string> {
+	for (const [token] of text
+		.normalize("NFKC")
+		.toLowerCase()
+		.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+		yield token;
+	}
+}
+
+function articleCoverage(pageText: string, articleText: string): number {
+	const remaining = new Map<string, number>();
+	let total = 0;
+	for (const token of coverageTokens(pageText)) {
+		remaining.set(token, (remaining.get(token) ?? 0) + 1);
+		total++;
+	}
+	if (!total) return 0;
+
+	let matched = 0;
+	for (const token of coverageTokens(articleText)) {
+		const count = remaining.get(token);
+		if (!count) continue;
+		remaining.set(token, count - 1);
+		matched++;
+	}
+	return matched / total;
+}
+
+/**
+ * Extract readable content from raw HTML. By default, keep the article if it retains most
+ * visible text, otherwise render the whole page. Selectors, filters and outlines keep their
+ * existing extraction paths. Returns null when there is no usable content.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -161,6 +194,30 @@ export async function extractReadableFromHtml(
 	const { document } = parseHTML(html);
 	const selected = options.selector ? document.querySelector(options.selector) : null;
 	if (options.selector && !selected) return null;
+
+	if (!options.selector && !options.filter && !options.outline) {
+		const renderOptions = { mode: "full", hidden: "drop", baseUrl: url } as const;
+		const pageMarkdown = await renderHtml(html, renderOptions);
+		const pageText = markdownToPlainText(pageMarkdown);
+		const title = document.title;
+		// Readability consumes the parsed document; whole-page output uses the original HTML.
+		const article = new Readability(document, {
+			serializer: node => (node instanceof Element ? node : null),
+		}).parse();
+		const content = article?.content;
+		if (article && content) {
+			const fragment = content.innerHTML;
+			const articleMarkdown = await renderHtml(fragment, renderOptions);
+			const articleText = markdownToPlainText(articleMarkdown);
+			if (articleText.trim() && articleCoverage(pageText, articleText) >= MIN_ARTICLE_COVERAGE) {
+				const output = format === "text" ? blockText(content).trimEnd() : articleMarkdown.trim();
+				return buildReadableResult(url, format, output, article);
+			}
+		}
+
+		const output = format === "text" ? pageText : pageMarkdown;
+		return buildReadableResult(url, format, /\S/.test(output) ? output : undefined, { title });
+	}
 
 	// --- Primary: Readability article extraction ---
 	if (!selected) {
@@ -181,12 +238,7 @@ export async function extractReadableFromHtml(
 			);
 			if (result) return result;
 		} else {
-			// Readability consumes the document it parses and, finding no article, leaves its body empty. The
-			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies;
-			// a filter or outline renders it in `toReadableResult` instead.
-			const plain = format === "text" && !options.filter && !options.outline;
-			const text = plain ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
-			return await toReadableResult(url, format, text, () => html, { title: document.title }, options);
+			return await toReadableResult(url, format, undefined, () => html, { title: document.title }, options);
 		}
 	}
 
@@ -244,23 +296,50 @@ export function filterMarkdownSections(markdown: string, filter: string): string
 /** An escaped character (kept as literal text), a `_` run outside a word, or an emphasis or code marker. */
 const PLAIN_TEXT_MARKUP = /\\([\\`*_[\]~])|(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])|[*`~]/gu;
 
+// Match the native writer's fenced blocks and inline spans before stripping their surrounding markup.
+const MARKDOWN_CODE =
+	/^([ \t>]*)(`{3,})(?!`)[^`\n]*\n([\s\S]*?)^\1\2[ \t]*$|\\[\\`]|(`+)(?!`)([^\n]+?)(?<!`)\4(?!`)|`+/gm;
+
 function markdownToPlainText(markdown: string): string {
-	return markdown
+	const code: string[] = [];
+	let marker = "\0";
+	while (markdown.includes(marker)) marker += "\0";
+	const protectedMarkdown = markdown.replace(
+		MARKDOWN_CODE,
+		(source, prefix = "", _fence, block: string | undefined, _ticks, span: string | undefined) => {
+			if (block === undefined && span === undefined) return source;
+			const text =
+				block === undefined
+					? span!.replace(/^ (.*) $/, "$1")
+					: block
+							.slice(0, -1)
+							.split("\n")
+							.map(line => (line.startsWith(prefix) ? line.slice(prefix.length) : line))
+							.join("\n");
+			return `${marker}${code.push(text) - 1}${marker}`;
+		},
+	);
+	const plain = protectedMarkdown
 		.replace(/^#{1,6}\s+/gm, "")
 		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
 		.replace(/^\s*[-*+]\s+/gm, "")
 		.replace(PLAIN_TEXT_MARKUP, (_match, escaped?: string) => escaped ?? "")
 		.trim();
+	return code.length
+		? plain.replace(new RegExp(`${marker}(\\d+)${marker}`, "g"), (_, index) => code[Number(index)]!)
+		: plain;
 }
 
-/** Shared builder for both extraction paths. */
+type ReadableMetadata = { title?: string | null; byline?: string | null; excerpt?: string | null };
+
+/** Apply explicit extraction options to selected or article content. */
 async function toReadableResult(
 	url: string,
 	format: ReadableFormat,
 	textContent: string | null | undefined,
 	htmlContent: () => string | null | undefined,
-	meta: { title?: string | null; byline?: string | null; excerpt?: string | null },
+	meta: ReadableMetadata,
 	options: ReadableExtractOptions,
 ): Promise<ReadableResult | null> {
 	// Text-format content is `blockText` output, already free of leading whitespace except a
@@ -283,6 +362,15 @@ async function toReadableResult(
 		// Plain text only gets here with a filter.
 		if (content && format === "text" && !options.outline) content = markdownToPlainText(content);
 	}
+	return buildReadableResult(url, format, content, meta);
+}
+
+function buildReadableResult(
+	url: string,
+	format: ReadableFormat,
+	content: string | undefined,
+	meta: ReadableMetadata,
+): ReadableResult | null {
 	if (!content) return null;
 	return {
 		url,

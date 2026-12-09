@@ -2520,7 +2520,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				umask,
 				sigmask_ign,
 				rlimits: &vp.rlimits,
-				lineage: vp.lineage,
+				lineage: *vp.lineage,
 				redirs,
 				ctty: vp
 					.zsh

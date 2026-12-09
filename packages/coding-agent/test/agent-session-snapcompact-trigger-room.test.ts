@@ -332,6 +332,7 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 			const settings = {
 				...SMALL_TRIGGER,
 				"compaction.methodOrder": ["snapcompact"],
+				"compaction.idleMethodOrder": ["snapcompact"],
 				"contextPromotion.enabled": false,
 			};
 			const { session, noticed } = createSession(OPUS_200K, settings, turns, true);

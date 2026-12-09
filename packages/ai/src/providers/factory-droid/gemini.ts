@@ -23,6 +23,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
+import { rawSseEvent } from "../../utils/sse-debug";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
 import {
 	extractGoogleErrorMessage,
@@ -509,7 +510,7 @@ export function streamFactoryDroidGemini(
 			clearTimeout(firstEventTimer);
 			const chunks = iterateWithIdleTimeout(
 				readSseJson<GenerateContentResponse>(response.body, tracker.requestSignal, event =>
-					options.onSseEvent?.({ event: event.event, data: event.data, raw: [...event.raw] }, model),
+					options.onSseEvent?.(rawSseEvent(event), model),
 				),
 				{
 					idleTimeoutMs,

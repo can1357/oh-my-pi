@@ -9,8 +9,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 describe("AsyncJobManager ownership across concurrent top-level sessions", () => {
 	// One network-free registry for every session: manager ownership is independent of model resolution.
 	const kit = new LeanSessionKit("pi-sdk-async-singleton-");
-	const spawn = (extensions: ExtensionFactory[] = []) =>
-		kit.start({ settings: Settings.isolated({ "bash.autoBackground.enabled": true }), extensions });
+	const spawn = (extensions: ExtensionFactory[] = []) => kit.start({ settings: Settings.isolated(), extensions });
 
 	afterEach(async () => {
 		await kit.disposeSessions();
@@ -75,7 +74,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	it("clears a manager installed before a top-level session startup failure takes ownership", async () => {
 		await expect(
 			kit.create({
-				settings: Settings.isolated({ "bash.autoBackground.enabled": true }),
+				settings: Settings.isolated(),
 				systemPrompt: () => {
 					throw new Error("forced startup failure");
 				},
