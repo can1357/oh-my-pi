@@ -244,11 +244,9 @@ function beginTransition(state: HostState) {
 	};
 }
 
-const isFrame = (t: CollabFrame["t"], peer?: number) => (frame: unknown, target?: number) =>
-	typeof frame === "object" &&
-	frame !== null &&
-	(frame as CollabFrame).t === t &&
-	(peer === undefined || target === peer);
+const isFrame = (t: CollabFrame["t"], peer?: number) => (frame: Parameters<CollabSocket["send"]>[0], target?: number) =>
+	(peer === undefined || target === peer) &&
+	(typeof frame === "string" ? (JSON.parse(frame) as CollabFrame) : frame).t === t;
 
 function sentTo(send: Mock<CollabSocket["send"]>, t: CollabFrame["t"], peer?: number) {
 	return send.mock.calls.filter(([frame, target]) => isFrame(t, peer)(frame, target));
