@@ -140,11 +140,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	/**
-	 * For each {@link refresh} whose backend read is in flight, the entry each
-	 * path had before this storage first changed it during the read, or before
-	 * its oldest change still queued when the read started.
+	 * For each {@link refresh} whose backend read is in flight, the paths whose
+	 * change the backend confirmed during the read (#commitFrame).
 	 */
-	readonly #refreshReads = new Set<Map<string, IndexEntry | undefined>>();
+	readonly #refreshReads = new Set<Set<string>>();
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -167,40 +166,50 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Wait for every queued publish ({@link drain}), then replace the index with
 	 * the backend's metadata rows. The rows can predate a change this storage
-	 * makes while they are read, even one that completes first, so a path it
-	 * changes during the read keeps its local entry, or its absence, until the
-	 * next refresh. A change that rolled back left the entry it found, so that
-	 * path takes its row.
+	 * makes while they are read, so a path keeps its local entry, or its
+	 * absence, when the backend confirmed a change to it during the read, or
+	 * when a change to it is still in flight. A change still in flight then
+	 * rolls back to the row read here if it fails. Every other path takes its
+	 * row, a path whose changes all failed included.
 	 */
 	async refresh(): Promise<void> {
 		await this.drain();
-		const changed = new Map<string, IndexEntry | undefined>();
-		for (const [path, frames] of this.#pendingFrames) changed.set(path, frames[0]?.previous);
-		this.#refreshReads.add(changed);
+		const confirmed = new Set<string>();
+		this.#refreshReads.add(confirmed);
 		let rows: Iterable<SessionStorageIndexEntry>;
 		try {
 			rows = await this.#backend.loadIndex();
 		} finally {
-			this.#refreshReads.delete(changed);
+			this.#refreshReads.delete(confirmed);
 		}
 		const local = new Map<string, IndexEntry | undefined>();
-		for (const [path, before] of changed) {
-			const entry = this.#index.get(path);
-			if (entry !== before) local.set(path, entry);
+		for (const path of confirmed) local.set(path, this.#index.get(path));
+		// A change still in flight keeps its path's local state, and its rollback entry becomes the row read here
+		// (absent when the rows lack the path). A path with a confirmed change keeps the rollback entry it has: the
+		// rows predate that change.
+		const rebase = new Map<string, IndexAppend>();
+		for (const [path, frames] of this.#pendingFrames) {
+			const oldest = frames[0];
+			if (!oldest || confirmed.has(path)) continue;
+			local.set(path, this.#index.get(path));
+			oldest.previous = undefined;
+			rebase.set(path, oldest);
 		}
 		this.#index.clear();
 		for (const row of rows) {
-			if (local.has(row.path)) {
-				const entry = local.get(row.path);
-				if (entry) this.#index.set(row.path, entry);
-				continue;
-			}
 			const title = row.titleUpdatedAt
 				? { title: row.title, source: row.titleSource, updatedAt: row.titleUpdatedAt }
 				: null;
 			this.#setIndex(row.path, row.size, row.mtimeMs, title);
+			const oldest = rebase.get(row.path);
+			if (oldest) oldest.previous = this.#index.get(row.path);
+			if (local.has(row.path)) {
+				const entry = local.get(row.path);
+				if (entry) this.#index.set(row.path, entry);
+				else this.#index.delete(row.path);
+			}
 		}
-		// A changed path the rows lack (a new file, a move's destination) follows them.
+		// A kept path the rows lack (a new file, a move's destination) follows them.
 		for (const [path, entry] of local) if (entry) this.#index.set(path, entry);
 	}
 
@@ -378,12 +387,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				},
 				{ trackDrain: false },
 			);
-			this.#dropFrame(path, mtimeMs);
+			this.#commitFrame(path, mtimeMs);
 		} catch (err) {
 			const error = toError(err);
 			try {
 				if ((await this.#backend.readFull(path)) === content) {
-					this.#dropFrame(path, mtimeMs);
+					this.#commitFrame(path, mtimeMs);
 					return;
 				}
 			} catch {
@@ -410,8 +419,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
 		try {
 			await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
-			this.#dropFrame(src, entry.mtimeMs);
-			this.#dropFrame(dst, entry.mtimeMs);
+			this.#commitFrame(src, entry.mtimeMs);
+			this.#commitFrame(dst, entry.mtimeMs);
 		} catch (err) {
 			this.#failFrame(src, entry.mtimeMs);
 			this.#failFrame(dst, entry.mtimeMs);
@@ -427,7 +436,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 		try {
 			await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
-			this.#dropFrame(path, previous.mtimeMs);
+			this.#commitFrame(path, previous.mtimeMs);
 		} catch (err) {
 			this.#failFrame(path, previous.mtimeMs);
 			throw toError(err);
@@ -473,7 +482,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		let removeError: Error | undefined;
 		try {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			for (const [path] of previous) this.#commitFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
 			removeError = toError(err);
@@ -611,9 +620,6 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {
-		for (const changed of this.#refreshReads) {
-			if (!changed.has(path)) changed.set(path, frame.previous);
-		}
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);
@@ -629,6 +635,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		const next = frames[index];
 		if (frames.length === 0) this.#pendingFrames.delete(path);
 		return frame ? { frame, next } : undefined;
+	}
+
+	/**
+	 * Settle the frame of a change the backend accepted: its entry is durable.
+	 * A refresh whose read is in flight keeps the path's local state, since
+	 * its rows may predate this change.
+	 */
+	#commitFrame(path: string, mtimeMs: number): void {
+		if (!this.#dropFrame(path, mtimeMs)) return;
+		for (const confirmed of this.#refreshReads) confirmed.add(path);
 	}
 
 	/**
@@ -671,11 +687,11 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Settle an optimistic frame when its queued backend op settles: success
-	 * drops the frame (its entry is durable), failure folds it via #failFrame.
+	 * commits the frame (#commitFrame), failure folds it via #failFrame.
 	 */
 	#trackFrame(path: string, mtimeMs: number, tracked: Promise<void>): void {
 		void tracked.then(
-			() => this.#dropFrame(path, mtimeMs),
+			() => this.#commitFrame(path, mtimeMs),
 			() => this.#failFrame(path, mtimeMs),
 		);
 	}

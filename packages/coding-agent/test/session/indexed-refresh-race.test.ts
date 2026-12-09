@@ -2,8 +2,9 @@
  * `refresh()` racing the same storage's own write, delete or move, on SQLite, on PostgreSQL when
  * `OMP_TEST_SQL_POSTGRES_URL` names a database, on the in-memory Redis double, and on Redis when `OMP_TEST_REDIS_URL`
  * names a server. The metadata read parks after the backend answered it, so its rows predate the change, which
- * completes before the read returns. Two more cases queue a write as the refresh starts, and race a write that the
- * backend rejects.
+ * completes before the read returns. More cases queue a write as the refresh starts, race a write, a delete or a move
+ * that the backend rejects, write and then remove a path another store created, and leave a write in flight when the
+ * read returns.
  */
 import { describe, expect, it } from "bun:test";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
@@ -24,6 +25,7 @@ const redisUrl = process.env.OMP_TEST_REDIS_URL || undefined;
 
 const source = "/sessions/race/source.jsonl";
 const destination = "/sessions/race/destination.jsonl";
+const third = "/sessions/race/third.jsonl";
 const peer = "/sessions/race/peer.jsonl";
 const oldBody = "old\n";
 const newBody = "new durable bytes\n";
@@ -33,13 +35,13 @@ const peerLarge = "peer rewrote this file to be much larger\n";
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
 interface HeldRead {
-	/** Resolves once the backend answered the held metadata read. */
+	/** Resolves once the held call reached the gate. */
 	started: PromiseWithResolvers<void>;
-	/** The held read returns its rows once this resolves. */
+	/** The held call goes on once this resolves. */
 	release: PromiseWithResolvers<void>;
 }
 
-/** Holds the next metadata read that passes it after {@link hold}. */
+/** Holds the next call that passes it after {@link hold}. */
 class ReadGate {
 	#held: HeldRead | undefined;
 
@@ -48,7 +50,7 @@ class ReadGate {
 		return this.#held;
 	}
 
-	/** Called once a metadata read has the backend's answer. */
+	/** Called by a gated call: a metadata read once it has the backend's answer, a publish before it reaches the backend. */
 	async passed(): Promise<void> {
 		const held = this.#held;
 		if (!held) return;
@@ -63,24 +65,46 @@ interface RaceBackend extends AsyncDisposable {
 	open(): Promise<IndexedSessionStorage>;
 	/** Park the next metadata read after the backend answered it. */
 	hold(): HeldRead;
+	/** Park the next full-content publish before it reaches the backend. */
+	holdPublish(): HeldRead;
+	/** Make the next removal, or the next move, fail before it changes anything. */
+	reject(kind: "remove" | "move"): void;
 }
 
 function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): RaceBackend {
 	const raw = new SQL(url);
 	const table = `omp_race_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const gate = new ReadGate();
+	const publishGate = new ReadGate();
+	let rejection: "remove" | "move" | undefined;
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
 		async unsafe(query, values) {
+			if (query.startsWith(`INSERT INTO ${table} (path, content, mtime_ms, title`)) await publishGate.passed();
+			if (query.startsWith(`UPDATE ${table} SET content`)) await publishGate.passed();
+			if (rejection === "remove" && query.startsWith("DELETE")) {
+				rejection = undefined;
+				throw new Error("the backend rejected the removal");
+			}
 			const rows = await raw.unsafe(query, values);
 			if (query.startsWith("SELECT path,")) await gate.passed();
 			return rows;
 		},
-		transaction: callback => raw.transaction(async transaction => callback(transaction)),
+		async transaction(callback) {
+			if (rejection === "move") {
+				rejection = undefined;
+				throw new Error("the backend rejected the move");
+			}
+			return raw.transaction(async transaction => callback(transaction));
+		},
 	};
 	return {
 		open: () => SqlSessionStorage.create({ client, adapter, table }),
 		hold: () => gate.hold(),
+		holdPublish: () => publishGate.hold(),
+		reject(kind) {
+			rejection = kind;
+		},
 		async [Symbol.asyncDispose]() {
 			if (adapter !== "sqlite") await raw.unsafe(`DROP TABLE IF EXISTS ${table}`);
 			await raw.end();
@@ -90,9 +114,14 @@ function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): RaceBackend
 
 function redisBackend(client: RedisSessionStorageClient, prefix: string, dispose: () => Promise<void>): RaceBackend {
 	const gate = new ReadGate();
+	const publishGate = new ReadGate();
+	let rejection: "remove" | "move" | undefined;
 	const sourceKey = `${prefix}file:${source}`;
 	const gated: RedisSessionStorageClient = {
-		send: (command, args) => client.send(command, args),
+		async send(command, args) {
+			if (args[0]?.startsWith("-- OMP_WRITE_FULL")) await publishGate.passed();
+			return client.send(command, args);
+		},
 		get: key => client.get(key),
 		getrange: (key, start, end) => client.getrange(key, start, end),
 		// The index read ends with one STRLEN per file key, so the source's answer completes its row.
@@ -103,8 +132,20 @@ function redisBackend(client: RedisSessionStorageClient, prefix: string, dispose
 		},
 		set: (key, value) => client.set(key, value),
 		append: (key, value) => client.append(key, value),
-		del: (...keys) => client.del(...keys),
-		rename: (src, dst) => client.rename(src, dst),
+		async del(...keys) {
+			if (rejection === "remove") {
+				rejection = undefined;
+				throw new Error("the backend rejected the removal");
+			}
+			return client.del(...keys);
+		},
+		async rename(src, dst) {
+			if (rejection === "move") {
+				rejection = undefined;
+				throw new Error("the backend rejected the move");
+			}
+			return client.rename(src, dst);
+		},
 		scan: (cursor, ...args) => client.scan(cursor, ...args),
 		hset: (key, field, value) => client.hset(key, field, value),
 		hgetall: key => client.hgetall(key),
@@ -113,6 +154,10 @@ function redisBackend(client: RedisSessionStorageClient, prefix: string, dispose
 	return {
 		open: () => RedisSessionStorage.create({ client: gated, prefix }),
 		hold: () => gate.hold(),
+		holdPublish: () => publishGate.hold(),
+		reject(kind) {
+			rejection = kind;
+		},
 		[Symbol.asyncDispose]: dispose,
 	};
 }
@@ -149,6 +194,34 @@ function indexedSizes(storage: IndexedSessionStorage): Record<string, number | n
 	return Object.fromEntries(
 		[source, destination, peer].map(path => [path, storage.existsSync(path) ? storage.statSync(path).size : null]),
 	);
+}
+
+/** Each path's indexed size, or null, and whether the index confirms it. */
+function observe(storage: IndexedSessionStorage): Record<string, { size: number | null; confirmed: boolean }> {
+	return Object.fromEntries(
+		[source, destination, third, peer].map(path => [
+			path,
+			{
+				size: storage.existsSync(path) ? storage.statSync(path).size : null,
+				confirmed: storage.existsConfirmedSync(path),
+			},
+		]),
+	);
+}
+
+const settle = (promise: Promise<unknown>): Promise<unknown> =>
+	promise.then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+
+/** A storage holding `source`, with `peer` written by another store; with `stale`, a third store rewrites `source`. */
+async function seed(backend: RaceBackend, stale: boolean): Promise<IndexedSessionStorage> {
+	const storage = await backend.open();
+	await storage.writeText(source, oldBody);
+	await (await backend.open()).writeText(peer, peerBody);
+	if (stale) await (await backend.open()).writeText(source, peerLarge);
+	return storage;
 }
 
 const MUTATIONS = [
@@ -235,6 +308,88 @@ for (const { name, skip, open } of BACKENDS) {
 				[destination]: null,
 				[peer]: byteLength(peerBody),
 			});
+		}, 30_000);
+
+		// A change that failed leaves the path to the rows; each case expects what a store opened afterwards reads.
+		for (const stale of [false, true]) {
+			const when = stale ? "another store rewrote the source" : "the source is unchanged";
+			it(`a delete the backend rejects during the read takes the backend's row (${when})`, async () => {
+				await using backend = open();
+				const storage = await seed(backend, stale);
+				const held = backend.hold();
+				const refreshing = storage.refresh();
+				await held.started.promise;
+				backend.reject("remove");
+				expect(await settle(storage.unlink(source))).toBeInstanceOf(Error);
+				held.release.resolve();
+				await refreshing;
+				expect(observe(storage)).toEqual(observe(await backend.open()));
+			}, 30_000);
+
+			it(`a move the backend rejects during the read takes the backend's rows (${when})`, async () => {
+				await using backend = open();
+				const storage = await seed(backend, stale);
+				const held = backend.hold();
+				const refreshing = storage.refresh();
+				await held.started.promise;
+				backend.reject("move");
+				expect(await settle(storage.rename(source, destination))).toBeInstanceOf(Error);
+				held.release.resolve();
+				await refreshing;
+				expect(observe(storage)).toEqual(observe(await backend.open()));
+			}, 30_000);
+		}
+
+		// The path is created after this storage loaded its index, so the storage has no entry for it but the rows do.
+		for (const removal of ["deleted", "moved away"] as const) {
+			it(`a path another store created, then written and ${removal} here, stays ${removal}`, async () => {
+				await using backend = open();
+				const storage = await seed(backend, false);
+				await (await backend.open()).writeText(third, peerBody);
+				const held = backend.hold();
+				const refreshing = storage.refresh();
+				await held.started.promise;
+				await storage.writeText(third, newBody);
+				if (removal === "deleted") await storage.unlink(third);
+				else await storage.rename(third, destination);
+				held.release.resolve();
+				await refreshing;
+				expect(observe(storage)).toEqual(observe(await backend.open()));
+			}, 30_000);
+		}
+
+		it("a write still in flight when the read returns keeps its size once it lands", async () => {
+			await using backend = open();
+			const storage = await seed(backend, false);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			const publish = backend.holdPublish();
+			storage.writeTextSync(source, newBody);
+			await publish.started.promise;
+			held.release.resolve();
+			await refreshing;
+			publish.release.resolve();
+			await storage.drain();
+			expect(observe(storage)).toEqual(observe(await backend.open()));
+		}, 30_000);
+
+		it("a write still in flight when the read returns, then rejected, leaves the backend's size", async () => {
+			await using backend = open();
+			const storage = await seed(backend, true);
+			const held = backend.hold();
+			const refreshing = storage.refresh();
+			await held.started.promise;
+			const publish = backend.holdPublish();
+			storage.writeTextSync(source, newBody, { expectedSize: byteLength(oldBody) });
+			await publish.started.promise;
+			held.release.resolve();
+			await refreshing;
+			// Until the write settles, the index shows it, as it does when no refresh runs.
+			expect(storage.statSync(source).size).toBe(byteLength(newBody));
+			publish.release.resolve();
+			expect(await settle(storage.drain())).toMatchObject({ name: "SessionWriteConflictError" });
+			expect(observe(storage)).toEqual(observe(await backend.open()));
 		}, 30_000);
 	});
 }
