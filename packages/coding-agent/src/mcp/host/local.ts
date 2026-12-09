@@ -200,11 +200,11 @@ export class LocalMcpHost implements McpHostAccess {
 		if (unit.endpoint.busy()) {
 			// The release promise must not settle until the retried collect stops
 			// the process; otherwise disconnect reports success while it runs.
-			return new Promise(resolve => {
-				setTimeout(() => {
-					void this.#collect(key, unit).then(resolve);
-				}, RELEASE_POLL_MS).unref();
-			});
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(() => {
+				void this.#collect(key, unit).then(resolve);
+			}, RELEASE_POLL_MS).unref();
+			return promise;
 		}
 		this.#units.delete(key);
 		const stopping = unit.endpoint
