@@ -138,7 +138,7 @@ export interface ShakeResult {
 	proseCompacted?: number;
 	/** Image blocks removed (images mode only). */
 	imagesDropped?: number;
-	/** Thinking blocks dropped (thinking mode only). */
+	/** Thinking blocks dropped. */
 	thinkingBlocksDropped?: number;
 	/** Separate interrupted-thinking continuity notes cleared (thinking mode only). */
 	interruptedThinkingNotesDropped?: number;
@@ -208,6 +208,10 @@ export function formatShakeSummary(result: ShakeResult): string {
 	}
 	if (prose > 0) {
 		parts.push(`${prose} prose block${prose === 1 ? "" : "s"}`);
+	}
+	const thinking = result.thinkingBlocksDropped ?? 0;
+	if (thinking > 0) {
+		parts.push(`${thinking} thinking block${thinking === 1 ? "" : "s"}`);
 	}
 	if (parts.length === 0) return "Nothing to shake.";
 	const compacted = (result.toolResultsCompacted ?? 0) + (result.blocksCompacted ?? 0) + (result.proseCompacted ?? 0);

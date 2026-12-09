@@ -240,7 +240,9 @@ export function buildRegionBrief(region: ShakeRegion, maxChars: number): string 
 				? `[t${region.turnIndex} call ${region.toolName}.${region.argKey}${region.toolArgsSummary ? ` ${region.toolArgsSummary}` : ""}]`
 				: region.kind === "block"
 					? `[t${region.turnIndex} ${region.label} block ~${region.tokens}t]`
-					: `[t${region.turnIndex} ${region.label} prose ~${region.tokens}t]`;
+					: region.kind === "thinking"
+						? `[t${region.turnIndex} assistant thinking ~${region.tokens}t]`
+						: `[t${region.turnIndex} ${region.label} prose ~${region.tokens}t]`;
 
 	const budget = Math.max(40, maxChars - header.length - 1);
 	const lines = region.originalText
