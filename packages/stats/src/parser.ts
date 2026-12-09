@@ -1082,15 +1082,15 @@ export function isExcludedTranscriptPath(relativePath: string): boolean {
  * and Bun 1.4 — a symlink loop makes the walk never terminate), so a `local://`
  * artifact checkout with pnpm workspace links under a session dir turned the
  * stats sync into an unbounded walk that accumulated entries until the process
- * was OOM-killed (oh-my-pi#22253). Symlinked directories are skipped instead and
+ * was OOM-killed (oh-my-pi#22253). Symlinks are skipped instead (a symlinked
+ * transcript was never listed: its dirent is not a file) and
  * artifact/`node_modules` trees are never entered; valid transcript branches are
  * not depth-capped, since `task.maxRecursionDepth: -1` allows unlimited nesting.
  */
 export async function listSessionFiles(folderPath: string): Promise<string[]> {
 	const files: string[] = [];
-	const queue: string[] = [folderPath];
-	while (queue.length > 0) {
-		const dir = queue.shift()!;
+	const pending: string[] = [folderPath];
+	for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
 		let dirents: nodeFs.Dirent[];
 		try {
 			dirents = await fs.readdir(dir, { withFileTypes: true });
@@ -1107,7 +1107,7 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 			if (TRANSCRIPT_WALK_SKIP_DIRS.has(entry.name)) continue;
 			const child = path.join(dir, entry.name);
 			if (isCompressScratchPath(path.relative(folderPath, child))) continue;
-			queue.push(child);
+			pending.push(child);
 		}
 	}
 	return files;
