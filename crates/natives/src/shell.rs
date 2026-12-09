@@ -227,6 +227,33 @@ pub fn repair_heredoc_continuations(script: String) -> Option<String> {
 	String::from_utf8(fixed).ok()
 }
 
+/// UTF-16 offsets of the words in `script` whose URLs `omp` resolves itself,
+/// in order; a client terminal's command keeps those words as written.
+///
+/// They are the arguments of each command that runs `omp` locally behind its
+/// launchers (`nice`, `env -S`, `xargs`, `npm exec`, `uv run`, …), in compound
+/// commands, functions, `$(…)` and the script `eval` runs alike, as the
+/// shell's parser reads `script`. `windows` reads paths with `\` separators
+/// and `.exe` suffixes (default: the host's convention).
+#[napi]
+pub fn shell_omp_words(script: String, windows: Option<bool>) -> Vec<u32> {
+	let starts =
+		omp_shell::bash::launch::omp_words(script.as_bytes(), windows.unwrap_or(cfg!(windows)));
+	let mut offsets = Vec::with_capacity(starts.len());
+	let mut pending = starts.into_iter().peekable();
+	let mut units = 0u32;
+	for (byte, character) in script.char_indices() {
+		while pending.next_if(|&start| start as usize <= byte).is_some() {
+			offsets.push(units);
+		}
+		if pending.peek().is_none() {
+			break;
+		}
+		units += character.len_utf16() as u32;
+	}
+	offsets
+}
+
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct ApprovalSimpleCommand {

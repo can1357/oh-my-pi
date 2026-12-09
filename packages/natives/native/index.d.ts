@@ -4907,6 +4907,18 @@ export interface ShellFsStatFs {
   nameMax?: number | bigint
 }
 
+/**
+ * UTF-16 offsets of the words in `script` whose URLs `omp` resolves itself,
+ * in order; a client terminal's command keeps those words as written.
+ *
+ * They are the arguments of each command that runs `omp` locally behind its
+ * launchers (`nice`, `env -S`, `xargs`, `npm exec`, `uv run`, …), in compound
+ * commands, functions, `$(…)` and the script `eval` runs alike, as the
+ * shell's parser reads `script`. `windows` reads paths with `\` separators
+ * and `.exe` suffixes (default: the host's convention).
+ */
+export declare function shellOmpWords(script: string, windows?: boolean | undefined | null): Array<number>
+
 /** Options for configuring a persistent shell session. */
 export interface ShellOptions {
   /** Environment variables to apply once per session. */

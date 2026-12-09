@@ -131,6 +131,37 @@ describe("bash internal URLs through the shell filesystem", () => {
 		expect(text).toContain("read\nlocal://data.txt:1-1\n--from=local://data.txt\n");
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"rewrites URLs for non-omp commands that take omp as an argument, and preserves omp URLs behind wrappers",
+		async () => {
+			const script = await argvScript();
+			const data = path.join(localRoot, "data.txt");
+			await fs.writeFile(path.join(tempDir, "omp"), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
+				mode: 0o755,
+			});
+
+			const nonOmp = await run(`'${process.execPath}' '${script}' omp local://data.txt ./omp`);
+			expect(nonOmp.isError).toBeUndefined();
+			expect(nonOmp.text).toContain(`omp\n${data}\n./omp\n`);
+
+			const wrappedNonOmp = await run(`nice -n 5 '${process.execPath}' '${script}' omp local://data.txt`);
+			expect(wrappedNonOmp.isError).toBeUndefined();
+			expect(wrappedNonOmp.text).toContain(`omp\n${data}\n`);
+
+			const wrappedOmp = await run(`PATH="$PWD:$PATH" nice -n 5 omp read local://data.txt:1-1`);
+			expect(wrappedOmp.isError).toBeUndefined();
+			expect(wrappedOmp.text).toContain("read\nlocal://data.txt:1-1\n");
+
+			const envBin = path.join(tempDir, "env");
+			await fs.writeFile(envBin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
+				mode: 0o755,
+			});
+			const wrappedOptsOmp = await run(`'${envBin}' -C local://data.txt omp read local://data.txt:1-1`);
+			expect(wrappedOptsOmp.isError).toBeUndefined();
+			expect(wrappedOptsOmp.text).toContain(`-C\n${data}\nomp\nread\nlocal://data.txt:1-1\n`);
+		},
+	);
+
 	it("runs a skill's script by URL but refuses the read-only skill directory as a working directory", async () => {
 		const skillDir = path.join(tempDir, "skills", "demo");
 		await fs.mkdir(skillDir, { recursive: true });

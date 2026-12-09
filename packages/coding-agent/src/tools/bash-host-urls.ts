@@ -5,7 +5,7 @@
  * result, under the rules the embedded shell applies to an external's arguments.
  */
 import * as fs from "node:fs/promises";
-import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import { ShellFsOp, shellOmpWords } from "@oh-my-pi/pi-natives";
 import { isCmdShell } from "@oh-my-pi/pi-utils/procmgr";
 import type { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { lexShellCommand } from "./shell-tokenize";
@@ -25,7 +25,6 @@ export function urlBacking(filesystem: InternalUrlFilesystem): UrlBacking {
 const URL_ROOT = /^[A-Za-z][A-Za-z0-9+.-]+:\/\//;
 /** An unquoted redirection operator attached to its target (`<local://in`, `2>>local://log`). */
 const REDIRECT = /^\d*(?:<>|>>|<|>)/;
-/** `<<WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`: a here-document and its delimiter. */
 const HEREDOC = /(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/g;
 const WORD_SAFE = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const GLOB_RUN = /([*?[\]{}]+)/;
@@ -49,12 +48,6 @@ function urlStart(text: string): number | undefined {
 	else if (/^-[A-Za-z]/.test(text)) at = 2;
 	if (text[at] === "@") at++;
 	return URL_ROOT.test(text.slice(at)) ? at : undefined;
-}
-
-/** Whether `word` names the `omp` program, by any path. */
-function isOmp(word: string): boolean {
-	const name = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1).toLowerCase();
-	return name === "omp" || name === "omp.exe";
 }
 
 /** `text` as one literal shell word. */
@@ -97,7 +90,8 @@ function substitutionEnd(text: string, start: number): number {
 /**
  * `command` as `shell` should run it: every word naming a URL that `backing` resolves is rewritten
  * to the host file, attached options, redirections, variable assignments and `$(…)` included.
- * `omp` commands, here-document bodies, message text, and URLs nothing backs stay as written.
+ * `omp`'s own words (as the shell's parser finds them), here-document bodies, message text, and URLs
+ * nothing backs stay as written.
  */
 export async function hostCommandUrls(command: string, backing: UrlBacking, shell?: string): Promise<string> {
 	if (!command.includes("://")) return command;
@@ -112,35 +106,46 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 		return host;
 	};
 
-	/** Command text without here-document bodies, word by word. */
-	async function code(text: string): Promise<string> {
+	// `omp` resolves the URLs it is given itself (`omp read skill://x:1-20`). The native parser finds
+	// where its words start, wherever a command runs it: behind launchers, in compound commands and
+	// functions, in `$(…)`, or in the script `eval` runs. Its launchers' options, redirections, and
+	// the commands it substitutes are not its own.
+	const ompWords = shellOmpWords(command, cmd || undefined);
+	/** Whether `command[start, end)`, one lexed word, holds the start of one of `omp`'s words. */
+	const ompWord = (start: number, end: number): boolean => {
+		let low = 0;
+		let high = ompWords.length;
+		while (low < high) {
+			const mid = (low + high) >>> 1;
+			if (ompWords[mid] < start) low = mid + 1;
+			else high = mid;
+		}
+		return low < ompWords.length && ompWords[low] < end;
+	};
+
+	/** Command text without here-document bodies, word by word; `text` starts at `command[offset]`. */
+	async function code(text: string, offset: number): Promise<string> {
 		if (!text.includes("://")) return text;
 		let out = "";
-		// `omp` resolves the URLs it is given itself (`omp read skill://x:1-20`): once a command
-		// names it ahead of any URL, the rest of that command is its own.
-		let omp = false;
-		let sawUrl = false;
-		for (const token of lexShellCommand(text)) {
-			if (token.kind === "separator") {
-				if (/[\n;&|()]/.test(token.raw)) {
-					omp = false;
-					sawUrl = false;
-				}
+		let end = offset;
+		for (const token of lexShellCommand(text, { joinContinuations: !cmd })) {
+			const start = end;
+			end += token.raw.length;
+			if (token.kind === "separator" || !token.value.includes("://")) {
 				out += token.raw;
-			} else if (!token.value.includes("://")) {
-				omp ||= !sawUrl && isOmp(token.value);
+			} else if (ompWord(start, end) && !token.raw.includes("$(")) {
 				out += token.raw;
 			} else {
-				sawUrl = true;
-				out += omp ? token.raw : await word(token.raw, token.value);
+				// The commands an `omp` word substitutes are not `omp`'s.
+				out += await word(token.raw, token.value, start);
 			}
 		}
 		return out;
 	}
 
-	/** One word naming a URL: its spelling with the URL's file in place, or as written. */
-	async function word(raw: string, value: string): Promise<string> {
-		if (raw.includes("$(")) return substitutions(raw);
+	/** One word naming a URL, at `command[offset]`: its spelling with the URL's file in place, or as written. */
+	async function word(raw: string, value: string, offset: number): Promise<string> {
+		if (raw.includes("$(")) return substitutions(raw, offset);
 		// Any other expansion decides the word's text only once the shell runs it.
 		if (/[$`]/.test(raw)) return raw;
 		const redirect = REDIRECT.exec(raw)?.[0] ?? "";
@@ -156,8 +161,11 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 		return redirect + spellWord(operand.slice(0, at), host, url, cmd, raw.endsWith(url));
 	}
 
-	/** A word holding `$(…)`: outside single quotes, each substitution is a command of its own. */
-	async function substitutions(raw: string): Promise<string> {
+	/**
+	 * A word holding `$(…)`, at `command[offset]`: outside single quotes, each substitution is a command of
+	 * its own.
+	 */
+	async function substitutions(raw: string, offset: number): Promise<string> {
 		let out = "";
 		let quote = "";
 		for (let i = 0; i < raw.length; i++) {
@@ -175,7 +183,7 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 			} else if (ch === "$" && raw[i + 1] === "(" && raw[i + 2] !== "(") {
 				const end = substitutionEnd(raw, i + 2);
 				if (end >= 0) {
-					out += `$(${await code(raw.slice(i + 2, end))})`;
+					out += `$(${await code(raw.slice(i + 2, end), offset + i + 2)})`;
 					i = end;
 					continue;
 				}
@@ -189,17 +197,22 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 	const out: string[] = [];
 	const pending: { delimiter: string; tabs: boolean }[] = [];
 	let chunk: string[] = [];
+	let chunkAt = 0;
+	let lineAt = 0;
 	const flush = async () => {
-		if (chunk.length > 0) out.push(await code(chunk.join("\n")));
+		if (chunk.length > 0) out.push(await code(chunk.join("\n"), chunkAt));
 		chunk = [];
 	};
 	for (const line of command.split("\n")) {
+		const at = lineAt;
+		lineAt += line.length + 1;
 		const open = pending[0];
 		if (open) {
 			out.push(line);
 			if ((open.tabs ? line.replace(/^\t+/, "") : line) === open.delimiter) pending.shift();
 			continue;
 		}
+		if (chunk.length === 0) chunkAt = at;
 		chunk.push(line);
 		for (const match of line.matchAll(HEREDOC)) {
 			pending.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: match[1] === "-" });
