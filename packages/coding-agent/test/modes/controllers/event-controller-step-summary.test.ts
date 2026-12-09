@@ -41,6 +41,13 @@ afterEach(() => {
 	resetSettingsForTest();
 });
 
+/** Let the event-loop turn pass: everything that settles without a timer has run, as in a session. */
+async function nextTurn(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	await promise;
+}
+
 /**
  * Rejections nothing handled while `run` and the event-loop turn after it ran; fatal in a real session.
  * The runtime reports them once microtasks drain, so the turn boundary is what is awaited, not a duration.
@@ -51,9 +58,7 @@ async function unhandledRejectionsDuring(run: () => Promise<void>): Promise<unkn
 	process.on("unhandledRejection", onRejection);
 	try {
 		await run();
-		const { promise, resolve } = Promise.withResolvers<void>();
-		setImmediate(resolve);
-		await promise;
+		await nextTurn();
 	} finally {
 		process.off("unhandledRejection", onRejection);
 	}
@@ -112,6 +117,8 @@ async function runStep(
 	await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
 	await controller.handleEvent({ type: "message_end", message } as AgentSessionEvent);
 	await controller.handleEvent({ type: "turn_end", message, toolResults } as unknown as AgentSessionEvent);
+	// A caption is requested once the step's messages are persisted, a turn after `turn_end`.
+	await nextTurn();
 }
 
 /** Blocks drawing a step's usage (4242 in → `4.2K`): a read group that took it in, or a standalone row. */
@@ -275,6 +282,26 @@ describe("EventController step caption request", () => {
 			expect(dispose).toHaveBeenCalledTimes(2);
 			expect(dispose.mock.contexts[1]).toBe(services[1]);
 		});
+
+		it("is stopped and dropped when its session is disposed, not kept for the main run", async () => {
+			const services = recordServices();
+			const dispose = vi.spyOn(StepSummarizer.prototype, "dispose");
+			const addDisposer = vi.fn<(teardown: () => void) => void>();
+			const ctx = createInteractiveModeContext({ session: { addDisposer } });
+			const controller = new EventController(ctx);
+			await controller.handleEvent(AGENT_START);
+			await runStep(controller, "a");
+			await runStep(controller, "b");
+			expect(addDisposer).toHaveBeenCalledTimes(1);
+
+			// The session runs its registered teardowns when it is disposed.
+			for (const [teardown] of addDisposer.mock.calls) teardown();
+
+			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose.mock.contexts[0]).toBe(services[0]);
+			controller.resetMainRun();
+			expect(dispose).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	describe("a caption that lands after the step ended", () => {
@@ -393,6 +420,57 @@ describe("EventController step caption request", () => {
 			const unhandled = await unhandledRejectionsDuring(land);
 
 			expect(unhandled).toEqual([]);
+		});
+	});
+
+	describe("a step whose messages are still being persisted", () => {
+		it("lands its caption behind the step's tool results, once they are persisted", async () => {
+			const persisted = Promise.withResolvers<void>();
+			const ctx = createInteractiveModeContext({
+				session: { settleInFlightMessagePersistence: () => persisted.promise },
+			});
+			const sessionManager = ctx.sessionManager;
+			sessionManager.appendMessage({ role: "user", content: "Fix the flaky parser test", timestamp: ++clock });
+			// A local caption resolves at once; a model's reply also reports its usage for the journal.
+			vi.spyOn(StepSummarizer.prototype, "summarize").mockImplementation(async (_input, onUsage) => {
+				onUsage?.({
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-haiku-4-5",
+					stopReason: "stop",
+					usage: { input: 300, output: 12 },
+				} as AssistantMessage);
+				return "Ran the parser tests";
+			});
+			const controller = new EventController(ctx);
+			await controller.handleEvent(AGENT_START);
+			await runStep(controller, "a");
+			const [row] = usageBlocks(ctx);
+			const captions = () =>
+				sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "step-summary");
+
+			// The tool result is still being written: the caption does not get ahead of it.
+			expect(captions()).toHaveLength(0);
+			expect(blockText(row!)).not.toContain("Ran the parser tests");
+
+			const resultId = sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "a",
+				toolName: "bash",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: ++clock,
+			});
+			persisted.resolve();
+			await nextTurn();
+
+			const order = sessionManager.getEntries().map(entry => entry.id);
+			expect(captions()).toHaveLength(1);
+			expect(order.indexOf(captions()[0]!.id)).toBeGreaterThan(order.indexOf(resultId));
+			// The usage record hangs off the step's last persisted entry, not the entry before its results.
+			const usage = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+			expect(usage.map(entry => entry.parentId)).toEqual([resultId]);
+			expect(blockText(row!)).toContain("Ran the parser tests");
 		});
 	});
 });
