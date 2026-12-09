@@ -1,7 +1,7 @@
 import type { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { AsyncJobManagerApi } from "../async";
+import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { shellJobController } from "../exec/shell-job-controller";
 import { killLeftoverProcesses, type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
@@ -49,7 +49,13 @@ export class LeftoverProcessTracker {
 		if (toolSession?.backgroundLifecycle !== "interactive" || this.#host.agentKind() !== "main") return false;
 		const leftovers = await this.#list(this.#host.sessionManager.getSessionId());
 		if (!leftovers) return false;
-		const fresh = leftovers.filter(proc => !this.#reported.has(`${proc.pid}:${proc.startedAt}`));
+		// A running job's daemons can escape its tree (Chrome's double-forked crashpad handler is
+		// reparented to init), so whatever started since the oldest running job began waits until
+		// the jobs end: still alive then, it is reported on a later yield.
+		const settledBefore = Math.min(...this.#runningJobs().map(job => job.startTime));
+		const fresh = leftovers.filter(
+			proc => proc.startedAt <= settledBefore && !this.#reported.has(`${proc.pid}:${proc.startedAt}`),
+		);
 		if (fresh.length === 0) return false;
 		for (const proc of fresh) this.#reported.add(`${proc.pid}:${proc.startedAt}`);
 		const jobIds = new Map<number, string>();
@@ -145,12 +151,15 @@ export class LeftoverProcessTracker {
 
 	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
 	#runningJobPids(): number[] {
-		const pids: number[] = [];
-		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
-			if (!job.process || (job.status !== "running" && !(job.status === "cancelled" && job.endTime === undefined)))
-				continue;
-			pids.push(...job.process.pids());
-		}
-		return pids;
+		return this.#runningJobs().flatMap(job => job.process?.pids() ?? []);
+	}
+
+	/** The session's async jobs with a process still running, a cancelled one not yet settled included. */
+	#runningJobs(): AsyncJob[] {
+		return (this.#host.asyncJobManager()?.getAllJobs() ?? []).filter(
+			job =>
+				job.process !== undefined &&
+				(job.status === "running" || (job.status === "cancelled" && job.endTime === undefined)),
+		);
 	}
 }

@@ -331,6 +331,34 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		}
 	}
 
+	it("holds back a daemon that escaped a running job's tree until the job ends", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const earlier = sentinel(1, 1, "sleep 306");
+		const endJob = registerJob(jobs, () => []);
+		// Double-forked out of the job (Chrome's crashpad handler): reparented to init.
+		const daemon = { ...sentinel(2, 1, "chrome_crashpad_handler"), startedAt: Date.now() + 1 };
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [earlier, daemon],
+			() => [],
+			async () => {
+				const [during] = await stopTurn(session);
+				expect(during).toContain(`pid ${earlier.pid} (&,`);
+				expect(during).not.toContain(`pid ${daemon.pid}`);
+
+				endJob();
+				await jobs.waitForAll();
+				const [, after, ...rest] = await stopTurn(session);
+				expect(rest).toEqual([]);
+				expect(after).toContain(`pid ${daemon.pid} (&,`);
+				expect(after).not.toContain(`pid ${earlier.pid}`);
+			},
+		);
+	});
+
 	it("leaves out the child a running async job starts while the services are listed", async () => {
 		const jobs = new AsyncJobManager({});
 		const session = createSession({ asyncJobManager: jobs });
