@@ -101,6 +101,7 @@
 - HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar ([#22531](https://github.com/can1357/oh-my-pi/pull/22531) by [@Epiphany-Leave](https://github.com/Epiphany-Leave)).
 - A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session
 - A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session ([#22484](https://github.com/can1357/oh-my-pi/pull/22484) by [@Xytronix](https://github.com/Xytronix))
+- `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch; a malformed `?detail=` names its kinds
 
 ## [19.4.11] - 2026-12-10
 

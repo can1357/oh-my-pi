@@ -192,7 +192,9 @@ Explicit compaction modes and focused instructions retain their existing behavio
   `history://current/full`. The text includes stable entry IDs and window
   boundaries. Shared selectors work, for example
   `history://current/full:1-200` and `history://current/full:raw:1-200`.
-  Queries, fragments, trailing slashes, and additional path components are rejected.
+  `?detail=`, `?budget=` and `?turns=` read the branch as a `history://<id>`
+  transcript, compacted turns included; other queries, fragments, trailing
+  slashes, and additional path components are rejected.
   A model that refuses its own reasoning quoted back as text (Claude) gets the
   view without assistant reasoning.
 - The full-history route is bound to the calling session's current branch. It
