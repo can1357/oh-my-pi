@@ -2286,6 +2286,18 @@ describe("supermemoryBackend", () => {
 		expect(cursors(session).map(([, turn]) => turn)).toContain(4);
 	});
 
+	it("/memory enqueue reports both a refused window and a later failed one", async () => {
+		vi.spyOn(SupermemoryClient.prototype, "addDocument")
+			.mockRejectedValueOnce(new SupermemoryHttpError(422))
+			.mockRejectedValueOnce(new Error("Supermemory request failed with HTTP 503."));
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 2 } });
+		await start(session);
+		for (const turn of ["one", "two", "three", "four"]) session.addTurn(turn);
+		await expect(supermemoryBackend.enqueue!(temp.path(), "/tmp", session as never)).rejects.toThrow(
+			"Memory retention skipped turns 1-2: the server refused them (HTTP 422). Supermemory request failed with HTTP 503.",
+		);
+	});
+
 	it("a disposed state refuses new saves and edits instead of writing to its old namespace", async () => {
 		const create = vi.spyOn(SupermemoryClient.prototype, "addDocument");
 		const forget = vi.spyOn(SupermemoryClient.prototype, "forgetMemories");

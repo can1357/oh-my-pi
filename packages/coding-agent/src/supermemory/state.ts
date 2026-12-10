@@ -755,9 +755,13 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 				this.#refusals = undefined;
 			}
 		});
-		if (failure !== undefined) throw failure;
-		// The windows after a refused one went out and the cursor advanced; the caller still hears of the skip.
-		if (refusals.length > 0) throw new Error(refusals.join(" "));
+		if (refusals.length === 0) {
+			if (failure !== undefined) throw failure;
+			return;
+		}
+		// The caller hears of every skipped window, and of a later failure that left the rest unsent.
+		if (failure !== undefined) refusals.push(failure instanceof Error ? failure.message : String(failure));
+		throw new Error(refusals.join(" "), { cause: failure });
 	}
 
 	/** The active branch's entries and where retention starts: after a `/tan` fork's copied transcript and the latest `/clear`. */
