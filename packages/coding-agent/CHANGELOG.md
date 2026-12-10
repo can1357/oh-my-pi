@@ -4,6 +4,8 @@
 
 ### Added
 
+- Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
+- `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
 - With Save Refused Requests on, `refusal-<request id>.txt` lists each response event in arrival order, with timing, block changes and token counts. Raw payloads stay in a separate private log.
 - Run a command without sending your draft: Enter on `/ultrafas` toggles Ultrafast, and picking `status` after `/advisor ` runs `/advisor status`. Tab completes a command name or runs the highlighted subcommand.
@@ -14,6 +16,8 @@
 
 ### Changed
 
+- Removed the “Carry Foreign Reasoning to Claude” setting. Tool results no longer include notes taken from another model’s reasoning.
+- Archived reasoning stays out of Claude's history and archive tools, and out of recorded-session display snapshots built by tool-run SDK profilers. The saved transcript and native reasoning replay are unchanged.
 - Returning from a subagent draws only new messages when main’s history grew. If a reply, retry, or tool completion was mid-update, unchanged transcript rows stay mounted while the affected rows are repaired.
 - Idle compaction is now on by default (`compaction.idleEnabled`): sessions over 200K tokens are compacted with Spotlight, or shake without Spotlight access, before your first prompt after the prompt cache goes cold. Turn it off in Settings → Context → Idle Compaction.
 - File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`

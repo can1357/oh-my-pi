@@ -4,12 +4,7 @@ import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import {
-	budgetDemotedToolContext,
-	extractStructuredDemotedThinking,
-	formatDemotedToolContext,
-	renderDemotedThinking,
-} from "../dialect/demotion";
+import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
 	Api,
@@ -26,7 +21,6 @@ import type {
 } from "../types";
 import {
 	type DemotedThinkingCarrier,
-	demotedThinkingSource,
 	isDemotedThinking,
 	kCarriedReasoning,
 	kDemotedThinking,
@@ -1052,19 +1046,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 	});
 }
 
-/** How a request replays other models' reasoning demoted to text; provider encoders forward these from their stream options. */
-export interface DemotedReasoningOptions {
-	/** Drop demoted foreign reasoning instead of replaying or relocating it. */
-	omitDemotedReasoning?: boolean;
-	/**
-	 * On `classifierCotExtraction` targets, move the structured items of demoted
-	 * foreign reasoning into the turn's tool result instead of dropping it.
-	 * `omitDemotedReasoning` wins.
-	 */
-	relocateDemotedReasoning?: boolean;
-}
-
-export interface TransformMessagesOptions<TApi extends Api = Api> extends DemotedReasoningOptions {
+export interface TransformMessagesOptions<TApi extends Api = Api> {
 	maxNormalizedToolCallIdLength?: number;
 	duplicateToolCallIdSuffixPrefix?: string;
 	targetCompat?: Model<TApi>["compat"];
@@ -1084,8 +1066,6 @@ export function transformMessages<TApi extends Api>(
 		targetCompat = model.compat,
 		targetCredentialId,
 		declaredToolNames,
-		omitDemotedReasoning = false,
-		relocateDemotedReasoning = false,
 	} = options ?? {};
 	// Redact sensitive credential-like patterns from all outbound messages when
 	// the host opted in via `configureCredentialRedaction` — prevents security
@@ -1131,10 +1111,7 @@ export function transformMessages<TApi extends Api>(
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
 	const stripsForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
-	// Targets with a CoT-extraction classifier take foreign reasoning out of
-	// assistant prose: dropped, or with `relocateDemotedReasoning` moved into
-	// bounded structured tool_result context; reasoning another model wrote
-	// inline as `<think>` text must be marked the same way.
+	// Inline <think> spans need the same omission policy as structured reasoning.
 	const splitsInbandThinking = stripsForeignReasoning || preferredDialect(model.id) === "anthropic";
 	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
 	// Origin-scope sets, accumulated by the normalization map itself (below) so
@@ -1377,8 +1354,7 @@ export function transformMessages<TApi extends Api>(
 						}
 						// Cross-provider/cross-deployment Anthropic-wire reasoning whose
 						// signature was stripped cannot replay natively on a signing
-						// `classifierCotExtraction` target; route it through the same
-						// strip/relocate path as cross-API foreign reasoning.
+						// `classifierCotExtraction` target.
 						if (
 							stripsForeignReasoning &&
 							!sameAnthropicDeployment &&
@@ -1700,14 +1676,19 @@ export function transformMessages<TApi extends Api>(
 	};
 
 	for (let i = 0; i < transformed.length; i++) {
-		const msg = transformed[i];
+		let msg = transformed[i];
 		const messageTimestamp = "timestamp" in msg && typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
 
 		if (msg.role === "assistant") {
 			flushPendingToolCalls(messageTimestamp);
 			flushPendingAbortedToolCalls();
 
-			const assistantMsg = msg as AssistantMessage;
+			if (stripsForeignReasoning && msg.content.some(isDemotedThinking)) {
+				const content = msg.content.filter(block => !isDemotedThinking(block));
+				if (!content.length) continue;
+				msg = { ...msg, content };
+			}
+			const assistantMsg = msg;
 
 			// Drop assistant turns that carry no actionable content (no `text`, no `toolCall`)
 			// AND were terminated by a truncating stop reason (`length` / `error` / `aborted`).
@@ -1840,104 +1821,12 @@ export function transformMessages<TApi extends Api>(
 	flushPendingToolCalls(Date.now());
 	flushPendingAbortedToolCalls();
 
-	const stripped = stripsForeignReasoning
-		? stripDemotedThinking(result, { relocate: relocateDemotedReasoning && !omitDemotedReasoning })
-		: result;
 	const splitsToolCalls =
 		targetCompat !== undefined && "splitToolCalls" in targetCompat && targetCompat.splitToolCalls;
-	const replay = splitsToolCalls ? splitAssistantToolCalls(stripped) : stripped;
+	const replay = splitsToolCalls ? splitAssistantToolCalls(result) : result;
 	const foldsUserText =
 		targetCompat !== undefined && "foldUserAfterToolResult" in targetCompat && targetCompat.foldUserAfterToolResult;
 	return foldsUserText ? foldUserMessagesIntoToolResults(replay) : replay;
-}
-
-/**
- * Take foreign demoted thinking out of assistant turns for targets whose
- * classifier refuses quoted reasoning (`classifierCotExtraction`).
- *
- * Dropped unless `relocate` is set; then the structured items of each turn
- * move into a bounded `Session context:` block on its `toolResult`. Prose-only
- * thoughts and turns without a `toolResult` (final answers whose visible text
- * already stands on its own) still drop their demoted blocks; relocated blocks
- * stay marked with `kDemotedThinking` so encoders can count them and strip them
- * on a refusal retry.
- */
-function stripDemotedThinking(messages: Message[], options: { relocate: boolean }): Message[] {
-	let hasDemoted = false;
-	for (const msg of messages) {
-		if (msg.role !== "assistant") continue;
-		if (msg.content.some(block => block.type === "text" && isDemotedThinking(block))) {
-			hasDemoted = true;
-			break;
-		}
-	}
-	if (!hasDemoted) return messages;
-
-	const out: Message[] = [];
-	const attachments: Array<{ outIndex: number; extracted: string }> = [];
-
-	for (let i = 0; i < messages.length; i++) {
-		const msg = messages[i];
-		if (msg.role !== "assistant") {
-			out.push(msg);
-			continue;
-		}
-		const demotedTexts: string[] = [];
-		const keptContent: AssistantMessage["content"] = [];
-		for (const block of msg.content) {
-			if (block.type === "text" && isDemotedThinking(block)) {
-				const source = demotedThinkingSource(block) ?? block.text;
-				if (source.trim().length > 0) demotedTexts.push(source);
-			} else {
-				keptContent.push(block);
-			}
-		}
-		if (demotedTexts.length === 0) {
-			out.push(msg);
-			continue;
-		}
-
-		// Collect the turn's contiguous toolResult run so we know whether it can host
-		// extracted structured context and avoid dropping an assistant turn with results.
-		let resultEnd = i + 1;
-		while (resultEnd < messages.length && messages[resultEnd].role === "toolResult") resultEnd++;
-		const hasResults = resultEnd > i + 1;
-
-		if (keptContent.length > 0 || hasResults) {
-			out.push({ ...msg, content: keptContent });
-		}
-		if (!hasResults) continue;
-
-		const outStart = out.length;
-		let targetOutIndex = -1;
-		for (let j = i + 1; j < resultEnd; j++) {
-			const resultMsg = messages[j] as ToolResultMessage;
-			if (targetOutIndex === -1 && !resultMsg.isError) targetOutIndex = out.length;
-			out.push(resultMsg);
-		}
-		if (targetOutIndex === -1) targetOutIndex = outStart;
-		i = resultEnd - 1;
-
-		if (!options.relocate) continue;
-		const extracted = demotedTexts.map(extractStructuredDemotedThinking).filter(Boolean).join("\n\n");
-		if (extracted) attachments.push({ outIndex: targetOutIndex, extracted });
-	}
-
-	if (attachments.length === 0) return out;
-	const budgeted = budgetDemotedToolContext(attachments.map(entry => entry.extracted));
-	for (let k = 0; k < attachments.length; k++) {
-		const kept = budgeted[k];
-		if (!kept) continue;
-		const targetIndex = attachments[k].outIndex;
-		const target = out[targetIndex] as ToolResultMessage;
-		const contextBlock: TextContent & DemotedThinkingCarrier = {
-			type: "text",
-			text: formatDemotedToolContext(kept),
-			[kDemotedThinking]: kept,
-		};
-		out[targetIndex] = { ...target, content: [...target.content, contextBlock] };
-	}
-	return out;
 }
 
 /**

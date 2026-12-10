@@ -353,19 +353,6 @@ export const cfgThinkingProgressUpdates = register({
 	},
 });
 
-export const cfgRelocateForeignReasoning = register({
-	id: "relocateForeignReasoning",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "model",
-		group: "Thinking",
-		label: "Carry Foreign Reasoning to Claude",
-		description:
-			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
-	},
-});
-
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",

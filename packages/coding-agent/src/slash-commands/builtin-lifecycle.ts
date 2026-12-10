@@ -17,6 +17,9 @@ import {
 	type ShakeMode,
 } from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { localHandoff } from "../session/compaction/local-handoff";
+import type { SessionEntry } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
@@ -47,7 +50,26 @@ function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs 
 		: parseCompactArgs(command.args);
 }
 
+async function saveLocalHandoff(
+	branch: readonly SessionEntry[],
+	cwd: string,
+	manager: SessionManager,
+): Promise<string> {
+	const brief = localHandoff(branch, cwd);
+	if (!brief) return "No recorded task to hand off.";
+	const id = await manager.saveArtifact(brief);
+	const file = id && (await manager.getArtifactPath(id));
+	if (!file) throw new Error("Could not save the local handoff; the session has not been changed.");
+	return `Local handoff: ${file}\nReview it, then use /new in the same workspace and attach that file. No model was called; the original session is unchanged.`;
+}
+
 async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		await runtime.output(
+			await saveLocalHandoff(runtime.sessionManager.getBranchView(), runtime.cwd, runtime.sessionManager),
+		);
+		return commandConsumed();
+	}
 	const parsed = parseCompactionCommand(command);
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
@@ -105,6 +127,11 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			runtime.input?.imageLinks,
 		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
+		return;
+	}
+	if (command.name === "handoff" && command.args.trim() === "--local") {
+		const viewed = ctx.viewSession.sessionManager;
+		ctx.showStatus(await saveLocalHandoff(viewed.getBranch(), viewed.getCwd(), ctx.sessionManager));
 		return;
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
@@ -534,8 +561,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "handoff",
 		icon: "handoff",
-		description: "Compact in the background with a handoff summary (alias for /compact handoff)",
-		inlineHint: "[focus instructions]",
+		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
+		inlineHint: "[--local | focus instructions]",
 		allowArgs: true,
 		handle: handleCompact,
 		handleTui: handleCompactTui,
