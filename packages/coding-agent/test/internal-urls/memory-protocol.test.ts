@@ -18,6 +18,7 @@ import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { DEFAULT_TAB_WIDTH, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -759,18 +760,19 @@ describe("MemoryProtocolHandler — Supermemory memory ids", () => {
 	});
 
 	/** Registers a Supermemory caller whose state reads through a real client; `respond` answers its fetches. */
-	function registerSupermemoryCaller(respond: (url: string) => Response): string[] {
+	function registerSupermemoryCaller(respond: (url: string) => Response, namespace = "omp-global"): string[] {
 		const urls: string[] = [];
-		const fetchMock: typeof globalThis.fetch = Object.assign(
-			async (input: string | URL | Request): Promise<Response> => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(input => {
 				urls.push(String(input));
 				return respond(String(input));
-			},
-			{ preconnect: globalThis.fetch.preconnect },
+			}),
 		);
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 		const client = new SupermemoryClient("http://127.0.0.1:1", "sm-synthetic-key");
-		const state = { namespace: "omp-global", getMemory: (id: string) => client.getMemory("omp-global", id) };
+		const state = {
+			namespace,
+			getMemory: (id: string, signal?: AbortSignal) => client.getMemory(namespace, id, signal),
+		};
 		AgentRegistry.global().register({
 			id: "sm-caller",
 			displayName: "sm-caller",
@@ -816,15 +818,15 @@ describe("MemoryProtocolHandler — Supermemory memory ids", () => {
 		expect(resource.content).toBe(
 			[
 				"---",
-				"id: mem-alpha",
-				"namespace: omp-global",
+				'id: "mem-alpha"',
+				'namespace: "omp-global"',
 				"version: 2",
 				"isStatic: false",
 				"isInference: true",
 				"isLatest: true",
 				"isForgotten: false",
-				"createdAt: 2026-11-01T00:00:00Z",
-				"updatedAt: 2026-11-02T00:00:00Z",
+				'createdAt: "2026-11-01T00:00:00Z"',
+				'updatedAt: "2026-11-02T00:00:00Z"',
 				'metadata: {"source":"retain"}',
 				"---",
 				"",
@@ -874,7 +876,35 @@ describe("MemoryProtocolHandler — Supermemory memory ids", () => {
 		expect(lines.filter(line => line.startsWith("isForgotten:"))).toEqual(["isForgotten: false"]);
 		expect(lines.filter(line => line.startsWith("createdAt:"))).toHaveLength(1);
 		expect(lines).toContain("uses bun");
-		expect(lines.filter(line => line.startsWith("id:"))).toEqual(["id: mem-evil"]);
+		expect(lines.filter(line => line.startsWith("id:"))).toEqual(['id: "mem-evil"']);
+	});
+
+	it("quotes a YAML-ambiguous namespace so it stays a string", async () => {
+		registerSupermemoryCaller(() => Response.json({ id: "mem-q", memory: "fact" }), "true");
+		const resource = await InternalUrlRouter.instance().resolve("memory://mem-q", { sessionId: "sm-caller" });
+		expect(String(resource.content).split("\n")).toContain('namespace: "true"');
+	});
+
+	it("forwards the caller's cancellation to the Supermemory read", async () => {
+		const urls = registerSupermemoryCaller(() => Response.json({ id: "mem-c", memory: "fact" }));
+		await expect(
+			InternalUrlRouter.instance().resolve("memory://mem-c", {
+				sessionId: "sm-caller",
+				signal: AbortSignal.abort(),
+			}),
+		).rejects.toThrow("Supermemory request cancelled.");
+		expect(urls).toEqual([]);
+	});
+
+	it("fails closed for a settings-only Supermemory caller instead of sweeping live Mnemopi banks", async () => {
+		const { state } = mnemopiFixture();
+		const id = await state.rememberInScope("mnemopi-only row");
+		if (!id) throw new Error("Expected the mnemopi fixture to store a memory id");
+		const context = { settings: Settings.isolated({ "memory.backend": "supermemory" }) };
+		const error = await rejectionOf(InternalUrlRouter.instance().resolve(`memory://${id}`, context));
+		expect(error.message).toBe("Supermemory backend is not initialised for the calling session.");
+		const completions = await InternalUrlRouter.instance().complete("memory", "", context);
+		expect((completions ?? []).map(item => item.value)).not.toContain("<memory-id>");
 	});
 
 	it("advertises <memory-id> completion to a Supermemory caller with state", async () => {
@@ -885,14 +915,12 @@ describe("MemoryProtocolHandler — Supermemory memory ids", () => {
 
 	it("resolves memory://<id> for an in-process subagent alias through the parent's namespace", async () => {
 		const urls: string[] = [];
-		const fetchMock: typeof globalThis.fetch = Object.assign(
-			async (input: string | URL | Request): Promise<Response> => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(input => {
 				urls.push(String(input));
 				return Response.json({ id: "mem-p", memory: "parent fact" });
-			},
-			{ preconnect: globalThis.fetch.preconnect },
+			}),
 		);
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 		const client = new SupermemoryClient("http://127.0.0.1:1", "sm-synthetic-key");
 		const parent = {
 			namespace: "parent-ns",
@@ -915,7 +943,7 @@ describe("MemoryProtocolHandler — Supermemory memory ids", () => {
 		expect(urls).toEqual([
 			"http://127.0.0.1:1/ns/parent-ns/memories/mem-p?include=related,documents&relatedLimit=10",
 		]);
-		expect(resource.content).toContain("namespace: parent-ns");
+		expect(resource.content).toContain('namespace: "parent-ns"');
 		expect(resource.content).toContain("parent fact");
 	});
 });

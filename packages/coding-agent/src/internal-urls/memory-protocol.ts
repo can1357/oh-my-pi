@@ -233,7 +233,10 @@ function resolveMemoryCaller(context?: ResolveContext): MemoryCallerBinding {
 	}
 	// A cwd that names no single live session still scopes the file-backed root,
 	// but it identifies no bank: peer memory ids stay unreachable.
-	return { session: undefined, backend: memoryBackendFromContext(context), legacy: context.cwd === undefined };
+	// An explicitly selected Supermemory backend reads only through the caller's bound state; it never
+	// falls back to the registry-wide Mnemopi sweep.
+	const backend = memoryBackendFromContext(context);
+	return { session: undefined, backend, legacy: context.cwd === undefined && backend !== "supermemory" };
 }
 
 /**
@@ -345,15 +348,15 @@ function renderSupermemoryMemory(url: InternalUrl, namespace: string, memory: Su
 		Object.keys(memory.metadata).length > 0 ? `metadata: ${sanitizeText(JSON.stringify(memory.metadata))}\n` : "";
 	const header =
 		"---\n" +
-		`id: ${serverLine(memory.id)}\n` +
-		`namespace: ${namespace}\n` +
+		`id: ${JSON.stringify(serverLine(memory.id))}\n` +
+		`namespace: ${JSON.stringify(serverLine(namespace))}\n` +
 		(memory.version !== undefined ? `version: ${memory.version}\n` : "") +
 		`isStatic: ${memory.isStatic}\n` +
 		`isInference: ${memory.isInference}\n` +
 		`isLatest: ${memory.isLatest}\n` +
 		`isForgotten: ${memory.isForgotten}\n` +
-		(memory.createdAt ? `createdAt: ${serverLine(memory.createdAt)}\n` : "") +
-		(memory.updatedAt ? `updatedAt: ${serverLine(memory.updatedAt)}\n` : "") +
+		(memory.createdAt ? `createdAt: ${JSON.stringify(serverLine(memory.createdAt))}\n` : "") +
+		(memory.updatedAt ? `updatedAt: ${JSON.stringify(serverLine(memory.updatedAt))}\n` : "") +
 		meta +
 		"---\n\n";
 	const { document } = memory;
@@ -467,7 +470,11 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 					const state = caller.session ? callerSupermemoryState(caller.session) : undefined;
 					if (!state) throw new Error("Supermemory backend is not initialised for the calling session.");
 					try {
-						return renderSupermemoryMemory(url, state.namespace, await state.getMemory(namespace));
+						return renderSupermemoryMemory(
+							url,
+							state.namespace,
+							await state.getMemory(namespace, context?.signal),
+						);
 					} catch (error) {
 						if (!(error instanceof SupermemoryHttpError && error.status === 404)) throw error;
 						throw new Error(
