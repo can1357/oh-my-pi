@@ -140,6 +140,7 @@
 - With the tool catalog in the system prompt (Gemini's default), changing a setting that reshapes a tool mid-session (`task.steps`, `tools.maxTimeout`, `providers.webSearchProviderChoice`, `task.disabledAgents`, …) updates the catalog, instead of leaving it advertising parameters the tool no longer takes
 - With the tool catalog in the system prompt (Gemini's default), changing a setting that reshapes a tool mid-session (`task.steps`, `tools.maxTimeout`, `providers.webSearchProviderChoice`, `task.disabledAgents`, …) updates the catalog, instead of leaving it advertising parameters the tool no longer takes ([#22509](https://github.com/can1357/oh-my-pi/pull/22509) by [@Xytronix](https://github.com/Xytronix))
 - A subagent's recorded `yield` is no longer superseded when the only background result that arrives after it is a passive (observe-only) job's, so the run no longer spends reminder turns re-yielding or fails for it ([#22457](https://github.com/can1357/oh-my-pi/pull/22457) by [@Dangerboi](https://github.com/Dangerboi))
+- A structured subagent's last no-yield reminder now says it is the last and asks for the whole result in one `yield`, and under a strict session the task tool and `yield` retries describe strict mode instead of permissive ([#22456](https://github.com/can1357/oh-my-pi/pull/22456) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.4.11] - 2026-12-10
 
