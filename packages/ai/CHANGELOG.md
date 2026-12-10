@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Gateway 400 "read body failed" rejections of oversized request bodies are now classified as context overflow, so recovery shrinks and retries instead of replaying the same oversized input ([#22302](https://github.com/can1357/oh-my-pi/issues/22302)).
 - Kiro responses now report billed credits and show missing token counts as unknown rather than zero ([#22200](https://github.com/can1357/oh-my-pi/issues/22200)).
 - Antigravity CLI turns now report the equivalent pay-as-you-go cost at model list prices instead of $0 ([#22222](https://github.com/can1357/oh-my-pi/issues/22222)).
 - Fixed an uncaught timeout that could make `omp -p` exit shortly after starting with an Anthropic model, and restored connection reuse after prewarming ([#22218](https://github.com/can1357/oh-my-pi/issues/22218)).

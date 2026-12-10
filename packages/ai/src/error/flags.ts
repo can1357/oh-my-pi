@@ -132,6 +132,12 @@ const OVERFLOW_PATTERNS = [...CONTEXT_OVERFLOW_EVIDENCE_PATTERNS, GENERIC_LIMIT_
 const CONTEXT_OVERFLOW_CODE_PATTERN =
 	/^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded)$/;
 
+/**
+ * Generic gateway 400 for an oversized request body with no token count (#22302); flagged
+ * ContextOverflow, not PayloadRejected, because the byte cap can fire below the 0.9 occupancy ceiling.
+ */
+const REQUEST_BODY_READ_FAILURE_PATTERN = /\bread body failed\b/i;
+
 /** Token-context evidence only — excludes GENERIC_LIMIT_OVERFLOW_PATTERN which media budgets also match (#9235). */
 function hasTokenContextOverflowEvidence(text: string): boolean {
 	return CONTEXT_OVERFLOW_EVIDENCE_PATTERNS.some(p => p.test(text));
@@ -690,6 +696,14 @@ function matchesOverflowText(text: string): boolean {
 }
 
 /**
+ * A gateway body-read 400 is an oversized-request rejection regardless of wording (#22302),
+ * shared by `classifyText` and the text arm of `isContextOverflow`.
+ */
+function isRequestBodyReadOverflow(statusClean: number | undefined, text: string): boolean {
+	return statusClean === 400 && REQUEST_BODY_READ_FAILURE_PATTERN.test(text);
+}
+
+/**
  * A 4xx the provider rejected as a deterministic client error — every 4xx
  * except 408 (Request Timeout) and 429 (Too Many Requests), the retryable
  * pair. Mirrors the 4xx policy in {@link isProviderRetryableError}: such a
@@ -715,6 +729,7 @@ function classifyText(
 		// worded like one (Bedrock: "429 Too many tokens, please wait…"): overflow would
 		// skip retry and the fallback chain for a compaction that cannot clear a rate cap.
 		if (matchesOverflowText(errorMessage) && !isUsageLimitStatus(statusClean)) kinds |= Flag.ContextOverflow;
+		if (isRequestBodyReadOverflow(statusClean, errorMessage)) kinds |= Flag.ContextOverflow;
 		if (matchesPayloadRejectionText(errorMessage)) kinds |= Flag.PayloadRejected;
 		if (isMalformedFunctionCallText(errorMessage)) kinds |= Flag.MalformedFunctionCall;
 		if (isProviderFinishErrorText(errorMessage)) kinds |= Flag.ProviderFinishError;
@@ -1300,14 +1315,15 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
-	if (message.stopReason !== "error" || !message.errorMessage || !matchesOverflowText(message.errorMessage)) {
+	if (message.stopReason !== "error" || !message.errorMessage) {
 		return false;
 	}
-	// A rate-limit status (field, raw-status id, or the text's own "429") vetoes
-	// the text arm, as in classifyText: "tokens" wording on a 429/402 is a throughput cap.
 	const errorStatus =
 		message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: message.errorMessage });
-	return !isUsageLimitStatus(errorStatus);
+	if (isRequestBodyReadOverflow(errorStatus, message.errorMessage)) return true;
+	// A rate-limit status (field, raw-status id, or the text's own "429") vetoes
+	// the text arm, as in classifyText: "tokens" wording on a 429/402 is a throughput cap.
+	return matchesOverflowText(message.errorMessage) && !isUsageLimitStatus(errorStatus);
 }
 
 /** HTTP 413 byte/media rejection (#9235); may co-occur with {@link isContextOverflow} for bare `413 (no body)`.
