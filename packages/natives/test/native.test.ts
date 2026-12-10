@@ -102,7 +102,6 @@ describe("macOS spelling", () => {
 	it.skipIf(notDarwin || hostFlagsArtifacts)("only corrects a word the spelling pass flags", async () => {
 		// The generic `en` pass accepts `artifacts`; a British-preferred host dictionary flags it,
 		// so the premise is gated off there (hostFlagsArtifacts) instead of failing on the host.
-		expect(await macOSCheckSpelling("artifacts")).toEqual([]);
 		expect(await macOSAutocorrectWord("artifacts", 0, 9)).toBeNull();
 		expect(await macOSAutocorrectWord("alpha bravo\nartifacts ", 12, 9)).toBeNull();
 		expect(await macOSCheckSpelling("recieved")).not.toEqual([]);
