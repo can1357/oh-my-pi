@@ -5,6 +5,9 @@
 ### Fixed
 
 - Foveated snapcompact archives now respect per-reader maximum frame-size limits for dense middle frames, keeping 2048px Gemini middle frames legible (`256x93`) instead of rendering `8on16-bw` (`256x128`) grids ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
+### Changed
+
+- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules from `snapcompact-image-reads`, restricting host-scoped `read`-result imaging to direct requests against the provider's own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 

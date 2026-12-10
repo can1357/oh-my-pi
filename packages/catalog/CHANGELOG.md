@@ -7,6 +7,9 @@
 ### Breaking Changes
 
 - Replaced the boolean `prompt-cache-prewarm` compatibility axis and `isPromptCachePrewarmSupported` helper with the `prompt-cache-refresh` axis (`"prewarm"` or `"replay"`) and the `promptCacheRefresh` helper from `compat/prompt-cache-refresh`. Amazon Bedrock Converse declares `"replay"`.
+### Added
+
+- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
@@ -20,10 +23,6 @@
 - Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation.
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
 - Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
-
-### Added
-
-- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.10] - 2026-12-09
 

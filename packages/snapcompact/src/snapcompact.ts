@@ -56,6 +56,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type ImageSize,
@@ -575,7 +576,12 @@ export function providerFrameBudget(model: Model | undefined): number {
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
 export function readerImagesReadResults(model: Model): boolean {
-	return resolveCatalogPolicy(model).snapcompactImageReads === true;
+	const policy = resolveCatalogPolicy(model).snapcompactImageReads;
+	if (policy === true) return true;
+	if (policy === "catalog-endpoint") {
+		return !model.transport && isCatalogEndpointUrl(model, model.baseUrl);
+	}
+	return false;
 }
 
 /** Whether `model` reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`, opt-in). */

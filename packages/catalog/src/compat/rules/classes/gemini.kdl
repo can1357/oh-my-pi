@@ -121,7 +121,7 @@ class "gemini" {
 	on "google-ai-ultra" {
 		on-api "google-interactions" {
 			models "gemini-4-carbon" {
-				snapcompact-image-reads #true
+				snapcompact-image-reads "catalog-endpoint"
 			}
 		}
 	}
