@@ -1560,7 +1560,7 @@ describe("supermemoryBackend", () => {
 		expect(sent).not.toContain("ghp_abcdefghijklmnop");
 	});
 
-	it("tolerates one failing recall endpoint and returns nothing when both fail", async () => {
+	it("tolerates one failing recall endpoint and adds nothing when both fail", async () => {
 		vi.spyOn(SupermemoryClient.prototype, "profile").mockRejectedValue(
 			new Error("Supermemory request failed with HTTP 500."),
 		);
@@ -1574,7 +1574,44 @@ describe("supermemoryBackend", () => {
 		expect(partial?.context).not.toContain("supermemory_profile");
 
 		search.mockRejectedValue(new Error("Supermemory request timed out."));
-		expect(await supermemoryBackend.beforeAgentStartPrompt!(session as never, "q", undefined)).toBeUndefined();
+		expect(
+			(await supermemoryBackend.beforeAgentStartPrompt!(session as never, "q", undefined))?.context,
+		).toBeUndefined();
+	});
+
+	it("consumes the first turn when recall fails, so a later success cannot rewrite the system prompt", async () => {
+		const { profile, search } = spyRecall();
+		profile.mockRejectedValueOnce(new Error("Supermemory request timed out."));
+		search.mockRejectedValueOnce(new Error("Supermemory request timed out."));
+		const session = makeSession();
+		await start(session);
+
+		const first = await supermemoryBackend.beforeAgentStartPrompt!(session as never, "first prompt", undefined);
+		expect(first?.context).toBeUndefined();
+		expect(first?.commit()).toBe(true);
+		// The first request went out without the recall block; adding it now would change its cached prefix.
+		expect(
+			await supermemoryBackend.beforeAgentStartPrompt!(session as never, "second prompt", undefined),
+		).toBeUndefined();
+		expect(profile).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the first turn open when the turn is cancelled during recall", async () => {
+		const { profile, search } = spyRecall();
+		const controller = new AbortController();
+		profile.mockImplementationOnce(async () => {
+			controller.abort();
+			throw new Error("cancelled");
+		});
+		search.mockRejectedValueOnce(new Error("cancelled"));
+		const session = makeSession();
+		await start(session);
+
+		expect(
+			await supermemoryBackend.beforeAgentStartPrompt!(session as never, "first prompt", controller.signal),
+		).toBeUndefined();
+		const next = await supermemoryBackend.beforeAgentStartPrompt!(session as never, "first prompt", undefined);
+		expect(next?.context).toContain("uses bun");
 	});
 
 	it("retains every N user turns with a distinct document id per window", async () => {
@@ -2454,13 +2491,15 @@ describe("supermemoryBackend", () => {
 				),
 			]);
 			const elapsed = Date.now() - started;
-			expect(firstTurn).toBeUndefined();
+			expect(firstTurn?.context).toBeUndefined();
 			expect(compaction).toBeUndefined();
 			expect(elapsed).toBeGreaterThanOrEqual(900);
 			expect(elapsed).toBeLessThan(3_500);
 			expect(session.notices).toEqual(["Memory recall failed: Supermemory request timed out."]);
-			// The failed recall did not commit, so the next turn tries again.
+			// The failed recall still consumes the first turn once committed: no retry on a later turn.
 			expect(state?.hasRecalledForFirstTurn).toBe(false);
+			expect(firstTurn?.commit()).toBe(true);
+			expect(state?.hasRecalledForFirstTurn).toBe(true);
 
 			await Bun.sleep(500);
 			expect(manualSettled).toBe(false);

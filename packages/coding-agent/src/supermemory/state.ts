@@ -601,12 +601,14 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 			// Redact before cutting, as for retention: a cut inside a token defeats the redactor.
 			this.#search(this.#redact(query).slice(0, MAX_RECALL_QUERY_CHARS), undefined, signal, timeoutMs),
 		]);
+		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted || generation !== this.#recallGeneration) return undefined;
 		if (profile.status === "rejected" && memories.status === "rejected") {
 			const error = String(profile.reason instanceof Error ? profile.reason.message : profile.reason);
 			logger.warn("Supermemory: recall failed", { error });
 			this.session.emitNotice("warning", `Memory recall failed: ${error}`, SUPERMEMORY_NOTICE_SOURCE);
-			return undefined;
+			// A failed recall still consumes the first turn: a later success would change the cached system prompt.
+			return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
 		}
 		if (profile.status === "rejected" || memories.status === "rejected") {
 			logger.warn("Supermemory: partial recall", {
