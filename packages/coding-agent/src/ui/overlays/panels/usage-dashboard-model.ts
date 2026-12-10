@@ -14,6 +14,7 @@ import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays
 import { formatProviderName } from "../../../modes/view-model/chrome/format";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
@@ -176,7 +177,7 @@ export function buildProviderCards(
 	unavailable: readonly UnavailableUsageAccount[] = [],
 ): ProviderCard[] {
 	const byProvider = new Map<string, UsageReport[]>();
-	for (const report of collapseSharedUsageReports([...reports])) {
+	for (const report of bindExhaustedUsageWindows(collapseSharedUsageReports([...reports]))) {
 		let list = byProvider.get(report.provider);
 		if (!list) byProvider.set(report.provider, (list = []));
 		list.push(report);

@@ -13,11 +13,11 @@ test.each([
 	["10m fix the tests", "fix the tests", "fix the tests"],
 ] as const)("forwards the full /loop residual %s", async (residual, prompt, result) => {
 	const handleLoopCommand = vi.fn(async (_args?: string) => prompt);
-	const setText = vi.fn();
-	const runtime = { ctx: { handleLoopCommand, composer: { setText } } } as unknown as BuiltinSlashCommandRuntime;
+	const clearDraft = vi.fn();
+	const runtime = { ctx: { handleLoopCommand, composer: { clearDraft } } } as unknown as BuiltinSlashCommandRuntime;
 	expect(await executeBuiltinSlashCommand(`/loop ${residual}`, runtime)).toBe(result);
 	expect(handleLoopCommand).toHaveBeenCalledWith(residual);
-	if (prompt) expect(setText).toHaveBeenCalledWith("");
+	if (prompt) expect(clearDraft).toHaveBeenCalledWith({ recall: false });
 });
 
 const duration = (durationMs: number) => ({ kind: "duration" as const, durationMs });

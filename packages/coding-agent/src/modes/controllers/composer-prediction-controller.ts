@@ -3,13 +3,14 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { PLACEHOLDER_RE } from "../../secrets/placeholder";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
-import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
+import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
 	type PredictionOutcome,
@@ -31,8 +32,6 @@ export const MAX_PREDICTION_CHOICES = 4;
  * cannot starve the reply ({@link capFits}). Leaves room for a short reasoning pass.
  */
 const PREDICTION_MAX_TOKENS = 4096;
-/** A prediction that has not arrived by then is no longer worth paying for or showing. */
-const PREDICTION_DEADLINE_MS = 15_000;
 /** Usage-ledger purpose, so session totals and `/stats` include prediction requests. */
 const USAGE_PURPOSE = "composer-prediction";
 /** One pair of double quotes or backticks around the whole reply. */
@@ -94,6 +93,10 @@ export function parseComposerPrediction(reply: string): string | undefined {
 	const quoted = WRAPPING_QUOTES.exec(text);
 	if (quoted) text = (quoted[1] ?? quoted[2] ?? quoted[3] ?? "").trim();
 	if (!text || text.includes(SKIP_REPLY) || text.length > MAX_PREDICTION_LENGTH) return undefined;
+	if (text.includes("$$")) {
+		PLACEHOLDER_RE.lastIndex = 0;
+		if (PLACEHOLDER_RE.test(text)) return undefined;
+	}
 	return text;
 }
 
@@ -155,7 +158,8 @@ function parseReply(reply: string, alternatives: boolean): string[] | undefined 
  */
 export class ComposerPredictionController {
 	readonly #ctx: PredictionContext;
-	readonly #deadlineMs: number;
+	/** Overrides `composer.predictionTimeoutMs` for this controller; unset follows the setting live. */
+	readonly #deadlineMs: number | undefined;
 	/** Metrics sink; the global provider when unset. */
 	readonly #meterProvider: MeterProvider | undefined;
 	#abort: AbortController | undefined;
@@ -165,7 +169,7 @@ export class ComposerPredictionController {
 
 	constructor(ctx: PredictionContext, options: { deadlineMs?: number; meterProvider?: MeterProvider } = {}) {
 		this.#ctx = ctx;
-		this.#deadlineMs = options.deadlineMs ?? PREDICTION_DEADLINE_MS;
+		this.#deadlineMs = options.deadlineMs;
 		this.#meterProvider = options.meterProvider;
 	}
 
@@ -334,7 +338,7 @@ export class ComposerPredictionController {
 
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
 		const startedAt = performance.now();
-		const deadline = AbortSignal.timeout(this.#deadlineMs);
+		const deadline = AbortSignal.timeout(this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings));
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
 		let offeredReply: string | undefined;

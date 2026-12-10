@@ -54,6 +54,7 @@ import {
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	transformToolResultMessage,
 } from "./tool-context";
 import type {
 	AgentBeforeModelCall,
@@ -472,7 +473,10 @@ export class Agent {
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
-	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	#transformToolCallArguments?: AgentToolCallingOptions["transformToolCallArguments"];
+	#prepareToolExecutionArguments?: AgentToolCallingOptions["prepareToolExecutionArguments"];
+	#transformToolResult?: AgentToolCallingOptions["transformToolResult"];
+	#sanitizeToolText?: AgentToolCallingOptions["sanitizeToolText"];
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
 	#resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
 	#suggestFallbackToolNames?: () => Iterable<string>;
@@ -595,6 +599,9 @@ export class Agent {
 		this.#kimiApiFormat = opts.kimiApiFormat;
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
+		this.#prepareToolExecutionArguments = opts.prepareToolExecutionArguments;
+		this.#transformToolResult = opts.transformToolResult;
+		this.#sanitizeToolText = opts.sanitizeToolText;
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
 		this.#resolveFallbackTool = opts.resolveFallbackTool;
 		this.#suggestFallbackToolNames = opts.suggestFallbackToolNames;
@@ -1591,10 +1598,10 @@ export class Agent {
 		return false;
 	}
 
-	/** Dequeued messages not yet in the transcript, e.g. steering a provider
-	 *  took into its in-flight response via live steering. Aborting the run
-	 *  requeues them, so the session's empty-submit interrupt counts them as
-	 *  pending input even though {@link peekSteeringQueue} no longer does. */
+	/** Dequeued messages not yet in the transcript: steering a provider took into its
+	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
+	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
+	 *  requeues them, though {@link peekSteeringQueue} no longer lists them. */
 	peekUndeliveredQueuedMessages(): AgentMessage[] {
 		return [...this.peekLiveSteeredMessages(), ...this.peekDeliveringMessages()];
 	}
@@ -2012,14 +2019,20 @@ export class Agent {
 			const transform = this.#cursorOnToolResult;
 			if (transform) {
 				const pending = (async () => {
+					let updated = message;
 					try {
-						const updated = await transform(message);
-						if (updated) entry.toolResult = updated;
+						updated = (await transform(message)) ?? message;
 					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
 						logger.warn("agent: cursor tool result transform failed", {
-							error: error instanceof Error ? error.message : String(error),
+							error: this.#sanitizeToolText?.(text) ?? text,
 						});
 					}
+					entry.toolResult = transformToolResultMessage(
+						updated,
+						this.#transformToolResult,
+						this.#sanitizeToolText,
+					);
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2116,12 +2129,16 @@ export class Agent {
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
+			prepareToolExecutionArguments: this.#prepareToolExecutionArguments,
+			transformToolResult: this.#transformToolResult,
+			sanitizeToolText: this.#sanitizeToolText,
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
 			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
@@ -2277,19 +2294,28 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
-			const errorMessage = stoppedForAbort
+			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
 				: err instanceof Error
 					? err.message
 					: String(err);
+			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
 			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
 			const errorId = stoppedForAbort
-				? errorMessage === "Request was aborted"
+				? rawErrorMessage === "Request was aborted"
 					? AIError.create(AIError.Flag.Abort)
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
+			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
+			// and its message alone does not locate it: the log keeps the stack.
+			const errorInternal =
+				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
+				undefined;
+			if (errorInternal) {
+				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
@@ -2320,6 +2346,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 						}
 					: {
 							role: "assistant",
@@ -2340,6 +2367,7 @@ export class Agent {
 							errorStatus,
 							errorId,
 							errorFromAgentLoop,
+							errorInternal,
 							timestamp: Date.now(),
 						};
 
@@ -2361,7 +2389,10 @@ export class Agent {
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
-					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
+					const toolResult = transformToolResultMessage(
+						createSyntheticToolResultMessage(block, "error", errorMessage),
+						this.#transformToolResult,
+					);
 					this.#emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,
@@ -2430,16 +2461,10 @@ export class Agent {
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
-					result.catch(err => {
-						logger.warn("Agent listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+					result.catch(error => logger.warn("Agent listener rejected", { event: e.type, error }));
 				}
-			} catch (err) {
-				logger.warn("Agent listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+			} catch (error) {
+				logger.warn("Agent listener threw", { event: e.type, error });
 			}
 		}
 	}

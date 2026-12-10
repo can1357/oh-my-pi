@@ -1,7 +1,16 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { ConcatSink, getBlobsDir, isEisdir, isEnoent, isEnotdir, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { setImmediate } from "node:timers/promises";
+import {
+	ConcatSink,
+	getBlobsDir,
+	isEisdir,
+	isEnoent,
+	isEnotdir,
+	isRecord,
+	parseJsonlLenient,
+} from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
 import {
@@ -17,7 +26,7 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, type SessionStorage } from "./session-storage";
+import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
@@ -32,6 +41,13 @@ const LF = new Uint8Array([0x0a]);
 const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
+/**
+ * Bytes per read of the streaming loader: the first read is small so a scan
+ * that stops after a few records parses little, and each later read doubles up
+ * to the full size.
+ */
+const STREAM_FIRST_READ_BYTES = 64 * 1024;
+const STREAM_READ_BYTES = 1 * 1024 * 1024;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
@@ -217,7 +233,7 @@ export async function visitEntriesFromFileStream(
 		}
 		bytesSinceYield = 0;
 		entriesSinceYield = 0;
-		await Bun.sleep(0);
+		await setImmediate();
 	};
 
 	const hasPayload = (bytes: Uint8Array, start: number, end: number): boolean => {
@@ -331,18 +347,25 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
+	let handle: fs.FileHandle | undefined;
 	try {
-		// Capped by hand, not with `file.slice(0, maxBytes)`: on Bun 1.3.14 a slice's
-		// stream over a file that continues past the slice either stays pending after
-		// delivering its bytes (macOS) or ignores the bound and streams the whole
-		// file (Windows).
-		let unread = maxBytes;
-		for await (const streamed of Bun.file(filePath).stream()) {
-			if (stopped) break;
-			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
-			unread -= chunk.byteLength;
-			bytesSinceYield += chunk.byteLength;
-			options.onBytesConsumed?.(chunk.byteLength);
+		// One reused buffer read through the file handle, not Bun.file().stream(),
+		// whose chunk size depends on the platform. sink.append copies each chunk,
+		// so the next read may overwrite it. Reading stops at the size the file had
+		// when opened: records appended while the visitor runs are left for the next
+		// load, as are bytes past the byte budget.
+		handle = await fs.open(filePath, "r");
+		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+		let readSize = STREAM_FIRST_READ_BYTES;
+		while (unread > 0 && !stopped) {
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+			if (bytesRead === 0) break;
+			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
+			const chunk = readBuffer.subarray(0, bytesRead);
+			unread -= bytesRead;
+			bytesSinceYield += bytesRead;
+			options.onBytesConsumed?.(bytesRead);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -355,7 +378,6 @@ export async function visitEntriesFromFileStream(
 				}
 				sink.append(chunk);
 				await yieldToMacrotask();
-				if (unread === 0) break;
 				continue;
 			}
 			sink.append(chunk);
@@ -383,7 +405,6 @@ export async function visitEntriesFromFileStream(
 			// sink keeps that remainder for the next chunk.
 			await drain();
 			await yieldToMacrotask();
-			if (unread === 0) break;
 		}
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
@@ -400,6 +421,8 @@ export async function visitEntriesFromFileStream(
 			return undefined;
 		}
 		throw err;
+	} finally {
+		await handle?.close();
 	}
 
 	return titleSlot;
@@ -440,7 +463,7 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	return parseSessionContent(content).entries;
 }
 function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
-	return storage instanceof FileSessionStorage && size >= STREAM_LOAD_THRESHOLD_BYTES;
+	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
 }
 
 async function loadWithKnownSize(
@@ -499,7 +522,7 @@ export async function loadSessionFile(
 		const err =
 			isEnoent(caught) &&
 			process.platform === "win32" &&
-			storage instanceof FileSessionStorage &&
+			customSessionStorage(storage) === undefined &&
 			(await hasFileAsPathComponent(filePath))
 				? enotdir(filePath)
 				: caught;
@@ -564,11 +587,43 @@ function hasImageUrl(value: unknown): value is { image_url: string } {
 
 /** A persisted blob reference and the field that holds it. */
 interface BlobRefSite {
-	holder: Record<string, unknown>;
-	key: string;
 	ref: string;
-	/** Provider image URLs persist the whole data URL; image payloads persist bare base64. */
+	/** Provider image URLs and text records persist the whole string; image payloads persist bare base64. */
 	asDataUrl: boolean;
+	/** Store the resolved data in place; a blob that is gone resolves to `ref` itself. */
+	settle(data: string): void;
+}
+
+function fieldSite(holder: Record<string, unknown>, key: string, ref: string, asDataUrl: boolean): BlobRefSite {
+	return {
+		ref,
+		asDataUrl,
+		settle: data => {
+			holder[key] = data;
+		},
+	};
+}
+
+/**
+ * Sites for a Cursor assistant turn's externalized server records. A record whose blob is gone voids the turn's
+ * payload: the provider then rebuilds the turn from its content, rather than sending a storage ref as a record.
+ */
+function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobRefSite[]): void {
+	const payload = message.providerPayload;
+	if (!isRecord(payload) || payload.type !== "cursorHistory" || !Array.isArray(payload.records)) return;
+	const records: unknown[] = payload.records;
+	for (let index = 0; index < records.length; index++) {
+		const ref = records[index];
+		if (typeof ref !== "string" || !isBlobRef(ref)) continue;
+		sites.push({
+			ref,
+			asDataUrl: true,
+			settle: data => {
+				if (isBlobRef(data)) delete message.providerPayload;
+				else records[index] = data;
+			},
+		});
+	}
 }
 
 /**
@@ -577,7 +632,7 @@ interface BlobRefSite {
  */
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
 	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
-		sites.push({ holder: value, key: "data", ref: value.data, asDataUrl: false });
+		sites.push(fieldSite(value, "data", value.data, false));
 		return;
 	}
 
@@ -589,12 +644,14 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 	if (typeof value !== "object" || value === null) return;
 	const holder = value as Record<string, unknown>;
 	if (holder.type === "image_generation_call" && typeof holder.result === "string" && isBlobRef(holder.result)) {
-		sites.push({ holder, key: "result", ref: holder.result, asDataUrl: false });
+		sites.push(fieldSite(holder, "result", holder.result, false));
 	}
 
 	if (hasImageUrl(value) && isBlobRef(value.image_url)) {
-		sites.push({ holder, key: "image_url", ref: value.image_url, asDataUrl: true });
+		sites.push(fieldSite(holder, "image_url", value.image_url, true));
 	}
+
+	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
 	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
 }
@@ -673,7 +730,7 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 				})();
 				resolved.set(key, data);
 			}
-			site.holder[site.key] = await data;
+			site.settle(await data);
 		}),
 	);
 }
@@ -702,7 +759,7 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
 				: resolveImageDataSync(blobStore, site.ref);
 			resolved.set(key, data);
 		}
-		site.holder[site.key] = data;
+		site.settle(data);
 	}
 }
 
@@ -714,8 +771,8 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * provider-context builder which drops them. Does NOT create a writer or take
  * the session lock — safe to call against a file another session is writing.
  */
-export async function loadSessionMessagesReadOnly(filePath: string): Promise<AgentMessage[]> {
-	const entries = await loadEntriesFromFile(filePath);
+export async function loadSessionMessagesReadOnly(filePath: string, storage?: SessionStorage): Promise<AgentMessage[]> {
+	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
 	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
