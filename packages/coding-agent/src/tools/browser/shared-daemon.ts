@@ -22,7 +22,7 @@ import { canonicalProjectDir } from "../../daemon/paths";
 import { type DaemonClient, type OpenRequest, type OpenResult, projectScope } from "../../daemon/protocol";
 import { workerEnvFromParent } from "../../subprocess/worker-client";
 import { ToolError, throwIfAborted } from "../tool-errors";
-import { probeCdpStatus } from "./attach";
+import { findProfileLockOwner, probeCdpStatus } from "./attach";
 import { discardOwnedProfileSessions, resolveSharedBrowserLaunchSpec, seedOwnedProfilePreferences } from "./launch";
 import type { SharedTargetScope } from "./orphan-registry";
 import { describeUnit, isLiveUnit, type UnitIdentity, UnitLease } from "./unit-lease";
@@ -120,8 +120,9 @@ async function probeEndpoint(wsEndpoint: string): Promise<boolean> {
  * Chromium reads Preferences only at startup and rewrites them from memory, so only the launching client may prepare
  * the profile, before the launch. The profile claim makes adopt-or-start one decision per profile. A live but
  * unreachable Chrome is replaced once, on a freshly prepared profile. Throws a ToolError naming why the shared path
- * is unavailable, with the tail of Chrome's output. Per-open process flags are absent: a running shared Chromium
- * cannot be relaunched for one tab, so invalid-certificate handling stays page-scoped through CDP.
+ * is unavailable: the browser holding the profile when one does, otherwise the tail of Chrome's output. Per-open
+ * process flags are absent: a running shared Chromium cannot be relaunched for one tab, so invalid-certificate
+ * handling stays page-scoped through CDP.
  */
 export async function ensureSharedBrowser(opts: {
 	projectDir: string;
@@ -161,8 +162,8 @@ export async function ensureSharedBrowser(opts: {
 		let reason: string | undefined;
 		if (isLiveUnit(existing)) {
 			const adopted = await openShared(client, request, projectDir, launch.executablePath, false, opts.signal);
-			if (typeof adopted !== "string") return adopted;
-			reason = `the running Chrome (pid ${existing?.pids[0] ?? "?"}) was unusable (${adopted}), so it was stopped`;
+			if (!("reason" in adopted)) return adopted;
+			reason = `the running Chrome (pid ${existing?.pids[0] ?? "?"}) was unusable (${adopted.reason}), so it was stopped`;
 		}
 		// Without the claim the profile cannot be prepared (an unprepared start restores the stale session).
 		if (!claim) {
@@ -174,16 +175,27 @@ export async function ensureSharedBrowser(opts: {
 		await discardOwnedProfileSessions(userDataDir);
 		const replace = reason !== undefined;
 		const started = await openShared(client, request, projectDir, launch.executablePath, replace, opts.signal);
-		if (typeof started !== "string") return started;
+		if (!("reason" in started)) return started;
+		// A live instance on the profile refuses the new Chrome, which exits 21 (profile in use). The daemon adopts
+		// no Chromium it did not start, such as the one a pre-19.0 omp's per-project broker runs.
+		const holder = started.exited ? await findProfileLockOwner(userDataDir) : null;
+		if (holder) {
+			throw new ToolError(
+				`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}its profile ${userDataDir} is held by ${holder.executable} (pid ${holder.owner.pid}), which the omp daemon does not manage: the shared browser of an older omp version, or another process. Close it, or end the older omp sessions in this project, then retry.`,
+			);
+		}
 		throw new ToolError(
-			`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started}. \`omp ps\` lists the ${name} unit.`,
+			`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started.reason}. \`omp ps\` lists the ${name} unit.`,
 		);
 	} finally {
 		claim?.release();
 	}
 }
 
-/** Open (adopt or start) the shared unit and probe it: the endpoint with a held lease, or why not (unit stopped). */
+/**
+ * Open (adopt or start) the shared unit and probe it: the endpoint with a held lease, or why not (unit stopped)
+ * and whether Chrome exited on its own.
+ */
 async function openShared(
 	client: DaemonClient,
 	request: OpenRequest,
@@ -191,7 +203,7 @@ async function openShared(
 	executablePath: string,
 	replace: boolean,
 	signal?: AbortSignal,
-): Promise<SharedBrowserEndpoint | string> {
+): Promise<SharedBrowserEndpoint | { reason: string; exited: boolean }> {
 	let opened: OpenResult;
 	try {
 		opened = await client.open({ ...request, replace }, signal);
@@ -199,7 +211,7 @@ async function openShared(
 		throwIfAborted(signal);
 		const message = errorMessage(error);
 		logger.debug("Shared browser open failed", { name: request.key, error: message });
-		return `the daemon refused to start Chrome (${executablePath}): ${message}`;
+		return { reason: `the daemon refused to start Chrome (${executablePath}): ${message}`, exited: false };
 	}
 	const lease = new UnitLease(client, request, opened);
 	const unit = lease.unit;
@@ -219,14 +231,15 @@ async function openShared(
 	// The open-time snapshot predates the probes; only a fresh one tells a Chrome that died from a silent one.
 	const latest = (await describeUnit(client, unit.id, signal)) ?? unit;
 	const exit = `${latest.exitCode === undefined ? "" : ` with code ${latest.exitCode}`}${latest.exitReason ? ` (${latest.exitReason})` : ""}`;
-	const failure = !isLiveUnit(latest)
+	const exited = !isLiveUnit(latest);
+	const failure = exited
 		? `Chrome (${executablePath}) exited${exit} ${wsEndpoint ? "after printing its DevTools endpoint" : "before it was ready"}`
 		: !wsEndpoint
 			? `Chrome (${executablePath}) printed no DevTools endpoint within ${READY_TIMEOUT_MS / 1000}s`
 			: `Chrome (${executablePath}) did not answer on its DevTools endpoint${opened.created ? ` within ${FRESH_ANSWER_WAIT_MS / 1000}s` : ""}`;
 	const tail = await outputTail(client, unit.id, signal);
-	if (isLiveUnit(latest)) await stopUnit(client, unit, signal);
-	return tail ? `${failure}; its last output: ${tail}` : failure;
+	if (!exited) await stopUnit(client, unit, signal);
+	return { reason: tail ? `${failure}; its last output: ${tail}` : failure, exited };
 }
 
 /**

@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import {
 	getProjectDir,
 	isEnoent,
@@ -84,6 +85,38 @@ function skillSelectionFields(
 		...(frontmatter?.alwaysApply === true && { alwaysApply: true }),
 		...(names.length > 0 && { requiresSkills: names }),
 	};
+}
+
+/**
+ * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
+ * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).
+ * Hidden skills stay reachable through `skill://<name>` and `/skill:<name>`.
+ */
+export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefined): boolean {
+	return skill.hide !== true && hidden?.has(skill.name) !== true;
+}
+
+/**
+ * Filters `skills` by an agent definition's `skills` allowlist. Undefined keeps every skill; otherwise a skill is
+ * kept when its name matches any entry as a `Bun.Glob` pattern (the `skills.includeSkills` rule, so an exact name
+ * matches itself). An empty allowlist keeps none.
+ */
+export function filterSkillsByAllowlist<T extends readonly Skill[]>(
+	skills: T,
+	allowlist: readonly string[] | undefined,
+): T | Skill[] {
+	if (allowlist === undefined) return skills;
+	const patterns = allowlist.map(pattern => new Bun.Glob(pattern));
+	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
+}
+
+/**
+ * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
+ * but never edit the records `skill://` and the provenance checks resolve.
+ */
+export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
+	const source = skill._source && Object.freeze({ ...skill._source });
+	return Object.freeze({ ...skill, _source: source });
 }
 
 export interface SkillWarning {
@@ -270,11 +303,36 @@ export function isNameClaimedByAuthoredSkill(name: string): boolean {
 	);
 }
 
+/**
+ * Loads the skill an explicit `--skill <path>` names: a skill directory holding `SKILL.md`,
+ * a `SKILL.md` file (its directory is loaded), or a skills root, resolved against `cwd`.
+ * A missing path is a warning.
+ */
+export async function loadSkillPath(skillPath: string, cwd: string): Promise<LoadSkillsResult> {
+	const resolved = path.resolve(cwd, skillPath);
+	const stat = await fs.stat(resolved).catch(() => undefined);
+	if (!stat) return { skills: [], warnings: [{ skillPath: resolved, message: "Skill path does not exist" }] };
+	if (!stat.isDirectory() && path.basename(resolved) !== "SKILL.md") {
+		return { skills: [], warnings: [{ skillPath: resolved, message: "Skill file must be named SKILL.md" }] };
+	}
+	const dir = stat.isDirectory() ? resolved : path.dirname(resolved);
+	return loadSkillsFromDir({ dir, source: "custom:user", includeSelf: true });
+}
+
+/** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
+export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]): Skill[] {
+	if (explicit.length === 0) return skills;
+	const names = new Set(explicit.map(skill => skill.name));
+	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];
+}
+
 export interface LoadSkillsFromDirOptions {
 	/** Directory to scan for skills */
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
+	/** Also load `<dir>/SKILL.md` when `dir` is itself a skill directory. */
+	includeSelf?: boolean;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -288,6 +346,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			providerId,
 			level,
 			requireDescription: true,
+			includeSelf: options.includeSelf,
 		},
 	);
 
@@ -681,9 +740,9 @@ export interface SkillRediscoverySource {
  * and the discovery file cache still name the old directory, so both are dropped first. A holder
  * that rediscovers its own skills refreshes in place, so its list, its prompt and the process
  * snapshot follow. A fixed list (a subagent given its parent's) keeps every entry whose file still
- * exists; an entry whose file is gone is re-pointed, under the name it already has, at a fresh
- * discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when there
- * is none. The holder stores the result, so the next lookup needs no new pass.
+ * exists; an entry whose file is gone is re-pointed, under the name and listing it already has, at a
+ * fresh discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when
+ * there is none. The holder stores the result, so the next lookup needs no new pass.
  */
 export function rediscoverSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
 	const rediscover = () => rediscoverHostSkills(host);
@@ -718,8 +777,16 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 			continue;
 		}
 		const fresh = findStaleSkillStandIn(skill, discovered.skills);
-		// Under the name this list (and the prompt built from it) already gives it, if a collision renamed it.
-		if (fresh) repointed.push(fresh.name === skill.name ? fresh : { ...fresh, name: skill.name });
+		// Under the name and listing this list (and the prompt built from it) already give it: a collision can rename
+		// the skill, and the list's creator can hide a skill discovery lists (a skill its parent hid, an autoloaded
+		// skill an agent's `skills` allowlist leaves out).
+		if (fresh) {
+			repointed.push(
+				fresh.name === skill.name && fresh.hide === skill.hide
+					? fresh
+					: { ...fresh, name: skill.name, hide: skill.hide },
+			);
+		}
 	}
 	await host.replaceSkills?.(repointed);
 	return repointed;

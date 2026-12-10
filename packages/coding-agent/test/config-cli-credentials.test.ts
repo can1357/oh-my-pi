@@ -35,7 +35,7 @@ describe("credential settings", () => {
 /** Drives the real `config list` so both output branches are exercised, not just the classification. */
 describe("config list output", () => {
 	const SECRET = "credential-value-not-for-output";
-	useTempAgentDir("@omp-config-credentials-");
+	useTempAgentDir("omp-config-credentials-");
 	const set = (key: string, value: string) => runConfig({ action: "set", key, value, flags: { json: true } });
 	const lists = async () => ({
 		human: await runConfig({ action: "list", flags: {} }),
