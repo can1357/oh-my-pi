@@ -11,8 +11,8 @@ import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";
 
 // Release changes also invalidate parser output and tool-name normalization. Bump the
-// revision whenever the parser gains a field (2: `memory`, 3: `skills`, 4: `mcp`), so a same-version cache reparses.
-const CACHE_VERSION = `${packageJson.version}:4`;
+// revision whenever the parser gains a field (5: `restrictTools`).
+const CACHE_VERSION = `${packageJson.version}:5`;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
 
 interface CachedAgent {
@@ -77,6 +77,8 @@ function isCachedAgent(entry: unknown, filePath: string): entry is CachedAgent {
 		(agent.structured === undefined || typeof agent.structured === "boolean") &&
 		(agent.readSummarize === undefined || typeof agent.readSummarize === "boolean") &&
 		(agent.memory === undefined || typeof agent.memory === "boolean") &&
+		(agent.restrictTools === undefined || typeof agent.restrictTools === "boolean") &&
+		(agent.restrictTools !== true || agent.tools !== undefined) &&
 		(agent.prewalk === undefined || typeof agent.prewalk === "boolean" || typeof agent.prewalk === "string") &&
 		(agent.advisor === undefined || typeof agent.advisor === "boolean" || typeof agent.advisor === "string")
 	);

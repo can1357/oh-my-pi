@@ -314,6 +314,8 @@ export interface AgentDefinition {
 	readSummarize?: boolean;
 	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
 	memory?: boolean;
+	/** Hard allowlist: only declared built-in tools plus yield; MCP, extensions, and custom tools are disabled. */
+	restrictTools?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */

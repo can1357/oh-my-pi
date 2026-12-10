@@ -1001,6 +1001,8 @@ export interface CreateAgentSessionOptions {
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
+	/** Skip built-in tool pairing for an agent with a hard frontmatter allowlist. */
+	strictToolAllowlist?: boolean;
 	/**
 	 * Permit only caller-supplied SDK custom tools inside a restricted session.
 	 * They must still be named in {@link toolNames}; discovered extensions, MCP,
@@ -2760,7 +2762,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
-	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
+	const allowRestrictedExtensionTools =
+		restrictToolNames && !options.strictToolAllowlist && options.allowRestrictedExtensionTools === true;
 	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
@@ -2937,6 +2940,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			allowRestrictedExtensionTools,
+			strictToolAllowlist: options.strictToolAllowlist,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -4333,7 +4337,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// keeps its name: the proxy is dropped rather than registered as a loser
 		// whose manager classification would let a refresh replace the winner.
 		const explicitCustomTools =
-			restrictToolNames && options.allowRestrictedCustomTools !== true
+			restrictToolNames && (options.strictToolAllowlist || options.allowRestrictedCustomTools !== true)
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
@@ -5049,13 +5053,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 		}
-		// Checkpoint and rewind are a pair: `createTools` auto-includes the sister
-		// tool in the registry, but an explicit `toolNames` list would otherwise
-		// drop it from the ACTIVE set — leaving the agent able to checkpoint but
-		// unable to rewind (or vice versa). Mirror the pairing here. Unlike the
-		// manage_skill/learn mirror above, this is a safety pairing — it applies
-		// to restricted sessions too.
-		if (explicitlyRequestedToolNames) {
+		// Activate the checkpoint/rewind companion only when createTools may register it.
+		if (explicitlyRequestedToolNames && !options.strictToolAllowlist) {
 			if (builtInToolNames.includes("checkpoint") && !explicitlyRequestedToolNames.includes("rewind")) {
 				explicitlyRequestedToolNames.push("rewind");
 			} else if (builtInToolNames.includes("rewind") && !explicitlyRequestedToolNames.includes("checkpoint")) {

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agent frontmatter `restrictTools` limits subagents to their listed built-ins and the `yield` tool for structured runs ([#15776](https://github.com/can1357/oh-my-pi/pull/15776) by [@mvid](https://github.com/mvid)).
+- Eval `agent()` accepts a wall-clock timeout in seconds. Handles report the served model and its catalog family when available ([#15776](https://github.com/can1357/oh-my-pi/pull/15776) by [@mvid](https://github.com/mvid)).
+- `omp --agent-bridge-contract` prints versioned eval agent capabilities as JSON for extension compatibility checks ([#15776](https://github.com/can1357/oh-my-pi/pull/15776) by [@mvid](https://github.com/mvid)).
+
 ### Changed
 
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))

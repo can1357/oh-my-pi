@@ -5575,7 +5575,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
-	const restrictToolNames = options.restrictToolNames === true;
+	const strictToolAllowlist = agent.restrictTools === true;
+	const restrictToolNames = strictToolAllowlist || options.restrictToolNames === true;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
@@ -5583,8 +5584,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let toolNames: string[] | undefined;
 	if (agent.tools) {
 		toolNames = structured ? agent.tools : agent.tools.filter(name => name !== "yield");
-		// Auto-include task tool if spawns defined but task not in tools
-		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
+		// A spawn allowlist never grants the task tool to a frontmatter-restricted child.
+		if (!strictToolAllowlist && agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
 			toolNames = [...toolNames, "task"];
 		}
 	}
@@ -5592,7 +5593,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	if (atMaxDepth && toolNames?.includes("task")) {
 		toolNames = toolNames.filter(name => name !== "task");
 	}
-	if (toolNames?.includes("exec")) {
+	if (!strictToolAllowlist && toolNames?.includes("exec")) {
 		const backends = resolveEvalBackends({ settings } as ToolSession);
 		const expanded = toolNames.filter(name => name !== "exec");
 		if (backends.python || backends.js) expanded.push("eval");
@@ -5605,7 +5606,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Restricted sessions own their explicit list and are never widened.
 	if (
 		toolNames &&
-		!options.restrictToolNames &&
+		!restrictToolNames &&
 		!toolNames.includes("wait") &&
 		(toolNames.includes("task") || toolNames.includes("bash"))
 	) {
@@ -6090,6 +6091,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
 					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
+					strictToolAllowlist,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,
@@ -6351,6 +6353,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				strictToolAllowlist: strictToolAllowlist || undefined,
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only

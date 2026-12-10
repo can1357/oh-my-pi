@@ -268,6 +268,7 @@ export interface ParsedAgentFields {
 	skills?: string[];
 	readSummarize?: boolean;
 	memory?: boolean;
+	restrictTools?: boolean;
 	blocking?: boolean;
 	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
@@ -345,6 +346,8 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
 	const memory = parseBoolean(frontmatter.memory);
+	const restrictTools = parseBoolean(frontmatter.restrictTools);
+	if (restrictTools === true && tools === undefined) return null;
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -384,6 +387,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		skills,
 		readSummarize,
 		memory,
+		restrictTools,
 		prewalk,
 		advisor,
 	};
