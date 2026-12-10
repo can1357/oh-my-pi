@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
 import { syncAllSessions } from "./aggregator";
 import { getDataVersion, initDb } from "./db";
-import { isCompressScratchPath } from "./parser";
+import { isExcludedTranscriptPath } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
 
@@ -279,7 +279,9 @@ export class StatsLive {
 		};
 		try {
 			this.#watcher = fs.watch(root, { recursive: true }, (_event, filename) => {
-				if (!filename?.endsWith(".jsonl") || isCompressScratchPath(filename)) return;
+				// Same exclusions as a full scan: `local/` artifacts and `node_modules`
+				// are not transcript homes, and neither is a compress scratch copy.
+				if (!filename?.endsWith(".jsonl") || isExcludedTranscriptPath(filename)) return;
 				pending.add(path.join(root, filename));
 				clearTimeout(this.#debounceTimer ?? undefined);
 				this.#debounceTimer = setTimeout(flush, WATCH_DEBOUNCE_MS);

@@ -1220,9 +1220,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				grouped.delete(phase.name);
 			}
 			for (const [name, tasks] of grouped) next.push({ name, tasks });
-			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
-				phases = undefined;
-			} else {
+			if (origin !== "read" || !Bun.deepEquals(next, existing)) {
 				commitPhases(next);
 				phases = next;
 			}
