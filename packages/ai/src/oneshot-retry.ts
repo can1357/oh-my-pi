@@ -1,5 +1,6 @@
 import * as AIError from "./error";
 import type { AssistantMessage } from "./types";
+import { createDispatchRefusalFence } from "./utils/transport-fetch";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
@@ -81,6 +82,13 @@ export interface OneshotRetryOptions {
 	baseUrl?: string;
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
+	/**
+	 * The completion's `beforeDispatch` admission. The retry owns the request's root over it: each attempt is admitted
+	 * through the root admission `run` receives, which it passes as its completion's `beforeDispatch`. Once that
+	 * refuses an attempt, whatever value it refuses with, the request ends with that value, unretried, and the
+	 * admission is not called again.
+	 */
+	beforeDispatch?: () => void;
 }
 
 export interface OneshotRetryInfo {
@@ -156,27 +164,32 @@ function sleep(delayMs: number, signal?: AbortSignal): Promise<void> {
  * `stopReason: "error"` (what `completeSimple` produces) and a thrown error
  * (what the raw HTTP helpers produce). A non-retryable failure is returned or
  * rethrown unchanged, so existing caller error handling keeps working — this
- * only removes the *first-blip* failure mode.
+ * only removes the *first-blip* failure mode. With `options.beforeDispatch`,
+ * `run` receives the request root's admission for its attempt; a refusal by it
+ * is rethrown as the refused value before any classification.
  */
 export async function retryTransientCompletion(
-	run: (attempt: number) => Promise<AssistantMessage>,
+	run: (attempt: number, beforeDispatch: (() => void) | undefined) => Promise<AssistantMessage>,
 	options?: OneshotRetryOptions,
 ): Promise<AssistantMessage> {
 	const maxAttempts = Math.max(1, options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
 	const baseDelayMs = options?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
 	const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
 	const signal = options?.signal;
+	// One root for every attempt: an attempt's refusal ends the request, and no later attempt calls the admission.
+	const root = options?.beforeDispatch ? createDispatchRefusalFence(options.beforeDispatch, signal) : undefined;
 
 	for (let attempt = 1; ; attempt++) {
 		let message: AssistantMessage | undefined;
 		let thrown: unknown;
 		try {
-			message = await run(attempt);
+			message = await run(attempt, root?.beforeDispatch);
 			options?.onAttempt?.(message);
-			if (message.stopReason !== "error") return message;
+			if (message.stopReason !== "error" && !root?.refusal) return message;
 		} catch (error) {
 			thrown = error;
 		}
+		root?.throwIfRefused();
 		// A caller abort is never a transient failure — surface it immediately so
 		// cancellation stays responsive.
 		if (signal?.aborted) {

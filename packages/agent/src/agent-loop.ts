@@ -56,6 +56,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
+import { createDispatchRefusalRecord, type DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -1590,6 +1591,8 @@ async function runLoopBody(
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
 				let inputsEmitted = false;
+				// The model call's refusal record, read before any automatic retry of the call.
+				const record = createDispatchRefusalRecord(config.onDispatchRefusal);
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await streamAssistantResponse(
@@ -1600,6 +1603,7 @@ async function runLoopBody(
 						telemetry,
 						invokeAgentSpan,
 						stepCounter,
+						record,
 						streamFn,
 						harmonyRetryAttempt,
 						hostToolChoice,
@@ -1643,6 +1647,8 @@ async function runLoopBody(
 						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
+					// A refused call ended its request: no Harmony retry sends it again, whatever the failure reads as.
+					record.throwIfRefused();
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
@@ -2257,6 +2263,7 @@ async function streamAssistantResponse(
 	telemetry: AgentTelemetry | undefined,
 	invokeAgentSpan: Span | undefined,
 	stepCounter: StepCounter,
+	record: DispatchRefusalRecord,
 	streamFn?: StreamFn,
 	harmonyRetryAttempt = 0,
 	hostToolChoice?: ToolChoice,
@@ -2433,6 +2440,7 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
+				onDispatchRefusal: record.refuse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
 			});

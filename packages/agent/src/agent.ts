@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -2068,8 +2069,12 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		// The run's request record: a model call its `beforeDispatch` admission refused ends the run, and the turn's
+		// error message carries that terminal state for every recovery decision after it.
+		const record = createDispatchRefusalRecord();
 		const config: AgentLoopConfig = {
 			model,
+			onDispatchRefusal: record.refuse,
 			reasoning,
 			disableReasoning: this.#state.disableReasoning,
 			temperature: this.#temperature,
@@ -2294,19 +2299,24 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
+			// A refusal is the request's own terminal state, not a provider failure: it is not classified as one.
+			const dispatchRefused = (!stoppedForAbort && record.refusal !== undefined) || undefined;
+			const failure = record.outcome(err);
 			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
-				: err instanceof Error
-					? err.message
-					: String(err);
+				: failure instanceof Error
+					? failure.message
+					: String(failure);
 			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
-			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
+			const errorStatus = stoppedForAbort || dispatchRefused ? undefined : AIError.status(err);
 			const errorId = stoppedForAbort
 				? rawErrorMessage === "Request was aborted"
 					? AIError.create(AIError.Flag.Abort)
 					: AIError.classify(loopSignal.reason) || undefined
-				: AIError.classify(err, errorModel.api) || undefined;
+				: dispatchRefused
+					? undefined
+					: AIError.classify(err, errorModel.api) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
 			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
 			// and its message alone does not locate it: the log keeps the stack.
@@ -2347,6 +2357,7 @@ export class Agent {
 							errorId,
 							errorFromAgentLoop,
 							errorInternal,
+							...(dispatchRefused && { errorDispatchRefused: true }),
 						}
 					: {
 							role: "assistant",
@@ -2368,6 +2379,7 @@ export class Agent {
 							errorId,
 							errorFromAgentLoop,
 							errorInternal,
+							...(dispatchRefused && { errorDispatchRefused: true }),
 							timestamp: Date.now(),
 						};
 

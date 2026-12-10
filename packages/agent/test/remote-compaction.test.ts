@@ -27,6 +27,7 @@ import {
 	trimRemoteCompactionInputToContextWindow,
 } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import * as ai from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolveContext, ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
@@ -2945,6 +2946,130 @@ describe("compact() remote compaction", () => {
 			"Remote compaction failed",
 		);
 		expect(completeSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe("compact() credential retry after the operation's admission refuses", () => {
+	const ENDPOINT = "https://summary.example.test/v1/chat/completions";
+	const AUTH_REFUSAL = "401 Unauthorized: invalid api key";
+	const USAGE_LIMIT_REFUSAL = "You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.";
+
+	/** Offers `key-a`, then `key-b` on every retry; `retried` lists each retry's resolve. */
+	function rotatingKeys(): { apiKey: ApiKeyResolver; retried: ApiKeyResolveContext[] } {
+		const retried: ApiKeyResolveContext[] = [];
+		const apiKey: ApiKeyResolver = ctx => {
+			if (ctx.error === undefined) return "key-a";
+			retried.push(ctx);
+			return "key-b";
+		};
+		return { apiKey, retried };
+	}
+
+	const WRAPPERS = ["V2", "V1", "history endpoint", "short summary endpoint"] as const;
+	type Wrapper = (typeof WRAPPERS)[number];
+
+	/** A compaction through one auth-retried request: the native V2 or V1 request, or a remote endpoint's summary. */
+	function wrapperCase(wrapper: Wrapper) {
+		if (wrapper === "V2" || wrapper === "V1") {
+			const { model, preparation } = protocolCase(wrapper === "V2" ? "v2" : "v1");
+			return { model, preparation, refusing: 1, respond: nativeResponder };
+		}
+		const respond: Responder = (_url, attempt) =>
+			Response.json({ choices: [{ message: { content: `remote summary ${attempt}` } }] });
+		return {
+			model: makeModel("openai-completions", {
+				provider: "summary-endpoint",
+				baseUrl: "https://chat.example.test/v1",
+			}),
+			preparation: makePreparation({}, { remoteEndpoint: ENDPOINT }),
+			// The endpoint summarizes the history first, then the short summary.
+			refusing: wrapper === "short summary endpoint" ? 2 : 1,
+			respond,
+		};
+	}
+
+	// Failure mode: `withAuth` reads a credential-looking refusal of the compaction's admission as a provider auth or
+	// usage failure, resolves another key and sends the refused request with it once the admission passes.
+	test.each(
+		WRAPPERS.flatMap((wrapper): [Wrapper, string, unknown][] => [
+			[wrapper, "an auth-looking Error", Object.assign(new Error(AUTH_REFUSAL), { status: 401 })],
+			[wrapper, "a usage-limit-looking string", USAGE_LIMIT_REFUSAL],
+		]),
+	)("ends a %s request its admission refused with %s, trying no other key", async (wrapper, _, refusal) => {
+		const { model, preparation, refusing, respond } = wrapperCase(wrapper);
+		const { fetch, requests } = recordFetch(respond);
+		const { apiKey, retried } = rotatingKeys();
+		let admissions = 0;
+		const beforeDispatch = () => {
+			if (++admissions === refusing) throw refusal;
+		};
+		let rejected: { error: unknown } | undefined;
+		const result = await compact(preparation, model, apiKey, undefined, undefined, { fetch, beforeDispatch }).catch(
+			(error: unknown) => {
+				rejected = { error };
+			},
+		);
+		expect(retried).toEqual([]);
+		expect(requests.map(request => request.headers.get("authorization"))).not.toContain("Bearer key-b");
+		expect(admissions).toBe(refusing);
+		if (wrapper === "short summary endpoint") {
+			// The optional short summary is skipped, as any failed one is: the history summary sent before it stands.
+			expect(requests).toHaveLength(1);
+			expect(result?.summary).toContain("remote summary 1");
+			expect(result).not.toHaveProperty("shortSummary");
+		} else {
+			expect(requests).toHaveLength(0);
+			expect(rejected).toBeDefined();
+			expect(rejected?.error).toBe(refusal);
+		}
+		// A later explicit compaction is a new operation.
+		const sent = requests.length;
+		await compact(preparation, model, apiKey, undefined, undefined, { fetch, beforeDispatch });
+		expect(requests.length).toBeGreaterThan(sent);
+	});
+
+	// Failure mode: an admission that throws once the caller cancelled is recorded as the compaction's refusal and
+	// told to its observer, or its auth-looking error is retried with another key.
+	test("ends a compaction cancelled before its admission throws as cancelled, telling no refusal", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		const { apiKey, retried } = rotatingKeys();
+		const controller = new AbortController();
+		const reason = new Error("compaction cancelled");
+		const told: unknown[] = [];
+		let rejected: { error: unknown } | undefined;
+		await compact(preparation, model, apiKey, undefined, controller.signal, {
+			fetch,
+			beforeDispatch: () => {
+				controller.abort(reason);
+				throw Object.assign(new Error(AUTH_REFUSAL), { status: 401 });
+			},
+			onDispatchRefusal: error => told.push(error),
+		}).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(told).toEqual([]);
+		expect(rejected?.error).toBe(reason);
+		expect(retried).toEqual([]);
+		expect(requests).toHaveLength(0);
+	});
+
+	test("still retries a real endpoint 401 with the next key while the admission admits", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch((url, attempt) =>
+			attempt === 1 ? new Response("invalid api key", { status: 401 }) : nativeResponder(url, attempt),
+		);
+		const { apiKey } = rotatingKeys();
+		let admissions = 0;
+		const result = await compact(preparation, model, apiKey, undefined, undefined, {
+			fetch,
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(result.preserveData).toBeDefined();
+		expect(requests.map(request => request.headers.get("authorization"))).toEqual(["Bearer key-a", "Bearer key-b"]);
+		expect(admissions).toBe(2);
 	});
 });
 

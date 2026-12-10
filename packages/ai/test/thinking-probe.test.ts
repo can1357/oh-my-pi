@@ -5,6 +5,7 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
+import { refusingAdmission } from "./helpers/refusing-admission";
 import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
@@ -591,4 +592,121 @@ describe("unknown-model thinking negotiation", () => {
 			else expect(test.saved()).toBeUndefined();
 		},
 	);
+});
+
+describe("thinking negotiation under the request's admission", () => {
+	// Failure mode: a probe the admission refused is read as an inconclusive probe, so negotiation sends the other
+	// probes and the real request once the admission passes, and may save a capability learned around the refusal.
+	it.each([
+		["an Error", new RangeError("publication withdrawn")],
+		["a string", "publication withdrawn"],
+		["undefined", undefined],
+	])(
+		"ends a request whose probe its admission refused with %s, probing no further and learning nothing",
+		async (_, refusal) => {
+			await using temp = await TempDir.create("thinking-probe-");
+			const test = probe(temp, () => chatSuccess());
+			const hold = refusingAdmission(refusal);
+			let rejected: { error: unknown } | undefined;
+			await test.run(Effort.High, { beforeDispatch: hold.beforeDispatch }).catch((error: unknown) => {
+				rejected = { error };
+			});
+			expect(test.requests).toHaveLength(0);
+			expect(hold.calls()).toBe(1);
+			expect(test.stored()).toBeUndefined();
+			expect(rejected).toBeDefined();
+			expect(rejected?.error).toBe(refusal);
+			// A later explicit request is a new request: it negotiates, learns and sends.
+			expect((await test.run(Effort.High, { beforeDispatch: hold.beforeDispatch })).stopReason).toBe("stop");
+			expect(test.probes().length).toBeGreaterThan(0);
+			expect(isCapabilityProbe(test.sent())).toBe(false);
+			expect(test.saved()).toBeDefined();
+		},
+	);
+
+	// Failure mode: the refusal of the request that started a shared probe fails every turn waiting on it, or is
+	// swallowed so the refused request still sends.
+	it("ends only the refused request when another turn shares its probe, which still learns and answers", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = probe(temp, () => chatSuccess());
+		const refusal = new RangeError("publication withdrawn");
+		const hold = refusingAdmission(refusal);
+		const refused = test.run(Effort.High, { beforeDispatch: hold.beforeDispatch }).then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
+		const other = test.run(Effort.High, { signal: AbortSignal.timeout(4000) });
+		expect(await refused).toEqual({ error: refusal });
+		expect(hold.calls()).toBe(1);
+		expect((await other).stopReason).toBe("stop");
+		expect(test.saved()).toBeDefined();
+		expect(isCapabilityProbe(test.sent())).toBe(false);
+	});
+
+	// Failure mode: a shared probe's sends follow the cancellation of the request that started the flight, whose root
+	// they are sent under, so the turn still waiting on the flight sends an unverified guess and nothing is learned.
+	it("keeps a shared probe running for the turn still waiting on it when the starter's caller cancels", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const ready = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const controller = new AbortController();
+		let calls = 0;
+		const test = probe(temp, async (_body, signal) => {
+			if (++calls === 7) ready.resolve();
+			await untilAborted(signal, () => gate.promise);
+			return chatSuccess();
+		});
+		const admit = () => {};
+		const first = test.run(Effort.High, { signal: controller.signal, beforeDispatch: admit });
+		const second = test.run(Effort.High, { signal: AbortSignal.timeout(4000), beforeDispatch: admit });
+		await ready.promise;
+		controller.abort(new Error("first caller cancelled"));
+		await expect(first).rejects.toThrow("first caller cancelled");
+		gate.resolve();
+		expect((await second).stopReason).toBe("stop");
+		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
+		expect(isCapabilityProbe(test.sent())).toBe(false);
+	});
+
+	// Failure mode: an admission that throws once the caller cancelled is read as a refusal of the request.
+	it("ends a request cancelled before its admission throws as cancelled, telling no refusal", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = probe(temp, () => chatSuccess());
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled");
+		const told: unknown[] = [];
+		let rejected: { error: unknown } | undefined;
+		await test
+			.run(Effort.High, {
+				signal: controller.signal,
+				beforeDispatch: () => {
+					controller.abort(reason);
+					throw new RangeError("publication withdrawn");
+				},
+				onDispatchRefusal: error => told.push(error),
+			})
+			.catch((error: unknown) => {
+				rejected = { error };
+			});
+		// The request ends as its caller's cancellation, which a shared probe's wait reports as an abort of it.
+		expect(rejected?.error).toMatchObject({ message: expect.stringContaining("caller cancelled") });
+		expect(told).toEqual([]);
+		expect(test.stored()).toBeUndefined();
+	});
+
+	it("still learns from a real format rejection while the admission admits every send", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = probe(temp, body =>
+			typeof body.reasoning_effort === "string" && body.reasoning_effort !== "high" ? rejection() : chatSuccess(),
+		);
+		let admissions = 0;
+		const result = await test.run(Effort.High, {
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(result.stopReason).toBe("stop");
+		expect(test.saved()).toMatchObject({ efforts: [Effort.High] });
+		expect(admissions).toBe(test.requests.length);
+	});
 });

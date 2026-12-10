@@ -1,6 +1,9 @@
-import { describe, expect, it } from "bun:test";
-import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import { afterEach, describe, expect, it } from "bun:test";
+import { completeSimple, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import { type OneshotRetryInfo, retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
+import type { Api, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
 import { assistant } from "./helpers/tai7";
 
@@ -227,5 +230,112 @@ describe("retryTransientCompletion", () => {
 		} finally {
 			Date.now = realNow;
 		}
+	});
+});
+
+describe("retryTransientCompletion of a held completion", () => {
+	const SOURCE = "oneshot-held-completion-test";
+	const API = "oneshot-held-completion-test" as Api;
+	const model = {
+		id: "held-model",
+		name: "Held Model",
+		api: API,
+		provider: "held-provider",
+		contextWindow: 1000,
+		maxTokens: 100,
+		identity: classifyModel("held-provider", "held-model"),
+	} as Model<Api>;
+	const context: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+	const TRANSIENT = "503 service unavailable: overloaded_error";
+
+	afterEach(() => {
+		unregisterCustomApis(SOURCE);
+	});
+
+	/** A provider whose `n`th send answers `answer(n)`: "ok" completes, a message fails the turn; returns its send count. */
+	function provider(answer: (send: number) => "ok" | AssistantMessage = () => "ok"): () => number {
+		let sends = 0;
+		registerCustomApi(
+			API,
+			() => {
+				const outcome = answer(++sends);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const reply = message({ content: [{ type: "text", text: "summary" }] });
+					stream.push({ type: "start", partial: reply });
+					if (outcome === "ok") stream.push({ type: "done", reason: "stop", message: reply });
+					else stream.push({ type: "error", reason: "error", error: outcome });
+				});
+				return stream;
+			},
+			SOURCE,
+		);
+		return () => sends;
+	}
+
+	/** One held completion through the retry: each attempt is admitted through the admission the retry hands it. */
+	function complete(hold: () => void, signal?: AbortSignal, onRetry?: (info: OneshotRetryInfo) => void) {
+		return retryTransientCompletion(
+			(_attempt, admission) =>
+				completeSimple(model, context, { apiKey: "k", signal, beforeDispatch: admission ?? hold }),
+			{ ...fast, signal, beforeDispatch: hold, onRetry },
+		);
+	}
+
+	// Failure mode: a refusal worded as a transient failure is retried after a backoff and sent once the admission
+	// passes, and an `undefined` refusal is read as a missing message (a TypeError) instead of surfacing.
+	it.each([
+		["a transient-looking Error", Object.assign(new Error(TRANSIENT), { status: 503 })],
+		["a transient-looking string", TRANSIENT],
+		["undefined", undefined],
+	])("ends a completion its admission refused with %s, unretried, with the refused value", async (_, refusal) => {
+		const sends = provider();
+		let admissions = 0;
+		const hold = () => {
+			if (++admissions === 1) throw refusal;
+		};
+		const retries: OneshotRetryInfo[] = [];
+		let rejected: { error: unknown } | undefined;
+		await complete(hold, undefined, info => retries.push(info)).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(retries).toEqual([]);
+		expect(sends()).toBe(0);
+		expect(admissions).toBe(1);
+		expect(rejected).toBeDefined();
+		expect(rejected?.error).toBe(refusal);
+		// A later explicit request is a new request.
+		expect((await complete(hold)).stopReason).toBe("stop");
+		expect(sends()).toBe(1);
+	});
+
+	// Failure mode: an admission that throws once the caller cancelled is read as a refusal, or its transient-looking
+	// error replaces the cancellation the caller asked for.
+	it("ends a held completion cancelled before its admission throws as cancelled, unretried", async () => {
+		const sends = provider();
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled");
+		let rejected: { error: unknown } | undefined;
+		await complete(() => {
+			controller.abort(reason);
+			throw Object.assign(new Error(TRANSIENT), { status: 503 });
+		}, controller.signal).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(rejected?.error).toBe(reason);
+		expect(sends()).toBe(0);
+	});
+
+	it("still retries a real transient provider failure of a held completion", async () => {
+		const sends = provider(send =>
+			send === 1 ? message({ stopReason: "error", errorStatus: 503, errorMessage: TRANSIENT }) : "ok",
+		);
+		let admissions = 0;
+		const final = await complete(() => {
+			admissions++;
+		});
+		expect(final.stopReason).toBe("stop");
+		expect(sends()).toBe(2);
+		expect(admissions).toBe(2);
 	});
 });

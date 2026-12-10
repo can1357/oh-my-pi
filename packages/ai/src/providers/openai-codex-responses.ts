@@ -235,8 +235,6 @@ export interface OpenAICodexCompactionBody extends CodexLiteShapedBody {
 /** Transport controls for a provider-native Codex V2 compaction stream. */
 export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponsesOptions {
 	apiKey: string;
-	/** Observe a refused native attempt without wrapping or replacing the admission callback. */
-	onDispatchRefusal?: (error: unknown) => void;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -2416,8 +2414,15 @@ class CodexStreamProcessor {
 			return;
 		}
 		this.#steerConnection = connection;
-		this.#steerPump = new CodexSteerPump(source, connection, messages =>
-			toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+		// A steer is a send of this request: it is admitted by the request's own admission (its root's, under `stream`),
+		// so a refusal ends this request with the refused value and leaves the input with the caller.
+		const beforeDispatch = this.options?.beforeDispatch;
+		const onDispatchRefusal = this.options?.onDispatchRefusal;
+		this.#steerPump = new CodexSteerPump(
+			source,
+			connection,
+			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+			beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined,
 		);
 		this.#steerPump.start(responseId);
 	}

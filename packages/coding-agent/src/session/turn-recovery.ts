@@ -1705,13 +1705,26 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * A turn the session itself refused before sending, by the usage preflight or the memory barrier: it sent nothing,
-	 * so no retry, credential rotation or model fallback may replay it.
+	 * A turn an admission refused: the usage preflight before its send, or the request's own admission
+	 * ({@link isTerminalRefusal}), whose refusal can also come after a send (a refused Codex steer frame). The refusal
+	 * ended the request, so no retry, credential rotation or model fallback may replay it, whatever its error text
+	 * reads as.
 	 */
-	#refusedBeforeSend(message: AssistantMessage): boolean {
+	#refusedByAdmission(message: AssistantMessage): boolean {
 		return (
-			message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true ||
-			isMemoryPublicationRefusal(message)
+			this.isTerminalRefusal(message) || message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true
+		);
+	}
+
+	/**
+	 * Whether `message` ended a request its own admission refused: a `beforeDispatch` refusal the agent run recorded
+	 * (`errorDispatchRefused`) or a memory refusal. Its error text is the refusal's, not a provider's, so no recovery,
+	 * credential bookkeeping, compaction or continuation acts on it; a later explicit request is a new request.
+	 */
+	isTerminalRefusal(message: AssistantMessage): boolean {
+		return (
+			message.stopReason === "error" &&
+			(message.errorDispatchRefused === true || isMemoryPublicationRefusal(message))
 		);
 	}
 	/**
@@ -1802,7 +1815,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedBeforeSend(message)) return false;
+		if (this.#refusedByAdmission(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
@@ -2725,7 +2738,7 @@ export class TurnRecovery {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedBeforeSend(message)) return false;
+		if (this.#refusedByAdmission(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -2754,7 +2767,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedBeforeSend(message)) return false;
+		if (this.#refusedByAdmission(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		if (AIError.isSignedContentRejection(model.api, message)) return false;

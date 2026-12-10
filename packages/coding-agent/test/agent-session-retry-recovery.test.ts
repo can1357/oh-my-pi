@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { type ApiKey, type AssistantRetryRecovery, streamSimple, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
@@ -586,5 +586,92 @@ describe("AgentSession retry recovery", () => {
 		});
 		const abort = assistantMessage(sonnet(), [], { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER });
 		expect(resolveAssistantErrorPresentation(abort)).toEqual({ kind: "none" });
+	});
+
+	describe("a turn its own admission refused", () => {
+		const HELD_SOURCE = "retry-recovery-held-turn";
+		afterEach(() => {
+			unregisterCustomApis(HELD_SOURCE);
+		});
+
+		/** A session whose main requests go through pi-ai's `streamSimple` to `provider`, behind `beforeDispatch`. */
+		function heldSession(provider: MockModel, beforeDispatch: () => void) {
+			registerMockApi(HELD_SOURCE);
+			const started = start({
+				retry: { "features.unexpectedStopDetection": "none" },
+				streamFn: (_model, context, options) => streamSimple(provider, context, { ...options, beforeDispatch }),
+			});
+			const retries: string[] = [];
+			started.session.subscribe(event => {
+				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+			});
+			return { ...started, retries };
+		}
+
+		// Failure mode: a refusal of the turn's request by its own admission, worded as a transient provider failure,
+		// is retried as one, and the retry sends the refused turn once the admission passes.
+		it.each([
+			["a transient-looking Error", Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 })],
+			["a transient-looking string", RETRIABLE_SERVER_ERROR],
+		])(
+			"ends a turn its admission refused with %s without retrying it, then answers the next prompt",
+			async (_, refusal) => {
+				const provider = createMockModel({ handler: { content: ["answered the next prompt"] } });
+				let admissions = 0;
+				const { session, prompt, retries } = heldSession(provider, () => {
+					if (++admissions === 1) throw refusal;
+				});
+				await prompt("Refused by its admission.");
+				expect(retries).toEqual([]);
+				expect(provider.calls).toHaveLength(0);
+				expect(admissions).toBe(1);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: RETRIABLE_SERVER_ERROR,
+				});
+				// A later explicit request is a new request.
+				await prompt("Next prompt.");
+				expect(provider.calls).toHaveLength(1);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			},
+		);
+
+		// Failure mode: an admission that throws once the turn was cancelled is read as a refusal, or its transient
+		// wording schedules a retry of the cancelled turn.
+		it("ends a turn cancelled before its admission throws as cancelled, without retrying it", async () => {
+			const provider = createMockModel({ handler: { content: ["answered the next prompt"] } });
+			const live: { cancel?: () => void } = {};
+			const { session, agent, prompt, retries } = heldSession(provider, () => {
+				live.cancel?.();
+				throw Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 });
+			});
+			// The user interrupts the turn: the session's abort begins, and the request's signal aborts, before the
+			// admission throws.
+			live.cancel = () => {
+				void session.abort({ reason: USER_INTERRUPT_LABEL });
+				agent.abort();
+			};
+			await prompt("Cancelled at its admission.");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			expect(session.agent.state.messages.at(-1)).not.toHaveProperty("errorDispatchRefused");
+			expect(retries).toEqual([]);
+			expect(provider.calls).toHaveLength(0);
+		});
+
+		it("still retries a real transient provider failure of a turn its admission admitted", async () => {
+			const provider = createMockModel({
+				responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered after retry."] }],
+			});
+			let admissions = 0;
+			const { session, prompt, retries } = heldSession(provider, () => {
+				admissions++;
+			});
+			await prompt("Recover from the transient failure.");
+			expect(retries).toHaveLength(1);
+			expect(provider.calls).toHaveLength(2);
+			expect(admissions).toBe(2);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
 	});
 });

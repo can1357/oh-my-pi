@@ -766,13 +766,28 @@ export interface StreamOptions {
 	 */
 	maxInFlightRequests?: Record<string, number>;
 	/**
-	 * Synchronous admission, called once per send attempt after the provider slot is acquired; throwing refuses the
-	 * attempt, and the request fails with the thrown error, unretried. Where the request leaves through the transport
-	 * fetch or an instrumented WebSocket send, it runs as the last step before the payload is sent (after `onPayload`,
-	 * auth and request recording), retries and resends included; any other provider route calls it once, as the
-	 * request is dispatched to that provider.
+	 * Synchronous admission, called once per send attempt after the provider slot is acquired. Where the request leaves
+	 * through the transport fetch or an instrumented WebSocket send, it runs as the last step before the payload is
+	 * sent (after `onPayload`, auth and request recording), retries, resends and live-steering frames included; any
+	 * other provider route calls it once, as the request is dispatched to that provider.
+	 *
+	 * A throw refuses the logical request this library runs for the call, whatever value is thrown: its credential
+	 * attempts, thinking negotiation, protocol attempts and completion retries, the compaction windows and methods of
+	 * an operation, its model candidates and the automatic recovery of an agent turn share one terminal state. The
+	 * request fails with the thrown value; nothing automatic retries it, falls back from it, replans after it or sends
+	 * it again, and the admission is not called again for it. A compaction's optional short summary is the exception:
+	 * refused, it is skipped like any failed one, and the compaction result stands. A later explicit request is a new
+	 * request. A refusal does not undo sends made before it, and cancels no unrelated operation. A throw once
+	 * {@link signal} aborted refused nothing: the request ends as that cancellation.
 	 */
 	beforeDispatch?: () => void;
+	/**
+	 * Told the value {@link beforeDispatch} refused the request with, once, before the request fails with it. An owner
+	 * that decides what a failed request means (a retry, another credential, model or method, a recovery or
+	 * continuation) reads this record before it reads the failure: a string or `undefined` is a refusal as an Error is.
+	 * A throw once the request was cancelled is not told.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -1597,6 +1612,12 @@ export interface AssistantMessage {
 	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
 	 */
 	errorInternal?: boolean;
+	/**
+	 * True when the request's own `beforeDispatch` admission refused it ({@link StreamOptions.onDispatchRefusal}): the
+	 * refusal ended the request, and `errorMessage` is the refused value's, not a provider's, so no retry, credential
+	 * change, fallback, recovery compaction or continuation acts on it.
+	 */
+	errorDispatchRefused?: boolean;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

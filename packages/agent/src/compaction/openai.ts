@@ -934,7 +934,7 @@ export async function requestOpenAiRemoteCompaction(
 		fetch?: FetchImpl;
 		timeoutMs?: number;
 		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
-		onDispatchRefusal?: (error: unknown) => void;
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 		sessionId?: string;
 		/**
 		 * Explicit prompt-cache identity. Feeds the Go family affinity header
@@ -1151,7 +1151,7 @@ export async function requestRemoteCompaction(
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
 		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
-		onDispatchRefusal?: (error: unknown) => void;
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;

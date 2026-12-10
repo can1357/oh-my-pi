@@ -7,7 +7,14 @@
  * compaction item as replacement history.
  */
 
-import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	CodexCompactionContext,
+	FetchImpl,
+	Model,
+	ProviderSessionState,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
@@ -28,10 +35,9 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
-import { admittedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { admittedFetch, rootDispatchOptions } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { recordDispatchRefusals } from "./dispatch-refusal";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
@@ -285,8 +291,8 @@ export async function requestCompactionV2Streaming(
 	options?: {
 		fetch?: FetchImpl;
 		timeoutMs?: number;
-		beforeDispatch?: () => void;
-		onDispatchRefusal?: (error: unknown) => void;
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
@@ -326,11 +332,15 @@ export async function requestCompactionV2Streaming(
 		});
 	}
 	let lastError: Error | undefined;
-	// A refusal by the caller's admission ends the request: it is never retried or replaced by a later error.
-	const refusals = recordDispatchRefusals(options?.beforeDispatch, options?.onDispatchRefusal);
+	// One root for every attempt: a refusal by the caller's admission ends the request, unretried and never replaced
+	// by a later error, and no later attempt calls the admission.
+	const { root, options: rooted } = rootDispatchOptions(options, signal);
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
-		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
+		const timeoutSignal = ptree.combineSignals(
+			root?.signal ?? signal,
+			options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS,
+		);
 		try {
 			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
 				codexMetadata,
@@ -338,11 +348,11 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
-				beforeDispatch: options?.beforeDispatch,
-				onDispatchRefusal: refusals.onDispatchRefusal,
+				beforeDispatch: rooted?.beforeDispatch,
+				onDispatchRefusal: rooted?.onDispatchRefusal,
 			});
 		} catch (err) {
-			if (refusals.refusal) throw refusals.refusal.error;
+			root?.throwIfRefused();
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -378,8 +388,8 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
-		beforeDispatch?: () => void;
-		onDispatchRefusal?: (error: unknown) => void;
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item

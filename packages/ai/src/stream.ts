@@ -97,7 +97,12 @@ import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
-import { createDispatchRefusalFence, transportFetch, withTransportFetch } from "./utils/transport-fetch";
+import {
+	type DispatchRefusalFence,
+	rootDispatchOptions,
+	transportFetch,
+	withTransportFetch,
+} from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -416,30 +421,84 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/**
+ * Gives one logical request its root ({@link rootDispatchOptions}) over the caller's `beforeDispatch`, above
+ * every automatic attempt of it: the loop guard's continuation, credential rotation, thinking negotiation, header
+ * resolution and each provider send admit through it. Its first refusal, of any value, ends the request with the
+ * refused value, and is told to the caller's `onDispatchRefusal` once; nothing beneath retries, falls back from or
+ * resends it. `dispatch` gets the options the request's attempts carry, and the root the layers beneath consult.
+ */
+function withDispatchRoot<
+	TOptions extends Pick<StreamOptions, "signal" | "beforeDispatch" | "onDispatchRefusal"> | undefined,
+>(
+	options: TOptions,
+	dispatch: (options: TOptions, root: DispatchRefusalFence | undefined) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const { root, options: rooted } = rootDispatchOptions(options, options?.signal);
+	if (!root) return dispatch(options, undefined);
+	let inner: AssistantMessageEventStream;
+	try {
+		// The root tells the caller of its refusal; the layers beneath only report to it through its admission.
+		inner = dispatch({ ...rooted, signal: root.signal }, root);
+	} catch (error) {
+		throw root.outcome(error);
+	}
+	return restoreDispatchRefusal(root, inner);
+}
+
+/**
+ * Forwards `inner`, the stream of a request under `root`, until the root records a refusal: the request then ends
+ * with the refused value, not the abort, connection error or error event the provider reported after it.
+ */
+function restoreDispatchRefusal(
+	root: DispatchRefusalFence,
+	inner: AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	outer.forwardLocalWorkFrom(inner);
+	void (async () => {
+		try {
+			for await (const event of inner) {
+				if (root.refusal && (event.type === "error" || event.type === "done")) break;
+				outer.push(event);
+				if (outer.done) return;
+			}
+			if (root.refusal) outer.fail(root.refusal.error);
+			else if (!outer.done) outer.end(await inner.result());
+		} catch (error) {
+			outer.fail(root.outcome(error));
+		}
+	})();
+	return outer;
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	return withDispatchRoot(options, (rooted, root) =>
+		withThinkingLoopGuard(model, context, rooted, (ctx, opts) => streamUnguarded(model, ctx, opts, root)),
+	);
 }
 
-/** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
+/** {@link stream} without the loop guard or a root of its own; {@link streamSimple} owns both for the whole request. */
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
-			streamUnguarded(resolvedModel, context, options),
+			streamUnguarded(resolvedModel, context, options, root),
 		);
 	}
 	if (!model.requiresGlyphTokenization) {
 		return withProviderInFlightLimit(
 			model,
 			options,
-			limited => streamDispatch(model, context, options, limited),
+			limited => streamDispatch(model, context, options, limited, root),
 			"dispatch",
 		);
 	}
@@ -451,7 +510,7 @@ function streamUnguarded<TApi extends Api>(
 		withProviderInFlightLimit(
 			model,
 			wireOptions,
-			limited => streamDispatch(model, codec.context, wireOptions, limited),
+			limited => streamDispatch(model, codec.context, wireOptions, limited, root),
 			"dispatch",
 		),
 	);
@@ -488,42 +547,31 @@ export const __sendAdmissionForTesting = {
 };
 
 /**
- * Moves the caller's synchronous `beforeDispatch` from provider entry to the actual send: the transport fetch runs it
- * for each model-payload POST after the request is built and recorded, and a WebSocket transport right before it
- * sends; once per send attempt, retries and resends included. A refusal aborts the request, so no SDK or
- * `fetchWithRetry` loop replays it, and the stream fails with the refusal itself, never a provider abort or
- * connection error.
+ * Admits the request at its actual send, through its root: the transport fetch runs the root's admission for each
+ * model-payload POST after the request is built and recorded, and a WebSocket transport right before it sends; once
+ * per send attempt, retries and resends included. A refusal aborts the root's signal, so no SDK or `fetchWithRetry`
+ * loop replays it, and the stream fails with the refusal itself, never a provider abort or connection error.
  */
 function withSendAdmission<TOptions extends StreamOptions>(
 	model: Model<Api>,
 	options: TOptions,
+	root: DispatchRefusalFence | undefined,
 	dispatch: (options: TOptions) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	const admit = options.beforeDispatch;
-	if (!admit) return dispatch(options);
-	const fence = createDispatchRefusalFence(admit, options.signal);
+	if (!root) return dispatch(options);
+	// An attempt's own signal (the loop guard's, a probe's) stops on the root's refusal. It already follows the request's
+	// cancellation, except a shared probe's, which outlives the cancellation of the request that started its flight.
+	const signal =
+		options.signal && options.signal !== root.signal
+			? AbortSignal.any([options.signal, root.refusalSignal])
+			: root.signal;
 	const inner = dispatch({
 		...options,
-		signal: fence.signal,
-		fetch: transportFetch(model, options.fetch, fence.beforeDispatch),
-		beforeDispatch: fence.beforeDispatch,
+		signal,
+		fetch: transportFetch(model, options.fetch, root.beforeDispatch),
+		beforeDispatch: root.beforeDispatch,
 	});
-	const outer = new AssistantMessageEventStream();
-	outer.forwardLocalWorkFrom(inner);
-	void (async () => {
-		try {
-			for await (const event of inner) {
-				if (fence.refusal && event.type === "error") break;
-				outer.push(event);
-				if (outer.done) return;
-			}
-			if (fence.refusal) outer.fail(fence.refusal.error);
-			else if (!outer.done) outer.end(await inner.result());
-		} catch (error) {
-			outer.fail(fence.outcome(error));
-		}
-	})();
-	return outer;
+	return restoreDispatchRefusal(root, inner);
 }
 
 function streamDispatch<TApi extends Api>(
@@ -531,6 +579,7 @@ function streamDispatch<TApi extends Api>(
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
@@ -629,7 +678,7 @@ function streamDispatch<TApi extends Api>(
 		admitAtEntry();
 		return streamProviderApi(providerModel, context, providerOptions, limited);
 	}
-	return withSendAdmission(providerModel, providerOptions, admitted =>
+	return withSendAdmission(providerModel, providerOptions, root, admitted =>
 		streamProviderApi(providerModel, context, admitted, limited),
 	);
 }
@@ -872,22 +921,23 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-		streamSimpleAttempt(model, ctx, opts),
+	return withDispatchRoot(withInferenceSessionId(options), (rooted, root) =>
+		withThinkingLoopGuard(model, context, rooted, (ctx, opts) => streamSimpleAttempt(model, ctx, opts, root)),
 	);
 }
 
-/** One {@link streamSimple} request, inside the loop guard that wraps it. */
+/** One {@link streamSimple} request, inside the loop guard and the request root that wrap it. */
 function streamSimpleAttempt<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
 	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
+		return streamSimpleRequest(model, context, options, root);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
@@ -900,7 +950,7 @@ function streamSimpleAttempt<TApi extends Api>(
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
-	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions));
+	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions, root));
 }
 
 /**
@@ -926,7 +976,8 @@ function forwardBedrockUserAgent(
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: SimpleStreamOptions,
+	options: SimpleStreamOptions | undefined,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	const requestOptions = withSupportedSamplingParams(
 		model,
@@ -942,7 +993,9 @@ function streamSimpleRequest<TApi extends Api>(
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
-		// Retryable auth failures are buffered until replay is safe.
+		// Retryable auth failures are buffered until replay is safe. A failure
+		// after the request's root recorded a refusal is that refusal, never a
+		// credential failure: it ends the request on this key.
 		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -968,7 +1021,7 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
-				const inner = streamSimpleRequest(model, context, attemptOptions);
+				const inner = streamSimpleRequest(model, context, attemptOptions, root);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -983,6 +1036,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						!root?.refusal &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1011,6 +1065,7 @@ function streamSimpleRequest<TApi extends Api>(
 			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
+					!root?.refusal &&
 					isRetryableUpstreamError(
 						model,
 						error,
@@ -1094,17 +1149,24 @@ function streamSimpleRequest<TApi extends Api>(
 
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, requestOptions.signal, resolvedModel =>
-			streamSimpleRequest(resolvedModel, context, requestOptions),
+			streamSimpleRequest(resolvedModel, context, requestOptions, root),
 		);
 	}
 
-	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	return withProbedThinking(
+		model,
+		context,
+		requestOptions,
+		(probeModel, probeContext, probeOptions) => streamSimpleDispatch(probeModel, probeContext, probeOptions, root),
+		root,
+	);
 }
 
 function streamSimpleDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	requestOptions: SimpleStreamOptions,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
@@ -1141,7 +1203,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	if (getProviderHooks(model.provider)?.stream) {
 		const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 		const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
-		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey));
+		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey), root);
 	}
 
 	// Check custom API registry (extension-provided APIs)
@@ -1155,18 +1217,18 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Vertex AI uses Application Default Credentials, not API keys
 	if (model.api === "google-vertex") {
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	} else if (model.api === "bedrock-converse-stream") {
 		// Bedrock doesn't have any API keys instead it sources credentials from standard AWS env variables or from given AWS profile.
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	} else if (getProviderDefinition(model.provider)?.allowsMissingApiKey) {
 		const providerOptions = mapOptionsForApi(
 			model,
 			requestOptions,
 			typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider),
 		);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	}
 
 	// The resolver form is handled by the wrapper above; only a static string
@@ -1234,7 +1296,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	}
 	const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 	const providerOptions = mapOptionsForApi(providerModel, requestOptions, apiKey);
-	return streamUnguarded(providerModel, context, providerOptions);
+	return streamUnguarded(providerModel, context, providerOptions, root);
 }
 
 export async function completeSimple<TApi extends Api>(

@@ -6175,6 +6175,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outside the session transcript (issue #6177).
 			logTurnError(msg);
 
+			// A request its own admission refused ended there (`TurnRecovery.isTerminalRefusal`): its error text is the
+			// refusal's, not a provider's, so nothing below reads it as a credential, quota, overflow or transient failure.
+			const refusedTurn = this.#recovery.isTerminalRefusal(msg);
+
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.
 			// Account usage caps and concurrency caps leave the credential valid: the
@@ -6182,7 +6186,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// a short backoff without touching the credential pool. Model-policy 403s
 			// (plan, model policy, org restriction) also preserve the credential: the
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
-			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
+			if (msg.stopReason === "error" && msg.provider === "github-copilot" && !refusedTurn) {
 				const errorId = AIError.classifyMessage(msg);
 				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
 				if (
@@ -6206,7 +6210,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					msg.provider === model.provider &&
 					msg.model === model.id &&
 					(msg.stopReason === "length" ||
-						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
+						(msg.stopReason === "error" &&
+							!refusedTurn &&
+							AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
 				const speculationCompletion = requiresSpeculativeRecovery ? skippedSpeculationCompletion : undefined;
 				if (speculationCompletion) {
 					const promptSequence = this.#promptSequence;
@@ -6259,6 +6265,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
+
+			// The refused turn ends before any automatic continuation decision: no retry, credential or quota
+			// bookkeeping, model or Fireworks fallback, recovery compaction or reminder acts on it. It ends like an
+			// unrecovered error turn, and a `session_stop` hook still hears of the stop (it continues nothing).
+			if (refusedTurn) {
+				maintenanceRoute("dispatch-refused");
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				this.#recovery.resolveRetry();
+				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
+				if (!msg.content.some(content => content.type === "toolCall") && !this.#wakeSources()) {
+					await this.#emitSessionStopEvent(activeMessages, msg);
+				}
+				endLoop();
+				return;
+			}
 
 			// Empty-stop cleanup MUST run before any compaction continuation: an
 			// empty toolUse stop must be stripped from active context + session
@@ -7205,6 +7226,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resetSessionStopContinuationState();
 			return false;
 		}
+		// The hook hears of a terminal refusal's stop, but neither its `continue` nor its `block` starts a turn: that
+		// turn would send the refused operation again before any new input.
+		if (lastAssistantMessage && this.#recovery.isTerminalRefusal(lastAssistantMessage)) {
+			this.#resetSessionStopContinuationState();
+			return false;
+		}
 		const additionalContext = this.#sessionStopContinuationContext(result);
 		if (!additionalContext) {
 			this.#resetSessionStopContinuationState();
@@ -7340,8 +7367,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
 		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
+		// A refresh is a request of its own: a refusal of it is not the turn's, so it carries no turn observer.
 		const warmingOptions = {
 			...options,
+			onDispatchRefusal: undefined,
 			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
 		};
 		const armShape = this.#promptCacheShape(model);

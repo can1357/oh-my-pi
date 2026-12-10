@@ -10,7 +10,7 @@ const lazyCoworkFetch: FetchImpl = async (input, init) => {
 	const fn = await coworkFetchPromise;
 	return fn(input, init);
 };
-import type { Api, FetchImpl, Model } from "../types";
+import type { Api, FetchImpl, Model, StreamOptions } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 
@@ -49,6 +49,15 @@ function admissionOrigin(admission: Admission): Admission {
 	return current;
 }
 
+/** Tells `onRefusal` of a refusal; the observer's own failure is only logged, so the refusal stays the outcome. */
+function tellRefusal(onRefusal: ((error: unknown) => void) | undefined, error: unknown): void {
+	try {
+		onRefusal?.(error);
+	} catch (observerError) {
+		logger.debug("Dispatch refusal observer threw", { error: String(observerError) });
+	}
+}
+
 /**
  * Runs a caller's synchronous admission. A refusal is reported to `onRefusal`, whose own failure is only logged, and
  * rethrown: the caller's refusal is always the outcome.
@@ -57,32 +66,77 @@ export function admitDispatch(admit: () => void, onRefusal?: (error: unknown) =>
 	try {
 		admit();
 	} catch (error) {
-		try {
-			onRefusal?.(error);
-		} catch (observerError) {
-			logger.debug("Dispatch refusal observer threw", { error: String(observerError) });
-		}
+		tellRefusal(onRefusal, error);
 		throw error;
 	}
 }
 
-/** A request's guard against the caller's refusal ({@link createDispatchRefusalFence}). */
-export interface DispatchRefusalFence {
-	/** Runs the admission; a refusal is recorded, aborts {@link signal} and is rethrown. Stands for `admit`. */
-	readonly beforeDispatch: () => void;
-	/** The request's signal; a refusal aborts it, so no SDK or `fetchWithRetry` loop replays the request. */
-	readonly signal: AbortSignal;
-	/** The first recorded refusal. */
+/**
+ * One logical request's record of the refusal that ended it ({@link createDispatchRefusalRecord}): the request's
+ * credential, protocol and retry attempts, and every automatic recovery of it, share this one terminal state.
+ */
+export interface DispatchRefusalRecord {
+	/** The first refusal recorded, whatever value the admission refused with (`undefined` included). */
 	readonly refusal: { error: unknown } | undefined;
+	/**
+	 * Records `error` as the request's refusal, as a send below the request's owner reports it; only the first
+	 * counts. The owner reads {@link refusal} before it classifies a failure.
+	 */
+	refuse(error: unknown): void;
 	/** What the request's failure surfaces as: the recorded refusal when one ended it, else `error`. */
 	outcome(error: unknown): unknown;
+	/** Throws the recorded refusal's value when one ended the request, as `AbortSignal.throwIfAborted` throws. */
+	throwIfRefused(): void;
 }
 
 /**
- * Guards one request with the caller's admission: a refusal records itself, tells `onRefusal` and aborts the request,
- * so retry layers stop, and the caller rethrows it in place of the abort or connection error that ended the request.
- * Transports treat {@link DispatchRefusalFence.beforeDispatch} as `admit` itself, so one built with `admit` runs it
- * once per send, not twice.
+ * A record of one logical request's refusal, kept by the value it holds so a primitive (which no mark can carry) is
+ * a refusal as an Error is. `onRefusal` is told the first refusal, before anything converts it; its own failure is
+ * only logged.
+ */
+export function createDispatchRefusalRecord(onRefusal?: (error: unknown) => void): DispatchRefusalRecord {
+	let refusal: { error: unknown } | undefined;
+	return {
+		get refusal() {
+			return refusal;
+		},
+		refuse: error => {
+			if (refusal) return;
+			refusal = { error };
+			tellRefusal(onRefusal, error);
+		},
+		outcome: error => (refusal ? refusal.error : error),
+		throwIfRefused: () => {
+			if (refusal) throw refusal.error;
+		},
+	};
+}
+
+/** A logical request's root: its refusal record and the fence that enforces it ({@link createDispatchRefusalFence}). */
+export interface DispatchRefusalFence extends DispatchRefusalRecord {
+	/**
+	 * Runs the admission; a refusal is recorded, aborts {@link signal} and is rethrown. Once the request is refused it
+	 * rethrows that refusal without calling the admission again. Stands for `admit`.
+	 */
+	readonly beforeDispatch: () => void;
+	/** The request's signal: the caller's, aborted too by a refusal, so no SDK or `fetchWithRetry` loop replays it. */
+	readonly signal: AbortSignal;
+	/**
+	 * Aborted by a refusal only, never by the caller's signal: a send of the request that must outlive its caller's
+	 * cancellation (a thinking probe other requests share) still stops on the request's refusal.
+	 */
+	readonly refusalSignal: AbortSignal;
+}
+
+/**
+ * The root of one logical request admitted by `admit`, created above every automatic attempt of it (credential
+ * rotation, thinking negotiation, protocol and completion retries, compaction windows): each send of the request
+ * goes through {@link DispatchRefusalFence.beforeDispatch}, and the first refusal, of any value, is recorded before
+ * it is told to `onRefusal` or converted, aborts the request's private signal (never the caller's), and ends the
+ * request: the admission is not called again, and the owner fails the request with the refused value in place of the
+ * abort or connection error that ended it. An admission that throws once `signal` aborted refused nothing: the
+ * request ends as that cancellation, with the signal's reason, and no refusal is recorded or told. Transports treat
+ * {@link DispatchRefusalFence.beforeDispatch} as `admit` itself, so one built with `admit` runs it once per send.
  */
 export function createDispatchRefusalFence(
 	admit: () => void,
@@ -90,24 +144,53 @@ export function createDispatchRefusalFence(
 	onRefusal?: (error: unknown) => void,
 ): DispatchRefusalFence {
 	const refused = new AbortController();
-	let refusal: { error: unknown } | undefined;
-	const beforeDispatch: Admission = () =>
-		admitDispatch(admit, error => {
-			if (!refusal) {
-				refusal = { error };
-				refused.abort(error);
-			}
-			onRefusal?.(error);
-		});
+	const record = createDispatchRefusalRecord(error => {
+		refused.abort(error);
+		onRefusal?.(error);
+	});
+	const beforeDispatch: Admission = () => {
+		record.throwIfRefused();
+		try {
+			admit();
+		} catch (error) {
+			if (signal?.aborted) throw signal.reason;
+			record.refuse(error);
+			throw error;
+		}
+	};
 	beforeDispatch[WRAPPED_ADMISSION] = admit;
+	// Built on first read, which every root that reads it does before its first admission: a root that never reads it
+	// keeps no listener on the caller's signal.
+	let requestSignal: AbortSignal | undefined;
 	return {
 		beforeDispatch,
-		signal: signal ? AbortSignal.any([signal, refused.signal]) : refused.signal,
-		get refusal() {
-			return refusal;
+		get signal() {
+			requestSignal ??= signal ? AbortSignal.any([signal, refused.signal]) : refused.signal;
+			return requestSignal;
 		},
-		outcome: error => (refusal ? refusal.error : error),
+		refusalSignal: refused.signal,
+		get refusal() {
+			return record.refusal;
+		},
+		refuse: record.refuse,
+		outcome: record.outcome,
+		throwIfRefused: record.throwIfRefused,
 	};
+}
+
+/**
+ * Roots the logical request `options` describe ({@link createDispatchRefusalFence}): with a `beforeDispatch`, the
+ * returned options carry the root's admission and no observer of their own, since the root tells the caller's once;
+ * without one there is no root, and the options are returned as given.
+ */
+export function rootDispatchOptions<T extends Pick<StreamOptions, "beforeDispatch" | "onDispatchRefusal"> | undefined>(
+	options: T,
+	signal: AbortSignal | undefined,
+): { root: DispatchRefusalFence | undefined; options: T } {
+	const admit = options?.beforeDispatch;
+	if (!options || !admit) return { root: undefined, options };
+	const root = createDispatchRefusalFence(admit, signal, options.onDispatchRefusal);
+	return { root, options: { ...options, beforeDispatch: root.beforeDispatch, onDispatchRefusal: undefined } };
 }
 
 /**

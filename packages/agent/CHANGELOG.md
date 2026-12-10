@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Compaction no longer sends or retries a summary, remote or native request whose `beforeDispatch` admission refuses it. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A history-summary, remote or native compaction request whose `beforeDispatch` admission refuses it ends the compaction: no credential retry, history-summary replan, later window or protocol fallback sends it again, and an agent turn refused this way ends with `errorDispatchRefused` set instead of being read as a provider failure. A refused optional short summary is skipped like any failed one, and the compaction result stands. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 ## [19.4.10] - 2026-12-09
 
 ### Added

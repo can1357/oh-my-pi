@@ -1081,6 +1081,66 @@ describe("advisor memory context", () => {
 		},
 	);
 
+	// Failure mode: a session_stop hook's `continue` or `block` result queues a hidden turn after a memory-refused
+	// tool-loop call, and that turn sends the refused operation once a later repair succeeds, before any new input.
+	it.each(["continue", "block"] as const)(
+		"tells a session_stop hook of a memory-refused tool-loop call but starts no turn for its %s result",
+		async decision => {
+			tempDir = TempDir.createSync("pi-memory-stop-hook-");
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "Tool output.");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair();
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-STOP-HOOK-MEMORY");
+			const continuation = "STOP-HOOK-CONTINUATION";
+			const stops: unknown[] = [];
+			const hook: ExtensionFactory = pi => {
+				pi.on("session_stop", event => {
+					stops.push(event.last_assistant_message);
+					// A second repair would succeed: a turn the hook starts now would send.
+					repair.failing = false;
+					// The refused stop and the next ordinary one get the hook's result; a later one ends the run.
+					if (stops.length > 2) return undefined;
+					return decision === "continue"
+						? { continue: true, additionalContext: continuation }
+						: { decision: "block", reason: continuation };
+				});
+			};
+			const { session: advised } = await startAdvised("local", { inMemory: true, extensions: [hook] });
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			clearOnSend = true;
+			await advised.prompt("First attempt.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(stops).toHaveLength(1);
+			expect(isMemoryRefusal(stops[0])).toBe(true);
+			expect(repair.refused).toBe(1);
+			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+			// The explicit next request sends with repaired memory, not as the hook's continuation of the refused one.
+			await advised.prompt("After publication.");
+			await advised.waitForIdle();
+			expect(requests[1]).not.toContain("CLEARED-STOP-HOOK-MEMORY");
+			expect(requests[1]).not.toContain(continuation);
+			// An ordinary stop still honors the same hook result: its continuation turn sends.
+			expect(requests).toHaveLength(3);
+			expect(requests[2]).toContain(continuation);
+			expect(advised.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		},
+	);
+
 	// Failure mode: a turn the memory barrier refused, which sent nothing, walks a configured fallback chain, degrades a
 	// Fireworks Fast model to its base model, or is retried because the failed repair's error reads as transient: the
 	// refusal changes the session's model or repeats the repair while no model can send until memory is republished.

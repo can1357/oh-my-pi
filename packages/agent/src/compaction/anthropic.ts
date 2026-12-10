@@ -245,14 +245,13 @@ export interface AnthropicNativeCompactionOptions
 			| "metadata"
 			| "fetch"
 			| "beforeDispatch"
+			| "onDispatchRefusal"
 			| "sessionId"
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
 		>,
-		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {
-	onDispatchRefusal?: (error: unknown) => void;
-}
+		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
 
 /**
  * Run one compaction request and return the summary and signature the API wrote. `completeSimple`
@@ -310,7 +309,7 @@ export async function requestAnthropicNativeCompaction(
 	).catch(error => {
 		throw fence ? fence.outcome(error) : error;
 	});
-	if (fence?.refusal) throw fence.refusal.error;
+	fence?.throwIfRefused();
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}

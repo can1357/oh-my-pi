@@ -3941,8 +3941,11 @@ export class SessionMaintenance {
 		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
+		// A request its own admission refused failed with the refusal's text, not a provider's: that is no overflow or
+		// payload evidence, so no recovery compaction or continuation acts on it.
+		const refusedRequest = assistantMessage.errorDispatchRefused === true;
 		const payloadRejection =
-			sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage);
+			!refusedRequest && sameModel && !errorIsFromBeforeCompaction && AIError.isPayloadRejection(assistantMessage);
 		const ambiguousPayloadRejection =
 			payloadRejection && AIError.is(assistantMessage.errorId, AIError.Flag.ContextOverflow);
 		const storedTokens = payloadRejection && contextWindow > 0 ? this.#estimateStoredContextTokens() : 0;
@@ -4072,7 +4075,10 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		}
 		const overflowEvidence =
-			sameModel && !errorIsFromBeforeCompaction && AIError.isContextOverflow(assistantMessage, contextWindow);
+			!refusedRequest &&
+			sameModel &&
+			!errorIsFromBeforeCompaction &&
+			AIError.isContextOverflow(assistantMessage, contextWindow);
 		if (overflowEvidence || reclaimablePayloadHistory || (payloadRejection && !trustedPayloadRejection)) {
 			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
 
