@@ -473,20 +473,15 @@ export class TtsrCoordinator {
 		return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : null;
 	}
 
-	#addPendingInjections(rules: Rule[], context: TtsrMatchContext, interrupting: boolean): void {
+	#addPendingInjections(rules: Rule[], context: TtsrMatchContext): void {
 		const seen = new Set(this.#pendingInjections.map(rule => rule.name));
-		// A deferred notice leaves a rule bucketed on a tool call of this message to that call's
-		// result. An interrupt's reminder carries every match instead, so the buckets give theirs up:
-		// a tool that still completes must not deliver the rule ahead of the retry.
-		if (interrupting) {
-			const names = new Set(rules.map(rule => rule.name));
-			for (const [toolCallId, bucket] of this.#perToolInjections) {
-				const kept = bucket.filter(rule => !names.has(rule.name));
-				if (kept.length === 0) this.#perToolInjections.delete(toolCallId);
-				else if (kept.length !== bucket.length) this.#perToolInjections.set(toolCallId, kept);
-			}
-		} else {
-			for (const bucket of this.#perToolInjections.values()) for (const rule of bucket) seen.add(rule.name);
+		// A rule that also matched prose is delivered by the prose path, which does not depend on the
+		// loop running the matched call: take it out of this message's tool buckets.
+		const names = new Set(rules.map(rule => rule.name));
+		for (const [toolCallId, bucket] of this.#perToolInjections) {
+			const kept = bucket.filter(rule => !names.has(rule.name));
+			if (kept.length === 0) this.#perToolInjections.delete(toolCallId);
+			else if (kept.length !== bucket.length) this.#perToolInjections.set(toolCallId, kept);
 		}
 		for (const rule of rules) {
 			if (seen.has(rule.name) || this.#deferredReservations.has(rule.name)) continue;
@@ -793,7 +788,7 @@ export class TtsrCoordinator {
 			this.#emitTriggerOnce(matchContext, matches);
 			return false;
 		}
-		this.#addPendingInjections(matches, matchContext, shouldInterrupt);
+		this.#addPendingInjections(matches, matchContext);
 		if (!shouldInterrupt) return false;
 
 		this.#abortPending = true;
