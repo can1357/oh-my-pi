@@ -3,13 +3,17 @@
  *
  * Runs one command on the embedded bash engine ({@link executeBash}) directly
  * instead of through the `bash` tool, so a cell blocks until the command
- * exits: no auto-backgrounding, async jobs, output minimizing, or model-facing
- * notices. The cell's deadline and abort signal bound the run. Commands share
+ * exits. The root is never auto-backgrounded or minimized. Shell jobs it leaves
+ * running are published separately, without changing its exit status. Commands share
  * one persistent shell per agent session (separate from the `bash` tool's):
  * variables and functions carry over, but each command starts in the session cwd.
  * The session's tool commands run in it too, each reported as a status event
  * under its tool name.
  */
+import { ShellDeadline } from "@oh-my-pi/pi-natives";
+import { cfgToolsMaxTimeout } from "../tools/settings";
+import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
+import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec/shell-job-controller";
 import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
@@ -65,6 +69,9 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
 	const { session, signal } = options;
+	const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
+	validateShellJobTimeout(session, timeout, maxTimeout);
+	const toolCallId = `sh-${crypto.randomUUID()}`;
 	const sessionId = session.getSessionId?.() ?? undefined;
 	const chunks: string[] = [];
 	let length = 0;
@@ -91,7 +98,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 					names,
 					handler: createToolCommandHandler({
 						session,
-						toolCallId: `sh-${crypto.randomUUID()}`,
+						toolCallId,
 						signal,
 						context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
 						onDispatch: dispatch => {
@@ -104,14 +111,26 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 						},
 					}),
 				};
+	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
+	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
+	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
 	const result = await executeBash(command, {
 		cwd: session.cwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
 		},
-		// 0 disables the executor deadline: the cell's own deadline governs.
-		timeout: timeout === undefined ? 0 : timeout * 1000,
+		timeout: seconds * 1000,
+		deadline,
+		backgroundJobs: shellJobLaunch(session, {
+			toolCallId: options.parentToolCallId ?? toolCallId,
+			sessionId,
+			cwd: session.cwd,
+			seconds: timeout,
+			maxTimeout,
+			deadline,
+			sanitize: toolContext?.toolSecrets?.sanitizeText,
+		}),
 		signal,
 		sessionKey: `eval:${sessionId ?? ""}`,
 		isSessionCurrent: () => (session.getSessionId?.() ?? undefined) === sessionId,
@@ -145,6 +164,10 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		},
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
+	const promoted = result.backgroundJobs?.length
+		? shellJobNotice(result.backgroundJobs, session.backgroundLifecycle === "interactive")
+		: undefined;
+	if (promoted) chunks.push("\n\n", promoted);
 	const output = chunks.join("");
 	if (result.timedOut) {
 		options.emitStatus?.({
@@ -161,6 +184,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() command was cancelled");
 	}
 	if (result.exitCode === undefined) throw new ToolError("sh() command failed: missing exit status");
-	options.emitStatus?.({ op: "run", cmd: command, code: result.exitCode, output: output.slice(0, 500) });
+	options.emitStatus?.({
+		op: "run",
+		cmd: command,
+		code: result.exitCode,
+		output: output.slice(0, 500),
+		...(promoted && { shellJobNotice: promoted }),
+	});
 	return { output, exitCode: result.exitCode };
 }

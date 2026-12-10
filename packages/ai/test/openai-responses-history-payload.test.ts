@@ -738,6 +738,70 @@ describe("OpenAI responses history payload", () => {
 			const payload = await capture(model, context, undefined, { reasoning: Effort.Medium });
 			expect(reasoningItems(payload.input)).toEqual([reasoningItem]);
 		});
+
+		it.each(["anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5"])(
+			"does not synthesize or duplicate foreign reasoning items on OpenRouter %s",
+			async id => {
+				// Rebuilt via buildModel (live KDL rules.json) rather than bundled JSON snapshot.
+				const model = buildModel({
+					id,
+					name: id,
+					api: "openrouter",
+					provider: "openrouter",
+					baseUrl: "https://openrouter.ai/api/v1",
+					reasoning: true,
+					input: ["text"],
+					cost,
+					contextWindow: 200_000,
+					maxTokens: 16_000,
+				}) as unknown as ResponsesModel;
+				const structuredNote = "- `src/abi.h:12`: `OvnfsCtrlHdr` is 16 bytes";
+				const foreignWithSpec = assistant(
+					[
+						thinkingBlock(`WHOA!\n${structuredNote}`),
+						{ type: "toolCall", id: "call_spec", name: "read", arguments: { path: "abi.h" } },
+					],
+					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
+				);
+				const foreignProseOnly = assistant(
+					[
+						thinkingBlock("Let's check the next file!"),
+						{ type: "toolCall", id: "call_prose", name: "read", arguments: { path: "next.h" } },
+					],
+					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
+				);
+				const nativeOwnItem = { type: "reasoning", encrypted_content: "enc_claude_own", summary: [] };
+				const context: Context = {
+					messages: [
+						user("Inspect abi.h"),
+						foreignWithSpec,
+						toolResult("call_spec", "read", "abi.h contents"),
+						foreignProseOnly,
+						toolResult("call_prose", "read", "next.h contents"),
+						readTurn(model, nativeOwnItem),
+						toolResult("call_a", "read", "A"),
+					],
+				};
+
+				const payload = await capture(model, context, undefined, {
+					reasoning: Effort.Medium,
+					relocateDemotedReasoning: true,
+				});
+				// Only the same-model Claude turn's native encrypted reasoning item replays;
+				// zero synthetic "reasoning unavailable" items and zero duplicate foreign reasoning items.
+				expect(reasoningItems(payload.input)).toEqual([nativeOwnItem]);
+				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
+				expect(String(outputs[0]?.output ?? "")).toContain(structuredNote);
+				expect(String(outputs[0]?.output ?? "")).not.toContain("WHOA");
+				expect(String(outputs[1]?.output ?? "")).toBe("next.h contents");
+
+				// Without the opt-in the structured context is left out cleanly.
+				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
+				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
+				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
+				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
+			},
+		);
 	});
 
 	describe("DeepSeek Responses reasoning_text synthesis", () => {

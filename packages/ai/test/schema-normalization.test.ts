@@ -170,6 +170,11 @@ describe("normalizeSchemaForGoogle", () => {
 			},
 		],
 		[
+			"strips the x-omp-path annotation",
+			{ type: "object", properties: { path: { type: "string", "x-omp-path": false } } },
+			{ type: "object", properties: { path: { type: "string" } } },
+		],
+		[
 			"keeps a property literally named x-mcp-header",
 			{ type: "object", properties: { "x-mcp-header": { type: "string" } } },
 			{ type: "object", properties: { "x-mcp-header": { type: "string" } } },
