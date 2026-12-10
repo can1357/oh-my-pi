@@ -528,6 +528,38 @@ describe("TTSR stream buffers", () => {
 		// The tool may still complete before the interrupt's retry; it must not deliver the rule first.
 		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
 	});
+
+	it("releases a tool call's claim when a length stop abandons the call", async () => {
+		const { host, followUp } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 1,
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const truncated = assistantMessage([toolCall]);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(
+			update(truncated, { type: "toolcall_end", contentIndex: 0, partial: truncated as never, toolCall }),
+		);
+		coordinator.onAssistantMessageEnd({ ...truncated, stopReason: "length" } as AssistantMessage);
+
+		const next = assistantMessage();
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(textDelta(next, CONDITION));
+		coordinator.onAssistantMessageEnd({ ...next, stopReason: "stop" } as AssistantMessage);
+
+		expect(followUp).toHaveBeenCalledTimes(1);
+	});
 });
 
 /**
