@@ -143,7 +143,8 @@ export interface ComposerState {
 	readonly running?: boolean;
 	/**
 	 * The draft's mode: code for a shell (`!` bash, `$` python) or a `/btw` side question (`?`).
-	 * Natively a chip stands in for the sigil and the composer's role names the mode
+	 * Natively a chip stands in for the sigil (hidden: the caret stays after it, ⌫ there deletes it
+	 * whole) and the composer's role names the mode
 	 * (`omp.editor.<kind>`; btw's is `omp.editor.btw-ask`).
 	 */
 	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean };
@@ -363,6 +364,8 @@ function isVisionAtomPart(
 
 const KILL_RING_LIMIT = 60;
 const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+/** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
+const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
@@ -1144,7 +1147,20 @@ export class Composer {
 	setCursor(offset: number): void {
 		this.#closeCompletion();
 		this.#typingAt = -1;
-		this.#cursor.set(this.#document.peek().clampCursor(offset, this.#cursor()));
+		this.#cursor.set(this.#clampCaret(offset, this.#cursor()));
+	}
+
+	/** Caret `next` (moving from `prev`) out of chips and the hidden sigil. */
+	#clampCaret(next: number, prev: number): number {
+		return Math.max(this.#hiddenSigil(), this.#document.peek().clampCursor(next, prev));
+	}
+
+	/**
+	 * Natively, where the shell or `/btw` sigil the mode chip stands in for ends (0 without one):
+	 * the field hides it, so the caret stays after it and deleting into it deletes all of it.
+	 */
+	#hiddenSigil(): number {
+		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
 	}
 
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
@@ -2192,7 +2208,7 @@ export class Composer {
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
 			this.#provisionalSpace = undefined;
-			this.#cursor.set(this.#document.peek().clampCursor(event.cursor, before.cursor));
+			this.#cursor.set(this.#clampCaret(event.cursor, before.cursor));
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
 			this.#vim?.edited(before);
 			return true;
@@ -2213,17 +2229,21 @@ export class Composer {
 			event.from === event.to &&
 			event.cursor === event.from + event.text.length &&
 			isSingleGrapheme(event.text);
-		const from = typed ? this.#settleSpace(event.text, event.from) : event.from;
+		// ⌫ at the start of a shell or `/btw` draft deletes its hidden sigil whole: the mode chip goes.
+		const sigil = event.text === "" ? this.#hiddenSigil() : 0;
+		const intoSigil = event.from < sigil;
+		const from = intoSigil ? 0 : typed ? this.#settleSpace(event.text, event.from) : event.from;
 		if (from === undefined) return false;
+		const to = intoSigil ? Math.max(event.to, sigil) : event.to;
 		const force = this.#forceFiles;
 		const previous = event.from === this.#cursor() ? this.#completion.peek() : null;
-		this.#change(from, event.to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
+		this.#change(from, to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
 		this.#atomizeTyped();
 		// Pasted text is content, not a request to complete: a trailing `@name` must not turn the
 		// next Enter into a file pick (#20681). Tab still completes it explicitly.
 		if (event.paste) this.#closeCompletion();
 		else this.#afterEdit(event.text, event.from < event.to, force, previous);
-		this.#notifyEdit({ from, to: event.to, insert: event.text, typed });
+		this.#notifyEdit({ from, to, insert: event.text, typed });
 		return true;
 	}
 
@@ -2688,7 +2708,7 @@ export class Composer {
 				nativeAtomDecoration(atom, this.#symbols, atom.image && this.#loads.has(atom.image)),
 			);
 			if (shellDraft) {
-				const sigil = SHELL_SIGIL.exec(this.#text())?.[0].length ?? 0;
+				const sigil = sigilEnd(this.#text());
 				if (sigil > 0) out.push({ from: 0, to: sigil, s: "hide" });
 			} else {
 				for (const d of extra)
