@@ -13,7 +13,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const TREE_MARKER = "live-settings-tree-marker/";
 
 it("applies code-driven settings to the running agent and rebuilds the prompt once per batch", async () => {
-	using dir = TempDir.createSync("@pi-live-settings-");
+	using dir = TempDir.createSync("pi-live-settings-");
 	const modelRegistry = new ModelRegistry(await discoverAuthStorage(dir.path()));
 	const settings = Settings.isolated();
 	let builds = 0;

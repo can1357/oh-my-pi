@@ -1,8 +1,12 @@
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type ProtoMessage, pb } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AgySessionStore, defaultAgyAppDataDir } from "../src/session/agy-session-store";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
 import { persistForeignSession } from "../src/session/foreign-session-import";
@@ -387,6 +391,486 @@ describe("CodexSessionStore", () => {
 	});
 });
 
+describe("AgySessionStore", () => {
+	const agyRoot = () => path.join(tempRoot, ".gemini", "antigravity-cli");
+	const agyLogs = (id: string) => path.join(agyRoot(), "brain", id, ".system_generated", "logs");
+	const agyStep = (step_index: number | undefined, type: string, extra: Record<string, unknown> = {}) => ({
+		...(step_index === undefined ? {} : { step_index }),
+		source: type === "USER_INPUT" ? "USER_EXPLICIT" : type === "SYSTEM_MESSAGE" ? "SYSTEM" : "MODEL",
+		type,
+		status: "DONE",
+		created_at: `2026-12-09T21:01:${String(step_index ?? 0).padStart(2, "0")}Z`,
+		...extra,
+	});
+	const ids = {
+		main: "99195086-3d87-4ce8-902d-20c3337ad91c",
+		subagent: "f723aba1-7c90-4edd-beab-75d90d47db9c",
+		workflow: "f7bb1e8a-8054-48b7-bf8f-f0ca7e395a65",
+		sideQuestion: "8cba860d-c12b-4f7f-a3e9-3a2ed0832bee",
+		fork: "c3f45192-b569-4b33-bc7b-ef6df90a8772",
+		unsynced: "bad79f30-5c08-48b3-b6bc-86b32b914687",
+		unsyncedSubagent: "6433d75a-bd16-4b8a-a01d-b5814b9044db",
+	};
+
+	// The `CascadeTrajectorySummary` fields agy decides listing with (agy 1.5.27 field numbers).
+	interface Summary extends ProtoMessage {
+		createdTime?: ProtoMessage & { seconds: bigint };
+		trajectoryMetadata?: ProtoMessage & { sourceMetadata?: ProtoMessage & { hideFromConversationList: boolean } };
+		trajectoryType?: number;
+		forkParentConversationId?: string;
+	}
+	const Timestamp = pb("google.protobuf.Timestamp", [{ no: 1, name: "seconds", kind: "int64" }]);
+	const SourceMetadata = pb("exa.cortex_pb.SourceMetadata", [
+		{ no: 3, name: "hideFromConversationList", kind: "bool" },
+	]);
+	const Metadata = pb("exa.cortex_pb.CortexTrajectoryMetadata", [
+		{ no: 12, name: "sourceMetadata", kind: "message", T: () => SourceMetadata },
+	]);
+	const SummarySchema = pb<Summary>("exa.jetski_cortex_pb.CascadeTrajectorySummary", [
+		{ no: 7, name: "createdTime", kind: "message", T: () => Timestamp },
+		{ no: 17, name: "trajectoryMetadata", kind: "message", T: () => Metadata },
+		{ no: 22, name: "trajectoryType", kind: "enum" },
+		{ no: 24, name: "forkParentConversationId", kind: "string" },
+	]);
+	// `gemini_coder.Step.checkpoint.included_step_index_end`, as `conversations/<id>.db` stores it.
+	interface Step extends ProtoMessage {
+		checkpoint: ProtoMessage & { includedStepIndexEnd?: number };
+	}
+	const Checkpoint = pb("exa.cortex_pb.CortexStepCheckpoint", [
+		{ no: 12, name: "includedStepIndexEnd", kind: "uint32", optional: true },
+	]);
+	const StepSchema = pb<Step>("gemini_coder.Step", [
+		{ no: 30, name: "checkpoint", kind: "message", T: () => Checkpoint },
+	]);
+	// `trajectory_metadata_blob.data`: the `CortexTrajectoryMetadata` a conversation carries itself.
+	const OwnMetadata = pb<ProtoMessage & { parentConversationId: string }>("exa.cortex_pb.CortexTrajectoryMetadata", [
+		{ no: 5, name: "parentConversationId", kind: "string" },
+	]);
+
+	/** agy keeps its stores in WAL mode and, once it exits, leaves them without `-wal`/`-shm`. */
+	function agyStore(file: string): Database {
+		const database = new Database(file);
+		database.run("PRAGMA journal_mode = wal");
+		// Apple's system SQLite keeps the sidecars on close by default; agy's SQLite does not.
+		database.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+		return database;
+	}
+
+	async function writeCheckpoint(index: number, includedStepIndexEnd?: number): Promise<void> {
+		await fs.mkdir(path.join(agyRoot(), "conversations"), { recursive: true });
+		const database = agyStore(path.join(agyRoot(), "conversations", `${ids.main}.db`));
+		try {
+			database.run(
+				"CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB)",
+			);
+			database.run("INSERT INTO steps VALUES (?, ?, ?, ?)", [
+				index,
+				23,
+				0,
+				StepSchema.encode({
+					$typeName: "gemini_coder.Step",
+					checkpoint: { $typeName: "exa.cortex_pb.CortexStepCheckpoint", includedStepIndexEnd },
+				}),
+			]);
+		} finally {
+			database.close();
+		}
+	}
+
+	interface SummaryRow {
+		id: string;
+		title?: string;
+		workspace: string;
+		parent?: string;
+		hidden?: boolean;
+		trajectoryType?: number;
+		forkedFrom?: string;
+	}
+
+	async function writeSummaries(rows: SummaryRow[]): Promise<void> {
+		await fs.mkdir(agyRoot(), { recursive: true });
+		const database = agyStore(path.join(agyRoot(), "conversation_summaries.db"));
+		try {
+			database.run(
+				"CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, step_count integer, last_modified_time datetime, workspace_uris text, parent_conversation_id text, raw_summary blob)",
+			);
+			for (const row of rows) {
+				const rawSummary = SummarySchema.encode({
+					$typeName: "exa.jetski_cortex_pb.CascadeTrajectorySummary",
+					createdTime: { $typeName: "google.protobuf.Timestamp", seconds: 1_796_850_068n },
+					trajectoryMetadata: {
+						$typeName: "exa.cortex_pb.CortexTrajectoryMetadata",
+						sourceMetadata: {
+							$typeName: "exa.cortex_pb.SourceMetadata",
+							hideFromConversationList: row.hidden === true,
+						},
+					},
+					trajectoryType: row.trajectoryType ?? 4,
+					forkParentConversationId: row.forkedFrom ?? "",
+				});
+				database.run("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+					row.id,
+					row.title ?? "",
+					"first prompt",
+					61,
+					"2026-12-09 21:09:03.5301831+00:00",
+					JSON.stringify([Bun.pathToFileURL(row.workspace).href]),
+					row.parent ?? "",
+					rawSummary,
+				]);
+			}
+		} finally {
+			database.close();
+		}
+	}
+
+	async function loadOnly(steps: Record<string, unknown>[], file = "transcript_full.jsonl"): Promise<SessionManager> {
+		await writeJsonl(path.join(agyLogs(ids.main), file), steps);
+		const store = new AgySessionStore(agyRoot());
+		const [info] = await store.list();
+		if (!info) throw new Error("agy fixture was not listed");
+		return store.load(info);
+	}
+
+	const transcriptEntries = (manager: SessionManager) =>
+		manager.getEntries().filter(entry => entry.type !== "title_change");
+	const toolResults = (manager: SessionManager) =>
+		manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+	const assistants = (manager: SessionManager) =>
+		manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []));
+
+	it("lists what agy lists: hides subagents, workflow agents and side questions, keeps forks and unsynced conversations", async () => {
+		const workspace = path.join(tempRoot, "agy-work");
+		await writeSummaries([
+			{ id: ids.main, title: "Agy Showcase", workspace },
+			{ id: ids.subagent, workspace, parent: ids.main },
+			{ id: ids.workflow, workspace, hidden: true },
+			{ id: ids.sideQuestion, workspace, trajectoryType: 22 },
+			{ id: ids.fork, workspace, forkedFrom: ids.main },
+		]);
+		for (const id of Object.values(ids)) {
+			await writeJsonl(path.join(agyLogs(id), "transcript_full.jsonl"), [
+				agyStep(0, "USER_INPUT", { content: "prompt", created_at: "2026-12-09T20:00:00Z" }),
+			]);
+		}
+		// A subagent agy has not synced into its index yet is known only by its own trajectory metadata.
+		await fs.mkdir(path.join(agyRoot(), "conversations"), { recursive: true });
+		const trajectory = agyStore(path.join(agyRoot(), "conversations", `${ids.unsyncedSubagent}.db`));
+		try {
+			trajectory.run("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB)");
+			trajectory.run("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", [
+				OwnMetadata.encode({ $typeName: "exa.cortex_pb.CortexTrajectoryMetadata", parentConversationId: ids.main }),
+			]);
+		} finally {
+			trajectory.close();
+		}
+		// Prompt history naming a conversation must not bypass its own trajectory's verdict.
+		await writeJsonl(path.join(agyRoot(), "history.jsonl"), [
+			{ display: "delegated", timestamp: 1_796_850_068_948, workspace, conversationId: ids.unsyncedSubagent },
+		]);
+
+		const sessions = await new AgySessionStore(agyRoot()).list();
+		expect(sessions.map(session => session.id).toSorted()).toEqual([ids.main, ids.fork, ids.unsynced].toSorted());
+		const main = sessions.find(session => session.id === ids.main);
+		expect(main).toMatchObject({
+			cwd: workspace,
+			title: "Agy Showcase",
+			firstMessage: "first prompt",
+			messageCount: 61,
+		});
+		expect(main?.created.toISOString()).toBe("2026-12-09T21:01:08.000Z");
+		expect(sessions.find(session => session.id === ids.fork)?.forkedFrom).toBe(ids.main);
+		// Not yet synced into agy's index: created comes from the transcript itself, and with no
+		// recorded workspace the session opens where the import was started, not in home.
+		const unsynced = sessions.find(session => session.id === ids.unsynced);
+		expect(unsynced?.created.toISOString()).toBe("2026-12-09T20:00:00.000Z");
+		expect(unsynced?.cwd).toBe(process.cwd());
+	});
+
+	it("pairs tool results logged out of order by step index", async () => {
+		const manager = await loadOnly([
+			agyStep(0, "USER_INPUT", {
+				content:
+					"<USER_REQUEST>\nlist files\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>",
+			}),
+			agyStep(1, "PLANNER_RESPONSE", {
+				model: "mystery-model",
+				input_tokens: 100,
+				output_tokens: 20,
+				cache_read_tokens: 5,
+				thinking: "Plan the listing",
+				content: "Listing now.",
+				tool_calls: [
+					{ name: "run_command", args: { CommandLine: "ls", WaitMsBeforeAsync: 5000 } },
+					{ name: "read_file", args: { Path: "missing.txt" } },
+				],
+			}),
+			// agy logs a step when it finishes, so an invalid call's result can precede its siblings.
+			agyStep(3, "GENERIC", { status: "ERROR", content: "Created At: a\nCompleted At: b\nfile not found" }),
+			agyStep(4, "SYSTEM_MESSAGE", { content: "subagent finished" }),
+			agyStep(2, "GENERIC", { content: "Step Id: 2\nCreated At: a\nCompleted At: b\nCommand exited with code 0." }),
+			agyStep(5, "ERROR_MESSAGE", { source: "SYSTEM", error: "HTTP 429" }),
+			agyStep(6, "PLANNER_RESPONSE", { model: "mystery-model", content: "Done." }),
+		]);
+
+		const entries = transcriptEntries(manager);
+		expect(entries.map(entry => (entry.type === "message" ? entry.message.role : entry.type))).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"toolResult",
+			"custom_message",
+			"assistant",
+			"assistant",
+		]);
+		expect(buildSessionContext(entries).messages[0]).toMatchObject({
+			content: [{ type: "text", text: "list files" }],
+		});
+		const [planner, failure] = assistants(manager);
+		expect(planner?.content).toEqual([
+			{ type: "thinking", thinking: "Plan the listing" },
+			{ type: "text", text: "Listing now." },
+			{
+				type: "toolCall",
+				id: "agy-1-0",
+				name: "run_command",
+				arguments: { CommandLine: "ls", WaitMsBeforeAsync: 5000 },
+			},
+			{ type: "toolCall", id: "agy-1-1", name: "read_file", arguments: { Path: "missing.txt" } },
+		]);
+		expect(planner).toMatchObject({ stopReason: "toolUse", usage: { input: 100, output: 20, cacheRead: 5 } });
+		expect(toolResults(manager).map(result => [result.toolCallId, result.isError, result.content])).toEqual([
+			["agy-1-0", false, [{ type: "text", text: "Command exited with code 0." }]],
+			["agy-1-1", true, [{ type: "text", text: "file not found" }]],
+		]);
+		expect(failure).toMatchObject({ stopReason: "error", errorMessage: "HTTP 429" });
+		expect(entries[4]).toMatchObject({
+			customType: "agy-system",
+			content: [{ type: "text", text: "subagent finished" }],
+			details: { stepType: "SYSTEM_MESSAGE", source: "SYSTEM" },
+		});
+		// An unknown agy model label stays on the message and selects no omp model.
+		expect(manager.getEntries().some(entry => entry.type === "model_change")).toBe(false);
+	});
+
+	it("keeps tool calls unique and paired, and defers injected context, when the transcript has no step_index", async () => {
+		const manager = await loadOnly([
+			agyStep(undefined, "USER_INPUT", { content: "go" }),
+			agyStep(undefined, "PLANNER_RESPONSE", {
+				tool_calls: [
+					{ name: "a", args: {} },
+					{ name: "b", args: {} },
+				],
+			}),
+			agyStep(undefined, "GENERIC", { content: "result a" }),
+			agyStep(undefined, "SYSTEM_MESSAGE", { content: "notice" }),
+			agyStep(undefined, "GENERIC", { content: "result b" }),
+			agyStep(undefined, "PLANNER_RESPONSE", { tool_calls: [{ name: "c", args: {} }] }),
+			agyStep(undefined, "GENERIC", { content: "result c" }),
+		]);
+		const callIds = assistants(manager).flatMap(message =>
+			message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])),
+		);
+		expect(new Set(callIds).size).toBe(3);
+		expect(
+			transcriptEntries(manager).map(entry => (entry.type === "message" ? entry.message.role : entry.type)),
+		).toEqual(["user", "assistant", "toolResult", "toolResult", "custom_message", "assistant", "toolResult"]);
+		expect(toolResults(manager).map(result => [result.toolName, result.content])).toEqual([
+			["a", [{ type: "text", text: "result a" }]],
+			["b", [{ type: "text", text: "result b" }]],
+			["c", [{ type: "text", text: "result c" }]],
+		]);
+	});
+
+	it("imports failed planner steps as errors and keeps a backgrounded command running until its notice", async () => {
+		const manager = await loadOnly([
+			agyStep(0, "USER_INPUT", { content: "build" }),
+			agyStep(1, "PLANNER_RESPONSE", { status: "ERROR", error: "model overloaded" }),
+			agyStep(2, "PLANNER_RESPONSE", { tool_calls: [{ name: "run_command", args: { CommandLine: "make" } }] }),
+			agyStep(3, "GENERIC", {
+				status: "RUNNING",
+				content: "Tool is running as a background task with task id: t1",
+			}),
+			agyStep(4, "SYSTEM_MESSAGE", { content: "Background task t1 finished." }),
+			agyStep(5, "USER_INPUT", { content: "again" }),
+			agyStep(6, "PLANNER_RESPONSE", { status: "CANCELED" }),
+		]);
+		const [failed, planner, cancelled] = assistants(manager);
+		expect(failed).toMatchObject({ stopReason: "error", errorMessage: "model overloaded", content: [] });
+		expect(planner?.stopReason).toBe("toolUse");
+		// An empty cancelled turn survives, so `/retry` can still find it.
+		expect(cancelled).toMatchObject({ stopReason: "aborted", content: [] });
+		expect(toolResults(manager)).toMatchObject([
+			{ isError: false, content: [{ type: "text", text: "Tool is running as a background task with task id: t1" }] },
+		]);
+		expect(transcriptEntries(manager).at(-3)).toMatchObject({
+			type: "custom_message",
+			content: [{ type: "text", text: "Background task t1 finished." }],
+		});
+	});
+
+	const compactedTranscript = [
+		agyStep(0, "USER_INPUT", { content: "old request" }),
+		agyStep(1, "PLANNER_RESPONSE", { content: "old answer" }),
+		agyStep(2, "USER_INPUT", { content: "recent request" }),
+		agyStep(3, "PLANNER_RESPONSE", { content: "recent answer" }),
+		agyStep(4, "CHECKPOINT", { source: "SYSTEM", content: "This summary was generated at now. Summary of work." }),
+		agyStep(5, "USER_INPUT", { content: "next request" }),
+	];
+	const contextTexts = (manager: SessionManager) =>
+		buildSessionContext(manager.getEntries()).messages.map(message => JSON.stringify(message));
+
+	it("replaces history a checkpoint summarized with a compaction entry", async () => {
+		await writeCheckpoint(4, 1);
+		const texts = contextTexts(await loadOnly(compactedTranscript));
+		expect(texts.some(text => text.includes("old request") || text.includes("old answer"))).toBe(false);
+		expect(texts.some(text => text.includes("Summary of work."))).toBe(true);
+		for (const kept of ["recent request", "recent answer", "next request"]) {
+			expect(texts.some(text => text.includes(kept))).toBe(true);
+		}
+	});
+
+	it("summarizes everything before a checkpoint whose trajectory records no range", async () => {
+		await writeCheckpoint(4);
+		const texts = contextTexts(await loadOnly(compactedTranscript));
+		for (const dropped of ["old request", "old answer", "recent request", "recent answer"]) {
+			expect(texts.some(text => text.includes(dropped))).toBe(false);
+		}
+		expect(texts.some(text => text.includes("Summary of work."))).toBe(true);
+		expect(texts.some(text => text.includes("next request"))).toBe(true);
+	});
+
+	it("records the catalog model and effort for an agy label, resetting to the default for a bare one", async () => {
+		const label = "gemini-4-hydrogen-high";
+		const collapsed = collapseVariantId("antigravity-cli", label);
+		const bundled = getBundledModel("antigravity-cli", collapsed.logicalId);
+		expect(bundled).toBeDefined();
+		const firstTurn = [
+			agyStep(0, "USER_INPUT", { content: "hi" }),
+			agyStep(1, "PLANNER_RESPONSE", { model: label, content: "hello" }),
+		];
+		const manager = await loadOnly(firstTurn);
+		const entries = manager.getEntries();
+		expect(entries.find(entry => entry.type === "model_change")).toMatchObject({
+			model: `antigravity-cli/${collapsed.logicalId}`,
+		});
+		expect(entries.find(entry => entry.type === "thinking_level_change")).toMatchObject({
+			thinkingLevel: collapsed.effort,
+		});
+		expect(assistantOf(manager).model).toBe(label);
+
+		// A later bare id carries no effort; the suffix's effort must not stay in force.
+		const switched = await loadOnly([
+			...firstTurn,
+			agyStep(2, "USER_INPUT", { content: "more" }),
+			agyStep(3, "PLANNER_RESPONSE", { model: collapsed.logicalId, content: "sure" }),
+		]);
+		const levels = switched.getEntries().flatMap(entry => (entry.type === "thinking_level_change" ? [entry] : []));
+		expect(levels.at(-1)?.thinkingLevel).toBe(bundled?.thinking?.defaultLevel ?? collapsed.effort);
+	});
+
+	it("embeds only images agy saved for the conversation and notes every other attachment", async () => {
+		// A 1x1 PNG: signature plus IHDR, enough for the header sniff.
+		const png = new Uint8Array([
+			0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+			2, 0, 0, 0,
+		]);
+		const saved = path.join(agyLogs(ids.main), "media", "step_0_media_0.png");
+		const outside = path.join(tempRoot, "private.png");
+		await Bun.write(saved, png);
+		await Bun.write(outside, png);
+		const manager = await loadOnly([
+			agyStep(0, "USER_INPUT", {
+				source: "USER_IMPLICIT",
+				content: "<USER_REQUEST>\nreview this\n</USER_REQUEST>",
+				media: [
+					{ mime_type: "image/png", uri: Bun.pathToFileURL(saved).href },
+					// The transcript cannot authorize reading files outside agy's media directory.
+					{ mime_type: "image/png", uri: Bun.pathToFileURL(outside).href },
+					{ mime_type: "application/pdf", uri: Bun.pathToFileURL(path.join(tempRoot, "spec.pdf")).href },
+					{
+						mime_type: "image/png",
+						uri: Bun.pathToFileURL(path.join(agyLogs(ids.main), "media", "gone.png")).href,
+					},
+				],
+			}),
+		]);
+		const user = transcriptEntries(manager)[0];
+		expect(user).toMatchObject({
+			type: "message",
+			message: {
+				role: "user",
+				synthetic: true,
+				content: [
+					{ type: "text", text: "review this" },
+					{ type: "text", text: `[attachment: image/png ${outside}]` },
+					{ type: "text", text: `[attachment: application/pdf ${path.join(tempRoot, "spec.pdf")}]` },
+					{ type: "text", text: "[attachment unavailable: image/png]" },
+					{ type: "image", mimeType: "image/png", data: Buffer.from(png).toString("base64") },
+				],
+			},
+		});
+	});
+
+	it("reads chunked transcripts in order when the top-level file has no readable steps", async () => {
+		await Bun.write(path.join(agyLogs(ids.main), "transcript_full.jsonl"), "{torn\n");
+		const chunks = path.join(agyLogs(ids.main), "chunks", "transcript_full");
+		await writeJsonl(path.join(chunks, "00000001.jsonl"), [agyStep(1, "PLANNER_RESPONSE", { content: "second" })]);
+		await writeJsonl(path.join(chunks, "00000000.jsonl"), [agyStep(0, "USER_INPUT", { content: "first" })]);
+		const store = new AgySessionStore(agyRoot());
+		const [info] = await store.list();
+		const entries = transcriptEntries(await store.load(info!));
+		expect(entries.map(entry => (entry.type === "message" ? entry.message.role : entry.type))).toEqual([
+			"user",
+			"assistant",
+		]);
+	});
+
+	it("falls back to the prompt history and unquotes compact transcript arguments", async () => {
+		const workspace = path.join(tempRoot, "agy-history");
+		await writeJsonl(path.join(agyRoot(), "history.jsonl"), [
+			{ display: "/logout", timestamp: 1_796_849_628_174, workspace, type: "slash_command", conversationId: "" },
+			{ display: "check the build", timestamp: 1_796_850_068_948, workspace, conversationId: ids.main },
+		]);
+		// An empty chunk directory must not shadow the compact transcript.
+		await fs.mkdir(path.join(agyLogs(ids.main), "chunks", "transcript_full"), { recursive: true });
+		const manager = await loadOnly(
+			[
+				agyStep(0, "USER_INPUT", { content: "check the build" }),
+				agyStep(1, "PLANNER_RESPONSE", {
+					tool_calls: [{ name: "run_command", args: { CommandLine: '"bun check"', WaitMsBeforeAsync: "5000" } }],
+				}),
+			],
+			"transcript.jsonl",
+		);
+		expect(manager.getCwd()).toBe(workspace);
+		expect(assistantOf(manager).content).toEqual([
+			{
+				type: "toolCall",
+				id: "agy-1-0",
+				name: "run_command",
+				arguments: { CommandLine: "bun check", WaitMsBeforeAsync: 5000 },
+			},
+		]);
+	});
+
+	it("roots at ANTIGRAVITY_GEMINI_DIR when agy exports it", () => {
+		const geminiDir = path.join(tempRoot, "custom-gemini");
+		const original = Bun.env.ANTIGRAVITY_GEMINI_DIR;
+		Bun.env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
+		try {
+			expect(defaultAgyAppDataDir()).toBe(path.join(geminiDir, "antigravity-cli"));
+		} finally {
+			if (original === undefined) delete Bun.env.ANTIGRAVITY_GEMINI_DIR;
+			else Bun.env.ANTIGRAVITY_GEMINI_DIR = original;
+		}
+	});
+});
+
 it("persists a foreign session with a fresh OMP identity and source provenance", async () => {
 	const { info, store } = await createClaudeFixture();
 	const sessionDir = path.join(tempRoot, "omp-sessions");
@@ -402,6 +886,72 @@ it("persists a foreign session with a fresh OMP identity and source provenance",
 		expect(
 			reopened.getEntries().find(entry => entry.type === "custom" && entry.customType === "foreign_session_import"),
 		).toMatchObject({ data: { source: "claude", sourceId: info.id, sourcePath: info.path, sourceCwd: info.cwd } });
+	} finally {
+		await reopened.close();
+	}
+});
+
+it("imports an exact Claude file into the requested worktree even when the original checkout exists", async () => {
+	const { info, store } = await createClaudeFixture();
+	const worktree = path.join(tempRoot, "selected worktree");
+	const sessions = path.join(tempRoot, "omp-sessions");
+	await fs.mkdir(info.cwd);
+	await fs.mkdir(worktree);
+	const before = await fs.readFile(info.path, "utf8");
+	const imported = await store.importTranscript(info.path, worktree, {
+		sessionDir: sessions,
+		suppressBreadcrumb: true,
+	});
+	const file = imported.getSessionFile()!;
+	await imported.close();
+	const reopened = await SessionManager.open(file, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		expect(reopened.getRecordedCwd()).toBe(worktree);
+		expect(
+			reopened.getEntries().find(entry => entry.type === "custom" && entry.customType === "foreign_session_import"),
+		).toMatchObject({ data: { sourceCwd: info.cwd } });
+		expect(reopened.getEntries()).toContainEqual(
+			expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "First prompt" }) }),
+		);
+		expect(await fs.readFile(info.path, "utf8")).toBe(before);
+	} finally {
+		await reopened.close();
+	}
+	await expect(store.importTranscript(info.path, path.join(tempRoot, "missing"))).rejects.toThrow(
+		"Working directory is missing or cannot be entered",
+	);
+	const unrelated = await writeJsonl(path.join(tempRoot, "unrelated.jsonl"), [{ type: "metadata" }]);
+	await expect(store.importTranscript(unrelated, worktree, { sessionDir: sessions })).rejects.toThrow(
+		"No conversation messages",
+	);
+});
+
+it("rejects a directory named like a Claude transcript", async () => {
+	const directory = path.join(tempRoot, "directory.jsonl");
+	await fs.mkdir(directory);
+	await expect(new ClaudeSessionStore(claudeRoot).importTranscript(directory, tempRoot)).rejects.toThrow(
+		"Expected a regular file",
+	);
+});
+
+it("does not claim the destination was Claude's source when the transcript records no directory", async () => {
+	const file = await writeJsonl(path.join(tempRoot, "claude.jsonl"), [claudeUser("Continue here")]);
+	const sessions = path.join(tempRoot, "omp-sessions");
+	const imported = await new ClaudeSessionStore(claudeRoot).importTranscript(file, tempRoot, {
+		sessionDir: sessions,
+		suppressBreadcrumb: true,
+	});
+	const sessionFile = imported.getSessionFile()!;
+	await imported.close();
+	const reopened = await SessionManager.open(sessionFile, sessions, new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	try {
+		const provenance = reopened
+			.getEntries()
+			.find(entry => entry.type === "custom" && entry.customType === "foreign_session_import");
+		expect(provenance).toMatchObject({ data: { sourcePath: file } });
+		expect(provenance).not.toHaveProperty("data.sourceCwd");
 	} finally {
 		await reopened.close();
 	}
