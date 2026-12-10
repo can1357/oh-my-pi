@@ -694,10 +694,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				}
 				const active = findActiveModelPreset(ctx.settings);
 				// Opens on the preset in use; typing filters, as in the other pickers.
-				const picked = await ctx.showHookSelector("Switch to model preset", names, {
-					initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
-					searchable: true,
-				});
+				const picked = await ctx.showHookSelector(
+					"Switch to model preset",
+					names,
+					{
+						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+						searchable: true,
+					},
+					{ kind: "user" },
+				);
 				if (picked === undefined) return;
 				args = `switch ${picked}`;
 			}

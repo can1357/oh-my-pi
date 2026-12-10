@@ -1,0 +1,346 @@
+---
+group: Build & integrate
+slug: sdk
+title: SDK
+lede: Run omp sessions inside your own Bun application, stream their events, and give the agent tools that call your code.
+---
+
+The SDK is the omp agent as a library. Your application creates a session, sends prompts, and receives events, all in one process. It is the same agent the CLI runs, with the same tools, settings, and credentials.
+
+Use the SDK when your host is TypeScript or JavaScript running on Bun. For any other language, or when you want omp in a separate process, use [RPC](/docs/rpc). For a single prompt from a shell script, use [headless mode](/docs/headless).
+
+## Install
+
+```sh
+bun add @oh-my-pi/pi-coding-agent
+```
+
+The package needs Bun 1.4.4 or newer. It does not run on Node.js.
+
+A session uses the credentials omp already has. Before your first prompt, sign in once with `omp` and `/login`, or set a provider API key such as `ANTHROPIC_API_KEY`. See [Providers](/docs/providers).
+
+## Run one prompt
+
+Create `embed.ts`:
+
+```ts
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent";
+
+const { session, modelFallbackMessage } = await createAgentSession({
+  cwd: process.cwd(),
+});
+
+if (modelFallbackMessage) {
+  console.error(modelFallbackMessage);
+}
+
+const unsubscribe = session.subscribe((event) => {
+  if (
+    event.type === "message_update" &&
+    event.assistantMessageEvent.type === "text_delta"
+  ) {
+    process.stdout.write(event.assistantMessageEvent.delta);
+  }
+});
+
+try {
+  await session.prompt("Summarize this repository in three bullets.");
+  process.stdout.write("\n");
+} finally {
+  unsubscribe();
+  await session.dispose();
+}
+```
+
+Run it from the project omp should work on:
+
+```sh
+bun run embed.ts
+```
+
+The answer streams to your terminal as it is written. `prompt()` resolves when the agent has finished its turn, including every tool call it made along the way.
+
+## What a session picks up on its own
+
+`createAgentSession()` works with no options. Whatever you leave out, it discovers the way the CLI does:
+
+- your credentials and the models they unlock;
+- your [settings](/docs/settings), global and project;
+- the project's [context files](/docs/context-files), [skills](/docs/skills), rules, prompt templates, and slash commands;
+- extensions, [MCP servers](/docs/mcp), and language servers;
+- the built-in tools enabled in settings;
+- a saved session file in omp's normal session store.
+
+So a session created in a project you already use with omp behaves like omp does there. Pass an option only for the parts your application needs to own.
+
+| Option | Default | Pass it to |
+| --- | --- | --- |
+| `cwd` | The process working directory | Work on a different project. |
+| `additionalDirectories` | None | Add more workspace directories. |
+| `sessionManager` | A saved session for `cwd` | Keep the session in memory, or resume a saved one. |
+| `model` | Chosen from the session, then settings | Use one specific model object. |
+| `modelPattern` | None | Choose a model by name the way `--model` does, such as `"opus"` or `"openai/gpt-5.2"`. |
+| `thinkingLevel` | From settings | Set the thinking level, such as `"low"` or `"high"`. |
+| `settings` | Your settings files | Use settings you build in code. |
+| `systemPrompt` | omp's system prompt | Replace the prompt, or pass a function that edits the default. |
+| `appendSystemPrompt` | None | Add standing instructions to the default prompt. |
+| `toolNames` | The tools enabled in settings | Ask for specific built-in tools by name. |
+| `restrictToolNames` | `false` | Make `toolNames` the complete list of tools. |
+| `customTools` | None | Give the agent tools implemented by your application. |
+| `extensions` | None | Load extensions defined in your code. |
+| `additionalExtensionPaths` | None | Load extra extension files. |
+| `disableExtensionDiscovery` | `false` | Skip the user's and project's extensions. |
+| `enableMCP` | `true` | Turn MCP server discovery off. |
+| `enableLsp` | `true` | Turn language servers off. |
+| `autoApprove` | `false` | Approve every tool call, like `--auto-approve`. |
+| `deadline` | None | Stop the session at a wall-clock time, in Unix milliseconds. |
+
+`createAgentSession()` returns more than the session. The fields most hosts use are `session`, `modelFallbackMessage` (set when omp could not use the model that was asked for, with the reason), and `mcpManager`.
+
+## Keep a session in memory or on disk
+
+By default the conversation is saved, and you can later open it in the terminal UI with `omp --resume`. For request-scoped work that should leave nothing behind, keep it in memory:
+
+```ts
+import { createAgentSession, SessionManager } from "@oh-my-pi/pi-coding-agent";
+
+const { session } = await createAgentSession({
+  sessionManager: SessionManager.inMemory(),
+});
+```
+
+To continue earlier work, hand the session a manager that points at it:
+
+```ts
+// The most recent session for this project
+const recent = await SessionManager.continueRecent(process.cwd());
+
+// Or pick one from the list
+const sessions = await SessionManager.list(process.cwd());
+const chosen = await SessionManager.open(sessions[0].path);
+
+const { session } = await createAgentSession({ sessionManager: chosen });
+```
+
+`session.sessionFile` is the path of the saved file, or `undefined` for an in-memory session. See [Sessions](/docs/sessions) for what a saved session contains and [Session format](/docs/session-format) for the file layout.
+
+## Choose the model and settings in code
+
+Let omp discover credentials, then pick the model and settings yourself:
+
+```ts
+import {
+  createAgentSession,
+  discoverAuthStorage,
+  ModelRegistry,
+  SessionManager,
+  Settings,
+} from "@oh-my-pi/pi-coding-agent";
+
+const authStorage = await discoverAuthStorage();
+const modelRegistry = new ModelRegistry(authStorage);
+await modelRegistry.refresh();
+
+const model = modelRegistry.getAvailable()[0];
+if (!model) {
+  throw new Error("No model is available. Sign in with omp first.");
+}
+
+const settings = Settings.isolated({
+  "compaction.enabled": true,
+  "retry.enabled": true,
+});
+
+const { session } = await createAgentSession({
+  authStorage,
+  modelRegistry,
+  model,
+  thinkingLevel: "medium",
+  settings,
+  sessionManager: SessionManager.inMemory(),
+  enableMCP: false,
+});
+```
+
+`Settings.isolated()` builds settings from the keys you pass and nothing else, so the user's settings files do not leak into your application. `getAvailable()` returns only models that have a working credential.
+
+If you pass both `authStorage` and `modelRegistry`, build the registry from that same `authStorage` object. Session creation rejects a mismatched pair.
+
+## React to events
+
+`session.subscribe(listener)` returns a function that removes the listener. These are the events most hosts handle:
+
+| Event | Use it to |
+| --- | --- |
+| `message_update` | Stream output. `assistantMessageEvent.type` is `text_delta`, `thinking_delta`, a `toolcall_start` / `toolcall_delta` / `toolcall_end` step, `done`, or `error`. |
+| `message_start`, `message_end` | Get each complete user, assistant, and tool-result message. |
+| `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | Show tool progress. The end event carries `result` and `isError`. |
+| `turn_start`, `turn_end` | Mark one model response and its tool results. |
+| `agent_start`, `agent_end` | Mark a run. `agent_end` fires once, when nothing can continue the run. |
+| `agent_pause` | Know the model stopped but the run is still open, for example while a background job or subagent is working. |
+| `auto_compaction_start`, `auto_compaction_end` | Show that omp is shrinking the context. |
+| `auto_retry_start`, `auto_retry_end` | Show that omp is retrying a failed provider request. |
+| `queue_update` | Show the messages waiting to be delivered. |
+| `notice` | Surface an informational, warning, or error message from the session. |
+
+The session does not wait for your listener. If a listener does slow or asynchronous work and order matters, queue that work yourself.
+
+## Send more input while the agent works
+
+| Call | What it does |
+| --- | --- |
+| `session.prompt(text, options?)` | Sends a prompt. Pass `{ images }` to attach images. |
+| `session.steer(text)` | Delivers a message to the running turn at its next safe point. |
+| `session.followUp(text)` | Queues a message for when the agent would otherwise stop. |
+| `session.abort()` | Cancels the running turn and waits until the agent is idle. |
+
+Calling `prompt()` while a turn is running needs `streamingBehavior: "steer"` or `"followUp"` in its options. Calling `steer()` or `followUp()` directly says the same thing more plainly.
+
+`prompt()` returns `false` when a slash command from an extension handled the text without calling the model, and `true` otherwise.
+
+## Wait for background work
+
+An agent can start background jobs and subagents that outlive its turn. Their results wake the session and start another turn. Before you read a final answer or dispose the session, wait for the whole run:
+
+```ts
+await session.prompt("Run the test suite in the background and fix what fails.");
+await session.waitForRunEnd();
+
+console.log(session.getLastAssistantText());
+```
+
+`session.isRunActive` tells you whether a run is still open without waiting.
+
+## Give the agent a tool from your application
+
+A custom tool is an object with a name, a description, a parameter schema, and an `execute` function. Build the schema with the `z` export from the package.
+
+```ts
+import {
+  createAgentSession,
+  type CustomTool,
+  z,
+} from "@oh-my-pi/pi-coding-agent";
+
+const lookupTicket: CustomTool = {
+  name: "lookup_ticket",
+  label: "Lookup ticket",
+  description: "Fetch a support ticket by its public ticket ID.",
+  parameters: z.object({ ticketId: z.string() }),
+
+  async execute(_toolCallId, { ticketId }, _onUpdate, _context, signal) {
+    const response = await fetch(
+      `https://support.example.test/tickets/${encodeURIComponent(ticketId)}`,
+      { signal },
+    );
+
+    if (!response.ok) {
+      return {
+        content: [{ type: "text", text: `Ticket lookup failed (${response.status}).` }],
+        isError: true,
+      };
+    }
+
+    return {
+      content: [{ type: "text", text: JSON.stringify(await response.json()) }],
+    };
+  },
+};
+
+const { session } = await createAgentSession({
+  customTools: [lookupTicket],
+});
+```
+
+Three things keep a tool well behaved:
+
+- Pass `signal` to anything that can be cancelled. `session.abort()` reaches your code through it.
+- Return `isError: true` for a failure the model can react to, such as "not found". Throw only for cancellation or a bug.
+- Check permissions inside `execute`. The schema validates the shape of the arguments, not whether this user may read that ticket.
+
+To package tools, hooks, and commands for reuse outside your application, write an extension instead. See [Authoring extensions](/docs/extension-authoring).
+
+## Limit what the agent can do
+
+`toolNames` asks for tools; on its own it does not remove the others. To make it the whole list, add `restrictToolNames: true`. A restricted session also leaves out MCP servers, extensions, custom commands, and language servers unless you ask for them.
+
+```ts
+const { session } = await createAgentSession({
+  toolNames: ["read", "grep", "glob"],
+  restrictToolNames: true,
+});
+```
+
+Your own `customTools` are excluded from a restricted session unless you list their names in `toolNames` and set `allowRestrictedCustomTools: true`.
+
+Tool approvals follow the user's `tools.approvalMode` setting, which defaults to approving everything. If that setting, or a per-tool policy, asks for confirmation and your host has no way to show a prompt, the call is refused and the model is told why. Pass `autoApprove: true` to approve every call, or use `Settings.isolated({ "tools.approvalMode": "write" })` to set a mode in code. See [Tool approvals](/docs/approvals).
+
+## Compact the context or hand off
+
+Long sessions compact on their own. To do it at a moment you choose:
+
+```ts
+// Summarize older history in place
+await session.compact("Keep the decisions about the importer.");
+
+// Write a handoff document and continue from it
+await session.compact("Focus on what is left to do.", { mode: "handoff" });
+```
+
+Call `session.abortCompaction()` to cancel either one. See [Context & compaction](/docs/context) for what each method keeps.
+
+## Run several sessions in one process
+
+Each top-level session registers itself under the name `Main`, and one registry allows only one `Main`. To run independent sessions side by side, give each its own registry:
+
+```ts
+import { AgentRegistry, createAgentSession } from "@oh-my-pi/pi-coding-agent";
+
+const { session } = await createAgentSession({
+  agentRegistry: new AgentRegistry(),
+});
+```
+
+## Clean up
+
+Always dispose a session, even after an error. `dispose()` stops running work, shuts down the session's background jobs, browser tabs, and MCP connections, and closes the session file. Calling it twice is safe.
+
+If your host has its own asynchronous shutdown steps, call `session.beginDispose()` first. It closes the session to new work immediately, so nothing starts while you are shutting down:
+
+```ts
+session.beginDispose();
+await closeMyOwnResources();
+await session.dispose();
+```
+
+Importing the SDK installs no signal handlers. Your application decides what happens on `SIGINT` and `SIGTERM`.
+
+## Handle failures
+
+| What fails | How you see it |
+| --- | --- |
+| Session creation: bad options or a mismatched `authStorage` and `modelRegistry` | `createAgentSession()` rejects. |
+| A resumed session whose saved model is no longer available | `createAgentSession()` rejects with `Could not restore model <provider/id>`. Pass `model` to choose one. |
+| No model or credential | `session.prompt()` rejects. Sign in with `omp`, set an API key variable, or pass your own `authStorage`. |
+| A second prompt while your earlier prompt is still running | `session.prompt()` rejects unless you pass `streamingBehavior`. |
+| The provider request | A `message_update` event whose `assistantMessageEvent.type` is `"error"`, and a final assistant message with `stopReason: "error"`. |
+| A tool call | `tool_execution_end` with `isError: true`. The model sees the error and usually tries something else. |
+| The requested model was not found | `modelFallbackMessage` is set and explains what omp did instead. Show it to your user. |
+
+## Choose between the SDK and RPC
+
+| | SDK | RPC |
+| --- | --- | --- |
+| Host language | TypeScript or JavaScript on Bun | Anything that can start a process and parse JSON |
+| Where omp runs | Inside your process | In a child process |
+| Your tools | Functions called directly | Requests your host answers over stdio |
+| If omp crashes | Your process is affected | Only the child process exits |
+
+The package also exports `RpcClient`, a TypeScript client for the RPC protocol, for when you want omp in a child process but your host is still Bun. See [RPC](/docs/rpc#use-a-client-library).
+
+## Related
+
+- [RPC](/docs/rpc): drive omp from any language over JSON lines
+- [Authoring extensions](/docs/extension-authoring): package tools, hooks, and commands for reuse
+- [Headless & CI](/docs/headless): one prompt from a script, no code
+- [Settings](/docs/settings): the keys you can pass to `Settings.isolated()`

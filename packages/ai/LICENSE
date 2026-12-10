@@ -21,3 +21,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Notice for forks: the Google AI Ultra plan sign-in (`google-ai-ultra`) uses a
+Google OAuth client approved for omp alone. Forks and redistributions must
+register their own Google OAuth client and replace omp's client ID and secret
+(packages/ai/src/registry/oauth/google-ai-ultra.ts); they may not use omp's.

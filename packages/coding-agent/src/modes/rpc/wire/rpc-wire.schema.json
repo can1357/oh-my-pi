@@ -2852,6 +2852,39 @@
 				"sessionId"
 			]
 		},
+		"PublishedShellJob": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"token": {
+					"type": "integer"
+				},
+				"label": {
+					"type": "string"
+				},
+				"observeOnly": {
+					"type": "boolean"
+				},
+				"streams": {
+					"type": "boolean"
+				},
+				"pid": {
+					"type": "integer"
+				},
+				"deadlineAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"id",
+				"token",
+				"label",
+				"observeOnly",
+				"streams"
+			]
+		},
 		"BashResult": {
 			"type": "object",
 			"properties": {
@@ -2875,6 +2908,13 @@
 				},
 				"outputBytes": {
 					"type": "integer"
+				},
+				"backgroundJobs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PublishedShellJob"
+					},
+					"description": "Jobs the command left running, independent of its own exit code."
 				},
 				"exitCode": {
 					"type": "integer"
@@ -3941,6 +3981,8 @@
 				"remote",
 				"handoff",
 				"shake",
+				"spotlight",
+				"smolscan",
 				"snapcompact"
 			],
 			"type": "string"
@@ -4535,6 +4577,38 @@
 				"type"
 			]
 		},
+		"AdvisorCatchupStartEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_start"
+				},
+				"advisors": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Named advisors being waited on; the default advisor is not listed."
+				}
+			},
+			"required": [
+				"type",
+				"advisors"
+			],
+			"description": "The primary loop is parked at a turn boundary until its advisors catch up on review."
+		},
+		"AdvisorCatchupEndEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_catchup_end"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "The wait announced by the matching `advisor_catchup_start` ended."
+		},
 		"TtsrTriggeredEvent": {
 			"type": "object",
 			"properties": {
@@ -4786,6 +4860,12 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupStartEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorCatchupEndEvent"
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"

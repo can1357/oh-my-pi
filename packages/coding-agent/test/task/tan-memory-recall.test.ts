@@ -60,7 +60,6 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 		pendingStarts.shift()?.resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
@@ -126,7 +125,6 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		(options.session.sessionId.includes(":tan:") ? cloneStarted : parentStarted).resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
