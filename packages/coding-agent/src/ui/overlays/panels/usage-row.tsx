@@ -100,7 +100,7 @@ function stepCaption(summary: string | undefined): string | undefined {
 }
 
 /** A step caption as TSP spans: accent marker, then the caption in muted italics. */
-export function stepSummarySpans(caption: string): TspSpan[] {
+function stepSummarySpans(caption: string): TspSpan[] {
 	return [
 		{ s: "accent", t: `${STEP_SUMMARY_MARKER} ` },
 		{ s: "muted em", t: caption },

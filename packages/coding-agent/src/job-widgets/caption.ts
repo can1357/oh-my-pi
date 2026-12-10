@@ -9,7 +9,7 @@ import { extractTextContent } from "../commit/utils";
 import systemPrompt from "../prompts/system/job-caption-system.md" with { type: "text" };
 import userPrompt from "../prompts/system/job-caption-user.md" with { type: "text" };
 import { normalizeCaption } from "../utils/caption";
-import { completeSideRequest } from "../utils/side-request";
+import { completeSideRequest } from "../session/side-request";
 import { type ModelJobWidgetAuthorOptions, redactWidgetSample } from "./author";
 import type { JobWidgetBrief } from "./types";
 

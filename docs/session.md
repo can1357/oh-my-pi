@@ -254,7 +254,8 @@ identified by `purpose`.
   (the handoff document); an advisor compacting its own history journals
   `compaction:advisor`. A `step-summary` entry (`display.stepSummaries`) keeps
   only the caption as `reply`, secret placeholders as the model wrote them;
-  its `parentId` is the step's last entry, which ties the caption to its step.
+  its `parentId` is the session's newest entry once the step's messages are
+  saved, which ties the caption to that step.
 
 An on-device model call that produced output is journaled with zero usage, so
 its count and `duration` are still visible.
