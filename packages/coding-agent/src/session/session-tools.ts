@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
@@ -49,7 +49,7 @@ import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
-import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
+import { type BuildSystemPromptResult, type RenderedToolCatalog, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
@@ -236,18 +236,14 @@ interface SessionToolsOptions {
 	 * while `eval` is top-level; read at every apply.
 	 */
 	bindsMcpToEval?: () => boolean;
-	/**
-	 * Whether the base prompt renders the full tool catalog (descriptions and
-	 * parameters, as inline descriptors or for an in-band dialect); read at every
-	 * signature check.
-	 */
-	rendersToolCatalog?: () => boolean;
 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
 	evalBoundToolNames?: Iterable<string>;
 	toolCommands?: ToolCommandState;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Tool catalog the initial base prompt renders ({@link BuildSystemPromptResult.toolCatalog}). */
+	systemPromptToolCatalog?: RenderedToolCatalog;
 	skills?: Skill[];
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -409,28 +405,27 @@ function mcpInstructionsSignature(instructions: ReadonlyMap<string, string>): st
 const wireSchemaFingerprints = new WeakMap<object, string>();
 
 /**
- * Fingerprint of the parameters and examples the tool catalog renders for `tool`. Hashes their JSON,
- * never object identity, so a getter that builds an equal schema on every read keeps it stable.
+ * What the tool catalog renders for one tool besides its name: description, parameters and
+ * examples. Parameters hash as JSON, never by object identity, so a getter that builds an equal
+ * schema on every read keeps the shape stable.
  */
-function toolParametersFingerprint(tool: AgentTool): string {
+function catalogEntryShape(tool: Tool): string {
 	const schema = toolWireSchema(tool);
-	let fingerprint = wireSchemaFingerprints.get(schema);
-	if (fingerprint === undefined) {
-		fingerprint = Bun.hash(JSON.stringify(schema)).toString(36);
-		wireSchemaFingerprints.set(schema, fingerprint);
+	let parameters = wireSchemaFingerprints.get(schema);
+	if (parameters === undefined) {
+		parameters = Bun.hash(JSON.stringify(schema)).toString(36);
+		wireSchemaFingerprints.set(schema, parameters);
 	}
-	return tool.examples === undefined
-		? fingerprint
-		: `${fingerprint}:${Bun.hash(JSON.stringify(tool.examples)).toString(36)}`;
+	const examples = tool.examples === undefined ? "" : Bun.hash(JSON.stringify(tool.examples)).toString(36);
+	return `${tool.description ?? ""}\u0000${parameters}\u0000${examples}`;
 }
 
-/**
- * What the base prompt renders for one tool: name, label, description, wire name and `skill://`
- * capability, plus its parameters when the prompt carries the full tool catalog.
- */
-function describePromptTool(tool: AgentTool, catalog: boolean): string {
-	const described = `${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
-	return catalog ? `${described}|${toolParametersFingerprint(tool)}` : described;
+/** {@link catalogEntryShape} of every entry `catalog` rendered, by tool name; `undefined` without a catalog. */
+function catalogShapes(catalog: RenderedToolCatalog | undefined): ReadonlyMap<string, string> | undefined {
+	if (!catalog) return undefined;
+	const shapes = new Map<string, string>();
+	for (const [name, tool] of catalog.tools) shapes.set(name, catalogEntryShape(tool));
+	return shapes;
 }
 
 /** Preludes whose first-call guide one hidden {@link EVAL_PRELUDE_GUIDE_MESSAGE_TYPE} message carries. */
@@ -591,9 +586,9 @@ export class SessionTools {
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
 	/**
-	 * What the committed base prompt's tool catalog renders per tool, read against
-	 * {@link #promptSurface}; `undefined` while the prompt carries no catalog. See
-	 * {@link refreshToolCatalog}.
+	 * {@link catalogEntryShape} of each tool the committed base prompt's catalog
+	 * rendered, from the metadata the render used; `undefined` while the prompt
+	 * carries no catalog. See {@link refreshToolCatalog}.
 	 */
 	#promptToolShapes: ReadonlyMap<string, string> | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
@@ -609,7 +604,6 @@ export class SessionTools {
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
-	#rendersToolCatalog: SessionToolsOptions["rendersToolCatalog"];
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
@@ -713,7 +707,6 @@ export class SessionTools {
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
-		this.#rendersToolCatalog = options.rendersToolCatalog;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
 			throw new Error("tool command state must reference the canonical session tool map");
@@ -722,6 +715,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#promptToolShapes = catalogShapes(options.systemPromptToolCatalog);
 		const restoredReply = this.#latestReply();
 		const restoredPromptDigest = restoredReply && this.recordedPromptDigest();
 		this.#restoredTranscript =
@@ -765,30 +759,11 @@ export class SessionTools {
 			const tool = this.#toolRegistry.get(name);
 			return tool ? [tool] : [];
 		});
-		const initialToolNames = this.#host.agent.state.tools.map(tool => tool.name);
 		this.#initialToolSignature = this.#computeAppliedToolSignature(
-			initialToolNames,
+			this.#host.agent.state.tools.map(tool => tool.name),
 			this.#host.agent.state.tools,
 			initialMountedTools,
 		);
-		this.#promptToolShapes = this.#catalogToolShapes(initialToolNames, this.#toolRegistry);
-	}
-
-	/**
-	 * What the tool catalog renders for each of `toolNames`, read in the caller's
-	 * prompt-surface scope; `undefined` when the prompt carries no catalog.
-	 */
-	#catalogToolShapes(
-		toolNames: readonly string[],
-		tools: ReadonlyMap<string, AgentTool>,
-	): Map<string, string> | undefined {
-		if (this.#rendersToolCatalog?.() !== true) return undefined;
-		const shapes = new Map<string, string>();
-		for (const name of toolNames) {
-			const tool = tools.get(name);
-			if (tool) shapes.set(name, describePromptTool(tool, true));
-		}
-		return shapes;
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -1970,9 +1945,6 @@ export class SessionTools {
 					frozenSignature = triggerSignature;
 				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
-					const toolShapes = this.#promptSurfaceScope.run(candidate, () =>
-						this.#catalogToolShapes(validToolNames, this.#toolRegistry),
-					);
 					const built = await untilAborted(
 						signal,
 						this.#promptSurfaceScope.run(candidate, () =>
@@ -1983,7 +1955,7 @@ export class SessionTools {
 					rebuiltSources = built.sources;
 					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
-					rebuiltToolShapes = toolShapes;
+					rebuiltToolShapes = catalogShapes(built.toolCatalog);
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
 					candidateSurface = candidate;
 				}
@@ -3088,13 +3060,13 @@ export class SessionTools {
 
 	/**
 	 * Rebuilds the base prompt after a settings change reshaped a tool its catalog
-	 * renders (`task.steps` swaps the task parameter, `tools.maxTimeout` rewrites
+	 * rendered (`task.steps` swaps the task parameter, `tools.maxTimeout` rewrites
 	 * bash's `timeout`), so the catalog never advertises a shape the wire no longer
-	 * has. Tools are read against the committed {@link #promptSurface}: state that
-	 * rides notices until the next rebuild (skill and find hints, eval preludes,
-	 * session agents) keeps the prompt byte-stable. Only tools the committed
-	 * catalog renders count, since roster changes have their own rebuilds and
-	 * notices; a prompt without the catalog never rebuilds here.
+	 * has. Live tools are read against the committed {@link #promptSurface}: state
+	 * that rides notices until the next rebuild (skill and find hints, eval preludes,
+	 * session agents) keeps the prompt byte-stable. Only tools the committed catalog
+	 * rendered count, since roster changes have their own rebuilds and notices; a
+	 * prompt without the catalog never rebuilds here.
 	 */
 	refreshToolCatalog(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -3103,7 +3075,7 @@ export class SessionTools {
 			const reshaped = this.#promptSurfaceScope.run(this.#promptSurface, () => {
 				for (const [name, shape] of rendered) {
 					const tool = this.#toolRegistry.get(name);
-					if (tool && describePromptTool(tool, true) !== shape) return true;
+					if (tool && catalogEntryShape(tool) !== shape) return true;
 				}
 				return false;
 			});
@@ -3134,9 +3106,6 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner.
 		const candidate = this.#derivePromptSurface();
-		const toolShapes = this.#promptSurfaceScope.run(candidate, () =>
-			this.#catalogToolShapes(activeToolNames, this.#toolRegistry),
-		);
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands),
 		);
@@ -3180,7 +3149,7 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
-				this.#promptToolShapes = toolShapes;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#recordPromptRoster(activeToolNames);
 				return true;
 			},
@@ -3209,9 +3178,6 @@ export class SessionTools {
 			// The roster's tool commands render the committed routes, not the live ones.
 			mcpRoutes: this.#promptSurface.mcpRoutes,
 		};
-		const toolShapes = this.#promptSurfaceScope.run(candidate, () =>
-			this.#catalogToolShapes(roster.toolNames, roster.tools),
-		);
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(roster.toolNames, roster.tools, roster.toolCommands),
 		);
@@ -3222,7 +3188,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#promptSurface = candidate;
-				this.#promptToolShapes = toolShapes;
+				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
@@ -3307,8 +3273,7 @@ export class SessionTools {
 	 *      as `apply_patch` to GPT-5 in apply_patch mode); a stale wire name would
 	 *      desync prompt guidance from actual tool routing. Likewise a flipped
 	 *      `readsSkillUris` changes skill catalog/URI guidance with identical
-	 *      names and descriptions, so it must rebuild too. When the prompt carries
-	 *      the full tool catalog, each tool's parameters and examples as well.
+	 *      names and descriptions, so it must rebuild too.
 	 *   3. The bounded mounted-MCP projection: escaped original-name labels,
 	 *      command names, and the omission flag in catalog order. These are
 	 *      the exact values rendered by the global command guidance; catalog
@@ -3322,16 +3287,17 @@ export class SessionTools {
 	 *      capability-less tools leaves this segment empty and the prompt stable.
 	 *
 	 * Settings-driven tool metadata is covered automatically: built-in tools that
-	 * depend on settings expose `description`/`label`/`parameters` via getters (see
-	 * `TaskTool`, `BashTool`, `EditTool`), and the signature reads them live on every
+	 * depend on settings expose `description`/`label` via getters (see `TaskTool`,
+	 * `SearchToolBm25Tool`, `EditTool`), and the signature reads them live on every
 	 * call - so a settings flip that mutates the rendered string differs the signature
-	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describePromptTool`
-	 * to cache per-tool strings without preserving this property. A settings change
-	 * that reaches no apply rebuilds through {@link refreshToolCatalog}.
+	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
+	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: memory instructions read from disk;
-	 * and SDK-init-time closure constants in `sdk.ts` (`eagerTasks`, `intentField`,
-	 * `mcpDiscoveryEnabled`). The
+	 * Inputs NOT covered: tool input schemas (a settings change that reshapes a tool
+	 * the committed catalog renders rebuilds through {@link refreshToolCatalog});
+	 * memory instructions read from disk;
+	 * and SDK-init-time closure constants in `sdk.ts` (`inlineToolDescriptors`,
+	 * `eagerTasks`, `intentField`, `mcpDiscoveryEnabled`). The
 	 * closure-captured ones cannot change at runtime regardless of skip behavior.
 	 * For everything else, callers must explicitly call {@link refreshBaseSystemPrompt}
 	 * after side-effecting changes; see the memory hooks and {@link syncAfterModelChange}.
@@ -3349,8 +3315,9 @@ export class SessionTools {
 		// Order-preserving join: any reorder must produce a different signature so
 		// the rebuild fires and the new tool list reaches the API.
 		const nameSegment = toolNames.join("\u0001");
-		const catalog = this.#rendersToolCatalog?.() === true;
-		const descriptionSegment = tools.map(tool => describePromptTool(tool, catalog)).join("\u0002");
+		const describeTool = (tool: AgentTool): string =>
+			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
+		const descriptionSegment = tools.map(describeTool).join("\u0002");
 		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
 		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
 		const mountedMCPRouteSegment = surface.mcpRoutes;

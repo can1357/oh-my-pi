@@ -1239,24 +1239,12 @@ export interface CreateAgentSessionResult {
 	subagentEventBus?: EventBus;
 }
 
-let cfgToolShapeInputs: Derived<Record<string, unknown>> | undefined;
+let cfgEverySetting: Derived<Record<string, unknown>> | undefined;
 
-/**
- * Every setting outside {@link cfgSystemPromptInputs} and {@link cfgSessionToolGates}, whose own
- * listeners rebuild or reconcile, keyed by id. Any of them may still reshape a tool the prompt's
- * catalog renders. Built on first use, once every setting is registered.
- */
-function toolShapeInputs(): Derived<Record<string, unknown>> {
-	if (cfgToolShapeInputs) return cfgToolShapeInputs;
-	const covered = new Set([...cfgSystemPromptInputs.sources, ...cfgSessionToolGates.sources]);
-	cfgToolShapeInputs = combine(
-		Object.fromEntries(
-			allSettings()
-				.filter(setting => !covered.has(setting))
-				.map(setting => [setting.id, setting]),
-		),
-	);
-	return cfgToolShapeInputs;
+/** Every registered setting, keyed by id; built on first use, once registration is complete. */
+function everySetting(): Derived<Record<string, unknown>> {
+	cfgEverySetting ??= combine(Object.fromEntries(allSettings().map(setting => [setting.id, setting])));
+	return cfgEverySetting;
 }
 
 export type DialectFormat = "auto" | "native" | Dialect;
@@ -4699,10 +4687,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
-		// Owned/in-band tool dialects (non-native) require the full functions-
-		// namespace catalog; native tool calling lets the compact name list suffice.
-		const resolveNativeTools = (): boolean =>
-			resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
 		// Wire descriptions are pruned only when the prompt actually carries the tool inventory;
 		// the initial build sets it before the agent exists, later rebuilds re-sync the agent.
 		let pruneToolDescriptions = false;
@@ -4927,7 +4911,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
-			const nativeTools = resolveNativeTools();
+			// Owned/in-band tool dialects (non-native) require the full functions-
+			// namespace catalog; native tool calling lets the compact name list suffice.
+			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(settings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -5033,17 +5019,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
-				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
+				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
-			const inventory = defaultPrompt.inlinedToolInventory;
-			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
+			const catalog = defaultPrompt.toolCatalog;
+			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
+			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
+				toolCatalog,
 			};
 		};
 
@@ -5207,7 +5195,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			toolCatalog: systemPromptToolCatalog,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6057,8 +6049,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
-			rendersToolCatalog: () => resolveInlineToolDescriptors() || !resolveNativeTools(),
 			systemPromptSources,
+			systemPromptToolCatalog,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
@@ -6157,16 +6149,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
 			}
 		});
-		// Any other setting can still reshape a tool the catalog renders (`task.steps` swaps
-		// the task parameter, `tools.maxTimeout` rewrites bash's `timeout`); the session
-		// rebuilds only when a rendered tool's description or parameters actually changed.
-		toolShapeInputs().listen(session, async () => {
-			try {
-				await session.refreshToolCatalog();
-			} catch (error) {
-				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
-			}
-		});
 		// Agent-level tool-call switches: the loop snapshots them per prompt run, so a
 		// change applies from the next run without splitting one response's schema/strip.
 		// The prompt listener above republishes the intent-field guidance.
@@ -6192,6 +6174,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A judge rejecting the account withdraws `find` (and its hints) once no native judge is left.
 			session.addDisposer(onJudgeRejection(modelRegistry, () => void reconcileGatedTools({ refreshPrompt: false })));
 		}
+		// Any setting can reshape a tool the prompt's catalog renders (`task.steps` swaps the
+		// task parameter, `tools.maxTimeout` rewrites bash's `timeout`, `eval.js` drops a
+		// language even where the roster stays fixed); the session rebuilds only when a
+		// rendered tool's description or parameters actually changed. Registered last, so the
+		// prompt-input refresh and tool-gate reconcile above settle the same change first.
+		everySetting().listen(session, async () => {
+			try {
+				await session.refreshToolCatalog();
+			} catch (error) {
+				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
+			}
+		});
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553).
