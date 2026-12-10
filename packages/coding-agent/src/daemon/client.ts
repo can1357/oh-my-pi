@@ -123,13 +123,22 @@ interface PendingRequest {
  */
 type DialMode = "probe" | "await" | "start";
 
+interface DaemonCapability {
+	kind: string;
+	version: number;
+}
+
 interface ConnectOptions {
 	/** Start the daemon when nothing answers. */
 	spawn: boolean;
-	/** Ask an older daemon to re-exec into this build. */
-	upgrade: boolean;
+	/** Ask an older daemon to re-exec, either unconditionally or only to supply a missing capability. */
+	upgrade: boolean | DaemonCapability;
+	/** Let synchronous bridges budget for the upgrade reply, re-exec and successor hello. */
+	onHandoff?: (waitMs: number) => void;
 	/** Re-dial after the connection drops while anything listens for events. */
 	reconnect: boolean;
+	/** Dial even without a token to distinguish an absent daemon from one that cannot authenticate us. */
+	strictProbe?: boolean;
 }
 
 interface Link {
@@ -713,11 +722,17 @@ class DaemonConnection implements DaemonClient {
 		} else {
 			// Never create anything for a daemon that may not exist.
 			const existing = await readToken();
-			if (!existing) throw new Error("No omp daemon is running");
-			token = existing;
+			if (!existing && !this.#options.strictProbe) throw new Error("No omp daemon is running");
+			token = existing ?? "";
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
-		if (this.#options.upgrade && isOlderBuild(link.welcome.daemon.build)) {
+		const { upgrade, onHandoff } = this.#options;
+		if (
+			upgrade &&
+			(upgrade === true || link.welcome.caps[upgrade.kind] !== upgrade.version) &&
+			isOlderBuild(link.welcome.daemon.build)
+		) {
+			onHandoff?.(UPGRADE_TIMEOUT_MS + 3 * START_TIMEOUT_MS + HELLO_TIMEOUT_MS);
 			link = await this.#upgrade(link, token);
 		}
 		const reconnected = this.#connectedOnce;
@@ -791,14 +806,17 @@ class DaemonConnection implements DaemonClient {
 	/** Ask an older daemon to re-exec into this build, then dial its successor. */
 	async #upgrade(link: Link, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
+		let accepted = false;
 		try {
 			// This upgrade is part of connecting; waiting for a connection here would await itself.
 			const result = await this.#sendRequest(link.conn, { op: "upgrade" });
 			// The daemon stays, nothing closes: it does not consider this build newer, or it is busy.
 			if (!result.reexec) {
-				if (upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
+				// Capability probes close an incompatible link; only a persistent upgrading client retries on it.
+				if (this.#options.upgrade === true && upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
 				return link;
 			}
+			accepted = true;
 		} catch (error) {
 			// Another client's upgrade is under way, or the daemon dropped the connection before answering.
 			logger.debug("Daemon upgrade request ended without an answer", { error: toError(error).message });
@@ -816,9 +834,10 @@ class DaemonConnection implements DaemonClient {
 		// A re-exec keeps the PID and comes back on the same endpoint; spawning now could
 		// win its lock and orphan the units it carries across. Windows has no exec: the
 		// old daemon exits and a fresh one must be spawned.
+		const mayStartSuccessor = this.#options.spawn || accepted;
 		let next: Link;
-		if (process.platform === "win32" || !this.#options.spawn) {
-			next = await this.#establish(token, this.#options.spawn ? "start" : "await");
+		if (process.platform === "win32" || !mayStartSuccessor) {
+			next = await this.#establish(token, mayStartSuccessor ? "start" : "await");
 		} else {
 			try {
 				next = await this.#establish(token, "await");
@@ -1278,17 +1297,35 @@ export async function closeDaemonClient(): Promise<void> {
 }
 
 /**
- * Connect to a daemon that is already running: no spawn, no upgrade, no
- * reconnect, no token creation. Resolves undefined when none answers; the
- * caller closes the client.
+ * Connect only if a daemon is running. A capability probe asks an older, incompatible daemon for
+ * a handoff and checks the successor; a plain probe never upgrades. If the daemon declines or still
+ * lacks the capability, return undefined. Only an accepted handoff may start a replacement.
+ * The caller closes the client. Strict probes propagate timeouts, permission and handshake errors.
  */
-export async function probeDaemon(): Promise<DaemonClient | undefined> {
-	const client = new DaemonConnection({ spawn: false, upgrade: false, reconnect: false });
+export async function probeDaemon(options?: {
+	strict?: boolean;
+	capability?: DaemonCapability;
+	/** Called before requesting a capability handoff, with its bounded wait in milliseconds. */
+	onHandoff?: (waitMs: number) => void;
+}): Promise<DaemonClient | undefined> {
+	const client = new DaemonConnection({
+		spawn: false,
+		upgrade: options?.capability ?? false,
+		onHandoff: options?.onHandoff,
+		reconnect: false,
+		strictProbe: options?.strict,
+	});
 	try {
 		await client.connect();
+		const capability = options?.capability;
+		if (capability && client.welcome.caps[capability.kind] !== capability.version) {
+			client.close();
+			return undefined;
+		}
 		return client;
-	} catch {
+	} catch (error) {
 		client.close();
+		if (options?.strict && !isEnoent(error) && !hasFsCode(error, "ECONNREFUSED")) throw error;
 		return undefined;
 	}
 }

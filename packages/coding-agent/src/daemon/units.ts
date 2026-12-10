@@ -532,6 +532,12 @@ export class UnitTable {
 		return caps;
 	}
 
+	/** Whether a module still owns live state it cannot transfer to the next daemon image. */
+	blocksUpgrade(): boolean {
+		for (const module of this.#modules.values()) if (module.blocksUpgrade?.()) return true;
+		return false;
+	}
+
 	/** Initialize every module; a module whose init throws is logged and left serving without it. */
 	async #initModules(): Promise<void> {
 		for (const module of this.#modules.values()) {

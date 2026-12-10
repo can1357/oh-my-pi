@@ -19,6 +19,7 @@
 - Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
+- `omp mv` pauses live sessions through the daemon and resumes them at the new location without killing their processes. If an older daemon lacks session leases, OMP requests a handoff first. Without a compatible daemon, saving and moving still work without cross-process coordination.
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 - `find` states the search once per judge request instead of repeating it, and each file's name, in every file and passage question, so judge requests carry fewer input tokens
 - Table charts state the table's framing once per judge request instead of in every question, so their judge requests carry fewer input tokens

@@ -11,6 +11,7 @@ import { mutexModule } from "./mutex";
 import { perfModule } from "./perf";
 import { predictModule } from "./predict";
 import { providerSlotsModule } from "./provider-slots";
+import { sessionLeasesModule } from "./session-leases";
 import { speechModule } from "./speech";
 import { transcriptsModule } from "./transcripts";
 
@@ -28,4 +29,5 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
 	transcriptsModule,
 	perfModule,
 	judgmentModule,
+	sessionLeasesModule,
 ];

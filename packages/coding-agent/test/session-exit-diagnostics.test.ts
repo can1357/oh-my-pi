@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -194,6 +195,7 @@ describe("session exit diagnostics", () => {
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
+		await using daemon = await IsolatedDaemon.running();
 		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");
 		const creator = SessionManager.create(dir.path(), dir.path());
 		creator.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
