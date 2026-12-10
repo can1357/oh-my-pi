@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Foveated snapcompact archives now respect per-reader maximum frame-size limits for dense middle frames, keeping 2048px Gemini middle frames legible (`256x93`) instead of rendering `8on16-bw` (`256x128`) grids.
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

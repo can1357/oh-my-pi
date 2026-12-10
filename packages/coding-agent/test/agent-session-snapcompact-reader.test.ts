@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -131,7 +132,7 @@ function startSession(
 	settings?: Record<string, unknown>,
 ): harness.TestSession {
 	const registry = harness.createTestRegistry();
-	for (const provider of ["openai", "fireworks", "opencode-go", "google"])
+	for (const provider of ["openai", "fireworks", "opencode-go", "google", "google-custom"])
 		registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
 	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
@@ -317,6 +318,38 @@ describe("snapcompact archive read by another model", () => {
 			await turn(reader, archiveModel, { contains: [REASONING], frames: "original" });
 		},
 	);
+
+	it("does not serve a cached dense-middle render to a reader whose dense shape forbids it", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept.", timestamp: Date.now() });
+		const text = Array.from({ length: 8_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n");
+		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+		const archive = { frames: [frame], text, textHead: "", textTail: "", totalChars: text.length, truncatedChars: 0 };
+		sessionManager.appendCompaction("Archived.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+			preserveData: { snapcompact: archive },
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept." }]));
+		const { identity: _id, ...base } = getBundledModel("google", "gemini-3.5-flash")!;
+		const geminiNeon = buildModel({ ...base, provider: "google-custom", id: "gemini-4-neon" });
+		const gemma = buildModel({
+			...base,
+			provider: "google-custom",
+			id: "gemma-3-27b-it",
+			snapcompactShape: { variant: "8on22-bw", frameSize: 2048 },
+		});
+		const { session, mock } = startSession(sessionManager, gemma, {
+			"compaction.enabled": false,
+			"contextPromotion.enabled": false,
+		});
+		await session.prompt("Warm.");
+		expect(requestContent(mock.calls.at(-1)?.context.messages).text).toContain("up to 128 rows tall");
+		await session.setModel(geminiNeon);
+		await session.prompt("Read.");
+		const geminiText = requestContent(mock.calls.at(-1)?.context.messages).text;
+		expect(geminiText).toContain("up to 93 rows tall");
+		expect(geminiText).not.toContain("128 rows tall");
+	});
 
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
 		const reader = await setup(gpt);

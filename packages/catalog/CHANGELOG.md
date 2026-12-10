@@ -15,6 +15,10 @@
 
 - Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
