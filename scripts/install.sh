@@ -276,7 +276,7 @@ c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
 # release with a signed manifest when that release ships (a placeholder until
 # then: nothing older is signed); after that scripts/release.ts raises it to the
 # newest release of an earlier minor line whenever it cuts a stable one.
-OMP_VERSION_FLOOR="19.3.0"
+OMP_VERSION_FLOOR="19.4.11"
 
 # Whether version $1 is at least $2, comparing major.minor.patch numerically.
 version_at_least() {

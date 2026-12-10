@@ -289,7 +289,7 @@ $StencilReleaseKeyExponent = "AQAB"
 # release with a signed manifest when that release ships (a placeholder until
 # then: nothing older is signed); after that scripts/release.ts raises it to the
 # newest release of an earlier minor line whenever it cuts a stable one.
-$OmpVersionFloor = "19.3.0"
+$OmpVersionFloor = "19.4.11"
 
 # The body of $Uri, read into memory and refused once it exceeds $Limit bytes,
 # so a hostile server cannot stream an unbounded file before the signature check.
