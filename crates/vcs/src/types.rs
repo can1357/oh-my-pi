@@ -199,6 +199,31 @@ pub struct TreeEntry {
 	pub mode: u32,
 }
 
+/// Entry kind inside a git tree object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNodeKind {
+	Blob,
+	Tree,
+	Symlink,
+	Submodule,
+}
+
+/// Metadata for a single entry inside a git tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeEntryInfo {
+	pub kind: TreeNodeKind,
+	/// Blob or symlink byte size (`0` for trees and submodules).
+	pub size: u64,
+}
+
+/// One immediate child entry of a git tree directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeDirEntry {
+	pub name: String,
+	pub kind: TreeNodeKind,
+	pub mode: u32,
+}
+
 /// Per-file added/removed line counts (`diff --numstat`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumstatEntry {

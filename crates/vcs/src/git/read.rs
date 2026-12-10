@@ -16,7 +16,8 @@ use crate::{
 	error::{Error, Result},
 	types::{
 		CommitAuthor, CommitDetails, HeadState, LogEntry, LogOptions, ShowResult, StatusOptions,
-		StatusSummary, TreeEntry, UntrackedMode, WorktreeEntry,
+		StatusSummary, TreeDirEntry, TreeEntry, TreeEntryInfo, TreeNodeKind, UntrackedMode,
+		WorktreeEntry,
 	},
 };
 
@@ -1233,6 +1234,151 @@ impl GitRepo {
 		))
 	}
 
+	fn resolve_commit_tree<'a>(
+		&self,
+		rev: &str,
+		repo: &'a gix::Repository,
+	) -> Result<gix::Tree<'a>> {
+		let id = if rev.len() == repo.object_hash().len_in_hex()
+			&& rev.as_bytes().iter().all(u8::is_ascii_hexdigit)
+		{
+			gix::ObjectId::from_hex(rev.as_bytes())
+				.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+		} else {
+			let Some(sha) = self.resolve_ref(rev)? else {
+				return Err(Error::ObjectNotFound { spec: rev.to_owned() });
+			};
+			gix::ObjectId::from_hex(sha.as_bytes())
+				.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?
+		};
+		let object = repo
+			.find_object(id)
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })?;
+		object
+			.peel_to_tree()
+			.map_err(|_| Error::ObjectNotFound { spec: rev.to_owned() })
+	}
+
+	fn lookup_tree_entry<'a>(
+		repo: &'a gix::Repository,
+		root: gix::Tree<'a>,
+		rel: &str,
+	) -> Result<Option<gix::objs::tree::Entry>> {
+		let mut tree = root;
+		let mut segments = rel.split('/').filter(|seg| !seg.is_empty()).peekable();
+		while let Some(seg) = segments.next() {
+			let Some(entry) = tree.find_entry(seg) else {
+				return Ok(None);
+			};
+			if segments.peek().is_none() {
+				return Ok(Some(gix::objs::tree::Entry {
+					mode:     entry.mode(),
+					filename: entry.filename().to_owned(),
+					oid:      entry.oid().to_owned(),
+				}));
+			}
+			if !entry.mode().is_tree() {
+				return Ok(None);
+			}
+			tree = repo
+				.find_tree(entry.oid())
+				.map_err(|err| Error::backend("git tree", err))?;
+		}
+		Ok(None)
+	}
+
+	/// Inspect a single entry in the tree at `rev` without reading blob bytes.
+	pub fn tree_entry_info(&self, rev: &str, path: &str) -> Result<Option<TreeEntryInfo>> {
+		let Some(clean) = normalize_tree_path(path) else {
+			return Ok(None);
+		};
+		let repo = self.gix_objects()?;
+		let tree = self.resolve_commit_tree(rev, &repo)?;
+		if clean.is_empty() {
+			return Ok(Some(TreeEntryInfo { kind: TreeNodeKind::Tree, size: 0 }));
+		}
+		let Some(entry) = Self::lookup_tree_entry(&repo, tree, &clean)? else {
+			return Ok(None);
+		};
+		let kind = entry_kind(entry.mode);
+		let size = match kind {
+			TreeNodeKind::Blob | TreeNodeKind::Symlink => repo
+				.try_find_header(entry.oid)
+				.ok()
+				.flatten()
+				.map_or(0, |header| header.size()),
+			TreeNodeKind::Tree | TreeNodeKind::Submodule => 0,
+		};
+		Ok(Some(TreeEntryInfo { kind, size }))
+	}
+
+	/// List immediate children of a directory inside the tree at `rev`, sorted
+	/// by name.
+	pub fn read_tree_dir(&self, rev: &str, dir_path: &str) -> Result<Vec<TreeDirEntry>> {
+		let Some(clean) = normalize_tree_path(dir_path) else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{dir_path}") });
+		};
+		let repo = self.gix_objects()?;
+		let root_tree = self.resolve_commit_tree(rev, &repo)?;
+		let target_tree = if clean.is_empty() {
+			root_tree
+		} else {
+			let Some(entry) = Self::lookup_tree_entry(&repo, root_tree, &clean)? else {
+				return Err(Error::ObjectNotFound { spec: format!("{rev}:{dir_path}") });
+			};
+			if entry.mode.kind() != gix::objs::tree::EntryKind::Tree {
+				return Err(Error::backend("git tree", format!("{rev}:{dir_path} is not a directory")));
+			}
+			repo
+				.find_tree(entry.oid)
+				.map_err(|err| Error::backend("git tree", err))?
+		};
+		let mut entries = Vec::new();
+		for item in target_tree.iter() {
+			let item = item.map_err(|err| Error::backend("git tree", err))?;
+			entries.push(TreeDirEntry {
+				name: item.filename().to_str_lossy().into_owned(),
+				kind: entry_kind(item.mode()),
+				mode: u32::from(item.mode().value()),
+			});
+		}
+		entries.sort_by(|a, b| a.name.cmp(&b.name));
+		Ok(entries)
+	}
+
+	/// Read a blob or symlink target inside the tree at `rev`, optionally capped
+	/// at `max_bytes`.
+	pub fn read_tree_blob(
+		&self,
+		rev: &str,
+		path: &str,
+		max_bytes: Option<usize>,
+	) -> Result<ShowResult> {
+		let Some(clean) = normalize_tree_path(path) else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		};
+		if clean.is_empty() {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		}
+		let repo = self.gix_objects()?;
+		let root_tree = self.resolve_commit_tree(rev, &repo)?;
+		let Some(entry) = Self::lookup_tree_entry(&repo, root_tree, &clean)? else {
+			return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") });
+		};
+		match entry.mode.kind() {
+			gix::objs::tree::EntryKind::Blob
+			| gix::objs::tree::EntryKind::BlobExecutable
+			| gix::objs::tree::EntryKind::Link => {},
+			_ => return Err(Error::ObjectNotFound { spec: format!("{rev}:{path}") }),
+		}
+		let mut blob = repo
+			.find_object(entry.oid)
+			.map_err(|_| Error::ObjectNotFound { spec: format!("{rev}:{path}") })?
+			.try_into_blob()
+			.map_err(|_| Error::ObjectNotFound { spec: format!("{rev}:{path}") })?;
+		Ok(cap_bytes(blob.take_data(), max_bytes))
+	}
+
 	/// Whether a change of repo-relative `path` (`/`-separated) from `before`
 	/// to `after` (`None`: no file) is exactly what HEAD's latest move did to
 	/// it, as `checkout`, `switch`, `reset`, `merge`, `pull`, `clone` and
@@ -1713,6 +1859,29 @@ fn parse_commit_details(raw: &str) -> CommitDetails {
 }
 pub(crate) fn literal_pathspec(path: &str) -> String {
 	format!(":(literal){path}")
+}
+fn normalize_tree_path(path: &str) -> Option<String> {
+	let mut parts = Vec::new();
+	for segment in path.split('/') {
+		if segment.is_empty() || segment == "." {
+			continue;
+		}
+		if segment == ".." {
+			return None;
+		}
+		parts.push(segment);
+	}
+	Some(parts.join("/"))
+}
+const fn entry_kind(mode: gix::objs::tree::EntryMode) -> TreeNodeKind {
+	match mode.kind() {
+		gix::objs::tree::EntryKind::Tree => TreeNodeKind::Tree,
+		gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable => {
+			TreeNodeKind::Blob
+		},
+		gix::objs::tree::EntryKind::Link => TreeNodeKind::Symlink,
+		gix::objs::tree::EntryKind::Commit => TreeNodeKind::Submodule,
+	}
 }
 
 fn path_matches(path: &str, wanted: &str) -> bool {
@@ -2569,6 +2738,98 @@ mod tests {
 				.collect::<Vec<_>>(),
 			vec!["feat: add src/a.txt on side"]
 		);
+		Ok(())
+	}
+
+	#[test]
+	fn tree_entry_dir_and_blob_read_in_process() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("sub/deep"))?;
+		fs::write(root.join("README.md"), "hello\n")?;
+		fs::write(root.join("sub/file.txt"), "0123456789")?;
+		fs::write(root.join("sub/deep/leaf.txt"), "leaf\n")?;
+		#[cfg(unix)]
+		std::os::unix::fs::symlink("file.txt", root.join("sub/link"))?;
+		git(root, &["add", "."])?;
+		git(root, &["commit", "-m", "tree fixture"])?;
+
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Tree, size: 0 })
+		);
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "sub/file.txt")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Blob, size: 10 })
+		);
+		assert_eq!(repo.tree_entry_info("HEAD", "missing.txt")?, None);
+		#[cfg(unix)]
+		assert_eq!(
+			repo.tree_entry_info("HEAD", "sub/link")?,
+			Some(TreeEntryInfo { kind: TreeNodeKind::Symlink, size: 8 })
+		);
+
+		let root_entries = repo.read_tree_dir("HEAD", "")?;
+		assert_eq!(
+			root_entries
+				.iter()
+				.map(|e| (e.name.as_str(), e.kind))
+				.collect::<Vec<_>>(),
+			vec![("README.md", TreeNodeKind::Blob), ("sub", TreeNodeKind::Tree)]
+		);
+		let sub_entries = repo.read_tree_dir("HEAD", "sub")?;
+		#[cfg(unix)]
+		assert_eq!(
+			sub_entries
+				.iter()
+				.map(|e| (e.name.as_str(), e.kind))
+				.collect::<Vec<_>>(),
+			vec![
+				("deep", TreeNodeKind::Tree),
+				("file.txt", TreeNodeKind::Blob),
+				("link", TreeNodeKind::Symlink),
+			]
+		);
+
+		let full = repo.read_tree_blob("HEAD", "sub/file.txt", None)?;
+		assert!(!full.truncated);
+		assert_eq!(full.bytes, b"0123456789");
+
+		let capped = repo.read_tree_blob("HEAD", "sub/file.txt", Some(4))?;
+		assert!(capped.truncated);
+		assert_eq!(capped.bytes, b"0123");
+		assert!(repo.read_tree_blob("HEAD", "missing.txt", None).is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn lookup_beneath_blob_or_gitlink_returns_none() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::write(root.join("blob.txt"), "hello\n")?;
+		git(root, &["add", "blob.txt"])?;
+		git(root, &["commit", "-m", "initial"])?;
+		let sub_sha = git(root, &["rev-parse", "HEAD"])?;
+		git(root, &[
+			"update-index",
+			"--add",
+			"--cacheinfo",
+			&format!("160000,{},submod", sub_sha.trim()),
+		])?;
+		git(root, &["commit", "-m", "blob and gitlink"])?;
+
+		assert_eq!(repo.tree_entry_info("HEAD", "blob.txt/child")?, None);
+		assert_eq!(repo.tree_entry_info("HEAD", "submod/child")?, None);
+		assert!(repo.read_tree_dir("HEAD", "blob.txt/child").is_err());
+		assert!(repo.read_tree_dir("HEAD", "submod/child").is_err());
+		assert!(matches!(
+			repo.read_tree_blob("HEAD", "blob.txt/child", None),
+			Err(Error::ObjectNotFound { .. })
+		));
+		assert!(matches!(
+			repo.read_tree_blob("HEAD", "submod/child", None),
+			Err(Error::ObjectNotFound { .. })
+		));
 		Ok(())
 	}
 }
