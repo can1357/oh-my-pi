@@ -105,6 +105,8 @@ export class AgentOutputManager {
 		} catch {
 			files = []; // The local artifact directory may not exist on this host yet.
 		}
+		const preparing = this.#sessionStorage?.prepare?.({ type: "directory", path: dir });
+		if (preparing) await preparing;
 		const transcripts = this.#sessionStorage?.listFilesSync(dir, "*.jsonl");
 		if (transcripts) for (const transcript of transcripts) files.push(path.basename(transcript));
 

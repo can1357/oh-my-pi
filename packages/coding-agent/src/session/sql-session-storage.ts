@@ -1,9 +1,10 @@
 import {
 	IndexedSessionStorage,
+	type IndexedSessionStorageOptions,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
-import { SessionWriteConflictError } from "./session-storage";
+import { sessionScopeContains, type SessionStorageScope, SessionWriteConflictError } from "./session-storage";
 import { enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
@@ -43,7 +44,7 @@ export interface SqlSessionStorageResult extends Array<unknown> {
 	affectedRows?: number;
 }
 
-export interface SqlSessionStorageOptions {
+export interface SqlSessionStorageOptions extends IndexedSessionStorageOptions {
 	/** Connected `Bun.SQL` instance (PostgreSQL, MySQL, or SQLite). */
 	client: SqlSessionStorageClient;
 	/**
@@ -84,7 +85,7 @@ interface DialectQueries {
 	delete: string;
 	/** Move a row from one path to another. */
 	rename: string;
-	/** Warm the synchronous index without transferring full content. */
+	/** Size/title projection shared by whole-index and scoped metadata reads. */
 	loadIndex: string;
 	/** Read the full content for the async `readText` surface. */
 	readFull: string;
@@ -92,8 +93,11 @@ interface DialectQueries {
 	readSlices: string;
 }
 
-interface IndexRow {
+interface PathRow {
 	path: string;
+}
+
+interface IndexRow extends PathRow {
 	byte_len: number | bigint | string;
 	mtime_ms: number | bigint | string;
 	title?: string | null;
@@ -112,6 +116,8 @@ interface SliceRow {
 
 const DEFAULT_TABLE = "omp_session_files";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+/** Below SQLite's legacy 999-parameter limit; also bounds scoped metadata query payloads on remote engines. */
+const INDEX_PATH_BATCH_SIZE = 500;
 const utf8Decoder = new TextDecoder("utf-8");
 
 function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapter {
@@ -233,6 +239,17 @@ function isDuplicateColumnError(error: unknown): boolean {
 	return message.includes("duplicate column") || message.includes("already exists");
 }
 
+function indexEntries(rows: IndexRow[]): SessionStorageIndexEntry[] {
+	return rows.map(row => ({
+		path: row.path,
+		size: rowNumber(row.byte_len),
+		mtimeMs: rowNumber(row.mtime_ms),
+		title: row.title ?? undefined,
+		titleSource: rowTitleSource(row.title_source),
+		titleUpdatedAt: row.title_updated_at ?? undefined,
+	}));
+}
+
 function decodeSqlBytes(value: unknown): string {
 	if (value === null || value === undefined) return "";
 	if (typeof value === "string") return value;
@@ -255,8 +272,13 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
 
-	constructor(backend: SessionStorageBackend, adapter: SqlSessionStorageAdapter, table: string) {
-		super(backend);
+	constructor(
+		backend: SessionStorageBackend,
+		adapter: SqlSessionStorageAdapter,
+		table: string,
+		options: IndexedSessionStorageOptions = {},
+	) {
+		super(backend, options);
 		this.#adapter = adapter;
 		this.#table = table;
 	}
@@ -264,11 +286,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * Apply the dialect-correct DDL (unless `createTable: false` is set) and warm
 	 * the metadata index with every existing row. Must be awaited before passing
-	 * the storage into `SessionManager.create()`.
+	 * the storage into `SessionManager.create()`. With `scopedMetadata: true`,
+	 * metadata is instead read on demand, scope by scope.
 	 */
 	static async create(options: SqlSessionStorageOptions): Promise<SqlSessionStorage> {
 		const backend = new SqlSessionStorageBackend(options);
-		const storage = new SqlSessionStorage(backend, backend.adapter, backend.table);
+		const storage = new SqlSessionStorage(backend, backend.adapter, backend.table, options);
 		await storage.initialize();
 		return storage;
 	}
@@ -323,15 +346,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		const rows = (await this.#client.unsafe(this.#q.loadIndex)) as IndexRow[];
-		return rows.map(row => ({
-			path: row.path,
-			size: rowNumber(row.byte_len),
-			mtimeMs: rowNumber(row.mtime_ms),
-			title: row.title ?? undefined,
-			titleSource: rowTitleSource(row.title_source),
-			titleUpdatedAt: row.title_updated_at ?? undefined,
-		}));
+		return indexEntries((await this.#client.unsafe(this.#q.loadIndex)) as IndexRow[]);
+	}
+
+	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
+		const postgres = this.#adapter === "postgres";
+		if (scope.type === "path") {
+			const query = `${this.#q.loadIndex} WHERE path = ${postgres ? "$1" : "?"}`;
+			return indexEntries((await this.#client.unsafe(query, [scope.path])) as IndexRow[]);
+		}
+		const cwd = process.cwd();
+		// Raw keys may be relative or contain dot segments, so a literal prefix
+		// match would miss legacy aliases: read every key identifier, then fetch
+		// metadata only for the covered ones. Keep the table order of the whole
+		// metadata read: SQLite's covering path index and PostgreSQL's index-only
+		// scan would otherwise change alias and ancestor selection.
+		const order = this.#adapter === "sqlite" ? " NOT INDEXED" : postgres ? " ORDER BY ctid" : " ORDER BY path";
+		const candidates = (await this.#client.unsafe(`SELECT path FROM ${this.#table}${order}`)) as PathRow[];
+		const paths = candidates.filter(row => sessionScopeContains(scope, row.path, cwd)).map(row => row.path);
+		const byPath = new Map<string, SessionStorageIndexEntry>();
+		for (let offset = 0; offset < paths.length; offset += INDEX_PATH_BATCH_SIZE) {
+			const batch = paths.slice(offset, offset + INDEX_PATH_BATCH_SIZE);
+			const list = batch.map((_, index) => (postgres ? `$${index + 1}` : "?")).join(", ");
+			const query = `${this.#q.loadIndex} WHERE path IN (${list})`;
+			for (const entry of indexEntries((await this.#client.unsafe(query, batch)) as IndexRow[])) {
+				byPath.set(entry.path, entry);
+			}
+		}
+		const entries: SessionStorageIndexEntry[] = [];
+		for (const key of paths) {
+			const entry = byPath.get(key);
+			if (entry) entries.push(entry);
+		}
+		return entries;
 	}
 
 	async readFull(path: string): Promise<string | null> {

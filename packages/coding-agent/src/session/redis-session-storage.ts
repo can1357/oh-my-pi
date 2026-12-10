@@ -1,10 +1,11 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
+	type IndexedSessionStorageOptions,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
-import { SessionWriteConflictError } from "./session-storage";
+import { sessionScopeContains, type SessionStorageScope, SessionWriteConflictError } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
 /**
@@ -28,7 +29,7 @@ export interface RedisSessionStorageClient {
 	hdel(key: string, ...fields: string[]): Promise<unknown>;
 }
 
-export interface RedisSessionStorageOptions {
+export interface RedisSessionStorageOptions extends IndexedSessionStorageOptions {
 	/** A connected `bun:redis` RedisClient (or any compatible adapter). */
 	client: RedisSessionStorageClient;
 	/**
@@ -39,7 +40,8 @@ export interface RedisSessionStorageOptions {
 	 */
 	prefix?: string;
 	/**
-	 * Maximum number of keys returned per SCAN batch when warming the metadata index.
+	 * Maximum number of keys returned per SCAN batch when warming the metadata index
+	 * or loading a scoped directory.
 	 * Default 500.
 	 */
 	scanCount?: number;
@@ -77,6 +79,10 @@ const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
+
+const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
+if redis.call("EXISTS", KEYS[1]) == 0 then return {} end
+return {redis.call("STRLEN", KEYS[1]), redis.call("HGET", KEYS[2], ARGV[1]), redis.call("HGET", KEYS[3], ARGV[1])}`;
 
 /** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
 function literalGlob(text: string): string {
@@ -118,9 +124,10 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 	 * prefix and return the ready-to-use storage. Must be awaited before passing
 	 * the storage into `SessionManager.create()` so synchronous lookups (session
 	 * resume, recent sessions, EPERM-backup recovery) see the existing keyspace.
+	 * With `scopedMetadata: true`, metadata is instead read on demand, scope by scope.
 	 */
 	static async create(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
-		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options));
+		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options), options);
 		await storage.initialize();
 		return storage;
 	}
@@ -130,11 +137,20 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: RedisSessionStorageClient;
 	readonly #prefix: string;
 	readonly #scanCount: number;
+	readonly #scopedMetadata: boolean;
+	/**
+	 * Scoped mode: the mtime every read gives a key without a stored one, fixed
+	 * at the first read. The default store's single whole-index load gives all
+	 * such keys one load time; separate path, directory and whole reads must
+	 * keep them tied in the same way.
+	 */
+	#scopedFallbackMtimeMs: number | undefined;
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
 		this.#prefix = options.prefix ?? DEFAULT_PREFIX;
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
+		this.#scopedMetadata = options.scopedMetadata === true;
 	}
 
 	init(): Promise<void> {
@@ -156,7 +172,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			for (const key of batch) seen.add(key);
 		} while (cursor !== "0");
 
-		const fallbackMtimeMs = Date.now();
+		const fallbackMtimeMs = this.#scopedMetadata ? (this.#scopedFallbackMtimeMs ??= Date.now()) : Date.now();
 		return Promise.all(
 			Array.from(seen, async key => {
 				const path = key.slice(filePrefix.length);
@@ -174,6 +190,62 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				};
 			}),
 		);
+	}
+
+	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
+		const fallbackMtimeMs = (this.#scopedFallbackMtimeMs ??= Date.now());
+		if (scope.type === "path") {
+			const row = await this.#readIndexPath(scope.path, fallbackMtimeMs);
+			return row ? [row] : [];
+		}
+		const cwd = process.cwd();
+		const filePrefix = this.#fileKey("");
+		const pattern = `${literalGlob(filePrefix)}*`;
+		const seen = new Set<string>();
+		const rows: SessionStorageIndexEntry[] = [];
+		// Raw keys may be relative or contain dot segments, so a literal prefix
+		// match would miss legacy aliases: scan every owned key identifier, then
+		// read metadata only for the covered ones. MATCH does not bound Redis's
+		// keyspace traversal.
+		let cursor = "0";
+		do {
+			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+			cursor = next;
+			const paths: string[] = [];
+			for (const key of batch) {
+				const file = key.slice(filePrefix.length);
+				if (seen.has(file) || !sessionScopeContains(scope, file, cwd)) continue;
+				seen.add(file);
+				paths.push(file);
+			}
+			for (const row of await Promise.all(paths.map(file => this.#readIndexPath(file, fallbackMtimeMs)))) {
+				if (row) rows.push(row);
+			}
+		} while (cursor !== "0");
+		return rows;
+	}
+
+	/** One key's size and metadata, read atomically; undefined when the key does not exist. */
+	async #readIndexPath(path: string, fallbackMtimeMs: number): Promise<SessionStorageIndexEntry | undefined> {
+		const result = await this.#client.send("EVAL", [
+			READ_INDEX_SCRIPT,
+			"3",
+			this.#fileKey(path),
+			this.#metaKey(),
+			this.#titleMetaKey(),
+			path,
+		]);
+		if (!Array.isArray(result) || result.length === 0) return undefined;
+		const mtimeMs = typeof result[1] === "string" ? Number(result[1]) : Number.NaN;
+		const title = decodeTitleMeta(typeof result[2] === "string" ? result[2] : undefined);
+		return {
+			path,
+			size: Number(result[0]),
+			mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
+			title: title?.title,
+			titleSource: title?.source,
+			titleUpdatedAt: title?.updatedAt,
+		};
 	}
 
 	readFull(path: string): Promise<string | null> {

@@ -699,6 +699,53 @@ Implementations and adapters:
 
 `SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
 
+### Opt-in SQL and Redis metadata scopes
+
+SQL and Redis storage load their whole metadata index (path, size, mtime, title) when created. That default is
+unchanged: `SessionManager.create(cwd, sessionDir, storage)`, synchronous reads, writer errors and whole `refresh()`
+behave as before, and no SDK code needs to change.
+
+Pass `scopedMetadata: true` to `SqlSessionStorage.create()` or `RedisSessionStorage.create()` to load metadata on
+demand instead. Creation then reads no metadata:
+
+```ts
+const storage = await SqlSessionStorage.create({ client, scopedMetadata: true });
+const manager = SessionManager.create(cwd, sessionDir, storage);
+await manager.ensureOnDisk();
+manager.appendMessage({ role: "user", content: "Saved in scoped storage", timestamp: Date.now() });
+await manager.flush();
+```
+
+- `SessionManager`, session listing, resume, the loader and subagent transcript discovery (registry restore,
+  `/export`, `/dump`, subagent output ids) load the scope they read first. Manager writes wait for it in the
+  existing write queues and keep the body they captured across branching and snapshot restoration. As for other
+  deferred SQL/Redis writes, `flushSync()` cannot confirm remote durability; await `flush()`, `close()` or storage
+  `drain()`. `createAgentSession` loads a supplied manager's directory and file before it uses them, and
+  `manager.prepareStorage()` does the same without writing a lazy session.
+- A synchronous read of a scope that is not loaded (`existsSync`, `existsConfirmedSync`, `statSync`,
+  `listFilesSync`, `openWriter`) throws `SessionIndexScopeError`; it never reports a stored file as absent. Await
+  `storage.load({ type: "path", path })` for one exact key, or `storage.load({ type: "directory", path })` for a
+  directory and everything below it. Omitting the scope loads the whole index.
+- `load(scope)` reads a scope once. `refresh(scope)` reads it again and leaves other loaded scopes alone. A path
+  keeps this storage's own state when its change to that path was confirmed during the read or is still in flight;
+  a change that failed takes the stored row. Neither consumes a queued write failure: `flush()` or `drain()` still
+  reports it. Relative keys belong to a directory by the current cwd, so load the directory again after `chdir`.
+- Directory listings keep raw alias keys and the backend's row order. `listFilesSync` keeps its matching rules:
+  only `*` and `*.<suffix>` are wildcards, every other pattern is literal.
+- Exact-path reads are keyed. A directory load is not: SQL reads every key in the table, then the metadata of the
+  keys in the directory, in batches; Redis scans every key under its prefix, then runs one script per key in the
+  directory that reads its size (`STRLEN`) and metadata. A directory load skips the whole size and title transfer of
+  the default load and the size reads of unrelated files, but its cost grows with the total number of keys.
+  Artifact-aware deletion loads the whole index, so it still removes every key under the raw artifact prefix.
+- Backends without scoped reads (custom `SessionStorageBackend` implementations without `loadIndexScope`) load the
+  whole index at creation even when the option is set. File and memory storage have no such option.
+
+Global listing and resume answers are the same in both modes. So is `moveTo()`, which renames the transcript and
+its artifact directory on the local filesystem: a session not yet written moves, and its first write lands at the
+destination, but a transcript already stored in SQL or Redis is not there, so the move fails with `ENOENT` and the
+session, its draft and its artifacts stay at the source. Neither mode changes the stored schema or the session
+format.
+
 ### Manual storage maintenance
 
 `omp gc` previews maintenance by default; `--apply` is required to sweep unreferenced blobs, archive eligible cold sessions, checkpoint database WALs, or prune stale state. Storage maintenance is separate from model-context compaction.

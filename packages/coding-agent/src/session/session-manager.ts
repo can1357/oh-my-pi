@@ -1647,6 +1647,12 @@ export class SessionManager {
 			.then(async () => {
 				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return;
 				if (this.#diskFailure && !options.ignorePriorError) throw this.#diskFailure;
+				const preparing = this.#sessionFile && this.#storage.prepare?.({ type: "path", path: this.#sessionFile });
+				if (preparing) {
+					await preparing;
+					if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return;
+					if (this.#diskFailure && !options.ignorePriorError) throw this.#diskFailure;
+				}
 				await work();
 			});
 
@@ -1890,12 +1896,20 @@ export class SessionManager {
 	 */
 	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
+		// Scoped metadata can defer the publish past a session switch: the
+		// outcome then belongs to the session that queued it, not this one.
+		const owner = this.#storage.prepare && { id: this.#sessionId, file: this.#sessionFile };
 		if (!confirmed) return;
 		void confirmed
 			.then(() => {
+				if (owner && (owner.id !== this.#sessionId || owner.file !== this.#sessionFile)) return;
 				onConfirm?.();
 			})
 			.catch(err => {
+				if (owner && (owner.id !== this.#sessionId || owner.file !== this.#sessionFile)) {
+					this.#noteDiskFailure(err);
+					return;
+				}
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				try {
@@ -1984,6 +1998,12 @@ export class SessionManager {
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
 		if (!targetPath) return;
+		// A synchronous producer still captures its body now; the indexed path
+		// queue publishes it once that path's opt-in scoped metadata loads. The
+		// directory is only loaded ahead; its failure surfaces to the next reader
+		// that needs it.
+		const directory = this.#storage.prepare?.({ type: "directory", path: path.dirname(targetPath) });
+		if (directory) void directory.catch(() => {});
 
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
@@ -2302,6 +2322,20 @@ export class SessionManager {
 			this.#rewriteSynchronously();
 			return;
 		}
+		if (this.#storage.prepare) {
+			// Opt-in scoped metadata: a writer opens only on a loaded session path.
+			// Until it loads, rewrite the captured body; the indexed path queue
+			// publishes it once loaded. The directory is only loaded ahead, queued
+			// first; its failure surfaces to the next reader that needs it.
+			const directory = this.#storage.prepare({ type: "directory", path: path.dirname(this.#sessionFile!) });
+			if (directory) void directory.catch(() => {});
+			const preparing = this.#storage.prepare({ type: "path", path: this.#sessionFile! });
+			if (preparing) {
+				void preparing.catch(err => this.#noteDiskFailure(err));
+				this.#rewriteSynchronously();
+				return;
+			}
+		}
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
 		// file, or another live process owns it → rewrite the whole file
 		// synchronously (to a sibling in the last case) and keep going.
@@ -2382,6 +2416,16 @@ export class SessionManager {
 
 	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#storage.prepare) {
+			const ownerFile = this.#sessionFile;
+			const ownerId = this.#sessionId;
+			const preparing = this.#storage.prepare({ type: "path", path: ownerFile });
+			if (preparing) {
+				await preparing;
+				// The session may have switched while its metadata loaded.
+				if (ownerFile !== this.#sessionFile || ownerId !== this.#sessionId) return;
+			}
+		}
 		if (this.#diskFailure) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -2455,16 +2499,20 @@ export class SessionManager {
 		}
 	}
 
-	/** `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}). */
+	/**
+	 * `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}).
+	 * `fallbackSessionDir`: the fallback bucket a caller already derived for the current cwd.
+	 */
 	#resetToNewSession(
 		options?: NewSessionOptions,
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
+		fallbackSessionDir?: string,
 	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
-		this.#reconcileSessionDirForFallback();
+		this.#reconcileSessionDirForFallback(fallbackSessionDir);
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
@@ -2614,6 +2662,20 @@ export class SessionManager {
 	#draftOnlySessionMarkerPath(): string | null {
 		const artifactsDir = this.getArtifactsDir();
 		return artifactsDir ? path.join(artifactsDir, DRAFT_ONLY_SESSION_MARKER) : null;
+	}
+
+	/**
+	 * Load opt-in scoped metadata for the session, draft and draft-only marker
+	 * paths. An adopted artifact manager can put the draft in another directory.
+	 */
+	#prepareDraftStorage(): Promise<void> | undefined {
+		if (!this.#storage.prepare) return;
+		const pending: Promise<void>[] = [];
+		for (const file of new Set([this.#sessionFile, this.#draftPath(), this.#draftOnlySessionMarkerPath()])) {
+			const preparing = file ? this.#storage.prepare({ type: "path", path: file }) : undefined;
+			if (preparing) pending.push(preparing);
+		}
+		return pending.length === 0 ? undefined : Promise.all(pending).then(() => {});
 	}
 
 	#hasDraftOnlySessionMarker(): boolean {
@@ -3059,7 +3121,20 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options, undefined, origin);
+		// An opt-in scoped store loads the directory #resetToNewSession will use. The fallback
+		// bucket is derived once, here, and the reset adopts it only after the load succeeded.
+		let fallbackSessionDir: string | undefined;
+		if (this.#persist && this.#storage.prepare) {
+			const cwd = this.#cwd;
+			if (this.#fallbackRuntimeOnly) fallbackSessionDir = computeDefaultSessionDir(cwd, this.#storage);
+			const directory = options?.sessionDir
+				? path.resolve(options.sessionDir)
+				: (fallbackSessionDir ?? this.#sessionDir);
+			const preparing = this.#storage.prepare({ type: "directory", path: directory });
+			if (preparing) await preparing;
+			if (this.#cwd !== cwd) fallbackSessionDir = undefined;
+		}
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, fallbackSessionDir);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
@@ -3126,6 +3201,8 @@ export class SessionManager {
 	 */
 	async #readSessionHeader(id: string): Promise<SessionHeader | undefined> {
 		if (!this.#persist) return undefined;
+		const preparing = this.#storage.prepare?.({ type: "directory", path: this.#sessionDir });
+		if (preparing) await preparing;
 		const files = this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
 		const named = files.filter(file => parseSessionFileName(file)?.id === id);
 		const others = files.filter(file => !parseSessionFileName(file));
@@ -3156,6 +3233,8 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
+		const preparing = this.#storage.prepare?.({ type: "directory", path: this.#sessionDir });
+		if (preparing) await preparing;
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -3273,6 +3352,14 @@ export class SessionManager {
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
 			const dest = path.join(nextSessionDir, path.basename(source));
+			// Appends during the move check both paths synchronously.
+			if (this.#storage.prepare) {
+				const preparing = [
+					this.#storage.prepare({ type: "path", path: source }),
+					this.#storage.prepare({ type: "path", path: dest }),
+				];
+				if (preparing.some(Boolean)) await Promise.all(preparing);
+			}
 			this.#sessionFileRelocating = { source, dest };
 		}
 
@@ -3440,6 +3527,8 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
+		const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+		if (preparing) await preparing;
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
@@ -3596,6 +3685,8 @@ export class SessionManager {
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
+		const preparing = this.#prepareDraftStorage();
+		if (preparing) await preparing;
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
 			this.#draftOnlySessionCleanupArmed = false;
@@ -3787,9 +3878,9 @@ export class SessionManager {
 	 * should recompute sessionDir. Workspace-dir mutations must not clear
 	 * it early.
 	 */
-	#reconcileSessionDirForFallback(): void {
+	#reconcileSessionDirForFallback(fallbackSessionDir?: string): void {
 		if (this.#fallbackRuntimeOnly) {
-			this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
+			this.#sessionDir = fallbackSessionDir ?? computeDefaultSessionDir(this.#cwd, this.#storage);
 			this.#fallbackRuntimeOnly = false;
 		}
 	}
@@ -3962,6 +4053,20 @@ export class SessionManager {
 	}
 
 	/**
+	 * Load the opt-in scoped metadata this session's synchronous reads need (its
+	 * directory and file) without materializing a lazy session. Undefined when
+	 * there is nothing to load, as for eager, file and memory storage.
+	 */
+	prepareStorage(): Promise<void> | undefined {
+		if (!this.#persist || !this.#storage.prepare) return;
+		const pending = [
+			this.#storage.prepare({ type: "directory", path: this.#sessionDir }),
+			this.#sessionFile ? this.#storage.prepare({ type: "path", path: this.#sessionFile }) : undefined,
+		];
+		return pending.some(Boolean) ? Promise.all(pending).then(() => {}) : undefined;
+	}
+
+	/**
 	 * Whether the current session has actually been materialized to durable
 	 * storage (the JSONL exists on disk / in the active storage backend).
 	 *
@@ -4035,6 +4140,8 @@ export class SessionManager {
 	async saveDraft(text: string): Promise<void> {
 		const draftPath = this.#draftPath();
 		if (!draftPath || !this.#persist) return;
+		const preparing = this.#prepareDraftStorage();
+		if (preparing) await preparing;
 
 		if (text.length === 0) {
 			try {
@@ -4062,6 +4169,8 @@ export class SessionManager {
 	async consumeDraft(): Promise<string | null> {
 		const draftPath = this.#draftPath();
 		if (!draftPath) return null;
+		const preparing = this.#prepareDraftStorage();
+		if (preparing) await preparing;
 
 		let draft: string;
 		try {
@@ -5163,6 +5272,8 @@ export class SessionManager {
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		const preparing = storage.prepare?.({ type: "directory", path: dir });
+		if (preparing) await preparing;
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 
@@ -5441,6 +5552,8 @@ export class SessionManager {
 		options: { onSessionContinuation?: (continuation: SessionContinuation) => void } = {},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
+		const preparing = storage.prepare?.({ type: "directory", path: dir });
+		if (preparing) await preparing;
 		const resolvedCwd = path.resolve(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;

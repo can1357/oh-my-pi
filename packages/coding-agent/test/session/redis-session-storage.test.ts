@@ -1,9 +1,23 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { createFakeRedis, type FakeRedis } from "../helpers/session-dirs-2";
 
 const fileKey = (path: string) => `omp:sessions:file:${path}`;
+
+/** A titled session transcript with one prompt, created at `created`. */
+function legacyTranscript(id: string, created: string): string {
+	const header = { type: "session", version: 3, id, title: `legacy ${id}`, timestamp: created, cwd: "/legacy" };
+	const prompt = {
+		type: "message",
+		id: "u1",
+		parentId: null,
+		timestamp: created,
+		message: { role: "user", content: `prompt ${id}`, timestamp: 1 },
+	};
+	return `${JSON.stringify(header)}\n${JSON.stringify(prompt)}\n`;
+}
 
 describe("RedisSessionStorage", () => {
 	let redis: FakeRedis;
@@ -165,4 +179,56 @@ describe("RedisSessionStorage", () => {
 			expect(match).toContain(String(scans[0].args[scans[0].args.indexOf("MATCH") + 1]));
 		});
 	}
+
+	// The double applies Redis MATCH globbing: read as a pattern, each prefix would match its neighbor's keys.
+	for (const [construct, lookalike] of [
+		["*", "Z"],
+		["?", "Z"],
+		["[qa]", "q"],
+		["\\", ""],
+	] as const) {
+		for (const scopedMetadata of [false, true]) {
+			it(`lists only its own sessions under prefix project${construct}: beside project${lookalike}: (scopedMetadata=${scopedMetadata})`, async () => {
+				const own = `project${construct}:`;
+				const neighbor = await RedisSessionStorage.create({ client: redis, prefix: `project${lookalike}:` });
+				await neighbor.writeText("/p/neighbor.jsonl", "neighbor session\n");
+				const writer = await RedisSessionStorage.create({ client: redis, prefix: own });
+				await writer.writeText("/p/own.jsonl", "own session\n");
+				const reader = await RedisSessionStorage.create({ client: redis, prefix: own, scopedMetadata });
+				await reader.load({ type: "directory", path: "/p" });
+				expect(reader.listFilesSync("/p", "*.jsonl")).toEqual(["/p/own.jsonl"]);
+				expect(reader.statSync("/p/own.jsonl").size).toBe(Buffer.byteLength("own session\n"));
+				expect(await reader.readText("/p/own.jsonl")).toBe("own session\n");
+			});
+		}
+	}
+
+	// A key written without its mtime field takes the time it is read. The default store reads every key in one
+	// load; a scoped store reads each directory, and the whole index, separately and must keep such keys tied
+	// all the same.
+	it.each([false, true])(
+		"orders sessions without a stored mtime alike across the picker's directories and later reads (scopedMetadata=%s)",
+		async scopedMetadata => {
+			// Tied, the newer session lists first; the sibling directory is read after the local one.
+			const newer = legacyTranscript("newer", "2026-12-02T00:00:00.000Z");
+			const older = legacyTranscript("older", "2026-12-01T00:00:00.000Z");
+			redis.strings.set(fileKey("/legacy/local/newer.jsonl"), newer);
+			redis.strings.set(fileKey("/legacy/sibling/older.jsonl"), older);
+			let tick = Date.now();
+			const clock = spyOn(Date, "now").mockImplementation(() => ++tick);
+			try {
+				const reader = await RedisSessionStorage.create({ client: redis, scopedMetadata });
+				let listing = await listSessionsForPicker("/legacy/local", reader, new Set(), ["/legacy/sibling"]);
+				expect((await listing.complete).map(session => session.id)).toEqual(["newer", "older"]);
+				// Whole-index reads, then a re-read of the local directory alone, keep the same answer.
+				await reader.load();
+				await reader.refresh();
+				await reader.refresh({ type: "directory", path: "/legacy/local" });
+				listing = await listSessionsForPicker("/legacy/local", reader, new Set(), ["/legacy/sibling"]);
+				expect((await listing.complete).map(session => session.id)).toEqual(["newer", "older"]);
+			} finally {
+				clock.mockRestore();
+			}
+		},
+	);
 });
