@@ -51,7 +51,7 @@ import {
 	formatModelStringWithRouting,
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
-	resolveModelRoleValue,
+	resolveStartupDefaultStatus,
 } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
@@ -154,12 +154,7 @@ import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
-import {
-	AUTO_THINKING,
-	newSessionThinkingLevel,
-	parseConfiguredThinkingLevel,
-	resolveConfiguredThinkingLevel,
-} from "../thinking/levels";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
@@ -401,7 +396,6 @@ import {
 import { cfgTaskShowResolvedModelBadge, cfgWorktreeOnExit, cfgWorktreeOnStart } from "../task/settings";
 import { cfgMcpRenderMarkdownResults } from "../mcp/settings";
 import {
-	cfgDefaultThinkingLevel,
 	cfgExpandThinkingBlocks,
 	cfgHideThinkingBlock,
 	cfgProseOnlyThinking,
@@ -2042,17 +2036,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#predictStatusForNextLaunch(): void {
 		const cache = sharedStartupCache();
 		if (!cache) return;
-		const roles = {
-			getModelRole: (role: string) =>
-				this.settings.getProjectModelRole(role) ?? this.settings.getGlobalModelRole(role),
-		};
-		const role = resolveModelRoleValue(roles.getModelRole("default"), this.session.modelRegistry.getAvailable(), {
-			settings: this.settings,
-			roleLookup: roles,
-		});
-		const model = role.model;
+		const resolved = resolveStartupDefaultStatus(this.settings, this.session.modelRegistry);
 		// Without a resolvable default the next launch picks a fallback: keep the previous prediction.
-		if (!model) return;
+		if (!resolved) return;
+		const { model, thinkingLevel, autoThinking, usingSubscription } = resolved;
 		const project = getProjectDir();
 		// A fresh session's occupancy (system prompt and tools); a resumed one keeps the last fresh reading.
 		const tokens =
@@ -2061,12 +2048,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				: cache.read(project).status?.facts.context.tokens;
 		if (tokens === undefined) return;
 		const contextWindow = model.contextWindow ?? 0;
-		const thinking = newSessionThinkingLevel(
-			model,
-			role.explicitThinkingLevel ? role.thinkingLevel : undefined,
-			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
-		);
-		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
 		const fastTier = this.session.configuredFastTier(model);
 		const autoCompact = this.session.autoCompactionEnabled;
 		const compaction = autoCompact
@@ -2080,11 +2061,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				facts: {
 					model: statusModel(model),
 					...(thinkingLevel ? { thinkingLevel } : {}),
-					...(thinking === AUTO_THINKING ? { autoThinking: true } : {}),
+					...(autoThinking ? { autoThinking: true } : {}),
 					...(fastTier ? { fastTier } : {}),
 					...(compaction ? { compaction } : {}),
 					...(profile ? { profile } : {}),
-					usingSubscription: this.session.modelRegistry.isUsingSubscription(model),
+					usingSubscription,
 					autoCompact,
 					context: {
 						tokens,
