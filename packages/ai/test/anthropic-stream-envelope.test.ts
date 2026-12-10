@@ -169,6 +169,156 @@ afterEach(() => {
 
 withOfficialAnthropicEndpoint();
 
+describe("Anthropic refusal timeline", () => {
+	it("retains every observed SSE frame through refusal, with UTF-16 lengths but no payloads", async () => {
+		const hidden = "synthetic-private-value";
+		const repeated = 1024;
+		const frames = [
+			`: ${hidden}\n\n`,
+			`event: ping\ndata: ${hidden}\n\n`,
+			`event: vendor_preamble\ndata: ${hidden}\n\n`,
+			`event: not a safe ${hidden}\ndata: ignored\n\n`,
+			sseFrame(messageStart("msg_refused")),
+			...thinkingBlock(0, "\u{1D11E}", hidden).map(sseFrame),
+			...toolUseBlock(1, "toolu_fixture", "lookup", `{"value":"${hidden}"}`).map(sseFrame),
+			...wholeBlock(2, {
+				type: "web_search_tool_result",
+				tool_use_id: "toolu_fixture",
+				content: [{ type: "web_search_result", title: hidden, url: "https://example.test" }],
+			}).map(sseFrame),
+			sseFrame({ type: "content_block_start", index: 3, content_block: { type: "text", text: "" } }),
+			...Array<string>(repeated).fill(
+				sseFrame({ type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "x" } }),
+			),
+			sseFrame({ type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "" } }),
+			sseFrame({ type: "content_block_stop", index: 3 }),
+			sseFrame({
+				type: "message_delta",
+				delta: {
+					stop_reason: "refusal",
+					stop_details: {
+						type: "refusal",
+						category: "test_category",
+						explanation: hidden,
+						fallback_credit_token: hidden,
+					},
+				},
+				usage: { output_tokens: 31, output_tokens_details: { thinking_tokens: 0 } },
+			}),
+			sseFrame({ type: "message_stop" }),
+		];
+		const before = performance.timeOrigin + performance.now();
+		const { client } = fakeClient(() => rawSse(frames));
+		const { result, events } = await run({ client, dumpRefusals: true });
+		const terminal = events.at(-1);
+		expect(terminal?.type).toBe("error");
+		const timeline = result.refusalTimeline!;
+		expect(terminal?.type === "error" && terminal.error.refusalTimeline).toBe(timeline);
+		expect(timeline.source).toBe("sse");
+		expect(timeline.clock).toBe("client");
+		expect(timeline.startedAt).toBeGreaterThanOrEqual(before);
+		expect(timeline.startedAt + timeline.events.at(-1)!.elapsedMs).toBeLessThanOrEqual(
+			performance.timeOrigin + performance.now(),
+		);
+		expect(timeline.events).toHaveLength(frames.length);
+		expect(timeline.events.slice(0, 5).map(row => row.event)).toEqual([
+			"comment",
+			"ping",
+			"vendor_preamble",
+			"unknown",
+			"message_start",
+		]);
+		expect(timeline.events[4]).toMatchObject({ messageId: "msg_refused", inputTokens: 12, outputTokens: 0 });
+		expect(timeline.events[5]).toMatchObject({ index: 0, blockType: "thinking", chars: 0 });
+		expect(timeline.events[6]).toMatchObject({ index: 0, deltaType: "thinking_delta", chars: 2 });
+		expect(timeline.events[7]).toMatchObject({ index: 0, deltaType: "signature_delta", chars: hidden.length });
+		expect(timeline.events[9]).toMatchObject({
+			index: 1,
+			blockType: "tool_use",
+			toolId: "toolu_fixture",
+			toolName: "lookup",
+		});
+		expect(timeline.events[10]).toMatchObject({
+			deltaType: "input_json_delta",
+			chars: `{"value":"${hidden}"}`.length,
+		});
+		expect(timeline.events[12]).toMatchObject({ index: 2, blockType: "web_search_tool_result" });
+		const textDeltas = timeline.events.filter(row => row.deltaType === "text_delta");
+		expect(textDeltas.reduce((chars, row) => chars + row.chars!, 0)).toBe(repeated);
+		expect(textDeltas.at(-1)?.chars).toBe(0);
+		expect(timeline.events.at(-2)).toMatchObject({
+			event: "message_delta",
+			category: "test_category",
+			stopReason: "refusal",
+			outputTokens: 31,
+			reasoningTokens: 0,
+		});
+		expect(timeline.events.at(-1)?.event).toBe("message_stop");
+		let previous = 0;
+		for (const { elapsedMs } of timeline.events) {
+			expect(elapsedMs).toBeGreaterThanOrEqual(previous);
+			previous = elapsedMs;
+		}
+		expect(JSON.stringify(timeline)).not.toContain(hidden);
+	});
+
+	it("isolates an SDK refusal after a truncated SSE attempt and never invents a trailing stop", async () => {
+		const { client } = fakeClient(attempt =>
+			attempt === 1
+				? rawSse([": private fixture\n\n", sseFrame(messageStart("msg_discarded"))])
+				: [messageStart("msg_retry"), { type: "sdk_extension" }, messageEnd("refusal")[0]],
+		);
+		const observed: Array<[string | null, string | undefined]> = [];
+		const { result } = await run({
+			client,
+			dumpRefusals: true,
+			providerRetryWait: async () => {},
+			onSseEvent: event => {
+				observed.push([event.comment === undefined ? event.event : "comment", event.requestId]);
+			},
+		});
+		expect(result.requestId).toBe("req_mock");
+		expect(result.refusalTimeline?.source).toBe("sdk");
+		expect(result.refusalTimeline?.events.map(({ elapsedMs: _elapsedMs, ...row }) => row)).toEqual([
+			{ event: "message_start", messageId: "msg_retry", inputTokens: 12, outputTokens: 0 },
+			{ event: "sdk_extension" },
+			{ event: "message_delta", stopReason: "refusal", inputTokens: 12, outputTokens: 4 },
+		]);
+		expect(observed).toEqual([
+			["comment", "req_raw"],
+			["message_start", "req_raw"],
+			["message_start", "req_mock"],
+			["sdk_extension", "req_mock"],
+			["message_delta", "req_mock"],
+		]);
+	});
+
+	it("keeps concurrent captures independent and publishes nothing for success, abort, or opt-out", async () => {
+		const reply = (id: string, reason: string, options: AnthropicOptions) =>
+			run({ client: fakeClient(() => textEvents("fixture", reason, id)).client, ...options });
+		const controller = new AbortController();
+		const [first, second, off, success, cancelled] = await Promise.all([
+			reply("msg_first", "refusal", { dumpRefusals: true }),
+			reply("msg_second", "refusal", { dumpRefusals: true }),
+			reply("msg_off", "refusal", {}),
+			reply("msg_ok", "end_turn", { dumpRefusals: true }),
+			reply("msg_abort", "refusal", {
+				dumpRefusals: true,
+				signal: controller.signal,
+				onSseEvent: frame => {
+					if (frame.event === "message_delta") controller.abort();
+				},
+			}),
+		]);
+		expect([first, second].map(({ result }) => result.refusalTimeline?.events[0]?.messageId)).toEqual([
+			"msg_first",
+			"msg_second",
+		]);
+		expect([off, success, cancelled].map(({ result }) => result.stopReason)).toEqual(["error", "stop", "aborted"]);
+		for (const { result } of [off, success, cancelled]) expect(result.refusalTimeline).toBeUndefined();
+	});
+});
+
 describe("anthropic stream envelope handling", () => {
 	const helloBlock = textBlock(0, "hello");
 	const lateEnvelope = {

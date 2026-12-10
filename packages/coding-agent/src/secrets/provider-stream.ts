@@ -61,6 +61,7 @@ export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSse
 				data: obfuscator.obfuscate(event.data),
 				raw: event.raw.map(line => obfuscator.obfuscate(line)),
 			};
+			if (event.requestId !== undefined) masked.requestId = event.requestId;
 			if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
 			return masked;
 		}),

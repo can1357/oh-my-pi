@@ -1382,12 +1382,17 @@ describe("AgentSession message pipeline", () => {
 		const requestOnSseEvent = vi.fn();
 		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
 		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
-		session.prepareSimpleStreamOptions({}).onSseEvent?.({
-			event: "content_block_delta",
-			data,
-			raw: ["event: content_block_delta", `data: ${data}`],
-		});
-		const captured = session.rawSseDebugBuffer.toRawText();
+		const model = testModel({ api: "anthropic-messages" });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.(
+			{
+				event: "content_block_delta",
+				requestId: "req_masked",
+				data,
+				raw: ["event: content_block_delta", `data: ${data}`],
+			},
+			model,
+		);
+		const captured = session.rawSseDebugBuffer.toRequestText(model.provider, "req_masked");
 		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
 		expect(captured).not.toContain(secret);
 		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
