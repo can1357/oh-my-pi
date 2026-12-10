@@ -6,15 +6,15 @@
  * files merge into settings, so a cloned repository could otherwise point the user's bearer token
  * at another origin, swap in its own key and collect the user's transcripts, or read and write an
  * arbitrary namespace of the user's account (`supermemory.scoping` only picks `omp-global` or the
- * per-repository namespace). For the same reason they ignore the project's dotenv files, which
- * Bun and OMP merge into the environment: only the launch environment and the user's own `.env`
- * files (home, agent dir) count. Values the startup environment took from the launch project's
- * files are refused from a snapshot taken at startup: they stay in the environment after `--cwd`,
- * `/move` or an edit of those files.
+ * per-repository namespace). For the same reason, if the project's dotenv files (which Bun and OMP
+ * merge into the environment) set or changed any of those names, or any name that selects the agent or
+ * config dir and so which `.env` files are the user's own, or may have (no launch snapshot to tell),
+ * Supermemory stays inert: no fallback to the user's files, the public origin or scoping. That holds
+ * after `--cwd`, `/move` or an edit of those files.
  * Tuning fields read the `supermemory.*` setting handles.
  */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { $env, clamp, launchTrustedEnv } from "@oh-my-pi/pi-utils";
+import { $env, clamp, launchDotenvNames } from "@oh-my-pi/pi-utils";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
 import {
@@ -79,21 +79,17 @@ function validateBaseUrl(raw: string): string | null {
 	return url.href.replace(/\/+$/, "");
 }
 
+/** The connection and dir-selecting names a project dotenv file set or changed, or may have; non-empty: inert. */
+export function untrustedSupermemoryEnv(): string[] {
+	return launchDotenvNames(["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"]);
+}
+
 export function loadSupermemoryConfig(settings: Settings): SupermemoryConfig {
-	// Without values the startup environment took from project dotenv files (see the module comment);
-	// no project's dotenv files enter the environment after startup.
-	const baseUrl = launchTrustedEnv("SUPERMEMORY_BASE_URL");
-	const namespace = launchTrustedEnv("SUPERMEMORY_NAMESPACE");
+	const trusted = untrustedSupermemoryEnv().length === 0;
 	return {
-		// `null`, or nothing trusted in place of a refused value: the launcher or the user's own files may
-		// have meant a self-hosted origin, and the public one is no substitute.
-		baseUrl:
-			baseUrl === null || (baseUrl === undefined && $env.SUPERMEMORY_BASE_URL?.trim())
-				? null
-				: validateBaseUrl(baseUrl?.trim() || DEFAULT_BASE_URL),
-		apiKey: launchTrustedEnv("SUPERMEMORY_API_KEY")?.trim() || null,
-		// `null`: refused, and the launcher may have held a private namespace; scoping is no substitute.
-		namespace: namespace === null ? null : validateNamespace(namespace),
+		baseUrl: trusted ? validateBaseUrl($env.SUPERMEMORY_BASE_URL?.trim() || DEFAULT_BASE_URL) : null,
+		apiKey: (trusted && $env.SUPERMEMORY_API_KEY?.trim()) || null,
+		namespace: trusted ? validateNamespace($env.SUPERMEMORY_NAMESPACE) : null,
 		scoping: cfgSupermemoryScoping.get(settings),
 		autoRecall: cfgSupermemoryAutoRecall.get(settings),
 		autoRetain: cfgSupermemoryAutoRetain.get(settings),

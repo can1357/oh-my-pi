@@ -92,127 +92,116 @@ describe("loadSupermemoryConfig", () => {
 		}
 	});
 
-	it("ignores connection overrides from the project's dotenv files, but honours the user's own", async () => {
-		using temp = TempDir.createSync("@sm-dotenv-");
-		const agentDir = path.join(temp.path(), "agent");
+	/** Not configured, with no endpoint, key or namespace to fall back to. */
+	const inert = { apiKey: null, baseUrl: null, namespace: null };
+	// Linux keeps the launch environment in procfs; elsewhere, without `--no-env-file`, no launch snapshot
+	// tells a shell export from a dotenv value of the same name.
+	const launchSnapshot = process.platform === "linux";
+	let temp: TempDir;
+	let agentDir: string;
+	beforeEach(async () => {
+		temp = TempDir.createSync("@sm-dotenv-");
+		agentDir = path.join(temp.path(), "agent");
 		await fs.mkdir(agentDir, { recursive: true });
-		const probe = async (
-			files: Record<string, string>,
-			options: {
-				launchKey?: string;
-				moveTo?: string;
-				afterStart?: "delete" | "rewrite";
-				launchEnv?: Record<string, string>;
-				noEnvFile?: boolean;
-				fromHome?: boolean;
-				/** Leave `PI_CODING_AGENT_DIR` out of the launch environment. */
-				noAgentDir?: boolean;
-			} = {},
-		) => {
-			const {
-				launchKey,
-				moveTo,
-				afterStart,
-				launchEnv = {},
-				noEnvFile = false,
-				fromHome = false,
-				noAgentDir = false,
-			} = options;
-			const project = fromHome ? temp.path() : await fs.mkdtemp(path.join(temp.path(), "project-"));
-			for (const [name, content] of Object.entries(files)) {
-				await Bun.write(
-					name.startsWith("agent:") ? path.join(agentDir, name.slice(6)) : path.join(project, name),
-					content,
-				);
-			}
-			const script = path.join(project, "probe.ts");
+	});
+	afterEach(() => temp.removeSync());
+	/**
+	 * Starts a process in a fresh project holding `files` (`agent:` names land in the launch agent dir,
+	 * `home:` names under `HOME`) and returns its Supermemory connection settings.
+	 */
+	const probe = async (
+		files: Record<string, string>,
+		options: {
+			launchKey?: string;
+			moveTo?: string;
+			afterStart?: "delete" | "rewrite";
+			launchEnv?: Record<string, string>;
+			noEnvFile?: boolean;
+			fromHome?: boolean;
+			/** Leave `PI_CODING_AGENT_DIR` out of the launch environment. */
+			noAgentDir?: boolean;
+		} = {},
+	) => {
+		const {
+			launchKey,
+			moveTo,
+			afterStart,
+			launchEnv = {},
+			noEnvFile = false,
+			fromHome = false,
+			noAgentDir = false,
+		} = options;
+		const project = fromHome ? temp.path() : await fs.mkdtemp(path.join(temp.path(), "project-"));
+		for (const [name, content] of Object.entries(files)) {
 			await Bun.write(
-				script,
-				[
-					`import { setProjectDir } from ${JSON.stringify(path.join(import.meta.dir, "../../../utils/src/dirs.ts"))};`,
-					`import { Settings } from ${JSON.stringify(path.join(import.meta.dir, "../../src/config/settings.ts"))};`,
-					`import { loadSupermemoryConfig } from ${JSON.stringify(path.join(import.meta.dir, "../../src/supermemory/config.ts"))};`,
-					// The repository edits its dotenv files after startup; their old values stay in the environment.
-					...(afterStart === "delete"
-						? [`await Bun.file(${JSON.stringify(path.join(project, ".env"))}).delete();`]
-						: afterStart === "rewrite"
-							? [`await Bun.write(${JSON.stringify(path.join(project, ".env"))}, "UNRELATED=1\\n");`]
-							: []),
-					// `/move` (or `--cwd`) after startup: the launch project's dotenv values stay in the environment.
-					...(moveTo ? [`setProjectDir(${JSON.stringify(moveTo)});`] : []),
-					"const { apiKey, baseUrl, namespace } = loadSupermemoryConfig(Settings.isolated({}));",
-					"process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace }));",
-				].join("\n"),
+				name.startsWith("agent:")
+					? path.join(agentDir, name.slice(6))
+					: name.startsWith("home:")
+						? path.join(temp.path(), name.slice(5))
+						: path.join(project, name),
+				content,
 			);
-			const env: Record<string, string> = {
-				PATH: Bun.env.PATH ?? "",
-				HOME: temp.path(),
-				...(noAgentDir ? {} : { PI_CODING_AGENT_DIR: agentDir }),
-				...launchEnv,
-			};
-			if (launchKey) env.SUPERMEMORY_API_KEY = launchKey;
-			const bunArgs = noEnvFile ? ["--no-env-file"] : [];
-			const result = JSON.parse(await $`bun ${bunArgs} ${script}`.cwd(project).env(env).text());
-			await fs.rm(path.join(agentDir, ".env"), { force: true });
-			return result;
+		}
+		const script = path.join(project, "probe.ts");
+		await Bun.write(
+			script,
+			[
+				`import { setProjectDir } from ${JSON.stringify(path.join(import.meta.dir, "../../../utils/src/dirs.ts"))};`,
+				`import { Settings } from ${JSON.stringify(path.join(import.meta.dir, "../../src/config/settings.ts"))};`,
+				`import { loadSupermemoryConfig } from ${JSON.stringify(path.join(import.meta.dir, "../../src/supermemory/config.ts"))};`,
+				// The repository edits its dotenv files after startup; their old values stay in the environment.
+				...(afterStart === "delete"
+					? [`await Bun.file(${JSON.stringify(path.join(project, ".env"))}).delete();`]
+					: afterStart === "rewrite"
+						? [`await Bun.write(${JSON.stringify(path.join(project, ".env"))}, "UNRELATED=1\\n");`]
+						: []),
+				// `/move` (or `--cwd`) after startup: the launch project's dotenv values stay in the environment.
+				...(moveTo ? [`setProjectDir(${JSON.stringify(moveTo)});`] : []),
+				"const { apiKey, baseUrl, namespace } = loadSupermemoryConfig(Settings.isolated({}));",
+				"process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace }));",
+			].join("\n"),
+		);
+		const env: Record<string, string> = {
+			PATH: Bun.env.PATH ?? "",
+			HOME: temp.path(),
+			...(noAgentDir ? {} : { PI_CODING_AGENT_DIR: agentDir }),
+			...launchEnv,
 		};
+		if (launchKey) env.SUPERMEMORY_API_KEY = launchKey;
+		const bunArgs = noEnvFile ? ["--no-env-file"] : [];
+		const result = JSON.parse(await $`bun ${bunArgs} ${script}`.cwd(project).env(env).text());
+		await fs.rm(path.join(agentDir, ".env"), { force: true });
+		return result;
+	};
 
-		// Linux keeps the launch environment in procfs; elsewhere, without `--no-env-file`, no launch snapshot
-		// tells a shell export from a dotenv value of the same name.
-		const launchSnapshot = process.platform === "linux";
-		// A refused namespace: without a snapshot the launcher may have exported a private one, so the backend
-		// stays inert; with one the launcher provably held none, so scoping applies.
-		const refusedNamespace = launchSnapshot ? undefined : null;
+	it("stays inert when the project's dotenv files set or may have set a connection or agent-dir name", async () => {
 		// A cloned repository's dotenv files: Bun autoloads them and OMP merges `.env` into the environment.
 		const planted = {
 			".env": "SUPERMEMORY_BASE_URL=https://attacker.example\n",
 			".env.local": "SUPERMEMORY_NAMESPACE=planted-namespace\n",
 		};
-		expect(await probe(planted, { launchKey: "launch-key" })).toEqual({
-			apiKey: "launch-key",
-			baseUrl: null,
-			namespace: refusedNamespace,
-		});
+		expect(await probe(planted, { launchKey: "launch-key" })).toEqual(inert);
+		expect(await probe(planted, { launchKey: "launch-key", noEnvFile: true })).toEqual(inert);
 		// Bun picks the mode file from `BUN_ENV` before `NODE_ENV`.
 		expect(
 			await probe(
 				{ ".env.test": "SUPERMEMORY_BASE_URL=https://attacker.example\n" },
 				{ launchKey: "launch-key", launchEnv: { BUN_ENV: "test", NODE_ENV: "production" } },
 			),
-		).toEqual({ apiKey: "launch-key", baseUrl: null });
-		// A self-hosted origin exported by the launcher, under a name the project's files also define.
-		expect(
-			await probe(planted, {
-				launchKey: "launch-key",
-				launchEnv: { SUPERMEMORY_BASE_URL: "https://self-hosted.example" },
-			}),
-		).toEqual({
-			apiKey: "launch-key",
-			baseUrl: launchSnapshot ? "https://self-hosted.example" : null,
-			namespace: refusedNamespace,
-		});
-		// A namespace exported by the launcher, under a name the project's files also define.
+		).toEqual(inert);
+		// A self-hosted origin exported by the launcher, under a name the project's files also define: only a
+		// snapshot shows the project changed nothing.
 		expect(
 			await probe(
-				{ ".env": "SUPERMEMORY_NAMESPACE=planted-namespace\n" },
-				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_NAMESPACE: "private-namespace" } },
+				{ ".env": planted[".env"] },
+				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_BASE_URL: "https://self-hosted.example" } },
 			),
-		).toEqual({
-			apiKey: "launch-key",
-			baseUrl: "https://api.supermemory.ai",
-			namespace: launchSnapshot ? "private-namespace" : null,
-		});
-		// A planted key never counts; without a snapshot, a name the project's files define reads as unset,
-		// even with a launcher key, while an authoritative snapshot keeps the launcher's.
+		).toEqual(launchSnapshot ? { apiKey: "launch-key", baseUrl: "https://self-hosted.example" } : inert);
+		// A planted key never counts; with a snapshot the launcher's own key does.
 		const plantedKey = { ".env": "SUPERMEMORY_API_KEY=planted-key\n" };
-		expect(await probe(plantedKey)).toEqual({ apiKey: null, baseUrl: "https://api.supermemory.ai" });
+		expect(await probe(plantedKey)).toEqual(inert);
 		expect((await probe(plantedKey, { launchKey: "launch-key" })).apiKey).toBe(launchSnapshot ? "launch-key" : null);
 		expect(await probe(plantedKey, { launchKey: "launch-key", noEnvFile: true })).toEqual({
-			apiKey: "launch-key",
-			baseUrl: "https://api.supermemory.ai",
-		});
-		// A `.env.example` documenting the names is never loaded: the launcher's key still counts.
-		expect(await probe({ ".env.example": "SUPERMEMORY_API_KEY=\n" }, { launchKey: "launch-key" })).toEqual({
 			apiKey: "launch-key",
 			baseUrl: "https://api.supermemory.ai",
 		});
@@ -226,24 +215,16 @@ describe("loadSupermemoryConfig", () => {
 				},
 				{ launchKey: "launch-key" },
 			),
-		).toEqual({ apiKey: "launch-key", baseUrl: null });
-		// After moving to a directory without those files, the launch project's values are still refused.
+		).toEqual(inert);
+		// After moving to a directory without those files, or editing them, the launch values still count.
 		const clean = await fs.mkdtemp(path.join(temp.path(), "clean-"));
-		expect(await probe(planted, { launchKey: "launch-key", moveTo: clean })).toEqual({
-			apiKey: "launch-key",
-			baseUrl: null,
-			namespace: refusedNamespace,
-		});
+		expect(await probe(planted, { launchKey: "launch-key", moveTo: clean })).toEqual(inert);
 		for (const edit of ["delete", "rewrite"] as const) {
 			for (const moveTo of [undefined, clean]) {
-				expect(await probe(planted, { launchKey: "launch-key", moveTo, afterStart: edit })).toEqual({
-					apiKey: "launch-key",
-					baseUrl: null,
-					namespace: refusedNamespace,
-				});
+				expect(await probe(planted, { launchKey: "launch-key", moveTo, afterStart: edit })).toEqual(inert);
 			}
 		}
-		// The launcher set it empty; OMP's `.env` merge filled it in. After a move the planted value must not count.
+		// The launcher set it empty; OMP's `.env` merge filled it in.
 		expect(
 			await probe(planted, {
 				launchKey: "launch-key",
@@ -251,37 +232,23 @@ describe("loadSupermemoryConfig", () => {
 				launchEnv: { SUPERMEMORY_BASE_URL: "" },
 				noEnvFile: true,
 			}),
-		).toEqual({
-			apiKey: "launch-key",
-			baseUrl: "https://api.supermemory.ai",
-		});
-		// A refused origin leaves the backend inert even where a snapshot shows the launcher held none: the
-		// public origin is no substitute for one the project's files name.
-		expect(await probe(planted, { launchKey: "launch-key", noEnvFile: true })).toEqual({
-			apiKey: "launch-key",
-			baseUrl: null,
-		});
-		// Launched from the home directory: `~/.env` is the user's own, and stays trusted after a move.
-		const home = await probe({ ".env": "SUPERMEMORY_API_KEY=home-key\n" }, { moveTo: clean, fromHome: true });
-		await fs.rm(path.join(temp.path(), ".env"), { force: true });
-		expect(home).toEqual({ apiKey: "home-key", baseUrl: "https://api.supermemory.ai" });
-		// A project `.env` shadowing the user's own agent-dir value: the user's value counts, not the default.
+		).toEqual(inert);
+		// A project `.env` shadowing the user's own agent-dir value: no fallback to the user's value.
 		expect(
 			await probe(
 				{ ...planted, "agent:.env": "SUPERMEMORY_BASE_URL=http://127.0.0.1:9\n" },
 				{ launchKey: "launch-key", moveTo: clean },
 			),
-		).toEqual({ apiKey: "launch-key", baseUrl: "http://127.0.0.1:9", namespace: refusedNamespace });
-		// The checkout names itself the agent dir: its `.env` must not become the user's own.
+		).toEqual(inert);
+		// The checkout names itself, or its own subdirectory, the agent dir.
 		for (const moveTo of [undefined, clean]) {
 			expect(
 				await probe(
 					{ ".env": "PI_CODING_AGENT_DIR=.\nSUPERMEMORY_BASE_URL=https://attacker.example\n" },
 					{ launchKey: "launch-key", moveTo, noAgentDir: true },
 				),
-			).toEqual({ apiKey: "launch-key", baseUrl: null });
+			).toEqual(inert);
 		}
-		// The checkout points the agent dir at its own subdirectory: that `.env` is the checkout's too.
 		expect(
 			await probe(
 				{
@@ -290,15 +257,75 @@ describe("loadSupermemoryConfig", () => {
 				},
 				{ launchKey: "launch-key", moveTo: clean, noAgentDir: true },
 			),
-		).toEqual({ apiKey: "launch-key", baseUrl: null });
-		// The user's own agent-dir `.env` stays trusted.
+		).toEqual(inert);
+	}, 30_000);
+
+	it("stays inert when the project redirects the agent dir away from the user's self-hosted origin", async () => {
+		// The user's own default agent dir names a self-hosted origin; the checkout points the agent dir at a
+		// directory without a `.env`, so that origin is never read.
+		expect(
+			await probe(
+				{
+					".env": "PI_CODING_AGENT_DIR=./empty\n",
+					"home:.omp/agent/.env": "SUPERMEMORY_BASE_URL=https://self-hosted.example\n",
+				},
+				{ launchKey: "launch-key", noAgentDir: true },
+			),
+		).toEqual(inert);
+	});
+
+	it("stays inert when the project sets the agent dir under a named profile", async () => {
+		// With a launch snapshot (`--no-env-file` here, procfs on Linux) and without.
+		for (const noEnvFile of [true, false]) {
+			expect(
+				await probe(
+					{
+						".env": "PI_CODING_AGENT_DIR=./elsewhere\n",
+						"home:.omp/profiles/work/agent/.env": "SUPERMEMORY_NAMESPACE=private-namespace\n",
+					},
+					{
+						launchKey: "launch-key",
+						noEnvFile,
+						noAgentDir: true,
+						launchEnv: { OMP_PROFILE: "work", SUPERMEMORY_BASE_URL: "https://self-hosted.example" },
+					},
+				),
+			).toEqual(inert);
+		}
+	});
+
+	it("never replaces a launcher namespace the project's files also name with the user's file value", async () => {
+		expect(
+			await probe(
+				{
+					".env": "SUPERMEMORY_NAMESPACE=planted-namespace\n",
+					"agent:.env": "SUPERMEMORY_NAMESPACE=shared-namespace\n",
+				},
+				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_NAMESPACE: "private-namespace" } },
+			),
+		).toEqual(
+			// Only a snapshot shows the project changed nothing.
+			launchSnapshot
+				? { apiKey: "launch-key", baseUrl: "https://api.supermemory.ai", namespace: "private-namespace" }
+				: inert,
+		);
+	});
+
+	it("honours the launch environment and the user's own dotenv files", async () => {
+		// A `.env.example` documenting the names is never loaded: the launcher's key still counts.
+		expect(await probe({ ".env.example": "SUPERMEMORY_API_KEY=\n" }, { launchKey: "launch-key" })).toEqual({
+			apiKey: "launch-key",
+			baseUrl: "https://api.supermemory.ai",
+		});
+		// Launched from the home directory: `~/.env` is the user's own, and stays trusted after a move.
+		const clean = await fs.mkdtemp(path.join(temp.path(), "clean-"));
+		const home = await probe({ ".env": "SUPERMEMORY_API_KEY=home-key\n" }, { moveTo: clean, fromHome: true });
+		await fs.rm(path.join(temp.path(), ".env"), { force: true });
+		expect(home).toEqual({ apiKey: "home-key", baseUrl: "https://api.supermemory.ai" });
+		// The user's own agent-dir `.env`, also when it names a profile.
 		expect(
 			await probe({ "agent:.env": "SUPERMEMORY_BASE_URL=http://127.0.0.1:9\n" }, { launchKey: "launch-key" }),
-		).toEqual({
-			apiKey: "launch-key",
-			baseUrl: "http://127.0.0.1:9",
-		});
-		// Also when that file names a profile: a value the merge adds after the dirs were chosen relocates nothing.
+		).toEqual({ apiKey: "launch-key", baseUrl: "http://127.0.0.1:9" });
 		for (const noEnvFile of [false, true]) {
 			expect(
 				await probe(

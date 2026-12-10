@@ -11,7 +11,12 @@ import { latestUserTurnText } from "../hindsight/transcript";
 import type { MemoryBackend, MemoryBackendSearchResult, MemoryBackendStartOptions } from "../memory-backend/types";
 import supermemoryInstructions from "../prompts/system/supermemory-instructions.md" with { type: "text" };
 import { SupermemoryClient } from "./client";
-import { isSupermemoryConfigured, loadSupermemoryConfig, resolveSupermemoryNamespace } from "./config";
+import {
+	isSupermemoryConfigured,
+	loadSupermemoryConfig,
+	resolveSupermemoryNamespace,
+	untrustedSupermemoryEnv,
+} from "./config";
 import { willHaveSupermemoryState } from "../tools/memory-tool-support";
 import { SupermemorySessionState } from "./state";
 
@@ -39,8 +44,11 @@ export const supermemoryBackend: MemoryBackend = {
 		const config = loadSupermemoryConfig(settings);
 		if (!isSupermemoryConfigured(config)) {
 			if (options.taskDepth === 0) {
+				const untrusted = untrustedSupermemoryEnv();
 				logger.warn(
-					"Supermemory: memory.backend=supermemory but the API key or base URL is missing or rejected, or SUPERMEMORY_NAMESPACE is rejected; backend inert.",
+					untrusted.length > 0
+						? `Supermemory: the project's dotenv files set or may have set ${untrusted.join(", ")}; backend inert.`
+						: "Supermemory: memory.backend=supermemory but the API key or base URL is missing or rejected, or SUPERMEMORY_NAMESPACE is invalid; backend inert.",
 				);
 			}
 			return;

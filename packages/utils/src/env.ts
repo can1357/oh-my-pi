@@ -380,12 +380,15 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 	}
 }
 
+/** The names `dirs` reads to choose the agent and config dirs, and so which `.env` files are the user's own. */
+const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+
 // The values that selected the agent and config dirs above (so `agentEnv` and `piEnv`): the merge below can
 // add more (a profile named in the user's own agent `.env`), which relocated nothing.
-const dirSelectingEnv = Object.entries(Bun.env).filter(
-	(entry): entry is [string, string] =>
-		/^(PI_CODING_AGENT_DIR|PI_CONFIG_DIR|PI_PROFILE|OMP_PROFILE)$/i.test(entry[0]) && entry[1] !== undefined,
-);
+const dirSelectingEnv = DIR_SELECTING_ENV_NAMES.flatMap(name => {
+	const value = Bun.env[name];
+	return value === undefined ? [] : [[name, value] as const];
+});
 
 for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	for (const key in file) {
@@ -398,15 +401,11 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 	}
 }
 
-// Startup values that came from a dotenv file of the launch project (OMP's merge above) or of the
-// process cwd (Bun's autoload), with the value to trust instead: what the launch environment held
-// (absent, or a launcher value such as `""` that dotenv overwrote), else the user's own `.env` value
-// the project's shadowed. Without a launch snapshot, whether the launcher also held the name is
-// unknown, so with no user value the trusted value is `null`: refused, not absent. Captured now: those
-// values stay in `Bun.env` after the project directory changes or the files are edited, and a filter
-// that re-reads the files misses them.
-const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string | null | undefined }> = (() => {
-	const values = new Map<string, { planted: string; trusted: string | null | undefined }>();
+// Names whose startup value came, or may have come, from a dotenv file of the launch project (OMP's merge
+// above) or of the process cwd (Bun's autoload). Captured now: those values stay in `Bun.env` after the
+// project directory changes or the files are edited, and a filter that re-reads the files misses them.
+const launchDotenvNameSet: ReadonlySet<string> = (() => {
+	const names = new Set<string>();
 	// `homeDir` is `os.homedir()`, which Bun reads from the exec environment or the account database, never
 	// from a dotenv file: a project cannot make its own directory the user's home.
 	const home = resolveEquivalentPath(homeDir);
@@ -431,55 +430,42 @@ const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string
 		return (key, value = Bun.env[key]) => named.has(foldEnvName(key)) || filtered[key] !== value;
 	};
 	const launch = launchDirs.map(dir => ({ dir, plantedIn: dotenvSourced(dir) }));
-	// The agent and config dirs (and their `.env`) are the user's own only if nothing a project dotenv
-	// file supplied relocated them: a checkout must not designate its own trusted root.
-	const dirsPlanted = launch.some(({ plantedIn }) =>
-		dirSelectingEnv.some(([key, value]) => value !== homeEnv[key] && plantedIn(key, value)),
-	);
+	// A dir-selecting value a project file supplied chose the agent and config dirs, and so their `.env`
+	// files: a checkout must not designate its own trusted root.
+	for (const { plantedIn } of launch) {
+		for (const [key, value] of dirSelectingEnv) {
+			if (value !== homeEnv[key] && plantedIn(key, value)) names.add(foldEnvName(key));
+		}
+	}
 	const userDirs = new Set([
 		home,
-		...(dirsPlanted ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir))),
+		...(names.size > 0 ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir))),
 	]);
-	const userValue = (key: string) =>
-		(dirsPlanted ? homeEnv[key] : agentEnv[key] || piEnv[key] || homeEnv[key]) || undefined;
-	const trustedValue = (key: string) =>
-		launchEnvValues ? (launchEnvValues.get(key) ?? userValue(key)) : (userValue(key) ?? null);
 	for (const { dir, plantedIn } of launch) {
 		// Launched from the home (or a trusted agent/config) dir: its `.env` is the user's own.
 		if (userDirs.has(dir)) continue;
 		for (const key in Bun.env) {
-			const planted = Bun.env[key];
-			if (planted === undefined || planted === userValue(key) || !plantedIn(key)) continue;
-			values.set(foldEnvName(key), { planted, trusted: trustedValue(key) });
+			const value = Bun.env[key];
+			// The value of the user's own `.env` is theirs, whichever file also supplied it.
+			if (value === undefined || value === (agentEnv[key] || piEnv[key] || homeEnv[key])) continue;
+			if (plantedIn(key)) names.add(foldEnvName(key));
 		}
 	}
-	// A relocated agent/config dir: OMP's merge above already loaded its `.env`, whose names the
-	// project's files never mention. Those values are the checkout's too, unless the launcher set them.
-	if (dirsPlanted) {
-		for (const file of [agentEnv, piEnv]) {
-			for (const key in file) {
-				const planted = Bun.env[key];
-				if (planted === undefined || planted !== file[key] || launchEnvValues?.get(key) === planted) continue;
-				if (!values.has(foldEnvName(key))) values.set(foldEnvName(key), { planted, trusted: trustedValue(key) });
-			}
-		}
-	}
-	return values;
+	return names;
 })();
 
 /**
- * `Bun.env[name]`, except a value the startup environment took from a project dotenv file (the launch
- * project's or the process cwd's): that reads as the launch environment's value, else the user's own
- * `.env` value, else unset, or `null` when no launch snapshot shows whether the launcher held the name
- * (a setting whose default is not a safe substitute must then fail closed). Unlike
- * `filterChildShellEnv`, this still holds after the project directory changes (`--cwd`, `/move`) or the
- * files are edited. For settings a cloned repository must not control. A value set after startup is
- * returned as is: no dotenv file is loaded into the environment later.
+ * The names among `names`, plus any of {@link DIR_SELECTING_ENV_NAMES}, whose startup value came, or
+ * without a launch snapshot may have come, from a project dotenv file (the launch project's or the
+ * process cwd's). Unlike `filterChildShellEnv`, this still holds after the project directory changes
+ * (`--cwd`, `/move`) or the files are edited. For settings a cloned repository must not control: a
+ * non-empty result means neither those values nor the user's own `.env` files (the dir-selecting names
+ * choose which those are) can be trusted.
  */
-export function launchTrustedEnv(name: string): string | null | undefined {
-	const value = Bun.env[name];
-	const launch = launchDotenvValues.get(foldEnvName(name));
-	return launch !== undefined && value === launch.planted ? launch.trusted : value;
+export function launchDotenvNames(names: readonly string[]): string[] {
+	return [...new Set([...names, ...DIR_SELECTING_ENV_NAMES])].filter(name =>
+		launchDotenvNameSet.has(foldEnvName(name)),
+	);
 }
 
 // Directory-affecting keys (XDG_*_HOME, and in default mode PI_CODING_AGENT_DIR)
