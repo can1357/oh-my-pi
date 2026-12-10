@@ -565,6 +565,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"snapcompact-image-reads": { key: "snapcompactImageReads", set: "catalog", shape: "scalar", values: [true, false] },
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
+	/** Largest frame edge, in pixels, at which foveated archives may use a denser middle grid; larger frames keep the high grid. */
+	"snapcompact-dense-max-frame-size": { key: "snapcompactDenseMaxFrameSize", set: "catalog", shape: "scalar" },
 	/**
 	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
 	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
