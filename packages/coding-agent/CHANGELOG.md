@@ -4,6 +4,7 @@
 
 ### Added
 
+- `async.nativeTools` (off by default): on models with native async tools, a bash call that leaves background jobs returns `running` and delivers its output later as a late result for the same tool call, and `wait` answers with Anthropic's wait-tool replies instead of job output
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
 ### Changed

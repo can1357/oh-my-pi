@@ -429,7 +429,16 @@ export function buildJobResult(
 			: [],
 	);
 
-	manager.consumeJobResults(jobResults.filter(j => j.status !== "running").map(j => j.id));
+	// A native async call's output arrives as its late tool result, not in this wait: leave it unconsumed
+	// so the late-result sink still delivers it.
+	const lateJobs = new Set(
+		op === "wait"
+			? jobResults
+					.filter(j => j.status !== "running" && manager.getJob(j.id)?.toolCallId !== undefined)
+					.map(j => j.id)
+			: [],
+	);
+	manager.consumeJobResults(jobResults.filter(j => j.status !== "running" && !lateJobs.has(j.id)).map(j => j.id));
 
 	// Read AFTER `consumeJobResults`: that call is what supersedes a queued push,
 	// so reading before it would always miss the jobs this snapshot handed over
@@ -452,6 +461,10 @@ export function buildJobResult(
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
 		for (const j of completed) {
+			if (lateJobs.has(j.id)) {
+				lines.push(`### ${j.id} [${j.type}] — ${j.status}`, "A result arrived.", "");
+				continue;
+			}
 			lines.push(`### ${j.id} [${j.type}] — ${j.status}`);
 			if (j.intent) lines.push(`Intent: ${j.intent}`);
 			lines.push(`Label: ${j.label}`);

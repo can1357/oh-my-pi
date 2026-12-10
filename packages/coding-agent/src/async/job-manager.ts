@@ -182,6 +182,11 @@ export interface AsyncJob {
 	 */
 	intent?: string;
 	/**
+	 * Id of the tool call that started this job, set only when that call returned a native
+	 * `status: "running"` result. Its settlement then arrives as a late tool result for that call.
+	 */
+	toolCallId?: string;
+	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
 	 * record linking the output, never as an `async-result` turn, and the job
@@ -382,6 +387,8 @@ export interface AsyncJobReapResult {
 }
 
 export interface AsyncJobRegisterOptions {
+	/** See {@link AsyncJob.toolCallId}. */
+	toolCallId?: string;
 	/** Inherit the executing launcher's live owner on the registry thread, including a concurrent handoff. */
 	parentJob?: Pick<AsyncJob, "id" | "generation">;
 	origin?: AsyncJobOrigin;
@@ -785,6 +792,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			label,
 			...(options?.intent ? { intent: options.intent } : {}),
 			...(options?.request ? { request: options.request } : {}),
+			...(options?.toolCallId ? { toolCallId: options.toolCallId } : {}),
 			abortController,
 			promise: Promise.resolve(),
 			ownerId: parent ? parent.ownerId : options?.ownerId,

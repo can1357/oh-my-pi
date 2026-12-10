@@ -418,11 +418,15 @@ import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
 	ASYNC_PREVIEW_MAX_CHARS,
 	ASYNC_PREVIEW_TAIL_CHARS,
+	ASYNC_LATE_RESULT_KIND_PREFIX,
 	ASYNC_RESULT_MESSAGE_TYPE,
+	type AsyncLateResultEntry,
 	type AsyncResultEntry,
+	buildAsyncLateResultMessage,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
 } from "./async-job-delivery";
+import { unseenTerminalOutput } from "../async/wait-output";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
 import {
@@ -736,6 +740,7 @@ import {
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
+	nativeAsyncToolsEnabled,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -1483,6 +1488,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/** Native async calls with settled jobs not yet delivered, keyed by `toolCallId`; see {@link AgentSession.#deliverNativeCallResult}. */
+	#nativeCallGroups = new Map<string, { epoch: number; results: Map<string, { text: string; failed: boolean }> }>();
 	/** In an external host, shell children observed before this cutoff cannot schedule a later run. */
 	#passiveCutoff = 0;
 
@@ -4672,6 +4679,69 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * Native async tools: one call has one final late result. Jobs sharing a `toolCallId` (a bash call's `&`
+	 * children, and their nested children) record their output here; the last one to settle delivers all of
+	 * them together. Jobs not yet recorded (still running, or settled but not delivered) hold the result back.
+	 */
+	#deliverNativeCallResult(
+		manager: AsyncJobManagerApi,
+		job: AsyncJob,
+		toolCallId: string,
+		text: string,
+		epoch: number,
+	): Promise<void> {
+		let group = this.#nativeCallGroups.get(toolCallId);
+		if (!group || group.epoch !== epoch) {
+			group = { epoch, results: new Map() };
+			this.#nativeCallGroups.set(toolCallId, group);
+		}
+		const current = group;
+		current.results.set(job.id, { text, failed: job.status === "failed" || job.status === "cancelled" });
+		const pending = manager
+			.getAllJobs()
+			.some(other => other.toolCallId === toolCallId && !current.results.has(other.id));
+		if (pending) return Promise.resolve();
+		this.#nativeCallGroups.delete(toolCallId);
+		const entries = [...current.results];
+		const combined =
+			entries.length === 1 ? text : entries.map(([id, record]) => `## ${id}\n${record.text}`).join("\n\n");
+		const failed = entries.some(([, record]) => record.failed);
+		return this.#enqueueLateAsyncResult(manager, job, toolCallId, combined, epoch, failed);
+	}
+
+	/**
+	 * Native async tools: a settled call's result is a late tool result for its own `toolCallId`.
+	 * Each job gets a dispatcher kind of its own, removed once its receipt settles.
+	 */
+	#enqueueLateAsyncResult(
+		manager: AsyncJobManagerApi,
+		job: AsyncJob,
+		toolCallId: string,
+		result: string,
+		epoch: number,
+		failed: boolean,
+	): Promise<void> {
+		const kind = `${ASYNC_LATE_RESULT_KIND_PREFIX}${job.id}:${job.generation}`;
+		const unregister = this.yieldQueue.register<AsyncLateResultEntry>(kind, {
+			isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job),
+			build: entries => {
+				const [entry] = entries;
+				return entry ? buildAsyncLateResultMessage(entry) : null;
+			},
+		});
+		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncLateResultEntry>(kind, {
+			jobId: job.id,
+			toolCallId,
+			toolName: job.type,
+			result,
+			failed,
+			epoch,
+		});
+		void delivery.then(unregister, unregister);
+		return delivery;
+	}
+
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
@@ -4680,7 +4750,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<void> {
 		if (this.#isDisposed) return;
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		// A native call's late result is its only delivery: a `wait` that consumed the job
+		// must not suppress it.
+		const nativeCall = job?.toolCallId !== undefined && nativeAsyncToolsEnabled(this.settings, this.model);
+		if (!nativeCall && manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
 			await this.#deliverTanResult(jobId, job, tanRequest);
@@ -4695,6 +4768,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
 			throw new Error(CLOSED_ASYNC_DELIVERY);
+		if (job?.toolCallId !== undefined && nativeCall) {
+			// A shell child's exit text carries no output; its tail is part of the call's result. The call's
+			// wait never consumes it (native jobs stay unconsumed), so the tail is still unseen here.
+			const tail = unseenTerminalOutput(job, job.ownerId ?? "", manager);
+			const late = tail ? `${formatted}\n${tail}` : formatted;
+			return this.#deliverNativeCallResult(manager, job, job.toolCallId, late, epoch);
+		}
 		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		const passive = job?.holdsRun === false;

@@ -1043,7 +1043,93 @@ export interface DemotedReasoningOptions {
 	relocateDemotedReasoning?: boolean;
 }
 
+function joinToolResults(group: ToolResultMessage[]): ToolResultMessage {
+	const last = group[group.length - 1]!;
+	if (group.length === 1) return last;
+	// One result per call per user message: the joined result takes the newest status.
+	return {
+		...last,
+		content: group.flatMap(result => result.content),
+		isError: last.isError || last.status === "failed",
+	};
+}
+
+function withoutStatus(result: ToolResultMessage): ToolResultMessage {
+	const copy = { ...result };
+	delete copy.status;
+	return copy;
+}
+
+function lateResultMessage(result: ToolResultMessage): UserMessage {
+	const status = result.status ? ` status="${result.status}"` : "";
+	return {
+		role: "user",
+		content: [
+			{ type: "text", text: `<late-result tool="${result.toolName}" call="${result.toolCallId}"${status}>` },
+			...result.content,
+			{ type: "text", text: "</late-result>" },
+		],
+		timestamp: result.timestamp,
+	};
+}
+
+/**
+ * Shape async tool results for the target. Results for one call inside a run of
+ * consecutive tool results join into one (newest status wins). A result for a call
+ * whose first result already landed is a late result: kept as a tool result when the
+ * target replays async natively, else rendered as user text after the run. Without
+ * native support `status` is stripped.
+ */
+function normalizeAsyncToolResults(messages: Message[], nativeAsyncTools: boolean): Message[] {
+	const out: Message[] = [];
+	// Every call seen so far -> whether its first result already landed.
+	const openCalls = new Map<string, boolean>();
+	let index = 0;
+	while (index < messages.length) {
+		const message = messages[index]!;
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall") openCalls.set(block.id, false);
+			}
+			out.push(message);
+			index++;
+			continue;
+		}
+		if (message.role !== "toolResult") {
+			out.push(message);
+			index++;
+			continue;
+		}
+		const run = new Map<string, ToolResultMessage[]>();
+		for (; index < messages.length; index++) {
+			const candidate = messages[index]!;
+			if (candidate.role !== "toolResult") break;
+			const group = run.get(candidate.toolCallId);
+			if (group) group.push(candidate);
+			else run.set(candidate.toolCallId, [candidate]);
+		}
+		const late: UserMessage[] = [];
+		for (const [callId, group] of run) {
+			const result = joinToolResults(group);
+			const landed = openCalls.get(callId);
+			if (landed === false) openCalls.set(callId, true);
+			if (landed === true && !nativeAsyncTools) {
+				late.push(lateResultMessage(result));
+				continue;
+			}
+			out.push(nativeAsyncTools || result.status === undefined ? result : withoutStatus(result));
+		}
+		out.push(...late);
+	}
+	return out;
+}
+
 export interface TransformMessagesOptions<TApi extends Api = Api> extends DemotedReasoningOptions {
+	/**
+	 * The target replays async tool calls natively (`status` on results, `wait` declared).
+	 * Otherwise `status` is stripped and late results become user text.
+	 */
+	nativeAsyncTools?: boolean;
 	maxNormalizedToolCallIdLength?: number;
 	duplicateToolCallIdSuffixPrefix?: string;
 	targetCompat?: Model<TApi>["compat"];
@@ -1075,6 +1161,7 @@ export function transformMessages<TApi extends Api>(
 	// (and their matched `toolResult` messages) before anything else looks at
 	// the history. Replaying them would 400 the target provider.
 	messages = sanitizeMalformedToolCalls(messages, model, declaredToolNames);
+	messages = normalizeAsyncToolResults(messages, options?.nativeAsyncTools === true);
 
 	// Build a map of original tool call IDs to normalized IDs
 	const toolCallIdMap = new Map<string, string>();
@@ -1728,7 +1815,13 @@ export function transformMessages<TApi extends Api>(
 			result.push(msg);
 		} else if (msg.role === "toolResult") {
 			const resultKey = toolCallPairingKey(msg.toolCallId, originScope);
-			if (toolCallStatus.has(resultKey)) continue;
+			if (toolCallStatus.has(resultKey)) {
+				// Native async: a late result (status set) legitimately follows its resolved call.
+				if (options?.nativeAsyncTools === true && msg.status !== undefined && validToolUseIds.has(resultKey)) {
+					result.push(msg);
+				}
+				continue;
+			}
 
 			if (pendingAbortedToolCalls.has(resultKey)) {
 				pendingAbortedToolCalls.delete(resultKey);

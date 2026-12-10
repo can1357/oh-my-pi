@@ -248,12 +248,18 @@ function walkAssistantContent(
 
 function walkTools(tools: AnthropicTool[] | undefined): Tool[] | undefined {
 	if (!tools) return undefined;
-	return tools.map(tool => ({
-		name: tool.name,
-		description: tool.description ?? "",
-		parameters: tool.input_schema as Record<string, unknown>,
-		deferLoading: tool.defer_loading,
-	}));
+	return tools.map(tool => {
+		// `wait_20261101` is server-defined: it carries no description or schema.
+		if (!("input_schema" in tool)) {
+			return { name: tool.name, description: "", parameters: { type: "object", properties: {} } };
+		}
+		return {
+			name: tool.name,
+			description: tool.description ?? "",
+			parameters: tool.input_schema as Record<string, unknown>,
+			deferLoading: tool.defer_loading,
+		};
+	});
 }
 
 function mapToolChoice(choice: AnthropicToolChoice | undefined): ParsedRequest["options"]["toolChoice"] {

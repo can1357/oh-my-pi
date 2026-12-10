@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `compat.supportsAsyncTools` marks Anthropic models that accept native async tool results (Claude Opus 4.8+, Sonnet/Fable/Mythos 5+, Haiku 5) on the Anthropic API and Cloudflare AI Gateway
+
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))

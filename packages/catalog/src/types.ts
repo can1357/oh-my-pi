@@ -771,6 +771,8 @@ export interface AnthropicCompat {
 	supportsTurnScopedSystem?: boolean;
 	/** Whether tool availability can change through system-message tool references. */
 	supportsMidConversationToolChanges?: boolean;
+	/** Whether the endpoint runs async custom tools natively: `status` on tool results and the `wait_20261101` tool. */
+	supportsAsyncTools?: boolean;
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**

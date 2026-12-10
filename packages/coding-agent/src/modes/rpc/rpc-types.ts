@@ -969,7 +969,8 @@ export interface RpcHostToolUpdate {
 export interface RpcHostToolResult {
 	type: "host_tool_result";
 	id: string;
-	result: AgentToolResult<unknown>;
+	/** Host tools never run as native async calls, so the wire result carries no `status`. */
+	result: Omit<AgentToolResult<unknown>, "status">;
 	isError?: boolean;
 }
 

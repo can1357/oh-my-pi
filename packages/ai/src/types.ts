@@ -1634,6 +1634,12 @@ export interface ToolResultMessage<TDetails = unknown> {
 	content: (TextContent | ImageContent)[]; // Supports text and images
 	details?: TDetails;
 	isError: boolean;
+	/**
+	 * Async-call state. On a call's first result `running` marks it async; a later
+	 * result with the same `toolCallId` is a late result (`running` = progress,
+	 * `completed`/`failed` = final; absent = completed). `failed` implies `isError`.
+	 */
+	status?: "running" | "completed" | "failed";
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */

@@ -606,6 +606,8 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 	const useless = Boolean(rawObj && "useless" in rawObj && rawObj.useless);
 	// A poll with nothing to wait for; the loop guard counts it even for exempt tools.
 	const noop = Boolean(rawObj && "noop" in rawObj && rawObj.noop);
+	// A native async call's first result: `running` until its late result arrives.
+	const status = rawObj?.status === "running" ? ("running" as const) : undefined;
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -663,6 +665,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			...(isError ? { isError: true } : {}),
 			...(useless && !isError ? { useless: true } : {}),
 			...(noop && !isError ? { noop: true } : {}),
+			...(status && !isError ? { status } : {}),
 		},
 		malformed: invalidBlocks > 0 || providerMetadataResult.malformed,
 	};
@@ -3739,6 +3742,7 @@ async function executeToolCalls(
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
 			...(result.noop && !isError ? { noop: true } : {}),
+			...(result.status === "running" && !isError ? { status: "running" as const } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;

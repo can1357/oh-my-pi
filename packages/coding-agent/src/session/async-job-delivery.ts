@@ -9,6 +9,7 @@
  * This replaces the old single hardwired `onJobComplete` closure that routed
  * every completion — regardless of owner — into the first top-level session.
  */
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { unseenTerminalOutput } from "../async/wait-output";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -32,6 +33,36 @@ import { truncateMiddle } from "../tools/streaming-output";
  * yield: a result injected after the yield supersedes that yield's payload.
  */
 export const ASYNC_RESULT_MESSAGE_TYPE = "async-result";
+
+/**
+ * Yield-queue kind prefix for a native async tool call's late result. One kind per job run, so
+ * several calls settling in one flush each dispatch on their own (a dispatcher builds one message).
+ */
+export const ASYNC_LATE_RESULT_KIND_PREFIX = "async-late-result:";
+
+/** A settled job whose call went async: delivered as a late tool result for `toolCallId`. */
+export interface AsyncLateResultEntry {
+	jobId: string;
+	toolCallId: string;
+	toolName: string;
+	/** Formatted completion text, the same body an `async-result` follow-up would carry. */
+	result: string;
+	failed: boolean;
+	epoch: number;
+}
+
+/** The late ToolResultMessage for a settled native async call; `status` marks it final. */
+export function buildAsyncLateResultMessage(entry: AsyncLateResultEntry): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: entry.toolCallId,
+		toolName: entry.toolName,
+		content: [{ type: "text", text: entry.result }],
+		isError: entry.failed,
+		status: entry.failed ? "failed" : "completed",
+		timestamp: Date.now(),
+	};
+}
 
 /** Result payloads longer than this spill to an artifact with an inline preview. */
 export const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
