@@ -6286,7 +6286,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `disabledProviders` gates provider sources.
 			cfgSkillsAndCommandsDiscovery.listen(session, () => session.refreshSkillsAndCommands());
 			// Project scope: extensions and file custom tools follow the session cwd (`/move`,
-			// cross-project resume) and the live `extensions` / `disabledExtensions` settings.
+			// cross-project resume) and the live `extensions` / `disabledExtensions` / `enabledExtensions` settings.
 			// A governed extension whose source leaves the rediscovered set is suspended
 			// (handlers, commands, tools, renderers, shortcuts, file fallbacks), a returning
 			// source resumes, and a newly enabled source is imported and joins the live runner.
