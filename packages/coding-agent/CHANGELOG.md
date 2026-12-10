@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `omp auth-broker refresh [provider]` to force-refresh the stored OAuth credentials of one provider, or all, on demand; it reports each credential and exits non-zero when any refresh fails ([#21594](https://github.com/can1357/oh-my-pi/pull/21594) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

@@ -54,6 +54,7 @@ omp auth-broker logout    [<provider>]
 omp auth-broker list      [--json]
 omp auth-broker import    <file|dir> [--provider=<id>] [--include-disabled] [--dry-run] [--json]
 omp auth-broker migrate   --from-local [--include-oauth] [--include-env] [--dry-run] [--json]
+omp auth-broker refresh   [<provider>] [--json]
 omp auth-broker status    [--json]
 ```
 
@@ -66,6 +67,7 @@ omp auth-broker status    [--json]
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
 - `import <file|dir>` imports CLIProxyAPI-style JSON credentials into the local SQLite store. Maps `type` field → omp provider (`claude → anthropic`, `codex → openai-codex`).
 - `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. Re-runs are idempotent against the broker snapshot.
+- `refresh [<provider>]` force-refreshes the local store's OAuth credentials now, whatever their expiry: every account of `<provider>`, or of every provider without one. The background refresher only re-mints tokens close to expiry; use this to check that stored refresh tokens still work or to pick up account changes before the next sweep. Like the sweep, it skips logins without a refresh token (long-lived logins), rows whose refresh belongs to a remote broker, and paused providers; naming a paused provider reports the pause and exits non-zero. Logins this process cannot re-mint are skipped too: providers that never refresh their tokens (such as Devin) and extension-registered providers, since the command does not load extensions. A definitive rejection (for example `invalid_grant`) disables that stored login at once, even while its access token is still valid; a transient failure leaves it active. Every refresh rotates tokens, so there is no `--dry-run`. Prints one line per credential with the failure kind and HTTP status, never the provider's response (`--json`: `{ ok, results }`), and exits non-zero when any refresh fails.
 - `status` health-pings the configured remote broker and flags a broker version that differs from the local omp; `--json` adds `clientVersion`.
 
 ### Endpoints
