@@ -17,7 +17,8 @@
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
  * - history://current/full - Full, caller-bound current branch history (experimental);
- *   bare history://current reads the same unless an agent is named `current`
+ *   bare history://current reads the same unless an agent is named `current`. With
+ *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -46,6 +47,7 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
+import { buildSessionContext } from "../session/session-context";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
@@ -141,7 +143,7 @@ function parseDetail(text: string, defaults: HistoryDetail): HistoryDetail {
 		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
 		if (!kind || !level) {
 			throw new Error(
-				`history:// detail takes ${TRANSCRIPT_LEVELS.join(", ")}, or kind:level pairs like user:full,call:brief; got "${text}"`,
+				`history:// detail takes a level (${TRANSCRIPT_LEVELS.join(", ")}) or kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, like user:full,call:brief; got "${text}"`,
 			);
 		}
 		request[kind] = level;
@@ -173,17 +175,26 @@ interface RefLookup {
 	storage?: SessionStorage;
 }
 
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
+
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
  * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>`.
+ * id; throws for any other `current/<path>` and for a query option `history://<id>` lacks.
  */
 function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (url.pathname !== "/full" || url.search || url.hash) {
-		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+	if (
+		url.pathname !== "/full" ||
+		url.hash ||
+		[...url.searchParams.keys()].some(option => !HISTORY_QUERY_OPTIONS.includes(option))
+	) {
+		throw new Error(
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
+		);
 	}
 	return "full";
 }
@@ -499,9 +510,15 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
 		const reader = context.session?.getActiveModel?.();
-		const content = formatCurrentBranchFullHistory(branch, {
-			includeThinking: reader !== undefined && readerIncludesThinking(reader),
-		});
+		// A query option reads the branch as `history://<id>` does, compacted turns included.
+		const content = HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))
+			? renderTranscriptMessages(
+					buildSessionContext([...branch], undefined, undefined, { transcript: true }).messages,
+					historyViewOptions(url, "# Current branch", reader),
+				).text
+			: formatCurrentBranchFullHistory(branch, {
+					includeThinking: reader !== undefined && readerIncludesThinking(reader),
+				});
 		return {
 			url: url.href,
 			content,
