@@ -8,14 +8,12 @@
 
 ### Changed
 
+- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 - A strict structured subagent whose `yield` still fails the schema after its retries now ends as a `schema_violation` instead of delivering the data; `permissive` mode still accepts it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Fixed
 
 - A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
-### Changed
-
-- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 
 ## [19.4.11] - 2026-12-10
 
