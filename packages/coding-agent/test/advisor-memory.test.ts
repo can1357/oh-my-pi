@@ -68,7 +68,6 @@ async function startAdvised(
 	{ inMemory = false, systemPrompt, manager, overrides = {}, extensions = [] }: AdvisedSessionOptions = {},
 ) {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"advisor.enabled": true,
 		"compaction.enabled": false,
 		"memory.backend": backend,
@@ -1011,7 +1010,6 @@ describe("advisor memory context", () => {
 			const manager = SessionManager.inMemory(tempDir.path());
 			manager.appendMessage({ role: "user", content: "Unanswered request.", timestamp: Date.now() });
 			const settings = Settings.isolated({
-				"async.enabled": false,
 				"advisor.enabled": false,
 				"compaction.enabled": false,
 				"memory.backend": "local",

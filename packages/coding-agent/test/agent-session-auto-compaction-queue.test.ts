@@ -255,6 +255,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			sessionManager,
 			settings: Settings.isolated({
 				"compaction.autoContinue": false,
+				"compaction.idleMethodOrder": ["soft"],
 				"todo.reminders": true,
 				"todo.remindersMax": 3,
 			}),

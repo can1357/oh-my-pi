@@ -766,9 +766,9 @@ function isRetryableUpstreamError(
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
+	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
-	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
 	// not share it). Explicit account-scoped policy errors such as Codex

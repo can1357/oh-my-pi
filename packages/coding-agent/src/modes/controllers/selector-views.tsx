@@ -54,12 +54,23 @@ export function bottomSheetView(key: string, content: JSXNode): JSXNode {
 	);
 }
 
-/** Toned transcript lines (a login or logout outcome): `[color, text]` each. */
+/** Toned transcript lines (a login or logout outcome): `[color, text]` each; a run of `warning` lines is set apart. */
 export function outcomeLinesView(lines: readonly (readonly [color: string, text: string])[]): JSXNode {
+	// Runs of `warning` lines form their own paragraph, so they never read as part of the routine lines around them.
+	const groups: (readonly [color: string, text: string])[][] = [];
+	for (const line of lines) {
+		const group = groups.at(-1);
+		if (group && (group[0]![0] === "warning") === (line[0] === "warning")) group.push(line);
+		else groups.push([line]);
+	}
 	return (
-		<col>
-			{lines.map(([color, text], index) => (
-				<text key={String(index)} spans={[{ s: color, t: text }]} wrap="word" />
+		<col gap="sm">
+			{groups.map((group, at) => (
+				<col key={String(at)}>
+					{group.map(([color, text], index) => (
+						<text key={String(index)} spans={[{ s: color, t: text }]} wrap="word" />
+					))}
+				</col>
 			))}
 		</col>
 	);

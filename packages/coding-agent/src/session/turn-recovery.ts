@@ -335,12 +335,14 @@ export interface TurnRecoveryHost {
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
-	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(options: {
 		source: string;
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		/** Called when the scheduled continuation is dropped without running. */
+		onSkip?: () => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -436,6 +438,15 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/**
+	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
+	 * continuation queued, or with the retried request in flight): no further attempt
+	 * may start. Reset when the next saga starts.
+	 */
+	#retryCancelRequested = false;
+	/** Identifies the latest scheduled retry continuation; a newer one or a new saga invalidates it. */
+	#retryContinuation = 0;
+	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
@@ -1065,21 +1076,36 @@ export class TurnRecovery {
 		end: RetrySagaEnd,
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
+		const settled = Promise.withResolvers<void>();
+		const extensionWaitReleased = Promise.withResolvers<void>();
+		this.#closingRetry = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
 			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
 		} finally {
 			try {
-				await this.#host.emitSessionEvent({
+				const delivery = this.#host.emitSessionEvent({
 					type: "auto_retry_end",
 					...end,
 					...(retryErrors ? { retryErrors } : {}),
 				});
+				const released = extensionWaitReleased.promise.then(() => {
+					// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
+					delivery.catch(error => {
+						logger.warn("Retry end extension delivery failed after abort", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					});
+				});
+				await Promise.race([delivery, released]);
 			} finally {
 				this.#clearPendingRetryErrors();
 				this.#retryAttempt = 0;
+				this.#closingRetry = undefined;
 				this.resolveRetry();
+				settled.resolve();
 			}
 		}
 	}
@@ -2927,7 +2953,19 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
+		if (this.#retryCancelRequested && this.#retryAttempt > 0) {
+			// The user cancelled this saga while its retried request was in flight: end it with that failure.
+			await this.#closeRetrySaga(
+				{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
+				{ terminalTurn: message },
+			);
+			return false;
+		}
+		if (this.#retryAttempt === 0) {
+			this.#genericAbortStreak = 0;
+			this.#retryCancelRequested = false;
+			this.#retryContinuation++;
+		}
 		this.#retryAttempt++;
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
@@ -3032,9 +3070,7 @@ export class TurnRecovery {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
 			if (!rotated) {
-				const resetAbortController = new AbortController();
-				this.#retryAbortController?.abort();
-				this.#retryAbortController = resetAbortController;
+				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;
 				try {
@@ -3157,9 +3193,7 @@ export class TurnRecovery {
 			// `rotate` may sleep out a sibling's short block; register its signal
 			// as the retry controller so `abortRetry()` cancels that wait exactly
 			// like the backoff sleep below.
-			const rotateAbortController = new AbortController();
-			this.#retryAbortController?.abort();
-			this.#retryAbortController = rotateAbortController;
+			const rotateAbortController = this.#armRetryWait();
 			try {
 				const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 					currentModel.provider,
@@ -3208,6 +3242,7 @@ export class TurnRecovery {
 						siblingAvailabilityWaitMs,
 					));
 		const waitForSiblingCredential =
+			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
@@ -3502,7 +3537,7 @@ export class TurnRecovery {
 			errorMessage,
 			errorId: message.errorId,
 		});
-		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+		if (this.#retryCancelRequested || this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
 			return this.#endCancelledRetry();
 		}
 
@@ -3516,9 +3551,7 @@ export class TurnRecovery {
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
-		const retryAbortController = new AbortController();
-		this.#retryAbortController?.abort();
-		this.#retryAbortController = retryAbortController;
+		const retryAbortController = this.#armRetryWait();
 		try {
 			if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
@@ -3549,6 +3582,7 @@ export class TurnRecovery {
 			this.#stripFailedAssistantTail();
 		}
 
+		const continuation = ++this.#retryContinuation;
 		// Retry via continue() outside the agent_end event callback chain. A
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
@@ -3557,7 +3591,17 @@ export class TurnRecovery {
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0,
+			shouldContinue: () =>
+				this.#retryContinuation === continuation && !this.#retryCancelRequested && this.#retryAttempt > 0,
+			// A dropped continuation (cancel, newer prompt, abort, compaction) leaves nothing to end the saga.
+			onSkip: () => {
+				if (this.#retryContinuation !== continuation || this.#retryAttempt === 0) return;
+				void this.#endCancelledRetry({ detachExtensions: true }).catch(error =>
+					logger.error("Closing a retry saga after its continuation was skipped threw", {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			},
 			onError: error =>
 				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
@@ -3569,17 +3613,28 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
-	async #endCancelledRetry(): Promise<false> {
+	/**
+	 * A wait owned by the current retry saga, cancelled by `abortRetry()`; already
+	 * aborted when a cancel arrived before the wait began.
+	 */
+	#armRetryWait(): AbortController {
+		const controller = new AbortController();
+		this.#retryAbortController?.abort();
+		this.#retryAbortController = controller;
+		if (this.#retryCancelRequested) controller.abort();
+		return controller;
+	}
+
+	/** Closes the retry saga after a cancel; a no-op once another path closed it. */
+	async #endCancelledRetry(options?: { detachExtensions?: boolean }): Promise<false> {
 		const attempt = this.#retryAttempt;
+		if (attempt === 0) return false;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: "Retry cancelled",
-		});
+		await this.#host.emitSessionEvent(
+			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
+			options,
+		);
 		this.#clearPendingRetryErrors();
 		this.resolveRetry();
 		return false;
@@ -3654,8 +3709,19 @@ export class TurnRecovery {
 	 */
 	abortRetry(): void {
 		this.#retryAbortController?.abort();
-		// Note: _retryAttempt is reset in the catch block of _autoRetry
+		if (this.#retryAttempt > 0) this.#retryCancelRequested = true;
+		if (this.#host.abortInProgress()) this.#closingRetry?.releaseExtensionWait();
 		this.resolveRetry();
+	}
+
+	/** Settles a retry abandoned after its wait, once session abort has drained the work. */
+	async finishAbortedRetry(): Promise<void> {
+		// Wait for a completed attempt to publish its result before the next prompt can retry.
+		await this.#closingRetry?.settled;
+		// An interrupted wait owns its end event.
+		if (this.#retryAttempt > 0 && !this.#retryAbortController) {
+			await this.#endCancelledRetry({ detachExtensions: true });
+		}
 	}
 
 	async #promptAgentWithIdleRetry(

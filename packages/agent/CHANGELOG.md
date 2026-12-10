@@ -5,6 +5,15 @@
 ### Fixed
 
 - Compaction no longer sends or retries a summary, remote or native request whose `beforeDispatch` admission refuses it. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
 
 ## [19.4.9] - 2026-12-08
 

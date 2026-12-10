@@ -511,11 +511,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		options.signal?.throwIfAborted();
+		const { conversationTags } = this.config;
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
 			context: this.config.retainContext,
 			metadata: { session_id: this.sessionId },
-			tags: this.retainTags,
+			tags: conversationTags.length
+				? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
+				: this.retainTags,
 			timestamp: sourceTimestamp,
 			async: true,
 			signal: options.signal,

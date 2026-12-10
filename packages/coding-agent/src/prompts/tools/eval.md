@@ -92,7 +92,7 @@ Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
 NEVER repeat successful setup. Kernel-loss notice means reload setup.
 </critical>
 
-{% if autoBackgroundEnabled %}
+{% if timedPromotion %}
 Long cells may auto-background and deliver later; the kernel stays busy.
 `timeout: 0` disables the cell deadline, not the foreground wait.
 {% endif %}

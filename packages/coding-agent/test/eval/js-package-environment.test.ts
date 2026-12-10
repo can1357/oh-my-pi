@@ -18,7 +18,6 @@ function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecu
 		cwd,
 		hasUI: false,
 		settings: Settings.isolated({
-			"async.enabled": false,
 			"eval.autoProvision": autoProvision,
 			"task.isolation.enabled": false,
 			"task.enableLsp": true,
