@@ -153,8 +153,9 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
+import { importExtensionModule } from "./extensibility/extensions/loader";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import {
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
@@ -3384,6 +3385,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
 		let customToolsFactory: ExtensionFactory | undefined;
+		let startupMcpToolsFactory: ExtensionFactory | undefined;
 		if (!restrictToolNames) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
@@ -3408,7 +3410,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Discovered MCP tools register through their own extension; the file custom
 			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
 			if (initialMcpManagerTools.length > 0) {
-				inlineExtensions.push(createCustomToolsExtension([...initialMcpManagerTools]));
+				startupMcpToolsFactory = createCustomToolsExtension([...initialMcpManagerTools]);
+				inlineExtensions.push(startupMcpToolsFactory);
 			}
 		}
 		// Forward the path list (NOT the loaded tools) to subagents so they
@@ -3533,6 +3536,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (extension) extensionsResult.extensions.push(extension);
 			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
 		}
+		const startupCustomToolExtension = customToolGenerations.get(path.resolve(cwd))?.extension;
+		const reloadInlineExtensions = extensionsResult.extensions.flatMap(
+			({ path, resolvedPath, factory }): PreparedExtension[] =>
+				factory && path !== startupCustomToolExtension?.path ? [{ path, resolvedPath, factory, error: null }] : [],
+		);
 		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
@@ -3544,6 +3552,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const forwardablePreparedExtensions = new Map(
 			(extensionsResult.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared]),
 		);
+		// Only file-backed sources enter the import list for callers that supplied an exact set.
+		const pinnedReloadPaths =
+			restrictToolNames ||
+			options.preloadedPreparedExtensions ||
+			options.preloadedExtensionPaths ||
+			(extensionRoots.mode === "explicit-only" && options.preloadedExtensions)
+				? [
+						...new Set([
+							...extensionPaths.map(source => resolvePath(source, cwd)),
+							...[...forwardablePreparedExtensions.keys()].filter(isFilesystemSourcePath),
+							...deferredExtensionPaths.map(source => resolvePath(source, cwd)),
+						]),
+					]
+				: undefined;
 
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
@@ -6280,6 +6302,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 		}
+		const removeExtensionTool = async (name: string): Promise<void> => {
+			await session.runToolRegistryMutation(async () => {
+				session.setExtensionMCPTool(name, undefined);
+				if (session.hasRpcHostTool(name) || sdkCustomToolNames.has(name) || session.hasMCPManagerTool(name)) return;
+				const enabledTools = session.getEnabledToolNames();
+				const mounted = session.getMountedToolCommandNames();
+				const native = nativeToolsByName.get(name);
+				if (native) {
+					toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
+					builtInRegistryToolNames.add(name);
+					session.setToolBuiltIn(name, true);
+					await session.setActiveToolPresentation(enabledTools, mounted, true);
+					return;
+				}
+				toolRegistry.delete(name);
+				await session.setActiveToolPresentation(
+					enabledTools.filter(enabledName => enabledName !== name),
+					mounted.filter(mountedName => mountedName !== name),
+				);
+			});
+		};
 		if (agentKind === "main") {
 			// Live skills/commands discovery settings: rediscover skills and file slash
 			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
@@ -6371,6 +6414,71 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const generation = customToolGenerations.get(scopeKey);
 				if (generation) toolSession.customToolPaths = generation.paths;
 			};
+			extensionRunner.setExtensionReloader(
+				async () => {
+					const cwdNow = sessionManager.getCwd();
+					const scopeKey = path.resolve(cwdNow);
+					const roots = buildSessionExtensionRoots();
+					resetCapabilities();
+					const reloadPaths =
+						pinnedReloadPaths ??
+						(await discoverSessionExtensionPaths({ ...options, extensionRoots: () => roots }, cwdNow, settings));
+					const prepared = await Promise.all(reloadPaths.map(file => importExtensionModule(file, cwdNow)));
+					for (const inline of reloadInlineExtensions) {
+						// Startup MCP proxies belong to the live manager and must not replace its refreshed proxies.
+						if (inline.factory !== startupMcpToolsFactory) prepared.push(inline);
+					}
+					const customTools = customToolGenerations.get(scopeKey);
+					const customExtension = customTools?.extension;
+					if (customExtension?.factory) {
+						const { path, resolvedPath, factory } = customExtension;
+						prepared.push({ path, resolvedPath, factory, error: null });
+					}
+
+					const runtime = extensionsResult.runtime;
+					const loaded = await bindPreparedExtensions(prepared, cwdNow, eventBus, undefined, runtime);
+					const previousSources = extensionRunner.getLoadedExtensions().map(extension => extension.path);
+					modelRegistry.clearSourceRegistrations(previousSources);
+					for (const { name, config, sourceId } of loaded.runtime.pendingProviderRegistrations) {
+						modelRegistry.registerProvider(name, config, sourceId);
+					}
+					for (const [name, value] of loaded.runtime.flagValues) {
+						if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
+					}
+
+					// Downstream sessions inherit fresh factories, except the inline factories
+					// that were local at startup. Drop cached generations from other cwd scopes.
+					const localSources = new Set(reloadInlineExtensions.map(extension => extension.resolvedPath));
+					for (const source of forwardablePreparedExtensions.keys()) localSources.delete(source);
+					if (customExtension) localSources.add(customExtension.resolvedPath);
+					const pathSources = loaded.extensions
+						.map(extension => extension.resolvedPath)
+						.filter(isFilesystemSourcePath);
+					forwardableExtensionPaths.splice(0, forwardableExtensionPaths.length, ...pathSources);
+					forwardablePreparedExtensions.clear();
+					for (const source of prepared) {
+						if (!localSources.has(source.resolvedPath))
+							forwardablePreparedExtensions.set(source.resolvedPath, source);
+					}
+					attemptedExtensionPaths.clear();
+					for (const source of prepared) attemptedExtensionPaths.add(source.resolvedPath);
+					if (customTools) {
+						customTools.extension = loaded.extensions.find(extension => extension.path === customExtension?.path);
+					}
+					customToolGenerations.clear();
+					if (customTools) customToolGenerations.set(scopeKey, customTools);
+					extensionPaths.splice(0, extensionPaths.length, ...forwardableExtensionPaths);
+					extensionsResult.preparedExtensions?.splice(
+						0,
+						extensionsResult.preparedExtensions.length,
+						...forwardablePreparedExtensions.values(),
+					);
+					return loaded;
+				},
+				async names => {
+					for (const name of names) await removeExtensionTool(name);
+				},
+			);
 			const reconcileProjectScope = async (): Promise<void> => {
 				// Startup-deferred sources join first so a cwd change suspends them like the rest.
 				await session.loadDeferredExtensions();
@@ -6477,26 +6585,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await scheduleToolRegistration(effective);
 						continue;
 					}
-					if (!suspendedToolNames.has(name)) continue;
-					await session.runToolRegistryMutation(async () => {
-						const enabledTools = session.getEnabledToolNames();
-						const mounted = session.getMountedToolCommandNames();
-						const native = nativeToolsByName.get(name);
-						session.setExtensionMCPTool(name, undefined);
-						if (native) {
-							// The suspended extension overrode a built-in: restore the native tool.
-							toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
-							builtInRegistryToolNames.add(name);
-							session.setToolBuiltIn(name, true);
-							await session.setActiveToolPresentation(enabledTools, mounted, true);
-							return;
-						}
-						toolRegistry.delete(name);
-						await session.setActiveToolPresentation(
-							enabledTools.filter(enabledName => enabledName !== name),
-							mounted.filter(mountedName => mountedName !== name),
-						);
-					});
+					if (suspendedToolNames.has(name)) await removeExtensionTool(name);
 				}
 			};
 			const queueProjectScopeReconcile = (): Promise<void> => {

@@ -1470,7 +1470,7 @@ export class AcpAgent implements Agent {
 			signal: promptTurn?.abortController.signal,
 			output: output => this.#emitCommandOutput(record, output),
 			refreshCommands: () => this.#emitAvailableCommandsUpdate(record),
-			reloadPlugins: () => this.#reloadPluginState(record),
+			reloadPlugins: restartExtensions => this.#reloadPluginState(record, restartExtensions),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -3011,20 +3011,18 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload-plugins` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes the
-	 * session's slash-command state, then re-advertises commands so the client
-	 * sees newly installed/disabled plugins.
-	 */
-	async #reloadPluginState(record: ManagedSessionRecord): Promise<void> {
+	async #reloadPluginState(record: ManagedSessionRecord, restartExtensions = false) {
 		const cwd = record.session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
+		const result =
+			restartExtensions && record.extensionsConfigured
+				? await record.session.extensionRunner?.reloadExtensions()
+				: null;
 		await record.session.refreshSkillsAndCommands();
 		await this.#emitAvailableCommandsUpdate(record);
+		return result;
 	}
 
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord): Promise<void> {
