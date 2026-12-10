@@ -125,7 +125,9 @@ const rows: Array<[string, boolean, Row?]> = [
 	["allowlist narrows a granted model", false, review("mock/target", allow("mock/other"))],
 	["the allowlist never expands a glob", false, review("mock/target", allow("mock/*"))],
 	["the allowlist trims literal entries", true, review("mock/target", allow(" mock/target "))],
-	["allowlist alone grants nothing", false, { settings: allow("mock/target") }],
+	["an operator allowlist entry grants on its own", true, { settings: allow("mock/target") }],
+	["an operator allowlist entry grants only its exact model", false, { settings: allow("mock/target"), model: other }],
+	["a subagent overlay's allowlist entry grants nothing", false, { overlay: allow("mock/target") }],
 	["brackets in a literal id are not a glob", true, review("mock/glm[1m]", {}, { model: bracketed })],
 	[
 		"unavailable bracketed literal",
@@ -169,6 +171,7 @@ describe("per-call model advertisement", () => {
 		expect(getPerCallModelAdvertisement(Settings.isolated())).toEqual({
 			roles: [],
 			allowlist: [],
+			allowlistApproves: false,
 			parentModelWithheld: false,
 		});
 	});
@@ -197,6 +200,7 @@ describe("per-call model advertisement", () => {
 				{ role: "custom", patterns: ["mock/target"] },
 			],
 			allowlist: ["mock/target", "unavailable/model@upstream"],
+			allowlistApproves: true,
 			parentModelWithheld: false,
 		});
 	});
@@ -250,6 +254,7 @@ describe("per-call model advertisement", () => {
 		expect(getPerCallModelAdvertisement(child)).toEqual({
 			roles: [{ role: "smol", patterns: ["mock/edited"] }],
 			allowlist: ["mock/edited"],
+			allowlistApproves: true,
 			parentModelWithheld: false,
 		});
 
@@ -260,6 +265,7 @@ describe("per-call model advertisement", () => {
 		expect(getPerCallModelAdvertisement(host)).toEqual({
 			roles: [{ role: "slow", patterns: ["host/model"] }],
 			allowlist: ["host/model"],
+			allowlistApproves: true,
 			parentModelWithheld: false,
 		});
 	});
@@ -273,6 +279,7 @@ describe("per-call model advertisement", () => {
 		expect(getPerCallModelAdvertisement(child)).toEqual({
 			roles: [{ role: "slow", patterns: ["mock/other"] }],
 			allowlist: ["mock/other"],
+			allowlistApproves: true,
 			parentModelWithheld: false,
 		});
 	});
@@ -573,6 +580,28 @@ describe("project settings and per-call grants", () => {
 			expect(perCallModelEnabled(settings, "eval")).toBe(evalCall);
 		},
 	);
+
+	it("keeps a project allowlist restriction when a runtime override supplies the operator's list", async () => {
+		const settings = await load(
+			{ modelRoles: { review: "mock/target, mock/other" } },
+			{ task: { perCallModelAllow: ["mock/other"] } },
+		);
+		// A runtime (or --config) list merges over the project layer; the project list must still narrow.
+		cfgTaskPerCallModelAllow.override(settings, ["mock/target", "mock/other"]);
+		const grants = { settings, agentName: "worker" };
+		expect([target, other].filter(model => approved(model, grants)).map(model => model.id)).toEqual(["other"]);
+	});
+
+	it("grants an operator allowlist entry, while a project allowlist entry only narrows", async () => {
+		const settings = await load(
+			{ task: { perCallModelAllow: ["mock/target"] } },
+			{ task: { perCallModelAllow: ["mock/target", "mock/other"] } },
+		);
+		const grants = { settings, agentName: "worker" };
+		expect([target, other].filter(model => approved(model, grants)).map(model => model.id)).toEqual(["target"]);
+		const projectOnly = await load({}, { task: { perCallModelAllow: ["mock/other"] } });
+		expect(approved(other, { settings: projectOnly, agentName: "worker" })).toBe(false);
+	});
 
 	it("drops the frontmatter grant of an agent the project disables", async () => {
 		const settings = await load({}, { task: { disabledAgents: ["worker"] } });

@@ -1313,6 +1313,15 @@ export class Settings {
 	}
 
 	/**
+	 * Raw value of `setting` in the project layer alone (this instance's, else an overlay parent's),
+	 * whatever `--config` or runtime layers merge over it; undefined when the project leaves it unset.
+	 */
+	projectValue(setting: AnySetting): unknown {
+		const own = getByPath(projectLayerForMerge(this.#project), setting.segments);
+		return own !== undefined && own !== null ? own : this.#parent?.projectValue(setting);
+	}
+
+	/**
 	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
 	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
 	 * `null` or empty. `undefined` when the global list is in effect.
