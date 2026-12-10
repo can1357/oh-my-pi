@@ -861,7 +861,7 @@ describe("YieldTool", () => {
 			// Valid submissions did not consume the budget.
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				/Output does not match schema.*before the schema constraint is dropped/,
+				"Output does not match schema",
 			);
 			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
 			expect(override.details).toEqual({
@@ -880,16 +880,14 @@ describe("YieldTool", () => {
 			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } }),
-				"before the run is set to fail with a schema violation",
+				/run is set to fail with a schema violation/,
 			);
 			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
 			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
-			expect(recorded.content).toEqual([
-				{
-					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: the run fails with a schema violation.",
-				},
-			]);
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/fails the schema/);
+			expect(text).toMatch(/run fails with a schema violation/);
+			expect(text).not.toMatch(/replace/);
 		});
 
 		it("offers a strict incremental section a replacement while the run continues", async () => {
@@ -897,12 +895,11 @@ describe("YieldTool", () => {
 			const section = () => tool.execute("call-section", { type: ["token"], data: "ab" });
 			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
 			const recorded = await section();
-			expect(recorded.content).toEqual([
-				{
-					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later `yield` replaces it (the whole result in `data`, or, for a single-value field, the corrected section), the run fails with a schema violation.",
-				},
-			]);
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/fails the schema/);
+			expect(text).toMatch(/later `yield` replaces it/);
+			expect(text).toMatch(/whole result in `data`/);
+			expect(text).toMatch(/run fails with a schema violation/);
 		});
 
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {

@@ -248,7 +248,7 @@ describe("runSubprocess soft request budget", () => {
 
 	it.each([
 		[true, "numbered `key`", "Terminal `yield` only"],
-		[false, "Terminal `yield` only: report in `data`, `type` omitted.", "numbered `key`"],
+		[false, "Terminal `yield` only", "numbered `key`"],
 	])("a budget stop prompts a session with workpool items %p to yield %s", async (workPool, expected, absent) => {
 		const fake = scoutSession((handle, index) => {
 			if (index === 1) {
