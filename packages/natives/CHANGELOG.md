@@ -43,6 +43,7 @@
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters.
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection.
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22475](https://github.com/can1357/oh-my-pi/pull/22475) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
