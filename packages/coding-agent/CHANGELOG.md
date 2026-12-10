@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed tool commands rejecting an existing flag, a positional argument, or a boolean's `--no-` alias once a map parameter derived a flag of the same name, and restored the earlier binding of a bare `@FILE`/stdin JSON object that such a map flag took over; both arrived with map parameters becoming flags ([#22307](https://github.com/can1357/oh-my-pi/issues/22307))
+- Fixed tool commands rejecting an existing flag, a positional argument, or a boolean's `--no-` alias once a map parameter derived a flag of the same name, and restored the earlier binding of a bare `@FILE`/stdin JSON object that such a map flag took over; both arrived with map parameters becoming flags ([#22435](https://github.com/can1357/oh-my-pi/pull/22435) by [@Bensonluo](https://github.com/Bensonluo))
 
 ## [19.4.11] - 2026-12-10
 
