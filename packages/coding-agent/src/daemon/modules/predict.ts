@@ -14,7 +14,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, openSqliteReader } from "@oh-my-pi/pi-utils";
 import { blendPredictions } from "../../predict/blend";
 import { readForeignPrompts } from "../../predict/foreign-history";
 import {
@@ -27,7 +27,6 @@ import {
 	type TextPredictReply,
 } from "../../predict/protocol";
 import { smolLmWeightsReady } from "../../predict/smollm-weights";
-import { openSqliteReadConnection } from "../../tools/sqlite-reader";
 import type { DaemonModule, ModuleUnit } from "../module";
 import type { UnitPolicy } from "../protocol";
 
@@ -226,7 +225,7 @@ class Engine {
 		}
 		let db: Database;
 		try {
-			db = await openSqliteReadConnection(historyDbPath);
+			db = openSqliteReader(historyDbPath, { strict: true });
 		} catch (error) {
 			// No history yet (fresh install) is not an error.
 			if (!isEnoent(error)) logger.debug("text-predict: history unavailable", { error: String(error) });

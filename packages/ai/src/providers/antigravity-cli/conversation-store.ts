@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { appendFileSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { AntigravityCliCheckpoint } from "../../types";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -20,7 +20,7 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
-	const db = openStore(store, true);
+	const db = openSqliteReader(store);
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
 	try {
@@ -58,7 +58,7 @@ export function forkConversation(
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
 		// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
-		const source = openStore(store, false);
+		const source = openSqliteReader(store, { queryOnly: false });
 		try {
 			assertIdentity(source, sourceId);
 			source.run("VACUUM INTO ?", [target]);
@@ -108,27 +108,6 @@ export async function deleteConversation(geminiDir: string, id: string): Promise
 		fs.rm(path.join(appDir, "brain", id), { recursive: true, force: true }),
 		fs.rm(path.join(appDir, "annotations", `${id}.pbtxt`), { force: true }),
 	]);
-}
-
-/**
- * Open an existing agy store for reading: read-only while agy's WAL sidecars exist, as for a live
- * conversation. Once agy exits, SQLite has unlinked `-wal`/`-shm`, and Apple's system SQLite cannot
- * rebuild the WAL index on a read-only handle (`SQLITE_CANTOPEN`); only then is the store reopened
- * read-write so SQLite can recreate it. Callers never modify source rows; on macOS the recreated empty
- * sidecars stay after close, and agy opens them normally.
- */
-function openStore(store: string, queryOnly: boolean): Database {
-	const readonly = new Database(store, { readonly: true, create: false });
-	try {
-		readonly.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
-		return readonly;
-	} catch (error) {
-		readonly.close();
-		if (!(error instanceof Error && "code" in error && error.code === "SQLITE_CANTOPEN")) throw error;
-	}
-	const db = new Database(store, { create: false });
-	if (queryOnly) db.run("PRAGMA query_only = ON");
-	return db;
 }
 
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
