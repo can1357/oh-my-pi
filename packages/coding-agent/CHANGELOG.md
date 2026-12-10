@@ -136,6 +136,7 @@
 - A malformed `?detail=` on `history://` names its kinds as well as its levels ([#22441](https://github.com/can1357/oh-my-pi/pull/22441) by [@wolfiesch](https://github.com/wolfiesch))
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
 - Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail ([#22429](https://github.com/can1357/oh-my-pi/pull/22429) by [@vgy789](https://github.com/vgy789))
+- With the tool catalog in the system prompt (Gemini's default), changing a setting that reshapes a tool mid-session (`task.steps`, `tools.maxTimeout`, `providers.webSearchProviderChoice`, `task.disabledAgents`, …) updates the catalog, instead of leaving it advertising parameters the tool no longer takes
 
 ## [19.4.11] - 2026-12-10
 

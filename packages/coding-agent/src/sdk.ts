@@ -97,7 +97,7 @@ import {
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
-import { bindEffects, combine } from "./config/registry";
+import { all as allSettings, bindEffects, combine, type Derived } from "./config/registry";
 import {
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
@@ -1237,6 +1237,26 @@ export interface CreateAgentSessionResult {
 	eventBus: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	subagentEventBus?: EventBus;
+}
+
+let cfgToolShapeInputs: Derived<Record<string, unknown>> | undefined;
+
+/**
+ * Every setting outside {@link cfgSystemPromptInputs} and {@link cfgSessionToolGates}, whose own
+ * listeners rebuild or reconcile, keyed by id. Any of them may still reshape a tool the prompt's
+ * catalog renders. Built on first use, once every setting is registered.
+ */
+function toolShapeInputs(): Derived<Record<string, unknown>> {
+	if (cfgToolShapeInputs) return cfgToolShapeInputs;
+	const covered = new Set([...cfgSystemPromptInputs.sources, ...cfgSessionToolGates.sources]);
+	cfgToolShapeInputs = combine(
+		Object.fromEntries(
+			allSettings()
+				.filter(setting => !covered.has(setting))
+				.map(setting => [setting.id, setting]),
+		),
+	);
+	return cfgToolShapeInputs;
 }
 
 export type DialectFormat = "auto" | "native" | Dialect;
@@ -4679,6 +4699,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+		// Owned/in-band tool dialects (non-native) require the full functions-
+		// namespace catalog; native tool calling lets the compact name list suffice.
+		const resolveNativeTools = (): boolean =>
+			resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
 		// Wire descriptions are pruned only when the prompt actually carries the tool inventory;
 		// the initial build sets it before the agent exists, later rebuilds re-sync the agent.
 		let pruneToolDescriptions = false;
@@ -4903,9 +4927,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
-			// Owned/in-band tool dialects (non-native) require the full functions-
-			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
+			const nativeTools = resolveNativeTools();
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(settings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -6035,6 +6057,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			rendersToolCatalog: () => resolveInlineToolDescriptors() || !resolveNativeTools(),
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
@@ -6130,6 +6153,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (session.isDisposed) return;
 			try {
 				await session.refreshBaseSystemPrompt();
+			} catch (error) {
+				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
+			}
+		});
+		// Any other setting can still reshape a tool the catalog renders (`task.steps` swaps
+		// the task parameter, `tools.maxTimeout` rewrites bash's `timeout`); the session
+		// rebuilds only when a rendered tool's description or parameters actually changed.
+		toolShapeInputs().listen(session, async () => {
+			try {
+				await session.refreshToolCatalog();
 			} catch (error) {
 				session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
 			}
