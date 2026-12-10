@@ -33,9 +33,10 @@ function createParent(dir: TempDir, auth: AuthStorage, settings: Settings) {
 	});
 }
 
-async function runTan(parent: AgentSession, work: string, onClone: () => Promise<void>) {
+async function runTan(parent: AgentSession, work: string, onClone: () => Promise<void>, beforeClone?: () => void) {
 	const realCreate = sdk.createAgentSession;
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+		beforeClone?.();
 		const created = await realCreate(options);
 		await onClone();
 		return created;
@@ -162,7 +163,11 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 	}
 });
 
-it("sends the parent's Supermemory-recalled system prompt unchanged from a /tan clone, without a fresh lookup", async () => {
+/**
+ * Runs a Supermemory parent through two recalled turns and a `/tan`; `beforeClone` runs after the
+ * dispatch copied the parent's prompt and before the clone session starts.
+ */
+async function supermemoryTan(beforeClone?: (parent: AgentSession) => void) {
 	using dir = TempDir.createSync("omp-tan-supermemory-recall-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
@@ -207,9 +212,17 @@ it("sends the parent's Supermemory-recalled system prompt unchanged from a /tan 
 			const recallsBeforeClone = recalls.length;
 
 			const requestsBeforeClone = systemPrompts.length;
-			await runTan(parent, "Check the deploy host", () => cloneStarted.promise);
-			expect(systemPrompts[requestsBeforeClone]).toEqual(parentPrompt);
-			expect(recalls).toHaveLength(recallsBeforeClone);
+			await runTan(
+				parent,
+				"Check the deploy host",
+				() => cloneStarted.promise,
+				beforeClone && (() => beforeClone(parent)),
+			);
+			return {
+				parentPrompt,
+				clonePrompt: systemPrompts[requestsBeforeClone],
+				newRecalls: recalls.length - recallsBeforeClone,
+			};
 		} finally {
 			await parent.dispose();
 		}
@@ -223,4 +236,18 @@ it("sends the parent's Supermemory-recalled system prompt unchanged from a /tan 
 			else Bun.env[name] = value;
 		}
 	}
+}
+
+it("sends the parent's Supermemory-recalled system prompt unchanged from a /tan clone, without a fresh lookup", async () => {
+	const { parentPrompt, clonePrompt, newRecalls } = await supermemoryTan();
+	expect(clonePrompt).toEqual(parentPrompt);
+	expect(newRecalls).toBe(0);
+});
+
+it("keeps the recall copied at /tan dispatch delivered when the parent resets its conversation before the clone starts", async () => {
+	const { parentPrompt, clonePrompt, newRecalls } = await supermemoryTan(parent =>
+		parent.getSupermemorySessionState()?.resetConversationTracking(),
+	);
+	expect(clonePrompt).toEqual(parentPrompt);
+	expect(newRecalls).toBe(0);
 });

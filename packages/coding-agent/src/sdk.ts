@@ -287,7 +287,7 @@ import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
-import type { SupermemorySessionStateApi } from "./supermemory/state";
+import type { SupermemoryForkedRecall, SupermemorySessionStateApi } from "./supermemory/state";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import {
 	accessDeniedNotice,
@@ -1043,8 +1043,10 @@ export interface CreateAgentSessionOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
-	/** Parent Supermemory state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
+	/** Parent Supermemory state to alias for subagent memory tools. */
 	parentSupermemorySessionState?: SupermemorySessionStateApi;
+	/** A top-level fork's (`/tan`) Supermemory recall, copied by value with its system prompt at dispatch. */
+	forkedSupermemoryRecall?: SupermemoryForkedRecall;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -6760,6 +6762,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				parentHindsightSessionState: options.parentHindsightSessionState,
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
 				parentSupermemorySessionState: options.parentSupermemorySessionState,
+				forkedSupermemoryRecall: options.forkedSupermemoryRecall,
 			});
 		};
 		// Skill mutations the auto-learn capture reports, batched into one notice per run: the capture

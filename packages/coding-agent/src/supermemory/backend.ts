@@ -59,10 +59,10 @@ export const supermemoryBackend: MemoryBackend = {
 			});
 			// A top-level fork with its system prompt copied (`/tan`) already carries the parent's recall: it starts
 			// with that recall delivered instead of recalling again and appending a duplicate block.
-			const inherited = options.parentSupermemorySessionState;
-			if (inherited instanceof SupermemorySessionState) {
-				state.hasRecalledForFirstTurn = inherited.hasRecalledForFirstTurn;
-				state.lastRecallSnippet = inherited.lastRecallSnippet;
+			const forked = options.forkedSupermemoryRecall;
+			if (forked) {
+				state.hasRecalledForFirstTurn = forked.delivered;
+				state.lastRecallSnippet = forked.snippet;
 			}
 			session.setSupermemorySessionState(state);
 			state.attachSessionListeners();

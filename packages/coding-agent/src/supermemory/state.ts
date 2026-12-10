@@ -155,6 +155,12 @@ export interface SupermemorySessionStateOptions {
 	agentDir: string;
 }
 
+/** The first-turn recall a `/tan` fork copied with its parent's system prompt, taken at dispatch. */
+export interface SupermemoryForkedRecall {
+	readonly delivered: boolean;
+	readonly snippet: string | undefined;
+}
+
 /** A subagent's alias of its parent's state; see {@link SupermemorySessionState.aliasOf}. */
 export interface SupermemoryAliasOptions {
 	session: AgentSession;

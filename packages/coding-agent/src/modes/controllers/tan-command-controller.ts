@@ -177,7 +177,12 @@ export class TanCommandController {
 		const systemPrompt = [...session.systemPrompt];
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
-		const parentSupermemorySessionState = session.getSupermemorySessionState?.();
+		// Taken by value with the prompt: a reset of the parent before the clone starts must not undo it.
+		const parentSupermemory = session.getSupermemorySessionState?.();
+		const forkedSupermemoryRecall = parentSupermemory && {
+			delivered: parentSupermemory.hasRecalledForFirstTurn,
+			snippet: parentSupermemory.lastRecallSnippet,
+		};
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
@@ -324,7 +329,7 @@ export class TanCommandController {
 								extensionRoots: () => parentExtensionRoots,
 								localProtocolOptions,
 								parentMnemopiSessionState,
-								parentSupermemorySessionState,
+								forkedSupermemoryRecall,
 							});
 							clone = created.session;
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);

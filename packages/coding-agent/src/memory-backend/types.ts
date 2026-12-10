@@ -11,7 +11,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
-import type { SupermemorySessionStateApi } from "../supermemory/state";
+import type { SupermemoryForkedRecall, SupermemorySessionStateApi } from "../supermemory/state";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
@@ -93,6 +93,8 @@ export interface MemoryBackendStartOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
 	parentSupermemorySessionState?: SupermemorySessionStateApi;
+	/** A top-level fork's (`/tan`) copy of its parent's delivered Supermemory recall. */
+	forkedSupermemoryRecall?: SupermemoryForkedRecall;
 }
 
 /** A successful recall, including an empty result, staged until user-turn delivery. */
