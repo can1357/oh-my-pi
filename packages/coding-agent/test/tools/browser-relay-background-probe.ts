@@ -3,7 +3,7 @@
  * evaluation stays cached in a module registry, and the worker keeps module state). It loads the stubs, then the
  * worker, links the native port it opened, runs one scenario through the worker's own listeners, and prints what the
  * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_DOWNLOAD_EVENTS`,
- * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
+ * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`, `r01`, `r11`, `b5`).
  */
 import { FakePort, probe } from "./browser-relay-background-stubs";
 
@@ -87,6 +87,19 @@ async function openPanel(): Promise<FakePort> {
 	panel.deliver({ kind: "hello", windowId: 1 });
 	await settle();
 	return panel;
+}
+
+/** Chrome's tabs in the hello scenarios: 4 at /first, active, and 5 at /second, both in window 1. */
+function openTabs(): void {
+	const tab = { windowId: 1, pinned: false, groupId: -1 };
+	probe.tabs.set(4, { ...tab, id: 4, url: "https://example.com/first", title: "First", active: true });
+	probe.tabs.set(5, { ...tab, id: 5, url: "https://example.com/second", title: "Second", active: false });
+}
+
+/** The relay goes away and the host links the next one: link 2 starts, and the worker builds its hello. */
+function relink(): void {
+	host().hostSays({ t: "unlinked", reason: "omp relay went away" });
+	host().hostSays({ t: "linked" });
 }
 
 await settle();
@@ -206,6 +219,53 @@ switch (Bun.env.PROBE_SCENARIO) {
 		report.panelReceived = panel.received;
 		break;
 	}
+	case "r01": {
+		// Tab 5 closes after link 2's hello read the tabs and before the hello goes out.
+		openTabs();
+		probe.arm("getTargets");
+		relink();
+		await settle();
+		fire("tabsRemoved", 5, { windowId: 1, isWindowClosing: false });
+		probe.tabs.delete(5);
+		probe.release("getTargets", []);
+		await settle();
+		break;
+	}
+	case "r11": {
+		// Tab 5 logs, then closes, while link 2's hello waits for its tab read, which then omits the tab.
+		const line = "logged before the page closed";
+		openTabs();
+		probe.arm("tabsQuery");
+		relink();
+		await settle();
+		fire("debuggerOnEvent", { tabId: 5 }, "Runtime.consoleAPICalled", { args: [{ value: line }] });
+		fire("tabsRemoved", 5, { windowId: 1, isWindowClosing: false });
+		probe.tabs.delete(5);
+		probe.release("tabsQuery");
+		await settle();
+		break;
+	}
+	case "b5": {
+		// A frame of tab 5 logs, then Chrome ends the tab's attachment, while link 2's hello waits for its tab read and
+		// its targets, which then show the tab unattached.
+		const line = "frame logged before the parent detached";
+		openTabs();
+		probe.arm("tabsQuery");
+		probe.arm("getTargets");
+		relink();
+		await settle();
+		fire("debuggerOnEvent", { tabId: 5, sessionId: "child-1" }, "Runtime.consoleAPICalled", {
+			args: [{ value: line }],
+		});
+		// The worker reports the detach once its `tabs.get` answers.
+		fire("debuggerOnDetach", { tabId: 5 }, "target_closed");
+		await settle();
+		probe.release("tabsQuery");
+		await settle();
+		probe.release("getTargets", []);
+		await settle();
+		break;
+	}
 	default: {
 		fire("tabsCreated", { id: 5, url: "https://example.com/", title: "Example", active: true });
 		fire("debuggerOnEvent", { tabId: 5 }, "Page.loadEventFired", {});
@@ -257,7 +317,9 @@ switch (Bun.env.PROBE_SCENARIO) {
 console.log(
 	JSON.stringify({
 		linkRequests: probe.nativePorts.map(port => ({ host: port.host, first: port.posted[0] })),
+		ports: probe.nativePorts.map(port => ({ host: port.host, posted: port.posted })),
 		sent: probe.sent,
+		wire: probe.wire,
 		searchCalls: probe.searchCalls,
 		...report,
 	}),

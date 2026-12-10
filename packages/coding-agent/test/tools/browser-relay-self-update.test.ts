@@ -85,8 +85,28 @@ function hello(bridge: RelayBridge, opts: Hello = {}): FakeExtSocket {
 	return socket;
 }
 
+/** {@link hello} with the default options and `tabs`, as two events: the connect, a drain, then the hello frame. */
+async function helloTabs(bridge: RelayBridge, socket: FakeExtSocket, tabs: TabSnapshot[]): Promise<void> {
+	bridge.extConnected(socket, EXTENSION_ID);
+	await flushMicrotasks();
+	bridge.extMessage(
+		socket,
+		JSON.stringify({
+			t: "hello",
+			instanceId: "chrome",
+			userAgent: "test",
+			browserVersion: "Chrome/155.0.0.0",
+			discardedTabsProtocol: 1,
+			ompVersion: OLD,
+			reloadProtocol: 1,
+			tabs,
+			attachedTabIds: [],
+		}),
+	);
+}
+
 /** A bridge whose updater records the ids it was asked about and resolves when the test says. */
-function bridgeWithUpdater(): {
+function bridgeWithUpdater(group?: { title: string; color: string }): {
 	bridge: RelayBridge;
 	calls: string[];
 	finish: (updated: boolean) => Promise<void>;
@@ -94,6 +114,7 @@ function bridgeWithUpdater(): {
 	const calls: string[] = [];
 	const pending: Array<(updated: boolean) => void> = [];
 	const bridge = new RelayBridge({
+		group,
 		updateExtension: extensionId => {
 			calls.push(extensionId);
 			const { promise, resolve } = Promise.withResolvers<boolean>();
@@ -280,6 +301,222 @@ describe("relay extension self-update decisions", () => {
 	});
 });
 
+describe("relay extension update waits for keyed cleanup", () => {
+	const focus = "Emulation.setFocusEmulationEnabled";
+	const code = new Bun.CryptoHasher("sha256").update("chrome").digest("base64url").slice(0, 8);
+	const target = `PAGE${code}.2`;
+	const rpcFrames = (socket: FakeExtSocket) =>
+		socket.messages.filter((message): message is Extract<RelayToExtMessage, { t: "rpc" }> => message.t === "rpc");
+	interface ClientMessage {
+		id?: number;
+		method?: string;
+		result?: { sessionId?: string };
+	}
+
+	it.each([{ phase: "switch-wait" }, { phase: "committed" }] as const)(
+		"waits for an omitted owner's switch cleanup before updating ($phase)",
+		async ({ phase }) => {
+			const { bridge, calls, finish } = bridgeWithUpdater();
+			const messages: ClientMessage[] = [];
+			const conn = bridge.cdpConnected({
+				send(raw) {
+					messages.push(JSON.parse(raw) as ClientMessage);
+				},
+				close() {},
+			});
+			await flushMicrotasks();
+			const socket = new FakeExtSocket();
+			await helloTabs(bridge, socket, [tab(1), tab(2)]);
+			await flushMicrotasks();
+			bridge.cdpMessage(
+				conn,
+				JSON.stringify({ id: 1, method: "Target.attachToTarget", params: { targetId: target, flatten: true } }),
+			);
+			await flushMicrotasks();
+			const attach = rpcFrames(socket).find(message => message.op === "attach")!;
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: attach.id, ok: true, result: {} }));
+			await flushMicrotasks();
+			const page = messages.find(message => message.id === 1)?.result?.sessionId;
+			expect(page).toBeDefined();
+			bridge.cdpMessage(conn, JSON.stringify({ id: 2, sessionId: page, method: focus, params: { enabled: true } }));
+			await flushMicrotasks();
+			const enable = rpcFrames(socket).find(message => message.op === "send" && message.method === focus)!;
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: enable.id, ok: true, result: {} }));
+			await flushMicrotasks();
+			bridge.cdpClosed(conn);
+			await flushMicrotasks();
+			const reset = rpcFrames(socket).find(
+				message => message.op === "send" && message.method === focus && message.params?.enabled === false,
+			)!;
+			expect(reset).toBeDefined();
+			if (phase === "committed") {
+				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: reset.id, ok: true, result: {} }));
+				await flushMicrotasks();
+			}
+			await helloTabs(bridge, socket, [tab(1)]);
+			await flushMicrotasks();
+			expect(calls).toEqual([]);
+			if (phase === "switch-wait") {
+				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: reset.id, ok: true, result: {} }));
+				await flushMicrotasks();
+			}
+			expect(calls).toEqual([]);
+			const detach = rpcFrames(socket).filter(message => message.op === "detach");
+			expect(detach).toHaveLength(1);
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: detach[0]!.id, ok: true, result: {} }));
+			await flushMicrotasks();
+			expect(calls).toEqual([EXTENSION_ID]);
+			await finish(true);
+			expect(socket.reloads).toBe(1);
+		},
+	);
+
+	it("updates after late acquisition cleanup with discovery-only demand", async () => {
+		const { bridge, calls, finish } = bridgeWithUpdater();
+		const messages: ClientMessage[] = [];
+		const owner = bridge.cdpConnected({
+			send(raw) {
+				messages.push(JSON.parse(raw) as ClientMessage);
+			},
+			close() {},
+		});
+		await flushMicrotasks();
+		const observer = bridge.cdpConnected(FAKE_CDP);
+		await flushMicrotasks();
+		const socket = new FakeExtSocket();
+		await helloTabs(bridge, socket, [tab(1), tab(2)]);
+		await flushMicrotasks();
+		bridge.cdpMessage(
+			observer,
+			JSON.stringify({ id: 10, method: "Target.setDiscoverTargets", params: { discover: true } }),
+		);
+		await flushMicrotasks();
+		bridge.cdpMessage(
+			owner,
+			JSON.stringify({ id: 1, method: "Target.attachToTarget", params: { targetId: target, flatten: true } }),
+		);
+		await flushMicrotasks();
+		const first = rpcFrames(socket).find(message => message.op === "attach")!;
+		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: first.id, ok: true, result: {} }));
+		await flushMicrotasks();
+		const back = new FakeExtSocket();
+		await helloTabs(bridge, back, [tab(1), tab(2)]);
+		await flushMicrotasks();
+		const attach = rpcFrames(back).filter(message => message.op === "attach");
+		expect(attach).toHaveLength(1);
+		bridge.cdpClosed(owner);
+		await flushMicrotasks();
+		const departed = messages.length;
+		bridge.extMessage(back, JSON.stringify({ t: "rpcResult", id: attach[0]!.id, ok: true, result: {} }));
+		await flushMicrotasks();
+		expect(messages.slice(departed).filter(message => message.method === "Target.attachedToTarget")).toEqual([]);
+		const detach = rpcFrames(back).filter(message => message.op === "detach");
+		expect(detach).toHaveLength(1);
+		expect(calls).toEqual([]);
+		bridge.extMessage(back, JSON.stringify({ t: "rpcResult", id: detach[0]!.id, ok: true, result: {} }));
+		await flushMicrotasks();
+		expect(calls).toEqual([]);
+		bridge.cdpClosed(observer);
+		await flushMicrotasks();
+		expect(calls).toEqual([EXTENSION_ID]);
+		await finish(true);
+		expect(back.reloads).toBe(1);
+	});
+	const updatePairs: Array<{ pair: "R/U" | "G/U"; order: "forward" | "reverse" }> = (["R/U", "G/U"] as const).flatMap(
+		pair => (["forward", "reverse"] as const).map(order => ({ pair, order })),
+	);
+	it.each(updatePairs)("same-key physical operations ($pair, $order)", async ({ pair, order }) => {
+		const { bridge, calls, finish } = bridgeWithUpdater(pair === "G/U" ? { title: "omp", color: "cyan" } : undefined);
+		const messages: ClientMessage[] = [];
+		const socket = new FakeExtSocket();
+		const client: RelaySocket = {
+			send(raw) {
+				messages.push(JSON.parse(raw) as ClientMessage);
+			},
+			close() {},
+		};
+		let conn: number;
+		if (order === "forward") {
+			conn = bridge.cdpConnected(client);
+			await flushMicrotasks();
+			await helloTabs(bridge, socket, [tab(2)]);
+			await flushMicrotasks();
+			expect(calls).toEqual([]);
+		} else {
+			await helloTabs(bridge, socket, [tab(2)]);
+			await flushMicrotasks();
+			expect(calls).toEqual([EXTENSION_ID]);
+			conn = bridge.cdpConnected(client);
+			await flushMicrotasks();
+		}
+		if (pair === "R/U") {
+			bridge.cdpMessage(
+				conn,
+				JSON.stringify({ id: 1, method: "Target.attachToTarget", params: { targetId: target, flatten: true } }),
+			);
+			await flushMicrotasks();
+			const attach = rpcFrames(socket).find(message => message.op === "attach")!;
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: attach.id, ok: true, result: {} }));
+			await flushMicrotasks();
+			const page = messages.find(message => message.id === 1)?.result?.sessionId;
+			bridge.cdpMessage(conn, JSON.stringify({ id: 2, sessionId: page, method: "Runtime.enable" }));
+			await flushMicrotasks();
+			const disable = rpcFrames(socket).find(
+				message => message.op === "send" && message.method === "Runtime.disable",
+			)!;
+			if (order === "reverse") {
+				await finish(true);
+				expect(socket.reloads).toBe(0);
+				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: disable.id, ok: true, result: {} }));
+				await flushMicrotasks();
+				const enable = rpcFrames(socket).find(
+					message => message.op === "send" && message.method === "Runtime.enable",
+				)!;
+				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: enable.id, ok: true, result: {} }));
+				await flushMicrotasks();
+			}
+			bridge.cdpClosed(conn);
+			await flushMicrotasks();
+			if (order === "forward") {
+				expect(calls).toEqual([]);
+				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: disable.id, ok: true, result: {} }));
+				await flushMicrotasks();
+			}
+			const detach = rpcFrames(socket).find(message => message.op === "detach")!;
+			expect(detach).toBeDefined();
+			expect(socket.reloads).toBe(0);
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: detach.id, ok: true, result: {} }));
+			await flushMicrotasks();
+		} else {
+			const claimant = bridge.cdpConnected(client, target);
+			await flushMicrotasks();
+			const group = rpcFrames(socket).find(message => message.op === "group")!;
+			expect(group).toMatchObject({ tabIds: [2] });
+			if (order === "reverse") {
+				await finish(true);
+				expect(socket.reloads).toBe(0);
+			}
+			bridge.cdpClosed(conn);
+			await flushMicrotasks();
+			bridge.cdpClosed(claimant);
+			await flushMicrotasks();
+			if (order === "forward") expect(calls).toEqual([]);
+			bridge.extMessage(
+				socket,
+				JSON.stringify({ t: "rpcResult", id: group.id, ok: true, result: { grouped: { "2": 42 } } }),
+			);
+			await flushMicrotasks();
+			const ungroup = rpcFrames(socket).find(message => message.op === "ungroup")!;
+			expect(ungroup).toMatchObject({ tabIds: [2] });
+			expect(socket.reloads).toBe(0);
+			bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: ungroup.id, ok: true, result: {} }));
+			await flushMicrotasks();
+		}
+		await finish(true);
+		expect(socket.reloads).toBe(1);
+	});
+});
+
 describe("reloading into the installed folder", () => {
 	function folder(build?: string) {
 		const stamp = (ompBuild: string): RelayExtensionStamp => ({ ompVersion: VERSION, ompBuild });
@@ -447,4 +684,73 @@ describe("writing the omp extension", () => {
 		expect(refused).toBeGreaterThan(1);
 		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bak"))).toEqual([]);
 	});
+});
+
+describe("relay extension updater invocation ownership", () => {
+	function bridgeWithDeferredInvocations() {
+		const calls: Array<{ extensionId: string; resolve: (updated: boolean) => void }> = [];
+		const bridge = new RelayBridge({
+			updateExtension: extensionId => {
+				const { promise, resolve } = Promise.withResolvers<boolean>();
+				calls.push({ extensionId, resolve });
+				return promise;
+			},
+		});
+		return { bridge, calls };
+	}
+
+	/** A hello on an already connected socket, including repeated same-socket hellos. */
+	async function deliverUpdateHello(bridge: RelayBridge, socket: FakeExtSocket, ompVersion = OLD): Promise<void> {
+		bridge.extMessage(
+			socket,
+			JSON.stringify({
+				t: "hello",
+				instanceId: "chrome",
+				userAgent: "test",
+				browserVersion: "Chrome/155.0.0.0",
+				discardedTabsProtocol: 1,
+				ompVersion,
+				reloadProtocol: 1,
+				tabs: [tab(1)],
+				attachedTabIds: [],
+			}),
+		);
+		await flushMicrotasks();
+	}
+
+	it.each([{ updated: false }, { updated: true }])(
+		"ignores an older updater completion while a newer same-socket update waits ($updated)",
+		async ({ updated }) => {
+			const { bridge, calls } = bridgeWithDeferredInvocations();
+			const socket = new FakeExtSocket();
+			bridge.extConnected(socket, EXTENSION_ID);
+			await flushMicrotasks();
+			await deliverUpdateHello(bridge, socket);
+			expect(calls.map(call => call.extensionId)).toEqual([EXTENSION_ID]);
+			expect(bridge.ready).toBe(false);
+			await deliverUpdateHello(bridge, socket);
+			expect(calls.map(call => call.extensionId)).toEqual([EXTENSION_ID, EXTENSION_ID]);
+			const a = calls[0]!;
+			const b = calls[1]!;
+			a.resolve(updated);
+			await flushMicrotasks();
+			expect(socket.reloads).toBe(0);
+			expect(bridge.ready).toBe(false);
+			expect(socket.closed).toBe(false);
+			b.resolve(true);
+			await flushMicrotasks();
+			expect(socket.reloads).toBe(1);
+			expect(socket.closed).toBe(true);
+			expect(bridge.ready).toBe(false);
+			const compatible = new FakeExtSocket();
+			bridge.extConnected(compatible, EXTENSION_ID);
+			await flushMicrotasks();
+			await deliverUpdateHello(bridge, compatible, VERSION);
+			expect(bridge.ready).toBe(true);
+			expect(bridge.versionInfo("ws://x/cdp").ompExtensionVersion).toBe(VERSION);
+			expect(calls).toHaveLength(2);
+			expect(socket.reloads).toBe(1);
+			expect(compatible.reloads).toBe(0);
+		},
+	);
 });
