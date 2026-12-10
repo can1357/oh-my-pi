@@ -1042,7 +1042,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("is not cached", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-cache-");
 			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
 			try {
 				const { spy } = servedBy(ONLINE.id, { provider: ONLINE.provider, model: ONLINE.id });
@@ -1063,7 +1063,7 @@ describe("ChainJudge", () => {
 		};
 
 		it("answers repeated questions from the cache and sends only the unanswered ones", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-cache-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			// $1000/M input tokens: 10 tokens per question bill $0.01 each.
@@ -1114,7 +1114,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("keeps a __proto__ question id as an own answer through a cache miss and a cache hit", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-proto-");
+			using tempDir = TempDir.createSync("omp-judgment-proto-");
 			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
 			const { judge } = setup([JEV_PREVIEW]);
 			const sent: string[][] = [];
@@ -1140,7 +1140,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("keeps a __proto__ question id as an own answer when the cache read throws", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-proto-read-");
+			using tempDir = TempDir.createSync("omp-judgment-proto-read-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			// Dropping the table makes the prepared lookup read fail inside lookup()'s try block.
@@ -1166,7 +1166,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("journals a native judgment by reference: state id, headline answers, and cached count", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-journal-");
+			using tempDir = TempDir.createSync("omp-judgment-journal-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			const { judge } = setup([JEV_PREVIEW]);
@@ -1234,7 +1234,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("shares TypeSafe Jev image cache entries across ignored detail values", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-typesafe-image-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-typesafe-image-cache-");
 			using cache = openCache(tempDir);
 			const model = {
 				...JEV_PREVIEW,
@@ -1272,7 +1272,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("keys native answer caching by ordered image digests and detail without persisting payloads", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-image-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-image-cache-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			const identity = (images: ImageContent[]) =>
@@ -1315,7 +1315,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("rejects malformed image aliases before serving native cached answers", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-image-cache-validation-");
+			using tempDir = TempDir.createSync("omp-judgment-image-cache-validation-");
 			using cache = openCache(tempDir);
 			const { judge } = setup([OPENAI_DECISIONS]);
 			const request = { state: "same", questions: VISIBLE, images: [IMAGE_TWO] };

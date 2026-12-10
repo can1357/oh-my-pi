@@ -621,6 +621,62 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
 	});
 
+	test("Codex discovery tags an account a credential source lends after discovery landed", async () => {
+		// Selection prefers tagged accounts and reads each one's Ultrafast offer from its tag.
+		await authStorage.credentials.set("openai-codex", {
+			type: "oauth",
+			access: "stored-codex",
+			refresh: "refresh-stored",
+			expires: Date.now() + 3_600_000,
+			accountId: "acct-stored",
+		});
+		const roster = (serviceTiers: string[]) => ({
+			models: [
+				{
+					slug: "gpt-6.1-sol",
+					display_name: "gpt-6.1-sol",
+					context_window: 272_000,
+					supported_in_api: true,
+					input_modalities: ["text"],
+					service_tiers: serviceTiers.map(id => ({ id, name: id })),
+				},
+			],
+		});
+		const fetch = routes({
+			[`${CODEX_MODELS}*`]: call =>
+				roster(
+					call.headers.get("authorization") === "Bearer lent-codex" ? ["priority", "ultrafast"] : ["priority"],
+				),
+		});
+		const registry = newRegistry(fetch);
+		const accountAccess = () => registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess;
+		await registry.refreshProvider("openai-codex", "online");
+		expect(accountAccess()).toEqual({ "acct-stored": { serviceTiers: ["priority"] } });
+
+		// Every discovery landing reaches the registry's followers as a batch.
+		const lentTagged = Promise.withResolvers<void>();
+		const follower = registry.subscribeMirror(() => {
+			if (accountAccess()?.["acct-lent"] !== undefined) lentTagged.resolve();
+		});
+		authStorage.credentials.setSource("openai-codex", {
+			list: async () => [
+				{
+					key: "lent.json",
+					credential: { access: "lent-codex", expires: Date.now() + 3_600_000, accountId: "acct-lent" },
+				},
+			],
+			fetch: async () => null,
+		});
+		await lentTagged.promise;
+		follower.unsubscribe();
+
+		expect(accountAccess()).toEqual({
+			"acct-stored": { serviceTiers: ["priority"] },
+			"acct-lent": { serviceTiers: ["priority", "ultrafast"] },
+		});
+		expect(auth(fetch.to(CODEX_MODELS)).filter(header => header === "Bearer lent-codex")).toHaveLength(1);
+	});
+
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
 		await setOAuth("openai-codex", "fresh-openai-codex");
 		writeRawModelsJson({ "openai-codex": provider("http://127.0.0.1:4893", "openai-models-list") });

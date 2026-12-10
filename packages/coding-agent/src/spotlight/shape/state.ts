@@ -44,6 +44,8 @@ export interface ShapeState {
 	words: Set<string>;
 	/** Normalised lines a window or valve cut hid: a later result holding enough of them is a re-ask, shown whole. */
 	hidden: Set<string>;
+	/** Meaningful lines the most recent call actually collapsed; a mutation breaks the retry chain. */
+	lastCollapsed?: Set<string>;
 	/** Folded code spans (1-based, inclusive) per absolute path: a later read overlapping one is shown whole. */
 	folded: Map<string, [number, number][]>;
 	/** The task text last recorded, so it is added once. */
@@ -126,21 +128,28 @@ export function syncSeen(state: ShapeState, messages: readonly Message[]): void 
 	state.seen = seen;
 }
 
-function addSeen(state: ShapeState, text: string, toolCallId: string | undefined): void {
+function addSeen(state: ShapeState, text: string, toolCallId: string | undefined): SeenKeys {
 	const keys = seenKeys(text);
 	addKeys(state.seen, keys);
-	if (toolCallId === undefined || (keys.lines.length === 0 && keys.pairs.length === 0)) return;
+	if (toolCallId === undefined || (keys.lines.length === 0 && keys.pairs.length === 0)) return keys;
 	const pending = state.pending.get(toolCallId);
 	if (!pending) state.pending.set(toolCallId, keys);
 	else {
 		for (const key of keys.lines) pending.lines.push(key);
 		for (const pair of keys.pairs) pending.pairs.push(pair);
 	}
+	return keys;
 }
 
 function addConversation(state: ShapeState, text: string): void {
 	for (const id of identifiers(text)) state.names.add(id);
 	for (const w of words(text)) state.words.add(w);
+}
+
+/** All blocks of a call compare to the same previous call; only applied cuts populate this call's set. */
+export interface CallCuts {
+	previous?: ReadonlySet<string>;
+	current?: Set<string>;
 }
 
 /**
@@ -154,7 +163,7 @@ export function noteCall(
 	tool: ShapedTool,
 	command: string,
 	toolCallId?: string,
-): void {
+): CallCuts {
 	state.calls++;
 	if (ctx.task && ctx.task !== state.task) {
 		state.task = ctx.task;
@@ -175,9 +184,19 @@ export function noteCall(
 	addConversation(state, source);
 	// A heredoc the agent wrote or a patch it applied is in its context; so is the code it ran with eval.
 	if (tool !== "read") addSeen(state, source.replace(/\\n/g, "\n"), toolCallId);
+
+	const previous = state.lastCollapsed;
+	if (tool === "edit" || tool === "write" || tool === "ast_edit") {
+		state.lastCollapsed = undefined;
+		return {};
+	}
+	const current = new Set<string>();
+	state.lastCollapsed = current;
+	return { previous, current };
 }
 
 /** Records a result of call `toolCallId` as the agent is shown it. */
 export function noteShown(state: ShapeState, text: string, toolCallId?: string): void {
-	addSeen(state, text, toolCallId);
+	const shown = addSeen(state, text, toolCallId);
+	if (state.hidden.size) for (const key of shown.lines) state.hidden.delete(key);
 }

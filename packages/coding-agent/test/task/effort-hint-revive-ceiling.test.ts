@@ -22,7 +22,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 
 const MOCK_API_SOURCE = "test/effort-hint-revive-ceiling";
 const OVERLOADED = "overloaded_error: provider returned error 503";
-const workspace = useMockWorkspace("@omp-effort-ceiling-revive-", MOCK_API_SOURCE, { headless: true });
+const workspace = useMockWorkspace("omp-effort-ceiling-revive-", MOCK_API_SOURCE, { headless: true });
 const lowToHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const;
 
 /** Which session a test changes: the spawned one, or the one a revive rebuilt. */
@@ -66,7 +66,6 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
 	const settings = quietWorkerSettings({
 		"task.maxEffort": "low",
-		"async.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 		...overrides,
 	});
