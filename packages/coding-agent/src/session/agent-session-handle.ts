@@ -23,10 +23,12 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { TokenRateReading } from "../utils/token-rate";
+import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { AgentSession } from "./agent-session";
+import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
@@ -284,6 +286,8 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	/** Child checkout used by this session's internal URLs. */
+	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */
 	readonly agent: AgentViewLoop;
 	/** Agent loop state (same object as `agent.state`). */
@@ -300,6 +304,12 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
 	readonly tokenRate: TokenRateReading;
+	/** The main loop's request in flight, mirrored from the home thread when the session is homed on one. */
+	readonly requests: RequestMonitor;
+	/** Raw provider capture, mirrored from the home thread when the session is homed on one. */
+	readonly rawSseDebugBuffer: RawSseSource;
+	/** The captured raw provider stream as text (`/debug dump`, the report bundle). */
+	rawSseText(): Promise<string>;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */
@@ -314,10 +324,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isCompacting: boolean;
 	/** Speculative compaction state. */
 	readonly compactionSpeculation: "idle" | "running" | "armed";
+	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
+	subscribeSpeculationState?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	readonly isRetryRequestInFlight: boolean;
 	/** Current retry attempt (0 when not retrying). */
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */

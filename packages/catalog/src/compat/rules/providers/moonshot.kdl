@@ -7,6 +7,9 @@ provider "moonshot" {
 	// `kimi-code` / `kimi-code-global` providers and is no longer accepted
 	// here (removes the legacy #2883 alias; combines #960/#12405/#15889).
 	env "MOONSHOT_API_KEY"
+	// Image parts must be inline data URLs on both the OpenAI and the
+	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
+	remote-image-urls #false
 	discovery label="Moonshot"
 	// Moonshot's China platform, selected with MOONSHOT_BASE_URL (#2883).
 	endpoint-hosts "api.moonshot.cn"

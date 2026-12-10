@@ -798,33 +798,60 @@ fn handle_error_with_force(host: &mut Host, e: io::Error, path: &Path, options: 
 	!options.force
 }
 
-/// Removes the empty directory `fs_path`.
+/// What [`remove_entry`] removes.
+#[derive(Clone, Copy)]
+enum Entry {
+	File,
+	EmptyDir,
+}
+
+impl Entry {
+	fn remove(self, host: &mut Host, fs_path: &Path) -> io::Result<()> {
+		match self {
+			Self::File => host.fs().remove_file(fs_path),
+			Self::EmptyDir => host.fs().remove_dir(fs_path),
+		}
+	}
+
+	/// Whether `metadata` (not following links) is this kind of entry, so a
+	/// symlink or junction, which `set_permissions` would follow, never is.
+	#[cfg(windows)]
+	fn is(self, metadata: &Metadata) -> bool {
+		match self {
+			Self::File => metadata.is_file(),
+			Self::EmptyDir => metadata.is_dir(),
+		}
+	}
+}
+
+/// Removes the file or empty directory `fs_path`.
 ///
-/// On Windows a directory carrying the read-only attribute refuses removal,
-/// although on Unix only the parent's permissions decide; the attribute is
+/// On Windows an entry carrying the read-only attribute can refuse removal,
+/// although on Unix only the parent's permissions decide: always for a
+/// directory, and for a file where the standard library's delete that ignores
+/// the attribute fails too (seen inside an `AppContainer`). The attribute is
 /// cleared for one more attempt and put back if that fails too.
-fn remove_empty_dir(host: &mut Host, fs_path: &Path) -> io::Result<()> {
-	let result = host.fs().remove_dir(fs_path);
+fn remove_entry(host: &mut Host, fs_path: &Path, entry: Entry) -> io::Result<()> {
+	let result = entry.remove(host, fs_path);
 	#[cfg(windows)]
 	if result
 		.as_ref()
 		.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 	{
-		// A step that finds the directory gone reports that, which `-f`
-		// ignores, rather than the stale `PermissionDenied`.
+		// A step that finds the entry gone reports that, which `-f` ignores,
+		// rather than the stale `PermissionDenied`.
 		let gone = |e: io::Error| (e.kind() == io::ErrorKind::NotFound).then_some(e);
 		let metadata = match host.fs().symlink_metadata(fs_path) {
 			Ok(metadata) => metadata,
 			Err(e) => return Err(gone(e).unwrap_or_else(|| result.unwrap_err())),
 		};
-		// Not a symlink or junction: set_permissions would follow it.
-		if metadata.is_dir() && metadata.permissions().readonly() {
+		if entry.is(&metadata) && metadata.permissions().readonly() {
 			let mut writable = metadata.permissions();
 			writable.set_readonly(false);
 			if let Err(e) = host.fs().set_permissions(fs_path, writable) {
 				return Err(gone(e).unwrap_or_else(|| result.unwrap_err()));
 			}
-			let retry = host.fs().remove_dir(fs_path);
+			let retry = entry.remove(host, fs_path);
 			if retry.is_err() {
 				// Best effort: the retry's error is the one to report.
 				let _ = host.fs().set_permissions(fs_path, metadata.permissions());
@@ -838,7 +865,7 @@ fn remove_empty_dir(host: &mut Host, fs_path: &Path) -> io::Result<()> {
 /// Helper function to remove directory handling special cases
 fn remove_dir_with_special_cases(host: &mut Host, path: &Path, options: &Options, error_occurred: bool) -> bool {
 	let path_fs = host.resolve(path);
-	match remove_empty_dir(host, &path_fs) {
+	match remove_entry(host, &path_fs, Entry::EmptyDir) {
 		Err(e) if is_missing_under_force(&e, options) => false,
 		Err(_) if !error_occurred && !is_readable(host, path) => {
 			// For compatibility with GNU test case
@@ -871,7 +898,7 @@ fn remove_dir_with_special_cases(host: &mut Host, path: &Path, options: &Options
 /// Helper function to remove a directory and handle results
 fn remove_dir_with_feedback(host: &mut Host, path: &Path, options: &Options) -> bool {
 	let path_fs = host.resolve(path);
-	match remove_empty_dir(host, &path_fs) {
+	match remove_entry(host, &path_fs, Entry::EmptyDir) {
 		Ok(_) => {
 			verbose_removed_directory(host, path, options);
 			false
@@ -1571,7 +1598,8 @@ fn remove_file(host: &mut Host, path: &Path, options: &Options) -> bool {
 
 		// Provider removal for non-native paths, non-Unix, Redox, or when safe
 		// traversal is unavailable
-		match host.fs().remove_file(&host.resolve(path)) {
+		let fs_path = host.resolve(path);
+		match remove_entry(host, &fs_path, Entry::File) {
 			Ok(_) => {
 				verbose_removed_file(host, path, options);
 			},

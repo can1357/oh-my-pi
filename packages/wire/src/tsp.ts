@@ -313,6 +313,8 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On the done `omp.tray.card`: how many finished agents it stands for (the host's counts per state add it up). */
+	count?: number;
 	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
 	start?: number;
 	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
@@ -337,6 +339,22 @@ export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped"
 export type TspFleetKind = "agent" | "job";
 /** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
 export type TspTapeState = "run" | "ok" | "err";
+/**
+ * A timed shell invocation. The Work Tape highlights at most one under its parent `omp.tape.span`.
+ */
+export interface TspTapeCommand {
+	/** Epoch ms it began. */
+	t0: number;
+	/** Epoch ms it ended; absent while it runs. */
+	t1?: number;
+	state: TspTapeState;
+	/** The program its literal command word names (`rg`, `python3`); absent when that word expands at run time. */
+	name?: string;
+	/** Its source on one line: `rg -n 'fn main' src`. */
+	label: string;
+	/** How many times it ran, when more than once. */
+	runs?: number;
+}
 /** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
 export interface TspFleetTarget {
 	kind: "file" | "agent" | "job" | "url";
@@ -356,7 +374,10 @@ export interface TspRowProps {
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
-	/** On `omp.tray.ev`, `omp.agent.tail` rows and `omp.tape.span`: how the operation went, or `run` while it is in flight. */
+	/**
+	 * On `omp.tray.ev`, `omp.agent.tail` rows, `omp.tape.span` and `omp.tape.cmd`: how the operation went, or `run`
+	 * while it is in flight.
+	 */
 	state?: TspTapeState;
 	/**
 	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
@@ -368,12 +389,14 @@ export interface TspRowProps {
 	 * `omp.composer.to`: the addressed agent's state.
 	 */
 	status?: TspTrayStatus;
-	/** On `omp.tape.span`: epoch ms it began. */
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it began. */
 	t0?: number;
-	/** On `omp.tape.span`: epoch ms it ended; absent while it is open. */
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it ended; absent while it is open. */
 	t1?: number;
-	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). */
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). On `omp.tape.cmd`: its source. */
 	label?: string;
+	/** On `omp.tape.cmd`: how many times it ran, when more than once. */
+	runs?: number;
 	/** On `omp.tape.span`: what it acted on. */
 	target?: TspFleetTarget;
 	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
@@ -1188,7 +1211,10 @@ export interface TspPrefsProps {
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
-	/** Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset) for text rows. */
+	/**
+	 * Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset): a text
+	 * row's value, or the filter of a menu row, whose `options` the program then narrows to the matches.
+	 */
 	editing?: { row: string; draft?: string; cursor?: number; option?: string } | null;
 }
 

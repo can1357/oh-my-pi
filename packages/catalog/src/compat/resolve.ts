@@ -564,6 +564,7 @@ function detectOpenAICompat(
 		requiresToolResultName: isMistral,
 		requiresAssistantAfterToolResult: isMistral,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresThinkingAsText: isMistral,
 		requiresMistralToolIds: isMistral,
@@ -633,6 +634,9 @@ function detectOpenAICompat(
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
+		// URL-keyed like the watchdog above so custom providers on Z.ai hosts are covered. KDL rules override it.
+		zaiPreservedThinking:
+			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
 		rejectRootObjectUnion: false,
@@ -822,6 +826,7 @@ function resolveOpenAIResponsesPolicy(
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresAssistantContentForToolCalls: facts.is("kimi"),
 		openRouterRouting: undefined,
@@ -1509,6 +1514,16 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = { ...chat, ...pickResponsesOnly(responses) };
 	} else if (specUsesApi(spec, "openai-completions")) {
 		compat = resolveOpenAICompletionsPolicy(spec, facts, axes);
+	} else if (specUsesApi(spec, "openai-images")) {
+		// Image endpoints read only `compat.extraBody` (e.g. SenseNova's `watermark: false`); a row
+		// configuring one resolves the shared OpenAI-compatible record, the rest keep no compat.
+		compat = spec.compat?.extraBody
+			? resolveOpenAICompletionsPolicy(
+					{ ...spec, api: "openai-completions", remoteCompaction: undefined },
+					facts,
+					axes,
+				)
+			: undefined;
 	} else if (
 		specUsesApi(spec, "openai-responses") ||
 		specUsesApi(spec, "azure-openai-responses") ||
