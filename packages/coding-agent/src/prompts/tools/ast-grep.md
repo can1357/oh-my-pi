@@ -11,6 +11,7 @@ Structural code search via ast-grep. Use when syntax shape matters more than tex
 - TS: tolerate annotations — `async function $NAME($$$ARGS): $_ { $$$BODY }`.
 - Declaration forms are distinct — `function foo`, method `foo()`, `const foo = () => {}`; search the right form before concluding absence.
 - Loosest existence check: `pat: "executeBash"` with narrow `path`.
+- `rev`: search a git revision (branch, tag, commit SHA) instead of the working tree.
 </instruction>
 
 <critical>

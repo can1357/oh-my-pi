@@ -10,6 +10,8 @@ import type { ToolSession } from "../../src/tools";
 import { GlobTool, type GlobToolInput } from "../../src/tools/glob";
 import { findUniqueWorkspaceSuffixWithGlobForTest } from "../../src/tools/path-utils";
 import { ToolAbortError, ToolError } from "../../src/tools/tool-errors";
+import * as fs from "node:fs/promises";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 type GlobOptions = ConstructorParameters<typeof GlobTool>[1];
 
@@ -328,5 +330,86 @@ describe("GlobTool custom backend contract", () => {
 		expect(textOf(result)).toContain("file-19.ts");
 		expect(textOf(result)).not.toContain("file-06.ts");
 		expect(result.details?.fileCount).toBe(7);
+	});
+});
+
+describe("GlobTool with rev", () => {
+	test("globs files from another branch while absent on disk and rejects invalid rev/URLs", async () => {
+		using dir = TempDir.createSync("glob-rev-");
+		const repoDir = dir.join("repo");
+		await fs.mkdir(repoDir, { recursive: true });
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		await Bun.write(path.join(repoDir, "README.md"), "# Main\n");
+		runGit("add", "README.md");
+		runGit("commit", "-m", "initial");
+		runGit("checkout", "-b", "feat/unified-selector");
+		await Bun.write(path.join(repoDir, "feature.ts"), "export const feature = 1;\n");
+		runGit("add", "feature.ts");
+		runGit("commit", "-m", "feature");
+		runGit("checkout", "main");
+
+		const session: ToolSession = {
+			cwd: repoDir,
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		const tool = new GlobTool(session);
+		const res = await tool.execute("glob-rev", { path: "*.ts", rev: "feat/unified-selector" });
+		expect(textOf(res)).toContain("feature.ts");
+		expect(res.details?.rev).toBe("feat/unified-selector");
+
+		await expect(tool.execute("glob-bad-rev", { path: "*.ts", rev: "missing-rev" })).rejects.toThrow(
+			"Git revision not found: missing-rev",
+		);
+		await expect(
+			tool.execute("glob-url-rev", { path: "local://*.md", rev: "feat/unified-selector" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
+	});
+
+	test("globs inside a committed symlink directory and symlink file at rev", async () => {
+		using dir = TempDir.createSync("glob-rev-symlink-");
+		const repoDir = dir.join("repo");
+		await fs.mkdir(repoDir, { recursive: true });
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		await Bun.write(path.join(repoDir, "README.md"), "# Main\n");
+		runGit("add", "README.md");
+		runGit("commit", "-m", "initial");
+		runGit("checkout", "-b", "feat/symlinks");
+		await fs.mkdir(path.join(repoDir, "src"), { recursive: true });
+		await Bun.write(path.join(repoDir, "src/target.ts"), "export const x = 1;\n");
+		await fs.symlink("src", path.join(repoDir, "link_dir"));
+		await fs.symlink("src/target.ts", path.join(repoDir, "link_file.ts"));
+		runGit("add", ".");
+		runGit("commit", "-m", "symlinks");
+		runGit("checkout", "main");
+
+		const session: ToolSession = {
+			cwd: repoDir,
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		const tool = new GlobTool(session);
+		const dirRes = await tool.execute("glob-rev-symlink-dir", { path: "link_dir/*.ts", rev: "feat/symlinks" });
+		expect(textOf(dirRes)).toContain("# link_dir/");
+		expect(textOf(dirRes)).toContain("target.ts");
+
+		const fileRes = await tool.execute("glob-rev-symlink-file", { path: "link_file.ts", rev: "feat/symlinks" });
+		expect(textOf(fileRes)).toContain("link_file.ts");
 	});
 });

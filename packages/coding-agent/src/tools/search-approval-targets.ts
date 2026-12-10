@@ -26,12 +26,18 @@ export function searchApprovalDetails(
 	cwd: string,
 	roots: readonly string[],
 	match?: { label: string; value: unknown },
+	rev?: string,
 ): string[] {
 	const given = roots.map(root => root.trim()).filter(root => root.length > 0);
 	const where = `Path: ${truncateForPrompt(given.length > 0 ? given.join("; ") : shortenPath(cwd))}`;
-	if (!match) return [where];
-	const value = typeof match.value === "string" ? truncateForPrompt(match.value) : "(missing)";
-	return [`${match.label}: ${value}`, where];
+	const rows = match
+		? [`${match.label}: ${typeof match.value === "string" ? truncateForPrompt(match.value) : "(missing)"}`, where]
+		: [where];
+	const trimmedRev = rev?.trim();
+	if (trimmedRev) {
+		rows.push(`Revision: ${truncateForPrompt(trimmedRev)}`);
+	}
+	return rows;
 }
 
 /**
@@ -44,6 +50,7 @@ export function searchApprovalCacheTargets(
 	splitBase: (root: string) => string,
 	isRecursive: (root: string) => boolean = () => true,
 	skipCandidate?: (candidate: string, wholeList: boolean) => boolean,
+	forGitRev = false,
 ): readonly string[] | undefined {
 	const keys = new Set<string>();
 	for (const rawRoot of roots.length > 0 ? roots : ["."]) {
@@ -53,19 +60,29 @@ export function searchApprovalCacheTargets(
 		for (const [index, candidate] of candidates.entries()) {
 			// A caller's own list syntax (grep's `!glob` exclusions) names parts that search nothing.
 			if (skipCandidate?.(candidate, candidates.length > 1 && index === 0)) continue;
-			const key = searchRootApprovalKey(normalizePathLikeInput(splitBase(candidate)), cwd, isRecursive(candidate));
+			const key = searchRootApprovalKey(
+				normalizePathLikeInput(splitBase(candidate)),
+				cwd,
+				isRecursive(candidate),
+				forGitRev,
+			);
 			if (key !== undefined) keys.add(key);
 		}
 	}
 	return keys.size > 0 ? [...keys] : undefined;
 }
 
-function searchRootApprovalKey(root: string, cwd: string, recursive: boolean): string | undefined {
+function searchRootApprovalKey(root: string, cwd: string, recursive: boolean, forGitRev = false): string | undefined {
 	if (root.length === 0) return undefined;
 	// A public page is ungated like a public read; a private host is gated like a file.
 	if (isReadableUrlPath(root)) return isApprovalPublicUrl(root) ? undefined : approvalTargetKey(cwd, root);
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
+	if (forGitRev) {
+		const absolute = resolveToCwd(root, cwd);
+		const directoryKey = approvalDirectoryKey(absolute);
+		return recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
+	}
 	try {
 		const absolute = resolveToCwd(root, cwd);
 		if (!fs.statSync(absolute).isDirectory()) return approvalTargetKey(cwd, root);
