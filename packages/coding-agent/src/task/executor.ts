@@ -3347,9 +3347,7 @@ async function driveSessionToResult(
 					await runYieldLadder();
 					if (
 						!monitor.yieldCalled() &&
-						(monitor.budgetStopRequested() ||
-							session.getLastAssistantMessage()?.stopReason === "error" ||
-							endedByDeliberateStop(session))
+						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
 					)
 						break;
 				}
@@ -3357,12 +3355,13 @@ async function driveSessionToResult(
 				// prompting again (mirrors waitForBudgetStop).
 				await awaitAbortable(monitor.waitForYieldTurnStop());
 				const yielded = monitor.yieldCalled();
-				// A turn that failed would fail the reminder too, and a deliberate stop must not be restarted:
-				// leave the jobs to settle passively.
+				// A deliberate stop sends no further model turn (reminder or notice), but the jobs and the run
+				// still settle below. A turn that failed would fail the reminder too: leave the jobs to settle passively.
+				const stopped = endedByDeliberateStop(session);
 				if (
 					pendingJobs?.mode === "block" &&
 					session.getLastAssistantMessage()?.stopReason !== "error" &&
-					!endedByDeliberateStop(session)
+					!stopped
 				) {
 					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
@@ -3385,10 +3384,12 @@ async function driveSessionToResult(
 						if (session.isRunActive) continue;
 					}
 				}
+				// A structured run stopped before any yield has nothing to hand off and no result to wait for.
+				if (stopped && structured && !yielded) break;
 				if (!session.isRunActive) {
 					// An isolated/no-parent subagent cannot leave a writer in a checkout
 					// that is about to disappear. Its finite strict deadline bounds this join.
-					if (!pendingJobs) {
+					if (!pendingJobs && !stopped) {
 						const owned = session.asyncJobManager
 							?.getAllJobs({ ownerId: session.getAgentId() })
 							.filter(
@@ -3405,7 +3406,7 @@ async function driveSessionToResult(
 					await awaitAbortable(session.waitForRunEnd());
 					continue;
 				}
-				if (!asyncPendingNoticeSent) {
+				if (!asyncPendingNoticeSent && !stopped) {
 					asyncPendingNoticeSent = true;
 					const running = session.getAsyncJobSnapshot()?.running ?? [];
 					if (running.length > 0) {

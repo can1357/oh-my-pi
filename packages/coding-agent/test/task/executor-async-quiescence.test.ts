@@ -46,6 +46,8 @@ interface AsyncSessionOptions {
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
+	/** Waiting for the run end closes the run without the job delivering a result. */
+	quietRunEnd?: boolean;
 }
 
 /**
@@ -157,7 +159,7 @@ function createAsyncSession(
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
 			// A child agent that finishes without messaging back ends the run as is.
-			if (options.childAgent) pendingAsync = false;
+			if (options.childAgent || options.quietRunEnd) pendingAsync = false;
 			else harness.finishJob();
 		},
 		abort: async () => {
@@ -329,6 +331,38 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(harness.prompts).toHaveLength(1);
 		expect(result.exitCode).toBe(1);
 		expect(result.output).not.toContain("LATE");
+	});
+
+	it("hands a plain subagent's jobs to its parent after a deliberate stop", async () => {
+		const harness = createAsyncSession(({ harness: h }) => h.emitInterrupt());
+
+		const result = await runChild(harness, "plain-interrupted-handoff", {
+			parentAgentId: "Main",
+			outputSchema: undefined,
+		});
+
+		expect(harness.prompts).toHaveLength(1);
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
+	});
+
+	it("sends no notice or reminder when a block reminder turn is stopped deliberately", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: done" });
+				else h.emitInterrupt();
+			},
+			{ quietRunEnd: true },
+		);
+
+		const result = await runChild(harness, "pending-jobs-block-reminder-interrupted", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+
+		expect(harness.prompts).toHaveLength(2);
+		expect(harness.runEndWaits()).toBe(1);
+		expect(result.output).toContain("REPORT: done");
 	});
 
 	it("hands jobs off when a message-result run ends its turn", async () => {
