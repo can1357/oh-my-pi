@@ -26,7 +26,7 @@ describe("BashTool through AgentSession runs children in their own session (e2e)
 			`python3 -c "import os; print(os.getsid(0), os.getpid())"; ` +
 			`python3 -c "print('stage_a')" | python3 -c "import sys; print('stage_b', sys.stdin.read().strip())"`;
 		// Synchronous `executeBash` path: no async-job manager, no auto-background.
-		const overrides = { "todo.enabled": false, "async.enabled": false, "bash.autoBackground.enabled": false };
+		const overrides = { "todo.enabled": false };
 		const bash = new BashTool({
 			cwd: harness.cwd,
 			hasUI: false,

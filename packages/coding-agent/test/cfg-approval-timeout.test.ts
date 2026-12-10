@@ -164,7 +164,13 @@ describe("cfg:// approval prompt wiring", () => {
 
 		await driveWrite();
 		expect(waits).toHaveBeenCalledTimes(1);
-		await resolveAutoQaConsent(undefined);
+		await resolveAutoQaConsent(undefined, {
+			tool: "read",
+			report: "selector dropped a line",
+			source: "builtin",
+			model: "unknown",
+			version: "0.0.0",
+		});
 		expect(waits).toHaveBeenCalledTimes(2);
 		await authHandler!("server", { wwwAuthenticate: [] });
 		expect(waits).toHaveBeenCalledTimes(3);

@@ -32,10 +32,13 @@ import {
 	type BenchOutputDeps,
 	type BenchRuntime,
 	type BenchTarget,
+	benchMaxTokens,
 	createDefaultBenchRuntime,
 	drainBenchStream,
+	normalizePositiveInteger,
 	resolveBenchOutput,
 	resolveBenchTargets,
+	runWithConcurrency,
 	type StreamSimpleFn,
 } from "./bench-runtime";
 import { createLiveBoard, type LiveBoardOutput } from "../modes/view-model/chrome/live-board";
@@ -324,14 +327,6 @@ function getErrorMessage(error: unknown): string {
 	return String(error);
 }
 
-function normalizePositiveInteger(name: string, value: number | undefined, fallback: number): number {
-	if (value === undefined) return fallback;
-	if (!Number.isInteger(value) || value <= 0) {
-		throw new Error(`Expected --${name} to be a positive integer, got ${value}`);
-	}
-	return value;
-}
-
 function closeProviderSessionStates(providerSessionState: Map<string, ProviderSessionState>): void {
 	for (const state of providerSessionState.values()) {
 		state.close();
@@ -615,24 +610,6 @@ function buildPhaseReport(concurrency: number, results: readonly BenchRunResult[
 	};
 }
 
-async function runWithConcurrency<T>(
-	count: number,
-	concurrency: number,
-	run: (index: number) => Promise<T>,
-): Promise<T[]> {
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const results = new Array<T>(count);
-	let next = 0;
-	const worker = async (): Promise<void> => {
-		while (next < count) {
-			const index = next++;
-			results[index] = await run(index);
-		}
-	};
-	await Promise.all(Array.from({ length: Math.min(count, concurrency) }, worker));
-	return results;
-}
-
 function formatCachePairLine(pair: BenchCachePairReport, index: number, total: number): string {
 	const formatPhase = (run: BenchCacheRunReport, alreadyWarm = false) => {
 		if (!run.result.ok) {
@@ -680,10 +657,7 @@ async function runBenchRequest(
 		const stream = streamFn(model, context, {
 			apiKey: options.apiKey,
 			sessionId: options.sessionId,
-			maxTokens:
-				model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
-					? Math.min(options.maxTokens, model.maxTokens)
-					: options.maxTokens,
+			maxTokens: benchMaxTokens(model, options.maxTokens),
 			reasoning: options.reasoning,
 			promptCacheKey: options.promptCacheKey,
 			statefulResponses: options.statefulResponses,

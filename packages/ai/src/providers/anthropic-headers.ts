@@ -2,9 +2,12 @@ import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "@oh-my-pi
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
+import * as AIError from "../error";
 import { getHeaderCaseInsensitive } from "../utils";
 import { isFoundryEnabled } from "../utils/foundry";
+import { RESUMPTION_BETA, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { claudeCodeSdkVersion, getClaudeCodeUserAgent } from "./claude-code-fingerprint";
+import { type ClaudeCodeTurn, claudeCodeTurnHeaders } from "./claude-code-turn";
 
 export type AnthropicHeaderOptions = {
 	apiKey: string;
@@ -16,6 +19,8 @@ export type AnthropicHeaderOptions = {
 	isCloudflareAiGateway?: boolean;
 	claudeCodeSessionId?: string;
 	claudeCodeBetas?: readonly string[];
+	/** Per-request attribution the OAuth branch sends as Claude Code's `x-claude-*` headers. */
+	claudeCodeTurn?: ClaudeCodeTurn;
 	/** Allow explicit fingerprint headers to replace OAuth defaults on non-official endpoints. */
 	allowAnthropicHeaderOverrides?: boolean;
 	/** Leave Claude Code's `x-app` and browser-access headers off API-key requests. */
@@ -51,31 +56,30 @@ export function mergeAnthropicBetaHeader(callerHeaders: Record<string, string>, 
 	}
 	return { "anthropic-beta": beta };
 }
+const claudeCodeBeta = "claude-code-20250219";
 const oauthAuthBeta = "oauth-2025-04-20";
 export const midConversationSystemClearAtBeta = "mid-conversation-system-clear-at-2026-08-21";
 export const midConversationToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
+/** Gates per-message `output_config`: the documented name, sent everywhere but the OAuth profile. */
 export const midConversationOutputConfigBeta = "mid-conversation-output-config-2026-07-01";
+/** Claude Code's name for {@link midConversationOutputConfigBeta}, used only by its OAuth profile. */
+export const perTurnControlBeta = "per-turn-control-2026-07-01";
 export const contextManagementBeta = "context-management-2025-06-27";
 export const structuredOutputsBeta = "structured-outputs-2025-12-15";
 const thinkingTokenCountBeta = "thinking-token-count-2026-05-13";
 export const fallbackCreditBeta = "fallback-credit-2026-06-01";
 export const promptCachingScopeBeta = "prompt-caching-scope-2026-01-05";
-const claudeCodeUtilityBetaDefaults = [
-	oauthAuthBeta,
-	"interleaved-thinking-2025-05-14",
-	thinkingTokenCountBeta,
-	contextManagementBeta,
-	promptCachingScopeBeta,
-	structuredOutputsBeta,
-] as const;
-const claudeCodeAgentBetaDefaults = [
-	"claude-code-20250219",
-	oauthAuthBeta,
-	"interleaved-thinking-2025-05-14",
-	thinkingTokenCountBeta,
-	contextManagementBeta,
-	promptCachingScopeBeta,
-] as const;
+const toolProvenanceBeta = "tool-provenance-2026-10-26";
+/** Tool search: Claude Code advertises it whenever a tool goes out with `defer_loading`. */
+export const advancedToolUseBeta = "advanced-tool-use-2025-11-20";
+/** Marks Claude Code's side queries (titles, summaries): requests outside the agent loop. */
+const claudeCodeSideQueryBeta = "claude-code-side-query-2026-09-29";
+/** Gates the request `diagnostics` field (see `claude-code-turn.ts`). */
+export const cacheDiagnosisBeta = "cache-diagnosis-2026-04-07";
+/** Keeps a subscriber's 1-hour prompt cache alive through `cache_touch` (see `anthropic-cache-keepalive.ts`). */
+const cacheKeepaliveBeta = "cache-keepalive-2026-09-03";
+/** The `anthropic-beta` value Claude Code sends on `cache_touch`. */
+export const cacheTouchBetas = `${oauthAuthBeta},${cacheKeepaliveBeta}`;
 export const extendedCacheTtlBeta = "extended-cache-ttl-2025-04-11";
 export const fineGrainedToolStreamingBeta = "fine-grained-tool-streaming-2025-05-14";
 export const interleavedThinkingBeta = "interleaved-thinking-2025-05-14";
@@ -86,17 +90,23 @@ export const serverSideFallbackBeta = "server-side-fallback-2026-06-01";
 /** Gates the request `thread` field (see `anthropic-threads.ts`); rides only on requests that carry it. */
 export const messageThreadsBeta = "message-threads-2026-08-12";
 
-export function buildClaudeCodeBetas({
-	agentRequest,
-	thinkingRequest,
-	disableStrictTools = false,
-	supportsContextManagement = true,
-	dropPromptCacheBetas = false,
-}: {
+/** Model and request facts that select Claude Code's `anthropic-beta` profile (see {@link buildClaudeCodeBetas}). */
+export type ClaudeCodeBetaProfile = {
+	/** Tools or thinking: an agent-loop turn. Otherwise a side query (title, summary). */
 	agentRequest: boolean;
 	thinkingRequest: boolean;
 	disableStrictTools?: boolean;
 	supportsContextManagement?: boolean;
+	supportsPerMessageEffort?: boolean;
+	supportsMidConversationToolChanges?: boolean;
+	supportsTurnScopedSystem?: boolean;
+	supportsThinkingBindingControls?: boolean;
+	/** The reply opts into resumption tokens (`resumption-2026-10-08`). */
+	resumption?: boolean;
+	/** The request asks for a cache keepalive record. */
+	cacheKeepalive?: boolean;
+	/** A prompt-cache breakpoint carries `ttl: "1h"`. */
+	extendedCacheTtl?: boolean;
 	/**
 	 * Withhold the prompt-cache betas: this endpoint rejected `cache_control`,
 	 * so a request that carries no breakpoint must not advertise caching it
@@ -105,25 +115,41 @@ export function buildClaudeCodeBetas({
 	 * not the first-party API the fingerprint exists to match.
 	 */
 	dropPromptCacheBetas?: boolean;
-}): readonly string[] {
+};
+
+/**
+ * Claude Code 2.1.336's `anthropic-beta` list, in its order, for an OAuth
+ * request. Callers' extra betas and those riding with finalized body fields
+ * (`advanced-tool-use` for deferred tools) append after it (deduplicated by
+ * {@link buildBetaHeader}).
+ */
+export function buildClaudeCodeBetas(profile: ClaudeCodeBetaProfile): string[] {
+	const { agentRequest, dropPromptCacheBetas = false } = profile;
+	const thinkingTurn = agentRequest && profile.thinkingRequest;
 	// `context-1m-2025-08-07` is intentionally never advertised. OAuth
 	// subscription credentials have no long-context credit balance, so Anthropic
 	// hard-429s ("Usage credits are required for long context requests") on any
 	// beta-gated 1M model regardless of prompt size (#7238). Natively-1M models
 	// (e.g. claude-sonnet-5) serve their full window without the beta anyway.
-	if (!agentRequest && !disableStrictTools && supportsContextManagement && !dropPromptCacheBetas) {
-		return claudeCodeUtilityBetaDefaults;
-	}
-	const betas: string[] = [];
-	for (const beta of agentRequest ? claudeCodeAgentBetaDefaults : claudeCodeUtilityBetaDefaults) {
-		if (disableStrictTools && beta === structuredOutputsBeta) continue;
-		if (!supportsContextManagement && beta === contextManagementBeta) continue;
-		if (dropPromptCacheBetas && beta === promptCachingScopeBeta) continue;
-		betas.push(beta);
-	}
-	if (!agentRequest) return betas;
-	if (thinkingRequest) betas.push(effortBeta);
-	betas.push(fallbackCreditBeta);
+	const betas: string[] = agentRequest ? [claudeCodeBeta] : [];
+	betas.push(oauthAuthBeta, interleavedThinkingBeta);
+	if (profile.supportsContextManagement !== false) betas.push(contextManagementBeta);
+	if (!dropPromptCacheBetas) betas.push(promptCachingScopeBeta);
+	if (profile.supportsPerMessageEffort) betas.push(perTurnControlBeta);
+	if (profile.supportsMidConversationToolChanges) betas.push(midConversationToolChangesBeta);
+	betas.push(toolProvenanceBeta, thinkingTokenCountBeta);
+	if (profile.supportsTurnScopedSystem) betas.push(midConversationSystemClearAtBeta);
+	if (!agentRequest) betas.push(claudeCodeSideQueryBeta);
+	if (thinkingTurn) betas.push(effortBeta);
+	if (!agentRequest && !profile.disableStrictTools) betas.push(structuredOutputsBeta);
+	if (thinkingTurn && profile.supportsThinkingBindingControls) betas.push(THINKING_BINDING_CONTROLS_BETA);
+	if (agentRequest && profile.resumption) betas.push(RESUMPTION_BETA);
+	if (profile.extendedCacheTtl && !dropPromptCacheBetas) betas.push(extendedCacheTtlBeta);
+	betas.push(cacheDiagnosisBeta);
+	if (agentRequest && profile.cacheKeepalive) betas.push(cacheKeepaliveBeta);
+	// Claude Code latches this only once a refusal-fallback lane is armed; omp
+	// keeps it on so a refusal can always mint a redeemable credit.
+	if (agentRequest) betas.push(fallbackCreditBeta);
 	return betas;
 }
 
@@ -238,6 +264,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 			"anthropic-version": apiVersion,
 			Authorization: `Bearer ${options.apiKey}`,
 			"x-app": "cli",
+			...(options.claudeCodeTurn && claudeCodeTurnHeaders(options.claudeCodeTurn)),
 			Connection: "keep-alive",
 			"Accept-Encoding": "gzip, deflate, br, zstd",
 			...(incomingApiKey ? { "X-Api-Key": incomingApiKey } : {}),
@@ -322,17 +349,28 @@ export const claudeCodeHeaders = {
 	"X-Stainless-Timeout": "600",
 };
 
+/** Claude Code's per-request attribution headers (see `claude-code-turn.ts`). */
+const claudeCodeTurnHeaderKeys = [
+	"x-claude-1p-request-class",
+	"x-claude-code-prompt-id",
+	"x-claude-code-request-class",
+	"x-claude-code-sandy-plover",
+];
+
 /**
  * Cowork's fingerprint keys. Only the OAuth branch re-emits them, so only that
  * branch may enforce them: everywhere else nothing would fill the gap and
  * filtering would silently delete a client identity the caller built on
  * purpose.
  */
-const coworkHeaderKeys = new Set(Object.keys(claudeCodeHeaders).map(key => key.toLowerCase()));
+const coworkHeaderKeys = new Set(
+	[...Object.keys(claudeCodeHeaders), ...claudeCodeTurnHeaderKeys].map(key => key.toLowerCase()),
+);
 
 const enforcedHeaderKeys = new Set(
 	[
 		...Object.keys(claudeCodeHeaders),
+		...claudeCodeTurnHeaderKeys,
 		"Accept",
 		"Accept-Encoding",
 		"Connection",
@@ -415,4 +453,17 @@ export function normalizeExtraBetas(betas?: string[] | string): string[] {
 	if (!betas) return [];
 	const raw = Array.isArray(betas) ? betas : betas.split(",");
 	return raw.map(beta => beta.trim()).filter(beta => beta.length > 0);
+}
+
+/**
+ * The `anthropic-beta` values a 400 names as unexpected ("Unexpected value(s) `a`, `b` for the
+ * `anthropic-beta` header"), so the stream retry can withhold them. Never includes
+ * `oauth-2025-04-20`: an OAuth credential authenticates only with it.
+ */
+export function rejectedAnthropicBetas(error: unknown): string[] {
+	if (AIError.status(error) !== 400) return [];
+	const message = error instanceof Error ? error.message : String(error);
+	const listed = /Unexpected value\(s\) (.+?) for the `anthropic-beta` header/i.exec(message)?.[1];
+	if (!listed) return [];
+	return Array.from(listed.matchAll(/`([^`]+)`/g), match => match[1]).filter(beta => beta !== oauthAuthBeta);
 }

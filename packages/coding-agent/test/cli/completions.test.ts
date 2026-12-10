@@ -132,7 +132,7 @@ describe.skipIf(!hasBash)("Bash path completion", () => {
 		["--extension", "Note", "Note Draft.ts"],
 		["read", "Note", "Note Draft.ts"],
 	])("preserves spaces in a path candidate for %s", async (arg, prefix, expected) => {
-		await using dir = await TempDir.create("@omp-bash-completion-");
+		await using dir = await TempDir.create("omp-bash-completion-");
 		await fs.promises.mkdir(dir.join("Work Space"));
 		await Bun.write(dir.join("Note Draft.ts"), "");
 		// Drive the dispatcher with Bash's completion variables; compopt only works on a real Tab.
@@ -161,7 +161,7 @@ describe.skipIf(!hasZsh)("zsh action helper under _arguments' calling convention
 		expect(start).toBeGreaterThanOrEqual(0);
 		const fn = script.slice(start, script.indexOf("\n}\n", start) + 3);
 
-		await using dir = await TempDir.create("@omp-zsh-action-");
+		await using dir = await TempDir.create("omp-zsh-action-");
 		// `command omp` bypasses shell functions, so the stub must be an executable on PATH.
 		fs.writeFileSync(dir.join("omp"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${dir.join("argv.log")}"\n`, {
 			mode: 0o755,

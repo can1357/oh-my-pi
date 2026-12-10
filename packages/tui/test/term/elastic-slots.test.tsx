@@ -884,3 +884,38 @@ describe("re-review", () => {
 		},
 	);
 });
+
+describe("prompt marks on replay", () => {
+	it("drops the marks of a replay still waiting to be written once the prompt stops marking", () => {
+		const zones = signal(true);
+		const key = {};
+		defineRolePainter("rows", "test.prompt-mark", node => {
+			const rows = (node.props() as { lines: readonly string[] }).lines;
+			return zones()
+				? { rows, historyMark: { key, row: 0, before: "\x1b]133;A\x07", after: "\x1b]133;B\x07" } }
+				: { rows };
+		});
+		const { driver, surface, backend } = setup(() => [
+			<rows key="prompt" role="test.prompt-mark" lines={["prompt"]} />,
+			<rows key="reply" lines={lines("r", 8)} />,
+		]);
+		for (const node of surface.main()) settle(node);
+		backend.renderNow();
+		expect(driver.history[0]).toBe("prompt");
+
+		// The replay is offered with the prompt marked again, but the terminal does not take it yet.
+		driver.ack = false;
+		driver.replay();
+		backend.renderNow();
+		const offered = driver.frames.findLast(frame => frame.history?.kind === "replay");
+		expect(offered?.history?.marks).toHaveLength(1);
+
+		zones.set(false);
+		driver.ack = true;
+		backend.renderNow();
+		const written = driver.frames.findLast(frame => frame.history?.kind === "replay");
+		expect(written).not.toBe(offered);
+		expect(written?.history?.marks).toBeUndefined();
+		expect(driver.history[0]).toBe("prompt");
+	});
+});

@@ -86,6 +86,27 @@ export function buildEffortInlineHint(runtime: TuiSlashCommandRuntime): (argumen
 		)(argumentText);
 }
 
+/** `/compact` modes to offer: `spotlight` only once Spotlight is known to serve the session's Stencil account. */
+function offeredCompactModes(modes: SubcommandDef[], runtime: TuiSlashCommandRuntime): SubcommandDef[] {
+	return runtime.ctx.session.offersSpotlightCompaction() ? modes : modes.filter(mode => mode.name !== "spotlight");
+}
+
+/** getArgumentCompletions for `/compact <mode>`: the {@link offeredCompactModes}. */
+export function buildCompactArgumentCompletions(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => buildArgumentCompletions(offeredCompactModes(modes, runtime))(argumentPrefix);
+}
+
+/** getInlineHint for `/compact <mode>` from the same modes as the dropdown. */
+export function buildCompactInlineHint(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentText: string) => string | null {
+	return argumentText => buildSubcommandInlineHint(offeredCompactModes(modes, runtime))(argumentText);
+}
+
 /**
  * /mcp subcommands whose argument is a server name, and which disabled servers they accept:
  * `disabledOnly` names found only in `userConfig.disabledServers`, `disabledConfig` configured

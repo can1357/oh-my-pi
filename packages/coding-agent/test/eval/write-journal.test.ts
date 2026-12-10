@@ -1,15 +1,17 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { $ } from "bun";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { openDaemonTouch } from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { disposeAllVmContexts, resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { checkPythonKernelAvailability } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "../helpers/tcodingagen38";
 import { trackedFilesPrefix } from "../helpers/tracked-files";
 
@@ -43,6 +45,16 @@ const CELL_COMMITS = {
  */
 describe("eval write() journaling", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
+	// A cell's file I/O reaches the journal only over the daemon's touch channel; without it the cell runs
+	// untracked and its commit.draft() selects nothing. Own the daemon instead of sharing the user's or the
+	// CI host's, and start it before any cell so a missing channel fails here, not as a bare exit code.
+	let daemon: IsolatedDaemon | undefined;
+	beforeAll(async () => {
+		daemon = await IsolatedDaemon.create();
+		const route = await openDaemonTouch("write-journal-warmup");
+		expect(route).toBeDefined();
+		route?.close();
+	}, 30_000);
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0)) await cleanup();
 		await cleanupTempDirs();
@@ -50,6 +62,7 @@ describe("eval write() journaling", () => {
 	afterAll(async () => {
 		await disposeAllVmContexts();
 		await disposeAllKernelSessions();
+		await daemon?.dispose();
 	});
 
 	for (const language of ["js", "py"] as const) {
