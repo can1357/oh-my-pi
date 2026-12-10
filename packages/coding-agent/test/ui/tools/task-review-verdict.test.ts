@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { reviewVerdict } from "../../../src/ui/tools/task/model";
+import { reviewVerdict, standingYields } from "../../../src/ui/tools/task/model";
 
 const SUMMARY = { overall_correctness: "correct", explanation: "fine", confidence: 0.9 } as const;
 const FINDING = {
@@ -35,5 +35,43 @@ describe("reviewVerdict", () => {
 				{ data: FINDING, type: ["findings"] },
 			]),
 		).toBeUndefined();
+	});
+
+	it("does not show the superseded verdict when a complete non-verdict object follows it", () => {
+		expect(
+			reviewVerdict([
+				{ data: { ...SUMMARY, findings: [] }, type: "result" },
+				{ data: { notes: "later" }, type: "result" },
+			]),
+		).toBeUndefined();
+	});
+
+	it("keeps the verdict when only an aborted section follows it", () => {
+		const review = reviewVerdict([
+			{ data: { ...SUMMARY, findings: [] }, type: "result" },
+			{ data: FINDING, type: ["findings"], status: "aborted" },
+		]);
+		expect(review?.summary).toEqual(SUMMARY);
+	});
+
+	it("reads a lone legacy verdict object", () => {
+		expect(reviewVerdict([{ data: SUMMARY }])?.summary).toEqual(SUMMARY);
+	});
+});
+
+describe("standingYields", () => {
+	const complete = { data: { ...SUMMARY, findings: [] }, type: "result" };
+	const finding = { data: FINDING, type: ["findings"] };
+
+	it("drops yields before the last complete result when sections follow it", () => {
+		expect(standingYields([complete, finding])).toEqual([finding]);
+	});
+
+	it("keeps only the complete result when nothing follows it", () => {
+		expect(standingYields([finding, complete])).toEqual([complete]);
+	});
+
+	it("keeps every yield when no complete result exists", () => {
+		expect(standingYields([finding, finding])).toEqual([finding, finding]);
 	});
 });

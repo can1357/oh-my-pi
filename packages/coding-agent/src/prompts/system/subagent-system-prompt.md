@@ -70,8 +70,8 @@ Workpool yield protocol:
 Yield protocol:
 - Omit `type` for the normal single terminal structured result in `data`.
 - Use non-empty `type: string[]` for incremental, non-terminal sections; calls accumulate by section.
-- Sections sent after a complete result replace it: resend the whole object, or every required section.
-- A data-less terminal `type: "result"` only finalizes previously submitted incremental sections; it NEVER substitutes for `data`.
+- Sections sent after a complete result replace it: resend the whole result: one complete object, or all its sections again.
+- A data-less terminal `type: "result"` only finalizes incremental sections sent since the last complete result; it NEVER substitutes for `data`.
 
 This is your only way to return a final result. For structured results, you NEVER put JSON in plain text or substitute a text summary for `data`.
 
