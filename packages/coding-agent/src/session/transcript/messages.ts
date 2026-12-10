@@ -72,6 +72,8 @@ export type NormalizedCustomMessagePayload<T = unknown> = Pick<CustomMessage<T>,
 /** Details persisted on a `/tan` background-dispatch breadcrumb. */
 export interface BackgroundTanDispatchDetails {
 	jobId: string;
+	/** The clone's agent id: the name its rows, its tray card and its receipt show. */
+	agentId: string;
 	work: string;
 	/** Forked clone session file, named `<agentId>.jsonl`; the Agent Hub reads its transcript. */
 	sessionFile: string;
@@ -89,6 +91,8 @@ export interface TanResultDetails {
 	work: string;
 	failed: boolean;
 	durationMs: number;
+	/** Its report's opening line, or why it failed, as its receipt reads; empty when it said nothing. */
+	summary: string;
 }
 
 export interface SkillPromptDetails {

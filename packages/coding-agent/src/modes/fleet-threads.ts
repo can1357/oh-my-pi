@@ -33,7 +33,8 @@ import {
 	type JobRun,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
-import { plainLine, trayAgentDetail } from "./tray";
+import { plainLine, reportLine } from "../utils/render-utils";
+import { trayAgentDetail } from "./tray";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
@@ -98,9 +99,6 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
-/** A markdown heading (`## Files changed`): a section's name, not what was done. */
-const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
-
 /**
  * The lines inside the first of `tags` that holds text in a task result's
  * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
@@ -112,11 +110,6 @@ function envelope(text: string, tags: readonly string[]): string[] {
 		if (body?.trim()) return body.split("\n");
 	}
 	return [];
-}
-
-/** What a receipt says of `lines` (an agent's report): its first line that says something and is no heading, plainly. */
-function summaryLine(lines: readonly string[]): string {
-	return plainLine(lines.filter(line => !HEADING_LINE.test(line))) || plainLine(lines);
 }
 
 /** Whether `details` (a task call's result) spawned agent `id` at its top level. */
@@ -498,8 +491,8 @@ export class FleetThreads implements FleetView {
 		const report = envelope(text, ["output", "preview"]);
 		const summary =
 			status === "failed"
-				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
-				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
+				? why || reportLine(envelope(text, ["error"])) || reportLine(report) || reportLine(text.split("\n"))
+				: reportLine(report) || plainLine(session?.progress?.recentOutput ?? []) || reportLine(text.split("\n"));
 		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
