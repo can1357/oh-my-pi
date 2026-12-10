@@ -1481,6 +1481,10 @@ export class TrayFeed {
 	#tapeTimer: NodeJS.Timeout | undefined;
 	/** The last build's input, for a Tape opened between builds; dropped when the tray is released. */
 	#input: TrayInput | undefined;
+	/** Click targets are immutable faces: rebuild the lookup only when refresh publishes different items. */
+	#indexedItems: readonly TrayItem[] | undefined;
+	readonly #itemsByRef = new Map<string, TrayItem>();
+	readonly #doneById = new Map<string, TrayDoneEntry>();
 
 	constructor(host: TrayHost, model: TrayModel) {
 		this.#host = host;
@@ -1583,11 +1587,12 @@ export class TrayFeed {
 	 * agent (`fleet.open`): `act` with its value (a card's ref; `on`/`off` for `fleet.tape`).
 	 */
 	act(act: string, ref: string): void {
-		const item = ref ? this.items.find(candidate => candidate.ref === ref) : undefined;
+		this.#indexItems();
+		const item = ref ? this.#itemsByRef.get(ref) : undefined;
 		switch (act) {
 			case "tray.retry": {
 				const job = item ? undefined : this.#job(ref);
-				const status = item?.status ?? (job ? jobStatus(job) : this.#doneEntry(ref)?.status);
+				const status = item?.status ?? (job ? jobStatus(job) : this.#doneById.get(ref)?.status);
 				if (status !== "failed") return;
 				if (job) this.#host.retryJob(ref);
 				else this.#host.retryAgent(ref, item?.item === "agent" ? item.why : "");
@@ -1597,7 +1602,7 @@ export class TrayFeed {
 				const job = item ? undefined : this.#job(ref);
 				if (job) {
 					if (isActive(jobStatus(job))) this.#host.cancelJob(ref);
-				} else if (ref && ref !== "done" && (item || this.#doneEntry(ref))) {
+				} else if (ref && ref !== "done" && (item || this.#doneById.get(ref))) {
 					this.#host.killAgent(ref);
 				}
 				return;
@@ -1647,7 +1652,7 @@ export class TrayFeed {
 					if (!item.openable) return;
 					this.#model.peek.set(undefined);
 					this.#host.focusAgent(item.ref);
-				} else if (ref && this.#doneEntry(ref)?.openable) {
+				} else if (ref && this.#doneById.get(ref)?.openable) {
 					this.#model.peek.set(undefined);
 					this.#host.focusAgent(ref);
 				} else if (this.#job(ref)) {
@@ -1701,9 +1706,16 @@ export class TrayFeed {
 		return ref ? (this.#input ?? this.#host.input()).jobs.find(job => job.id === ref) : undefined;
 	}
 
-	#doneEntry(id: string): TrayDoneEntry | undefined {
-		for (const item of this.items) if (item.item === "done") return item.entries.find(entry => entry.id === id);
-		return undefined;
+	#indexItems(): void {
+		const items = this.items;
+		if (items === this.#indexedItems) return;
+		this.#indexedItems = items;
+		this.#itemsByRef.clear();
+		this.#doneById.clear();
+		for (const item of items) {
+			this.#itemsByRef.set(item.ref, item);
+			if (item.item === "done") for (const entry of item.entries) this.#doneById.set(entry.id, entry);
+		}
 	}
 
 	/**
@@ -1715,9 +1727,10 @@ export class TrayFeed {
 	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): Set<string> {
 		const sheetJobs = lazySheetJobs(this.#host);
 		const out = new Set<string>();
+		this.#indexItems();
 		for (const ref of refs) {
 			if (!ref || ref === "done") continue;
-			const item = this.items.find(candidate => candidate.ref === ref);
+			const item = this.#itemsByRef.get(ref);
 			if (this.#mentionTarget(ref, item, sheetJobs, canOpenThread)) out.add(ref);
 		}
 		return out;
@@ -1733,7 +1746,7 @@ export class TrayFeed {
 		sheetJobs: () => ReadonlySet<string>,
 		canOpenThread: (ref: string) => boolean,
 	): TrayTarget | undefined {
-		const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;
+		const openable = item ? item.item === "agent" && item.openable : this.#doneById.get(ref)?.openable;
 		return openable ? "focus" : this.#threadTarget(ref, item, sheetJobs, canOpenThread);
 	}
 
@@ -1749,7 +1762,7 @@ export class TrayFeed {
 	): TrayTarget | undefined {
 		if (canOpenThread(ref)) return "thread";
 		if (item?.look) return "peek";
-		if (item?.item === "agent" ? item.openable : this.#doneEntry(ref)?.openable) return "focus";
+		if (item?.item === "agent" ? item.openable : this.#doneById.get(ref)?.openable) return "focus";
 		if (sheetJobs().has(ref)) return "sheet";
 		return undefined;
 	}

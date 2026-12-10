@@ -139,7 +139,6 @@ import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import type { ToolCall } from "../ui/transcript/tool-block";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
@@ -1067,13 +1066,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.#trayShown()) this.#scheduleTraySync();
 		});
 	}
-	/** The tool calls of the shown transcript, in order. */
-	*#shownToolCalls(): Iterable<ToolCall> {
-		for (const block of untrack(this.shell.transcript.blocks)) {
-			const entry = this.#presenter.transcriptEntry(block);
-			if (entry?.kind === "tool" && entry.tool.call) yield entry.tool.call;
-		}
-	}
 
 	/**
 	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
@@ -1167,12 +1159,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#traySyncTimer.unref?.();
 	}
 	#syncTray(): void {
-		this.#tray.refresh();
-		this.#tangents.refresh();
-		this.#watchTraySessions();
-		const status = this.hud.status;
-		status.traySeat.set(this.#tray.items.length > 0);
-		status.trayCaption.set(this.#working.kind === undefined ? this.#tray.caption() : undefined);
+		batch(() => {
+			this.#tray.refresh();
+			this.#tangents.refresh();
+			this.#watchTraySessions();
+			const status = this.hud.status;
+			status.traySeat.set(this.#tray.items.length > 0);
+			status.trayCaption.set(this.#working.kind === undefined ? this.#tray.caption() : undefined);
+		});
 	}
 	#releaseTray(): void {
 		this.#trayJobsListener?.unsubscribe();
@@ -1660,7 +1654,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
 	/** The fleet's threads in the transcript: unfolded agents and job cards, mention states, receipts. */
-	readonly #fleet: FleetThreads;
+	readonly #fleet: FleetThreads<TranscriptBlock>;
 	/** Running tangents' cards at the transcript's end, and the tangent the composer talks to. */
 	readonly #tangents: TangentFeed;
 	/** Agents being opened for viewing; see `TrayInput.reviving`. */
@@ -1980,7 +1974,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			jobs: () => this.session.asyncJobManager,
 			transcript: () => this.shell.transcript.blocks(),
-			toolCalls: () => this.#shownToolCalls(),
+			toolCall: block => {
+				const entry = this.#presenter.transcriptEntry(block);
+				return entry?.kind === "tool" ? entry.tool.call : undefined;
+			},
 			receipts: () => this.drawsFleetReceipts(),
 			record: row => this.#recordFleetRow(row),
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
@@ -6823,11 +6820,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
-		return this.#presenter.presentToolCall(spec, options);
+		// Publish the block together with its registered tool card: fleet indexes appended blocks.
+		return batch(() => this.#presenter.presentToolCall(spec, options));
 	}
 
 	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
-		this.#presenter.presentFileChanges(toolCallId, toolName, details, at);
+		batch(() => this.#presenter.presentFileChanges(toolCallId, toolName, details, at));
 	}
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {

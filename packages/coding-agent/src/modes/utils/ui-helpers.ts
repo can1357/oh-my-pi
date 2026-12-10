@@ -4,7 +4,7 @@ import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-ag
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
-import { jsx } from "@oh-my-pi/pi-tui";
+import { batch, jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
@@ -416,7 +416,9 @@ export class UiHelpers {
 	 */
 	renderSessionContext(sessionContext: SessionContext, options: RenderSessionContextOptions = {}): void {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
-		while (!steps.next().done) {}
+		batch(() => {
+			while (!steps.next().done) {}
+		});
 	}
 
 	/** Build a session context in bounded chunks so terminal input runs between event-loop turns. */
@@ -426,20 +428,18 @@ export class UiHelpers {
 		renderChunk?: () => void,
 	): Promise<void> {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
-		let messagesSinceYield = 0;
-		let chunkStartedAt = performance.now();
-		while (!steps.next().done) {
-			messagesSinceYield++;
-			if (
-				messagesSinceYield < TRANSCRIPT_RENDER_CHUNK_MESSAGES &&
-				performance.now() - chunkStartedAt < TRANSCRIPT_RENDER_CHUNK_MS
-			) {
-				continue;
+		const buildChunk = (): boolean => {
+			const start = performance.now();
+			for (let i = 0; i < TRANSCRIPT_RENDER_CHUNK_MESSAGES; i++) {
+				if (steps.next().done) return true;
+				if (performance.now() - start >= TRANSCRIPT_RENDER_CHUNK_MS) break;
 			}
+			return false;
+		};
+		// Publish all blocks and result updates from a chunk before following their fleet routes.
+		while (!batch(buildChunk)) {
 			renderChunk?.();
 			await waitForImmediate();
-			messagesSinceYield = 0;
-			chunkStartedAt = performance.now();
 		}
 	}
 
