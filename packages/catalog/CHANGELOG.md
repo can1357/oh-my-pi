@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `bf16` (bf16.ai) provider with `/login bf16`, `BF16_API_KEY` authentication validated against `/v1/me`, bundled 1M-context uncensored models, and live `/v1/models` discovery ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
