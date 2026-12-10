@@ -1676,12 +1676,15 @@ interface SubagentRunMonitor {
 }
 
 /**
- * True when `message` is the session-injected async-result follow-up
- * ({@link ASYNC_RESULT_MESSAGE_TYPE}): the transcript-ordered signal that a
- * background job outcome landed after whatever the model said before it.
+ * True when `message` is a background result that supersedes a `yield` recorded before it: the
+ * session-injected async-result follow-up ({@link ASYNC_RESULT_MESSAGE_TYPE}) of at least one job that
+ * holds the run. A delivery of only passive jobs (`cmd &`) never wakes the run, so it leaves the yield alone.
  */
-function isAsyncResultInjection(message: AgentMessage | undefined): boolean {
-	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+function supersedesYield(message: AgentMessage | undefined): boolean {
+	if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
+	const jobs = isRecord(message.details) && Array.isArray(message.details.jobs) ? message.details.jobs : [];
+	const passiveOnly = jobs.length > 0 && jobs.every(job => isRecord(job) && job.holdsRun === false);
+	return !passiveOnly;
 }
 
 /**
@@ -2353,9 +2356,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
-				// An async-result follow-up injected after a recorded yield
-				// supersedes that yield: its payload predates the job outcome the
-				// model is now being shown. Un-latch so the quiescence barrier's
+				// An async result of a job that holds the run, injected after a recorded
+				// yield, supersedes that yield: its payload predates the job outcome the
+				// model is now being shown. A delivery of only passive jobs (`cmd &`) is
+				// just noted. Un-latch so the quiescence barrier's
 				// reminder ladder demands a fresh yield. Guarded on the run signal:
 				// once the run is completing, late injections must not destabilize
 				// the settled classification.
@@ -2364,7 +2368,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (
 					yieldCalled &&
 					!abortSignal.aborted &&
-					isAsyncResultInjection(event.message) &&
+					supersedesYield(event.message) &&
 					!activeSession?.getWorkPoolYieldItems().length
 				) {
 					yieldCalled = false;
