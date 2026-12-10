@@ -2210,18 +2210,15 @@ describe("supermemoryBackend", () => {
 		await sent.promise;
 		session.addTurn("two");
 		session.emitEnd();
-		// Turn three has started (user message only) while turn one's upload is still pending.
-		session.sessionManager.getEntries().push({
-			type: "message",
-			id: "u3",
-			parentId: null,
-			timestamp: new Date(0).toISOString(),
-			message: { role: "user", content: "three", timestamp: 0 },
-		} as never);
+		// Turn three starts and is answered while turn one's upload is still pending; its end is held back.
+		// A queued job that re-read the live transcript, rather than its snapshot, would upload it now.
+		session.addTurn("three");
 		first.resolve({ id: "d", status: "queued" });
 		await session.getSupermemorySessionState()?.flush();
 		expect(create.mock.calls.map(call => call[1]?.metadata?.turnStart)).toEqual([0, 1]);
 		expect(cursors(session).at(-1)?.[1]).toBe(2);
+		await session.endTurn();
+		expect(create.mock.calls.map(call => call[1]?.metadata?.turnStart)).toEqual([0, 1, 2]);
 	});
 
 	it("a job queued before the transcript changes uploads nothing and records no cursor for the new one", async () => {
@@ -2301,23 +2298,6 @@ describe("supermemoryBackend", () => {
 		expect(ids.size).toBe(1);
 	});
 
-	it("recall lists editable memory ids and marks document chunks", async () => {
-		serve([
-			200,
-			{
-				results: [
-					{ id: "m1", memory: "uses bun" },
-					{ id: "c1", chunk: "doc text" },
-				],
-			},
-		]);
-		const { recall } = await startedTools();
-		const output = text(await recall.execute("call", { query: "bun" }));
-		expect(output).toContain("- uses bun (id: m1)");
-		expect(output).toContain("- doc text [document chunk]");
-		expect(output).not.toContain("c1");
-	});
-
 	it("first-turn recall shows editable ids, none for aggregated summaries or chunks, and marks inferred memories", async () => {
 		vi.spyOn(SupermemoryClient.prototype, "profile").mockResolvedValue({
 			static: [{ id: "s1", memory: "works in <design>" }, { memory: "legacy fact" }],
@@ -2342,7 +2322,7 @@ describe("supermemoryBackend", () => {
 		expect(context).not.toContain("aggregated_7");
 	});
 
-	it("recall marks inferred memories, never document chunks", async () => {
+	it("recall lists editable memory ids, marks document chunks without their ids and marks inferred memories", async () => {
 		serve([
 			200,
 			{
@@ -2359,6 +2339,7 @@ describe("supermemoryBackend", () => {
 		expect(output).toContain("- uses biome (id: m2)\n");
 		expect(output).toContain("- doc text [document chunk]");
 		expect(output.match(/\[inferred\]/g)).toHaveLength(1);
+		expect(output).not.toContain("c1");
 	});
 
 	it("recall, the first-turn block and preview_forget strip terminal controls from server text", async () => {
