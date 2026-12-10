@@ -81,6 +81,7 @@
 - Fixed UI freezes while syntax-highlighting large Git diffs
 - Fixed UI freezes when opening large sessions
 - Thinking blocks no longer show while streaming when the hide thinking blocks setting is on ([#22414](https://github.com/can1357/oh-my-pi/issues/22414))
+- A generated session title made of a leaked model control token, such as `<|open|>response`, is now discarded and retried on the next turn instead of naming the session
 
 ## [19.4.11] - 2026-12-10
 
