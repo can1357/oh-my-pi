@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { isOfficialOpenAIEndpoint, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -500,14 +500,13 @@ export function applyOpenAIResponsesServiceTierCost(
  * and relays can echo a tier unrelated to the one that served the request.
  */
 export function markOpenAIPriorityDowngrade(
-	model: Pick<Model, "api" | "compat">,
+	model: Pick<Model, "api" | "provider" | "baseUrl">,
 	output: AssistantMessage,
 	responseServiceTier: unknown,
 	requestServiceTier: unknown,
 ): void {
-	const { api, compat } = model;
-	if (api !== "openai-responses" || !compat || !("officialEndpoint" in compat) || !compat.officialEndpoint) return;
 	if (requestServiceTier !== "priority") return;
+	if (model.api !== "openai-responses" || !isOfficialOpenAIEndpoint(model.provider, model.baseUrl)) return;
 	if (typeof responseServiceTier !== "string" || responseServiceTier === "priority") return;
 	if (output.disabledFeatures?.includes("priority")) return;
 	output.disabledFeatures = [...(output.disabledFeatures ?? []), "priority"];

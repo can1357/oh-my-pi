@@ -186,7 +186,9 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				const enabled = speedTierEnabled(session, ultra);
 				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 				if (enable === undefined) return undefined;
-				const applied = ultra ? (!enable && !enabled) || session.setUltrafastMode(enable) : session.setFastMode(enable);
+				const applied = ultra
+					? (!enable && !enabled) || session.setUltrafastMode(enable)
+					: session.setFastMode(enable);
 				if (!applied) return `${label} mode is unavailable for the current model.`;
 				return `${label} mode ${enable ? "enabled" : "disabled"}.`;
 			},

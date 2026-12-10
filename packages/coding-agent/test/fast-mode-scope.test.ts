@@ -389,7 +389,7 @@ describe("/fast targets the current model's service-tier family", () => {
 			await session.waitForIdle();
 			expect(session.isFastModeActive()).toBe(true);
 
-			expect(session.toggleFastMode()).toBe(false);
+			expect(await runCommand(session, "/fast")).toEqual(["Fast mode disabled."]);
 			expect(session.isFastModeActive()).toBe(false);
 			expect(session.agent.serviceTierResolver?.(model)).toBeUndefined();
 		});
@@ -811,10 +811,17 @@ describe("/fast targets the current model's service-tier family", () => {
 					return stream;
 				},
 			);
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.source === "priority") notices.push(event.message);
+			});
 
 			await session.prompt("First prompt");
 			await session.waitForIdle();
 			expect(session.fastModeState()).toBe("blocked");
+			expect(notices).toEqual([
+				`Auto fast mode rejected for ${model.provider}/${model.id}. Other models keep auto fast mode; /fast on re-arms this one.`,
+			]);
 
 			await session.prompt("Second prompt");
 			await session.waitForIdle();

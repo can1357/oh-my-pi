@@ -3033,7 +3033,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// came from explicit configuration or the temporary activity lease.
 		this.agent.serviceTierResolver = model => {
 			const configuredTier = this.#models.effectiveServiceTier(model);
-			const resolvedTier = this.#resolveMainServiceTier(model);
+			const resolvedTier = configuredTier ?? this.#resolveAutoServiceTier(model);
 			this.#requestPrioritySource =
 				resolvedTier === "priority" ? (configuredTier === "priority" ? "manual" : "auto") : undefined;
 			return resolvedTier;
@@ -5714,13 +5714,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
-		// Agent listeners are fire-and-forget, so capture the origin before this
-		// handler reaches any await and a later request can overwrite the slot.
-		const requestPrioritySource =
-			event.type === "message_end" && event.message.role === "assistant" ? this.#requestPrioritySource : undefined;
-		if (event.type === "message_end" && event.message.role === "assistant") {
-			this.#requestPrioritySource = undefined;
-		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
@@ -5909,6 +5902,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		// Capture the origin before event handlers can yield to the next request.
+		const assistantEnded = event.type === "message_end" && event.message.role === "assistant";
+		const requestPrioritySource = assistantEnded ? this.#requestPrioritySource : undefined;
+		if (assistantEnded) this.#requestPrioritySource = undefined;
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
@@ -14956,9 +14953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return Date.now() - this.#lastUserPromptAt < autoFastModeActivityWindowMs;
 	}
 
-	#resolveMainServiceTier(model: Model): ServiceTier | undefined {
-		const configuredTier = this.#models.effectiveServiceTier(model);
-		if (configuredTier !== undefined) return configuredTier;
+	#resolveAutoServiceTier(model: Model): ServiceTier | undefined {
 		if (!this.#autoPriorityLeaseLive(model)) return undefined;
 		// The lease is an optimization, so skip it when the account is known to be
 		// ineligible — no point spending a rejected round-trip per process. Only
@@ -15024,10 +15019,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (denied && firstDenial) {
+			const retried = message.provider === "anthropic";
 			const notice =
 				source === "auto"
-					? `Auto fast mode rejected for ${priorityKey}; retried without it. Other models keep auto fast mode; /fast on re-arms this one.`
-					: message.provider === "anthropic"
+					? `Auto fast mode rejected for ${priorityKey}${retried ? "; retried without it" : ""}. Other models keep auto fast mode; /fast on re-arms this one.`
+					: retried
 						? "Priority/fast mode was rejected for this request and retried without it."
 						: `Priority was not served for ${priorityKey}.`;
 			this.emitNotice("warning", notice, "priority");

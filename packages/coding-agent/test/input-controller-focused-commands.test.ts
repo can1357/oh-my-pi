@@ -243,6 +243,7 @@ describe("focused subagent view slash commands", () => {
 			sessionManager: { getCwd: () => "/worker" },
 			isFastModeEnabled: () => false,
 			isUltrafastModeEnabled: () => false,
+			fastModeState: () => "off",
 			setFastMode: vi.fn(() => true),
 			setUltrafastMode: vi.fn(() => true),
 		};
@@ -251,6 +252,7 @@ describe("focused subagent view slash commands", () => {
 			sessionManager: { getCwd: () => "/main" },
 			isFastModeEnabled: () => false,
 			isUltrafastModeEnabled: () => false,
+			fastModeState: () => "off",
 			setFastMode: vi.fn(() => true),
 			setUltrafastMode: vi.fn(() => true),
 		};

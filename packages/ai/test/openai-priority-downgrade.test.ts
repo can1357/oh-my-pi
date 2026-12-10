@@ -76,6 +76,14 @@ describe("markOpenAIPriorityDowngrade", () => {
 		expect(output.disabledFeatures).toBeUndefined();
 	});
 
+	it("ignores a relay even when a compat override marks it official", () => {
+		const output = message();
+		const relay = responsesModel("openai-responses", "openai", "https://relay.example/v1");
+		const overridden = { ...relay, compat: { ...relay.compat, officialEndpoint: true } };
+		markOpenAIPriorityDowngrade(overridden, output, "default", "priority");
+		expect(output.disabledFeatures).toBeUndefined();
+	});
+
 	it("ignores the Codex endpoint, whose tier echo is not authoritative", () => {
 		const output = message();
 		const codex = responsesModel("openai-codex-responses", "openai-codex", "https://chatgpt.com/backend-api");
