@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Canary builds now clean up native addon caches left by older releases, as release builds do
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes
