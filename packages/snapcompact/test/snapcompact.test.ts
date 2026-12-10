@@ -473,12 +473,25 @@ describe("shape resolution", () => {
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
 	});
 
-	it("draws every Gemini 4 line in 8on22-bw at 2048px, Devin's raw effort uids included", () => {
+	it("draws Gemini 4 Neon/Carbon at 2048px and Gemini 4 Hydrogen at 1568px across providers", () => {
 		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		const hydrogen = { cellWidth: 8, cellHeight: 22, frameSize: 1568 };
 		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
-		// Devin lists effort uids as standalone rows; they must not fall back to the grid's own 1568px.
-		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen-xhigh", "gemini-4-neon"]) {
+		for (const id of ["acme-hydrogen/gemini-4-neon", "gemini-4-hydrogen-us/gemini-4-neon"]) {
+			expect(resolveShape({ api: "openai-completions", provider: "openrouter", id })).toMatchObject(gemini4);
+		}
+		// Devin lists effort uids as standalone rows; Neon/Carbon stay at 2048px while Hydrogen uses 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-neon"]) {
 			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
+		}
+		for (const target of [
+			getBundledModel("google-ai-ultra", "gemini-4-hydrogen"),
+			getBundledModel("antigravity-cli", "gemini-4-hydrogen"),
+			{ api: "google-generative-ai", provider: "google", id: "gemini-4-hydrogen" },
+			{ api: "devin-agent", provider: "devin", id: "gemini-4-hydrogen-xhigh" },
+			{ api: "openai-completions", provider: "openrouter", id: "google/gemini-4-hydrogen" },
+		] as const) {
+			expect(resolveShape(target)).toMatchObject(hydrogen);
 		}
 	});
 
@@ -885,6 +898,23 @@ describe("compact", () => {
 		expect(archiveInShape(archive, resolveShape(devinCarbon), devinCarbon)).toBe(true);
 		expect(archiveInShape(legacy(archive), resolveShape(devinCarbon), devinCarbon)).toBe(false);
 		expect(archiveInShape(legacy(openrouterArchive), resolveShape(openrouterNeon), openrouterNeon)).toBe(false);
+	});
+
+	it("foveates overflowing Gemini 4 Hydrogen at its 1568px default but keeps explicit 2048px overrides out of 8on16-bw", async () => {
+		const lines = Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
+		const hydrogen = getBundledModel("google-ai-ultra", "gemini-4-hydrogen")!;
+		const atDefault = await compactWith([user(lines.join("\n"))], {
+			model: hydrogen,
+			maxFrames: 10,
+			frameSize: undefined,
+		});
+		expect(frameGrids(archiveOf(atDefault)!.frames)).toEqual(["196x71", "196x98"]);
+		const at2048 = await compactWith([user(lines.join("\n"))], {
+			model: { ...hydrogen, snapcompactShape: { variant: "8on22-bw", frameSize: 2048 } },
+			maxFrames: 10,
+			frameSize: undefined,
+		});
+		expect(frameGrids(archiveOf(at2048)!.frames)).toEqual(["256x93"]);
 	});
 
 	it("states the dense grid alone when an archive's only frame is its dense middle", async () => {
