@@ -8,7 +8,11 @@ export default class Move extends Command {
 
 	static args = {
 		source: Args.string({ description: "Directory to move (close its OMP sessions first)", required: true }),
-		destination: Args.string({ description: "New path on the same filesystem (must not exist)", required: true }),
+		destination: Args.string({
+			description:
+				"New path (must not exist); on another filesystem the folder is copied, then the original deleted",
+			required: true,
+		}),
 	};
 
 	static flags = {

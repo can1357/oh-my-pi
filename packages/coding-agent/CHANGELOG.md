@@ -2,14 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+
 ### Changed
 
+- `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
+- `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - A subagent's recorded `yield` is no longer superseded when the only background result that arrives after it is a passive (observe-only) job's, so the run no longer spends reminder turns re-yielding or fails for it ([#22457](https://github.com/can1357/oh-my-pi/pull/22457) by [@Dangerboi](https://github.com/Dangerboi))
+- `omp mv` on a large session store finishes in seconds instead of minutes
 
 ## [19.4.11] - 2026-12-10
 
