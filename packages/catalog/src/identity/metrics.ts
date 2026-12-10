@@ -215,9 +215,17 @@ export class CatalogMetricsIndex {
 
 	#resolveDirect(model: Model<Api>): CatalogMetrics | undefined {
 		const exact = this.#resolveExact(model);
-		if (exact) return exact;
 		const identity = model.identity;
-		if (!this.#scoredClasses.has(identity.class)) return undefined;
+		if (exact && exact.int !== undefined && exact.tps !== undefined) return exact;
+		if (!this.#scoredClasses.has(identity.class)) return exact;
+		if (exact) {
+			// A reviewed logical id names the model the row serves; it fills what the row's own metrics lack.
+			const logical = identity.logicalId ? this.#resolveId(identity.logicalId, identity, false) : undefined;
+			if (!logical) return exact;
+			const int = exact.int ?? logical.int;
+			const tps = exact.tps ?? logical.tps;
+			return { ...(int !== undefined ? { int } : {}), ...(tps !== undefined ? { tps } : {}) };
+		}
 		const wire = this.#resolveId(model.id, identity, false);
 		return wire ?? (identity.logicalId ? this.#resolveId(identity.logicalId, identity, false) : undefined);
 	}
