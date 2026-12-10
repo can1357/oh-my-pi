@@ -295,12 +295,13 @@ describe("memory tool factories", () => {
 });
 
 describe("Supermemory tools", () => {
-	const SUPERMEMORY_ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL"] as const;
+	const SUPERMEMORY_ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"] as const;
 	const savedSupermemoryEnv = new Map(SUPERMEMORY_ENV.map(name => [name, Bun.env[name]]));
 	const supermemorySession = () => makeSession(Settings.isolated({ "memory.backend": "supermemory" }));
 	beforeEach(() => {
 		Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-key";
 		Bun.env.SUPERMEMORY_BASE_URL = "http://127.0.0.1:1";
+		delete Bun.env.SUPERMEMORY_NAMESPACE;
 	});
 	afterEach(() => {
 		for (const [name, value] of savedSupermemoryEnv) {
@@ -319,6 +320,15 @@ describe("Supermemory tools", () => {
 		Bun.env.SUPERMEMORY_BASE_URL = "http://sm.test";
 		expect(MemoryRecallTool.createIf(supermemorySession())).toBeNull();
 		expect(MemoryEditTool.createIf(supermemorySession())).toBeNull();
+	});
+
+	it("retain rejects a global item instead of queueing it in the project namespace", async () => {
+		const enqueueRetain = vi.fn(async () => {});
+		const session = Object.assign(supermemorySession(), { getSupermemorySessionState: () => ({ enqueueRetain }) });
+		await expect(
+			retain(session as never, [{ content: "project fact" }, { content: "cross-project fact", scope: "global" }]),
+		).rejects.toThrow("Global memory scope is not available with the supermemory memory backend.");
+		expect(enqueueRetain).not.toHaveBeenCalled();
 	});
 });
 

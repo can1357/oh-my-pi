@@ -67,6 +67,8 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const anyGlobal = items.some(item => item.scope === "global");
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		if (backend === "supermemory") {
+			// Reject before queueing anything: a global item stored in this namespace would not reach other projects.
+			if (anyGlobal) throw new Error("Global memory scope is not available with the supermemory memory backend.");
 			// Acknowledge only once the whole call is on disk; delivery follows from the outbox.
 			await requireSupermemory(this.session).enqueueRetain(
 				toolCallId,
