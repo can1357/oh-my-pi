@@ -1273,14 +1273,13 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(await pathExists(await markerOf(on))).toBe(false);
 		}, 30_000);
 
-		it("records the marker and starts no hook when the call is aborted as the worktree add starts, so the next call runs it", async () => {
+		it("records the marker and starts no hook when the call is aborted while the worktree add runs, so the next call runs it", async () => {
 			const controller = new AbortController();
-			const mkdir = fs.mkdir;
-			// `ensureCheckoutWorktree` creates the worktrees directory right before the native add starts.
-			vi.spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
-				if (String(directory) === fixture.worktreesDir) controller.abort();
-				await mkdir(directory, options);
-				return undefined;
+			const repo = Object.getPrototypeOf(vcs.requireGit(fixture.repoRoot));
+			const worktreeAdd = repo.worktreeAdd;
+			vi.spyOn(repo, "worktreeAdd").mockImplementation(function (this: unknown, ...args: unknown[]) {
+				controller.abort();
+				return worktreeAdd.apply(this, args);
 			});
 			vi.spyOn(github, "json").mockResolvedValueOnce(prView(317));
 			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
@@ -1301,6 +1300,49 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(second.details?.checkouts?.[0]?.reused).toBe(true);
 			expect(await readHookLines()).toEqual(["ran"]);
 			expect(await pathExists(await markerOf(second))).toBe(false);
+		}, 30_000);
+
+		it("adds no worktree when the call is aborted before the worktree add starts", async () => {
+			const controller = new AbortController();
+			const mkdir = fs.mkdir;
+			// `ensureCheckoutWorktree` creates the worktrees directory right before the native add starts.
+			vi.spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
+				if (String(directory) === fixture.worktreesDir) controller.abort();
+				await mkdir(directory, options);
+				return undefined;
+			});
+			vi.spyOn(github, "json").mockResolvedValueOnce(prView(318));
+			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
+			const aborted = new GithubTool(createSession(fixture.repoRoot, settings)).execute(
+				"pr-checkout",
+				{ op: "pr_checkout", pr: "318" },
+				controller.signal,
+			);
+			await expect(aborted).rejects.toThrow();
+			await withRepoLock(fixture.repoRoot, async () => {});
+			vi.restoreAllMocks();
+
+			const entries = await fs.readdir(fixture.worktreesDir).catch(() => []);
+			expect(entries).toEqual([]);
+			const listed = runGit(fixture.repoRoot, ["worktree", "list", "--porcelain"]).split("\n");
+			expect(listed.filter(line => line.startsWith("worktree "))).toHaveLength(1);
+		}, 30_000);
+
+		it("warns, keeps the marker and runs nothing when git cannot locate the hooks directory", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const exec = piUtils.ptree.exec;
+			vi.spyOn(piUtils.ptree, "exec").mockImplementation(async (command, options) => {
+				if (Array.isArray(command) && command.join(" ") === "git rev-parse --git-path hooks") {
+					return { stdout: "", stderr: "fatal", exitCode: 128, ok: false };
+				}
+				return exec(command, options);
+			});
+			const result = await checkout(319);
+			expect(textOf(result)).toContain(
+				"Warning: post-checkout hook not run (will retry on next pr_checkout): git found no hooks directory",
+			);
+			expect(await readHookLines()).toEqual([]);
+			expect(await pathExists(await markerOf(result))).toBe(true);
 		}, 30_000);
 
 		it("runs nothing and keeps the marker when there is no git executable", async () => {

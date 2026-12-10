@@ -334,8 +334,10 @@ export async function ensureCheckoutWorktree(
 	}
 	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
 	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-	// No signal: the native add cannot be cancelled, and passing one only discards the result of an add that
-	// still finishes, leaving a registered worktree whose owed hook is never recorded.
+	// An abort before the add still skips it. Once started, the native add runs to the end, so it gets no
+	// signal: passing one would reject the result of an add that still finishes, and its worktree would be
+	// registered without the marker recording the owed hook.
+	signal?.throwIfAborted();
 	const result = await repository.worktreeAdd(finalWorktreePath, localBranch, {
 		detach: false,
 		clone: cfgWorktreeClone.get(session.settings),
@@ -540,7 +542,7 @@ async function settleOwedHook(options: {
 	const hooksDir = isFork ? undefined : await resolveHooksDir(worktreePath, signal);
 	// Git failing to answer says nothing about the PR's hooks: keep the marker so the next call asks again.
 	if (!isFork && !hooksDir) {
-		warnings.push(`post-checkout hook not run${retry}: git could not locate the hooks directory`);
+		warnings.push(`post-checkout hook not run${retry}: git found no hooks directory`);
 		return;
 	}
 	const skipped = isFork
