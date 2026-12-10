@@ -1414,9 +1414,10 @@ export interface ApplicationQuery {
  *
  * Accepts HDIFFSF20 patches, zstd-compressed or uncompressed; `outPath` is
  * created or truncated. Resolves to the result's size in bytes. Rejects on I/O
- * failure, a damaged or unsupported patch, or a patch made for other old data.
+ * failure, a damaged or unsupported patch, a patch made for other old data, or
+ * one whose result would not be `expectedSize` bytes (checked before writing).
  */
-export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string): Promise<number>
+export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string, expectedSize: number): Promise<number>
 
 export interface ApprovalAndClause {
   text: string
