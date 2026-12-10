@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history.
+- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.10] - 2026-12-09
 
