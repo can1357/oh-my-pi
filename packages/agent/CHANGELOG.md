@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agent and tool spans include input and output when content capture is enabled. Agent and model spans report explicit run status and estimated cost, and agents can inherit a trace context supplied by their host ([#21485](https://github.com/can1357/oh-my-pi/pull/21485) by [@paulodearaujo](https://github.com/paulodearaujo)).
 ## [19.4.10] - 2026-12-09
 
 ### Added

@@ -47,6 +47,8 @@ function appendYieldSection(
 		sections[label] = value;
 	} else if (count === 0) {
 		sections[label] = shape === "array" ? [value] : value;
+	} else if (count === 1 && shape === undefined && Array.isArray(existing)) {
+		sections[label] = [...existing, value];
 	} else if (Array.isArray(existing)) {
 		existing.push(value);
 	} else {

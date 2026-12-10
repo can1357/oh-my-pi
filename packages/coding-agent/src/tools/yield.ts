@@ -354,7 +354,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#schemaStrict = true;
 	#schemaValidationFailures = 0;
 	#emptyResultFailures = 0;
-	#hasIncrementalSections = false;
+	#hasSubmittedSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
@@ -475,7 +475,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * {@link #workPoolItems}.
 	 */
 	resetTurnState(): void {
-		this.#hasIncrementalSections = false;
+		this.#hasSubmittedSections = false;
 		this.#schemaValidationFailures = 0;
 		this.#emptyResultFailures = 0;
 	}
@@ -523,7 +523,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		// report or data-less finalize ends the empty streak, but did not validate data.
 		this.#emptyResultFailures = 0;
 		if (status === "success" && result.details.data !== undefined) this.#schemaValidationFailures = 0;
-		if (status === "success" && Array.isArray(type)) this.#hasIncrementalSections = true;
+		if (status === "success" && Array.isArray(type)) this.#hasSubmittedSections = true;
 		return result;
 	}
 
@@ -581,7 +581,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			data === undefined &&
 			yieldType !== undefined &&
 			!isIncremental &&
-			this.#hasIncrementalSections;
+			this.#hasSubmittedSections;
 		if (errorMessage === undefined && data === undefined && !finalizesSections) {
 			if (this.#emptyResultFailures >= MAX_EMPTY_RESULT_RETRIES) {
 				const attemptCount = this.#emptyResultFailures + 1;
@@ -733,17 +733,15 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					: schemaValidationOverridden
 						? `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
 						: "Result submitted.";
-		return {
-			content: [{ type: "text", text: responseText }],
-			details: {
-				data,
-				status,
-				error: errorMessage,
-				type: yieldType,
-				complete: workPoolComplete || undefined,
-				schemaOverridden: schemaValidationOverridden || undefined,
-			},
+		const details: YieldDetails = {
+			data,
+			status,
+			error: errorMessage,
+			type: yieldType,
+			complete: workPoolComplete || undefined,
+			schemaOverridden: schemaValidationOverridden || undefined,
 		};
+		return { content: [{ type: "text", text: responseText }], details };
 	}
 
 	/**

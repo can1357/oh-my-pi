@@ -41,7 +41,7 @@ import {
 	type QueuedMessageQueue,
 	resolveTelemetry,
 	type StreamFn,
-	TERMINAL_TOOL_RESULT_ABORT_REASON,
+	TerminalToolResult,
 	type ThinkingLevel,
 	type ToolChoiceDirective,
 	wireToolsFingerprint,
@@ -5227,8 +5227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
 			if (!alreadyTerminated) {
 				this.#advisors.prepareForTerminalYieldAdvisorDrain();
-				this.#markTerminalYieldToolCall(event.toolCallId);
-				this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
+				this.#finishTerminalYield(event.toolCallId, event.result?.details);
 			}
 		}
 		if (event.type !== "agent_end") {
@@ -6877,9 +6876,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			})
 		) {
 			this.#advisors.prepareForTerminalYieldAdvisorDrain();
-			this.#markTerminalYieldToolCall(ctx.toolCall.id);
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
-			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
+			this.#finishTerminalYield(ctx.toolCall.id, ctx.result.details);
 		}
 		return this.#ttsr.afterToolCall(ctx);
 	}
@@ -15062,9 +15060,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	#markTerminalYieldToolCall(toolCallId: string): void {
+	#finishTerminalYield(toolCallId: string, details: unknown): void {
 		this.#lastSuccessfulYieldToolCallId = toolCallId;
 		this.#yieldTerminationPending = true;
+		const aborted = isRecord(details) && details.status === "aborted";
+		this.agent.abort(new TerminalToolResult(undefined, aborted, true));
 	}
 
 	#assistantMessageHasSuccessfulYieldToolCall(assistantMessage: AssistantMessage, toolCallId: string): boolean {

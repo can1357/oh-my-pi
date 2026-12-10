@@ -386,7 +386,11 @@ describe("YieldTool", () => {
 			const section = await tool.execute("call-section", { type: ["findings"], data: "one finding" } as never);
 			expect(section.details?.status).toBe("success");
 			const finalize = await tool.execute("call-finalize", { type } as never);
-			expect(finalize.details).toEqual({ data: undefined, status: "success", error: undefined, type: "result" });
+			expect(finalize.details).toMatchObject({
+				data: undefined,
+				status: "success",
+				type: "result",
+			});
 		});
 	});
 

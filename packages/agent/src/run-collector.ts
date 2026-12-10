@@ -17,6 +17,7 @@
 
 import type { AssistantMessage, Model, StopReason } from "@oh-my-pi/pi-ai";
 import type { Span } from "@opentelemetry/api";
+import type { CostEstimate } from "./telemetry";
 
 /** Terminal status reported by an `execute_tool` span. */
 export type ToolStatus = "ok" | "error" | "skipped" | "blocked" | "timeout" | "aborted";
@@ -192,14 +193,7 @@ export class AgentRunCollector {
 		if (provider) this.#providersUsed.add(provider);
 	}
 
-	endChat(
-		span: Span,
-		message: AssistantMessage,
-		fields: {
-			readonly costUsd: number | undefined;
-			readonly costUnavailableReason: string | undefined;
-		},
-	): void {
+	endChat(span: Span, message: AssistantMessage, cost: CostEstimate | undefined): void {
 		const start = (span as SpanWithChatStart)[kChatStart];
 		(span as SpanWithChatStart)[kChatStart] = undefined;
 		const usage = message.usage;
@@ -228,8 +222,8 @@ export class AgentRunCollector {
 			cacheWriteTokens,
 			reasoningOutputTokens,
 			totalTokens,
-			costUsd: fields.costUsd,
-			costUnavailableReason: fields.costUnavailableReason,
+			costUsd: cost && "usd" in cost ? cost.usd : undefined,
+			costUnavailableReason: cost && "unavailable" in cost ? cost.unavailable : undefined,
 			errorType: message.stopReason === "error" || message.stopReason === "aborted" ? message.stopReason : undefined,
 		});
 	}
@@ -299,6 +293,10 @@ export class AgentRunCollector {
 			latencyMs: 0,
 			errorType: undefined,
 		});
+	}
+
+	hasEstimatedCost(): boolean {
+		return this.#chats.some(chat => chat.costUsd != null);
 	}
 
 	/** Build the immutable summary value from buffered records. */

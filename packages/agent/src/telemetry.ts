@@ -39,6 +39,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { $otelEnv } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type {
@@ -46,11 +47,11 @@ import type {
 	AttributeValue,
 	Context as OtelContext,
 	Span,
-	SpanContext,
 	SpanKind,
 	SpanStatusCode,
 	Tracer,
 } from "@opentelemetry/api";
+import type * as OtelCore from "@opentelemetry/core";
 
 // Cached lazy loader: keeps @opentelemetry/api (~190ms of CJS require chains)
 // off CLI startup until telemetry is actually enabled or a consumer touches it.
@@ -63,6 +64,7 @@ function otelApi(): typeof OtelApi {
 // Numeric constants matching @opentelemetry/api's SpanKind and SpanStatusCode enums.
 const SPAN_KIND_INTERNAL = 0 as SpanKind;
 const SPAN_KIND_CLIENT = 2 as SpanKind;
+const SPAN_STATUS_OK = 1 as SpanStatusCode;
 const SPAN_STATUS_ERROR = 2 as SpanStatusCode;
 import { AgentRunCollector, type AgentRunCoverage, type AgentRunSummary, type ToolStatus } from "./run-collector";
 import type { AgentTool } from "./types";
@@ -115,6 +117,7 @@ export const enum GenAIAttr {
 	UsageOutputTokens = "gen_ai.usage.output_tokens",
 	UsageCacheReadInputTokens = "gen_ai.usage.cache_read.input_tokens",
 	UsageCacheCreationInputTokens = "gen_ai.usage.cache_creation.input_tokens",
+	UsageCacheWriteInputTokens = "gen_ai.usage.cache_write.input_tokens",
 	UsageReasoningOutputTokens = "gen_ai.usage.reasoning.output_tokens",
 	// Tools
 	ToolCallId = "gen_ai.tool.call.id",
@@ -141,6 +144,8 @@ export const enum OpenAIAttr {
 /** Project extension attributes. Kept out of the reserved `gen_ai.*` namespace. */
 export const enum OmpGenAIAttr {
 	AgentStepNumber = "omp.gen_ai.agent.step.number",
+	AgentOutputDisposition = "omp.gen_ai.agent.output.disposition",
+	AgentDeadlineAfterReply = "omp.gen_ai.agent.deadline_after_reply",
 	AgentStepCount = "omp.gen_ai.agent.step.count",
 	RequestReasoningEffort = "omp.gen_ai.request.reasoning.effort",
 	RequestToolChoice = "omp.gen_ai.request.tool.choice",
@@ -202,6 +207,14 @@ export type GenAIOperationName = (typeof GenAIOperation)[keyof typeof GenAIOpera
 /** Identifies which agent span a callback is reporting on. */
 export type TelemetrySpanKind = "invoke_agent" | "chat" | "execute_tool" | "handoff" | "judgment";
 
+const OPENINFERENCE_SPAN_KIND: Record<TelemetrySpanKind, string> = {
+	invoke_agent: "AGENT",
+	chat: "LLM",
+	execute_tool: "TOOL",
+	handoff: "CHAIN",
+	judgment: "EVALUATOR",
+};
+
 /**
  * Aggregated usage + cost surface passed to {@link AgentTelemetryConfig.costEstimator}.
  * Mirrors the bucketed shape we already emit as span attributes so the
@@ -240,7 +253,14 @@ export interface CostEstimatorContext {
  *   undefined                      — no opinion; nothing emitted
  */
 export type CostEstimate =
-	| { readonly usd: number; readonly inputUsd?: number; readonly outputUsd?: number }
+	| {
+			readonly usd: number;
+			/** Uncached input cost. Cache read/write costs are reported separately. */
+			readonly inputUsd?: number;
+			readonly outputUsd?: number;
+			readonly cacheReadUsd?: number;
+			readonly cacheWriteUsd?: number;
+	  }
 	| { readonly unavailable: string };
 
 export interface CostDelta {
@@ -359,6 +379,8 @@ export interface AgentTelemetryConfig {
 	readonly tracer?: Tracer;
 	/** Override the tracer name passed to `trace.getTracer`. */
 	readonly tracerName?: string;
+	/** Fallback parent for new traces when there is no valid active span. */
+	readonly parentContext?: OtelContext;
 	/**
 	 * Capture request/response content. `true` preserves the historical full
 	 * payload capture; `"summary"` emits bounded dashboard-friendly summaries;
@@ -491,31 +513,29 @@ function resolveContentCapture(value: TelemetryContentCapture | undefined): Reso
 }
 
 /**
- * Context a new span is parented to: the explicit `parent`, else the active
- * span, else (for a root span) the W3C context in the `TRACEPARENT` env var set
- * by a launching process that already owns a trace. A missing or invalid
- * `TRACEPARENT` leaves the active context untouched. The header is parsed here
- * rather than through the global propagator, so hosts that inject a tracer
- * without registering a propagator get the same parent.
+ * Prefer the active span, then a configured fallback, then the launcher's W3C
+ * context. Inheriting a parent keeps the active context's other values.
  */
-function resolveParentContext(parent: Span | undefined): OtelContext {
-	const { context, trace } = otelApi();
-	const active = context.active();
-	if (parent) return trace.setSpan(active, parent);
-	if (trace.getSpan(active)) return active;
-	const remote = parseTraceparent(process.env.TRACEPARENT);
-	return remote ? trace.setSpanContext(active, remote) : active;
-}
-
-const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
-
-/** W3C `traceparent` (version 00) to a remote span context; undefined when malformed. */
-function parseTraceparent(value: string | undefined): SpanContext | undefined {
-	const match = value ? TRACEPARENT_RE.exec(value.trim()) : null;
-	if (!match) return undefined;
-	const { isValidSpanId, isValidTraceId } = otelApi();
-	if (!isValidTraceId(match[1]) || !isValidSpanId(match[2])) return undefined;
-	return { traceId: match[1], spanId: match[2], traceFlags: Number.parseInt(match[3], 16), isRemote: true };
+export function resolveSpanParentContext(active: OtelContext, fallback: OtelContext | undefined): OtelContext {
+	const { createTraceState, trace, isSpanContextValid } = otelApi();
+	const activeSpan = trace.getSpanContext(active);
+	if (activeSpan && isSpanContextValid(activeSpan)) return active;
+	if (!fallback) {
+		const traceparent = process.env.TRACEPARENT?.trim();
+		if (!traceparent) return active;
+		const { parseTraceParent } = require("@opentelemetry/core") as typeof OtelCore;
+		const remote = parseTraceParent(traceparent);
+		if (!remote) return active;
+		remote.isRemote = true;
+		const tracestate = process.env.TRACESTATE;
+		if (tracestate) remote.traceState = createTraceState(tracestate);
+		return trace.setSpanContext(active, remote);
+	}
+	const fallbackSpan = trace.getSpanContext(fallback);
+	const parent =
+		fallbackSpan && isSpanContextValid(fallbackSpan) ? trace.setSpanContext(active, fallbackSpan) : active;
+	const { isTracingSuppressed, suppressTracing } = require("@opentelemetry/core") as typeof OtelCore;
+	return isTracingSuppressed(fallback) ? suppressTracing(parent) : parent;
 }
 
 /**
@@ -541,16 +561,22 @@ function startSpan(
 ): Span | undefined {
 	if (!telemetry) return undefined;
 	const attrCtx = buildTelemetryAttributeContext(telemetry, kind, options);
-	const attrs: Attributes = {};
+	const attrs: Attributes = { "openinference.span.kind": OPENINFERENCE_SPAN_KIND[kind] };
 	const operation = kindToOperation(kind);
 	if (operation) attrs[GenAIAttr.OperationName] = operation;
 	if (options.model) {
 		attrs[GenAIAttr.RequestModel] = options.model.id;
+		attrs["llm.model_name"] = options.model.id;
 		const provider = normalizeProviderName(telemetry, options.model.provider);
+		if (kind === "chat") {
+			attrs["llm.request.model_name"] = options.model.id;
+			if (provider) attrs["llm.provider"] = provider;
+		}
 		if (provider) attrs[GenAIAttr.ProviderName] = provider;
 	}
 	if (telemetry.conversationId) {
 		attrs[GenAIAttr.ConversationId] = telemetry.conversationId;
+		attrs["session.id"] = telemetry.conversationId;
 	}
 	if (attrCtx.agent) applyAgentAttributes(attrs, attrCtx.agent);
 	if (telemetry.config.attributes) Object.assign(attrs, telemetry.config.attributes);
@@ -558,7 +584,11 @@ function startSpan(
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
 	if (options.attributes) Object.assign(attrs, options.attributes);
 
-	const ctx = resolveParentContext(options.parent);
+	const { context, trace } = otelApi();
+	const active = context.active();
+	const ctx = options.parent
+		? trace.setSpan(active, options.parent)
+		: resolveSpanParentContext(active, telemetry.config.parentContext);
 	const span = telemetry.tracer.startSpan(
 		name,
 		{ kind: options.spanKind, attributes: attrs, startTime: options.startTime },
@@ -746,6 +776,35 @@ export function startInvokeAgentSpan(telemetry: AgentTelemetry | undefined, mode
 	return startSpan(telemetry, "invoke_agent", name, { spanKind: SPAN_KIND_INTERNAL, model });
 }
 
+/** Capture only the prepared prompt, after the host's outbound content transforms. */
+export function applyInvokeAgentInput(
+	telemetry: AgentTelemetry,
+	span: Span,
+	input: Extract<Message, { role: "user" | "developer" }>,
+): void {
+	const summary = telemetry.contentCapture === "summary";
+	if (summary && telemetry.config.contentSerializer?.requestMessages) return;
+	const { content } = input;
+	if (typeof content === "string" || content.every(part => part.type === "text")) {
+		const text = typeof content === "string" ? content : content.map(part => part.text).join("\n");
+		setSpanValue(span, "input", summary ? summarizeTelemetryText(text) : text);
+	} else {
+		const parts = summary ? summarizeTelemetryValue(content) : messageContentToOtelParts(content);
+		setSpanValue(span, "input", stringifyJsonAttribute(parts), "application/json");
+	}
+}
+
+function setSpanValue(
+	span: Span,
+	direction: "input" | "output",
+	value: string | undefined,
+	mimeType: "text/plain" | "application/json" = "text/plain",
+): void {
+	if (value === undefined) return;
+	span.setAttribute(`${direction}.value`, value);
+	span.setAttribute(`${direction}.mime_type`, mimeType);
+}
+
 /** Stamp the final step count on the `invoke_agent` span. */
 export function applyInvokeAgentFinish(span: Span | undefined, stepCount: number): void {
 	if (!span) return;
@@ -779,7 +838,7 @@ export function startChatSpan(
 			provider: normalizeProviderName(telemetry, model.provider),
 		});
 		telemetry?.collector.noteAvailableTools(options.request.tools);
-		if (telemetry && telemetry.contentCapture !== "none") {
+		if (telemetry && span.isRecording() && telemetry.contentCapture !== "none") {
 			applyContentCaptureForRequest(telemetry, span, options.request);
 		}
 	}
@@ -823,8 +882,12 @@ function buildChatRequestAttributes(stepNumber: number, request: ChatRequestSnap
 	// Record the tier only when it reaches the wire for this model (Codex drops unadvertised tiers).
 	if (request.serviceTier && shouldSendServiceTier(request.serviceTier, model)) {
 		attrs[OpenAIAttr.RequestServiceTier] = request.serviceTier;
+		attrs["gen_ai.request.service_tier"] = request.serviceTier;
 	}
-	if (request.reasoningEffort) attrs[OmpGenAIAttr.RequestReasoningEffort] = request.reasoningEffort;
+	if (request.reasoningEffort) {
+		attrs[OmpGenAIAttr.RequestReasoningEffort] = request.reasoningEffort;
+		attrs["gen_ai.request.reasoning.level"] = request.reasoningEffort;
+	}
 	const toolChoice = serializeToolChoice(request.toolChoice);
 	if (toolChoice) attrs[OmpGenAIAttr.RequestToolChoice] = toolChoice;
 	if (request.tools && request.tools.length > 0) {
@@ -1135,22 +1198,23 @@ function isPlainTelemetryRecord(value: unknown): value is Record<string, unknown
 }
 
 function stringifyJsonAttribute(value: unknown): string | undefined {
-	const serialized = JSON.stringify(value);
-	return serialized === undefined ? undefined : serialized;
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return undefined;
+	}
 }
 
 function serializeToolCallArgumentsForTelemetry(telemetry: AgentTelemetry, args: unknown): string | undefined {
 	const serializer = telemetry.config.contentSerializer?.toolCallArguments;
 	if (serializer) return callContentSerializer(telemetry, "toolCallArguments", () => serializer(args));
-	return telemetry.contentCapture === "full" ? safeJson(args) : stringifyJsonAttribute(summarizeTelemetryValue(args));
+	return stringifyJsonAttribute(telemetry.contentCapture === "full" ? args : summarizeTelemetryValue(args));
 }
 
 function serializeToolCallResultForTelemetry(telemetry: AgentTelemetry, result: unknown): string | undefined {
 	const serializer = telemetry.config.contentSerializer?.toolCallResult;
 	if (serializer) return callContentSerializer(telemetry, "toolCallResult", () => serializer(result));
-	return telemetry.contentCapture === "full"
-		? safeJson(result)
-		: stringifyJsonAttribute(summarizeTelemetryValue(result));
+	return stringifyJsonAttribute(telemetry.contentCapture === "full" ? result : summarizeTelemetryValue(result));
 }
 
 /**
@@ -1183,7 +1247,7 @@ export async function finishChatSpan(
 			serviceTier: options.serviceTier,
 			stepNumber: options.stepNumber,
 			usage: message.usage,
-			applied: cost,
+			cost,
 			headers: options.responseHeaders,
 		}).catch(err => {
 			emitTelemetryWarning(telemetry, {
@@ -1193,7 +1257,9 @@ export async function finishChatSpan(
 			});
 		});
 	}
-	if (telemetry && telemetry.contentCapture !== "none") {
+	const errorType = message.stopReason === "error" && message.errorStatus ? String(message.errorStatus) : undefined;
+	applyTerminalStatus(span, message.stopReason, message.errorMessage, errorType);
+	if (telemetry && span.isRecording() && telemetry.contentCapture !== "none") {
 		applyContentCaptureForResponse(telemetry, span, message);
 	}
 	safeOnSpanEnd(telemetry, {
@@ -1204,7 +1270,6 @@ export async function finishChatSpan(
 		conversationId: telemetry?.conversationId,
 		stepNumber: options.stepNumber,
 	});
-	applyTerminalStatus(span, message.stopReason, message.errorMessage);
 	telemetry?.collector.endChat(span, message, cost);
 	span.end();
 }
@@ -1246,7 +1311,10 @@ function applyChatResponseAttributes(span: Span, message: AssistantMessage, requ
 	// A provider that promoted `model` to a served fallback has named the serving model;
 	// `upstreamModel` can still hold the declined primary's signed id.
 	const promoted = requestedModelId !== undefined && message.model !== requestedModelId;
-	span.setAttribute(GenAIAttr.ResponseModel, promoted ? message.model : (message.upstreamModel ?? message.model));
+	const responseModel = promoted ? message.model : (message.upstreamModel ?? message.model);
+	span.setAttribute(GenAIAttr.ResponseModel, responseModel);
+	span.setAttribute("llm.model_name", responseModel);
+	span.setAttribute("llm.response.model_name", responseModel);
 	if (message.responseId) span.setAttribute(GenAIAttr.ResponseId, message.responseId);
 	if (message.upstreamProvider) {
 		span.setAttribute(OmpGenAIAttr.ResponseUpstreamProvider, message.upstreamProvider);
@@ -1264,12 +1332,23 @@ function applyUsageAttributes(span: Span, usage: Usage | undefined): void {
 	const outputTokens = usage.output ?? 0;
 	span.setAttribute(GenAIAttr.UsageInputTokens, inputTokens);
 	span.setAttribute(GenAIAttr.UsageOutputTokens, outputTokens);
+	span.setAttribute("llm.token_count.prompt", inputTokens);
+	span.setAttribute("llm.token_count.completion", outputTokens);
 	const total = usage.totalTokens ?? inputTokens + outputTokens;
 	span.setAttribute(OmpGenAIAttr.UsageTotalTokens, total);
-	if (usage.cacheRead != null) span.setAttribute(GenAIAttr.UsageCacheReadInputTokens, usage.cacheRead);
-	if (usage.cacheWrite != null) span.setAttribute(GenAIAttr.UsageCacheCreationInputTokens, usage.cacheWrite);
+	span.setAttribute("llm.token_count.total", total);
+	if (usage.cacheRead != null) {
+		span.setAttribute(GenAIAttr.UsageCacheReadInputTokens, usage.cacheRead);
+		span.setAttribute("llm.token_count.prompt_details.cache_read", usage.cacheRead);
+	}
+	if (usage.cacheWrite != null) {
+		span.setAttribute(GenAIAttr.UsageCacheCreationInputTokens, usage.cacheWrite);
+		span.setAttribute(GenAIAttr.UsageCacheWriteInputTokens, usage.cacheWrite);
+		span.setAttribute("llm.token_count.prompt_details.cache_write", usage.cacheWrite);
+	}
 	if (usage.reasoningTokens != null) {
 		span.setAttribute(GenAIAttr.UsageReasoningOutputTokens, usage.reasoningTokens);
+		span.setAttribute("llm.token_count.completion_details.reasoning", usage.reasoningTokens);
 	}
 	if (usage.server) {
 		const sums = (usage.server.webSearch ?? 0) + (usage.server.webFetch ?? 0);
@@ -1384,13 +1463,6 @@ function applyGatewayAttributes(
 	}
 }
 
-interface AppliedCostEstimate {
-	readonly costUsd: number | undefined;
-	readonly inputUsd: number | undefined;
-	readonly outputUsd: number | undefined;
-	readonly costUnavailableReason: string | undefined;
-}
-
 function applyCostEstimate(
 	telemetry: AgentTelemetry | undefined,
 	span: Span,
@@ -1398,8 +1470,8 @@ function applyCostEstimate(
 	serviceTier: ServiceTier | undefined,
 	stepNumber: number | undefined,
 	modelId: string | undefined,
-): AppliedCostEstimate {
-	if (!telemetry) return EMPTY_COST;
+): CostEstimate | undefined {
+	if (!telemetry) return;
 	return applyCostEstimateForUsage(telemetry, span, {
 		model: message.model,
 		modelId,
@@ -1421,11 +1493,11 @@ function applyCostEstimateForUsage(
 		readonly stepNumber: number | undefined;
 		readonly usage: Usage | undefined;
 	},
-): AppliedCostEstimate {
+): CostEstimate | undefined {
 	const estimator = telemetry.config.costEstimator;
-	if (!estimator || !input.usage) return EMPTY_COST;
+	if (!estimator || !input.usage) return;
 	const provider = normalizeProviderName(telemetry, input.provider);
-	if (!provider) return EMPTY_COST;
+	if (!provider) return;
 	const usage = buildUsageSnapshot(input.usage);
 	let result: CostEstimate | undefined;
 	try {
@@ -1444,55 +1516,45 @@ function applyCostEstimateForUsage(
 			message: "costEstimator threw; omitting cost telemetry",
 			error: err,
 		});
-		return EMPTY_COST;
+		return;
 	}
-	if (!result) return EMPTY_COST;
-	if ("unavailable" in result) {
-		span.setAttribute(OmpGenAIAttr.CostUnavailableReason, result.unavailable);
-		const cost: AppliedCostEstimate = {
-			costUsd: undefined,
-			inputUsd: undefined,
-			outputUsd: undefined,
-			costUnavailableReason: result.unavailable,
-		};
-		emitCostDelta(telemetry, {
-			agent: normalizedTelemetryAgent(telemetry),
-			conversationId: telemetry.conversationId,
-			costUsd: undefined,
-			costUnavailableReason: result.unavailable,
-			inputUsd: undefined,
-			model: input.model,
-			outputUsd: undefined,
-			provider,
-			serviceTier: input.serviceTier,
-			stepNumber: input.stepNumber,
-			usage,
-		});
-		return cost;
+	if (!result) return;
+
+	const estimate = "usd" in result ? result : undefined;
+	const unavailable = "unavailable" in result ? result.unavailable : undefined;
+	if (estimate) {
+		span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, estimate.usd);
+		if (estimate.inputUsd !== undefined) span.setAttribute(OmpGenAIAttr.CostInputUsd, estimate.inputUsd);
+		if (estimate.outputUsd !== undefined) span.setAttribute(OmpGenAIAttr.CostOutputUsd, estimate.outputUsd);
+		applyOpenInferenceCost(span, estimate);
+	} else if (unavailable !== undefined) {
+		span.setAttribute(OmpGenAIAttr.CostUnavailableReason, unavailable);
 	}
-	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, result.usd);
-	if (result.inputUsd != null) span.setAttribute(OmpGenAIAttr.CostInputUsd, result.inputUsd);
-	if (result.outputUsd != null) span.setAttribute(OmpGenAIAttr.CostOutputUsd, result.outputUsd);
-	const cost: AppliedCostEstimate = {
-		costUsd: result.usd,
-		inputUsd: result.inputUsd,
-		outputUsd: result.outputUsd,
-		costUnavailableReason: undefined,
-	};
 	emitCostDelta(telemetry, {
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry.conversationId,
-		costUsd: result.usd,
-		costUnavailableReason: undefined,
-		inputUsd: result.inputUsd,
+		costUsd: estimate?.usd,
+		costUnavailableReason: unavailable,
+		inputUsd: estimate?.inputUsd,
 		model: input.model,
-		outputUsd: result.outputUsd,
+		outputUsd: estimate?.outputUsd,
 		provider,
 		serviceTier: input.serviceTier,
 		stepNumber: input.stepNumber,
 		usage,
 	});
-	return cost;
+	return result;
+}
+
+function applyOpenInferenceCost(span: Span, cost: Extract<CostEstimate, { usd: number }>): void {
+	const { usd, inputUsd, outputUsd, cacheReadUsd, cacheWriteUsd } = cost;
+	span.setAttribute("llm.cost.total", usd);
+	if (inputUsd !== undefined) {
+		span.setAttribute("llm.cost.prompt", inputUsd + (cacheReadUsd ?? 0) + (cacheWriteUsd ?? 0));
+	}
+	if (outputUsd !== undefined) span.setAttribute("llm.cost.completion", outputUsd);
+	if (cacheReadUsd !== undefined) span.setAttribute("llm.cost.prompt_details.cache_read", cacheReadUsd);
+	if (cacheWriteUsd !== undefined) span.setAttribute("llm.cost.prompt_details.cache_write", cacheWriteUsd);
 }
 
 function buildUsageSnapshot(usage: Usage): ChatUsageSnapshot {
@@ -1532,7 +1594,7 @@ async function emitChatUsage(
 		readonly serviceTier: ServiceTier | undefined;
 		readonly stepNumber: number | undefined;
 		readonly usage: Usage | undefined;
-		readonly applied: AppliedCostEstimate;
+		readonly cost: CostEstimate | undefined;
 		readonly headers: Readonly<Record<string, string>> | undefined;
 	},
 ): Promise<void> {
@@ -1548,7 +1610,7 @@ async function emitChatUsage(
 		provider: normalizeProviderName(telemetry, input.provider),
 		serviceTier: input.serviceTier,
 		usage: buildUsageSnapshot(input.usage),
-		cost: costEstimateFromApplied(input.applied),
+		cost: input.cost,
 		attributes: resolveDynamicAttributes(
 			telemetry,
 			buildTelemetryAttributeContext(telemetry, input.operation === GenAIOperation.Judgment ? "judgment" : "chat", {
@@ -1568,23 +1630,6 @@ async function emitChatUsage(
 	}
 }
 
-function costEstimateFromApplied(applied: AppliedCostEstimate): CostEstimate | undefined {
-	if (applied.costUsd != null) {
-		return { usd: applied.costUsd, inputUsd: applied.inputUsd, outputUsd: applied.outputUsd };
-	}
-	if (applied.costUnavailableReason != null) {
-		return { unavailable: applied.costUnavailableReason };
-	}
-	return undefined;
-}
-
-const EMPTY_COST: AppliedCostEstimate = Object.freeze({
-	costUsd: undefined,
-	inputUsd: undefined,
-	outputUsd: undefined,
-	costUnavailableReason: undefined,
-});
-
 function mapStopReason(reason: StopReason | undefined): string | undefined {
 	switch (reason) {
 		case "stop":
@@ -1594,17 +1639,25 @@ function mapStopReason(reason: StopReason | undefined): string | undefined {
 		case "toolUse":
 			return "tool_calls";
 		case "error":
-		case "aborted":
 			return "error";
+		case "aborted":
+			return "interrupted";
 		default:
 			return undefined;
 	}
 }
 
-function applyTerminalStatus(span: Span, stopReason: StopReason | undefined, errorMessage: string | undefined): void {
+function applyTerminalStatus(
+	span: Span,
+	stopReason: StopReason | undefined,
+	errorMessage: string | undefined,
+	errorType?: string,
+): void {
 	if (stopReason === "error" || stopReason === "aborted") {
-		span.setAttribute(GenAIAttr.ErrorType, stopReason);
+		span.setAttribute(GenAIAttr.ErrorType, errorType ?? stopReason);
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: errorMessage ?? stopReason });
+	} else {
+		span.setStatus({ code: SPAN_STATUS_OK });
 	}
 }
 
@@ -1654,7 +1707,7 @@ export async function recordManualChatTelemetry(
 	applyUsageAttributes(span, options.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.model.baseUrl);
 	if (telemetry) {
-		const applied = applyCostEstimateForUsage(telemetry, span, {
+		const cost = applyCostEstimateForUsage(telemetry, span, {
 			model: options.responseModel ?? options.model.id,
 			modelId: options.model.id,
 			provider: options.model.provider,
@@ -1669,7 +1722,7 @@ export async function recordManualChatTelemetry(
 			serviceTier: options.serviceTier,
 			stepNumber: options.stepNumber,
 			usage: options.usage,
-			applied,
+			cost,
 			headers: options.responseHeaders,
 		}).catch(err => {
 			emitTelemetryWarning(telemetry, {
@@ -1679,11 +1732,11 @@ export async function recordManualChatTelemetry(
 			});
 		});
 	}
-	if (options.responseText) {
+	if (telemetry && telemetry.contentCapture !== "none" && options.responseText) {
 		const responseText = stringifyJsonAttribute(summarizeTelemetryTexts([options.responseText]));
 		if (responseText) span.setAttribute(OmpGenAIAttr.ResponseText, responseText);
 	}
-	if (options.responseToolCalls && options.responseToolCalls.length > 0) {
+	if (telemetry && telemetry.contentCapture !== "none" && options.responseToolCalls?.length) {
 		const calls = options.responseToolCalls.map(call => ({
 			toolCallId: call.toolCallId,
 			toolName: call.toolName,
@@ -1760,13 +1813,15 @@ export async function recordJudgmentTelemetry(
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);
 	span.setAttribute(OmpGenAIAttr.CostOutputUsd, cost.output);
+	const estimate = {
+		usd: cost.total,
+		inputUsd: cost.input,
+		outputUsd: cost.output,
+		cacheReadUsd: cost.cacheRead,
+		cacheWriteUsd: cost.cacheWrite,
+	};
+	applyOpenInferenceCost(span, estimate);
 	if (options.usage.totalTokens > 0 || cost.total > 0) {
-		const applied: AppliedCostEstimate = {
-			costUsd: cost.total,
-			inputUsd: cost.input,
-			outputUsd: cost.output,
-			costUnavailableReason: undefined,
-		};
 		emitCostDelta(telemetry, {
 			agent: normalizedTelemetryAgent(telemetry),
 			conversationId: telemetry.conversationId,
@@ -1775,9 +1830,9 @@ export async function recordJudgmentTelemetry(
 			model,
 			serviceTier: undefined,
 			usage: buildUsageSnapshot(options.usage),
-			costUsd: applied.costUsd,
-			inputUsd: applied.inputUsd,
-			outputUsd: applied.outputUsd,
+			costUsd: cost.total,
+			inputUsd: cost.input,
+			outputUsd: cost.output,
 			costUnavailableReason: undefined,
 		});
 		await emitChatUsage(telemetry, span, {
@@ -1787,7 +1842,7 @@ export async function recordJudgmentTelemetry(
 			serviceTier: undefined,
 			stepNumber: undefined,
 			usage: options.usage,
-			applied,
+			cost: estimate,
 			headers: undefined,
 		});
 	}
@@ -1895,41 +1950,45 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 	};
 
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			const complete = span.completeImpl ?? completeSimple;
-			// Opt-in only (see `retry` on InstrumentedChatSpanOptions): each attempt
-			// re-issues the whole request, which is safe only for replay-safe
-			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
-			// the retry layer — an AssistantMessage carries none, so this is what
-			// makes `retry-after` on a real 429/529 actually honored.
-			const runOnce = async () => {
-				// Clear first so a previous attempt's `retry-after` can never be
-				// reused for a later failure that arrived without headers.
-				capturedHeaders = undefined;
-				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
-				onAttempt?.(message);
+		return await runInActiveSpan(
+			chatSpan,
+			async () => {
+				const complete = span.completeImpl ?? completeSimple;
+				// Opt-in only (see `retry` on InstrumentedChatSpanOptions): each attempt
+				// re-issues the whole request, which is safe only for replay-safe
+				// oneshots. `getResponseHeaders` hands the failed attempt's headers to
+				// the retry layer — an AssistantMessage carries none, so this is what
+				// makes `retry-after` on a real 429/529 actually honored.
+				const runOnce = async () => {
+					// Clear first so a previous attempt's `retry-after` can never be
+					// reused for a later failure that arrived without headers.
+					capturedHeaders = undefined;
+					const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+					onAttempt?.(message);
+					return message;
+				};
+				const message = span.retry
+					? await retryTransientCompletion(runOnce, {
+							...span.retry,
+							provider: model.provider,
+							baseUrl: model.baseUrl,
+							// Framework-owned: the caller must not be able to detach the
+							// abort signal or the header source by passing them itself.
+							signal: options.signal,
+							getResponseHeaders: () => capturedHeaders,
+						})
+					: await runOnce();
+				await finishChatSpan(telemetry, chatSpan, message, {
+					stepNumber,
+					modelId: model.id,
+					serviceTier: options.serviceTier,
+					responseHeaders: capturedHeaders,
+					baseUrl: model.baseUrl,
+				});
 				return message;
-			};
-			const message = span.retry
-				? await retryTransientCompletion(runOnce, {
-						...span.retry,
-						provider: model.provider,
-						baseUrl: model.baseUrl,
-						// Framework-owned: the caller must not be able to detach the
-						// abort signal or the header source by passing them itself.
-						signal: options.signal,
-						getResponseHeaders: () => capturedHeaders,
-					})
-				: await runOnce();
-			await finishChatSpan(telemetry, chatSpan, message, {
-				stepNumber,
-				modelId: model.id,
-				serviceTier: options.serviceTier,
-				responseHeaders: capturedHeaders,
-				baseUrl: model.baseUrl,
-			});
-			return message;
-		});
+			},
+			parent ? undefined : telemetry?.config.parentContext,
+		);
 	} catch (err) {
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
@@ -1959,8 +2018,12 @@ export function startExecuteToolSpan(
 		[GenAIAttr.ToolName]: options.toolName,
 		[GenAIAttr.ToolCallId]: options.toolCallId,
 		[GenAIAttr.ToolType]: "function",
+		"tool.name": options.toolName,
 	};
-	if (options.tool?.description) attrs[GenAIAttr.ToolDescription] = options.tool.description;
+	if (options.tool?.description) {
+		attrs[GenAIAttr.ToolDescription] = options.tool.description;
+		attrs["tool.description"] = options.tool.description;
+	}
 	const span = startSpan(telemetry, "execute_tool", `execute_tool ${options.toolName}`, {
 		spanKind: SPAN_KIND_INTERNAL,
 		parent: options.parent,
@@ -1970,9 +2033,12 @@ export function startExecuteToolSpan(
 	});
 	if (span) {
 		telemetry?.collector.beginTool(span, { toolCallId: options.toolCallId, toolName: options.toolName });
-		if (telemetry && telemetry.contentCapture !== "none") {
+		if (telemetry && span.isRecording() && telemetry.contentCapture !== "none") {
 			const args = serializeToolCallArgumentsForTelemetry(telemetry, options.args);
-			if (args) span.setAttribute(GenAIAttr.ToolCallArguments, args);
+			if (args !== undefined) {
+				span.setAttribute(GenAIAttr.ToolCallArguments, args);
+				setSpanValue(span, "input", args, "application/json");
+			}
 		}
 	}
 	return span;
@@ -2000,9 +2066,12 @@ export function finishExecuteToolSpan(
 	},
 ): void {
 	if (!span) return;
-	if (telemetry && telemetry.contentCapture !== "none" && options.result !== undefined) {
+	if (telemetry && span.isRecording() && telemetry.contentCapture !== "none" && options.result !== undefined) {
 		const result = serializeToolCallResultForTelemetry(telemetry, options.result);
-		if (result) span.setAttribute(GenAIAttr.ToolCallResult, result);
+		if (result !== undefined) {
+			span.setAttribute(GenAIAttr.ToolCallResult, result);
+			setSpanValue(span, "output", result, "application/json");
+		}
 	}
 	safeOnSpanEnd(telemetry, {
 		span,
@@ -2032,6 +2101,7 @@ export function finishExecuteToolSpan(
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
+		span.setStatus({ code: SPAN_STATUS_OK });
 	}
 	if (error) {
 		if (sanitize) {
@@ -2093,7 +2163,13 @@ export function recordSkippedTool(
 export function finishInvokeAgentSpan(
 	telemetry: AgentTelemetry | undefined,
 	span: Span | undefined,
-	options: { readonly stepCount: number; readonly errorObject?: unknown },
+	options: {
+		readonly stepCount: number;
+		readonly message?: AssistantMessage;
+		readonly terminalResult?: { readonly output: unknown; readonly failed: boolean; readonly submitted?: true };
+		readonly deadlineAfterReply?: boolean;
+		readonly failure?: { readonly error: unknown } | { readonly type: string; readonly message: string };
+	},
 ): { readonly summary: AgentRunSummary; readonly coverage: AgentRunCoverage } | undefined {
 	if (!span) return undefined;
 	applyInvokeAgentFinish(span, options.stepCount);
@@ -2101,6 +2177,59 @@ export function finishInvokeAgentSpan(
 	if (telemetry) {
 		snapshot = telemetry.collector.snapshot({ stepCount: options.stepCount });
 		applyAggregateAttributes(span, snapshot.summary, snapshot.coverage);
+		if (snapshot.summary.cost.estimatedUsd !== 0 || telemetry.collector.hasEstimatedCost()) {
+			span.setAttribute("llm.cost.total", snapshot.summary.cost.estimatedUsd);
+		}
+	}
+	const { message, terminalResult, failure } = options;
+	if (terminalResult?.submitted) span.setAttribute(OmpGenAIAttr.AgentOutputDisposition, "submitted");
+	if (options.deadlineAfterReply) span.setAttribute(OmpGenAIAttr.AgentDeadlineAfterReply, true);
+	if (span.isRecording() && telemetry && telemetry.contentCapture !== "none") {
+		const summary = telemetry.contentCapture === "summary";
+		const serializer = telemetry.config.contentSerializer;
+		if (terminalResult) {
+			if (!terminalResult.submitted && terminalResult.output !== undefined) {
+				const value = serializeToolCallResultForTelemetry(telemetry, terminalResult.output);
+				setSpanValue(span, "output", value, "application/json");
+			}
+		} else if (
+			message &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted" &&
+			!(summary && serializer?.responseText)
+		) {
+			const text = joinTextContent(message.content);
+			if (text) setSpanValue(span, "output", summary ? summarizeTelemetryText(text) : text);
+		}
+	}
+	const tools = snapshot?.summary.tools;
+	if (failure && "error" in failure) {
+		const err = failure.error;
+		if (err instanceof Error) span.recordException(err);
+		span.setAttribute(GenAIAttr.ErrorType, err instanceof Error ? err.name || "Error" : "error");
+		const message = err instanceof Error ? err.message : typeof err === "string" ? err : "Agent run failed";
+		span.setStatus({ code: SPAN_STATUS_ERROR, message });
+	} else if (failure) {
+		span.setAttribute(GenAIAttr.ErrorType, failure.type);
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: failure.message });
+	} else if (terminalResult?.failed) {
+		span.setAttribute(GenAIAttr.ErrorType, "terminal_tool_error");
+		span.setStatus({ code: SPAN_STATUS_ERROR, message: "Terminal tool reported failure" });
+	} else if (message?.stopReason === "error" || message?.stopReason === "aborted") {
+		applyTerminalStatus(
+			span,
+			message.stopReason,
+			message.errorMessage,
+			message.errorStatus ? String(message.errorStatus) : undefined,
+		);
+	} else if (tools && (tools.error || tools.blocked || tools.timeout || tools.aborted)) {
+		span.setAttribute(GenAIAttr.ErrorType, "tool_failure");
+		span.setStatus({
+			code: SPAN_STATUS_ERROR,
+			message: "One or more tools failed, were blocked, timed out or were aborted",
+		});
+	} else {
+		span.setStatus({ code: SPAN_STATUS_OK });
 	}
 	safeOnSpanEnd(telemetry, {
 		span,
@@ -2111,11 +2240,6 @@ export function finishInvokeAgentSpan(
 	});
 	if (telemetry && snapshot && telemetry.collector.markRunEnded()) {
 		fireOnRunEnd(telemetry, snapshot.summary, snapshot.coverage);
-	}
-	if (options.errorObject instanceof Error) {
-		span.recordException(options.errorObject);
-		span.setAttribute(GenAIAttr.ErrorType, options.errorObject.name || "Error");
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: options.errorObject.message });
 	}
 	span.end();
 	return snapshot;
@@ -2195,6 +2319,8 @@ function applyAggregateAttributes(span: Span, summary: AgentRunSummary, coverage
 	}
 	span.setAttribute(OmpGenAIAggregateAttr.UsageInputTokensTotal, summary.usage.inputTokens);
 	span.setAttribute(OmpGenAIAggregateAttr.UsageOutputTokensTotal, summary.usage.outputTokens);
+	span.setAttribute(GenAIAttr.UsageInputTokens, summary.usage.inputTokens);
+	span.setAttribute(GenAIAttr.UsageOutputTokens, summary.usage.outputTokens);
 	span.setAttribute(OmpGenAIAggregateAttr.UsageCacheReadInputTokensTotal, summary.usage.cachedInputTokens);
 	span.setAttribute(OmpGenAIAggregateAttr.UsageCacheCreationInputTokensTotal, summary.usage.cacheWriteTokens);
 	span.setAttribute(OmpGenAIAggregateAttr.UsageReasoningOutputTokensTotal, summary.usage.reasoningOutputTokens);
@@ -2214,10 +2340,16 @@ function applyAggregateAttributes(span: Span, summary: AgentRunSummary, coverage
  * activate it — without this wrapper, downstream spans attach to whatever
  * context was active before and the parent linkage we advertise is lost.
  */
-export function runInActiveSpan<T>(span: Span | undefined, fn: () => Promise<T>): Promise<T> {
+export function runInActiveSpan<T>(
+	span: Span | undefined,
+	fn: () => Promise<T>,
+	fallbackParent?: OtelContext,
+): Promise<T> {
 	if (!span) return fn();
 	const { context, trace } = otelApi();
-	return context.with(trace.setSpan(context.active(), span), fn);
+	const active = context.active();
+	const parentContext = fallbackParent ? resolveSpanParentContext(active, fallbackParent) : active;
+	return context.with(trace.setSpan(parentContext, span), fn);
 }
 
 /**
@@ -2274,11 +2406,3 @@ export function setSpanAttribute(span: Span | undefined, key: string, value: Att
 
 /** Re-exports so consumers can write hooks without depending on @opentelemetry/api directly. */
 export type { Attributes, Span, SpanKind, SpanStatusCode, Tracer };
-
-function safeJson(value: unknown): string {
-	try {
-		return JSON.stringify(value);
-	} catch {
-		return String(value);
-	}
-}

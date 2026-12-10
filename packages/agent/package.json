@@ -41,7 +41,8 @@
     "@oh-my-pi/pi-utils": "catalog:",
     "@oh-my-pi/pi-wire": "catalog:",
     "@oh-my-pi/snapcompact": "catalog:",
-    "@opentelemetry/api": "catalog:"
+    "@opentelemetry/api": "catalog:",
+    "@opentelemetry/core": "catalog:"
   },
   "devDependencies": {
     "@oh-my-pi/omptype": "catalog:",

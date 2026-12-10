@@ -301,6 +301,17 @@ describe("incremental typed yield sections", () => {
 		).toEqual({ summary: "first" });
 	});
 
+	it("can finalize the same array-valued sections again without duplicating items", () => {
+		const yieldItems: FinalizeSubprocessOutputArgs["yieldItems"] = [
+			{ status: "success", type: ["notes"], data: ["first"] },
+			{ status: "success", type: ["notes"], data: "second" },
+			{ status: "success", type: "result" },
+		];
+
+		expect(output({ yieldItems })).toEqual({ notes: ["first", "second"] });
+		expect(output({ yieldItems })).toEqual({ notes: ["first", "second"] });
+	});
+
 	it("finalizes a string-typed terminal yield that carries data as the top-level result", () => {
 		// Regression: a `type: "result"` finalize was nested as a section labeled "result" (schema_violation).
 		const data = { summary: "did it", filesChanged: ["a.ts"] };

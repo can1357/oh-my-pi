@@ -2,9 +2,9 @@
  * OpenTelemetry instrumentation in the agent loop, captured synchronously with
  * an InMemorySpanExporter.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { agentLoop, TerminalToolResult } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
 	type ChatUsageEvent,
 	type CostEstimatorContext,
@@ -29,10 +29,17 @@ import {
 	type MockResponse,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { type Context, context, createContextKey, ROOT_CONTEXT, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { suppressTracing } from "@opentelemetry/core";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createUserMessage } from "./helpers";
+
+declare module "@oh-my-pi/pi-agent-core/types" {
+	interface CustomAgentMessages {
+		otelTestPrompt: { role: "custom"; customType: "otel-test-prompt"; content: string; timestamp: number };
+	}
+}
 
 const exporter = new InMemorySpanExporter();
 let provider: TracerProvider;
@@ -84,16 +91,19 @@ interface RunOptions {
 	systemPrompt?: string[];
 	tools?: AgentTool[];
 	stream?: (mock: MockModel) => StreamFn;
+	signal?: AbortSignal;
+	inputs?: AgentMessage[];
+	history?: AgentMessage[];
 }
 
 /** Runs one telemetry-enabled loop turn over a scripted mock model and returns its chat span. */
 async function run(responses: MockResponse[], config: Partial<AgentLoopConfig> = {}, options: RunOptions = {}) {
 	const mock = createMockModel({ id: "mock-model", provider: "mock-provider", ...options.model, responses });
 	const loop = agentLoop(
-		[createUserMessage("hi")],
-		{ systemPrompt: options.systemPrompt ?? [], messages: [], tools: options.tools ?? [] },
+		options.inputs ?? [createUserMessage("hi")],
+		{ systemPrompt: options.systemPrompt ?? [], messages: options.history ?? [], tools: options.tools ?? [] },
 		{ model: mock.model, convertToLlm, telemetry: {}, ...config },
-		undefined,
+		options.signal,
 		options.stream?.(mock) ?? mock.stream,
 	);
 	for await (const _ of loop);
@@ -133,6 +143,38 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(exporter.getFinishedSpans()).toHaveLength(0);
 	});
 
+	it("adds a launcher parent without discarding active context values", async () => {
+		const key = createContextKey("agent-loop-test");
+		let invocationContext: Context | undefined;
+		const launcher = trace.getTracer("launcher").startSpan("launcher");
+		const launcherContext = trace.setSpan(ROOT_CONTEXT, launcher);
+		const tracer = provider.getTracer("parent-context-test");
+		await context.with(ROOT_CONTEXT.setValue(key, "active"), () =>
+			run([{ content: ["ok"] }], {
+				telemetry: {
+					parentContext: launcherContext,
+					tracer: {
+						startSpan(name, options, parentContext) {
+							if (name === "invoke_agent") invocationContext = parentContext;
+							return tracer.startSpan(name, options, parentContext);
+						},
+						startActiveSpan: tracer.startActiveSpan.bind(tracer),
+					},
+				},
+			}),
+		);
+		launcher.end();
+		expect(invocationContext?.getValue(key)).toBe("active");
+		expect(findSpan("invoke_agent")?.parentSpanContext?.spanId).toBe(launcher.spanContext().spanId);
+	});
+
+	it.each([true, false])("preserves launcher suppression with a valid parent: %s", async hasParent => {
+		const launcher = hasParent ? trace.getTracer("launcher").startSpan("launcher") : undefined;
+		const parentContext = suppressTracing(launcher ? trace.setSpan(ROOT_CONTEXT, launcher) : ROOT_CONTEXT);
+		await context.with(ROOT_CONTEXT, () => run([{ content: ["done"] }], { telemetry: { parentContext } }));
+		launcher?.end();
+		expect(exporter.getFinishedSpans().map(span => span.name)).toEqual(hasParent ? ["launcher"] : []);
+	});
 	it("emits invoke_agent → chat hierarchy with OTEL and omp.gen_ai extension attributes", async () => {
 		const usage = { input: 12, output: 34, cacheRead: 5, cacheWrite: 7, totalTokens: 58, reasoningTokens: 11 };
 		const { chat } = await run(
@@ -192,7 +234,7 @@ describe("agent-loop OTEL instrumentation", () => {
 			{ model: { id: "gpt-mock", provider: "openai" } },
 		);
 		expect(openAi.chat?.attributes[OpenAIAttr.RequestServiceTier]).toBe("priority");
-		expect(openAi.chat?.attributes["gen_ai.request.service_tier"]).toBeUndefined();
+		expect(openAi.chat?.attributes["gen_ai.request.service_tier"]).toBe("priority");
 	});
 
 	it("reports the model a router served as gen_ai.response.model", async () => {
@@ -236,7 +278,7 @@ describe("agent-loop OTEL instrumentation", () => {
 			},
 			"echoes input",
 		);
-		await run(toolTurns("alpha"), {}, { tools: [alpha] });
+		await run(toolTurns("alpha"), { telemetry: { captureMessageContent: true } }, { tools: [alpha] });
 
 		const invoke = findSpan("invoke_agent")!;
 		const toolSpan = findSpan("execute_tool alpha")!;
@@ -250,7 +292,18 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.ToolType]: "function",
 			[GenAIAttr.ToolDescription]: "echoes input",
 		});
-		expect(toolSpan.status.code).toBe(SpanStatusCode.UNSET);
+		expect(toolSpan.status.code).toBe(SpanStatusCode.OK);
+		expect(toolSpan.attributes["openinference.span.kind"]).toBe("TOOL");
+		expect(toolSpan.attributes["input.mime_type"]).toBe("application/json");
+		expect(JSON.parse(toolSpan.attributes["input.value"] as string)).toMatchObject({ value: "x" });
+		expect(JSON.parse(toolSpan.attributes["output.value"] as string)).toMatchObject({
+			content: [{ type: "text", text: "alpha-result" }],
+		});
+		expect(invoke.status.code).toBe(SpanStatusCode.OK);
+		expect(spansByName("chat mock-model").map(span => span.status.code)).toEqual([
+			SpanStatusCode.OK,
+			SpanStatusCode.OK,
+		]);
 		// omp.gen_ai.agent.step.count counts chat completions
 		expect(invoke.attributes[OmpGenAIAttr.AgentStepCount]).toBe(2);
 	});
@@ -301,6 +354,10 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(toolSpan?.status.code).toBe(SpanStatusCode.ERROR);
 		expect(toolSpan?.attributes[GenAIAttr.ErrorType]).toBe("Error");
 		expect(toolSpan?.events.some(e => e.name === "exception")).toBe(true);
+		expect(findSpan("invoke_agent")?.status).toEqual({
+			code: SpanStatusCode.ERROR,
+			message: expect.stringContaining("tools failed"),
+		});
 	});
 
 	it("emits ERROR status on chat spans when stopReason is error", async () => {
@@ -308,20 +365,454 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
 		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe("error");
 		expect(chat?.attributes[GenAIAttr.ResponseFinishReasons]).toEqual(["error"]);
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+	});
+
+	it("uses the provider status code as the error type when available", async () => {
+		const { chat } = await run(
+			[{ throw: "provider returned 503" }],
+			{},
+			{
+				stream: relay(event =>
+					event.type === "error" ? { ...event, error: { ...event.error, errorStatus: 503 } } : event,
+				),
+			},
+		);
+		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe("503");
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("503");
+	});
+
+	it("marks blocked tools and their invocation as errors even when the model recovers", async () => {
+		await run(
+			toolTurns("guarded"),
+			{ beforeToolCall: async () => ({ block: true, reason: "blocked by policy" }) },
+			{ tools: [tool("guarded")] },
+		);
+		expect(findSpan("execute_tool guarded")?.attributes[GenAIAttr.ErrorType]).toBe("tool_blocked");
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("tool_failure");
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+	});
+
+	it("reports cancellation and deadlines on the invoking span", async () => {
+		await run([{ content: ["must not be sent"] }], {}, { signal: AbortSignal.abort() });
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("aborted");
+
+		exporter.reset();
+		await run([{ content: ["must not be sent"] }], { deadline: Date.now() - 1 });
+		expect(findSpan("invoke_agent")?.status).toEqual({
+			code: SpanStatusCode.ERROR,
+			message: "Agent deadline exceeded",
+		});
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+	});
+
+	it("reports a pre-model refusal even when no assistant turn opened", async () => {
+		await run([], {
+			telemetry: { captureMessageContent: false },
+			beforeModelCall: () => ({ stop: true, reason: "Refusal may contain private input" }),
+		});
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status).toEqual({ code: SpanStatusCode.ERROR, message: "Stopped before model call" });
+		expect(invoke?.attributes[GenAIAttr.ErrorType]).toBe("request_refused");
+		expect(findSpan("chat mock-model")).toBeUndefined();
+	});
+
+	it("reports a deadline that closes a pending pre-model gate", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const deadline = now + 60;
+		let enteredGate = false;
+		try {
+			await run([], {
+				deadline,
+				beforeModelCall: async (_context, signal) => {
+					enteredGate = true;
+					clock.mockReturnValue(deadline);
+					const { promise, resolve } = Promise.withResolvers<void>();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+					await promise;
+				},
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		expect(enteredGate).toBe(true);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status.code).toBe(SpanStatusCode.ERROR);
+		expect(invoke?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+	});
+
+	it.each(["onBeforeYield", "getFollowUpMessages"] as const)(
+		"keeps a completed reply when the deadline passes in %s",
+		async hook => {
+			const now = Date.now();
+			const clock = spyOn(Date, "now").mockReturnValue(now);
+			const crossDeadline = () => {
+				clock.mockReturnValue(now + 60_001);
+			};
+			try {
+				await run([{ content: ["done"] }], {
+					deadline: now + 60_000,
+					...(hook === "onBeforeYield"
+						? { onBeforeYield: crossDeadline }
+						: {
+								getFollowUpMessages: async () => {
+									crossDeadline();
+									return [];
+								},
+							}),
+					telemetry: { captureMessageContent: true },
+				});
+			} finally {
+				clock.mockRestore();
+			}
+			const invoke = findSpan("invoke_agent");
+			expect(invoke?.status.code).toBe(SpanStatusCode.OK);
+			expect(invoke?.attributes["input.value"]).toBe("hi");
+			expect(invoke?.attributes["output.value"]).toBe("done");
+			expect(invoke?.attributes[OmpGenAIAttr.AgentDeadlineAfterReply]).toBe(
+				hook === "onBeforeYield" ? true : undefined,
+			);
+		},
+	);
+
+	it("retains a completed reply and records the deadline without consuming queued follow-ups", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const queued: AgentMessage[] = [];
+		const deadline = now + 60_000;
+		try {
+			await run([{ content: ["done"] }], {
+				deadline,
+				onBeforeYield: () => {
+					queued.push(createUserMessage("follow-up"));
+					clock.mockReturnValue(deadline);
+				},
+				getFollowUpMessages: async () => queued.splice(0),
+				telemetry: { captureMessageContent: true },
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		expect(queued).toHaveLength(1);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status.code).toBe(SpanStatusCode.OK);
+		expect(invoke?.attributes[OmpGenAIAttr.AgentDeadlineAfterReply]).toBe(true);
+		expect(invoke?.attributes["output.value"]).toBe("done");
+	});
+
+	it("records a deadline between queue polls when a reply was already delivered", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const deadline = now + 60;
+		const queued = [createUserMessage("follow-up")];
+		let atYield = false;
+		try {
+			await run([{ content: ["done"] }], {
+				deadline,
+				onBeforeYield: () => {
+					atYield = true;
+				},
+				getSteeringMessages: async signal => {
+					if (atYield && signal) {
+						const { promise, resolve } = Promise.withResolvers<void>();
+						signal.addEventListener("abort", () => resolve(), { once: true });
+						clock.mockReturnValue(deadline);
+						await promise;
+					}
+					return [];
+				},
+				getFollowUpMessages: async () => queued.splice(0),
+				telemetry: { captureMessageContent: true },
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		expect(queued).toHaveLength(1);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status.code).toBe(SpanStatusCode.OK);
+		expect(invoke?.attributes[OmpGenAIAttr.AgentDeadlineAfterReply]).toBe(true);
+		expect(invoke?.attributes["output.value"]).toBe("done");
+	});
+
+	it("reports a deadline that prevents recovery from a truncated tool-call turn", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const deadline = now + 60_000;
+		try {
+			await run(
+				[
+					{
+						content: [
+							"working",
+							{ type: "toolCall", id: "truncated", name: "lookup", arguments: { value: "x" } },
+						],
+						stopReason: "length",
+					},
+				],
+				{ deadline, telemetry: { captureMessageContent: true } },
+				{
+					tools: [tool("lookup")],
+					stream: relay(event => {
+						if (event.type === "done") clock.mockReturnValue(deadline);
+						return event;
+					}),
+				},
+			);
+		} finally {
+			clock.mockRestore();
+		}
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
+		expect(findSpan("execute_tool lookup")).toBeUndefined();
+	});
+
+	it("reports a deadline when unfinished tool work still needs another model call", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const deadline = now + 60_000;
+		try {
+			await run(
+				toolTurns("lookup"),
+				{
+					deadline,
+					onTurnEnd: async () => {
+						clock.mockReturnValue(deadline);
+					},
+					telemetry: { captureMessageContent: true },
+				},
+				{ tools: [tool("lookup")] },
+			);
+		} finally {
+			clock.mockRestore();
+		}
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
+		expect(spansByName("chat mock-model")).toHaveLength(1);
+	});
+
+	it("records an uncaught loop exception without losing its status or event", async () => {
+		await expect(
+			run(
+				[{ content: ["working", { type: "toolCall", id: "tc-1", name: "lookup", arguments: { value: "x" } }] }],
+				{
+					telemetry: { captureMessageContent: true },
+					beforeModelCall: async ({ messages }) => {
+						if (messages.some(message => message.role === "toolResult")) throw new Error("queue unavailable");
+					},
+				},
+				{ tools: [tool("lookup")] },
+			),
+		).rejects.toThrow("queue unavailable");
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status).toEqual({ code: SpanStatusCode.ERROR, message: "queue unavailable" });
+		expect(invoke?.events.map(event => event.name)).toContain("exception");
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
+	});
+
+	it("preserves a non-Error rejection and closes its agent span", async () => {
+		const rejection = Object.create(null);
+		await expect(
+			run([], {
+				getSteeringMessages: async () => {
+					throw rejection;
+				},
+			}),
+		).rejects.toBe(rejection);
+		expect(findSpan("invoke_agent")?.status).toEqual({ code: SpanStatusCode.ERROR, message: "Agent run failed" });
+	});
+
+	it.each([
+		[true, false],
+		[false, false],
+		[true, true],
+	])("exports only delivered terminal output (capture=%s, submitted=%s)", async (capture, submitted) => {
+		const controller = new AbortController();
+		const output = { answer: [1, 2] };
+		await run(
+			[{ content: ["working", { type: "toolCall", id: "submit-1", name: "submit", arguments: { value: "x" } }] }],
+			{
+				telemetry: { captureMessageContent: capture },
+				afterToolCall: async ({ result }) => {
+					controller.abort(new TerminalToolResult(result.details, false, submitted ? true : undefined));
+				},
+			},
+			{
+				tools: [tool("submit", async () => ({ content: [{ type: "text", text: "submitted" }], details: output }))],
+				signal: controller.signal,
+			},
+		);
+		const invoke = findSpan("invoke_agent")!;
+		expect(invoke.status.code).toBe(SpanStatusCode.OK);
+		expect(spansByName("chat mock-model")).toHaveLength(1);
+		if (submitted) {
+			expect(invoke.attributes[OmpGenAIAttr.AgentOutputDisposition]).toBe("submitted");
+			expect(invoke.attributes["output.value"]).toBeUndefined();
+		} else if (capture) {
+			expect(invoke.attributes["output.mime_type"]).toBe("application/json");
+			expect(JSON.parse(invoke.attributes["output.value"] as string)).toEqual(output);
+		} else {
+			for (const span of exporter.getFinishedSpans()) {
+				expect(Object.keys(span.attributes)).not.toContain("input.value");
+				expect(Object.keys(span.attributes)).not.toContain("output.value");
+				expect(span.attributes[GenAIAttr.ToolCallArguments]).toBeUndefined();
+				expect(span.attributes[GenAIAttr.ToolCallResult]).toBeUndefined();
+			}
+		}
 	});
 
 	it("captures request/response content when captureMessageContent is true", async () => {
 		const { chat } = await run(
-			[{ content: ["hi back"] }],
+			[{ content: ["First paragraph.", "Second paragraph."] }],
 			{ telemetry: { captureMessageContent: true } },
 			{ systemPrompt: ["sys-instruction"] },
 		);
 		const json = (key: string) => JSON.parse(chat?.attributes[key] as string);
 		expect(json(GenAIAttr.InputMessages)).toEqual([{ role: "user", parts: [{ type: "text", content: "hi" }] }]);
 		expect(json(GenAIAttr.OutputMessages)).toEqual([
-			{ role: "assistant", parts: [{ type: "text", content: "hi back" }], finish_reason: "stop" },
+			{
+				role: "assistant",
+				parts: [
+					{ type: "text", content: "First paragraph." },
+					{ type: "text", content: "Second paragraph." },
+				],
+				finish_reason: "stop",
+			},
 		]);
 		expect(json(GenAIAttr.SystemInstructions)).toEqual([{ type: "text", content: "sys-instruction" }]);
+		expect(findSpan("invoke_agent")?.attributes).toMatchObject({
+			"openinference.span.kind": "AGENT",
+			"input.value": "hi",
+			"input.mime_type": "text/plain",
+			"output.value": "First paragraph.\nSecond paragraph.",
+			"output.mime_type": "text/plain",
+		});
+	});
+
+	it("captures a converted custom prompt instead of an earlier user prompt with the same timestamp", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{
+				telemetry: { captureMessageContent: true },
+				convertToLlm: messages =>
+					messages.flatMap(message =>
+						message.role === "custom" && message.customType === "otel-test-prompt"
+							? [{ role: "user" as const, content: "expanded skill prompt", timestamp: message.timestamp }]
+							: message.role === "user"
+								? [message]
+								: [],
+					),
+			},
+			{
+				history: [{ ...createUserMessage("earlier prompt"), timestamp: 1 }],
+				inputs: [{ role: "custom", customType: "otel-test-prompt", content: "/skill:test", timestamp: 1 }],
+			},
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("expanded skill prompt");
+	});
+
+	it("captures the first submitted prompt even when another shares its timestamp", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{ telemetry: { captureMessageContent: true } },
+			{
+				inputs: [
+					{ ...createUserMessage("initial prompt"), timestamp: 1 },
+					{ ...createUserMessage("another user message"), timestamp: 1 },
+				],
+			},
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("initial prompt");
+	});
+
+	it("captures the prepared prompt without the original text removed by the provider transform", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{
+				telemetry: { captureMessageContent: true },
+				transformProviderContext: async providerContext => ({
+					...providerContext,
+					messages: providerContext.messages.map(message =>
+						message.role === "user" ? { ...message, content: "[masked]" } : message,
+					),
+				}),
+			},
+			{ inputs: [createUserMessage("private test marker")] },
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("[masked]");
+	});
+
+	it("does not duplicate input or output controlled by custom summary serializers", async () => {
+		const { chat } = await run([{ content: ["private output"] }], {
+			telemetry: {
+				captureMessageContent: "summary",
+				contentSerializer: { requestMessages: () => undefined, responseText: () => '["filtered"]' },
+			},
+		});
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes["input.value"]).toBeUndefined();
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
+		expect(chat?.attributes[OmpGenAIAttr.ResponseText]).toBe('["filtered"]');
+	});
+
+	it.each([
+		["summary", undefined],
+		["full", undefined],
+		["full", '{"value":"redacted"}'],
+	] as const)(
+		"honors the terminal tool output serializer in %s capture",
+		async (captureMessageContent, serialized) => {
+			const controller = new AbortController();
+			await run(
+				[
+					{
+						content: [
+							"intermediate",
+							{ type: "toolCall", id: "submit-1", name: "submit", arguments: { value: "x" } },
+						],
+					},
+				],
+				{
+					telemetry: { captureMessageContent, contentSerializer: { toolCallResult: () => serialized } },
+					afterToolCall: async ({ result }) => {
+						controller.abort(new TerminalToolResult(result.details));
+					},
+				},
+				{
+					tools: [tool("submit", async () => ({ content: [], details: { private: "sample" } }))],
+					signal: controller.signal,
+				},
+			);
+			expect(findSpan("invoke_agent")?.attributes["output.value"]).toBe(serialized);
+			expect(findSpan("execute_tool submit")?.attributes["output.value"]).toBe(serialized);
+		},
+	);
+
+	it("emits a multimodal prompt as structured input", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{ telemetry: { captureMessageContent: true } },
+			{
+				inputs: [
+					{
+						...createUserMessage("see image"),
+						content: [
+							{ type: "text", text: "see image" },
+							{ type: "image", mimeType: "image/png", data: "AA==" },
+						],
+					},
+				],
+			},
+		);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes["input.mime_type"]).toBe("application/json");
+		expect(JSON.parse(invoke?.attributes["input.value"] as string)).toEqual([
+			{ type: "text", content: "see image" },
+			{ type: "blob", modality: "image", mime_type: "image/png", content: "AA==" },
+		]);
 	});
 
 	it("captures string systemPrompt without crashing when captureMessageContent is true", async () => {
@@ -376,6 +867,34 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// Providers that surface no headers leave the event's headers unset.
 		expect(events[0]?.headers).toBeUndefined();
+	});
+
+	it("rolls up multiple priced steps and includes cache charges in the prompt cost", async () => {
+		await run(
+			toolTurns("alpha"),
+			{
+				telemetry: {
+					costEstimator: () => ({ usd: 10, inputUsd: 1, outputUsd: 2, cacheReadUsd: 3, cacheWriteUsd: 4 }),
+				},
+			},
+			{ tools: [tool("alpha")] },
+		);
+		for (const chat of spansByName("chat mock-model")) {
+			expect(chat.attributes).toMatchObject({
+				"llm.cost.total": 10,
+				"llm.cost.prompt": 8,
+				"llm.cost.completion": 2,
+				"llm.cost.prompt_details.cache_read": 3,
+				"llm.cost.prompt_details.cache_write": 4,
+			});
+		}
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBe(20);
+	});
+
+	it("emits an explicit zero only when pricing is known", async () => {
+		await run([{ content: ["ok"] }], { telemetry: { costEstimator: () => ({ usd: 0 }) } });
+		expect(findSpan("chat mock-model")?.attributes["llm.cost.total"]).toBe(0);
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBe(0);
 	});
 
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {
@@ -456,6 +975,8 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		expect(chat?.attributes[OmpGenAIAttr.CostUnavailableReason]).toBe("unsupported_tier");
 		expect(chat?.attributes[OmpGenAIAttr.CostEstimatedUsd]).toBeUndefined();
+		expect(chat?.attributes["llm.cost.total"]).toBeUndefined();
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBeUndefined();
 		expect(events[0]?.cost).toEqual({ unavailable: "unsupported_tier" });
 	});
 
@@ -548,7 +1069,10 @@ describe("agent-loop OTEL instrumentation", () => {
 
 	it("records manual chat telemetry for non-loop calls, skipping onChatUsage without usage", async () => {
 		const { events, onChatUsage } = collectUsage();
-		const telemetry = resolveTelemetry({ costEstimator: () => ({ usd: 0.02 }), onChatUsage }, "manual-conv");
+		const telemetry = resolveTelemetry(
+			{ captureMessageContent: "summary", costEstimator: () => ({ usd: 0.02 }), onChatUsage },
+			"manual-conv",
+		);
 		const model = createMockModel({ id: "mock-model", provider: "mock-provider" });
 
 		await recordManualChatTelemetry(telemetry, { model, responseModel: "manual-model", stepNumber: 0 });

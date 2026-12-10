@@ -17,6 +17,7 @@ const TRACEPARENT = `00-${TRACE_ID}-${PARENT_SPAN_ID}-01`;
 const exporter = new InMemorySpanExporter();
 let provider: TracerProvider;
 const originalTraceparent = process.env.TRACEPARENT;
+const originalTracestate = process.env.TRACESTATE;
 const model = createMockModel({ id: "mock-model", provider: "mock-provider", responses: [] }).model;
 
 beforeAll(() => {
@@ -32,6 +33,8 @@ afterEach(() => {
 	exporter.reset();
 	if (originalTraceparent === undefined) delete process.env.TRACEPARENT;
 	else process.env.TRACEPARENT = originalTraceparent;
+	if (originalTracestate === undefined) delete process.env.TRACESTATE;
+	else process.env.TRACESTATE = originalTracestate;
 });
 
 afterAll(async () => {
@@ -47,11 +50,14 @@ function startRoot() {
 }
 
 describe("TRACEPARENT as the parent of root spans", () => {
-	it("attaches a root span to the trace in TRACEPARENT", () => {
+	it("attaches a root span to the launcher trace and carries its tracestate", () => {
 		process.env.TRACEPARENT = TRACEPARENT;
+		process.env.TRACESTATE = "vendor=launcher";
 		const root = startRoot();
 		expect(root?.spanContext().traceId).toBe(TRACE_ID);
 		expect(root?.parentSpanContext?.spanId).toBe(PARENT_SPAN_ID);
+		expect(root?.parentSpanContext?.isRemote).toBe(true);
+		expect(root?.parentSpanContext?.traceState?.serialize()).toBe("vendor=launcher");
 	});
 
 	// Unset, malformed, and well-formed but invalid (all-zero trace id) all start a fresh trace.

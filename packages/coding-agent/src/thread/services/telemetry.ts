@@ -36,6 +36,7 @@ import {
 	type AgentTelemetryWarning,
 	type ChatUsageEvent,
 	DEFAULT_TRACER_NAME,
+	resolveSpanParentContext,
 	type TelemetryContentSerializer,
 } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -178,11 +179,11 @@ export function toWorkerTelemetryConfig(config: AgentTelemetryConfig): AgentTele
 		config.tracer instanceof BridgedTracer
 			? config.tracer.target
 			: (config.tracer ?? trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME));
-	const tracer = new BridgedTracer(target, context.active());
-	const { onTelemetryWarning, onChatUsage } = config;
+	const { parentContext: fallback, onTelemetryWarning, onChatUsage, ...workerConfig } = config;
+	const tracer = new BridgedTracer(target, resolveSpanParentContext(context.active(), fallback));
 	const report = warningReporter(onTelemetryWarning);
 	const bridged: AgentTelemetryConfig = {
-		...config,
+		...workerConfig,
 		tracer,
 		resolveAttributes: syncHook(config.resolveAttributes),
 		costEstimator: syncHook(config.costEstimator),
@@ -243,6 +244,8 @@ const telemetryConfigCodec: RpcCodec<AgentTelemetryConfig> = {
 	decode: data => {
 		ensureWorkerContextManager();
 		if (typeof data !== "object" || data === null) return data;
+		// Root worker spans inherit the captured context on main, not the worker's launcher env.
+		Reflect.set(data, "parentContext", otelApi().ROOT_CONTEXT);
 		for (const key of DETACHED_HOOKS) {
 			const hook: unknown = Reflect.get(data, key);
 			if (typeof hook !== "function") continue;
