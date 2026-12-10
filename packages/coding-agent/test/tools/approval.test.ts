@@ -1,11 +1,16 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
+import type {
+	ExtensionUIDialogOptions,
+	ExtensionUISelectItem,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
 	type ApprovalMode,
 	canToolAllowAvoidPrompt,
 	denyError,
 	formatApprovalPrompt,
+	presentApproval,
 	requestApproval,
 	requiresApproval,
 	resolveApproval,
@@ -1023,5 +1028,47 @@ describe("canToolAllowAvoidPrompt", () => {
 		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false],
 	] satisfies [Overrides, boolean][])("settings %j → %p", (overrides, expected) => {
 		expect(canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) })).toBe(expected);
+	});
+});
+
+describe("presentApproval", () => {
+	/** A host without an approval dialog: only `select`, recording what each prompt was given. */
+	function selectOnlyUi(answer: string | undefined) {
+		const calls: { options: ExtensionUISelectItem[]; dialogOptions?: ExtensionUIDialogOptions }[] = [];
+		const select = async (
+			_title: string,
+			options: ExtensionUISelectItem[],
+			dialogOptions?: ExtensionUIDialogOptions,
+		) => {
+			calls.push({ options, dialogOptions });
+			return answer;
+		};
+		return { select, calls };
+	}
+
+	it("marks the select fallback as an approval and maps its answer", async () => {
+		const { select, calls } = selectOnlyUi("Approve");
+		expect(await presentApproval({ select }, { full: "Allow tool: bash", compact: "Allow bash" })).toBe("once");
+		expect(calls).toEqual([{ options: ["Approve", "Deny"], dialogOptions: { approval: true } }]);
+	});
+
+	it("keeps the caller's abort signal beside the approval marker", async () => {
+		const { select, calls } = selectOnlyUi("Deny");
+		const controller = new AbortController();
+		expect(
+			await presentApproval({ select }, { full: "Allow tool: bash", compact: "Allow bash" }, controller.signal),
+		).toBe("deny");
+		expect(calls[0]!.dialogOptions).toEqual({ signal: controller.signal, approval: true });
+		expect(calls[0]!.dialogOptions?.signal).toBe(controller.signal);
+	});
+
+	it("prefers the host's approval dialog when it has one", async () => {
+		const { select, calls } = selectOnlyUi("Approve");
+		const answer = await presentApproval(
+			{ select, approve: async () => "session" },
+			{ full: "Allow tool: bash", compact: "Allow bash", session: "Approve for this session" },
+		);
+		expect(answer).toBe("session");
+		expect(calls).toEqual([]);
 	});
 });
