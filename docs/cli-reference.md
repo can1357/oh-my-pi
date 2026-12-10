@@ -153,7 +153,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
 | `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema). A value starting with `{` is inline JSON; anything else is a file path. Adds the `yield` tool, also under `--no-tools`. See [structured output](#structured-output---output-schema). |
-| `--output-schema-mode <mode>` | With `--output-schema`: `permissive` (default) accepts a result that still fails the schema after the yield tool's retries and warns on stderr; `strict` fails the run instead.                      |
+| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails the run when the result cannot be made to fit the schema; `permissive` accepts a result that still fails it after the yield tool's retries and warns on stderr. |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
@@ -287,14 +287,19 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
 
 - In text mode stdout carries only the assembled result as JSON and a newline.
   The assistant's prose is not printed; diagnostics go to stderr.
-- In `--mode json` the event stream is unchanged and nothing is assembled for
-  you. The result is carried by the `yield` `tool_execution_end` events: one
-  event with the whole `data`, or one per section when the model submits the
-  result in parts (`type` labels). Text mode assembles those parts for you.
+- `--mode json` adds no event and the stream is otherwise unchanged. The result
+  is the `data` of the last `tool_execution_end` event with `toolName: "yield"`,
+  `isError: false` and `details.status: "success"`, and it counts only when the
+  exit status is `0`. A result submitted in parts (`type` labels) is the parts
+  merged by label, closed by the last yield whose `type` is not a list; text mode
+  assembles them for you. Yields of `task` subagents are not emitted as `yield`
+  events.
 - The yield tool asks the model to correct a result that fails the schema up to
-  three times. After that `permissive` mode accepts the data and warns on
-  stderr; `strict` mode fails the run. Under `permissive`, the printed JSON can
-  therefore still violate the schema.
+  three times. After that `strict` mode aborts the `yield` with the schema error
+  and the run fails (exit `4`), so the last successful `yield` event is always a
+  valid result. `permissive` mode accepts the data instead (`schemaOverridden`
+  in the event's `details`) and warns on stderr, so the printed JSON can still
+  violate the schema.
 - Each prompt of the run (the piped or `@file` message and every positional
   message) starts fresh: only the last prompt's result is printed. The result of a
   job that holds the run, arriving after a `yield`, invalidates it, and the
@@ -304,20 +309,21 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
   submitted then ends the run. A reminder starts only once the run has ended:
   with `async.printWake` on (the default) omp first waits for jobs that hold the
   run (ordinary backgrounded calls and subagents; `cmd &`/`nohup` jobs never
-  do); with it off, a run still waiting on jobs gets no reminder. A provider
-  error, the `--max-cost` cap, `--max-time`, or a signal ends the run without
-  further reminders.
-- The schema and the `--output-schema-mode` are also the defaults of the
-  `task` subagents the run starts.
+  do); with it off, a run still waiting on jobs gets no reminder and exits `4`.
+  A provider error, the `--max-cost` cap, `--max-time`, or a signal ends the run
+  without further reminders.
+- The schema and the mode (`strict` unless you pass `--output-schema-mode`) are
+  also the defaults of the `task` subagents the run starts.
 
 Exit status:
 
 | Status | Meaning |
 | ------ | ------- |
 | `0` | A result was printed (a permissive override still exits `0`, with a stderr warning). |
-| `1` | No valid result: strict schema violation, no `yield`, an aborted `yield`, or a terminal turn failure. |
+| `1` | `--max-time` expired, or the turn failed (provider error, aborted turn), even after a `yield`. |
 | `2` | Usage error, including an unreadable or invalid schema and a non-headless launch. |
 | `3` | `--max-cost` stopped the run. |
+| `4` | The run ended without a valid result: no `yield` after the reminders, a `yield` that reported an error or was aborted by `strict`, a result that fails the schema in `strict` mode, a `yield` superseded by a holding job's result and never replaced, a yield without data, or a run still waiting on jobs with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
