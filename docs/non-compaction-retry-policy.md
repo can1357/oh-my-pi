@@ -200,7 +200,7 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
 - `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
 - `retry.fallbackChains`
-- `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables automatic restoration)
+- `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables automatic restoration). `"cache-expiry"` also waits, after the cooldown, until the prompt cache entry the fallback's last served turn left has lapsed, so a session stays on the fallback while it keeps prompting within the cache lifetime. Warm refreshes do not extend that wait, a cache that never expires does not hold the revert, and advisors revert at cooldown expiry.
 - `retry.usageAwareFallback` (default `false`; runs a preflight for supported coding-plan usage reports)
 - `retry.usageReservePct` (default `10`; remaining-quota reserve threshold)
 - `retry.usageReservePolicy` (default `"confirm"`; `"auto"` and `"fail-closed"` are also supported)

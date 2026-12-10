@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `retry.fallbackRevertPolicy: cache-expiry`, which returns to the primary model only once the prompt cache the fallback's last turn left has gone cold, so the primary does not re-read the whole conversation uncached ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

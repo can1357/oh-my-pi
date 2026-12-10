@@ -318,6 +318,12 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/**
+	 * When the prompt-cache entry the last served turn read or wrote lapses, counting served turns only
+	 * (not warm refreshes); undefined when the next request finds the cache cold or the entry never
+	 * expires. A host without it never holds a `cache-expiry` revert.
+	 */
+	servedPromptCacheExpiry?(): number | undefined;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2834,7 +2840,8 @@ export class TurnRecovery {
 	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
 		if (!this.#activeRetryFallback) return false;
 		if (this.#activeRetryFallback.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		const revertPolicy = this.#getRetryFallbackRevertPolicy();
+		if (revertPolicy === "never") return false;
 
 		const {
 			originalSelector: originalSelectorRaw,
@@ -2872,6 +2879,14 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		// `cache-expiry`: the fallback holds the live prompt-cache entry (one another model wrote reads cold),
+		// and the primary would re-write the whole prefix, so stay until the entry the last served turn left
+		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
+		// last served turn even while the warmer keeps the entry alive.
+		if (revertPolicy === "cache-expiry") {
+			const warmUntil = this.#host.servedPromptCacheExpiry?.();
+			if (warmUntil !== undefined && Date.now() < warmUntil) return false;
+		}
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
 		if (!apiKey) return false;
 
