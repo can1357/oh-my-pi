@@ -54,6 +54,15 @@ describe("reviewVerdict", () => {
 		expect(review?.summary).toEqual(SUMMARY);
 	});
 
+	it("shows no verdict for sections that omit the explanation and confidence", () => {
+		expect(
+			reviewVerdict([
+				{ data: "correct", type: ["overall_correctness"] },
+				{ data: FINDING, type: ["findings"] },
+			]),
+		).toBeUndefined();
+	});
+
 	it("reads a lone legacy verdict object", () => {
 		expect(reviewVerdict([{ data: SUMMARY }])?.summary).toEqual(SUMMARY);
 	});

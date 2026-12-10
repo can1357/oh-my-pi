@@ -971,7 +971,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const keptWithinRun = await yieldTool.execute("run1-finalize", { type: "result" });
 		expect(keptWithinRun.content).toEqual([{ type: "text", text: "Result submitted." }]);
 		resetYieldTurnState(yieldTool);
-		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("normalizes legacy builtin toolNames before selecting the active SDK tools", async () => {
