@@ -1677,7 +1677,7 @@ interface SubagentRunMonitor {
 /**
  * True when `message` is a background result that supersedes a `yield` recorded before it: the
  * session-injected async-result follow-up ({@link ASYNC_RESULT_MESSAGE_TYPE}) of at least one job that
- * holds the run. A delivery of only passive jobs (`cmd &`) never wakes the run, so it leaves the yield alone.
+ * holds the run. A delivery of only passive jobs (`cmd &`), which never hold the run open, leaves the yield alone.
  */
 function supersedesYield(message: AgentMessage | undefined): boolean {
 	if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;

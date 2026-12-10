@@ -68,8 +68,8 @@ type AsyncResultJobDetails = {
 	/** A command's exit code. */
 	exitCode?: number;
 	durationMs?: number;
-	/** False for a passive job (`cmd &`), whose result never wakes the run; absent for a job that holds it. */
-	holdsRun?: boolean;
+	/** Set for a passive job (`cmd &`), which never holds the run open; absent for a job that holds it. */
+	holdsRun?: false;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
