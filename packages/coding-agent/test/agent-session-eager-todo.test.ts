@@ -71,6 +71,7 @@ describe("AgentSession eager todo enforcement", () => {
 	async function createSession(
 		settingsOverride: Record<string, unknown> = {},
 		sessionOverride: Partial<AgentSessionConfig> = {},
+		sessionModel = model,
 	): Promise<void> {
 		// The bundled model keeps real Anthropic tool-choice handling; the mock only scripts and records turns.
 		mock = createMockModel({ handler: { content: ["done"] } });
@@ -94,7 +95,7 @@ describe("AgentSession eager todo enforcement", () => {
 		}) as unknown as AgentTool;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
+			initialState: { model: sessionModel, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
 			convertToLlm,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,
@@ -157,6 +158,24 @@ describe("AgentSession eager todo enforcement", () => {
 			toolChoice: undefined,
 			roles: [...calls[0]!.roles, "assistant", "user"],
 		});
+	});
+
+	it("falls back to reminder-only eager todo when the model rejects forced tool choice", async () => {
+		const opus55 = getBundledModel("anthropic", "claude-opus-5-5")!;
+		await createSession({ "todo.eager": "always" }, {}, opus55);
+		const warnSpy = vi.spyOn(logger, "warn");
+
+		await session.prompt("list all work trees");
+
+		const calls = observedCalls();
+		expect(calls).toEqual([
+			{ toolChoice: undefined, roles: ["developer", "user"], texts: [expect.any(String), "list all work trees"] },
+		]);
+		expect(calls[0]?.texts[0]).not.toContain("This forced call");
+		expect(warnSpy).toHaveBeenCalledWith(
+			"Eager todo proceeding with the reminder only because the current model does not support a forced todo tool_choice",
+			{ modelApi: opus55.api, modelId: opus55.id },
+		);
 	});
 
 	it("initializes todos once, then continues within the same user turn", async () => {

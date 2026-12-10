@@ -200,17 +200,21 @@ export class TodoTracker {
 		// Subagents run without `todo` by design (todos are parent-owned), so a
 		// missing tool is an expected state here, not a misconfiguration.
 		if (!this.#host.getActiveToolNames().includes("todo")) return undefined;
+		const model = this.#host.model();
+		const toolChoice =
+			promptText !== undefined && mode === "always" ? buildNamedToolChoice("todo", model) : undefined;
 		const message: AgentMessage = {
 			role: "custom",
 			customType: EAGER_TODO_PRELUDE_MESSAGE_TYPE,
-			content: prompt.render(eagerTodoPrompt, { ...this.#buildEagerPreludeContext(), forced: mode === "always" }),
+			content: prompt.render(eagerTodoPrompt, {
+				...this.#buildEagerPreludeContext(),
+				forced: mode === "always" && (promptText === undefined || toolChoice !== undefined),
+			}),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
 		if (promptText === undefined || mode === "preferred") return { message };
-		const model = this.#host.model();
-		const toolChoice = buildNamedToolChoice("todo", model);
 		if (!toolChoice) {
 			logger.warn(
 				"Eager todo proceeding with the reminder only because the current model does not support a forced todo tool_choice",

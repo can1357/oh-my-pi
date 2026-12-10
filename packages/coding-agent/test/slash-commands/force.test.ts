@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildNamedToolChoice } from "@oh-my-pi/pi-coding-agent/utils/tool-choice";
 import { tuiSlash } from "../helpers/codingagen-29";
 
@@ -69,6 +70,12 @@ describe("/force slash command", () => {
 		// api.meta.ai rejects every tool_choice except "auto".
 		["a meta host", buildModel(seedModels<"openai-responses">("meta")[0]!), undefined],
 		["a muse-code host", buildModel(seedModels<"openai-responses">("muse-code")[0]!), undefined],
+		// Anthropic and Bedrock models that support forcing keep a named tool choice.
+		["Anthropic Sonnet 4.5", getBundledModel("anthropic", "claude-sonnet-4-5")!, { type: "tool", name: "write" }],
+		// Opus 5.5 and Sonnet 5.5 reject forced tool_choice on Anthropic and Bedrock (downgraded to auto on the wire).
+		["Anthropic Opus 5.5", getBundledModel("anthropic", "claude-opus-5-5")!, undefined],
+		["Anthropic Sonnet 5.5", getBundledModel("anthropic", "claude-sonnet-5-5")!, undefined],
+		["Bedrock Opus 5.5", getBundledModel("amazon-bedrock", "us.anthropic.claude-opus-5-5")!, undefined],
 	] as const)("builds the named choice for %s", (_case, model, expected) => {
 		expect(buildNamedToolChoice("write", model)).toEqual(expected);
 	});

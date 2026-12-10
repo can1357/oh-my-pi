@@ -2654,6 +2654,35 @@ describe("agentLoop pre-model-call gate", () => {
 		},
 	);
 
+	it("does not emit forced toolChoice or claim forced turns when supportsForcedToolChoice is false", async () => {
+		const reminder = createUserMessage("resolve the pending preview");
+		const mock = createMockModel({
+			responses: [
+				{ content: ["skip 1"] },
+				{ content: ["skip 2"] },
+				{ content: ["skip 3"] },
+				{ content: ["skip 4"] },
+			],
+		});
+		const nonForcingModel = {
+			...mock.model,
+			compat: { ...(mock.model.compat ?? {}), supportsForcedToolChoice: false },
+		};
+		await expect(
+			runLoop({
+				mock,
+				model: nonForcingModel,
+				tools: [echoTool([])],
+				getToolChoice: () => softChoice(reminder, "echo"),
+			}),
+		).rejects.toThrow(
+			"Soft tool requirement 'echo' was not satisfied after 3 retries; aborting to avoid an unbounded retry loop.",
+		);
+
+		expect(mock.calls).toHaveLength(4);
+		expect(mock.calls.every(c => c.options?.toolChoice === undefined)).toBe(true);
+	});
+
 	const harmonyLeakMock = () =>
 		createMockModel({
 			provider: "openai-codex",

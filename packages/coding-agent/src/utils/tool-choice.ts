@@ -9,6 +9,11 @@ export function buildNamedToolChoice(toolName: string, model?: Model<Api>): Tool
 	if (!model) return undefined;
 
 	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
+		// Anthropic and Bedrock transports downgrade forced choices to "auto" when
+		// supportsForcedToolChoice is false (e.g. Claude Opus/Sonnet 5.5), so a named
+		// choice never reaches the wire and must not be reported as forced.
+		const compat = model.compat as { supportsForcedToolChoice?: boolean } | undefined;
+		if (compat?.supportsForcedToolChoice === false) return undefined;
 		return { type: "tool", name: toolName };
 	}
 

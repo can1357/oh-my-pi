@@ -1833,12 +1833,21 @@ async function runLoopBody(
 					// Abort only after pairing the calls: a retry continues from this
 					// transcript, and `agentLoopContinue` executes an unanswered tool-call
 					// tail, which would run the calls the gate just refused.
+					const modelCompat = config.model.compat as
+						| { supportsToolChoice?: boolean; supportsForcedToolChoice?: boolean }
+						| undefined;
+					const canForceToolChoice =
+						modelCompat?.supportsToolChoice !== false && modelCompat?.supportsForcedToolChoice !== false;
 					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
 						throw new AgentLoopError(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
+							canForceToolChoice
+								? `Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`
+								: `Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} retries; aborting to avoid an unbounded retry loop.`,
 						);
 					}
-					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
+					softRequirementState.forcedToolChoice = canForceToolChoice
+						? { type: "tool", name: softRequiredTool }
+						: undefined;
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
 				} else if (hasMoreToolCalls) {
