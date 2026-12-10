@@ -84,6 +84,14 @@ interface CdpCommand {
  */
 type RuntimeState = "default" | "enabled" | "disabled";
 
+/**
+ * The serialized transition key of one tab-wide switch, or of a tab's page `Target.setAutoAttach`; a release waits
+ * for the switch tails before its detach.
+ */
+function switchKey(tabKey: string, method: TabWideSwitch | "Target.setAutoAttach"): string {
+	return `${tabKey} ${method}`;
+}
+
 interface SessionRef {
 	kind: "tab" | "page";
 	/** Registry key of the owning tab (`<instance code>:<chrome tabId>`). */
@@ -114,6 +122,10 @@ interface TargetInfo {
 class CdpConnection {
 	discover = false;
 	autoAttach = false;
+	/** Last URL, title and attachment state delivered in this connection's creation/change pair. */
+	readonly announcedTabs = new Map<string, Pick<TargetInfo, "url" | "title" | "attached">>();
+	/** Automatic tab offers survive explicit session release, until the target retires. */
+	readonly offeredTabs = new Set<string>();
 	/** Minted pseudo-sessions owned by this connection. */
 	readonly sessions = new Map<string, SessionRef>();
 	/** Tabs this connection claimed as drive targets (`/cdp?claim=` / `Target.createTarget`). */
@@ -133,6 +145,16 @@ class CdpConnection {
 			if (ref.tabKey === tabKey && (!kind || ref.kind === kind)) out.push(sessionId);
 		}
 		return out;
+	}
+
+	/** A held tab session satisfies enabled auto-attach, even when it came from an explicit attach. */
+	needsTabOffer(tabKey: string): boolean {
+		if (!this.autoAttach || this.offeredTabs.has(tabKey)) return false;
+		if (this.sessionsForTab(tabKey, "tab").length > 0) {
+			this.offeredTabs.add(tabKey);
+			return false;
+		}
+		return true;
 	}
 
 	/** This tab's first page session that armed auto-attach; one per connection so no child is announced twice. */
@@ -168,8 +190,199 @@ const LOCAL_PANEL_SOURCES: RelayBridgePanelSources = {
 	pastSessions: cwds => listPanelPastSessions(cwds),
 };
 
-/** Transport replacement is retryable and must not permanently ban a tab. */
-class ExtensionReplacedError extends Error {}
+/**
+ * An RPC still waiting when its extension socket closed or was replaced. The relay makes this error itself, never from
+ * an extension's answer, so it is retryable and never taken for Chrome refusing a tab.
+ */
+class ExtensionSocketLostError extends Error {
+	constructor(
+		reason: string,
+		/** The token of the accepted hello whose new socket replaced the lost one, or 0 when the socket closed. */
+		readonly by: number,
+	) {
+		super(`relay extension socket lost: ${reason}`);
+	}
+}
+
+/**
+ * A request whose frame the extension socket threw on sending: nothing reached the extension, so Chrome assessed
+ * nothing. It keeps the thrown error's message, and is never taken for Chrome refusing a tab.
+ */
+class TransportSendError extends Error {
+	constructor(err: unknown) {
+		super(err instanceof Error ? err.message : String(err), { cause: err });
+	}
+}
+
+/** A request whose browser run, removed tab id or tab object is no longer current: the relay never sent it. */
+class StaleSendError extends Error {
+	constructor(readonly reason: "object" | "run" | "removed") {
+		super(
+			`relay request dropped: ${reason === "run" ? "the browser restarted" : reason === "removed" ? "the tab closed" : "the tab was replaced"}`,
+		);
+	}
+}
+
+/** A request made while its browser's extension has no socket, or begun offline and so owned by no later socket. */
+class NotConnectedError extends Error {
+	constructor() {
+		super("relay extension is not connected");
+	}
+}
+
+/**
+ * Who may send a physical request: the browser instance, with the run code and socket an operation captured before its
+ * first await. `origin` binds the request to that socket; `run` lets a named browser run continue on a later socket.
+ * `tab` adds the current-object check and `tabId` the removed-id check. Relay-local, never serialized.
+ */
+interface SendAuthority {
+	readonly inst: ExtInstance;
+	readonly code: string;
+	readonly socket: RelaySocket | null;
+	/** The browser run has a name, so the run outlives a socket; a sessionless peer's run is its socket. */
+	readonly named: boolean;
+	readonly scope: "origin" | "run";
+	readonly tab?: TabState;
+	readonly tabId?: number;
+}
+
+/**
+ * How an attach came out. A failure is exactly one of: the operation's original socket was lost (`cause` is that
+ * loss), its authority went stale before the relay sent anything, its attach was a frame that never reached the
+ * extension, or got no answer in time, which is no refusal (`sendFailed`; `cause` is that error), or none of these
+ * (`cause` is Chrome's refusal, or Chrome ending the attachment while the call was in flight). Every outcome carries
+ * `sendFailed`, so a reader can test it unnarrowed.
+ */
+type AttachOutcome =
+	| { readonly attached: true; readonly sendFailed: false }
+	| {
+			readonly attached: false;
+			readonly socketLost: true;
+			readonly stale: false;
+			readonly sendFailed: false;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: true;
+			readonly sendFailed: false;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: false;
+			readonly sendFailed: true;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: false;
+			readonly sendFailed: false;
+			readonly cause?: string;
+	  };
+
+const ATTACHED: AttachOutcome = { attached: true, sendFailed: false };
+const NOT_ATTACHED: AttachOutcome = { attached: false, socketLost: false, stale: false, sendFailed: false };
+
+/** A relay `detach` RPC committed for a browser-run tab key; releases of the key bind to it until it settles. */
+interface CommittedDetach {
+	readonly socket: RelaySocket;
+	readonly settled: PromiseWithResolvers<void>;
+	outcome: "pending" | "ok" | "failed";
+}
+
+/** An attach RPC sent for a key; `done` settles once its completion handler ran. */
+interface SentAttach {
+	readonly socket: RelaySocket;
+	readonly done: Promise<void>;
+}
+
+/** One object's release of its key's attachment, from the request until its detach settles or is skipped. */
+interface LogicalRelease {
+	readonly tab: TabState;
+	readonly entry: KeyEntry;
+	readonly auth: SendAuthority;
+	/** The committed detach that covers this release until it commits. */
+	bound: CommittedDetach | null;
+	/** A request that came after `bound` failed: names that failed detach, which then covers it no longer. */
+	mark: CommittedDetach | null;
+	committed: boolean;
+	done: Promise<void>;
+}
+
+/**
+ * Physical work on one browser-run tab key, apart from the logical {@link TabState} objects the key named: the sent
+ * attach RPCs, one committed detach, pending releases, consumers that joined an acquisition and have not decided, the
+ * one object that carries the duty to release the key's attachment, and Chrome's detach revision.
+ */
+interface KeyEntry {
+	readonly key: string;
+	readonly attaches: Set<SentAttach>;
+	committed: CommittedDetach | null;
+	readonly releases: Set<LogicalRelease>;
+	undecided: number;
+	decided: PromiseWithResolvers<void> | null;
+	candidate: TabState | null;
+	/** Advances at each detach Chrome reports on its own: an attach answered across one is stale. */
+	detachRev: number;
+}
+
+/** A physical attach attempt, with what the fence captured when it admitted the RPC. */
+interface AttachAttempt {
+	readonly entry: KeyEntry;
+	readonly rev0: number;
+	readonly generation: number;
+	readonly socket: RelaySocket;
+	readonly auth: SendAuthority;
+	readonly waiter: Promise<AttachOutcome>;
+	readonly cancel: () => void;
+	/** Discard stopped the waiters; the extension RPC stays alive for its late result. */
+	cancelled: boolean;
+	/** Retry when this canceled attempt finally settles, if its tab revived. */
+	retryAfterDiscard: boolean;
+	/** Set once, if the user's cancel on Chrome's debugging bar ended this attempt: the cause its success reports. */
+	invalidatedCause?: string;
+}
+
+/** One attach consumer's join of its key's acquisition; it decides exactly once. */
+interface AttachConsumer {
+	entry: KeyEntry | null;
+	attempt: AttachAttempt | null;
+}
+
+/** A consumer that joined no acquisition yet. */
+function newAttachConsumer(): AttachConsumer {
+	return { entry: null, attempt: null };
+}
+
+/** The outcome of an attach the fence refused before anything was sent: its socket's first loss, or stale authority. */
+function refusedOutcome(err: unknown): AttachOutcome {
+	if (err instanceof ExtensionSocketLostError) {
+		return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
+	}
+	return {
+		attached: false,
+		socketLost: false,
+		stale: true,
+		sendFailed: false,
+		cause: err instanceof Error ? err.message : String(err),
+	};
+}
+
+/**
+ * One tab close, as its operation decided it: the page it meant to close, and its owner, the object the close is for
+ * (none when the key showed no object as the close began). A failed close is queued as this record (see `#closeTab`).
+ */
+type CloseIntent = { url: string; owner: TabState | undefined };
+
+/** A queued group request; the tab's `grouping` names the entry that owns its grouping state. */
+interface GroupEntry {
+	readonly tab: TabState;
+	readonly auth: SendAuthority;
+}
 
 /**
  * Rewrites the files of the extension Chrome knows as `extensionId` to this omp's, when that is the copy this relay
@@ -204,12 +417,21 @@ interface ExtInstance {
 	extensionId: string | null;
 	/** The relay is rewriting this extension's files to reload it: not ready meanwhile (its socket closes after). */
 	updating: boolean;
+	/** Counts updater launches: a completion acts only while its own launch is the latest. */
+	updateGeneration: number;
 	/** The extension reported work a reload would destroy (a panel turn, a recording); false until it says so. */
 	busy: boolean;
 	/** `Date.now()` when its socket closed; null while connected. */
 	goneSince: number | null;
 	/** Settles at its next hello; created by the first caller that waits for one. */
 	reconnected: PromiseWithResolvers<void> | null;
+	/** The browser run its last hello named, or "" for a sessionless peer, whose run is its socket. */
+	browserSession: string;
+	/**
+	 * Tab ids this browser removed in its current run, which Chrome gives no other tab in that run: a later report about
+	 * one of them is stale. Forgotten when the browser restarts, and at each new socket of a hello that names no run.
+	 */
+	removedTabIds: Set<number>;
 }
 
 /**
@@ -267,27 +489,29 @@ class TabState {
 	refusalByPage = false;
 	/** Chrome's load state from the last snapshot; undefined from extensions that do not report it. */
 	status: string | undefined;
-	/** Whether targets for this tab were announced to discovering connections. */
-	announced = false;
-	attaching: Promise<boolean> | null = null;
-	/** Discard cancels the waiter but keeps the extension RPC alive for late cleanup. */
-	attachCancelled = false;
+	/** The attach RPC in flight for this object; joined by its other consumers. */
+	attempt: AttachAttempt | null = null;
+	/**
+	 * Advances at discard, at each URL change and at each other lift of a refusal over what the page holds (a load-state
+	 * change, a claim): an older attempt's failure then sets no refusal.
+	 */
 	attachGeneration = 0;
-	cancelAttach: (() => void) | null = null;
-	/** Retry when a revived tab's canceled attach request finally settles. */
-	retryAttachAfterDiscard = false;
+	/** This object's release of the key's attachment, until it settles; a second request joins it. */
+	release: LogicalRelease | null = null;
 	/** Relay-initiated detach in flight; reattach serializes behind it. */
 	detaching: Promise<void> | null = null;
 	/** A successful attach completed after the most recently requested relay detach. */
 	reattachedAfterDetach = false;
-	/** The relay asked the extension to close this tab (`Target.closeTarget`); its coming detach is not Chrome's own. */
-	closing = false;
-	/** Tab-wide switches whose last change never reached the extension (its socket was down or the send failed). */
-	readonly unsettledSwitches = new Set<TabWideSwitch>();
+	/** Admitted `removeTab` calls for this object still in flight. */
+	closes = 0;
+	/** An admitted `removeTab` for this object succeeded. */
+	closed = false;
 	/** True after the relay put this tab in the omp group; `ompGroupId` holds that group. */
 	grouped = false;
-	/** Group RPC in flight — suppresses duplicate requests from load-time tabUpdated bursts. */
-	grouping = false;
+	/** The queued or in-flight group request that owns this tab's grouping state; suppresses duplicate requests. */
+	grouping: GroupEntry | null = null;
+	/** Advances whenever an applied update changes `groupId`; a group answer compares it with its value at the call. */
+	groupRevision = 0;
 	ompGroupId: number | undefined;
 	/** User pulled the tab out of the omp group — never re-group it. */
 	groupOptOut = false;
@@ -328,11 +552,24 @@ class TabState {
 	/** Settles once the overlay's latest `hide` took effect or failed; a capture waits on it, briefly. */
 	overlayHidden: Promise<void> = Promise.resolve();
 
+	/**
+	 * The relay asked the extension to close this tab (`Target.closeTarget`) and that close is pending or succeeded: its
+	 * coming detach is not Chrome's own.
+	 */
+	get closing(): boolean {
+		return this.closes > 0 || this.closed;
+	}
+
 	constructor(
 		readonly instanceId: string,
 		readonly extCode: string,
 		readonly tabId: number,
 		snap: TabSnapshot,
+		/**
+		 * The token of the hello whose tab list created this object, or 0 when a live report or a create answer did.
+		 * An update keeps it.
+		 */
+		readonly restoredBy: number,
 	) {
 		this.tabKey = tabKeyOf(extCode, tabId);
 		this.url = snap.url;
@@ -363,7 +600,10 @@ class TabState {
 	}
 }
 
-/** The refusal a user's Cancel on Chrome's debugging bar sets; nothing but a navigation lifts it. */
+/**
+ * The refusal a user's Cancel on Chrome's debugging bar sets, and the cause of the attach it ended; nothing but a
+ * navigation lifts it.
+ */
 const USER_CANCEL_REFUSAL = "the user cancelled Chrome's debugging bar";
 
 /** URLs `chrome.debugger` cannot attach to; hidden from downstream discovery entirely. */
@@ -548,6 +788,8 @@ export class RelayBridge {
 	#connSeq = 0;
 	#sessionSeq = 0;
 	#rpcSeq = 0;
+	/** The last accepted hello's token: names the objects that hello creates and a socket loss its new socket causes. */
+	#helloSeq = 0;
 	/** Connected extension browser instances, keyed by stable instance id. */
 	#instances = new Map<string, ExtInstance>();
 	#socketInstance = new Map<RelaySocket, string>();
@@ -563,10 +805,14 @@ export class RelayBridge {
 	/** Instance whose hello ran last: answers browser-wide requests and owns created tabs. */
 	#lastHelloInstance: string | null = null;
 	/**
-	 * Tabs omp opened whose close failed while their browser was offline (see {@link #closeTab}), by tab key, with
-	 * the URL the tab showed: closed at that browser's next hello, unless the tab is gone or shows another page.
+	 * Tabs omp opened whose close failed (see {@link #closeTab}), by tab key, each with the URL the close meant and its
+	 * owner, the object it was for. A failed close is queued only while the key shows no object, its owner, or an
+	 * object restored by the hello whose new socket lost the close's socket. The browser's next hello drops the entry,
+	 * and closes the tab only if it still shows that URL and is the owner or an object that same hello restored. A
+	 * close whose socket a new socket replaced retries its own entry there at once, while the key shows its URL; a
+	 * refused retry leaves the entry for the next hello.
 	 */
-	#closeOnHello = new Map<string, string>();
+	#closeOnHello = new Map<string, CloseIntent>();
 	#pendingRpc = new Map<
 		string,
 		{
@@ -599,15 +845,25 @@ export class RelayBridge {
 	 * it), and whether Chrome's grace to download it by itself is over.
 	 */
 	readonly #tabPdfs = new Map<string, TabPdf>();
+	/** Physical work by browser-run tab key; an entry outlives the logical objects its key named until its work ends. */
+	#keys = new Map<string, KeyEntry>();
+	/** The first loss error of each adopted extension socket; a later loss callback never replaces it. */
+	#socketLoss = new WeakMap<RelaySocket, ExtensionSocketLostError>();
 	#log: (message: string, data?: Record<string, unknown>) => void;
 	/** Tab-group appearance for driven tabs; null disables grouping. */
 	#group: { title: string; color: string } | null;
-	/** Tabs awaiting the next group RPC; drained one batch at a time. */
-	#groupQueue: TabState[] = [];
+	/** Group requests awaiting the next group RPC; drained one batch at a time. */
+	#groupQueue: GroupEntry[] = [];
 	/** True while {@link #drainGroupQueue} runs — group RPCs must never overlap. */
 	#groupDraining = false;
 	/** Each tab switch's last transition, by `tabKey method`; see {@link #serializeSwitches}. */
 	#switchTransitions = new Map<string, Promise<void>>();
+	/**
+	 * Tab-wide switches whose state on a key's attachment is uncertain, by browser-run tab key: an admitted change that
+	 * failed, one no socket or attachment could carry, an attachment this relay first saw, or sessions that retired
+	 * with a switch on. Kept by key, not on a logical object, so a target recovered under the key repairs it.
+	 */
+	#unsettledSwitches = new Map<string, Set<TabWideSwitch>>();
 	/** Reads the app in front of the user; set by {@link keepFrontAppWith} where the relay can put it back (macOS). */
 	#readFrontApp: (() => FrontApp | null) | undefined;
 	/**
@@ -766,14 +1022,59 @@ export class RelayBridge {
 
 	// ---- extension lifecycle -------------------------------------------------
 
-	#rejectPendingExtensionRpcs(instanceId: string, error: Error): void {
-		const prefix = `${instanceId}:`;
+	/**
+	 * `socket`, adopted by `inst`, closed or a new socket replaced it. Its first loss error rejects every RPC still waiting
+	 * on it, and answers every later check of an operation that began on it. Synchronously, before a replacement hello
+	 * reconciles, the key ledger forgets the socket's sent attaches and committed detaches, unbinds every release bound
+	 * to an operation of the socket, settled or not, and drops the duty to release: the next hello's probe reports what
+	 * is still attached. Undecided consumers stay counted until they decide.
+	 * The loss names `by`, the token of the hello whose new socket replaced `socket`, or 0 when it closed.
+	 */
+	#loseSocket(inst: ExtInstance, socket: RelaySocket, reason: string, by: number): void {
+		let lost = this.#socketLoss.get(socket);
+		if (!lost) {
+			lost = new ExtensionSocketLostError(reason, by);
+			this.#socketLoss.set(socket, lost);
+		}
+		const prefix = `${inst.instanceId}:`;
 		for (const [key, pending] of this.#pendingRpc) {
 			if (!key.startsWith(prefix)) continue;
 			clearTimeout(pending.timer);
-			pending.reject(error);
+			pending.reject(lost);
 			this.#pendingRpc.delete(key);
 		}
+		const codePrefix = `${inst.code}:`;
+		for (const entry of [...this.#keys.values()]) {
+			if (!entry.key.startsWith(codePrefix)) continue;
+			for (const sent of entry.attaches) if (sent.socket === socket) entry.attaches.delete(sent);
+			if (entry.committed?.socket === socket) entry.committed = null;
+			for (const release of entry.releases) {
+				if (release.bound?.socket !== socket) continue;
+				if (release.committed) {
+					// Its detach went out or joined on the lost socket: a later request starts a release of its own.
+					entry.releases.delete(release);
+					if (release.tab.release === release) {
+						release.tab.release = null;
+						release.tab.detaching = null;
+					}
+				} else {
+					release.bound = null;
+					release.mark = null;
+				}
+			}
+			entry.candidate = null;
+			this.#dropIfEmpty(entry);
+		}
+		for (const tab of this.#tabs.values()) {
+			if (tab.instanceId === inst.instanceId && tab.attempt?.socket === socket) tab.attempt = null;
+		}
+	}
+
+	/** The extension dissolves omp groups when its socket goes (or died along with them): nothing is grouped now. */
+	#dissolveGroup(tab: TabState): void {
+		tab.grouped = false;
+		tab.grouping = null;
+		tab.ompGroupId = undefined;
 	}
 
 	/**
@@ -796,24 +1097,21 @@ export class RelayBridge {
 		inst.goneSince = Date.now();
 		inst.updating = false;
 		inst.busy = false;
-		this.#rejectPendingExtensionRpcs(instanceId, new Error("relay extension disconnected"));
+		this.#loseSocket(inst, socket, "it closed", 0);
 		// Keep the instance's tabs listed (the browser may reconnect), but drop
 		// debugger state: the attachment died with the service worker.
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId !== instanceId) continue;
 			tab.attached = false;
-			tab.attaching = null;
 			this.#resetRuntime(tab);
 			// The extension dissolves omp groups on disconnect (or died along
 			// with them); grouping state is unknowable until the next hello.
-			tab.grouped = false;
-			tab.grouping = false;
-			tab.ompGroupId = undefined;
+			this.#dissolveGroup(tab);
 			// The screencasts ended with the attachment; the overlay is mounted again at the next hello.
 			tab.overlayMounted = false;
 			tab.screencasts.clear();
 		}
-		this.#groupQueue = this.#groupQueue.filter(tab => tab.instanceId !== instanceId);
+		this.#groupQueue = this.#groupQueue.filter(entry => entry.tab.instanceId !== instanceId);
 	}
 
 	extMessage(socket: RelaySocket, raw: string): void {
@@ -871,9 +1169,14 @@ export class RelayBridge {
 			case "tabUpdated":
 				this.#onTabUpsert(msg.tab, instanceId);
 				return;
-			case "tabRemoved":
-				this.#onTabRemoved(tabKeyOf(inst.code, msg.tabId));
+			case "tabRemoved": {
+				// Chrome gives no other tab this id in this run: no later cleanup may act for the key.
+				inst.removedTabIds.add(msg.tabId);
+				const key = tabKeyOf(inst.code, msg.tabId);
+				this.#endCleanupAuthority(key);
+				this.#onTabRemoved(key);
 				return;
+			}
 			case "download":
 				this.#onDownload(inst, msg.download, msg.tabId);
 				return;
@@ -933,7 +1236,10 @@ export class RelayBridge {
 		// Hellos without an instance id (legacy extension builds) share one anon
 		// instance and keep the historical latest-wins replacement semantics.
 		const instanceId = typeof msg.instanceId === "string" && msg.instanceId.length > 0 ? msg.instanceId : "anon";
-		const code = instanceCode(instanceId, typeof msg.browserSession === "string" ? msg.browserSession : "");
+		const browserSession = typeof msg.browserSession === "string" ? msg.browserSession : "";
+		const code = instanceCode(instanceId, browserSession);
+		// This hello's token: it names the objects this hello creates and the loss of a socket it replaces.
+		const hello = ++this.#helloSeq;
 		let inst = this.#instances.get(instanceId);
 		if (!inst) {
 			inst = {
@@ -943,34 +1249,48 @@ export class RelayBridge {
 				info: null,
 				goneSince: null,
 				reconnected: null,
+				browserSession,
 				extensionId: null,
 				updating: false,
+				updateGeneration: 0,
 				busy: false,
+				removedTabIds: new Set(),
 			};
 			this.#instances.set(instanceId, inst);
 		} else if (inst.socket && inst.socket !== socket) {
-			// Same browser reconnected (service-worker restart): retire the old
-			// socket. Debugger-derived state dies with the old attachment, so
-			// reset runtime state exactly like the old single-slot replace did;
-			// the hello's attachedTabIds reconciliation runs right after.
+			// Same browser reconnected (service-worker restart): retire the old socket. Debugger-derived state dies with
+			// the old attachment; the hello's attachedTabIds reconciliation runs right after. The extension dissolved its
+			// omp groups with the old socket, so a dissolved group is no user opt-out: claimed tabs regroup below.
+			const old = inst.socket;
+			this.#loseSocket(inst, old, "a new socket replaced it", hello);
 			for (const tab of this.#tabs.values()) {
-				if (tab.instanceId === instanceId) this.#resetRuntime(tab);
+				if (tab.instanceId !== instanceId) continue;
+				this.#resetRuntime(tab);
+				this.#dissolveGroup(tab);
 			}
-			this.#rejectPendingExtensionRpcs(instanceId, new ExtensionReplacedError());
-			this.#socketInstance.delete(inst.socket);
-			inst.socket.close();
+			this.#groupQueue = this.#groupQueue.filter(entry => entry.tab.instanceId !== instanceId);
+			this.#socketInstance.delete(old);
+			old.close();
 		}
 		if (inst.code !== code) {
-			// The browser restarted, and Chrome reuses tab ids: retire the previous run's targets, and the closes
-			// queued for them, so an old target id cannot name a tab the user opened since.
+			// The browser restarted, and Chrome reuses tab ids. End the previous run's physical work and its duty to
+			// release, and publish the new run before retiring the previous run's targets and queued closes, so no old
+			// trigger or callback acts in the new run, also on this same socket; forget its removed ids.
+			const previous = inst.code;
+			this.#invalidateRun(previous);
+			inst.code = code;
 			for (const [key, tab] of this.#tabs) {
 				if (tab.instanceId === instanceId) this.#onTabRemoved(key);
 			}
 			for (const key of this.#closeOnHello.keys()) {
-				if (key.startsWith(`${inst.code}:`)) this.#closeOnHello.delete(key);
+				if (key.startsWith(`${previous}:`)) this.#closeOnHello.delete(key);
 			}
-			inst.code = code;
+			inst.removedTabIds.clear();
 		}
+		inst.browserSession = browserSession;
+		// A hello that names no browser run cannot tell a restart from a reconnect: a removal it reported holds for its
+		// own socket only, since a later socket's browser may give a new tab the same id.
+		if (!browserSession && inst.socket !== socket) inst.removedTabIds.clear();
 		inst.socket = socket;
 		inst.goneSince = null;
 		inst.reconnected?.resolve();
@@ -1000,62 +1320,82 @@ export class RelayBridge {
 		for (const tab of this.#tabs.values()) if (tab.instanceId === instanceId) known.add(tab.tabKey);
 		for (const snap of msg.tabs) {
 			seen.add(snap.tabId);
-			this.#onTabUpsert(snap, instanceId, { silent: true });
+			this.#onTabUpsert(snap, instanceId, { silent: true, hello });
 		}
 		for (const [key, tab] of this.#tabs) {
 			if (tab.instanceId !== instanceId || seen.has(tab.tabId)) continue;
+			// Omission retires current state, but only an explicit tabRemoved frame prevents a later live report from
+			// restoring the tab. Retirement ends its sessions' switch demand without switching anything off: until a
+			// repair, an attachment the key still carries may apply what they had on.
+			if (tab.attached) {
+				for (const conn of this.#conns.values()) {
+					for (const ref of conn.sessions.values()) {
+						if (ref.tabKey === key) for (const method of ref.switches) this.#markSwitch(key, method);
+					}
+				}
+			}
 			this.#onTabRemoved(key);
+			// Omission proves no close: release an attachment the key still carries, once nothing else needs it.
+			const entry = this.#keys.get(key);
+			if (entry?.candidate) this.#cleanupKey(entry);
 		}
-		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
-		// the id now names another page.
-		for (const [key, url] of this.#closeOnHello) {
+		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile, the
+		// id now names another page, or the key's object is neither the one the close was for nor one this hello
+		// restored: another owner's tab. Each retry is this hello's own operation.
+		for (const [key, intent] of this.#closeOnHello) {
 			if (!key.startsWith(`${inst.code}:`)) continue;
 			this.#closeOnHello.delete(key);
 			const closed = this.#tabs.get(key);
-			if (closed?.url === url) void this.#closeTab(key, closed.tabId, inst).catch(() => undefined);
+			if (closed && closed.url === intent.url && (closed === intent.owner || closed.restoredBy === hello)) {
+				void this.#closeTab(key, closed.tabId, this.#helloAuthority(inst, socket, closed), intent.url).catch(
+					() => undefined,
+				);
+			}
 		}
+		// The attachment bookkeeping. A same-socket hello keeps a still-running attach and its discard cancellation;
+		// only a lost socket's attempt is over. Then retire the listed targets the hello shows unavailable.
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId !== instanceId) continue;
-			const wasAttached = tab.attached;
 			tab.attached = attachedNow.has(tab.tabId);
-			tab.attaching = null;
-			tab.cancelAttach = null;
-			tab.attachCancelled = false;
+			if (tab.attempt && tab.attempt.socket !== socket) tab.attempt = null;
 			// The extension took its overlays down with its socket, or this one draws none: claimed tabs mount anew below.
 			tab.overlayMounted = false;
 			if (!tab.attached) this.#forgetChildren(tab);
-			if (tab.discarded) {
+			if (tab.discarded || !this.#eligible(tab)) {
 				// Retire held sessions now; revival will reannounce and attach the tab.
 				this.#retractTab(tab);
-				this.#detachIfUnheld(tab.tabKey);
-				continue;
+				this.#detachIfUnheld(tab);
 			}
-			// An attachment that outlived the extension's socket kept its switches, including any a release could not
-			// turn off while the socket was down, and one this bridge first hears of (the relay restarted under a live
-			// extension) may hold any switch a vanished client left on: bring those to what live sessions want now.
-			if (!known.has(tab.tabKey)) for (const method of TAB_WIDE_SWITCHES) tab.unsettledSwitches.add(method);
-			const unsettled = [...tab.unsettledSwitches];
-			tab.unsettledSwitches.clear();
-			if (tab.attached) {
-				for (const method of unsettled)
-					this.#sendSwitch(tab.tabKey, method, this.#switchWanted(tab.tabKey, method));
-			}
-			// A service-worker restart can drop attachments while downstream
-			// connections still hold sessions: restore them best-effort.
-			if (wasAttached && !tab.attached && this.#sessionHolders(tab.tabKey).length > 0) {
-				void this.#ensureAttached(tab).then(ok => {
-					if (!ok) this.#onTabDetached(tab.tabKey, "reattach_failed", false);
-					// The lost attachment took its switches with it.
-					else {
-						for (const method of TAB_WIDE_SWITCHES) {
-							if (this.#switchWanted(tab.tabKey, method)) this.#sendSwitch(tab.tabKey, method, true);
-						}
+		}
+		// Reconcile every final survivor, not just a globally new tab or an interrupted attach. Discovery knowledge,
+		// automatic offers and retained physical holder demand have independent lifetimes.
+		for (const tab of this.#tabs.values()) {
+			if (tab.instanceId !== instanceId || tab.discarded) continue;
+			if (!tab.closing && this.#eligible(tab)) {
+				const auth = this.#helloAuthority(inst, socket, tab);
+				// A surviving attachment may retain switches a departed client could not turn off. An attachment first
+				// seen by this relay may retain switches from clients this relay never knew.
+				if (!known.has(tab.tabKey)) for (const method of TAB_WIDE_SWITCHES) this.#markSwitch(tab.tabKey, method);
+				if (tab.attached) {
+					// Repair behind each switch's tail: a send the lost socket cut off marks itself unsettled only
+					// when its rejection runs, after this hello, and an owner's rollback runs before the repair
+					// reads the demand.
+					for (const method of TAB_WIDE_SWITCHES) {
+						if (
+							this.#unsettledSwitches.get(tab.tabKey)?.has(method) ||
+							this.#switchTransitions.has(switchKey(tab.tabKey, method))
+						)
+							this.#sendSwitch(tab.tabKey, method, undefined, auth);
 					}
-				});
+				} else {
+					// A new attachment starts without the switches; restoring one sends those still wanted.
+					this.#unsettledSwitches.delete(tab.tabKey);
+				}
+				// Socket close clears attached, not the sessions that still demand it. Restore those sessions' physical
+				// attachment without replacing their ids or depending on an interrupted-attempt record.
+				if (!tab.attached && this.#sessionHolders(tab.tabKey).length > 0) void this.#reattachHeld(tab, auth);
+				this.#announceTab(tab);
 			}
-			// A tab the hello brings that no client was told about, such as one a browser opened before its
-			// extension connected, is announced now: no later change has to happen for Puppeteer to see it.
-			if (!tab.announced && this.#eligible(tab)) this.#announceTab(tab);
 			if (this.#claimed(tab.tabKey)) this.#mountOverlay(tab);
 		}
 		this.#syncGrouping();
@@ -1085,19 +1425,24 @@ export class RelayBridge {
 	/**
 	 * Why reloading this extension now would cost someone something, or null. A reload drops the extension's
 	 * socket and every debugger attachment it holds, so it waits for no CDP client to be connected (no claimed
-	 * tab, no held session) and none of the extension's tabs to be attached, attaching or detaching. It also waits
-	 * out the extension's calls in flight and the tab closes queued for its next hello: the reloaded extension
-	 * reports a new browser session, which retires the target ids they name, so a tab omp opened would stay open. And
-	 * it waits while the extension reports itself busy: a reload would end its panel turn or recording.
+	 * tab, no held session) and none of the extension's tabs to be attached, attaching or detaching, a retired tab's
+	 * physical attach or release included. It also waits out the extension's calls in flight and the tab closes queued
+	 * for its next hello: the reloaded extension reports a new browser session, which retires the target ids they name,
+	 * so a tab omp opened would stay open. And it waits while the extension reports itself busy: a reload would end its
+	 * panel turn or recording.
 	 */
 	#reloadBlocker(inst: ExtInstance): string | null {
 		if (!inst.socket) return "disconnected";
 		if (inst.busy) return "extension busy";
 		if (this.#conns.size > 0) return "CDP clients connected";
 		for (const tab of this.#tabs.values()) {
-			if (tab.instanceId === inst.instanceId && (tab.attached || tab.attaching || tab.detaching)) {
+			if (tab.instanceId === inst.instanceId && (tab.attached || tab.attempt || tab.detaching)) {
 				return "tabs attached";
 			}
+		}
+		for (const entry of this.#keys.values()) {
+			if (!entry.key.startsWith(`${inst.code}:`)) continue;
+			if (entry.attaches.size > 0 || entry.committed || entry.releases.size > 0) return "tabs attached";
 		}
 		// A call past its timeout whose late result still closes what it made (a tab created after omp gave up) counts.
 		for (const key of [...this.#pendingRpc.keys(), ...this.#lateRpc.keys()]) {
@@ -1139,6 +1484,7 @@ export class RelayBridge {
 			return;
 		}
 		const socket = inst.socket!;
+		const generation = ++inst.updateGeneration;
 		// Not ready while the files change: a client waits for the reloaded extension instead of connecting.
 		inst.updating = true;
 		void updateExtension(inst.extensionId!)
@@ -1149,7 +1495,8 @@ export class RelayBridge {
 				return false;
 			})
 			.then(updated => {
-				if (inst.socket !== socket || !inst.updating) return;
+				// A hello or socket close since then ended this update, or a later launch replaced it.
+				if (inst.socket !== socket || !inst.updating || inst.updateGeneration !== generation) return;
 				// A client may have connected or a tab attached while the files were written.
 				const busy = updated ? this.#reloadBlocker(inst) : "files not rewritten";
 				if (busy !== null) {
@@ -1221,17 +1568,26 @@ export class RelayBridge {
 
 	/**
 	 * With no CDP client left, once every tab's attach and detach has settled (their cleanup included, which can start
-	 * another detach): update the extensions that were kept busy. An attach left running after its tab was discarded
-	 * is not awaited twice; its own RPC retries the update when it settles.
+	 * another detach), and the physical attaches and releases of tabs since retired: update the extensions that were
+	 * kept busy. Work already awaited is not awaited twice; its own RPC retries the update when it settles.
 	 */
 	async #updateIdleExtensions(): Promise<void> {
 		const awaited = new Set<Promise<unknown>>();
 		for (;;) {
-			const busy = Array.from(this.#tabs.values(), tab => tab.attaching ?? tab.detaching).filter(
-				(p): p is Promise<boolean> | Promise<void> => p !== null && !awaited.has(p),
-			);
+			const busy: Array<Promise<unknown>> = [];
+			const add = (work: Promise<unknown> | null | undefined): void => {
+				if (work && !awaited.has(work)) {
+					awaited.add(work);
+					busy.push(work);
+				}
+			};
+			for (const tab of this.#tabs.values()) add(tab.attempt?.waiter ?? tab.detaching);
+			for (const entry of this.#keys.values()) {
+				for (const sent of entry.attaches) add(sent.done);
+				add(entry.committed?.settled.promise);
+				for (const release of entry.releases) add(release.done);
+			}
 			if (busy.length === 0) break;
-			for (const p of busy) awaited.add(p);
 			await Promise.all(busy);
 		}
 		if (this.#conns.size > 0) return;
@@ -1255,9 +1611,13 @@ export class RelayBridge {
 			// empty once the tab is claimed, or Chrome's PDF viewer, which the tab may have left meanwhile. The worker
 			// claiming it tries again. Cleared before the claim, which groups only an eligible tab.
 			const pageRefusal = tab.refusal !== undefined && tab.refusalByPage;
-			if (pageRefusal) tab.refusal = undefined;
+			if (pageRefusal) {
+				tab.refusal = undefined;
+				// An attach answer already in flight is about the tab unclaimed: it sets no refusal again.
+				tab.attachGeneration++;
+			}
 			this.#claimTab(conn, tab.tabKey);
-			if (pageRefusal && !tab.announced && this.#eligible(tab) && !tab.discarded) this.#announceTab(tab);
+			if (pageRefusal && this.#eligible(tab) && !tab.discarded) this.#announceTab(tab);
 		}
 		return conn.id;
 	}
@@ -1275,6 +1635,8 @@ export class RelayBridge {
 		for (const ref of conn.sessions.values()) touched.add(ref.tabKey);
 		const departed = [...conn.sessions.values()];
 		conn.sessions.clear();
+		conn.announcedTabs.clear();
+		conn.offeredTabs.clear();
 		const armedTabs = new Set<string>();
 		for (const ref of departed) {
 			this.#releaseSwitches(ref);
@@ -1292,8 +1654,11 @@ export class RelayBridge {
 		}
 		conn.claims.clear();
 		for (const tab of this.#tabs.values()) this.#endScreencasts(tab, key => key.startsWith(`${conn.id} `));
-		// Drop the debugger (and its infobar) from tabs nobody drives anymore.
-		for (const tabKey of touched) this.#detachIfUnheld(tabKey);
+		// Drop the debugger (and its infobar) from tabs nobody drives anymore: a current decision per touched key.
+		for (const tabKey of touched) {
+			const tab = this.#tabs.get(tabKey);
+			if (tab) this.#detachIfUnheld(tab);
+		}
 		this.#log("cdp client closed", { conn: connId });
 		if (this.#conns.size === 0) void this.#updateIdleExtensions();
 	}
@@ -1332,9 +1697,12 @@ export class RelayBridge {
 		}
 		const realTabKey = this.#realSessionTabs.get(sessionId);
 		if (realTabKey !== undefined && conn.childParents.has(sessionId)) {
+			// The saved announcement names its connection, its parent child session and the tab it belongs to: each is
+			// checked again before the announcement mutates or sends anything.
+			const realTab = this.#tabs.get(realTabKey);
 			const announce =
-				msg.method === "Target.setAutoAttach" && msg.params?.autoAttach === true
-					? () => this.#announceChildren(conn, realTabKey, sessionId, sessionId)
+				realTab && msg.method === "Target.setAutoAttach" && msg.params?.autoAttach === true
+					? () => this.#announceChildren(conn, realTab, sessionId, sessionId)
 					: undefined;
 			await this.#forwardToTab(conn, msg, realTabKey, sessionId, announce);
 			return;
@@ -1360,6 +1728,9 @@ export class RelayBridge {
 		}
 		if (msg.method !== "Runtime.enable") {
 			if (msg.method === "Target.setAutoAttach") {
+				// The command's authority is its session's tab as it arrives: queued behind another command of the tab,
+				// it reaches no object that replaced that tab meanwhile.
+				const auth = this.#sessionAuthority(ref);
 				await this.#serializeSwitches(ref.tabKey, "Target.setAutoAttach", async () => {
 					if (conn.sessions.get(sessionId) !== ref) {
 						this.#replyError(conn, msg, `Unknown session id ${sessionId}`);
@@ -1369,13 +1740,21 @@ export class RelayBridge {
 					const previous = ref.autoAttach;
 					ref.autoAttach = msg.params?.autoAttach === true;
 					const announce = () => {
+						const current = this.#tabs.get(ref.tabKey);
 						const parent = conn.childTargetSessionForTab(ref.tabKey);
-						if (parent) this.#announceChildren(conn, ref.tabKey, undefined, parent);
+						if (current && parent) this.#announceChildren(conn, current, undefined, parent);
 					};
 					if (!ref.autoAttach && this.#autoAttaches(ref.tabKey)) {
 						this.#reply(conn, msg, {});
 					} else if (
-						!(await this.#forwardToTab(conn, msg, ref.tabKey, undefined, ref.autoAttach ? announce : undefined))
+						!(await this.#forwardToTab(
+							conn,
+							msg,
+							ref.tabKey,
+							undefined,
+							ref.autoAttach ? announce : undefined,
+							auth,
+						))
 					) {
 						ref.autoAttach = previous;
 						if (previous && conn.sessions.get(sessionId) !== ref) this.#releaseAutoAttach(ref.tabKey);
@@ -1388,8 +1767,10 @@ export class RelayBridge {
 			}
 			if (isTabWideSwitch(msg.method)) {
 				// Every session of a tab shares one debugger attachment, so the switch is tab-wide here: one session
-				// switching it off must not undo another's (a pending chooser wait, a background tab's input).
+				// switching it off must not undo another's (a pending chooser wait, a background tab's input). The
+				// command's authority is its session's tab as it arrives; its queued step reads only current demand.
 				const method = msg.method;
+				const auth = this.#sessionAuthority(ref);
 				await this.#serializeSwitches(ref.tabKey, method, async () => {
 					const previous = ref.switches.has(method);
 					if (msg.params?.enabled === true) ref.switches.add(method);
@@ -1398,11 +1779,9 @@ export class RelayBridge {
 						...msg.params,
 						enabled: this.#switchWanted(ref.tabKey, method),
 					};
-					if (!(await this.#forwardToTab(conn, { ...msg, params }, ref.tabKey, undefined))) {
+					if (!(await this.#forwardToTab(conn, { ...msg, params }, ref.tabKey, undefined, undefined, auth))) {
 						if (previous) ref.switches.add(method);
 						else ref.switches.delete(method);
-						// Chrome may have applied it before the reply was lost with the socket.
-						this.#tabs.get(ref.tabKey)?.unsettledSwitches.add(method);
 					}
 				});
 				return;
@@ -1484,28 +1863,51 @@ export class RelayBridge {
 		}
 	}
 
+	/**
+	 * The root `Runtime.disable` / `Runtime.enable` cycle. Both legs use one authority, taken as the cycle starts; the
+	 * enable leg goes out only while no detach reset the root Runtime since, so each command joined to an obsolete cycle
+	 * gets an error and no old leg reaches a newer attachment, run or object.
+	 */
 	async #cycleRuntime(tab: TabState): Promise<void> {
-		const inst = this.#instanceFor(tab);
-		await this.#send(tab, inst, "Runtime.disable");
-		await this.#send(tab, inst, "Runtime.enable");
+		const auth = this.#tabAuthority(tab, "origin");
+		const generation = tab.runtimeGeneration;
+		await this.#send(auth, tab, "Runtime.disable");
+		const leg = { current: false };
+		await this.#send(auth, tab, "Runtime.enable", undefined, undefined, () => {
+			leg.current = tab.runtimeGeneration === generation;
+			return leg.current;
+		});
+		if (!leg.current) {
+			throw new Error(
+				`Runtime.enable on tab ${tab.tabId}: the debugger attachment ended while Runtime was enabling`,
+			);
+		}
 	}
 
 	/**
-	 * Run one command on the tab's debugger attachment. One whose answer waits on the page itself (a promise it
-	 * settles, a navigation it commits) gets {@link PAGE_BOUND_RPC_TIMEOUT_MS}; any other gets {@link RPC_TIMEOUT_MS}.
+	 * Run one command on the tab's debugger attachment under `auth`, which the command's operation took before its first
+	 * await. One whose answer waits on the page itself (a promise it settles, a navigation it commits) gets
+	 * {@link PAGE_BOUND_RPC_TIMEOUT_MS}; any other gets {@link RPC_TIMEOUT_MS}.
 	 */
 	async #send(
+		auth: SendAuthority,
 		tab: TabState,
-		inst: ExtInstance,
 		method: string,
 		params?: Record<string, unknown>,
 		sessionId?: string,
+		commit?: (call: Promise<unknown>) => boolean,
 	): Promise<unknown> {
 		const pageBound =
 			params?.awaitPromise === true || method === "Runtime.awaitPromise" || method === "Page.navigate";
 		const timeoutMs = pageBound ? PAGE_BOUND_RPC_TIMEOUT_MS : RPC_TIMEOUT_MS;
 		try {
-			return await this.#rpc({ op: "send", tabId: tab.tabId, sessionId, method, params }, inst, timeoutMs);
+			return await this.#rpc(
+				auth,
+				{ op: "send", tabId: tab.tabId, sessionId, method, params },
+				timeoutMs,
+				undefined,
+				commit,
+			);
 		} catch (err) {
 			if (!(err instanceof RpcTimeoutError)) throw err;
 			throw new Error(`${method} on tab ${tab.tabId}: Chrome sent no answer within ${timeoutMs}ms`, { cause: err });
@@ -1529,11 +1931,12 @@ export class RelayBridge {
 	/**
 	 * Chrome reports a child target once, to the first auto-attach armed over it, so a connection
 	 * arming later (a tab worker after the registry connection) is told here of the children already
-	 * reported under `parent` (the tab's root when undefined) that it has not heard of.
+	 * reported under `parent` (the tab's root when undefined) that it has not heard of. It runs after its command's
+	 * await: the connection, the tab it was for and the child session it arms under must all still be current.
 	 */
-	#announceChildren(conn: CdpConnection, tabKey: string, parent: string | undefined, sessionId: string): void {
-		const tab = this.#tabs.get(tabKey);
-		if (!tab) return;
+	#announceChildren(conn: CdpConnection, tab: TabState, parent: string | undefined, sessionId: string): void {
+		if (this.#conns.get(conn.id) !== conn || this.#tabs.get(tab.tabKey) !== tab) return;
+		if (parent !== undefined && (!tab.realSessions.has(parent) || !conn.childParents.has(parent))) return;
 		for (const [child, known] of tab.realSessions) {
 			if (known.parent !== parent || conn.childParents.has(child)) continue;
 			conn.childParents.set(child, sessionId);
@@ -1551,6 +1954,10 @@ export class RelayBridge {
 	 * Forward a command to the tab and reply to it; resolves whether the command succeeded.
 	 * `beforeReply` runs on success ahead of the reply. Target lifecycle commands are answered by the
 	 * relay's browser handlers instead, which reply (or throw to `cdpMessage`) themselves: they resolve `true`.
+	 * `auth` is the command's authority when the caller took it before queueing; else it is taken here, at entry. The
+	 * keyed lookup reads only which tab the command reaches now. A tab-wide switch the extension may have applied
+	 * before its failure, or one that found the extension offline, stays unsettled for the next reconciliation; one
+	 * the fence refused before sending leaves no mark.
 	 */
 	async #forwardToTab(
 		conn: CdpConnection,
@@ -1558,6 +1965,7 @@ export class RelayBridge {
 		tabKey: string,
 		realSessionId: string | undefined,
 		beforeReply?: () => void,
+		auth?: SendAuthority,
 	): Promise<boolean> {
 		// Guard rail: a page session must never take the whole browser down.
 		if (msg.method === "Browser.close") {
@@ -1584,8 +1992,10 @@ export class RelayBridge {
 			this.#replyError(conn, msg, `No tab with key ${tabKey}`);
 			return false;
 		}
+		const tabWideSwitch = realSessionId === undefined && isTabWideSwitch(msg.method) ? msg.method : undefined;
 		const inst = this.#instances.get(tab.instanceId);
 		if (!inst || !inst.socket) {
+			if (tabWideSwitch) this.#markSwitch(tabKey, tabWideSwitch);
 			this.#replyError(conn, msg, "relay extension is not connected");
 			return false;
 		}
@@ -1603,8 +2013,14 @@ export class RelayBridge {
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
+		// Taken before any wait, an overlay hide's included.
+		const sendAuth = auth ?? this.#tabAuthority(tab, "origin");
+		const admission = { sent: false };
 		try {
-			const result = await this.#sendAroundOverlay(conn, msg, tab, inst, realSessionId);
+			const result = await this.#sendAroundOverlay(conn, msg, tab, sendAuth, realSessionId, () => {
+				admission.sent = true;
+				return true;
+			});
 			const response = (result as Record<string, unknown> | undefined) ?? {};
 			// An explicit attach grants ownership even when this connection did not arm auto-attach.
 			if (msg.method === "Target.attachToTarget" && msg.sessionId && typeof response.sessionId === "string") {
@@ -1614,11 +2030,12 @@ export class RelayBridge {
 			beforeReply?.();
 			this.#reply(conn, msg, response);
 			// Chrome acknowledged the input, so the overlay may draw it; only the client driving the tab moves omp's
-			// pointer, never one that merely holds a session on it (the registry connection, another tool).
+			// pointer, never one that merely holds a session on it (the registry connection, another tool). It goes on
+			// the socket the command went out on, while the tab is still that object.
 			if (realSessionId === undefined && tab.overlayMounted && conn.claims.has(tabKey)) {
 				const input = overlayInputOf(msg.method, msg.params);
-				if (input)
-					inst.socket?.send(
+				if (input && !this.#refusal(sendAuth))
+					sendAuth.socket?.send(
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
@@ -1629,6 +2046,8 @@ export class RelayBridge {
 			return true;
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
+			// Chrome may have applied the switch before the reply was lost with the socket.
+			if (tabWideSwitch && admission.sent) this.#markSwitch(tabKey, tabWideSwitch);
 			// Chrome fails the root session's command in flight before it reports the detach. Hold the failure
 			// until the detach is reported, so the client gets `OMP.debuggerDetached` first and knows why.
 			if (realSessionId === undefined && tab.attached && DETACHED_COMMAND_ERROR.test(message)) {
@@ -1647,10 +2066,11 @@ export class RelayBridge {
 		conn: CdpConnection,
 		msg: CdpCommand,
 		tab: TabState,
-		inst: ExtInstance,
+		auth: SendAuthority,
 		realSessionId: string | undefined,
+		commit: (call: Promise<unknown>) => boolean,
 	): Promise<unknown> {
-		const send = () => this.#send(tab, inst, msg.method, msg.params, realSessionId);
+		const send = () => this.#send(auth, tab, msg.method, msg.params, realSessionId, commit);
 		const screencast = `${conn.id} ${msg.sessionId}`;
 		switch (msg.method) {
 			case "Page.captureScreenshot":
@@ -1795,12 +2215,14 @@ export class RelayBridge {
 	/**
 	 * Ask the tab's extension to `action` its overlay, after the tab's earlier overlay RPCs settle. Settles either way:
 	 * a failure (a page the extension may not script, a tab that closed) is logged, and never fails a client's command.
+	 * The action keeps the authority it was asked under: queued, it reaches neither a later socket nor an object that
+	 * replaced this tab, and is then dropped like one asked while the extension is offline.
 	 */
 	#overlayRpc(tab: TabState, action: OverlayAction): Promise<void> {
+		const auth = this.#tabAuthority(tab, "origin");
 		const run = async () => {
-			const inst = this.#instances.get(tab.instanceId);
-			if (!inst?.socket || inst.info?.overlayProtocol !== OVERLAY_PROTOCOL_VERSION) return;
-			await this.#rpc({ op: "overlay", tabId: tab.tabId, action }, inst, OVERLAY_RPC_TIMEOUT_MS);
+			if (this.#refusal(auth) || auth.inst.info?.overlayProtocol !== OVERLAY_PROTOCOL_VERSION) return;
+			await this.#rpc(auth, { op: "overlay", tabId: tab.tabId, action }, OVERLAY_RPC_TIMEOUT_MS);
 		};
 		const done = tab.overlayQueue.then(run).catch(err => {
 			this.#log("overlay rpc failed", {
@@ -1813,10 +2235,10 @@ export class RelayBridge {
 		return done;
 	}
 
-	/** True while any downstream connection claims the tab as its drive target. */
-	#claimed(tabKey: string): boolean {
+	/** True while any downstream connection, other than `except` when given, claims the tab as its drive target. */
+	#claimed(tabKey: string, except?: CdpConnection): boolean {
 		for (const conn of this.#conns.values()) {
-			if (conn.claims.has(tabKey)) return true;
+			if (conn !== except && conn.claims.has(tabKey)) return true;
 		}
 		return false;
 	}
@@ -1887,14 +2309,8 @@ export class RelayBridge {
 			case "Target.setDiscoverTargets": {
 				conn.discover = true;
 				for (const tab of this.#tabs.values()) {
-					if (!this.#eligible(tab)) continue;
-					tab.announced = true;
-					this.#emit(conn, "Target.targetCreated", {
-						targetInfo: this.#tabInfo(tab, tab.attached),
-					});
-					this.#emit(conn, "Target.targetCreated", {
-						targetInfo: this.#pageInfo(tab, tab.attached),
-					});
+					if (!this.#eligible(tab) || conn.announcedTabs.has(tab.tabKey)) continue;
+					this.#emitTargetInfo(conn, tab, "Target.targetCreated");
 				}
 				this.#reply(conn, msg, {});
 				return;
@@ -1903,24 +2319,47 @@ export class RelayBridge {
 				conn.autoAttach = true;
 				// Discarded tabs can stall debugger calls. Retract targets already
 				// announced by Target.setDiscoverTargets so Puppeteer can connect().
-				const tabs = [...this.#tabs.values()].filter(tab => this.#eligible(tab) && !tab.discarded);
-				await Promise.all(tabs.map(tab => this.#ensureAttached(tab, { retryAfterDiscard: true })));
-				for (const tab of tabs) {
-					if (!tab.attached || tab.discarded || !this.#eligible(tab)) {
-						// Failed or newly discarded tabs must not hold up connect().
-						this.#retractTab(tab);
-						this.#detachIfUnheld(tab.tabKey);
-						continue;
+				const offers = [...this.#tabs.values()]
+					.filter(tab => this.#eligible(tab) && !tab.discarded && !tab.closing && conn.needsTabOffer(tab.tabKey))
+					.map(tab => ({ tab, auth: this.#tabAuthority(tab, "origin"), consumer: newAttachConsumer() }));
+				try {
+					const outcomes = await Promise.all(
+						offers.map(({ tab, auth, consumer }) =>
+							this.#attach(tab, auth, consumer, { retryAfterDiscard: true }),
+						),
+					);
+					for (const [index, { tab, consumer }] of offers.entries()) {
+						const outcome = outcomes[index];
+						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw,
+						// an attach that got no answer in time or a superseded attempt gives no authority to retire
+						// or offer the target now at its key.
+						if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) continue;
+						if (
+							!outcome.attached &&
+							(outcome.socketLost ||
+								outcome.stale ||
+								outcome.sendFailed ||
+								this.#superseded(tab, consumer.attempt))
+						)
+							continue;
+						if (tab.discarded || !this.#eligible(tab)) {
+							this.#retractTab(tab);
+							this.#detachIfUnheld(tab);
+							continue;
+						}
+						if (tab.attached) this.#emitTabAttached(conn, tab);
 					}
-					this.#emitTabAttached(conn, tab);
-				}
-				for (const tab of this.#tabs.values()) {
-					if (tab.announced && tab.discarded && this.#eligible(tab)) {
-						this.#retractTab(tab);
-						this.#detachIfUnheld(tab.tabKey);
+					// A fresh decision over the current objects, not the captured ones.
+					for (const tab of this.#tabs.values()) {
+						if (tab.discarded && this.#eligible(tab)) {
+							this.#retractTab(tab);
+							this.#detachIfUnheld(tab);
+						}
 					}
+					this.#reply(conn, msg, {});
+				} finally {
+					for (const { consumer } of offers) this.#decide(consumer);
 				}
-				this.#reply(conn, msg, {});
 				return;
 			}
 			case "Target.attachToTarget": {
@@ -1934,19 +2373,62 @@ export class RelayBridge {
 					this.#replyError(conn, msg, `Cannot attach to discarded tab ${tab.tabKey}`);
 					return;
 				}
-				if (!(await this.#ensureAttached(tab))) {
-					const reason = tab.refusal ? `: ${tab.refusal}` : "";
-					this.#replyError(conn, msg, `Cannot attach to tab ${tab.tabKey} (${tab.url})${reason}`);
-					return;
+				const auth = this.#tabAuthority(tab, "origin");
+				// The page the command asked for, for its error: a late read could name a page Chrome never assessed.
+				const attemptedUrl = tab.url;
+				const consumer = newAttachConsumer();
+				try {
+					const outcome = await this.#attach(tab, auth, consumer);
+					if (!outcome.attached) {
+						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a frame that never
+						// reached the extension, or got no answer in time, which refuse nothing: the caller can call again.
+						// Only this current object's own genuine refusal retires it, for the connections that knew it. The
+						// cause is this operation's own, never a refusal read afresh.
+						const cause = outcome.cause;
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to tab ${tab.tabKey} (${attemptedUrl})${cause ? `: ${cause}` : ""}`,
+						);
+						if (
+							!outcome.socketLost &&
+							!outcome.stale &&
+							!outcome.sendFailed &&
+							this.#currentRefusal(tab, consumer.attempt)
+						)
+							this.#retractTab(tab);
+						return;
+					}
+					// Chrome answered for an object the relay no longer holds; another may now hold its key. Mint no
+					// session from the old object's metadata, and leave the replacement and its attachment alone.
+					if (this.#tabs.get(tab.tabKey) !== tab) {
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to tab ${tab.tabKey}: it was removed or replaced during the attach`,
+						);
+						return;
+					}
+					// The target became hidden while Chrome attached: no session, and the late attachment is released
+					// once this command has decided.
+					if (tab.discarded || !this.#eligible(tab)) {
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to tab ${tab.tabKey}: it became unavailable during the attach`,
+						);
+						this.#detachIfUnheld(tab);
+						return;
+					}
+					// The client left while Chrome attached: nobody takes this session.
+					if (this.#conns.get(conn.id) !== conn) return;
+					const sessionId = this.#mintSession(conn, parsed.kind, tab);
+					const info = parsed.kind === "tab" ? this.#tabInfo(tab, true) : this.#pageInfo(tab, true);
+					this.#emit(conn, "Target.attachedToTarget", { sessionId, targetInfo: info, waitingForDebugger: false });
+					this.#reply(conn, msg, { sessionId });
+				} finally {
+					this.#decide(consumer);
 				}
-				const sessionId = this.#mintSession(conn, parsed.kind, tab);
-				const info = parsed.kind === "tab" ? this.#tabInfo(tab, true) : this.#pageInfo(tab, true);
-				this.#emit(conn, "Target.attachedToTarget", {
-					sessionId,
-					targetInfo: info,
-					waitingForDebugger: false,
-				});
-				this.#reply(conn, msg, { sessionId });
 				return;
 			}
 			case "Target.detachFromTarget": {
@@ -1972,41 +2454,21 @@ export class RelayBridge {
 				}
 				// CDP `background: true` creates the tab without selecting it; an extension that predates `active` ignores it.
 				const active = msg.params?.background === true ? false : undefined;
+				// The create's authority: this browser, its run and its socket, taken after the reconnect wait and before
+				// the create RPC. Its late cleanup and every later check use it, never the instance as it is by then.
+				const auth = this.#instanceAuthority(inst, "origin");
 				// Chrome can still create the tab after the RPC timed out: close it then, since nobody learns its id.
-				const result = (await this.#rpc({ op: "createTab", url, active }, inst, RPC_TIMEOUT_MS, late => {
-					const tabId = (late as { tab: TabSnapshot }).tab.tabId;
-					this.#closeTab(tabKeyOf(inst.code, tabId), tabId, inst).catch(err => {
-						this.#log("late relay tab close waits for the next hello", {
+				const result = (await this.#rpc(auth, { op: "createTab", url, active }, RPC_TIMEOUT_MS, late => {
+					const { tab: lateTab } = late as { tab: TabSnapshot };
+					const tabId = lateTab.tabId;
+					this.#closeTab(tabKeyOf(auth.code, tabId), tabId, { ...auth, tabId }, lateTab.url).catch(err => {
+						this.#log("late relay tab close did not complete", {
 							tabId,
 							error: err instanceof Error ? err.message : String(err),
 						});
 					});
 				})) as { tab: TabSnapshot };
-				this.#onTabUpsert(result.tab, inst.instanceId);
-				// The client left while Chrome created the tab (omp gave up on a slow open), so nobody
-				// can learn its id to close it later: close it now instead of leaving it in the user's browser.
-				if (this.#conns.get(conn.id) !== conn) {
-					await this.#closeTab(tabKeyOf(inst.code, result.tab.tabId), result.tab.tabId, inst);
-					return;
-				}
-				// Creating a tab is an explicit act of driving it.
-				const createdKey = tabKeyOf(inst.code, result.tab.tabId);
-				this.#claimTab(conn, createdKey);
-				// Puppeteer waits for the new page's auto-attach. Answer once it settled: a tab Chrome refuses (an
-				// extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout.
-				const created = this.#tabs.get(createdKey);
-				if (conn.autoAttach && created && !(await this.#ensureAttached(created)) && created.refusal) {
-					const refusal = created.refusal;
-					await this.#closeTab(createdKey, created.tabId, inst).catch(() => undefined);
-					// Chrome's text for a tab the omp extension already debugs: another omp session's relay attached it
-					// first, through an extension build that predates sharing the attachment between relay links.
-					const reason = DEBUGGER_ALREADY_ATTACHED.test(refusal)
-						? `${refusal.replace(/\.+$/, "")}. The omp extension already debugs this tab for another omp session (a side panel chat or scheduled run), and the build Chrome runs predates sharing a tab between sessions. Reload the omp extension at chrome://extensions once those sessions are idle, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
-						: refusal;
-					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${reason}`);
-					return;
-				}
-				this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
+				await this.#settleCreatedTab(conn, msg, auth, result.tab);
 				return;
 			}
 			case "OMP.navigateTab": {
@@ -2032,6 +2494,7 @@ export class RelayBridge {
 				const requested = typeof msg.params?.timeoutMs === "number" ? msg.params.timeoutMs : RPC_TIMEOUT_MS;
 				const timeoutMs = Math.min(Math.max(Math.floor(requested), 1), RPC_TIMEOUT_MS * 3);
 				const result = await this.#rpc(
+					this.#tabAuthority(navigated, "origin"),
 					{
 						op: "navigateTab",
 						tabId: navigated.tabId,
@@ -2039,7 +2502,6 @@ export class RelayBridge {
 						...(typeof url === "string" ? { url } : {}),
 						timeoutMs,
 					},
-					this.#instanceFor(navigated),
 					timeoutMs + RPC_TIMEOUT_MS,
 				);
 				this.#reply(conn, msg, isRecord(result) ? result : {});
@@ -2056,7 +2518,12 @@ export class RelayBridge {
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
 					return;
 				}
-				await this.#closeTab(parsed.key, removedTab.tabId, this.#instanceFor(removedTab));
+				await this.#closeTab(
+					parsed.key,
+					removedTab.tabId,
+					this.#tabAuthority(removedTab, "origin"),
+					removedTab.url,
+				);
 				this.#reply(conn, msg, { success: true });
 				return;
 			}
@@ -2064,7 +2531,10 @@ export class RelayBridge {
 				const parsed = typeof msg.params?.targetId === "string" ? parseTargetId(msg.params.targetId) : null;
 				const activatedTab = parsed ? this.#tabs.get(parsed.key) : undefined;
 				if (parsed && activatedTab) {
-					await this.#rpc({ op: "activateTab", tabId: activatedTab.tabId }, this.#instanceFor(activatedTab));
+					await this.#rpc(this.#tabAuthority(activatedTab, "origin"), {
+						op: "activateTab",
+						tabId: activatedTab.tabId,
+					});
 				} else if (near) {
 					// Raw, a page session's activate failed; don't turn an unknown id into success there.
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
@@ -2130,6 +2600,185 @@ export class RelayBridge {
 				return;
 			default:
 				this.#replyError(conn, msg, `'${msg.method}' wasn't found`, CDP_ERROR_METHOD_NOT_FOUND);
+		}
+	}
+
+	/**
+	 * Answer `Target.createTarget` once Chrome created `snap`, under the create's own authority `auth`: an id its run
+	 * removed, a changed run or a lost socket gets one error and no id, and is never upserted, claimed or closed in
+	 * another run. Puppeteer waits for the new page's auto-attach, so answer once that settled: a tab Chrome refuses (an
+	 * extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout. Only a live
+	 * target's id is ever returned. An unreturned created tab is closed by its own key, run and URL: its own object, or,
+	 * once its socket was lost, the object the replacing hello restored at the created URL while no client holds it and
+	 * no other client claims it. Another owner's tab is never closed.
+	 */
+	async #settleCreatedTab(
+		conn: CdpConnection,
+		msg: CdpCommand,
+		auth: SendAuthority,
+		snap: TabSnapshot,
+	): Promise<void> {
+		const createdKey = tabKeyOf(auth.code, snap.tabId);
+		const createdAuth: SendAuthority = { ...auth, tabId: snap.tabId };
+		const refused = this.#refusal(createdAuth);
+		if (refused) {
+			// The tab closed before Chrome's answer about opening it came, or its browser run ended: no target is left
+			// to return.
+			if (this.#conns.get(conn.id) !== conn) return;
+			const reason =
+				refused instanceof StaleSendError && refused.reason === "removed"
+					? `The new tab ${createdKey} closed before Chrome finished opening it`
+					: `The new tab ${createdKey} is not reachable: ${refused.message}`;
+			this.#replyError(conn, msg, reason);
+			return;
+		}
+		// The tab's own events may have come first, and they are newer than Chrome's answer about opening it.
+		if (!this.#tabs.has(createdKey)) this.#onTabUpsert(snap, auth.inst.instanceId);
+		// The client left while Chrome created the tab (omp gave up on a slow open), so nobody
+		// can learn its id to close it later: close it now instead of leaving it in the user's browser.
+		if (this.#conns.get(conn.id) !== conn) {
+			const present = this.#tabs.get(createdKey);
+			await this.#closeTab(createdKey, snap.tabId, { ...createdAuth, tab: present }, present?.url ?? snap.url);
+			return;
+		}
+		// Creating a tab is an explicit act of driving it.
+		this.#claimTab(conn, createdKey);
+		const created = this.#tabs.get(createdKey);
+		if (!created) {
+			this.#replyError(conn, msg, `The new tab ${createdKey} closed before Chrome finished opening it`);
+			return;
+		}
+		// What the created tab showed, for a close after its object may have retired.
+		const createdUrl = created.url;
+		const consumer = newAttachConsumer();
+		try {
+			// Without automatic attach no attach runs: the created target's current eligibility alone decides.
+			let outcome: AttachOutcome = conn.autoAttach
+				? await this.#attach(created, { ...createdAuth, tab: created }, consumer)
+				: ATTACHED;
+			let attempt = consumer.attempt;
+			// A newer attempt of this object superseded the joined one: its outcome decides.
+			while (
+				!outcome.attached &&
+				!outcome.socketLost &&
+				!outcome.stale &&
+				this.#tabs.get(createdKey) === created &&
+				created.attempt &&
+				created.attempt !== attempt
+			) {
+				attempt = created.attempt;
+				outcome = await attempt.waiter;
+			}
+			const lifetime = this.#refusal(createdAuth);
+			const lost =
+				!outcome.attached && outcome.socketLost
+					? outcome.cause
+					: lifetime instanceof ExtensionSocketLostError
+						? lifetime.message
+						: undefined;
+			let reason: string;
+			let closeAuth = createdAuth;
+			let closeUrl = createdUrl;
+			if (lost !== undefined) {
+				// The original socket went first: its cause, never an id. The close below keeps that socket's authority,
+				// so it runs on a socket that has replaced it or at the next hello, and only for the tab this create
+				// opened: its own object, none, or the object the replacing hello restored at the created URL that no
+				// client holds and no other client claims. Another owner's object gets one error, and nothing closed or
+				// queued.
+				reason = `Cannot attach to the new tab ${createdKey}: ${lost}`;
+				// The original socket's first loss: `by` names the hello whose new socket replaced it, 0 when it closed.
+				const err = lifetime instanceof ExtensionSocketLostError ? lifetime : undefined;
+				const current = this.#tabs.get(createdKey);
+				if (!current || current === created) {
+					closeAuth = { ...createdAuth, tab: created };
+				} else if (
+					err !== undefined &&
+					err.by > 0 &&
+					current.restoredBy === err.by &&
+					current.url === createdUrl &&
+					this.#sessionHolders(createdKey).length === 0 &&
+					!this.#claimed(createdKey, conn)
+				) {
+					closeAuth = { ...createdAuth, tab: current };
+				} else {
+					this.#replyError(conn, msg, reason);
+					return;
+				}
+			} else {
+				if (lifetime) {
+					// Removed while attaching, or its browser run changed: one error, and nothing to close in this run.
+					this.#replyError(conn, msg, `Cannot attach to the new tab ${createdKey}: ${lifetime.message}`);
+					return;
+				}
+				const current = this.#tabs.get(createdKey);
+				const live = current !== undefined && !current.discarded && this.#eligible(current);
+				const departed = this.#conns.get(conn.id) !== conn;
+				if (outcome.attached && live && !departed) {
+					// The created target, or a live same-run replacement that an old successful attach may return.
+					this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
+					return;
+				}
+				if (outcome.attached && live) {
+					// The client left during the attach, so nobody learns this tab's id.
+					if (current !== created) return; // a live replacement owns the key
+					// Decide before the awaited close, so the key's cleanup and its detach do not wait for the close.
+					this.#decide(consumer);
+					reason = `The client that opened the new tab ${createdKey} left during the attach`;
+					closeAuth = { ...createdAuth, tab: current };
+					closeUrl = current.url;
+				} else {
+					const cause = outcome.attached ? undefined : outcome.cause;
+					if (current && current !== created) {
+						// A replacement owns the key: one error, and nothing done on the old object's behalf.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: it was replaced during the attach`,
+						);
+						return;
+					}
+					if (current && live && !outcome.sendFailed) {
+						// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: ${cause ?? "the attach failed"}`,
+						);
+						return;
+					}
+					// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its
+					// attach was a frame that never reached the extension, or got no answer in time, which is no refusal;
+					// its late unheld attachment is released once this command has decided. Without automatic attach
+					// (which, once on, stays on) no attach ran: the target was hidden when Chrome answered the create.
+					const refusal =
+						current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
+							? current.refusal
+							: undefined;
+					if (refusal !== undefined) {
+						// Chrome's text for a tab the omp extension already debugs: another omp session's relay attached it
+						// first, through an extension build that predates sharing the attachment between relay links.
+						const why = DEBUGGER_ALREADY_ATTACHED.test(refusal)
+							? `${refusal.replace(/\.+$/, "")}. The omp extension already debugs this tab for another omp session (a side panel chat or scheduled run), and the build Chrome runs predates sharing a tab between sessions. Reload the omp extension at chrome://extensions once those sessions are idle, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
+							: refusal;
+						reason = `Chrome refused to attach to the new tab: ${why}`;
+					} else {
+						reason = conn.autoAttach
+							? `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`
+							: `The new tab ${createdKey} became unavailable before Chrome finished opening it`;
+					}
+					if (current) {
+						this.#detachIfUnheld(current);
+						closeAuth = { ...createdAuth, tab: current };
+						closeUrl = current.url;
+					}
+				}
+			}
+			// Nobody learns the unreturned tab's id: close it by its own key and URL, before its one error. A client that
+			// left gets no reply.
+			await this.#closeTab(createdKey, snap.tabId, closeAuth, closeUrl).catch(() => undefined);
+			if (this.#conns.get(conn.id) === conn) this.#replyError(conn, msg, reason);
+		} finally {
+			this.#decide(consumer);
 		}
 	}
 
@@ -2285,6 +2934,16 @@ export class RelayBridge {
 	}
 
 	#onTabDetached(tabKey: string, reason: string, relayInitiated: boolean, url?: string): void {
+		// Chrome ended the key's attachment, whichever object the key names now, or none: an attach answered across it
+		// stands for nothing, and no object keeps a duty to release it.
+		if (!relayInitiated) {
+			const entry = this.#keys.get(tabKey);
+			if (entry) {
+				entry.detachRev++;
+				entry.candidate = null;
+				this.#dropIfEmpty(entry);
+			}
+		}
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
 		// Explicit source attribution comes from the extension that executed
@@ -2298,15 +2957,18 @@ export class RelayBridge {
 			return;
 		}
 		this.#log("tab detached", { tabKey, reason });
+		const cancelledByUser = reason === "canceled_by_user";
+		// Chrome holds no attachment of this tab now, whatever an attach in flight answers (#attach). One the user's
+		// cancel ended answers with that cancel, never with a refusal the tab took since.
 		tab.attached = false;
-		tab.attaching = null;
+		if (cancelledByUser && tab.attempt) tab.attempt.invalidatedCause ??= USER_CANCEL_REFUSAL;
+		tab.attempt = null;
 		this.#resetRuntime(tab);
 		// Its screencasts ended with the attachment; the overlay comes back when the tab is attached again.
 		this.#unmountOverlay(tab);
 		// Only the user pressing Cancel on Chrome's debugging bar is a refusal. Chrome also detaches when
 		// another extension's frame (a password manager's inline menu) starts loading in the tab: that tab
-		// stays adoptable and is announced again at once; an attach Chrome refuses still bans it (#ensureAttached).
-		const cancelledByUser = reason === "canceled_by_user";
+		// stays adoptable and is announced again at once; an attach Chrome refuses still bans it (#attach).
 		if (cancelledByUser) tab.refuse(USER_CANCEL_REFUSAL, false);
 		// A user cancel releases the tab's omp-group membership; any other detach keeps it.
 		this.#syncTabGrouping(tab);
@@ -2341,9 +3003,12 @@ export class RelayBridge {
 		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
 	}
 
-	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean } = {}): void {
+	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean; hello?: number } = {}): void {
 		const inst = this.#instances.get(instanceId);
 		if (!inst) return;
+		// A report about a tab removed in this browser run, such as Chrome's late answer about its activation or a hello
+		// whose list was read before the close, would bring it back.
+		if (inst.removedTabIds.has(snap.tabId)) return;
 		const key = tabKeyOf(inst.code, snap.tabId);
 		const pdf = this.#tabPdfs.get(key);
 		if (pdf && pdf.url === snap.url) {
@@ -2363,13 +3028,15 @@ export class RelayBridge {
 		let tab = this.#tabs.get(key);
 		const becameActive = snap.active && (!tab || !tab.active || tab.windowId !== snap.windowId);
 		if (!tab) {
-			tab = new TabState(instanceId, inst.code, snap.tabId, snap);
+			tab = new TabState(instanceId, inst.code, snap.tabId, snap, opts.hello ?? 0);
 			this.#tabs.set(key, tab);
 		} else {
 			// A refusal bars the tab until it navigates; one over what the page holds also until its load state
-			// changes (the PDF viewer, another extension's frame may be gone by then).
+			// changes (the PDF viewer, another extension's frame may be gone by then). A lift, and any new page, also
+			// makes an attach answer already in flight about the page before it: that answer sets no refusal again.
 			if (tab.url !== snap.url || (tab.refusalByPage && snap.status !== undefined && snap.status !== tab.status)) {
 				tab.refusal = undefined;
+				tab.attachGeneration++;
 			}
 			// The user dragging a tab out of the omp group is an opt-out; the
 			// relay never fights the user over grouping.
@@ -2377,13 +3044,15 @@ export class RelayBridge {
 				tab.grouped = false;
 				tab.groupOptOut = true;
 			}
+			if (snap.groupId !== tab.groupId) tab.groupRevision++;
 			tab.update(snap);
 			// Discarding dropped the document and its overlay; the tab mounts one again once attached after revival.
 			if (tab.discarded) tab.overlayMounted = false;
-			if (tab.discarded && tab.attaching && !tab.attachCancelled) {
+			const attempt = tab.attempt;
+			if (tab.discarded && attempt && !attempt.cancelled) {
 				tab.attachGeneration++;
-				tab.attachCancelled = true;
-				tab.cancelAttach?.();
+				attempt.cancelled = true;
+				attempt.cancel();
 			}
 		}
 		if (becameActive) {
@@ -2392,73 +3061,127 @@ export class RelayBridge {
 					other.active = false;
 			}
 		}
-		if (opts.silent) return;
-		const eligible = this.#eligible(tab);
+		if (opts.silent || !inst.socket) return;
 		this.#syncTabGrouping(tab);
-		if (eligible && !tab.announced && !tab.discarded) {
-			this.#announceTab(tab);
-			return;
-		}
-		if ((!eligible || tab.discarded) && tab.announced) {
-			// Puppeteer waits for attachments to announced targets.
+		if (!this.#eligible(tab) || tab.discarded) {
+			// Retirement gates its notices per connection, but physical cleanup must also cover attachments no client held.
 			this.#retractTab(tab);
-			this.#detachIfUnheld(tab.tabKey);
+			this.#detachIfUnheld(tab);
 			return;
 		}
-		if (eligible && tab.announced) {
-			for (const conn of this.#conns.values()) {
-				if (!conn.discover) continue;
-				this.#emit(conn, "Target.targetInfoChanged", {
-					targetInfo: this.#tabInfo(tab, tab.attached),
-				});
-				this.#emit(conn, "Target.targetInfoChanged", {
-					targetInfo: this.#pageInfo(tab, tab.attached),
-				});
-			}
-		}
+		this.#announceTab(tab, { changed: true });
 	}
 
-	/** Announce an unannounced tab to discovering connections and attach it for auto-attaching ones. */
-	#announceTab(tab: TabState): void {
-		tab.announced = true;
+	/** Send one creation/change pair and retain only the metadata this connection actually received. */
+	#emitTargetInfo(
+		conn: CdpConnection,
+		tab: TabState,
+		method: "Target.targetCreated" | "Target.targetInfoChanged",
+	): void {
+		const info = this.#tabInfo(tab, tab.attached);
+		this.#emit(conn, method, { targetInfo: info });
+		this.#emit(conn, method, { targetInfo: this.#pageInfo(tab, tab.attached) });
+		conn.announcedTabs.set(tab.tabKey, { url: info.url, title: info.title, attached: info.attached });
+	}
+
+	/** Reconcile discovery and missing automatic offers; `changed` re-sends the change pair to informed connections. */
+	#announceTab(tab: TabState, opts: { changed?: boolean } = {}): void {
+		if (this.#tabs.get(tab.tabKey) !== tab || tab.discarded || !this.#eligible(tab)) return;
 		for (const conn of this.#conns.values()) {
 			if (!conn.discover) continue;
-			this.#emit(conn, "Target.targetCreated", {
-				targetInfo: this.#tabInfo(tab, tab.attached),
-			});
-			this.#emit(conn, "Target.targetCreated", {
-				targetInfo: this.#pageInfo(tab, tab.attached),
-			});
+			const delivered = conn.announcedTabs.get(tab.tabKey);
+			if (!delivered) {
+				if (!tab.closing) this.#emitTargetInfo(conn, tab, "Target.targetCreated");
+			} else if (
+				opts.changed ||
+				delivered.url !== (tab.url || "about:blank") ||
+				delivered.title !== tab.title ||
+				delivered.attached !== tab.attached
+			) {
+				this.#emitTargetInfo(conn, tab, "Target.targetInfoChanged");
+			}
 		}
 		this.#attachForAutoAttach(tab);
 	}
 
-	#attachForAutoAttach(tab: TabState): void {
+	/**
+	 * Attach a tab some auto-attaching connection has not been offered yet, then offer it. `received` is the authority
+	 * of a retry an earlier attempt of this object passed on; a fresh offer takes its own here.
+	 */
+	#attachForAutoAttach(tab: TabState, received?: SendAuthority): void {
+		if (this.#tabs.get(tab.tabKey) !== tab || tab.closing || tab.discarded || !this.#eligible(tab)) return;
 		let hasAutoAttach = false;
 		for (const conn of this.#conns.values()) {
-			if (conn.autoAttach) {
-				hasAutoAttach = true;
-				break;
-			}
+			if (conn.needsTabOffer(tab.tabKey)) hasAutoAttach = true;
 		}
 		if (!hasAutoAttach) return;
-		void this.#ensureAttached(tab, { retryAfterDiscard: true }).then(ok => {
-			if (!ok) {
-				// A refused attach bars the tab until its URL (or, refused over what the page holds, its load state)
-				// changes. Withdraw the announcement too, or that change finds the tab already announced and neither
-				// announces nor attaches it again.
-				if (tab.refusal && tab.announced && this.#tabs.get(tab.tabKey) === tab) this.#retractTab(tab);
+		void this.#offerTab(tab, received ?? this.#tabAuthority(tab, "origin"));
+	}
+
+	/** The automatic-offer consumer: attach `tab`, then offer its tab session to each auto-attaching connection. */
+	async #offerTab(tab: TabState, auth: SendAuthority): Promise<void> {
+		const consumer = newAttachConsumer();
+		try {
+			const outcome = await this.#attach(tab, auth, consumer, { retryAfterDiscard: true });
+			// An obsolete object acts on nothing at its key, and transport loss is no reason to retire anything.
+			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
+			if (!outcome.attached) {
+				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, an
+				// attach that got no answer in time, or an attempt a newer one superseded, cannot turn its failure into
+				// authority over its sessions.
+				if (
+					!outcome.socketLost &&
+					!outcome.stale &&
+					!outcome.sendFailed &&
+					this.#currentRefusal(tab, consumer.attempt)
+				)
+					this.#retractTab(tab);
 				return;
 			}
-			if (tab.discarded || !this.#eligible(tab) || this.#tabs.get(tab.tabKey) !== tab) {
+			if (tab.discarded || !this.#eligible(tab)) {
 				this.#retractTab(tab);
-				this.#detachIfUnheld(tab.tabKey);
+				this.#detachIfUnheld(tab);
 				return;
 			}
 			for (const conn of this.#conns.values()) {
 				if (conn.autoAttach) this.#emitTabAttached(conn, tab);
 			}
-		});
+		} finally {
+			this.#decide(consumer);
+		}
+	}
+
+	/** Restore a held tab's lost attachment under the hello's authority, then the switches its sessions still want. */
+	async #reattachHeld(tab: TabState, auth: SendAuthority): Promise<void> {
+		const consumer = newAttachConsumer();
+		try {
+			const outcome = await this.#attach(tab, auth, consumer);
+			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
+			if (!outcome.attached) {
+				// A transport loss, a send that threw, an attach that got no answer in time or a superseded attempt is
+				// not Chrome refusing this current attachment.
+				if (
+					!outcome.socketLost &&
+					!outcome.stale &&
+					!outcome.sendFailed &&
+					this.#currentRefusal(tab, consumer.attempt)
+				)
+					this.#onTabDetached(tab.tabKey, "reattach_failed", false);
+				return;
+			}
+			if (tab.discarded || !this.#eligible(tab)) {
+				this.#retractTab(tab);
+				this.#detachIfUnheld(tab);
+				return;
+			}
+			if (!tab.attached) return;
+			// The lost attachment took its switches with it.
+			for (const method of TAB_WIDE_SWITCHES) {
+				if (this.#switchWanted(tab.tabKey, method)) this.#sendSwitch(tab.tabKey, method, true, auth);
+			}
+		} finally {
+			this.#decide(consumer);
+		}
 	}
 
 	// ---- tab grouping -----------------------------------------------------------
@@ -2476,8 +3199,11 @@ export class RelayBridge {
 		if (worthy.length > 0) this.#requestGroup(worthy);
 	}
 
-	/** Reconcile one tab's group membership after a lifecycle event. */
-	#syncTabGrouping(tab: TabState): void {
+	/**
+	 * Reconcile one tab's group membership after a lifecycle event. `auth` is a finished group request's own
+	 * authority, under which its cleanup `ungroup` may go out; a direct lifecycle decision takes the tab's own.
+	 */
+	#syncTabGrouping(tab: TabState, auth?: SendAuthority): void {
 		if (!this.#group) return;
 		if (this.#groupWorthy(tab)) {
 			if (!tab.grouped && !tab.grouping) this.#requestGroup([tab]);
@@ -2486,20 +3212,27 @@ export class RelayBridge {
 		if (tab.grouped) {
 			tab.grouped = false;
 			tab.ompGroupId = undefined;
-			void this.#rpc({ op: "ungroup", tabIds: [tab.tabId] }, this.#instanceFor(tab)).catch(() => {});
+			void this.#rpc(auth ?? this.#tabAuthority(tab, "run"), { op: "ungroup", tabIds: [tab.tabId] }).catch(err => {
+				this.#log("tab ungroup dropped", {
+					tabKey: tab.tabKey,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			});
 		}
 	}
 
 	/**
 	 * Queue tabs for grouping and drain serially. Overlapping group RPCs race
 	 * the extension's non-atomic query→create→set-title sequence and mint
-	 * duplicate omp groups, so at most one group RPC is ever in flight.
+	 * duplicate omp groups, so at most one group RPC is ever in flight. Each queued entry keeps the authority it was
+	 * requested under, and owns its tab's grouping state while `grouping` names it.
 	 */
 	#requestGroup(tabs: TabState[]): void {
 		if (!this.#group) return;
 		for (const tab of tabs) {
-			tab.grouping = true;
-			this.#groupQueue.push(tab);
+			const entry: GroupEntry = { tab, auth: this.#tabAuthority(tab, "run") };
+			tab.grouping = entry;
+			this.#groupQueue.push(entry);
 		}
 		if (!this.#groupDraining) void this.#drainGroupQueue();
 	}
@@ -2513,21 +3246,37 @@ export class RelayBridge {
 				const batch = this.#groupQueue.splice(0);
 				// Group RPCs address tabs by chrome tabId within one browser
 				// instance, so a mixed batch is split per instance.
-				const byInstance = new Map<string, TabState[]>();
-				for (const tab of batch) {
-					const tabs = byInstance.get(tab.instanceId);
-					if (tabs) tabs.push(tab);
-					else byInstance.set(tab.instanceId, [tab]);
+				const byInstance = new Map<string, GroupEntry[]>();
+				for (const entry of batch) {
+					const entries = byInstance.get(entry.tab.instanceId);
+					if (entries) entries.push(entry);
+					else byInstance.set(entry.tab.instanceId, [entry]);
 				}
-				for (const [instanceId, tabs] of byInstance) {
-					const inst = this.#instances.get(instanceId);
-					if (!inst?.socket) {
-						for (const tab of tabs) tab.grouping = false;
-						continue;
-					}
-					const tabIds = tabs.map(tab => tab.tabId);
+				for (const [instanceId, entries] of byInstance) {
+					// Decide each entry just before its own sub-batch goes out: an earlier sub-batch's await may have
+					// retired its object, changed its run or removed its id, a newer request or a socket's dissolve may
+					// own its grouping, or the user may have put it in a group of their own.
+					const survivors = entries.filter(entry => {
+						if (entry.tab.grouping !== entry) return false;
+						if (!this.#refusal(entry.auth) && this.#groupWorthy(entry.tab)) return true;
+						entry.tab.grouping = null;
+						return false;
+					});
+					if (survivors.length === 0) continue;
+					const tabIds = survivors.map(entry => entry.tab.tabId);
+					// Each tab's group revision as the call goes out: a later group change is newer than the answer.
+					const revisions = survivors.map(entry => entry.tab.groupRevision);
+					// One request carries the survivors, under their common run authority.
+					const first = survivors[0]!.auth;
+					const auth: SendAuthority = {
+						inst: first.inst,
+						code: first.code,
+						socket: first.socket,
+						named: first.named,
+						scope: first.scope,
+					};
 					try {
-						const result = await this.#rpc({ op: "group", tabIds, title: group.title, color: group.color }, inst);
+						const result = await this.#rpc(auth, { op: "group", tabIds, title: group.title, color: group.color });
 						// Extension replies { grouped: { [tabId]: groupId } }; validate per entry.
 						const grouped: Record<string, unknown> =
 							result &&
@@ -2537,9 +3286,18 @@ export class RelayBridge {
 							typeof result.grouped === "object"
 								? (result.grouped as Record<string, unknown>)
 								: {};
-						for (const tab of tabs) {
+						for (const [index, entry] of survivors.entries()) {
+							const tab = entry.tab;
+							// A newer request, or the dissolve of a lost socket's groups, owns this tab's state now.
+							if (tab.grouping !== entry) continue;
 							const groupId = grouped[String(tab.tabId)];
 							if (typeof groupId !== "number") continue;
+							// The tab's group changed since the call went out, and not to the answer's: the user moved it,
+							// and their opt-out stands. An answer that comes before the call's own update changed nothing.
+							if (tab.groupRevision !== revisions[index] && tab.groupId !== groupId) {
+								tab.groupOptOut = true;
+								continue;
+							}
 							tab.grouped = true;
 							tab.ompGroupId = groupId;
 						}
@@ -2549,10 +3307,13 @@ export class RelayBridge {
 							error: err instanceof Error ? err.message : String(err),
 						});
 					} finally {
-						for (const tab of tabs) {
-							tab.grouping = false;
-							// The claim may have gone while the RPC was in flight (its client closed): undo the grouping.
-							if (tab.grouped && !this.#groupWorthy(tab)) this.#syncTabGrouping(tab);
+						for (const entry of survivors) {
+							const tab = entry.tab;
+							if (tab.grouping !== entry) continue;
+							tab.grouping = null;
+							// The claim may have gone while the RPC was in flight (its client closed): undo the grouping,
+							// under this request's own authority, so it never ungroups an object that replaced this one.
+							if (tab.grouped && !this.#groupWorthy(tab)) this.#syncTabGrouping(tab, entry.auth);
 						}
 					}
 				}
@@ -2585,16 +3346,13 @@ export class RelayBridge {
 					targetId: tabTargetIdFromKey(tab.tabKey),
 				});
 			}
-			if (conn.discover && tab.announced) {
-				this.#emit(conn, "Target.targetDestroyed", {
-					targetId: pageTargetIdFromKey(tab.tabKey),
-				});
-				this.#emit(conn, "Target.targetDestroyed", {
-					targetId: tabTargetIdFromKey(tab.tabKey),
-				});
+			if (conn.discover && conn.announcedTabs.has(tab.tabKey)) {
+				this.#emit(conn, "Target.targetDestroyed", { targetId: pageTargetIdFromKey(tab.tabKey) });
+				this.#emit(conn, "Target.targetDestroyed", { targetId: tabTargetIdFromKey(tab.tabKey) });
 			}
+			conn.announcedTabs.delete(tab.tabKey);
+			conn.offeredTabs.delete(tab.tabKey);
 		}
-		tab.announced = false;
 	}
 
 	// ---- session + attach bookkeeping --------------------------------------------
@@ -2631,35 +3389,278 @@ export class RelayBridge {
 		// An explicit release of the last session must drop the attachment too,
 		// or it outlives every downstream session: the infobar stays up, and
 		// dismissing it bans the tab for the rest of the epoch.
-		this.#detachIfUnheld(ref.tabKey);
+		if (tab) this.#detachIfUnheld(tab);
+	}
+
+	// ---- key ledger: physical work by browser-run tab key ---------------------
+
+	#keyEntry(key: string): KeyEntry {
+		let entry = this.#keys.get(key);
+		if (!entry) {
+			entry = {
+				key,
+				attaches: new Set(),
+				committed: null,
+				releases: new Set(),
+				undecided: 0,
+				decided: null,
+				candidate: null,
+				detachRev: 0,
+			};
+			this.#keys.set(key, entry);
+		}
+		return entry;
+	}
+
+	/** Forget an entry with no work left; its detach revision matters only while an attach it covers is out. */
+	#dropIfEmpty(entry: KeyEntry): void {
+		if (this.#keys.get(entry.key) !== entry) return;
+		if (entry.attaches.size > 0 || entry.committed || entry.releases.size > 0) return;
+		if (entry.undecided > 0 || entry.candidate) return;
+		this.#keys.delete(entry.key);
 	}
 
 	/**
-	 * Release the tab's chrome.debugger attachment once no downstream session
-	 * holds it. Inert while the long-lived registry connection still holds one.
+	 * A browser run ended: its physical work, its duty to release and its switch uncertainty lose all authority, also
+	 * on the same socket. Joined consumers still decide once, on entries no longer in the ledger, which recreate nothing.
 	 */
-	#detachIfUnheld(tabKey: string): void {
-		if (this.#sessionHolders(tabKey).length > 0) return;
-		const tab = this.#tabs.get(tabKey);
-		if (!tab?.attached) return;
+	#invalidateRun(code: string): void {
+		for (const [key, entry] of this.#keys) {
+			if (!key.startsWith(`${code}:`)) continue;
+			entry.candidate = null;
+			this.#keys.delete(key);
+		}
+		for (const key of this.#unsettledSwitches.keys()) {
+			if (key.startsWith(`${code}:`)) this.#unsettledSwitches.delete(key);
+		}
+	}
+
+	/**
+	 * An explicit removal ends cleanup authority for its run's key, and the key's switch uncertainty with it; joined
+	 * consumers still decide once.
+	 */
+	#endCleanupAuthority(key: string): void {
+		this.#unsettledSwitches.delete(key);
+		const entry = this.#keys.get(key);
+		if (!entry) return;
+		entry.candidate = null;
+		this.#dropIfEmpty(entry);
+	}
+
+	/** `consumer` joins its key's acquisition, at one of {@link #attach}'s three join points. */
+	#join(consumer: AttachConsumer, entry: KeyEntry): void {
+		if (consumer.entry) return;
+		consumer.entry = entry;
+		entry.undecided++;
+	}
+
+	/**
+	 * `consumer` decided: it minted or kept its session, replied, retracted or abandoned. Only an invocation that
+	 * joined counts, and once. The last decision on an entry still in the ledger runs the key's cleanup.
+	 */
+	#decide(consumer: AttachConsumer): void {
+		const entry = consumer.entry;
+		if (!entry) return;
+		consumer.entry = null;
+		entry.undecided--;
+		if (entry.undecided > 0) return;
+		entry.decided?.resolve();
+		entry.decided = null;
+		if (this.#keys.get(entry.key) === entry) this.#cleanupKey(entry);
+	}
+
+	/** Settles once no consumer of the key is undecided. */
+	#whenDecided(entry: KeyEntry): Promise<void> {
+		entry.decided ??= Promise.withResolvers<void>();
+		return entry.decided.promise;
+	}
+
+	/**
+	 * Release an acquisition whose demand is gone. Nothing happens while a holder or an undecided consumer of the key
+	 * exists; otherwise the key's release duty is consumed and at most one release runs: the current object's
+	 * attachment, else the one an obsolete object still carries. A replacement is never retracted or changed here.
+	 */
+	#cleanupKey(entry: KeyEntry): void {
+		if (entry.undecided > 0 || this.#keys.get(entry.key) !== entry) return;
+		if (this.#sessionHolders(entry.key).length > 0) return;
+		const candidate = entry.candidate;
+		entry.candidate = null;
+		const current = this.#tabs.get(entry.key);
+		if (current?.attached) this.#detachIfUnheld(current);
+		else if (candidate && candidate !== current && candidate.attached) this.#beginRelease(candidate);
+		this.#dropIfEmpty(entry);
+	}
+
+	/** The attempt behind a failed outcome was superseded: Chrome detached its key since, or its run ended. */
+	#superseded(tab: TabState, attempt: AttachAttempt | null): boolean {
+		if (!attempt) return false;
+		return this.#keys.get(tab.tabKey) !== attempt.entry || attempt.entry.detachRev !== attempt.rev0;
+	}
+
+	/**
+	 * Chrome refused `attempt` itself, for this still-current object, and no navigation, refusal lift, Chrome detach or
+	 * newer attempt came since it went out. Only such a refusal may retire the target or close a created tab.
+	 */
+	#currentRefusal(tab: TabState, attempt: AttachAttempt | null): boolean {
+		return (
+			attempt !== null &&
+			!this.#superseded(tab, attempt) &&
+			this.#tabs.get(tab.tabKey) === tab &&
+			attempt.generation === tab.attachGeneration &&
+			tab.refusal !== undefined &&
+			!tab.attached &&
+			tab.attempt === null
+		);
+	}
+
+	/**
+	 * Release `tab`'s chrome.debugger attachment once no downstream session holds it. Inert while the long-lived
+	 * registry connection still holds one, and for an object that is no longer current: a caller passes the object its
+	 * trigger was about, never a key resolved afresh. While a consumer that joined the key's acquisition is
+	 * undecided, the release waits as the key's duty, and that consumer's decision runs it.
+	 */
+	#detachIfUnheld(tab: TabState): void {
+		if (this.#tabs.get(tab.tabKey) !== tab) return;
+		if (this.#sessionHolders(tab.tabKey).length > 0) return;
+		if (!tab.attached) return;
+		const entry = this.#keys.get(tab.tabKey);
+		if (entry && entry.undecided > 0) {
+			entry.candidate = tab;
+			return;
+		}
+		this.#beginRelease(tab);
+	}
+
+	/**
+	 * Start `tab`'s release, or join the one it has. The entry effects happen at once, so readers see the tab
+	 * unattached during the wait; the detach itself commits in {@link #runRelease}. A started release is never
+	 * canceled: an acquisition of this object waits for it. A request after the release's bound detach failed marks
+	 * the release, which then sends one fresh detach.
+	 */
+	#beginRelease(tab: TabState): void {
 		tab.attached = false;
 		this.#resetRuntime(tab);
 		this.#forgetChildren(tab);
 		tab.reattachedAfterDetach = false;
-		// In a real Chrome CDP session, detaching during a focus-emulation reset can strand the next session.
-		// Wait for in-flight tab-wide switches (bounded by their RPC timeout) before ending the attachment.
-		const transitions = TAB_WIDE_SWITCHES.map(method => this.#switchTransitions.get(`${tabKey} ${method}`)).filter(
-			pending => pending !== undefined,
-		);
-		const done = (async () => {
-			if (transitions.length > 0) await Promise.all(transitions);
-			await this.#rpc({ op: "detach", tabId: tab.tabId }, this.#instanceFor(tab));
-		})()
-			.catch(() => {})
-			.finally(() => {
-				if (tab.detaching === done) tab.detaching = null;
+		const existing = tab.release;
+		if (existing) {
+			if (!existing.committed && existing.bound?.outcome === "failed") existing.mark = existing.bound;
+			return;
+		}
+		const entry = this.#keyEntry(tab.tabKey);
+		const release: LogicalRelease = {
+			tab,
+			entry,
+			// Taken before the first wait: this run and its removed ids, and a sessionless peer's socket.
+			auth: this.#runAuthority(tab),
+			bound: entry.committed,
+			mark: null,
+			committed: false,
+			done: Promise.resolve(),
+		};
+		entry.releases.add(release);
+		tab.release = release;
+		release.done = this.#runRelease(release);
+		if (tab.release === release) tab.detaching = release.done;
+	}
+
+	/**
+	 * A release's path to its detach. In a real Chrome CDP session, detaching during a focus-emulation reset can strand
+	 * the next session: wait for the key's tab-wide switch tails, and for every attach RPC already sent for the key,
+	 * again after each wait until none is left. An obsolete object's release also waits until the replacement's
+	 * consumers decided. Then, with no await between, the fence rechecks the release's run and removed id, and the
+	 * admission hook decides: a holder takes over the duty to release, a bound release joins its detach, and
+	 * otherwise exactly one detach is registered and sent.
+	 */
+	async #runRelease(release: LogicalRelease): Promise<void> {
+		const { tab, entry } = release;
+		const key = tab.tabKey;
+		try {
+			for (;;) {
+				const waits: Array<Promise<unknown>> = [];
+				for (const method of TAB_WIDE_SWITCHES) {
+					const tail = this.#switchTransitions.get(switchKey(key, method));
+					if (tail) waits.push(tail);
+				}
+				for (const sent of entry.attaches) waits.push(sent.done);
+				if (waits.length > 0) {
+					await Promise.all(waits);
+					continue;
+				}
+				if (this.#tabs.get(key) !== tab && entry.undecided > 0) {
+					await this.#whenDecided(entry);
+					continue;
+				}
+				break;
+			}
+			const joined: { op: CommittedDetach | null } = { op: null };
+			const call = this.#rpc(release.auth, { op: "detach", tabId: tab.tabId }, RPC_TIMEOUT_MS, undefined, sent => {
+				release.committed = true;
+				const socket = release.auth.inst.socket;
+				if (!socket || this.#keys.get(key) !== entry) return false;
+				if (this.#sessionHolders(key).length > 0) {
+					// A replacement's holder carries the attachment, and the duty to release it when it leaves.
+					const current = this.#tabs.get(key);
+					if (current) entry.candidate = current;
+					return false;
+				}
+				const bound = release.bound;
+				if (bound && release.mark !== bound) {
+					// A detach committed for the key since this release began covers it, settled or not.
+					joined.op = bound;
+					if (bound.outcome === "ok") this.#reconcileDetached(entry, bound);
+					return false;
+				}
+				const op: CommittedDetach = { socket, settled: Promise.withResolvers<void>(), outcome: "pending" };
+				entry.committed = op;
+				// This detach covers the key's attachment, whichever object asked for it.
+				entry.candidate = null;
+				for (const other of entry.releases) {
+					if (other.committed) continue;
+					other.bound = op;
+					other.mark = null;
+				}
+				release.bound = op;
+				sent.then(
+					() => this.#settleDetach(entry, op, true),
+					() => this.#settleDetach(entry, op, false),
+				);
+				return true;
 			});
-		tab.detaching = done;
+			if (joined.op) await joined.op.settled.promise;
+			else await call;
+		} catch {
+			// A refused, failed or timed-out detach settles the release: nothing retries it automatically.
+		} finally {
+			entry.releases.delete(release);
+			if (tab.release === release) {
+				tab.release = null;
+				tab.detaching = null;
+			}
+			this.#dropIfEmpty(entry);
+		}
+	}
+
+	/** A committed detach settled: it leaves the ledger, and the releases bound to it resume. */
+	#settleDetach(entry: KeyEntry, op: CommittedDetach, ok: boolean): void {
+		op.outcome = ok ? "ok" : "failed";
+		if (entry.committed === op) entry.committed = null;
+		if (ok) this.#reconcileDetached(entry, op);
+		op.settled.resolve();
+		this.#dropIfEmpty(entry);
+	}
+
+	/**
+	 * A detach the key committed succeeded, so nothing it covered is attached: a hello probe that repeated the old
+	 * attachment afterwards leaves the current object stale. Clear it, only under the detach's own run and socket, and
+	 * only while no holder, undecided consumer or later attach can stand for a newer attachment.
+	 */
+	#reconcileDetached(entry: KeyEntry, op: CommittedDetach): void {
+		if (this.#keys.get(entry.key) !== entry || entry.undecided > 0 || entry.attaches.size > 0) return;
+		const current = this.#tabs.get(entry.key);
+		if (!current?.attached || this.#instances.get(current.instanceId)?.socket !== op.socket) return;
+		if (this.#sessionHolders(entry.key).length > 0) return;
+		current.attached = false;
 	}
 
 	#resetRuntime(tab: TabState): void {
@@ -2713,14 +3714,18 @@ export class RelayBridge {
 		}
 	}
 
-	/** A departed holder must not leave auto-attach enabled on a registry-held tab. */
+	/**
+	 * A departed holder must not leave auto-attach enabled on a registry-held tab. The release keeps the key's run
+	 * authority taken as the holder left, as a switch release does; its queued step reads only current demand and tab.
+	 */
 	#releaseAutoAttach(tabKey: string): void {
+		const held = this.#tabs.get(tabKey);
+		const auth = held && this.#runAuthority(held);
 		void this.#serializeSwitches(tabKey, "Target.setAutoAttach", async () => {
-			if (this.#autoAttaches(tabKey)) return;
+			if (!auth || this.#autoAttaches(tabKey)) return;
 			const tab = this.#tabs.get(tabKey);
-			const inst = tab?.attached ? this.#instances.get(tab.instanceId) : undefined;
-			if (!tab || !inst) return;
-			await this.#send(tab, inst, "Target.setAutoAttach", {
+			if (!tab?.attached) return;
+			await this.#send(auth, tab, "Target.setAutoAttach", {
 				autoAttach: false,
 				waitForDebuggerOnStart: false,
 				flatten: true,
@@ -2738,31 +3743,68 @@ export class RelayBridge {
 		return false;
 	}
 
+	/** `method`'s state on the key's attachment is uncertain until a repair, or until the run or key ends. */
+	#markSwitch(tabKey: string, method: TabWideSwitch): void {
+		const methods = this.#unsettledSwitches.get(tabKey);
+		if (methods) methods.add(method);
+		else this.#unsettledSwitches.set(tabKey, new Set([method]));
+	}
+
+	/** A repair of `method` went out on the key's attachment. */
+	#settleSwitch(tabKey: string, method: TabWideSwitch): void {
+		const methods = this.#unsettledSwitches.get(tabKey);
+		if (!methods) return;
+		methods.delete(method);
+		if (methods.size === 0) this.#unsettledSwitches.delete(tabKey);
+	}
+
 	/**
 	 * Switch off what a departed session left on, unless another live session of the tab still wants it: a session
 	 * that went away without turning it off (a killed worker) would otherwise leave it on for as long as the attachment
 	 * lasts, swallowing every chooser or keeping a background tab visible.
 	 */
 	#releaseSwitches(ref: SessionRef): void {
-		for (const method of ref.switches) this.#sendSwitch(ref.tabKey, method, false);
+		if (ref.switches.size === 0) return;
+		const tab = this.#tabs.get(ref.tabKey);
+		if (!tab) return;
+		const auth = this.#runAuthority(tab);
+		for (const method of ref.switches) this.#sendSwitch(ref.tabKey, method, false, auth);
 	}
 
 	/**
-	 * Send `method` as `enabled` once the tab's earlier transitions settle, unless live sessions want otherwise by
-	 * then: a release must not switch off what another session has since asked for.
+	 * Queue a transition of `method` behind the key's earlier ones, under `auth`, the trigger's authority taken before
+	 * queueing; the queued step reads only the current demand, tab and attachment. `want` sends that value, unless live
+	 * sessions want otherwise by then: a release must not switch off what another session has since asked for. A repair
+	 * (`want` undefined) sends the current demand only while the switch is still uncertain on an attachment when its
+	 * turn comes, after the earlier transitions and an owner's rollback settled. A send its authority refuses leaves the
+	 * mark as it was; an admitted repair clears it, and a send the extension may have applied before it failed marks it.
 	 */
-	#sendSwitch(tabKey: string, method: TabWideSwitch, enabled: boolean): void {
+	#sendSwitch(tabKey: string, method: TabWideSwitch, want: boolean | undefined, auth: SendAuthority): void {
 		void this.#serializeSwitches(tabKey, method, async () => {
-			if (this.#switchWanted(tabKey, method) !== enabled) return;
+			const enabled = this.#switchWanted(tabKey, method);
+			if (want !== undefined && enabled !== want) return;
 			const tab = this.#tabs.get(tabKey);
 			if (!tab) return;
-			const inst = tab.attached ? this.#instances.get(tab.instanceId) : undefined;
-			if (!inst?.socket) {
-				tab.unsettledSwitches.add(method);
+			if (want === undefined) {
+				if (!tab.attached || !this.#unsettledSwitches.get(tabKey)?.has(method)) return;
+			} else if (!tab.attached || !auth.inst.socket) {
+				// No attachment, or no socket, to carry it: settle it once one returns.
+				this.#markSwitch(tabKey, method);
 				return;
 			}
-			await this.#rpc({ op: "send", tabId: tab.tabId, method, params: { enabled } }, inst).catch(() => {
-				tab.unsettledSwitches.add(method);
+			const admission = { sent: false };
+			await this.#rpc(
+				auth,
+				{ op: "send", tabId: tab.tabId, method, params: { enabled } },
+				RPC_TIMEOUT_MS,
+				undefined,
+				() => {
+					admission.sent = true;
+					if (want === undefined) this.#settleSwitch(tabKey, method);
+					return true;
+				},
+			).catch(() => {
+				if (admission.sent) this.#markSwitch(tabKey, method);
 			});
 		});
 	}
@@ -2777,7 +3819,7 @@ export class RelayBridge {
 		method: TabWideSwitch | "Target.setAutoAttach",
 		run: () => Promise<void>,
 	): Promise<void> {
-		const key = `${tabKey} ${method}`;
+		const key = switchKey(tabKey, method);
 		const pending = this.#switchTransitions.get(key);
 		const result = pending ? pending.then(run) : run();
 		const tail = result.catch(() => {});
@@ -2789,65 +3831,233 @@ export class RelayBridge {
 	}
 
 	#emitTabAttached(conn: CdpConnection, tab: TabState): void {
-		if (conn.sessionsForTab(tab.tabKey, "tab").length > 0) return;
+		if (
+			this.#conns.get(conn.id) !== conn ||
+			this.#tabs.get(tab.tabKey) !== tab ||
+			tab.closing ||
+			!tab.attached ||
+			tab.discarded ||
+			!this.#eligible(tab) ||
+			!conn.needsTabOffer(tab.tabKey)
+		)
+			return;
 		const sessionId = this.#mintSession(conn, "tab", tab);
 		this.#emit(conn, "Target.attachedToTarget", {
 			sessionId,
 			targetInfo: this.#tabInfo(tab, true),
 			waitingForDebugger: false,
 		});
+		conn.offeredTabs.add(tab.tabKey);
 	}
 
-	async #ensureAttached(tab: TabState, opts: { retryAfterDiscard?: boolean } = {}): Promise<boolean> {
-		if (tab.discarded) return false;
-		// The extension emits the detach echo before resolving the RPC. Awaiting
-		// prevents a replacement attach racing either operation.
-		while (tab.detaching) await tab.detaching;
-		if (tab.discarded) return false;
-		if (tab.attached) return true;
-		if (!this.#eligible(tab)) return false;
-		const inst = this.#instances.get(tab.instanceId);
-		if (!inst?.socket) return false;
-		if (tab.attaching) {
-			if (tab.attachCancelled && opts.retryAfterDiscard) tab.retryAttachAfterDiscard = true;
-			return await tab.attaching;
+	/**
+	 * Attach `tab` for `consumer` under `auth`, the authority its operation took before its first await: take the
+	 * attachment the tab has, join the attempt in flight, or send one attach RPC; each joins the consumer to the key's
+	 * acquisition. It first waits out this object's release and the key's committed detach, and after each wait checks
+	 * the operation's original socket, run, removal and object before any shortcut, join or RPC. A failure says why:
+	 * Chrome refused, the original socket was lost (its first cause), the authority went stale, or the socket threw on
+	 * sending the attach frame or the attach got no answer in time, which records no refusal.
+	 */
+	async #attach(
+		tab: TabState,
+		auth: SendAuthority,
+		consumer: AttachConsumer,
+		opts: { retryAfterDiscard?: boolean } = {},
+	): Promise<AttachOutcome> {
+		if (tab.discarded) return NOT_ATTACHED;
+		for (;;) {
+			const refused = this.#refusal(auth);
+			if (refused) return refusedOutcome(refused);
+			// Wait until this object's release and the key's committed detach settle.
+			const wait = tab.detaching ?? this.#keys.get(tab.tabKey)?.committed?.settled.promise;
+			if (!wait) break;
+			await wait;
+		}
+		if (tab.discarded) return NOT_ATTACHED;
+		if (tab.attached) {
+			this.#join(consumer, this.#keyEntry(tab.tabKey));
+			return ATTACHED;
+		}
+		if (!this.#eligible(tab)) {
+			// Refused before: that refusal, read as this attempt decides, is why it sends nothing.
+			return tab.refusal === undefined
+				? NOT_ATTACHED
+				: { attached: false, socketLost: false, stale: false, sendFailed: false, cause: tab.refusal };
+		}
+		const inFlight = tab.attempt;
+		if (inFlight) {
+			if (inFlight.cancelled && opts.retryAfterDiscard) inFlight.retryAfterDiscard = true;
+			this.#join(consumer, inFlight.entry);
+			consumer.attempt = inFlight;
+			return await inFlight.waiter;
 		}
 		const generation = tab.attachGeneration;
-		const cancelled = Promise.withResolvers<boolean>();
-		const request = this.#rpc({ op: "attach", tabId: tab.tabId }, inst)
-			.then(() => {
+		// The page Chrome is asked to attach, for the log: a later read could name a page Chrome never assessed.
+		const attemptedUrl = tab.url;
+		const admission: { entry: KeyEntry | null; rev0: number } = { entry: null, rev0: 0 };
+		const call = this.#rpc(auth, { op: "attach", tabId: tab.tabId }, RPC_TIMEOUT_MS, undefined, () => {
+			const admitted = this.#keyEntry(tab.tabKey);
+			admission.entry = admitted;
+			admission.rev0 = admitted.detachRev;
+			this.#join(consumer, admitted);
+			return true;
+		});
+		const entry = admission.entry;
+		const socket = auth.inst.socket;
+		if (!entry || !socket) return await call.then(() => NOT_ATTACHED, refusedOutcome);
+		const rev0 = admission.rev0;
+		const request = call.then(
+			(): AttachOutcome => {
+				// Chrome reported a detach of this key, the user's cancel among them, after this call went out, or the
+				// run ended: the answer stands for no attachment. Its cause is this attempt's own, never a refusal the
+				// tab took since.
+				if (this.#keys.get(tab.tabKey) !== entry || entry.detachRev !== rev0) {
+					return {
+						attached: false,
+						socketLost: false,
+						stale: false,
+						sendFailed: false,
+						cause: attempt.invalidatedCause ?? "Chrome detached the tab during the attach",
+					};
+				}
 				tab.attached = true;
 				tab.reattachedAfterDetach = true;
-				if (tab.discarded) this.#detachIfUnheld(tab.tabKey);
+				// The object that acquired the key's attachment carries the duty to release it, while its run lasts.
+				if (auth.inst.code === auth.code && !auth.inst.removedTabIds.has(tab.tabId)) entry.candidate = tab;
+				if (tab.discarded) {
+					this.#detachIfUnheld(tab);
+					return NOT_ATTACHED;
+				}
 				// A claimed tab whose overlay went with Chrome's detach or a discard gets it back with the attachment.
-				else if (!tab.overlayMounted && this.#claimed(tab.tabKey)) this.#mountOverlay(tab);
-				return !tab.discarded;
-			})
-			.catch(err => {
+				if (!tab.overlayMounted && this.#claimed(tab.tabKey)) this.#mountOverlay(tab);
+				// A switch left uncertain on the key (a retired owner's, or a lost change) is repaired to the current
+				// demand on this attachment, behind the switch's tail, before the uncertainty is forgotten.
+				const unsettled = this.#unsettledSwitches.get(tab.tabKey);
+				if (unsettled) for (const method of unsettled) this.#sendSwitch(tab.tabKey, method, undefined, auth);
+				if (entry.undecided === 0) this.#cleanupKey(entry);
+				return ATTACHED;
+			},
+			(err: unknown): AttachOutcome => {
 				const error = err instanceof Error ? err.message : String(err);
-				this.#log("attach failed", { tabKey: tab.tabKey, url: tab.url, error });
-				if (!(err instanceof ExtensionReplacedError) && generation === tab.attachGeneration) {
-					tab.refuse(error || "Chrome refused the attach", FOREIGN_FRAME_REFUSAL.test(error));
+				this.#log("attach failed", { tabKey: tab.tabKey, url: attemptedUrl, error });
+				if (err instanceof ExtensionSocketLostError) {
+					return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
 				}
-				return false;
-			})
-			.finally(() => {
-				if (tab.attaching === attempt) {
-					tab.attaching = null;
-					tab.cancelAttach = null;
-					tab.attachCancelled = false;
+				// A frame that never reached the extension, or got no answer in time, is not Chrome's refusal: no
+				// refusal is recorded, and the tab stays attachable.
+				if (err instanceof TransportSendError || err instanceof RpcTimeoutError) {
+					return { attached: false, socketLost: false, stale: false, sendFailed: true, cause: error };
 				}
-				const retry = tab.retryAttachAfterDiscard;
-				tab.retryAttachAfterDiscard = false;
-				if (retry && !tab.discarded) this.#attachForAutoAttach(tab);
-				// Every client left while Chrome attached: nobody can take a session on the tab, so release it.
-				if (this.#conns.size === 0) this.#detachIfUnheld(tab.tabKey);
-			});
-		// Stop waiting for discarded tabs without dropping the extension RPC's late result.
-		const attempt = Promise.race([request, cancelled.promise]);
-		tab.attaching = attempt;
-		tab.cancelAttach = () => cancelled.resolve(false);
-		return await attempt;
+				const cause = error || "Chrome refused the attach";
+				// Chrome refused this page: only while no navigation, refusal lift, Chrome detach or run change came since.
+				if (generation === tab.attachGeneration && this.#keys.get(tab.tabKey) === entry && entry.detachRev === rev0)
+					tab.refuse(cause, FOREIGN_FRAME_REFUSAL.test(error));
+				return { attached: false, socketLost: false, stale: false, sendFailed: false, cause };
+			},
+		);
+		const settled = request.then(outcome => {
+			this.#finishAttempt(tab, attempt);
+			return outcome;
+		});
+		// Tracked until its completion handler ran, so a release waiting for it resumes only after that.
+		const sent: SentAttach = {
+			socket,
+			done: settled.then(() => {
+				entry.attaches.delete(sent);
+				this.#dropIfEmpty(entry);
+			}),
+		};
+		entry.attaches.add(sent);
+		const cancellation = Promise.withResolvers<AttachOutcome>();
+		// Discard stops the waiters without dropping the extension RPC's late result.
+		const attempt: AttachAttempt = {
+			entry,
+			rev0,
+			generation,
+			socket,
+			auth,
+			waiter: Promise.race([settled, cancellation.promise]),
+			cancel: () => cancellation.resolve(NOT_ATTACHED),
+			cancelled: false,
+			retryAfterDiscard: false,
+		};
+		tab.attempt = attempt;
+		consumer.attempt = attempt;
+		return await attempt.waiter;
+	}
+
+	/**
+	 * An attempt's RPC settled: clear the object's pointer if it is still this attempt's, then retry a revived tab
+	 * whose canceled attempt a revival joined, under the attempt's own authority, checked again here. An obsolete or
+	 * old-run object is never retried, and no other attempt's retry demand is consumed.
+	 */
+	#finishAttempt(tab: TabState, attempt: AttachAttempt): void {
+		if (tab.attempt === attempt) tab.attempt = null;
+		if (!attempt.retryAfterDiscard || tab.discarded || this.#refusal(attempt.auth)) return;
+		this.#attachForAutoAttach(tab, attempt.auth);
+	}
+
+	// ---- send authority -----------------------------------------------------------
+
+	/** `tab`'s authority as an operation about it starts: its object, run and removed id, and the current socket. */
+	#tabAuthority(tab: TabState, scope: "origin" | "run"): SendAuthority {
+		return { ...this.#runAuthority(tab), scope, tab };
+	}
+
+	/** Authority for `tab`'s key in its run, without the object check: a release, or a tab-wide switch of the key. */
+	#runAuthority(tab: TabState): SendAuthority {
+		const inst = this.#instances.get(tab.instanceId);
+		if (!inst) throw new NotConnectedError();
+		return {
+			inst,
+			code: tab.extCode,
+			socket: inst.socket,
+			named: inst.browserSession !== "",
+			scope: "run",
+			tabId: tab.tabId,
+		};
+	}
+
+	/** A browser-wide request's authority (a create, a downloads setting or name): this instance's run and socket. */
+	#instanceAuthority(inst: ExtInstance, scope: "origin" | "run"): SendAuthority {
+		return { inst, code: inst.code, socket: inst.socket, named: inst.browserSession !== "", scope };
+	}
+
+	/** A reconciling hello's own authority over one of its survivors. */
+	#helloAuthority(inst: ExtInstance, socket: RelaySocket, tab: TabState): SendAuthority {
+		return {
+			inst,
+			code: inst.code,
+			socket,
+			named: inst.browserSession !== "",
+			scope: "origin",
+			tab,
+			tabId: tab.tabId,
+		};
+	}
+
+	/** A page session's command authority as the command arrives: its tab's object; none once the tab is gone. */
+	#sessionAuthority(ref: SessionRef): SendAuthority | undefined {
+		const tab = this.#tabs.get(ref.tabKey);
+		return tab && this.#tabAuthority(tab, "origin");
+	}
+
+	/**
+	 * The one send fence: why `auth` may not send now, or null. In order: the operation's own socket is gone (its
+	 * first loss, or not connected for one begun offline), its named run changed, its tab id was removed in the run,
+	 * its object was replaced, or no socket is connected at all.
+	 */
+	#refusal(auth: SendAuthority): Error | null {
+		const { inst } = auth;
+		if (inst.socket !== auth.socket && (auth.scope === "origin" || !auth.named)) {
+			const lost = auth.socket ? this.#socketLoss.get(auth.socket) : undefined;
+			return lost ?? new NotConnectedError();
+		}
+		if (inst.code !== auth.code) return new StaleSendError("run");
+		if (auth.tabId !== undefined && inst.removedTabIds.has(auth.tabId)) return new StaleSendError("removed");
+		if (auth.tab && this.#tabs.get(auth.tab.tabKey) !== auth.tab) return new StaleSendError("object");
+		if (!inst.socket) return new NotConnectedError();
+		return null;
 	}
 
 	#eligible(tab: TabState): boolean {
@@ -2900,13 +4110,6 @@ export class RelayBridge {
 		conn.socket.send(JSON.stringify({ sessionId, method, params }));
 	}
 
-	/** The extension instance a tab belongs to; throws if the browser vanished. */
-	#instanceFor(tab: TabState): ExtInstance {
-		const inst = this.#instances.get(tab.instanceId);
-		if (!inst) throw new Error("relay extension is not connected");
-		return inst;
-	}
-
 	/**
 	 * Answer `OMP.armDownloads` (`{ targetId, armed, wait?, frames?, filename? }`) from the worker driving the tab. Arming (a wait
 	 * or a run in flight) lets Chrome's downloads that fit the tab be attributed to it. A wait also lets the tab's site
@@ -2917,6 +4120,9 @@ export class RelayBridge {
 		const found = this.#downloadTab(conn, msg);
 		if (!found) return;
 		const { tab, inst } = found;
+		// The command's authority as it arrives: the setting it asks for after the naming switch reaches no later socket
+		// and no object that replaced the tab.
+		const auth = this.#tabAuthority(tab, "origin");
 		const params = msg.params ?? {};
 		const armed = params.armed === true;
 		const wait = armed && params.wait === true;
@@ -2944,7 +4150,7 @@ export class RelayBridge {
 		}
 		let setting: unknown = null;
 		try {
-			setting = await this.#rpc({ op: "allowDownloads", url: tab.url }, inst);
+			setting = await this.#rpc(auth, { op: "allowDownloads", url: tab.url });
 		} catch (err) {
 			// The wait goes on without it; Chrome may still ask the user.
 			this.#log("automatic downloads setting failed", {
@@ -2992,7 +4198,9 @@ export class RelayBridge {
 		}
 		try {
 			const settings = await Promise.all(
-				instances.map(inst => this.#rpc({ op: "allowDownloads", url: origin }, inst)),
+				instances.map(inst =>
+					this.#rpc(this.#instanceAuthority(inst, "origin"), { op: "allowDownloads", url: origin }),
+				),
 			);
 			this.#reply(conn, msg, { settings });
 		} catch (err) {
@@ -3012,7 +4220,7 @@ export class RelayBridge {
 		if (active) this.#namingInstances.add(instanceId);
 		else this.#namingInstances.delete(instanceId);
 		try {
-			await this.#rpc({ op: "nameDownloads", active }, inst);
+			await this.#rpc(this.#instanceAuthority(inst, "origin"), { op: "nameDownloads", active });
 		} catch (err) {
 			this.#log("download naming switch failed", { error: err instanceof Error ? err.message : String(err) });
 		}
@@ -3077,9 +4285,11 @@ export class RelayBridge {
 		const inst = this.#instances.get(shown.instanceId);
 		if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
 		this.#log("downloading the PDF a tab shows", { tabKey, url: redactUrlForLog(pdf.url) });
-		void this.#rpc({ op: "download", tabId: shown.tabId, url: pdf.url }, inst).catch(err => {
-			this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
-		});
+		void this.#rpc(this.#tabAuthority(shown, "origin"), { op: "download", tabId: shown.tabId, url: pdf.url }).catch(
+			err => {
+				this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
+			},
+		);
 	}
 
 	/** Connections that drive `tabKey`: they claimed it, or hold a page session on it. */
@@ -3120,7 +4330,11 @@ export class RelayBridge {
 		const filename = owner.kind === "tab" ? this.#downloadNames.get(owner.tabKey) : undefined;
 		// A name is for one download; the wait asks again for the next.
 		if (filename !== undefined && owner.kind === "tab") this.#downloadNames.delete(owner.tabKey);
-		void this.#rpc({ op: "nameDownload", downloadId: id, ...(filename === undefined ? {} : { filename }) }, inst)
+		void this.#rpc(this.#instanceAuthority(inst, "origin"), {
+			op: "nameDownload",
+			downloadId: id,
+			...(filename === undefined ? {} : { filename }),
+		})
 			.catch(err => {
 				this.#log("download naming failed", { id, error: err instanceof Error ? err.message : String(err) });
 			})
@@ -3143,17 +4357,38 @@ export class RelayBridge {
 		this.#heldTabEvents.set(tabKey, held.slice(-HELD_TAB_EVENTS));
 	}
 
+	/**
+	 * Send one physical request under `auth`, the authority its operation took before its first await. Synchronous, so
+	 * it adds no promise hop: the fence refuses a request whose socket, run, removed id or object is no longer current
+	 * with a rejected promise, never a throw, and nothing else happens. Then `commit`, if given, reads what the request
+	 * still needs and publishes its own state in the same synchronous block as the send: it runs only for an admitted
+	 * request, and `false` skips it, which resolves `undefined` with nothing sent. Only then are the id, timer and
+	 * pending entry registered and the frame sent; a send that throws removes them again and rejects with a
+	 * {@link TransportSendError} that keeps the thrown error's message.
+	 */
 	#rpc(
+		auth: SendAuthority,
 		req: RelayRpcRequest,
-		inst: ExtInstance,
 		timeoutMs = RPC_TIMEOUT_MS,
 		onLateResult?: (result: unknown) => void,
+		commit?: (call: Promise<unknown>) => boolean,
 	): Promise<unknown> {
-		if (!inst.socket) return Promise.reject(new Error("relay extension is not connected"));
-		const id = ++this.#rpcSeq;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+		const refused = this.#refusal(auth);
+		if (refused) {
+			reject(refused);
+			return promise;
+		}
+		if (commit && !commit(promise)) {
+			resolve(undefined);
+			return promise;
+		}
+		const inst = auth.inst;
+		// The fence admitted the request, so the instance has a socket.
+		const socket = inst.socket!;
+		const id = ++this.#rpcSeq;
+		const key = `${inst.instanceId}:${id}`;
 		const timer = setTimeout(() => {
-			const key = `${inst.instanceId}:${id}`;
 			this.#pendingRpc.delete(key);
 			if (onLateResult) {
 				const expiry = setTimeout(() => {
@@ -3165,43 +4400,105 @@ export class RelayBridge {
 			}
 			reject(new RpcTimeoutError(`extension rpc '${req.op}' timed out after ${timeoutMs}ms`));
 		}, timeoutMs);
-		this.#pendingRpc.set(`${inst.instanceId}:${id}`, {
-			resolve,
-			reject,
-			timer,
-		});
-		// Only in a tab omp drives may the extension empty another extension's frames to get past Chrome's refusal.
-		const sent =
-			req.op === "attach" || req.op === "send"
-				? {
-						...req,
-						clearForeignFrames: this.#claimed(tabKeyOf(inst.code, req.tabId)),
-					}
-				: req;
-		inst.socket.send(JSON.stringify({ t: "rpc", id, ...sent } satisfies RelayToExtMessage));
+		this.#pendingRpc.set(key, { resolve, reject, timer });
 		// A pending call defers an extension update (see #reloadBlocker): retry it once the call and its cleanup settle.
 		void promise
 			.catch(() => undefined)
 			.then(() => {
 				if (this.#conns.size === 0) void this.#updateIdleExtensions();
 			});
+		// Only in a tab omp drives may the extension empty another extension's frames to get past Chrome's refusal.
+		const sent =
+			req.op === "attach" || req.op === "send"
+				? { ...req, clearForeignFrames: this.#claimed(tabKeyOf(inst.code, req.tabId)) }
+				: req;
+		try {
+			socket.send(JSON.stringify({ t: "rpc", id, ...sent } satisfies RelayToExtMessage));
+		} catch (err) {
+			// Nothing reached the extension: no deadline or pending entry may outlive this request, and its failure is
+			// the transport's, never an answer from Chrome.
+			clearTimeout(timer);
+			this.#pendingRpc.delete(key);
+			reject(new TransportSendError(err));
+		}
 		return promise;
 	}
 
 	/**
-	 * Close a tab omp opened. The extension retries a close Chrome refuses before answering, so the caller holds
-	 * its relay lease through the retry. One whose close still fails (its browser offline, the socket dropping
-	 * mid-call, or Chrome refusing every try) is closed at that browser's next hello, unless the user closed it.
+	 * Close a tab omp opened, under `auth`, the authority of the operation that decided to close it, and `closeUrl`, the
+	 * page it meant to close, captured as it decided. Its owner is the object the close is for: `auth.tab`, else the
+	 * key's object as the close begins, before any await. The extension retries a close Chrome refuses before answering,
+	 * so the caller holds its relay lease through the retry. Only an admitted close marks its tab closing, while it is
+	 * pending and once it succeeded; another close's failure never clears that. A close that fails (Chrome refusing every
+	 * try, a timeout, its socket lost, or begun offline) is queued with its URL and owner for that browser's next hello,
+	 * unless the key shows another owner's object by then: one that is not the owner and that the hello whose new
+	 * socket lost this close's socket did not restore. A stale one (its object replaced, its id removed, its named run
+	 * ended) is not queued. The next hello closes the queued tab only if it still shows that URL and is the owner or an
+	 * object that same hello restored. One whose socket a new socket replaced is retried at once on the replacing
+	 * socket, while the queue holds this close's own entry and the key shows its URL: as this same close when nothing
+	 * was sent, else as that close's own cleanup; a refused retry leaves the entry for the next hello. This checks no
+	 * session holder or claim, so an explicit close of a held tab still goes out: a caller that must spare a held tab
+	 * checks that before it calls.
 	 */
-	async #closeTab(key: string, tabId: number, inst: ExtInstance): Promise<void> {
-		const tab = this.#tabs.get(key);
-		if (tab) tab.closing = true;
+	async #closeTab(key: string, tabId: number, auth: SendAuthority, closeUrl: string): Promise<void> {
+		const intent: CloseIntent = { url: closeUrl, owner: auth.tab ?? this.#tabs.get(key) };
+		const admission: { sent: boolean; tab: TabState | undefined; socket: RelaySocket | null } = {
+			sent: false,
+			tab: undefined,
+			socket: null,
+		};
 		try {
-			await this.#rpc({ op: "removeTab", tabId }, inst);
+			await this.#rpc(auth, { op: "removeTab", tabId }, RPC_TIMEOUT_MS, undefined, () => {
+				admission.sent = true;
+				admission.socket = auth.inst.socket;
+				admission.tab = auth.tab ?? this.#tabs.get(key);
+				if (admission.tab) admission.tab.closes++;
+				return true;
+			});
+			if (admission.tab) {
+				admission.tab.closed = true;
+				admission.tab.closes--;
+			}
 		} catch (err) {
-			// The tab stays open, so a later detach is Chrome's own again.
-			if (tab) tab.closing = false;
-			this.#closeOnHello.set(key, tab?.url ?? "");
+			// This close no longer holds its tab closing: a later detach is Chrome's own again, unless another close
+			// of the tab is pending or succeeded.
+			if (admission.tab) admission.tab.closes--;
+			const inst = auth.inst;
+			if (err instanceof StaleSendError || inst.code !== auth.code || inst.removedTabIds.has(tabId)) throw err;
+			// Another owner's object holds the key: a queued close must never reach it. An object the hello whose new
+			// socket lost this close's socket restored is this tab, back under that hello.
+			const current = this.#tabs.get(key);
+			if (
+				current &&
+				current !== intent.owner &&
+				!(err instanceof ExtensionSocketLostError && err.by > 0 && current.restoredBy === err.by)
+			)
+				throw err;
+			this.#closeOnHello.set(key, intent);
+			// The socket that failed this close was replaced by another adopted one: drain this close's own queue entry
+			// there now, once, if the key still shows the same page in the same run. A failed retry queues again, and
+			// retries only after yet another replacement.
+			const failed = admission.sent ? admission.socket : auth.socket;
+			const replacing = inst.socket;
+			if (!(err instanceof ExtensionSocketLostError) || !replacing || replacing === failed) throw err;
+			if (this.#closeOnHello.get(key) !== intent || current?.url !== closeUrl) throw err;
+			this.#closeOnHello.delete(key);
+			const retry = this.#closeTab(
+				key,
+				tabId,
+				{
+					inst,
+					code: inst.code,
+					socket: replacing,
+					named: inst.browserSession !== "",
+					scope: "run",
+					tab: current,
+					tabId,
+				},
+				closeUrl,
+			);
+			if (!admission.sent) return await retry;
+			void retry.catch(() => undefined);
 			throw err;
 		}
 	}
