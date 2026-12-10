@@ -382,9 +382,9 @@ describe("GitProtocolHandler", () => {
 		expect(twoDot.content).toContain("Add unified selector");
 		expect(twoDot.content).not.toContain("Update README on main");
 
-		const threeDot = await resolve("git://log/main...feat/unified-selector");
-		expect(threeDot.content).toContain("Add unified selector");
-		expect(threeDot.content).not.toContain("Initial commit");
+		await expect(resolve("git://log/main...feat/unified-selector")).rejects.toThrow(
+			"use 'git://log/main..feat/unified-selector' instead",
+		);
 
 		const byPath = await resolve("git://log?path=src-file.ts");
 		expect(byPath.content).toContain("Add src-file needle");

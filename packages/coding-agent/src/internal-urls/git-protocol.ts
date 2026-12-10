@@ -39,7 +39,6 @@ import type {
 } from "./types";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const INLINE_PATCH_BYTES = 64 * 1024;
 const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;
@@ -513,17 +512,26 @@ async function resolveCommit(
 	}
 
 	const { statOnly, files } = parseDiffQuery(url);
-	const diffBase = details.parents[0] ?? EMPTY_TREE_SHA;
+	const diffBase = details.parents[0];
 	const diffOptions: VcsDiffOptions = {
 		base: diffBase,
 		head: details.sha,
+		maxBytes: MAX_RENDERED_PATCH_BYTES,
+		maxInputBytes: MAX_DIFF_INPUT_BYTES,
+		skipLargeFiles: true,
 		...(files.length > 0 ? { files } : {}),
 	};
-	const [stats, patchSection] = await Promise.all([
-		repo.numstat(diffOptions, signal).catch(() => [] as VcsNumstatEntry[]),
+	const [statsResult, patchResult] = await Promise.all([
+		repo.numstat(diffOptions, signal).then(
+			stats => ({ ok: true as const, stats }),
+			err => ({ ok: false as const, err }),
+		),
 		statOnly
-			? Promise.resolve({ lines: [] as string[], notes: [] as string[] })
-			: renderPatchSection(repo, diffOptions, context, signal),
+			? Promise.resolve({ ok: true as const, section: { lines: [] as string[], notes: [] as string[] } })
+			: renderPatchSection(repo, diffOptions, context, signal).then(
+					section => ({ ok: true as const, section }),
+					err => ({ ok: false as const, err }),
+				),
 	]);
 
 	const subject = commitSubject(details.message);
@@ -532,17 +540,34 @@ async function resolveCommit(
 		: `# Commit \`${shortSha(details.sha)}\``;
 	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
 
-	const statLines = formatNumstat(stats);
-	if (statLines.length > 0) {
-		lines.push("", "## Stats", ...statLines);
-	} else if (files.length > 0) {
-		lines.push("", `No changes matching path filter: ${files.map(file => `\`${file}\``).join(", ")}.`);
+	const notes: string[] = [];
+	if (statsResult.ok) {
+		const statLines = formatNumstat(statsResult.stats);
+		if (statLines.length > 0) {
+			lines.push("", "## Stats", ...statLines);
+		} else if (files.length > 0) {
+			lines.push("", `No changes matching path filter: ${files.map(file => `\`${file}\``).join(", ")}.`);
+		}
+	} else if (details.parents.length > 0) {
+		lines.push("", "## Stats", "[Stats unavailable (shallow commit boundary or diff error).]");
+		notes.push("Stats unavailable");
+	} else {
+		throw statsResult.err;
 	}
-	lines.push(...patchSection.lines);
+
+	if (patchResult.ok) {
+		notes.push(...patchResult.section.notes);
+		lines.push(...patchResult.section.lines);
+	} else if (details.parents.length > 0) {
+		lines.push("", "## Patch", "[Patch unavailable (shallow commit boundary or diff error).]");
+		notes.push("Patch unavailable");
+	} else {
+		throw patchResult.err;
+	}
 
 	return buildResource(url, lines.join("\n"), {
 		immutable: FULL_SHA_RE.test(rev),
-		notes: patchSection.notes,
+		notes,
 	});
 }
 
@@ -600,28 +625,50 @@ async function resolveDiff(
 		options.files = files;
 	}
 
+	const numstatOptions: VcsDiffOptions = {
+		...options,
+		maxBytes: MAX_RENDERED_PATCH_BYTES,
+		maxInputBytes: MAX_DIFF_INPUT_BYTES,
+		skipLargeFiles: true,
+	};
 	let stats: VcsNumstatEntry[];
+	let statsUnavailable = false;
 	if (mode === "uncommitted" || mode === "staged") {
 		try {
-			stats = await repo.numstat(options, signal);
+			stats = await repo.numstat(numstatOptions, signal);
 		} catch (err) {
 			if (signal?.aborted) throw err;
-			const headState = await repo.head(signal).catch(() => null);
-			if (headState && headState.commit === undefined) {
+			if (vcs.isVcsError(err) && err.code === "OutputTooLarge") {
 				stats = [];
+				statsUnavailable = true;
 			} else {
-				throw err;
+				const headState = await repo.head(signal).catch(() => null);
+				if (headState && headState.commit === undefined) {
+					stats = [];
+				} else {
+					throw err;
+				}
 			}
 		}
 	} else {
-		stats = await repo.numstat(options, signal);
+		try {
+			stats = await repo.numstat(numstatOptions, signal);
+		} catch (err) {
+			if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+			stats = [];
+			statsUnavailable = true;
+		}
 	}
 	const lines: string[] = [`# ${heading}`, ""];
-	if (stats.length === 0) {
+	if (!statsUnavailable && stats.length === 0) {
 		lines.push("No changes.");
 		return buildResource(url, lines.join("\n"), { immutable });
 	}
-	lines.push(...formatNumstat(stats));
+	if (statsUnavailable) {
+		lines.push("[Stats unavailable: diff exceeds limits.]");
+	} else {
+		lines.push(...formatNumstat(stats));
+	}
 	if (statOnly) {
 		return buildResource(url, lines.join("\n"), { immutable });
 	}
@@ -647,11 +694,15 @@ async function resolveUpstreamStatus(
 	const label = remote === "." ? mergeShort : `${remote}/${mergeShort}`;
 	const upstreamSha = await repo.resolveRef(trackingRef, signal).catch(() => null);
 	if (!upstreamSha) return null;
-	const [aheadList, behindList] = await Promise.all([
-		repo.revListRange(upstreamSha, head.commit, signal).catch(() => [] as string[]),
-		repo.revListRange(head.commit, upstreamSha, signal).catch(() => [] as string[]),
-	]);
-	return { label, ahead: aheadList.length, behind: behindList.length };
+	try {
+		const [aheadList, behindList] = await Promise.all([
+			repo.revListRange(upstreamSha, head.commit, signal),
+			repo.revListRange(head.commit, upstreamSha, signal),
+		]);
+		return { label, ahead: aheadList.length, behind: behindList.length };
+	} catch {
+		return null;
+	}
 }
 
 async function resolveStatus(
@@ -785,12 +836,9 @@ async function resolveLog(
 			base = range.base;
 			rev = range.head;
 		} else if (range?.kind === "merge-base") {
-			const mergeBase = await repo.mergeBase(range.base, range.head, signal).catch(() => null);
-			if (!mergeBase) {
-				throw new Error(`git://log/${target}: no merge base between '${range.base}' and '${range.head}'`);
-			}
-			base = mergeBase;
-			rev = range.head;
+			throw new Error(
+				`git://log/${target}: symmetric-difference '...' is not supported; use 'git://log/${range.base}..${range.head}' instead`,
+			);
 		} else {
 			rev = target;
 		}
