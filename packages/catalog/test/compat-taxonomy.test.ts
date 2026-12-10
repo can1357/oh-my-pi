@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { billingVariantPlain, classifyModel, collapseVariantId, routingVariantPlain } from "../src/compat/taxonomy";
+import {
+	billingVariantPlain,
+	classifyModel,
+	collapseVariantId,
+	referenceMarkerPlain,
+	routingVariantPlain,
+} from "../src/compat/taxonomy";
 import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
@@ -105,6 +111,14 @@ describe("collapse and variant vocabulary", () => {
 		expect(routingVariantPlain("openai", "gpt-5.6-luna-wm")).toBeUndefined();
 		expect(billingVariantPlain("gpt-5.5-pro-free")).toBe("gpt-5.5-pro");
 		expect(billingVariantPlain("-free")).toBeUndefined();
+	});
+
+	test("reference-only markers strip after either separator", () => {
+		expect(referenceMarkerPlain("qwen4-35b-a3b:tee")).toBe("qwen4-35b-a3b");
+		expect(referenceMarkerPlain("Qwen3.8-27B-TEE")).toBe("Qwen3.8-27B");
+		expect(referenceMarkerPlain("deepseek-v4.1-flash-1017-maas")).toBe("deepseek-v4.1-flash-1017");
+		expect(referenceMarkerPlain("guarantee")).toBeUndefined();
+		expect(referenceMarkerPlain("-tee")).toBeUndefined();
 	});
 
 	test("collapse assigns effort tier from the declared suffix", () => {

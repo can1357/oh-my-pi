@@ -506,6 +506,23 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 }
 
 /**
+ * Strips a declared reference-only trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves. Only for
+ * lookups that already treat the marked row as that model (bundled metadata,
+ * catalog metrics, the frontier chart); canonical coalescing keeps it apart.
+ */
+export function referenceMarkerPlain(wireModel: string): string | undefined {
+	const lower = wireModel.toLowerCase();
+	for (const marker of rules.taxonomy.discovery.referenceOnlyTrailingMarkers) {
+		const split = wireModel.length - marker.length - 1;
+		if (split <= 0 || !lower.endsWith(marker)) continue;
+		const separator = wireModel[split];
+		if (separator === "-" || separator === ":") return wireModel.slice(0, split);
+	}
+	return undefined;
+}
+
+/**
  * Returns the plain wire identifier when `wireModel` is a declared
  * provider-scoped routing variant (`gpt-5.6-luna-wm` → `gpt-5.6-luna`).
  */
