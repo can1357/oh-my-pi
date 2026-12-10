@@ -29,6 +29,7 @@
 - Parallel-task planning and memory recall state their judging guidance once per judge request instead of in every question, so those requests carry fewer input tokens
 - The judgment answer cache keeps the newest 10,000 answers of each question (across judge models) instead of growing without bound; older answers and states no longer referenced are pruned in the background, and `find` answers cached before this release count toward their question
 - The judgment answer cache (`~/.omp/cache/judgment-cache.db`) stores each model and question once and compresses judged states, so it takes about a third of the disk space; the daemon migrates an existing cache in the background and reclaims the freed space
+- The jobs sheet's output follows the file or pipe a background command writes into while its own output stays quiet (`just e2e > e2e.log 2>&1` shows `e2e.log` as it grows); picking a source from the menu holds it until Follow live
 
 ### Fixed
 
