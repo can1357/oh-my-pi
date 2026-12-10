@@ -861,7 +861,7 @@ describe("YieldTool", () => {
 			// Valid submissions did not consume the budget.
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				"Output does not match schema",
+				/Output does not match schema.*constraint is dropped/s,
 			);
 			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
 			expect(override.details).toEqual({
@@ -899,6 +899,7 @@ describe("YieldTool", () => {
 			expect(text).toMatch(/fails the schema/);
 			expect(text).toMatch(/later `yield` replaces it/);
 			expect(text).toMatch(/whole result in `data`/);
+			expect(text).toMatch(/single-value field/);
 			expect(text).toMatch(/run fails with a schema violation/);
 		});
 
