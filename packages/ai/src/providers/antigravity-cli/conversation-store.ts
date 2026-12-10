@@ -112,7 +112,8 @@ export async function deleteConversation(geminiDir: string, id: string): Promise
 /**
  * Open an existing agy store for reading. Not `readonly`: when agy exits, SQLite unlinks `-wal`/`-shm`,
  * and Apple's system SQLite cannot rebuild the WAL index on a read-only handle (`SQLITE_CANTOPEN`).
- * Callers only SELECT or `VACUUM INTO` another file, so the source store is never written.
+ * Callers only SELECT or `VACUUM INTO` another file, so the source rows are never modified; SQLite may
+ * recreate the empty `-wal`/`-shm` sidecars, which `deleteConversation` already removes.
  */
 function openStore(store: string): Database {
 	return new Database(store, { create: false });
