@@ -2406,7 +2406,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 ## AMD Token Lab (`amd-tokenlab`)
 
-AMD Token Lab is the AMD AI Developer Program's free beta inference service: OpenAI-compatible Chat Completions at `https://api.tokenlab.amd.com/v1` with streaming and tool calls (no Responses API). Each key has a rate limit and a usage-point allowance; see [notebooks.amd.com/tokenlab](https://notebooks.amd.com/tokenlab).
+AMD Token Lab is the AMD AI Developer Program's free inference service: OpenAI-compatible Chat Completions at `https://api.tokenlab.amd.com/v1` with streaming and tool calls (no Responses API). Each key has a rate limit and a usage-point allowance; see [notebooks.amd.com/tokenlab](https://notebooks.amd.com/tokenlab).
 
 ### Special casings
 
