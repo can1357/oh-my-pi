@@ -350,7 +350,7 @@ describe("YieldTool", () => {
 		it("rejects a data-less terminal type with no submitted sections, then aborts instead of retrying forever", async () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			await expect(tool.execute("call-empty-finalize", { type: "result" } as never)).rejects.toThrow(
-				/only finalizes previously submitted sections, and none were submitted/,
+				/only finalizes sections submitted since the last complete result, and none were submitted since/,
 			);
 			for (let attempt = 0; attempt < 2; attempt++) {
 				await expect(tool.execute("call-empty-retry", { type: "result" } as never)).rejects.toThrow(
@@ -382,7 +382,10 @@ describe("YieldTool", () => {
 			const tool = makeTool(FINDINGS_SCHEMA);
 			await tool.execute("call-section", { type: ["findings"], data: "one finding" });
 			await tool.execute("call-complete", { data: { findings: ["complete"] } });
-			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow(/none were submitted/);
+			// S0 was submitted, but before the complete result that replaced it.
+			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow(
+				"only finalizes sections submitted since the last complete result, and none were submitted since. Send the result in `data`.",
+			);
 			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
 			const finalize = await tool.execute("call-finalize-later", { type: "result" });
 			expect(finalize.details?.status).toBe("success");

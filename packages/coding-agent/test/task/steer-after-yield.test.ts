@@ -144,7 +144,13 @@ async function runSteered(
 			return normalizeImages(images, options);
 		});
 
-		const result = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "continue", artifactsDir });
+		const result = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: AGENT,
+			message: "continue",
+			artifactsDir,
+			outputSchema,
+		});
 		unsubscribe();
 
 		const ref = AgentRegistry.global().get(AGENT_ID);
@@ -170,7 +176,7 @@ it("settles on the steered yield even when message preparation outlasts the earl
 	});
 }, 30_000);
 
-it("replaces a complete pre-steer result with the sections sent after the steer", async () => {
+it("replaces a complete pre-steer result with the sections sent after the steer, under a structured follow-up", async () => {
 	const schema = {
 		type: "object",
 		properties: { notes: { type: "string" } },
