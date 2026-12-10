@@ -1,6 +1,6 @@
 import * as AIError from "./error";
-import type { AssistantMessage } from "./types";
-import { createDispatchRefusalFence } from "./utils/transport-fetch";
+import type { AssistantMessage, FetchImpl } from "./types";
+import { rootDispatchOptions } from "./utils/transport-fetch";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
@@ -89,6 +89,12 @@ export interface OneshotRetryOptions {
 	 * admission is not called again.
 	 */
 	beforeDispatch?: () => void;
+	/**
+	 * The completion's `fetch`. One built by `transportFetch` with admissions retained from an earlier pass roots the
+	 * request as `beforeDispatch` does: `run` receives the root's admission even with no `beforeDispatch`, and a refusal
+	 * by a retained admission ends the request, unretried, with its value.
+	 */
+	fetch?: FetchImpl;
 }
 
 export interface OneshotRetryInfo {
@@ -165,8 +171,9 @@ function sleep(delayMs: number, signal?: AbortSignal): Promise<void> {
  * (what the raw HTTP helpers produce). A non-retryable failure is returned or
  * rethrown unchanged, so existing caller error handling keeps working — this
  * only removes the *first-blip* failure mode. With `options.beforeDispatch`,
- * `run` receives the request root's admission for its attempt; a refusal by it
- * is rethrown as the refused value before any classification.
+ * or an `options.fetch` that retained admissions, `run` receives the request
+ * root's admission for its attempt; a refusal by any of them is rethrown as
+ * the refused value before any classification.
  */
 export async function retryTransientCompletion(
 	run: (attempt: number, beforeDispatch: (() => void) | undefined) => Promise<AssistantMessage>,
@@ -176,8 +183,9 @@ export async function retryTransientCompletion(
 	const baseDelayMs = options?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
 	const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
 	const signal = options?.signal;
-	// One root for every attempt: an attempt's refusal ends the request, and no later attempt calls the admission.
-	const root = options?.beforeDispatch ? createDispatchRefusalFence(options.beforeDispatch, signal) : undefined;
+	// One root for every attempt, over the completion's admission and those its fetch retained: an attempt's refusal ends
+	// the request, and no later attempt calls an admission.
+	const { root } = rootDispatchOptions(options, signal);
 
 	for (let attempt = 1; ; attempt++) {
 		let message: AssistantMessage | undefined;

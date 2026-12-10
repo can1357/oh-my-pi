@@ -1205,6 +1205,207 @@ describe("advisor memory context", () => {
 		},
 	);
 
+	// Failure mode: a refusal by the model call's memory hook, before any stream exists, ends its turn only while its
+	// text reads as the refusal: a refusal the session's secret masking rewrote is retried, falls back, compacts or lets
+	// a session_stop hook continue the refused operation; or the explicit next prompt loses the refused turn's input.
+	it.each(["as written", "masked by a session secret"] as const)(
+		"ends a memory-hook refusal %s on its recorded refusal, then sends repaired memory with the retained input",
+		async text => {
+			tempDir = TempDir.createSync("pi-memory-hook-refusal-record-");
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "RETAINED-TOOL-OUTPUT");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair();
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-HOOK-REFUSAL-MEMORY");
+			const continuation = "STOP-HOOK-CONTINUATION";
+			const stops: unknown[] = [];
+			const hook: ExtensionFactory = pi => {
+				pi.on("session_stop", event => {
+					stops.push(event.last_assistant_message);
+					// A turn the hook starts now would send: the next repair succeeds.
+					repair.failing = false;
+					return stops.length > 1 ? undefined : { continue: true, additionalContext: continuation };
+				});
+			};
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				extensions: [hook],
+				overrides: {
+					"compaction.enabled": true,
+					"retry.enabled": true,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 2,
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { [`${model.provider}/${model.id}`]: ["anthropic/claude-haiku-4-5"] },
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			if (text === "masked by a session secret") await advised.registerNamedSecret("memory-refusal", MEMORY_REFUSAL);
+			const served = advised.model?.id;
+			const automatic: string[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_retry_start" || event.type === "auto_compaction_start") automatic.push(event.type);
+			});
+			clearOnSend = true;
+			await advised.prompt("Refused after its tool call.");
+			await advised.waitForIdle();
+			const refused = advised.messages.at(-1);
+			expect(requests).toHaveLength(1);
+			expect(stops).toHaveLength(1);
+			expect(automatic).toEqual([]);
+			expect(advised.model?.id).toBe(served);
+			expect(refused).toMatchObject({ role: "assistant", stopReason: "error", errorDispatchRefused: true });
+			expect(isMemoryRefusal(refused)).toBe(text === "as written");
+			await advised.prompt("After publication.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).not.toContain("CLEARED-HOOK-REFUSAL-MEMORY");
+			expect(requests[1]).not.toContain(continuation);
+			expect(requests[1]).toContain("RETAINED-TOOL-OUTPUT");
+		},
+	);
+
+	// Failure mode: memory goes stale after the model call's memory hook admitted it, and the SDK's request capture
+	// refuses the request before the stream's refusal callback exists: nothing records the refusal, so the turn ends
+	// as a failure that recovery recognises only by its text.
+	it("records a refusal at the SDK request capture, before any stream callback, as the run's refusal", async () => {
+		tempDir = TempDir.createSync("pi-memory-capture-refusal-record-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-CAPTURE-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.modelFallback": false },
+		});
+		advised.setAdvisorEnabled(false);
+		let clearAtCall = true;
+		// Registered after the session's own memory hook: the call's memory admission passed before the clear lands.
+		// The repair succeeds, so any automatic second attempt of the refused call would send.
+		advised.agent.addBeforeModelCallHook(async () => {
+			if (!clearAtCall) return;
+			clearAtCall = false;
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		});
+		const retries: string[] = [];
+		advised.subscribe(event => {
+			if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+		});
+		await advised.prompt("Refused at its request capture.");
+		await advised.waitForIdle();
+		expect(requests).toHaveLength(0);
+		expect(retries).toEqual([]);
+		expect(advised.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorDispatchRefused: true,
+		});
+		await advised.prompt("After publication.");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).not.toContain("CLEARED-CAPTURE-MEMORY");
+		expect(requests[0]).toContain("Refused at its request capture.");
+	});
+
+	// Failure mode: a queued follow-up's memory refusal ends the running turn, but that turn records no refusal, so
+	// recovery and stop hooks recognise it only by its text.
+	it("ends the turn of a memory-refused queued follow-up on its recorded refusal", async () => {
+		tempDir = TempDir.createSync("pi-memory-queued-refusal-record-");
+		const live: { session?: AgentSession } = {};
+		const repair = failingRepair();
+		let clearOnSend = true;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!clearOnSend || !advised) return undefined;
+				clearOnSend = false;
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				await advised.followUp("Queued follow-up after the clear.");
+				return undefined;
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-QUEUED-RECORD-MEMORY");
+		const { session: advised } = await startAdvised("local", { inMemory: true });
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("Running turn.");
+		await advised.waitForIdle();
+		expect(requests).toHaveLength(1);
+		expect(repair.refused).toBe(1);
+		expect(advised.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorDispatchRefused: true,
+		});
+		expect(advised.agent.hasQueuedMessages()).toBe(true);
+	});
+
+	// Failure mode: the user cancels a model call while its memory hook waits on the repair, the repair then fails, and
+	// the cancelled turn is recorded as refused instead of cancelled.
+	it("ends a memory-hook wait cancelled before its repair failed as cancelled, recording no refusal", async () => {
+		tempDir = TempDir.createSync("pi-memory-hook-cancelled-");
+		const notes = tempDir.join("notes.txt");
+		await Bun.write(notes, "Tool output.");
+		const live: { session?: AgentSession } = {};
+		const entered = Promise.withResolvers<void>();
+		const releaseRepair = Promise.withResolvers<void>();
+		let holdRepair = false;
+		const build = localBackend.buildDeveloperInstructions;
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			if (!holdRepair) return build.apply(localBackend, args);
+			holdRepair = false;
+			entered.resolve();
+			await releaseRepair.promise;
+			throw new Error("memory repair unavailable");
+		});
+		let clearOnSend = false;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!clearOnSend || !advised) return undefined;
+				clearOnSend = false;
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				holdRepair = true;
+				return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-CANCELLED-HOOK-MEMORY");
+		const { session: advised } = await startAdvised("local", {
+			inMemory: true,
+			overrides: { "retry.enabled": true, "retry.baseDelayMs": 1 },
+		});
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		clearOnSend = true;
+		const prompting = advised.prompt("Cancelled at its memory hook.");
+		await entered.promise;
+		await advised.abort();
+		releaseRepair.resolve();
+		await prompting;
+		await advised.waitForIdle();
+		const cancelled = advised.agent.state.messages.at(-1);
+		expect(requests).toHaveLength(1);
+		expect(cancelled).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(cancelled).not.toHaveProperty("errorDispatchRefused");
+		await advised.prompt("After publication.");
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).not.toContain("CLEARED-CANCELLED-HOOK-MEMORY");
+	});
+
 	// These entries start the loop without prompt preparation. Its first model call must refuse stale memory once,
 	// rather than sending it, retrying a transient-looking repair failure, or walking the configured fallback chain.
 	it.each(["continue", "IRC wake", "idle yield delivery"] as const)(

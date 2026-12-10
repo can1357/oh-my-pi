@@ -35,7 +35,6 @@ import { formatModelStringWithRouting, resolveModelOverride } from "../config/mo
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
-import { isMemoryPublicationRefusal } from "../memory-backend/publication";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
@@ -943,9 +942,16 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
-	/** Applies model fallback policy from live usage health before a turn starts. */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	/**
+	 * Applies model fallback policy from live usage health before a turn starts. A fail-closed denial is recorded
+	 * through `onDenial` before it is thrown, so its owner ends the request it guards on that record, not on its text.
+	 */
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		onDenial?: (error: unknown) => void,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, onDenial);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -1705,27 +1711,15 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * A turn an admission refused: the usage preflight before its send, or the request's own admission
-	 * ({@link isTerminalRefusal}), whose refusal can also come after a send (a refused Codex steer frame). The refusal
-	 * ended the request, so no retry, credential rotation or model fallback may replay it, whatever its error text
-	 * reads as.
-	 */
-	#refusedByAdmission(message: AssistantMessage): boolean {
-		return (
-			this.isTerminalRefusal(message) || message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true
-		);
-	}
-
-	/**
-	 * Whether `message` ended a request its own admission refused: a `beforeDispatch` refusal the agent run recorded
-	 * (`errorDispatchRefused`) or a memory refusal. Its error text is the refusal's, not a provider's, so no recovery,
-	 * credential bookkeeping, compaction or continuation acts on it; a later explicit request is a new request.
+	 * Whether `message` ended a request an admission refused: the request's own `beforeDispatch`, a hook before the
+	 * model call (memory, the usage preflight) or a queued preparation, whose refusal the agent run recorded where it was
+	 * produced and projected as `errorDispatchRefused`. A refusal can also come after a send (a refused Codex steer
+	 * frame). The refusal ended the request, so no retry, credential rotation or bookkeeping, model fallback, compaction
+	 * or continuation acts on it; a later explicit request is a new request. Error text proves nothing either way: a
+	 * provider error worded like a refusal is a provider error.
 	 */
 	isTerminalRefusal(message: AssistantMessage): boolean {
-		return (
-			message.stopReason === "error" &&
-			(message.errorDispatchRefused === true || isMemoryPublicationRefusal(message))
-		);
+		return message.stopReason === "error" && message.errorDispatchRefused === true;
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -1815,7 +1809,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedByAdmission(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
@@ -2232,7 +2226,11 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer: UsageFallbackConfirmer | undefined,
+		onDenial: ((error: unknown) => void) | undefined,
+	): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2277,9 +2275,11 @@ export class TurnRecovery {
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
 		if (reservePolicy === "fail-closed") {
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new Error(
+			const denial = new Error(
 				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
 			);
+			onDenial?.(denial);
+			throw denial;
 		}
 		if (
 			reservePolicy === "confirm" &&
@@ -2738,7 +2738,7 @@ export class TurnRecovery {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedByAdmission(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -2767,7 +2767,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#refusedByAdmission(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		if (AIError.isSignedContentRejection(model.api, message)) return false;

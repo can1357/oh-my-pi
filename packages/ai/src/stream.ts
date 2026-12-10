@@ -422,14 +422,15 @@ function withResolvedModelHeaders<TApi extends Api>(
 }
 
 /**
- * Gives one logical request its root ({@link rootDispatchOptions}) over the caller's `beforeDispatch`, above
- * every automatic attempt of it: the loop guard's continuation, credential rotation, thinking negotiation, header
- * resolution and each provider send admit through it. Its first refusal, of any value, ends the request with the
- * refused value, and is told to the caller's `onDispatchRefusal` once; nothing beneath retries, falls back from or
- * resends it. `dispatch` gets the options the request's attempts carry, and the root the layers beneath consult.
+ * Gives one logical request its root ({@link rootDispatchOptions}) over the caller's `beforeDispatch` and the
+ * admissions its transport fetch retained from an earlier pass, above every automatic attempt of it: the loop guard's
+ * continuation, credential rotation, thinking negotiation, header resolution and each provider send admit through it.
+ * Its first refusal, of any value, ends the request with the refused value, and is told to the caller's
+ * `onDispatchRefusal` once; nothing beneath retries, falls back from or resends it. `dispatch` gets the options the
+ * request's attempts carry, and the root the layers beneath consult.
  */
 function withDispatchRoot<
-	TOptions extends Pick<StreamOptions, "signal" | "beforeDispatch" | "onDispatchRefusal"> | undefined,
+	TOptions extends Pick<StreamOptions, "signal" | "beforeDispatch" | "onDispatchRefusal" | "fetch"> | undefined,
 >(
 	options: TOptions,
 	dispatch: (options: TOptions, root: DispatchRefusalFence | undefined) => AssistantMessageEventStream,
@@ -549,7 +550,8 @@ export const __sendAdmissionForTesting = {
 /**
  * Admits the request at its actual send, through its root: the transport fetch runs the root's admission for each
  * model-payload POST after the request is built and recorded, and a WebSocket transport right before it sends; once
- * per send attempt, retries and resends included. A refusal aborts the root's signal, so no SDK or `fetchWithRetry`
+ * per send attempt, retries and resends included. Every admission the transport retained from an earlier pass runs
+ * through the root as well ({@link transportFetch}). A refusal aborts the root's signal, so no SDK or `fetchWithRetry`
  * loop replays it, and the stream fails with the refusal itself, never a provider abort or connection error.
  */
 function withSendAdmission<TOptions extends StreamOptions>(
@@ -560,7 +562,7 @@ function withSendAdmission<TOptions extends StreamOptions>(
 ): AssistantMessageEventStream {
 	if (!root) return dispatch(options);
 	// An attempt's own signal (the loop guard's, a probe's) stops on the root's refusal. It already follows the request's
-	// cancellation, except a shared probe's, which outlives the cancellation of the request that started its flight.
+	// cancellation; a shared probe's through its flight, which ends with the request that started it.
 	const signal =
 		options.signal && options.signal !== root.signal
 			? AbortSignal.any([options.signal, root.refusalSignal])

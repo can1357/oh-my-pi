@@ -782,8 +782,9 @@ export interface StreamOptions {
 	 */
 	beforeDispatch?: () => void;
 	/**
-	 * Told the value {@link beforeDispatch} refused the request with, once, before the request fails with it. An owner
-	 * that decides what a failed request means (a retry, another credential, model or method, a recovery or
+	 * Told the value {@link beforeDispatch} refused the request with, once, before the request fails with it; an
+	 * admission a {@link fetch} built by `transportFetch` retained from an earlier pass refuses the request the same way.
+	 * An owner that decides what a failed request means (a retry, another credential, model or method, a recovery or
 	 * continuation) reads this record before it reads the failure: a string or `undefined` is a refusal as an Error is.
 	 * A throw once the request was cancelled is not told.
 	 */
@@ -956,7 +957,11 @@ export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
-	/** Not delivered: the caller sends the input with its next request. */
+	/**
+	 * Not delivered: the caller sends the input with its next request. A claim the request's own admission refused is
+	 * rejected too, and the request then fails with that refusal: the caller keeps the input, but no automatic
+	 * continuation of the refused request sends it; a later explicit request does.
+	 */
 	reject(): void;
 }
 

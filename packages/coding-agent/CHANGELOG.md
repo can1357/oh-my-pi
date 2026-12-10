@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Custom memory hosts must provide memory admission: `SessionMemoryHost` needs `requestMemoryPublication`, `baseMemoryPublication` and `repairMemoryPublication`, and `SessionMaintenanceHost` and `SessionHandoffHost` need `prepareMemoryRequest`. Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Custom memory hosts must provide memory admission: `SessionMemoryHost` needs `requestMemoryPublication`, `baseMemoryPublication` and `repairMemoryPublication`, and `SessionMaintenanceHost` and `SessionHandoffHost` need `prepareMemoryRequest`, which must record each memory refusal through its `onRefusal` callback before throwing it. Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -14,6 +14,7 @@
 
 - Memory startup keeps each session's learned lessons and adopted summary consistent with the prompt it sent, across restarts, and advisors receive only adopted memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - `/memory clear` now takes effect for every memory backend: a clear during a failed session switch is no longer undone, and requests wait for memory to be republished and are refused if that fails. A turn whose request is refused, by memory or any other admission, ends there: it is not retried, moved to a fallback model or compacted for, and a `session_stop` hook's `continue` or `block` no longer starts a hidden turn after it; the next turn waits for new input. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A steer or follow-up whose request was refused stays queued for your next message instead of being sent by an automatic turn, and a provider error that only reads like a usage-preflight denial keeps its normal retry and recovery ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.11] - 2026-12-10
 

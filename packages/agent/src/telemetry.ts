@@ -1902,8 +1902,9 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
 			// the retry layer — an AssistantMessage carries none, so this is what
 			// makes `retry-after` on a real 429/529 actually honored. The retry owns
-			// the request's admission root: each attempt sends under the admission it
-			// hands `runOnce`, so a refusal ends the request instead of being retried.
+			// the request's admission root, over the caller's admission and those its
+			// fetch retained: each attempt sends under the admission it hands
+			// `runOnce`, so a refusal ends the request instead of being retried.
 			const runOnce = async (beforeDispatch = options.beforeDispatch) => {
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
@@ -1922,6 +1923,7 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 						signal: options.signal,
 						getResponseHeaders: () => capturedHeaders,
 						beforeDispatch: options.beforeDispatch,
+						fetch: options.fetch,
 					})
 				: await runOnce();
 			await finishChatSpan(telemetry, chatSpan, message, {

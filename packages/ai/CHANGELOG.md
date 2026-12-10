@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `retryTransientCompletion` takes the completion's `fetch`: admissions a `transportFetch` transport kept from an earlier pass then gate every attempt, and their refusal ends the completion with the refused value ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - A request's `beforeDispatch` admission is now checked at the actual send for the nine APIs whose payload leaves through the request's fetch or an OpenAI Responses/Codex WebSocket (Codex live-steering frames included), and once at dispatch on other routes. A refusal, of any value, ends the whole request: no credential rotation, thinking-capability probe, retry or `retryTransientCompletion` attempt sends it again, the request fails with the refused value, and the new `onDispatchRefusal` option reports it. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A refusal by an admission kept on a `transportFetch` transport now ends the request as a `beforeDispatch` refusal does, and a thinking-capability probe shared with a cancelled request is negotiated again under the waiting request's own admission ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

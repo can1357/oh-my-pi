@@ -14,24 +14,53 @@ import type { Api, FetchImpl, Model, StreamOptions } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 
-/** Stamped on a fetch already built by {@link transportFetch}: rebuilds that transport with one more admission. */
+/** Stamped on a fetch already built by {@link transportFetch} ({@link TransportStamp}): rebuilds that transport. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
 /** Stamped on an admission that wraps another: transports dedupe admissions by the callback they stand for. */
 const WRAPPED_ADMISSION = Symbol("omp.wrappedAdmission");
 
-type Admission = (() => void) & { [WRAPPED_ADMISSION]?: Admission };
+/**
+ * Stamped on a request root's admission ({@link createDispatchRefusalFence}): runs any admission of that request through
+ * the root, so a transport rebuilt with the root's admission reports every admission it holds to the root.
+ */
+const REQUEST_ROOT = Symbol("omp.requestRoot");
 
-type TransportFetch = FetchImpl & {
-	[TRANSPORT_FETCH]?: (
+/** Runs one admission of a logical request through the request's root, as the root runs the request's own. */
+type RootAdmission = (admission: () => void) => void;
+
+type Admission = (() => void) & { [WRAPPED_ADMISSION]?: Admission; [REQUEST_ROOT]?: RootAdmission };
+
+/** What {@link transportFetch} stamps on a fetch it built. */
+interface TransportStamp {
+	/** Whether the transport runs an admission at its sends. */
+	readonly admits: boolean;
+	/**
+	 * The same transport with one more admission and refusal observer. Its admissions run through `root`: by default
+	 * the root `beforeDispatch` is the admission of, else the root the transport already reported to.
+	 */
+	rebuild(
 		beforeDispatch: (() => void) | undefined,
 		onDispatchRefusal?: (error: unknown) => void,
-	) => TransportFetch;
-};
+		root?: RootAdmission,
+	): TransportFetch;
+}
+
+type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportStamp };
+
+/** What {@link transportFetch} stamped on `fetchImpl`, if it built it. */
+function transportStamp(fetchImpl: FetchImpl | undefined): TransportStamp | undefined {
+	return (fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH];
+}
 
 /** Whether `fetchImpl` was built by {@link transportFetch}. */
 function isTransportFetch(fetchImpl: FetchImpl | undefined): boolean {
-	return (fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH] !== undefined;
+	return transportStamp(fetchImpl) !== undefined;
+}
+
+/** The root `admission` is a request root's admission of ({@link createDispatchRefusalFence}), if it is one. */
+function rootOf(admission: (() => void) | undefined): RootAdmission | undefined {
+	return (admission as Admission | undefined)?.[REQUEST_ROOT];
 }
 
 /** Whether `outer` is `inner` or wraps it, directly or through other wrappers. */
@@ -63,8 +92,18 @@ function tellRefusal(onRefusal: ((error: unknown) => void) | undefined, error: u
  * rethrown: the caller's refusal is always the outcome.
  */
 export function admitDispatch(admit: () => void, onRefusal?: (error: unknown) => void): void {
+	admitThrough(undefined, admit, onRefusal);
+}
+
+/** {@link admitDispatch} of an admission of a request with a root, run through `root` as the root runs its own. */
+function admitThrough(
+	root: RootAdmission | undefined,
+	admit: () => void,
+	onRefusal: ((error: unknown) => void) | undefined,
+): void {
 	try {
-		admit();
+		if (root) root(admit);
+		else admit();
 	} catch (error) {
 		tellRefusal(onRefusal, error);
 		throw error;
@@ -116,14 +155,15 @@ export function createDispatchRefusalRecord(onRefusal?: (error: unknown) => void
 export interface DispatchRefusalFence extends DispatchRefusalRecord {
 	/**
 	 * Runs the admission; a refusal is recorded, aborts {@link signal} and is rethrown. Once the request is refused it
-	 * rethrows that refusal without calling the admission again. Stands for `admit`.
+	 * rethrows that refusal without calling the admission again. Stands for `admit`; a transport rebuilt with it runs
+	 * every other admission it holds through the root the same way.
 	 */
 	readonly beforeDispatch: () => void;
 	/** The request's signal: the caller's, aborted too by a refusal, so no SDK or `fetchWithRetry` loop replays it. */
 	readonly signal: AbortSignal;
 	/**
-	 * Aborted by a refusal only, never by the caller's signal: a send of the request that must outlive its caller's
-	 * cancellation (a thinking probe other requests share) still stops on the request's refusal.
+	 * Aborted by a refusal only, never by the caller's signal: an attempt with a signal of its own (the loop guard's, a
+	 * thinking probe's) still stops on the request's refusal.
 	 */
 	readonly refusalSignal: AbortSignal;
 }
@@ -137,6 +177,12 @@ export interface DispatchRefusalFence extends DispatchRefusalRecord {
  * abort or connection error that ended it. An admission that throws once `signal` aborted refused nothing: the
  * request ends as that cancellation, with the signal's reason, and no refusal is recorded or told. Transports treat
  * {@link DispatchRefusalFence.beforeDispatch} as `admit` itself, so one built with `admit` runs it once per send.
+ *
+ * A transport rebuilt with that admission ({@link transportFetch}) runs every admission it retained from an earlier
+ * pass through the root as well, before `admit` or after it: their refusal is the request's, recorded and told as
+ * `admit`'s is, a throw once `signal` aborted is that cancellation, and after a refusal none of them is called again.
+ * A root over another root's admission (a lower owner's fence over its owner's) runs them through that root too, as
+ * `admit` reports its own refusal to it.
  */
 export function createDispatchRefusalFence(
 	admit: () => void,
@@ -148,17 +194,24 @@ export function createDispatchRefusalFence(
 		refused.abort(error);
 		onRefusal?.(error);
 	});
-	const beforeDispatch: Admission = () => {
+	const outer = rootOf(admit);
+	const run = (admission: () => void, through: RootAdmission | undefined): void => {
 		record.throwIfRefused();
 		try {
-			admit();
+			if (through) through(admission);
+			else admission();
 		} catch (error) {
 			if (signal?.aborted) throw signal.reason;
 			record.refuse(error);
 			throw error;
 		}
 	};
+	const beforeDispatch: Admission = () => run(admit, undefined);
 	beforeDispatch[WRAPPED_ADMISSION] = admit;
+	beforeDispatch[REQUEST_ROOT] = admission => {
+		if (admission === beforeDispatch) beforeDispatch();
+		else run(admission, outer);
+	};
 	// Built on first read, which every root that reads it does before its first admission: a root that never reads it
 	// keeps no listener on the caller's signal.
 	let requestSignal: AbortSignal | undefined;
@@ -178,19 +231,28 @@ export function createDispatchRefusalFence(
 	};
 }
 
+/** The admission of a request with none of its own, rooted for the admissions its transport retained. */
+const admitEverySend = (): void => {};
+
 /**
- * Roots the logical request `options` describe ({@link createDispatchRefusalFence}): with a `beforeDispatch`, the
- * returned options carry the root's admission and no observer of their own, since the root tells the caller's once;
- * without one there is no root, and the options are returned as given.
+ * Roots the logical request `options` describe ({@link createDispatchRefusalFence}) when they carry a `beforeDispatch`
+ * or a `fetch` built by {@link transportFetch} with admissions retained from an earlier pass. The returned options
+ * carry the root's admission (one admitting every send when the caller gave none) and no observer of their own, since
+ * the root tells the caller's once. Their `fetch` runs the retained admissions through the root at every send, whether
+ * the request is admitted at its send or at entry, as does the caller's fetch once a lower owner rebuilds it with the
+ * root's admission. Otherwise there is no root, and the options are returned as given.
  */
-export function rootDispatchOptions<T extends Pick<StreamOptions, "beforeDispatch" | "onDispatchRefusal"> | undefined>(
-	options: T,
-	signal: AbortSignal | undefined,
-): { root: DispatchRefusalFence | undefined; options: T } {
-	const admit = options?.beforeDispatch;
+export function rootDispatchOptions<
+	T extends Pick<StreamOptions, "beforeDispatch" | "onDispatchRefusal" | "fetch"> | undefined,
+>(options: T, signal: AbortSignal | undefined): { root: DispatchRefusalFence | undefined; options: T } {
+	const transport = transportStamp(options?.fetch);
+	const retained = transport?.admits ? transport : undefined;
+	const admit = options?.beforeDispatch ?? (retained ? admitEverySend : undefined);
 	if (!options || !admit) return { root: undefined, options };
 	const root = createDispatchRefusalFence(admit, signal, options.onDispatchRefusal);
-	return { root, options: { ...options, beforeDispatch: root.beforeDispatch, onDispatchRefusal: undefined } };
+	const rooted = { ...options, beforeDispatch: root.beforeDispatch, onDispatchRefusal: undefined };
+	if (!retained) return { root, options: rooted };
+	return { root, options: { ...rooted, fetch: retained.rebuild(undefined, undefined, rootOf(root.beforeDispatch)) } };
 }
 
 /**
@@ -239,6 +301,13 @@ export function admittedFetch(
  * callback standing for one the transport already runs (a
  * {@link createDispatchRefusalFence} of it) replaces it instead, so the caller's
  * admission still runs once per send.
+ *
+ * A callback that is a request root's admission ({@link createDispatchRefusalFence})
+ * makes the rebuilt fetch report to that root: every admission it runs, those an
+ * earlier pass stamped on it included, runs through the root at each send, so
+ * a refusal by any of them is the request's refusal, which ends its retries,
+ * and a throw once the caller cancelled is that cancellation. A later pass with
+ * a plain callback keeps the root.
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -246,19 +315,22 @@ export function transportFetch(
 	beforeDispatch?: () => void,
 	onDispatchRefusal?: (error: unknown) => void,
 ): FetchImpl {
-	const given = fetchImpl as TransportFetch | undefined;
-	const rebuild = given?.[TRANSPORT_FETCH];
-	if (given && rebuild) {
-		return beforeDispatch || onDispatchRefusal ? rebuild(beforeDispatch, onDispatchRefusal) : given;
+	const stamp = transportStamp(fetchImpl);
+	if (fetchImpl && stamp) {
+		return beforeDispatch || onDispatchRefusal ? stamp.rebuild(beforeDispatch, onDispatchRefusal) : fetchImpl;
 	}
 	const base =
-		given ??
+		fetchImpl ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
-	const build = (admissions: readonly Admission[], onRefusal = onDispatchRefusal): TransportFetch => {
+	const build = (
+		admissions: readonly Admission[],
+		onRefusal: ((error: unknown) => void) | undefined,
+		root: RootAdmission | undefined,
+	): TransportFetch => {
 		const fetch: TransportFetch = async (input, init) => {
 			// A wrapper above the transport (body compression) can still be preparing
 			// when the caller aborts; a fetch that ignores the signal would send anyway.
@@ -272,35 +344,40 @@ export function transportFetch(
 			const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 			if (session) signal?.throwIfAborted();
 			if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
-				for (const admit of admissions) admitDispatch(admit, onRefusal);
+				for (const admit of admissions) admitThrough(root, admit, onRefusal);
 				recordDispatchOrigin(model, input);
 			}
 			if (!session) return base(input, init);
 			return session.wrapResponse(await base(input, init));
 		};
 		if (base.preconnect) fetch.preconnect = base.preconnect;
-		fetch[TRANSPORT_FETCH] = (extra, reportRefusal) => {
-			let next = admissions;
-			if (extra) {
-				const index = admissions.findIndex(admit => admissionOrigin(admit) === admissionOrigin(extra));
-				if (index < 0) next = [...admissions, extra];
-				else if (!wrapsAdmission(admissions[index], extra)) next = admissions.with(index, extra);
-			}
-			const report =
-				onRefusal && reportRefusal && onRefusal !== reportRefusal
-					? (error: unknown) => {
-							try {
-								onRefusal(error);
-							} finally {
-								reportRefusal(error);
+		fetch[TRANSPORT_FETCH] = {
+			admits: admissions.length > 0,
+			rebuild: (extra, reportRefusal, nextRoot = rootOf(extra) ?? root) => {
+				let next = admissions;
+				if (extra) {
+					const index = admissions.findIndex(admit => admissionOrigin(admit) === admissionOrigin(extra));
+					if (index < 0) next = [...admissions, extra];
+					else if (!wrapsAdmission(admissions[index], extra)) next = admissions.with(index, extra);
+				}
+				const report =
+					onRefusal && reportRefusal && onRefusal !== reportRefusal
+						? (error: unknown) => {
+								try {
+									onRefusal(error);
+								} finally {
+									reportRefusal(error);
+								}
 							}
-						}
-					: (reportRefusal ?? onRefusal);
-			return next === admissions && report === onRefusal ? fetch : build(next, report);
+						: (reportRefusal ?? onRefusal);
+				return next === admissions && report === onRefusal && nextRoot === root
+					? fetch
+					: build(next, report, nextRoot);
+			},
 		};
 		return fetch;
 	};
-	return build(beforeDispatch ? [beforeDispatch] : []);
+	return build(beforeDispatch ? [beforeDispatch] : [], onDispatchRefusal, rootOf(beforeDispatch));
 }
 
 const dispatchOrigins = new Map<string, string>();

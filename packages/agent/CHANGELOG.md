@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Before-model-call hooks, queued-message dequeue hooks and `prepareQueuedMessages` receive an `onRefusal` callback: a refusal recorded through it before the throw ends the run as refused (`errorDispatchRefused`). `Agent.hasDeliverableQueuedMessages()` and `releaseWithheldQueuedMessages()` report and release the input a refused request withheld ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - A history-summary, remote or native compaction request whose `beforeDispatch` admission refuses it ends the compaction: no credential retry, history-summary replan, later window or protocol fallback sends it again, and an agent turn refused this way ends with `errorDispatchRefused` set instead of being read as a provider failure. A refused optional short summary is skipped like any failed one, and the compaction result stands. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Input queued or live-steered into a request whose admission refused it stays queued, but no queue drain, settlement or scheduled continuation sends it again until new explicit input releases it ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

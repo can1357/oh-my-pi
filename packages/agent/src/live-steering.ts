@@ -5,7 +5,9 @@
  * Responses `response.steer`) pulls queued steering through a
  * {@link LiveSteeringChannel}. The loop records what the provider accepted right
  * after that response, so the transcript matches what the model saw; anything
- * it declined is injected at the next boundary like ordinary steering.
+ * it declined is injected at the next boundary like ordinary steering. Steering
+ * the call's own admission refused is not: the refusal ends the request, and
+ * the agent keeps that input queued, withheld, for a later explicit request.
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";

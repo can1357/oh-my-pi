@@ -28,6 +28,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -237,36 +238,7 @@ describe("compact() Anthropic native lane", () => {
 		const bodies: string[] = [];
 		const fetch = async (_input: string | URL | Request, init?: RequestInit) => {
 			bodies.push(String(init?.body));
-			const events = [
-				{
-					type: "message_start",
-					message: {
-						id: "admitted-compaction",
-						type: "message",
-						role: "assistant",
-						content: [],
-						model: model.id,
-						usage: { input_tokens: 10, output_tokens: 0 },
-						stop_reason: null,
-						stop_sequence: null,
-					},
-				},
-				{
-					type: "content_block_start",
-					index: 0,
-					content_block: { type: "compaction", content: NATIVE_SUMMARY, signature: "admitted-signature" },
-				},
-				{ type: "content_block_stop", index: 0 },
-				{
-					type: "message_delta",
-					delta: { stop_reason: "compaction", stop_sequence: null },
-					usage: { output_tokens: 5 },
-				},
-				{ type: "message_stop" },
-			];
-			return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-				headers: { "content-type": "text/event-stream" },
-			});
+			return nativeCompactionResponse(model);
 		};
 		let withdrawn = true;
 		let publication = "WITHDRAWN MEMORY";
@@ -309,6 +281,94 @@ describe("compact() Anthropic native lane", () => {
 		expect(bodies[0]).toContain("RECOVERED MEMORY");
 		expect(bodies[0]).not.toContain("WITHDRAWN MEMORY");
 	});
+
+	/** A signed native compaction answer from `model`, as the Anthropic API streams it. */
+	function nativeCompactionResponse(model: Model): Response {
+		const events = [
+			{
+				type: "message_start",
+				message: {
+					id: "admitted-compaction",
+					type: "message",
+					role: "assistant",
+					content: [],
+					model: model.id,
+					usage: { input_tokens: 10, output_tokens: 0 },
+					stop_reason: null,
+					stop_sequence: null,
+				},
+			},
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "compaction", content: NATIVE_SUMMARY, signature: "admitted-signature" },
+			},
+			{ type: "content_block_stop", index: 0 },
+			{
+				type: "message_delta",
+				delta: { stop_reason: "compaction", stop_sequence: null },
+				usage: { output_tokens: 5 },
+			},
+			{ type: "message_stop" },
+		];
+		return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+			headers: { "content-type": "text/event-stream" },
+		});
+	}
+
+	// Failure mode: an admission the caller's fetch retained from an earlier pass refuses the native compaction, but
+	// neither the lane nor the oneshot retry above its attempts owns that refusal: a transient-worded refusal is retried
+	// and sent once the admission passes, and an `undefined` refusal surfaces as a TypeError.
+	test.each([
+		["an Error", new RangeError("network error ECONNRESET: publication withdrawn")],
+		["a string", "network error ECONNRESET: publication withdrawn"],
+		["undefined", undefined],
+	])(
+		"keeps a refusal (%s) by an admission the caller's fetch retained terminal through the oneshot retry",
+		async (_, refusal) => {
+			const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;
+			const bodies: string[] = [];
+			const send = async (_input: string | URL | Request, init?: RequestInit) => {
+				bodies.push(String(init?.body));
+				return nativeCompactionResponse(model);
+			};
+			let admissions = 0;
+			const retained = () => {
+				if (++admissions === 1) throw refusal;
+			};
+			let retried = false;
+			const options = {
+				fetch: transportFetch(model, send, retained),
+				telemetry: undefined,
+				retry: {
+					baseDelayMs: 0,
+					onRetry: () => {
+						retried = true;
+					},
+				},
+			};
+			const run = () =>
+				requestAnthropicNativeCompaction(
+					model,
+					"sk-ant-test",
+					{ context: { messages: [user("Summarize.")] }, instructions: "Summarize.", maxTokens: 16_384 },
+					undefined,
+					options,
+				);
+			const outcome = await run().then(
+				() => ({ rejected: false, error: undefined }),
+				(error: unknown) => ({ rejected: true, error }),
+			);
+			expect(bodies).toHaveLength(0);
+			expect(retried).toBe(false);
+			expect(admissions).toBe(1);
+			expect(outcome.rejected).toBe(true);
+			expect(outcome.error).toBe(refusal);
+			// A later explicit compaction is a new request: the retained admission admits it.
+			expect(await run()).toMatchObject({ content: NATIVE_SUMMARY, signature: "admitted-signature" });
+			expect(bodies).toHaveLength(1);
+		},
+	);
 
 	test("compacts a custom-api model through its own api", async () => {
 		const model = makeGatewayModel();

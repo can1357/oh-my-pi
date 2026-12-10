@@ -1,13 +1,28 @@
 /**
  * Contract: `AgentSession` emits `queue_update` (the RPC-facing snapshot mirrored by `getQueuedMessages()`)
  * whenever the displayable steering/follow-up queue actually changes, and never repeats an unchanged snapshot.
+ * A live steer a refused request touched stays in that queue: no automatic drain delivers it, and a later explicit
+ * request takes it once.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	type Context,
+	type LiveSteering,
+	type SimpleStreamOptions,
+	streamSimple,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
+import {
+	createMockModel,
+	type MockCall,
+	type MockHandler,
+	type MockResponse,
+	registerMockApi,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 
 interface QueueSnapshot {
 	steering: readonly string[];
@@ -222,5 +237,263 @@ describe("AgentSession queue_update events", () => {
 		await running;
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 		expect(recordedWhenUnlisted).toEqual([true]);
+	});
+});
+
+describe("AgentSession live steering a refused request touched", () => {
+	const SOURCE = "queue-update-refused-steer";
+	afterEach(() => {
+		unregisterCustomApis(SOURCE);
+	});
+
+	/** Each value a request's admission can refuse with, and the error text the refused turn ends with. */
+	const REFUSALS: [string, unknown, string][] = [
+		["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
+		["a string", "publication withdrawn", "publication withdrawn"],
+		["undefined", undefined, "undefined"],
+	];
+
+	type FirstCall = (live: LiveSteering, signal: AbortSignal, admit: () => void) => Promise<MockResponse>;
+
+	/**
+	 * A session whose requests reach a mock provider through pi-ai's `streamSimple`, so the request root runs one
+	 * admission at each send: the request, then the provider's steer frames. With `refuse`, the second admission refuses
+	 * with its value and every later one would admit. The first request runs `first` with live steering offered.
+	 */
+	function admittedSession(first: FirstCall, refuse?: { error: unknown }) {
+		registerMockApi(SOURCE);
+		const opened = Promise.withResolvers<void>();
+		const provider = createMockModel({
+			responses: [
+				(_context, options) => {
+					const { liveSteering: live, signal, beforeDispatch } = options ?? {};
+					if (!live || !signal || !beforeDispatch)
+						throw new Error("live steering was not offered under an admission");
+					opened.resolve();
+					return first(live, signal, beforeDispatch);
+				},
+			],
+			handler: { content: ["answered"] },
+		});
+		const admit = refuse ? refusingAdmission(refuse.error, 2).beforeDispatch : () => {};
+		const { session } = createTestSession({
+			agent: {
+				convertToLlm,
+				streamFn: (_model, context, options) =>
+					streamSimple(provider, context, { ...options, beforeDispatch: admit }),
+			},
+		});
+		return { target: session, provider, opened: opened.promise };
+	}
+
+	/** The steer frame's admission runs after the claim; refused, the provider hands the claim back unsent. */
+	const refuseAfterClaim: FirstCall = async (live, signal, admit) => {
+		await live.wait(signal);
+		const claim = await live.claim(signal);
+		if (!claim) throw new Error("steer was not claimed");
+		try {
+			admit();
+		} catch (error) {
+			claim.reject();
+			throw error;
+		}
+		claim.accept();
+		return { content: ["steered"] };
+	};
+
+	/** The provider admits its steer frame before it claims the waiting steer, which a refusal leaves with the caller. */
+	const refuseBeforeClaim: FirstCall = async (live, signal, admit) => {
+		await live.wait(signal);
+		admit();
+		(await live.claim(signal))?.accept();
+		return { content: ["steered"] };
+	};
+
+	/** How many times `text` occurs in the user messages of `call`'s request. */
+	const sentCount = (call: MockCall | undefined, text: string) =>
+		JSON.stringify(call?.context.messages.filter(message => message.role === "user")).split(text).length - 1;
+
+	const refusedTurns = (target: AgentSession) =>
+		target.agent.state.messages.filter(
+			message => message.role === "assistant" && message.errorDispatchRefused === true,
+		);
+
+	/** Asserts one refused request, no request after it, and the steer still queued; then a later prompt sends it once. */
+	async function expectRetainedUntilExplicitRequest(
+		target: AgentSession,
+		provider: { calls: MockCall[] },
+		text: string,
+	) {
+		await target.waitForIdle();
+		expect(refusedTurns(target)).toHaveLength(1);
+		expect(refusedTurns(target)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+		expect(provider.calls).toHaveLength(1);
+		expect(target.getQueuedMessages()).toMatchObject({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
+
+		await target.prompt("next");
+		await target.waitForIdle();
+		expect(provider.calls).toHaveLength(2);
+		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+		expect(refusedTurns(target)).toHaveLength(1);
+	}
+
+	// Failure mode: the agent restores the steer its refused request touched, and the session's settle drain sends it
+	// in a new request, though no new input asked for one.
+	it.each([
+		...REFUSALS.map(
+			([label, refusal, text]) =>
+				[`after the claim, refused with ${label}`, refuseAfterClaim, refusal, text] as const,
+		),
+		...REFUSALS.map(
+			([label, refusal, text]) =>
+				[`before the claim, refused with ${label}`, refuseBeforeClaim, refusal, text] as const,
+		),
+	])("keeps a live steer %s queued for a later explicit request", async (_, first, refusal, text) => {
+		const { target, provider, opened } = admittedSession(first, { error: refusal });
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await running;
+
+		await expectRetainedUntilExplicitRequest(target, provider, text);
+	});
+
+	// Failure mode: the refused request is a queue drain's own run; once it ends, the drain's settle schedules another
+	// that sends the steer the refused request restored.
+	it("keeps a steer the refused request of a scheduled queue drain claimed queued for a later explicit request", async () => {
+		const { target, provider, opened } = admittedSession(refuseAfterClaim, {
+			error: new RangeError("publication withdrawn"),
+		});
+		await target.steer("first");
+		await opened;
+		await target.steer("use tabs");
+
+		await expectRetainedUntilExplicitRequest(target, provider, "publication withdrawn");
+		expect(sentCount(provider.calls[1], "first")).toBe(1);
+	});
+
+	it("still gives new input its own request after a refused one", async () => {
+		const { target, provider, opened } = admittedSession(refuseAfterClaim, {
+			error: new RangeError("publication withdrawn"),
+		});
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await running;
+		await target.waitForIdle();
+		expect(refusedTurns(target)).toHaveLength(1);
+
+		await target.followUp("unrelated");
+		await target.waitForIdle();
+		expect(sentCount(provider.calls.at(-1), "unrelated")).toBe(1);
+		expect(sentCount(provider.calls.at(-1), "use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
+	it("lets new input queued while the refused turn ends take the retained steer with it", async () => {
+		const refused = Promise.withResolvers<void>();
+		const settle = Promise.withResolvers<void>();
+		const { target, provider, opened } = admittedSession(
+			async (live, signal, admit) => {
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (!claim) throw new Error("steer was not claimed");
+				try {
+					admit();
+				} catch (error) {
+					claim.reject();
+					refused.resolve();
+					await settle.promise;
+					throw error;
+				}
+				return { content: ["steered"] };
+			},
+			{ error: new RangeError("publication withdrawn") },
+		);
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await refused.promise;
+		await target.steer("also lint");
+		settle.resolve();
+		await running;
+		await target.waitForIdle();
+
+		expect(refusedTurns(target)).toHaveLength(1);
+		expect(sentCount(provider.calls.at(-1), "use tabs")).toBe(1);
+		expect(sentCount(provider.calls.at(-1), "also lint")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
+	it("delivers a steer the provider declined without a refusal at the next boundary of the same run", async () => {
+		const { target, provider, opened } = admittedSession(async (live, signal) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.reject();
+			return { content: ["first"] };
+		});
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await running;
+		await target.waitForIdle();
+
+		expect(refusedTurns(target)).toEqual([]);
+		expect(provider.calls).toHaveLength(2);
+		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
+	it("still drains a steer whose response failed without a refusal", async () => {
+		const { target, provider, opened } = admittedSession(async (live, signal) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.reject();
+			throw new Error("Codex error event: The experimental native turn lane cannot accept stateful messages.");
+		});
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await running;
+		await target.waitForIdle();
+
+		expect(refusedTurns(target)).toEqual([]);
+		expect(provider.calls).toHaveLength(2);
+		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
+	it("ends a turn cancelled before its steer's admission throws as cancelled, its steer still drained", async () => {
+		const claimed = Promise.withResolvers<void>();
+		const { target, provider, opened } = admittedSession(
+			async (live, signal, admit) => {
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (!claim) throw new Error("steer was not claimed");
+				claimed.resolve();
+				const cancelled = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+				await cancelled.promise;
+				try {
+					admit();
+				} catch (error) {
+					claim.reject();
+					throw error;
+				}
+				return { content: ["steered"] };
+			},
+			{ error: new RangeError("publication withdrawn") },
+		);
+		const running = target.prompt("start");
+		await opened;
+		await target.steer("use tabs");
+		await claimed.promise;
+		await target.abort();
+		await running;
+		await target.waitForIdle();
+
+		expect(refusedTurns(target)).toEqual([]);
+		expect(provider.calls).toHaveLength(2);
+		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
 	});
 });

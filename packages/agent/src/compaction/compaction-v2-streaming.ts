@@ -301,13 +301,17 @@ export async function requestCompactionV2Streaming(
 	},
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	// One root for every attempt: a refusal by the caller's admission, or by one its fetch retained, ends the request,
+	// unretried and never replaced by a later error, and no later attempt calls an admission. The rooted fetch carries
+	// those retained admissions to the root even beneath Bedrock's request signing.
+	const { root, options: rooted } = rootDispatchOptions(options, signal);
+	let fetchImpl: FetchImpl = rooted?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
 			apiKey,
 			fetch: fetchImpl,
-		} = await prepareBedrockCompactionRequest(model, apiKey, options?.fetch, signal));
+		} = await prepareBedrockCompactionRequest(model, apiKey, rooted?.fetch, signal));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
 	if (!endpoint) {
@@ -332,9 +336,6 @@ export async function requestCompactionV2Streaming(
 		});
 	}
 	let lastError: Error | undefined;
-	// One root for every attempt: a refusal by the caller's admission ends the request, unretried and never replaced
-	// by a later error, and no later attempt calls the admission.
-	const { root, options: rooted } = rootDispatchOptions(options, signal);
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		const timeoutSignal = ptree.combineSignals(

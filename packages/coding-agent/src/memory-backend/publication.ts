@@ -108,10 +108,14 @@ export async function waitForMemoryClears(session: MemoryPublicationOwner, signa
 	else signal?.throwIfAborted();
 }
 
-/** What every memory refusal says; an agent run records a thrown refusal as its turn's `errorMessage`. */
+/** What every memory refusal says. The words are not its provenance: its producer records the refusal it throws. */
 export const MEMORY_PUBLICATION_REFUSAL =
 	"Memory changed before this request could be sent. Retry after memory refresh succeeds.";
 
+/**
+ * The value a memory refusal throws. Its class is no provenance either: an owner ends a refused request only on the
+ * refusal its request's record holds, which the memory check writes before it throws this.
+ */
 export class MemoryPublicationError extends Error {
 	constructor(message = MEMORY_PUBLICATION_REFUSAL, options?: ErrorOptions) {
 		super(message, options);
@@ -120,24 +124,11 @@ export class MemoryPublicationError extends Error {
 }
 
 /**
- * Whether `failure` is a memory refusal: a {@link MemoryPublicationError}, itself or as a wrapper's cause, or a turn
- * error message recording one. The refused request sent nothing, and no other attempt, model or compaction method can
- * send it while memory is stale, so no retry or fallback acts on it.
+ * A new memory refusal, recorded through `onRefusal` (the refused request's record, `DispatchRefusalRecord.refuse`)
+ * before the caller throws it: the request's owner ends it on that record, never on the error's type or text.
  */
-export function isMemoryPublicationRefusal(failure: unknown): boolean {
-	if (failure instanceof MemoryPublicationError) return true;
-	if (failure instanceof Error) {
-		const seen = new Set<Error>();
-		for (let link = failure.cause; link instanceof Error && !seen.has(link); link = link.cause) {
-			if (link instanceof MemoryPublicationError) return true;
-			seen.add(link);
-		}
-		return false;
-	}
-	return (
-		typeof failure === "object" &&
-		failure !== null &&
-		"errorMessage" in failure &&
-		failure.errorMessage === MEMORY_PUBLICATION_REFUSAL
-	);
+export function refuseMemoryRequest(onRefusal: ((error: unknown) => void) | undefined): MemoryPublicationError {
+	const refusal = new MemoryPublicationError();
+	onRefusal?.(refusal);
+	return refusal;
 }

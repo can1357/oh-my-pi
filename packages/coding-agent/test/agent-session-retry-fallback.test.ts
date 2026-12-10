@@ -1286,6 +1286,65 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET]);
 	});
 
+	// Failure mode: the usage preflight's fail-closed denial that ends a run is recognised from its error text, so the
+	// run's turn records no refusal; or the check before a scheduled continuation, which only holds that continuation
+	// and starts no run, is turned into a refused turn.
+	it.each([
+		{ continuation: "a same-turn tool continuation", viaTool: true, refusedTurns: 1 },
+		{ continuation: "an internally scheduled continuation", viaTool: false, refusedTurns: 0 },
+	])(
+		"records a fail-closed usage denial before $continuation only as the refusal of a run it ends",
+		async ({ viaTool, refusedTurns }) => {
+			let useReserve = false;
+			// The quota reads spent once: any check after the denial admits, so a second attempt would send.
+			const health = vi.spyOn(h.authStorage.health, "model").mockImplementation(async () => {
+				const report = usageHealthReport(useReserve);
+				useReserve = false;
+				return report;
+			});
+			const toolSchema = type({ value: type("string") });
+			const consume: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "consume",
+				label: "Consume",
+				description: "Consume plan quota",
+				parameters: toolSchema,
+				async execute(_toolCallId, params) {
+					useReserve = true;
+					return { content: [{ type: "text", text: params.value }], details: params };
+				},
+			};
+			const { session, agent, requested } = h.fallback({
+				settings: FAIL_CLOSED,
+				agent: { state: { tools: [consume] } },
+				respond: () => {
+					if (viaTool) {
+						return {
+							content: [{ type: "toolCall", id: "tool-1", name: "consume", arguments: { value: "done" } }],
+						};
+					}
+					// An empty response schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+			});
+
+			await turn(session, "Use the tool or retry the empty response");
+
+			expect(health).toHaveBeenCalledTimes(2);
+			expect(requested).toEqual([SONNET]);
+			const refused = agent.state.messages.filter(
+				message => message.role === "assistant" && message.errorDispatchRefused === true,
+			);
+			expect(refused).toHaveLength(refusedTurns);
+			for (const message of refused) {
+				expect(message).toMatchObject({
+					stopReason: "error",
+					errorMessage: expect.stringContaining("reserve policy is fail-closed"),
+				});
+			}
+		},
+	);
+
 	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
 		const setupTarget = bundled("anthropic/claude-sonnet-4-6");
 		const { health, checks } = spyReserveForModel(h, setupTarget.id);

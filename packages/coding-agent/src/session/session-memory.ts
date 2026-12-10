@@ -10,9 +10,9 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import {
 	isPublishedMemoryCurrent,
-	MemoryPublicationError,
 	type MemoryPublicationStamp,
 	memoryPublicationStamp,
+	refuseMemoryRequest,
 	waitForMemoryClears,
 } from "../memory-backend/publication";
 import type { MnemopiConversationTracking, MnemopiSessionState } from "../mnemopi/state";
@@ -194,8 +194,14 @@ export class SessionMemory {
 	/**
 	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
 	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
+	 * A refusal is recorded through `onRefusal`, the refused request's record, before it is thrown; a cancelled wait
+	 * records nothing and throws its cancellation.
 	 */
-	async ensurePublishedMemory(signal?: AbortSignal, prompt: MemoryRequestPrompt = "installed"): Promise<void> {
+	async ensurePublishedMemory(
+		signal?: AbortSignal,
+		prompt: MemoryRequestPrompt = "installed",
+		onRefusal?: (error: unknown) => void,
+	): Promise<void> {
 		await untilAborted(signal, this.transition);
 		const session = this.#host.memoryBackendSession();
 		if (isPublishedMemoryCurrent(session, this.#publication(prompt))) return;
@@ -209,26 +215,39 @@ export class SessionMemory {
 			logger.warn("Memory repair failed; refusing the request until memory is republished", {
 				error: String(error),
 			});
-			throw new MemoryPublicationError();
+			throw refuseMemoryRequest(onRefusal);
 		}
-		if (!isPublishedMemoryCurrent(session, this.#publication(prompt))) throw new MemoryPublicationError();
+		signal?.throwIfAborted();
+		if (!isPublishedMemoryCurrent(session, this.#publication(prompt))) throw refuseMemoryRequest(onRefusal);
 	}
 
-	/** Capture admission before reading an installed prompt, then reject clears during asynchronous request building. */
-	async prepareMemoryRequest(signal?: AbortSignal, prompt: MemoryRequestPrompt = "installed"): Promise<() => void> {
-		await this.ensurePublishedMemory(signal, prompt);
-		return this.#capturePublishedMemoryRequest(signal, prompt);
+	/**
+	 * Capture admission before reading an installed prompt, then reject clears during asynchronous request building.
+	 * Every refusal, the returned send-time check's included, is recorded through `onRefusal`, captured here, so a check
+	 * that runs late reports only to the request it admitted.
+	 */
+	async prepareMemoryRequest(
+		signal?: AbortSignal,
+		prompt: MemoryRequestPrompt = "installed",
+		onRefusal?: (error: unknown) => void,
+	): Promise<() => void> {
+		await this.ensurePublishedMemory(signal, prompt, onRefusal);
+		return this.#capturePublishedMemoryRequest(signal, prompt, onRefusal);
 	}
 
 	/** Synchronous final check for transports whose beforeDispatch callback cannot await a repair. */
-	#capturePublishedMemoryRequest(signal: AbortSignal | undefined, prompt: MemoryRequestPrompt): () => void {
+	#capturePublishedMemoryRequest(
+		signal: AbortSignal | undefined,
+		prompt: MemoryRequestPrompt,
+		onRefusal: ((error: unknown) => void) | undefined,
+	): () => void {
 		const session = this.#host.memoryBackendSession();
 		const stamp = this.#publication(prompt);
 		const ready = () => {
 			signal?.throwIfAborted();
 			const current = this.#publication(prompt);
 			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
-				throw new MemoryPublicationError();
+				throw refuseMemoryRequest(onRefusal);
 			}
 		};
 		ready();

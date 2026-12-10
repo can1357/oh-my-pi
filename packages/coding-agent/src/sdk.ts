@@ -5550,7 +5550,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
-				const memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal);
+				// A refusal here comes before the stream installs its refusal callback: the capture records it first.
+				const memoryReady = session.capturePublishedMemoryRequest(
+					streamOptions?.signal,
+					streamOptions?.onDispatchRefusal,
+				);
 				mainRequestProvider = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish

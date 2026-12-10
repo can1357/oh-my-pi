@@ -55,6 +55,8 @@ interface ProbeFlight {
 	waiters: number;
 	/** The root of the request that started the flight, whose admission its probes are sent under. */
 	root: DispatchRefusalRecord | undefined;
+	/** Set once that request was cancelled or refused, which ends the flight: no probe is sent under its admission. */
+	ended: boolean;
 }
 
 const flights = new Map<string, ProbeFlight>();
@@ -438,8 +440,11 @@ function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: s
 
 /**
  * One probe per key across concurrent turns; it is cancelled only when every waiter has gone. Its probes are sent
- * under the admission of the request that started it: a refusal by that admission ends that request and the flight,
- * and a waiter of another request, which the refusal does not end, negotiates again under its own admission.
+ * under the admission of the request that started it, so the flight ends with that request: with its refusal by that
+ * admission, and with its cancellation, which leaves no live admission to send the flight's later probes under. A
+ * waiter of another request, which neither ends, then negotiates again under its own admission, in a flight of its
+ * own the other waiters left may join. A flight started without an admission keeps running for the waiters left when
+ * its starter is cancelled.
  */
 async function shareProbe(
 	key: string,
@@ -452,12 +457,23 @@ async function shareProbe(
 		if (!flight) {
 			const controller = new AbortController();
 			const promise = start({ ...options, signal: controller.signal });
-			flight = { controller, promise, waiters: 0, root };
-			flights.set(key, flight);
-			const held = flight;
+			const started: ProbeFlight = { controller, promise, waiters: 0, root, ended: false };
+			flights.set(key, started);
+			flight = started;
+			// The starter's signal, which its root's refusal aborts too, ends a flight sent under its admission at once,
+			// before a later probe could be admitted under it.
+			const starter = root ? options.signal : undefined;
+			const end = (): void => {
+				started.ended = true;
+				if (flights.get(key) === started) flights.delete(key);
+				controller.abort();
+			};
+			if (starter?.aborted) end();
+			else starter?.addEventListener("abort", end, { once: true });
 			void promise
 				.finally(() => {
-					if (flights.get(key) === held) flights.delete(key);
+					starter?.removeEventListener("abort", end);
+					if (flights.get(key) === started) flights.delete(key);
 				})
 				.catch(() => {});
 		}
@@ -466,9 +482,10 @@ async function shareProbe(
 		try {
 			return await untilAborted(options.signal, () => joined.promise);
 		} catch (error) {
-			// Only another request's refusal, which ended the flight, is not this request's outcome. The flight's own
-			// `finally` has already removed it, so the next pass starts or joins a newer flight under this admission.
-			if (joined.root === root || !joined.root?.refusal || options.signal?.aborted) throw error;
+			// Only the end of a flight another request started, by that request's refusal or cancellation, is not this
+			// request's outcome. The ended flight is already forgotten, so the next pass starts or joins a newer flight
+			// under this request's admission.
+			if (joined.root === root || options.signal?.aborted || !(joined.ended || joined.root?.refusal)) throw error;
 		} finally {
 			if (--joined.waiters === 0) joined.controller.abort();
 		}

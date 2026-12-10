@@ -4,9 +4,11 @@ import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { type ApiKey, type AssistantRetryRecovery, streamSimple, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MEMORY_PUBLICATION_REFUSAL } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
@@ -601,11 +603,7 @@ describe("AgentSession retry recovery", () => {
 				retry: { "features.unexpectedStopDetection": "none" },
 				streamFn: (_model, context, options) => streamSimple(provider, context, { ...options, beforeDispatch }),
 			});
-			const retries: string[] = [];
-			started.session.subscribe(event => {
-				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
-			});
-			return { ...started, retries };
+			return { ...started, retries: collectRetries(started.session) };
 		}
 
 		// Failure mode: a refusal of the turn's request by its own admission, worded as a transient provider failure,
@@ -672,6 +670,130 @@ describe("AgentSession retry recovery", () => {
 			expect(provider.calls).toHaveLength(2);
 			expect(admissions).toBe(2);
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
+
+		/** Collects each `auto_retry_start` error message `session` emits. */
+		function collectRetries(session: AgentSession): string[] {
+			const retries: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+			});
+			return retries;
+		}
+
+		// Failure mode: a before-model-call hook refuses the call before any stream exists, and its refusal, worded as a
+		// transient failure or carrying no value at all, is retried as a provider failure or ends without its terminal
+		// state, so recovery reads the refusal by its text.
+		it.each([
+			[
+				"a transient-looking Error",
+				Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 }),
+				RETRIABLE_SERVER_ERROR,
+			],
+			["a transient-looking string", RETRIABLE_SERVER_ERROR, RETRIABLE_SERVER_ERROR],
+			["undefined", undefined, "undefined"],
+		])(
+			"ends a turn a before-model-call hook refused with %s before any stream, without retrying it",
+			async (_, refusal, errorMessage) => {
+				const { session, agent, mock, prompt } = start({
+					retry: { "features.unexpectedStopDetection": "none" },
+					mock: { handler: { content: ["answered the next prompt"] } },
+				});
+				const retries = collectRetries(session);
+				let asked = 0;
+				agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+					if (++asked > 1) return;
+					onRefusal?.(refusal);
+					throw refusal;
+				});
+				await prompt("Refused before any stream.");
+				expect(retries).toEqual([]);
+				expect(mock.calls).toHaveLength(0);
+				expect(asked).toBe(1);
+				expect(agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorDispatchRefused: true,
+					errorMessage,
+				});
+				// A later explicit request is a new request.
+				await prompt("Next prompt.");
+				expect(mock.calls).toHaveLength(1);
+				expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			},
+		);
+
+		// Failure mode: a hook that reports a refusal once the turn was cancelled makes the cancelled turn read as
+		// refused, or its transient wording schedules a retry of it.
+		it("ends a turn cancelled before its before-model-call hook refuses as cancelled, without retrying it", async () => {
+			const { session, agent, mock, prompt } = start({ mock: { handler: { content: ["must not be requested"] } } });
+			const retries = collectRetries(session);
+			agent.addBeforeModelCallHook((_signal, _context, onRefusal) => {
+				void session.abort({ reason: USER_INTERRUPT_LABEL });
+				agent.abort();
+				const refusal = Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 });
+				onRefusal?.(refusal);
+				throw refusal;
+			});
+			await prompt("Cancelled at its hook.");
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			expect(agent.state.messages.at(-1)).not.toHaveProperty("errorDispatchRefused");
+			expect(retries).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
+		});
+
+		// Failure mode: a provider failure worded as a memory refusal or a usage preflight denial is read as that
+		// refusal although nothing recorded one, so an overloaded provider's retryable failure is never retried.
+		it.each([
+			["the memory refusal's text", MEMORY_PUBLICATION_REFUSAL],
+			[
+				"a usage preflight denial's wording",
+				"Usage preflight blocked: reserve reached; reserve policy is fail-closed.",
+			],
+		])("retries an overloaded provider failure carrying %s that no admission recorded", async (_, failure) => {
+			let calls = 0;
+			const provider = createMockModel({ handler: { content: ["Recovered after retry."] } });
+			const { session, prompt } = start({
+				retry: { "features.unexpectedStopDetection": "none" },
+				streamFn: (model, context, options) => {
+					if (++calls === 1) throw new AIError.ProviderHttpError(failure, 529, { code: "overloaded_error" });
+					return provider.stream(model, context, options);
+				},
+			});
+			const retries = collectRetries(session);
+			await prompt("Recover from the provider failure.");
+			expect(retries).toEqual([failure]);
+			expect(calls).toBe(2);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
+
+		// Failure mode: a provider error worded as the memory refusal is read as one, so a session_stop hook's
+		// continuation of an ordinary failed turn is dropped.
+		it("lets a session_stop hook continue a provider error carrying the memory refusal's text", async () => {
+			const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+			const continuation = "STOP-HOOK-CONTINUATION";
+			const stops: unknown[] = [];
+			const extensionRunner = await harness.extensions(pi => {
+				pi.on("session_stop", event => {
+					stops.push(event.last_assistant_message);
+					return stops.length > 1 ? undefined : { continue: true, additionalContext: continuation };
+				});
+			}, sessionManager);
+			const { mock, prompt } = start({
+				sessionManager,
+				extensionRunner,
+				retry: { "retry.enabled": false },
+				mock: {
+					responses: [
+						{ stopReason: "error", errorMessage: MEMORY_PUBLICATION_REFUSAL },
+						{ content: ["Continued after the stop hook."] },
+					],
+				},
+			});
+			await prompt("Fail with the provider error.");
+			expect(stops).toHaveLength(2);
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[1].context.messages)).toContain(continuation);
 		});
 	});
 });

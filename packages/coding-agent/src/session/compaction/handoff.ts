@@ -54,6 +54,8 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/** The owning compaction pass's memory refusal record; the handoff's memory checks record their refusals in it. */
+	onMemoryRefusal?: (error: unknown) => void;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -63,8 +65,11 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
-	/** Admits the handoff against the base prompt it sends; a stale per-turn override does not refuse it. */
-	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
+	/**
+	 * Admits the handoff against the base prompt it sends; a stale per-turn override does not refuse it. A refusal,
+	 * the returned send-time check's included, is recorded through `onRefusal` before it is thrown.
+	 */
+	prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<() => void>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -96,7 +101,7 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt, onMemoryRefusal }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -107,7 +112,7 @@ export class SessionHandoff {
 			const cacheSessionId = this.#host.sessionId();
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const memoryReady = await this.#host.prepareMemoryRequest(signal);
+			const memoryReady = await this.#host.prepareMemoryRequest(signal, onMemoryRefusal);
 			const handoffSnapshot: AgentMessage[] = [
 				...(messages ?? this.#host.agent.state.messages),
 				{

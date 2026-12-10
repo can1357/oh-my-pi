@@ -1,11 +1,15 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
 import { completeSimple, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { type OneshotRetryInfo, retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { Api, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
+import { refusingAdmission } from "./helpers/refusing-admission";
+import { chatSse } from "./helpers/tai12";
 import { assistant } from "./helpers/tai7";
+import { modelFixture } from "./helpers/uai9";
 
 function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return assistant([], { model: "claude-sonnet-4-6", ...overrides });
@@ -337,5 +341,67 @@ describe("retryTransientCompletion of a held completion", () => {
 		expect(final.stopReason).toBe("stop");
 		expect(sends()).toBe(2);
 		expect(admissions).toBe(2);
+	});
+});
+
+describe("retryTransientCompletion of a completion whose fetch retained an admission", () => {
+	const model = modelFixture({
+		id: "oneshot-retained",
+		api: "openai-completions",
+		provider: "test-oneshot-retained",
+		baseUrl: "https://oneshot-retained.invalid/v1",
+	});
+	const context: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+	const TRANSIENT = "503 service unavailable: overloaded_error";
+
+	/** One completion through the retry over a `fetch` an earlier pass stamped an admission on; the call adds none. */
+	function complete(fetch: FetchImpl, onRetry?: (info: OneshotRetryInfo) => void) {
+		return retryTransientCompletion(
+			(_attempt, admission) =>
+				completeSimple(model, context, { apiKey: "k", fetch, beforeDispatch: admission, maxHttpAttempts: 1 }),
+			{ ...fast, fetch, onRetry },
+		);
+	}
+
+	// Failure mode: only each attempt's stream root hears the retained admission's refusal, so the retry reads a
+	// transient-worded refusal as a failed attempt, backs off and sends once the admission passes; an `undefined`
+	// refusal reads as a missing message (a TypeError) instead of surfacing.
+	it.each([
+		["a transient-looking Error", Object.assign(new Error(TRANSIENT), { status: 503 })],
+		["a transient-looking string", TRANSIENT],
+		["undefined", undefined],
+	])(
+		"ends a completion its retained admission refused with %s, unretried, with the refused value",
+		async (_, refusal) => {
+			const send = mock(async () => chatSse());
+			const retained = refusingAdmission(refusal);
+			const fetch = transportFetch(model, send, retained.beforeDispatch);
+			const retries: OneshotRetryInfo[] = [];
+			const outcome = await complete(fetch, info => retries.push(info)).then(
+				() => ({ rejected: false, error: undefined }),
+				(error: unknown) => ({ rejected: true, error }),
+			);
+			expect(retries).toEqual([]);
+			expect(send).not.toHaveBeenCalled();
+			expect(retained.calls()).toBe(1);
+			expect(outcome.rejected).toBe(true);
+			expect(outcome.error).toBe(refusal);
+			// A later explicit request is a new request: the retained admission admits it.
+			expect((await complete(fetch)).stopReason).toBe("stop");
+			expect(send).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("still retries a real transient provider failure of a completion whose fetch retained an admission", async () => {
+		const send = mock(async () =>
+			send.mock.calls.length === 1 ? Response.json({ error: { message: TRANSIENT } }, { status: 503 }) : chatSse(),
+		);
+		const retained = mock(() => {});
+		const retries: OneshotRetryInfo[] = [];
+		const final = await complete(transportFetch(model, send, retained), info => retries.push(info));
+		expect(final.stopReason).toBe("stop");
+		expect(retries).toHaveLength(1);
+		expect(send).toHaveBeenCalledTimes(2);
+		expect(retained).toHaveBeenCalledTimes(2);
 	});
 });

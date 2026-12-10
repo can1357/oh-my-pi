@@ -1680,7 +1680,9 @@ async function runLoopBody(
 					const channel = preparedProviderCall.liveSteering;
 					if (channel) {
 						liveAccepted.push(...channel.accepted);
-						liveDeferred.push(...channel.deferred);
+						// Steering this call's admission refused is no input of the refused request's next boundary: the
+						// agent keeps it queued, withheld, for a later explicit request.
+						if (!record.refusal) liveDeferred.push(...channel.deferred);
 					}
 				}
 				if (recovered) {

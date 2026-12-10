@@ -1,20 +1,38 @@
 import { expect, it, mock } from "bun:test";
-import { type Api, type Model, stream, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type FetchImpl,
+	type Model,
+	type ProviderRetry,
+	type StreamOptions,
+	stream,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 // A namespace import: a head without the test hook still loads this file, and only the drift check fails.
 import * as streamModule from "@oh-my-pi/pi-ai/stream";
-import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import {
+	admittedFetch,
+	lastDispatchOrigin,
+	rootDispatchOptions,
+	transportFetch,
+} from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { createCodexTestToken, createSseTestModel } from "./helpers/tai5";
 import { chatSse } from "./helpers/tai12";
 import { modelFixture } from "./helpers/uai9";
+import { refusingAdmission } from "./helpers/refusing-admission";
 const TEST_KEY = "test-key";
 
-function transportFixture(id: string, onAdmit: () => void) {
-	const model = modelFixture({
+function fixtureModel(id: string): Model<Api> {
+	return modelFixture({
 		id,
 		api: "openai-completions",
 		provider: `test-${id}`,
 		baseUrl: `https://${id}.invalid/v1`,
 	});
+}
+
+function transportFixture(id: string, onAdmit: () => void) {
+	const model = fixtureModel(id);
 	const send = mock(async () => new Response("retryable", { status: 429 }));
 	const admit = mock(onAdmit);
 	return { model, send, admit, fetch: transportFetch(model, send, admit) };
@@ -186,6 +204,192 @@ it("admits a stream whose fetch already carries the same admission once per POST
 	expect(send).toHaveBeenCalledTimes(1);
 	expect(result.stopReason).toBe("stop");
 });
+
+const REFUSALS = [
+	["an Error", new RangeError("publication withdrawn")],
+	["a string", "publication withdrawn"],
+	["undefined", undefined],
+] as const;
+
+type RetainedComposition = (
+	model: Model<Api>,
+	send: FetchImpl,
+	retained: () => void,
+	own: () => void,
+) => Pick<StreamOptions, "fetch" | "beforeDispatch">;
+
+/**
+ * Where a request's transport holds an admission an earlier pass stamped on it (`retained`), beside the request's own
+ * `beforeDispatch` (`own`) or with none, and how often `own` runs before `retained` at a send.
+ */
+const RETAINED_COMPOSITIONS: readonly (readonly [string, RetainedComposition, number])[] = [
+	[
+		"runs before the request's own admission",
+		(model, send, retained, own) => ({ fetch: transportFetch(model, send, retained), beforeDispatch: own }),
+		0,
+	],
+	[
+		"runs after the request's own admission",
+		(model, send, retained, own) => ({
+			fetch: transportFetch(model, transportFetch(model, send, own), retained),
+			beforeDispatch: own,
+		}),
+		1,
+	],
+	[
+		"is the only admission, the call supplying no beforeDispatch",
+		(model, send, retained) => ({ fetch: transportFetch(model, send, retained) }),
+		0,
+	],
+];
+
+// Failure mode: an admission the request's transport retained from an earlier pass refuses, but nothing tells the
+// request's root, so `fetchWithRetry` retries the refusal as a network failure, asks the admission again and sends
+// the payload once it admits.
+it.each(
+	RETAINED_COMPOSITIONS.flatMap(([composition, compose, ownFirst]) =>
+		REFUSALS.map(([value, refusal]) => [composition, value, compose, ownFirst, refusal] as const),
+	),
+)(
+	"ends a request whose retained transport admission, which %s, refused it with %s: unretried, unsent, told once",
+	async (_composition, _value, compose, ownFirst, refusal) => {
+		const model = fixtureModel("retained-admission");
+		const send = mock(async () => chatSse());
+		const retained = refusingAdmission(refusal);
+		const own = mock(() => {});
+		const told: unknown[] = [];
+		const retries: ProviderRetry[] = [];
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const options = {
+			apiKey: TEST_KEY,
+			...compose(model, send, retained.beforeDispatch, own),
+			onDispatchRefusal: (error: unknown) => told.push(error),
+			onProviderRetry: (retry: ProviderRetry) => retries.push(retry),
+		};
+		const outcome = await stream(model, context, options)
+			.result()
+			.then(
+				() => ({ rejected: false, error: undefined }),
+				(error: unknown) => ({ rejected: true, error }),
+			);
+		expect(retries).toEqual([]);
+		expect(retained.calls()).toBe(1);
+		expect(own).toHaveBeenCalledTimes(ownFirst);
+		expect(send).not.toHaveBeenCalled();
+		expect(outcome.rejected).toBe(true);
+		expect(outcome.error).toBe(refusal);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toBe(refusal);
+		// A later explicit request is a new request: the retained admission admits it, and it sends.
+		const recovered = await stream(model, context, options).result();
+		expect(recovered.stopReason).toBe("stop");
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(retained.calls()).toBe(2);
+		expect(told).toHaveLength(1);
+	},
+);
+
+// Failure mode: a retained admission that throws once the caller cancelled is recorded as a refusal of the request:
+// its caller is told a refusal, and the request ends as the admission's value instead of the cancellation.
+it.each(RETAINED_COMPOSITIONS.filter(([, , ownFirst]) => ownFirst === 0))(
+	"ends a request cancelled before its retained transport admission, which %s, throws as cancelled, telling no refusal",
+	async (_composition, compose) => {
+		const model = fixtureModel("retained-admission");
+		const send = mock(async () => chatSse());
+		const controller = new AbortController();
+		const withdrawn = new RangeError("publication withdrawn");
+		const retained = mock(() => {
+			controller.abort(new Error("caller cancelled"));
+			throw withdrawn;
+		});
+		const told: unknown[] = [];
+		const retries: ProviderRetry[] = [];
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const outcome = await stream(model, context, {
+			apiKey: TEST_KEY,
+			...compose(model, send, retained, () => {}),
+			signal: controller.signal,
+			onDispatchRefusal: error => told.push(error),
+			onProviderRetry: retry => retries.push(retry),
+		})
+			.result()
+			.then(
+				message => ({ message, error: undefined }),
+				(error: unknown) => ({ message: undefined, error }),
+			);
+		expect(told).toEqual([]);
+		expect(retries).toEqual([]);
+		expect(retained).toHaveBeenCalledTimes(1);
+		expect(send).not.toHaveBeenCalled();
+		expect(outcome.error).not.toBe(withdrawn);
+		expect(outcome.message?.stopReason).toBe("aborted");
+	},
+);
+
+// Failure mode: a request whose transport retains an admission stops retrying a genuine network failure, which it
+// must still retry and recover from.
+it.each(RETAINED_COMPOSITIONS.filter(([, , ownFirst]) => ownFirst === 0))(
+	"still retries a genuine network failure of a send its retained admission, which %s, admitted",
+	async (_composition, compose) => {
+		const model = fixtureModel("retained-admission");
+		let failures = 1;
+		const send = mock(async () => {
+			if (failures-- > 0) throw new TypeError("fetch failed");
+			return chatSse();
+		});
+		const retained = mock(() => {});
+		const told: unknown[] = [];
+		const retries: ProviderRetry[] = [];
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const result = await stream(model, context, {
+			apiKey: TEST_KEY,
+			...compose(model, send, retained, () => {}),
+			onDispatchRefusal: error => told.push(error),
+			onProviderRetry: retry => retries.push(retry),
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(retries).toHaveLength(1);
+		expect(send).toHaveBeenCalledTimes(2);
+		expect(retained).toHaveBeenCalledTimes(2);
+		expect(told).toEqual([]);
+	},
+);
+
+// Failure mode: a request sent through `admittedFetch` with the fetch its caller holds, as remote and native compaction
+// send, does not report the refusal of an admission that fetch retained, so its root's retry loop retries it.
+it.each([
+	["beside the request's own admission", true],
+	["with no admission of the request's own", false],
+] as const)(
+	"reports a refusal by an admission the caller's fetch retained to the request root %s",
+	async (_, owned) => {
+		const model = fixtureModel("retained-admission");
+		const refusal = new RangeError("publication withdrawn");
+		const retained = refusingAdmission(refusal);
+		const send = mock(async () => new Response("{}"));
+		const callerFetch = transportFetch(model, send, retained.beforeDispatch);
+		const told: unknown[] = [];
+		const { root, options } = rootDispatchOptions(
+			{
+				fetch: callerFetch,
+				beforeDispatch: owned ? () => {} : undefined,
+				onDispatchRefusal: (error: unknown) => told.push(error),
+			},
+			undefined,
+		);
+		const sendThrough = admittedFetch(model, callerFetch, options.beforeDispatch, options.onDispatchRefusal);
+		const outcome = await sendThrough(`${model.baseUrl}/responses/compact`, {
+			method: "POST",
+			body: "{}",
+			signal: root?.signal,
+		}).catch((error: unknown) => error);
+		expect(outcome).toBe(refusal);
+		expect(root?.refusal).toEqual({ error: refusal });
+		expect(root?.signal.aborted).toBe(true);
+		expect(told).toEqual([refusal]);
+		expect(send).not.toHaveBeenCalled();
+	},
+);
 
 /** The APIs whose streams admit at the send, as `stream.ts` routes them (checked below). */
 const SEND_ADMITTED_APIS = [

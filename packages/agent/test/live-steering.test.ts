@@ -11,8 +11,8 @@ import type {
 	AgentToolContext,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { LiveSteerClaim, LiveSteering, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createUserMessage } from "./helpers";
 
@@ -294,6 +294,269 @@ describe("agent loop live steering", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["start"]);
 		expect(userTexts(started)).toEqual(["start"]);
 		expect(ended.flatMap(userTexts)).toEqual(["start"]);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+	});
+});
+
+describe("live steering a refused request touched", () => {
+	/** Each value a request's admission can refuse with, and the error text the refused run ends with. */
+	const REFUSALS: [string, unknown, string][] = [
+		["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
+		["a string", "publication withdrawn", "publication withdrawn"],
+		["undefined", undefined, "undefined"],
+	];
+
+	type FirstCall = (live: LiveSteering, signal: AbortSignal, options: SimpleStreamOptions) => Promise<MockResponse>;
+
+	/**
+	 * An `Agent` whose first provider call runs `first` with live steering offered; later calls answer. The call's
+	 * `onDispatchRefusal` is its request's record, as a request root tells it. `opened` resolves once the first call
+	 * runs, so steering queued after it reaches that response, not the run's first request.
+	 */
+	function steeredAgent(first: FirstCall) {
+		const opened = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				(_context, options) => {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!options || !live || !signal) throw new Error("live steering was not offered");
+					opened.resolve();
+					return first(live, signal, options);
+				},
+			],
+			handler: { content: ["answered"] },
+		});
+		const agent = new Agent({ initialState: { model: mock.model }, convertToLlm, streamFn: mock.stream });
+		const running = agent.prompt("start");
+		return { agent, mock, running, opened: opened.promise };
+	}
+
+	/** Asserts the run ended refused, once, with `errorMessage`, keeping `steer` queued with no automatic drain of it. */
+	async function expectWithheld(agent: Agent, mock: MockModel, steer: AgentMessage, errorMessage: string) {
+		const refused = agent.state.messages.filter(
+			message => message.role === "assistant" && message.errorDispatchRefused === true,
+		);
+		expect(refused).toHaveLength(1);
+		expect(refused[0]).toMatchObject({ stopReason: "error", errorMessage });
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		// The queue drain is automatic: it leaves the refused request's input queued.
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(1);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+	}
+
+	/** A later explicit request takes the retained `steer`: the provider receives it once, and the transcript records it once. */
+	async function expectTakenOnce(agent: Agent, mock: MockModel, steer: AgentMessage, calls = 2) {
+		agent.releaseWithheldQueuedMessages();
+		await agent.prompt("next");
+		expect(mock.calls).toHaveLength(calls);
+		const sent = mock.calls.at(-1)!.context.messages.map(textOf);
+		expect(sent.filter(text => text === `<user>${textOf(steer as Message)}</user>`)).toHaveLength(1);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+	}
+
+	/** The steer frame's admission refuses after the claim: the provider hands the claim back and fails with the value. */
+	const refuseAfterClaim =
+		(refusal: unknown): FirstCall =>
+		async (live, signal, options) => {
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("steer was not claimed");
+			options.onDispatchRefusal?.(refusal);
+			claim.reject();
+			throw refusal;
+		};
+
+	/** The request's admission refuses before the provider claims the waiting steer, which stays with the caller. */
+	const refuseBeforeClaim =
+		(refusal: unknown): FirstCall =>
+		async (live, signal, options) => {
+			await live.wait(signal);
+			options.onDispatchRefusal?.(refusal);
+			throw refusal;
+		};
+
+	// Failure mode: the run restores the steer its refused request touched, and the next automatic queue drain sends
+	// it in a new request, though no new input asked for one.
+	it.each([
+		...REFUSALS.map(
+			([label, refusal, text]) =>
+				[`after the claim, refused with ${label}`, refuseAfterClaim(refusal), text] as const,
+		),
+		...REFUSALS.map(
+			([label, refusal, text]) =>
+				[`before the claim, refused with ${label}`, refuseBeforeClaim(refusal), text] as const,
+		),
+	])(
+		"retains a live steer %s, withheld from automatic drains until a new request takes it",
+		async (_, first, text) => {
+			const { agent, mock, running, opened } = steeredAgent(first);
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await running;
+
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	// Failure mode: a queue drain scheduled while the steer was claimed waits for the run, then drains the steer the
+	// run restored after its refusal.
+	it("keeps a queue drain scheduled before the refusal from delivering the steer once the run ends", async () => {
+		const claimed = Promise.withResolvers<void>();
+		const refuse = Promise.withResolvers<void>();
+		const refusal = new RangeError("publication withdrawn");
+		const { agent, mock, running, opened } = steeredAgent(async (live, signal, options) => {
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("steer was not claimed");
+			claimed.resolve();
+			await refuse.promise;
+			options.onDispatchRefusal?.(refusal);
+			claim.reject();
+			throw refusal;
+		});
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await claimed.promise;
+		const drain = agent.waitForIdle().then(() => agent.continue(undefined, { queuedOnly: true }));
+		refuse.resolve();
+		await running;
+		await drain;
+
+		expect(mock.calls).toHaveLength(1);
+		await expectWithheld(agent, mock, steer, "publication withdrawn");
+		await expectTakenOnce(agent, mock, steer);
+	});
+
+	// Failure mode: the steer's preparation refuses during the live claim, the queue restores it, and the provider's
+	// next claim in the same response delivers it once a later preparation admits.
+	it.each(REFUSALS)(
+		"keeps a live steer whose preparation refused with %s out of the response's later claims",
+		async (_, refusal, text) => {
+			let preparations = 0;
+			let reclaimed: LiveSteerClaim | undefined;
+			const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {
+				await live.wait(signal);
+				if (await live.claim(signal)) throw new Error("a refused preparation was claimed");
+				// The provider claims again after an empty claim, as the Codex pump does after its back-off.
+				reclaimed = await live.claim(signal);
+				reclaimed?.accept();
+				return { content: ["first"] };
+			});
+			agent.prepareQueuedMessages = async (_messages, _signal, _queue, onRefusal) => {
+				if (++preparations > 1) return undefined;
+				onRefusal?.(refusal);
+				throw refusal;
+			};
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await running;
+
+			expect(reclaimed).toBeUndefined();
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	// Failure mode: a provider that still completes the response after its steer frame's admission refused leaves the
+	// steer deferred, and the next model call of the refused request delivers it.
+	it("records the steer the response accepted and keeps the one its admission refused out of the next model call", async () => {
+		const refusal = new RangeError("publication withdrawn");
+		const { agent, mock, running, opened } = steeredAgent(async (live, signal, options) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.accept();
+			const refused = await live.claim(signal);
+			if (!refused) throw new Error("second steer was not claimed");
+			options.onDispatchRefusal?.(refusal);
+			refused.reject();
+			return { content: ["first"] };
+		});
+		await opened;
+		const accepted = createUserMessage("use tabs");
+		const refused = createUserMessage("also lint");
+		agent.steer(accepted);
+		agent.steer(refused);
+		await running;
+
+		expect(mock.calls).toHaveLength(1);
+		expect(agent.state.messages).toContain(accepted);
+		expect(agent.state.messages).not.toContain(refused);
+		await expectWithheld(agent, mock, refused, "publication withdrawn");
+		await expectTakenOnce(agent, mock, refused);
+	});
+
+	// Failure mode: the drain that delivers new input sends the refused request's retained steer with it.
+	it("gives new input its own request without the steer a refused request retains", async () => {
+		const { agent, mock, running, opened } = steeredAgent(refuseAfterClaim(new RangeError("publication withdrawn")));
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await running;
+
+		agent.followUp(createUserMessage("unrelated"));
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(2);
+		const sent = mock.calls[1].context.messages.map(textOf);
+		expect(sent).toContain("<user>unrelated</user>");
+		expect(sent).not.toContain("<user>use tabs</user>");
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		await expectTakenOnce(agent, mock, steer, 3);
+	});
+
+	it("ends a run cancelled before its steer's admission refuses as cancelled, its steer still drained", async () => {
+		const claimed = Promise.withResolvers<void>();
+		const { agent, mock, running, opened } = steeredAgent(async (live, signal, options) => {
+			await live.wait(signal);
+			const claim = await live.claim(signal);
+			if (!claim) throw new Error("steer was not claimed");
+			claimed.resolve();
+			const cancelled = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+			await cancelled.promise;
+			const refusal = new RangeError("publication withdrawn");
+			options.onDispatchRefusal?.(refusal);
+			claim.reject();
+			throw refusal;
+		});
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await claimed.promise;
+		agent.abort();
+		await running;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
+			false,
+		);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(2);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+	});
+
+	it("still drains a steer whose response failed without a refusal", async () => {
+		const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.reject();
+			throw new Error("Codex error event: The experimental native turn lane cannot accept stateful messages.");
+		});
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await running;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+		expect(agent.state.messages.at(-1)).not.toHaveProperty("errorDispatchRefused");
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(2);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
 });

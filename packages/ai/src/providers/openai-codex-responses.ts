@@ -78,7 +78,7 @@ import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
-import { admitDispatch, admittedFetch, createDispatchRefusalFence } from "../utils/transport-fetch";
+import { admitDispatch, admittedFetch, rootDispatchOptions } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { compactGrammarDefinition } from "./grammar";
@@ -1949,15 +1949,20 @@ async function openCodexSseTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
-	const admit = requestSetup.beforeDispatch;
-	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal
-	// aborts the request, so the retry loop stops instead of retrying it as a network failure.
-	const fence =
-		admit &&
-		createDispatchRefusalFence(admit, requestSetup.requestSignal, error => {
-			requestSetup.requestAbortController.abort(error);
-			requestSetup.onDispatchRefusal?.(error);
-		});
+	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal, by the
+	// request's admission or one its fetch retained, aborts the request, so the retry loop stops instead of retrying it
+	// as a network failure.
+	const { root: fence } = rootDispatchOptions(
+		{
+			beforeDispatch: requestSetup.beforeDispatch,
+			fetch: options?.fetch,
+			onDispatchRefusal: (error: unknown) => {
+				requestSetup.requestAbortController.abort(error);
+				requestSetup.onDispatchRefusal?.(error);
+			},
+		},
+		requestSetup.requestSignal,
+	);
 	const transport = admittedFetch(model, options?.fetch ?? fetch, fence?.beforeDispatch);
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.

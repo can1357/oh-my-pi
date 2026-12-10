@@ -44,11 +44,16 @@ export interface QueuedMessagePreparation {
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
 export type QueuedMessageQueue = "steering" | "followUp";
 
-/** Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled. */
+/**
+ * Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled.
+ * A preparation that refuses the batch's request records its refusal through `onRefusal`, when given, before it throws
+ * it: the run that dequeued the batch then ends as refused (`errorDispatchRefused`), unless the claim was cancelled first.
+ */
 export type PrepareQueuedMessages = (
 	messages: readonly AgentMessage[],
 	signal: AbortSignal,
 	queue: QueuedMessageQueue,
+	onRefusal?: (error: unknown) => void,
 ) => QueuedMessagePreparation | undefined | Promise<QueuedMessagePreparation | undefined>;
 
 /**

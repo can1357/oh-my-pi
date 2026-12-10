@@ -645,7 +645,7 @@ describe("thinking negotiation under the request's admission", () => {
 
 	// Failure mode: a shared probe's sends follow the cancellation of the request that started the flight, whose root
 	// they are sent under, so the turn still waiting on the flight sends an unverified guess and nothing is learned.
-	it("keeps a shared probe running for the turn still waiting on it when the starter's caller cancels", async () => {
+	it("lets the turn still waiting on a shared probe negotiate again under its own admission when the starter's caller cancels", async () => {
 		await using temp = await TempDir.create("thinking-probe-");
 		const ready = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
@@ -666,6 +666,127 @@ describe("thinking negotiation under the request's admission", () => {
 		expect((await second).stopReason).toBe("stop");
 		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
 		expect(isCapabilityProbe(test.sent())).toBe(false);
+	});
+
+	/** An admission bound to its request's signal, as a session hold is: once that request is cancelled it throws so. */
+	function signalBoundAdmission() {
+		const controller = new AbortController();
+		let callsAfterCancel = 0;
+		return {
+			signal: controller.signal,
+			beforeDispatch: () => {
+				if (controller.signal.aborted) callsAfterCancel++;
+				controller.signal.throwIfAborted();
+			},
+			cancel: () => controller.abort(new Error("first caller cancelled")),
+			callsAfterCancel: () => callsAfterCancel,
+		};
+	}
+
+	// Failure mode: the next batch of a shared probe is sent under the admission of the request that started the flight
+	// after that request was cancelled. The admission throws the cancellation, the batch reads as inconclusive, and the
+	// turn still waiting sends an unverified guess it never negotiated under its own admission, learning nothing.
+	it("negotiates again under the waiting turn's admission when the starter is cancelled between enable batches", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const starter = signalBoundAdmission();
+		let probesAnswered = 0;
+		let requestsAtCancel = 0;
+		const test = probe(temp, body => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			// openai's tiers and the plain control make the first batch; the starter is cancelled as its last is answered.
+			if (++probesAnswered === THINKING_EFFORTS.length + 1) {
+				requestsAtCancel = test.requests.length;
+				starter.cancel();
+			}
+			if (typeof body.reasoning_effort === "string") return rejection();
+			if (typeof nested(body, "reasoning").effort === "string") return chatSuccess();
+			if (body.thinking || body.enable_thinking || body.chat_template_kwargs) return rejection();
+			return chatSuccess();
+		});
+		let waitingAdmissions = 0;
+		const first = test.run(Effort.High, { signal: starter.signal, beforeDispatch: starter.beforeDispatch });
+		const second = test.run(Effort.High, {
+			signal: AbortSignal.timeout(4000),
+			beforeDispatch: () => {
+				waitingAdmissions++;
+			},
+		});
+		await expect(first).rejects.toThrow("first caller cancelled");
+		expect((await second).stopReason).toBe("stop");
+		// Nothing is sent under the cancelled starter's admission; every send after it is the waiting turn's own.
+		expect(starter.callsAfterCancel()).toBe(0);
+		expect(waitingAdmissions).toBe(test.requests.length - requestsAtCancel);
+		expect(test.saved()).toMatchObject({ format: "openrouter", efforts: THINKING_EFFORTS });
+		expect(test.saved()?.partial).toBeUndefined();
+		expect(isCapabilityProbe(test.sent())).toBe(false);
+		expect(test.sent().reasoning).toEqual({ effort: "high" });
+	});
+
+	// Failure mode: the off-switch probes of a shared flight still unsent when the request that started it is cancelled
+	// go to that request's admission, which throws the cancellation; the flight saves a partial off switch learned from
+	// the one probe sent, and the turn still waiting sends it, negotiated under no admission of its own.
+	it("negotiates the off switch again under the waiting turn's admission when the starter is cancelled mid-flight", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const starter = signalBoundAdmission();
+		const honors = honoring("chat-template-thinking-false");
+		let requestsAtCancel: number | undefined;
+		const test = harness(
+			temp,
+			body => {
+				// The starter is cancelled as its first off-switch probe is answered, before the others are sent.
+				if (isCapabilityProbe(body) && requestsAtCancel === undefined) {
+					requestsAtCancel = test.requests.length;
+					starter.cancel();
+				}
+				return honors(body);
+			},
+			deepseekModel(),
+		);
+		let waitingAdmissions = 0;
+		const first = test.run(undefined, {
+			disableReasoning: true,
+			signal: starter.signal,
+			beforeDispatch: starter.beforeDispatch,
+		});
+		const second = test.run(undefined, {
+			disableReasoning: true,
+			signal: AbortSignal.timeout(4000),
+			beforeDispatch: () => {
+				waitingAdmissions++;
+			},
+		});
+		await expect(first).rejects.toThrow("first caller cancelled");
+		expect((await second).stopReason).toBe("stop");
+		expect(starter.callsAfterCancel()).toBe(0);
+		expect(waitingAdmissions).toBe(test.requests.length - (requestsAtCancel ?? 0));
+		expect(test.stored()?.disable).toMatchObject({ mode: "chat-template-thinking-false" });
+		expect(test.stored()?.disable?.partial).toBeUndefined();
+		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
+	});
+
+	// Failure mode: a shared probe keeps sending once every turn waiting on it is cancelled, or stays shared, so a later
+	// turn joins the cancelled flight and fails with its abort instead of negotiating.
+	it("stops a shared probe once every turn waiting on it is cancelled, and a later turn negotiates afresh", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const ready = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let probes = 0;
+		const test = probe(temp, async (body, signal) => {
+			if (!isCapabilityProbe(body)) return chatSuccess();
+			if (++probes === THINKING_EFFORTS.length + 1) ready.resolve();
+			await untilAborted(signal, () => gate.promise);
+			return chatSuccess();
+		});
+		const callers = [new AbortController(), new AbortController()];
+		const runs = callers.map(caller => test.run(Effort.High, { signal: caller.signal }));
+		await ready.promise;
+		for (const caller of callers) caller.abort(new Error("caller cancelled"));
+		for (const run of runs) await expect(run).rejects.toThrow("caller cancelled");
+		expect(test.saved()).toBeUndefined();
+		gate.resolve();
+		expect((await test.run(Effort.High)).stopReason).toBe("stop");
+		expect(test.probes()).toHaveLength(2 * (THINKING_EFFORTS.length + 1));
+		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
 	});
 
 	// Failure mode: an admission that throws once the caller cancelled is read as a refusal of the request.
