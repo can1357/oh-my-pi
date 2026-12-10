@@ -46,11 +46,12 @@ type ParsedGitUrl =
 /** What `git://diff[/…]` compares. */
 type GitDiffMode = "uncommitted" | "staged" | "unstaged" | "branch";
 
-function sortTagNames(tags: Iterable<string>): string[] {
-	return [...new Set(tags)].sort((a, b) => {
-		const cmp = b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" });
-		return cmp !== 0 ? cmp : b.localeCompare(a);
-	});
+// Passing options to localeCompare on every comparison stalls the UI on large tag sets.
+const compareTagVersions = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+const compareTagText = new Intl.Collator().compare;
+
+function compareTagNames(a: string, b: string): number {
+	return compareTagVersions(b, a) || compareTagText(b, a);
 }
 
 async function collectLooseTags(dir: string, prefix: string, out: Set<string>): Promise<boolean> {
@@ -102,24 +103,21 @@ async function collectPackedTags(packedRefsPath: string, out: Set<string>): Prom
 export async function listGitTags(repo: VcsGitRepo): Promise<string[]> {
 	try {
 		const info = repo.info();
-		if (info.isReftable) {
-			return sortTagNames(await repo.tagsAt("HEAD").catch(() => []));
+		if (!info.isReftable) {
+			const tags = new Set<string>();
+			const [looseOk, packedOk] = await Promise.all([
+				collectLooseTags(path.join(info.commonDir, "refs", "tags"), "", tags),
+				collectPackedTags(path.join(info.commonDir, "packed-refs"), tags),
+			]);
+			if (looseOk || packedOk) return [...tags].sort(compareTagNames);
 		}
-		const tags = new Set<string>();
-		const [looseOk, packedOk] = await Promise.all([
-			collectLooseTags(path.join(info.commonDir, "refs", "tags"), "", tags),
-			collectPackedTags(path.join(info.commonDir, "packed-refs"), tags),
-		]);
-		if (!looseOk && !packedOk) {
-			return sortTagNames(await repo.tagsAt("HEAD").catch(() => []));
-		}
-		return sortTagNames(tags);
 	} catch {
-		try {
-			return sortTagNames(await repo.tagsAt("HEAD"));
-		} catch {
-			return [];
-		}
+		// Still try the native lookup if repository metadata is unavailable.
+	}
+	try {
+		return (await repo.tagsAt("HEAD")).sort(compareTagNames);
+	} catch {
+		return [];
 	}
 }
 
@@ -572,8 +570,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {
 		try {
-			const cwd = resolveCwd(context);
-			const repo = vcs.git(cwd);
+			const repo = vcs.git(resolveCwd(context));
 			if (!repo) return [];
 			const signal = context?.signal;
 			const [branches, commits, tags] = await Promise.all([

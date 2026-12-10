@@ -492,6 +492,8 @@ export interface CompiledCallback {
 	hostname: string;
 	redirectUri?: CompiledAuthValue;
 	portFallback: boolean;
+	/** Second port the provider has also registered for this redirect URI. */
+	fallbackPort?: number;
 	manualOnly: boolean;
 	/** Temporarily receive a custom-scheme redirect through the native OS handler. */
 	nativeScheme: boolean;
@@ -623,6 +625,8 @@ export interface CompiledAuthProvider {
 	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
+	/** When {@link disabled} takes effect (`disabled … from="<instant>"`, Unix ms); always in effect when absent. */
+	disabledFrom?: number;
 	/**
 	 * The `/login` menu this provider shares with related sign-in methods
 	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is
@@ -776,6 +780,40 @@ export interface CompiledProvider {
 	seed?: CompiledSeed;
 }
 
+/**
+ * What an endpoint type names: a self-hosted serving engine or a gateway that
+ * fronts other hosts. Declared by `endpoint-type` at a provider root.
+ */
+export type EndpointKind = "engine" | "gateway";
+
+/**
+ * One sufficient fingerprint of an endpoint type (`detect` under
+ * `endpoint-type`); every present field must hold. Entry fields test every
+ * entry of the `{base}/models` listing (an empty or unreadable listing never
+ * matches them); header fields test every probed response; `get` names one
+ * root-relative GET whose 2xx body carries the check.
+ */
+export interface EndpointDetectRule {
+	/** Every `/models` entry's `owned_by` equals this literal (`owned-by`). */
+	ownedBy?: string;
+	/** Every `/models` entry has exactly these keys, sorted (`entry-keys`). */
+	entryKeys?: string[];
+	/** Every `/models` entry has at least these keys, sorted (`entry-has`). */
+	entryHas?: string[];
+	/** Some probed response's `Server` header value starts with this (`server`). */
+	server?: string;
+	/** Some probed response carries a header whose lowercased name starts with this (`header-prefix`). */
+	headerPrefix?: string;
+	/** Root-relative path (base URL minus a trailing `/v1`) that must answer 2xx; a JSON body unless `textPrefix` is set (`get`). */
+	get?: string;
+	/** Dotted path into the `get` JSON body that must be present (`json-key`). */
+	jsonKey?: string;
+	/** String the `jsonKey` value must equal (`json-equals`). */
+	jsonEquals?: string;
+	/** Text the `get` body must start with (`text-prefix`). */
+	textPrefix?: string;
+}
+
 /** The complete compiled rule tree persisted as `rules.json`. */
 export interface CompiledCompatRules {
 	/** Compiled-format version; bump on incompatible shape changes. */
@@ -792,6 +830,24 @@ export interface CompiledCompatRules {
 	auth: CompiledAuth;
 	/** Catalog provider entries keyed by provider id, sorted. */
 	providers: Record<string, CompiledProvider>;
+	/**
+	 * Provider ids a custom provider may name as its endpoint type (models.yml
+	 * `type`), keyed by id, sorted. Custom models then resolve that provider's
+	 * rules under their own provider name.
+	 */
+	endpointTypes: Record<string, EndpointKind>;
+	/**
+	 * Other engine names that serve an endpoint type's wire (`alias` under
+	 * `endpoint-type`), mapped to that type, sorted. models.yml `type` values
+	 * naming one resolve to its type.
+	 */
+	endpointTypeAliases: Record<string, string>;
+	/**
+	 * Fingerprints of endpoint types (`detect` under `endpoint-type`), keyed by
+	 * type, sorted; each type's rules keep declaration order. A type matches
+	 * when any of its rules does.
+	 */
+	endpointTypeDetection: Record<string, EndpointDetectRule[]>;
 }
 
 /** Structured identity of one classified model. */

@@ -5,6 +5,7 @@ import {
 	ensureRuntimeInstalled,
 	getFastembedRuntimeDir,
 	installRuntimeModuleResolver,
+	$env,
 	logger,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
@@ -58,6 +59,11 @@ export function fastembedRuntimeInstallPlan(): FastembedRuntimeInstallPlan {
 			dependencies: { fastembed: FASTEMBED_SPEC },
 			overrides: { "@anush008/tokenizers": TOKENIZERS_SPEC },
 			trustedDependencies: ["onnxruntime-node"],
+			// onnxruntime-node's postinstall downloads the CUDA EP from GitHub even without a GPU, and a missing
+			// release asset fails the whole install. The CPU binaries ship in the npm package, so skip the CUDA
+			// download unless the user set the variable themselves (#21731).
+			// onnxruntime-node's install script treats an empty value as unset and downloads CUDA.
+			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: $env.ONNXRUNTIME_NODE_INSTALL_CUDA || "skip" },
 		},
 	};
 }
@@ -340,11 +346,22 @@ async function loadResolvedFastembed(entry: string, fastembedPackageDir: string)
 
 async function loadFromRuntimeInstall(): Promise<FastembedModule> {
 	const plan = fastembedRuntimeInstallPlan();
-	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: path.join(getFastembedRuntimeDir(), plan.versionKey),
-		install: plan.install,
-		probePackage: "fastembed",
-	});
+	let runtimeDir: string;
+	try {
+		runtimeDir = await ensureRuntimeInstalled({
+			runtimeDir: path.join(getFastembedRuntimeDir(), plan.versionKey),
+			install: plan.install,
+			// A failed install can leave fastembed extracted while onnxruntime-node
+			// (whose postinstall downloads the CUDA EP) is missing; probing both
+			// makes an incomplete install retry instead of being trusted forever (#21731).
+			probePackage: ["fastembed", "onnxruntime-node"],
+		});
+	} catch (error) {
+		logger.warn("mnemopi: fastembed runtime install failed; local embeddings unavailable", {
+			error: String(error),
+		});
+		throw error;
+	}
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	// The compiled-binary resolver ignores `main`/`exports` for real-FS bare
 	// specifiers (Bun #1763); route the runtime graph's requires (fastembed →

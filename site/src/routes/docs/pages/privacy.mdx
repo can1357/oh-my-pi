@@ -1,0 +1,133 @@
+---
+group: Safety & privacy
+slug: privacy
+title: What leaves your machine
+lede: See what data omp sends to model providers and external services, what stays on disk, and how to restrict outbound traffic.
+---
+
+omp runs locally on your machine. When you send a prompt, omp talks **directly** to the model provider you selected—there is no omp relay in the middle of your model requests unless you configure one yourself.
+
+Two things are worth knowing up front:
+
+- **omp has no background usage analytics or crash-reporting telemetry.** Features that talk to omp/Stencil servers (auto-QA bug reports, session sharing, collab, livestreaming, Spotlight) are either consent-prompted or opt-in, except startup update checks and model catalog fetches, both of which you can turn off.
+- **Turning off omp services does not change what goes to your model provider.** Whatever you include in a prompt, context file, or tool result is sent to the active model endpoint (use a local model or secret redaction if it must not leave your machine). Likewise, `--offline` restricts auxiliary model calls to your active provider—it is **not** a network firewall.
+
+## During a normal session
+
+These are the network flows that can happen during an ordinary interactive session:
+
+| Data and destination | Why it leaves | How to control it |
+|---|---|---|
+| Prompts, attached files/images, context files (`AGENTS.md`, `CLAUDE.md`), and tool results → Your active model provider (`api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`, or custom `baseUrl`) | Required to generate responses. | Use a local engine (`ollama`, `llama.cpp`, `lm-studio`, `apple`), enable secret redaction (`secrets.enabled: true`), or pass `--no-context-files`. |
+| Provider API key or OAuth access token (and refresh token on OAuth renewal) → Your model provider (or custom `baseUrl`/proxy) | Authenticates your requests. | Keep refresh or access tokens off developer machines with `omp auth-broker` or `omp auth-gateway`. |
+| Anonymous install ID (`~/.omp/install-id`, random UUID v4) → Providers that expect device/session headers (Codex, derived device ID for Anthropic, OpenCode), your auth broker/gateway, and opt-in Auto-QA reports | Protocol compatibility and deduplication. Contains no hostname, username, or hardware ID. | Delete `~/.omp/install-id` to generate a new random UUID. |
+| Model metadata requests → Authenticated providers' `/models` endpoints and `https://catalog.stencil.so/models.json.zstd` | Keeps model rosters, context limits, and pricing current. | Cached locally; hide unneeded providers with `disabledProviders`. |
+| Version check (version string & update channel only) → `https://build.stencil.so` (standalone binary) or release registry (package install) | Notifies you when a newer omp release is available. | Set `startup.checkUpdate: false` (default `true`). Background auto-install (`update.auto`) is `false` by default. |
+| Plugin update check (only if marketplace plugins are installed) → Configured plugin registries | Notifies you of plugin updates. | Set `marketplace.autoUpdate: off` (default `notify`). |
+
+## Opt-in and tool-triggered services
+
+These flows only run when you enable a feature, grant consent, or invoke a tool that needs the network:
+
+| Feature | Destination | Default | What is sent and how to control it |
+|---|---|---|---|
+| **Web search & URL fetch** (`web_search`, `read <url>`) | Configured search/fetch providers, or keyless third-party services (Parallel, Exa, Firecrawl, Keenable, Perplexity, Jina reader, search engines) | `providers.webKeyless: true`, `providers.fetch: auto` | Search queries or requested URLs. Set `providers.webKeyless: false` to use only services you configured, and `providers.fetch: local` to fetch pages directly without third-party reader APIs. |
+| **Auto-QA tool bug reports** (`report_issue`) | `https://qa.omp.sh/v1/grievances` | Asks once before recording or pushing | Only sends concise tool bug descriptions (home paths rewritten to `~`, usernames to `<user>`) + install ID **after** you answer Yes to the consent popup. Answering No turns it off (`dev.autoqaConsent: denied`). Disable outright with `dev.autoqa: false` or `PI_AUTO_QA=0`. |
+| **Session sharing** (`/share`, `omp share`) | `https://my.omp.sh/s` (`share.store: blob`) or a secret GitHub Gist (`share.store: gist`) | Opt-in (manual command only) | Uploads an end-to-end encrypted session snapshot; the decryption key stays in the URL `#fragment`. Honors `share.redactSecrets: true` when `secrets.enabled: true`. Set `share.serverUrl` to self-host. |
+| **Live collaboration** (`/collab`) | `wss://my.omp.sh` (`collab.relayUrl`) | Opt-in (`collab.autoStart: off`) | Session traffic is end-to-end AES-256-GCM encrypted; the relay sees only room control envelopes, never plaintext prompts or code. Set `collab.relayUrl` to self-host. |
+| **Livestreaming & clips** (`omp stream`, `omp clip`) | `https://live.omp.sh` (requires Stencil login) | Opt-in (manual command only) | Sends rendered terminal screen rows (minus redacted secrets and `stream.redactPatterns`) and stream chat—not raw session JSONL. |
+| **Stencil Spotlight** (`spotlight.experiment.enabled`) | `https://cloud.stencil.so/v1/spotlight` | Off (`false`) | Experimental tool-output shaping/ranking. Stays off unless you opt in; `--no-spotlight` or `--offline` also restricts it. |
+| **MCP servers, GitHub/GitLab, Browser, LSP/grammars, `agy`** | Configured servers, GitHub/GitLab APIs, visited URLs, grammar/binary downloads | Only when configured or invoked | Disable external tools and extensions with `--no-tools`, `--no-lsp`, or `tools.approval.<tool>: deny`. |
+
+## What stays on your machine
+
+Unless you explicitly share, stream, collaborate, or send them inside a prompt to a remote model, these remain local on disk:
+
+- **Session transcripts:** `~/.omp/agent/sessions/` (JSONL conversation history).
+- **Credentials & local state:** `~/.omp/agent/agent.db` (and `approval-cache.db` for Ask-and-remember grants).
+- **Scratch files & spilled outputs:** `local://` session scratch directories.
+- **Memory databases & stats:** local memory backends and the `/stats` (`omp stats`) dashboard (served locally on loopback).
+- **Project files:** files on disk are only read when you or a tool inspect them; only the content actually placed into a turn is sent to the model provider.
+
+## Redact secrets before they leave your machine
+
+Turn on built-in secret obfuscation (`secrets.enabled: true`, off by default) to scrub credentials from prompts, tool results, and replay text before they are sent to any model provider or `/share` upload:
+
+```yaml
+# ~/.omp/agent/config.yml
+secrets:
+  enabled: true
+```
+
+When enabled, omp automatically detects:
+
+- environment variables whose names match common secret patterns (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `OAUTH`) with values at least 8 characters long, plus passwords embedded in connection URLs (such as `DATABASE_URL`);
+- built-in credential formats (GitHub, GitLab, OpenAI, Anthropic, AWS, Google, Slack, npm, Stripe, Hugging Face, SendGrid, JWTs, Bearer tokens, and PEM private keys); and
+- custom entries from `~/.omp/agent/secrets.yml` (global) and `.omp/secrets.yml` (project).
+
+Custom entries support two modes:
+
+- `obfuscate` (default): replaces the secret with a deterministic placeholder such as `$$GITHUBTOKEN_3P8W5JH1TK2Q:L$$` in provider-bound text, and restores the real value locally in tool arguments before execution and in local display.
+- `replace`: one-way substitution with a fixed string (never restored).
+
+```yaml
+# .omp/secrets.yml
+- type: plain
+  content: github_pat_abc123def456
+  friendlyName: GitHub Token
+- type: regex
+  content: "postgres://[^\\s]+"
+  mode: replace
+  replacement: "postgres://***"
+```
+
+> **Note:** Secret obfuscation does **not** scan static system prompts, static tool definitions, or binary payloads such as images and PDFs. For credential storage and auth brokers, see [Credentials & secrets](/docs/secrets).
+
+## Restrict outbound traffic (`--offline` and air-gapped setups)
+
+Three launch flags (and matching settings) stop auxiliary features—such as `find` judgments, Spotlight, skill compression, job widgets, and memory helpers—from calling a *second* provider behind the scenes:
+
+| Flag | Setting | Default | Effect |
+|---|---|---|---|
+| `--no-judge` | `models.noJudge` | `false` | Restricts judge calls to the active model's provider. |
+| `--no-spotlight` | `models.noSpotlight` | `false` | Restricts Spotlight calls to the active model's provider. |
+| `--offline` | `models.offline` | `false` | Applies both restrictions above. |
+
+> **Warning:** `--offline` only constrains auxiliary model routing. It does **not** block `bash`, `eval`, `web_search`, `read <url>`, or MCP servers from making network connections.
+
+For a locked-down local or air-gapped setup with a local model engine (such as `ollama` or `llama.cpp`), combine these settings in `~/.omp/agent/config.yml`:
+
+```yaml
+startup:
+  checkUpdate: false
+update:
+  auto: false
+marketplace:
+  autoUpdate: off
+models:
+  offline: true
+providers:
+  webKeyless: false
+  fetch: local
+dev:
+  autoqa: false
+tools:
+  approval:
+    web_search: deny
+    browser: deny
+```
+
+## Verify what leaves your machine
+
+You can verify omp's network behavior directly on your own machine:
+
+1. Check your effective settings with `omp config get startup.checkUpdate`, `omp config get providers.webKeyless`, and `omp config get secrets.enabled`.
+2. Route a test launch through a local inspecting proxy (`HTTPS_PROXY=http://127.0.0.1:8080 omp -p "hello"`) or monitor connections with your OS firewall (`lsof -i`, Little Snitch, or `tcpdump`).
+3. Inspect `~/.omp/agent/` to see what omp persists locally.
+
+## Related
+
+- [Credentials & secrets](/docs/secrets): how API keys and OAuth tokens are stored, encrypted, and isolated with an auth broker or gateway.
+- [Tool approvals](/docs/approvals): gate shell commands, restricted folders, and network-capable tools.
+- [Custom & local models](/docs/custom-models): run models entirely locally with Ollama, llama.cpp, or LM Studio.
+- [Collab & streaming](/docs/collab): self-host a collab relay or review how live sessions encrypt traffic.

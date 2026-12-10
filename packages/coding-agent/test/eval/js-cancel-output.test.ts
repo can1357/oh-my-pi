@@ -56,7 +56,7 @@ function toolSession(cwd: string, tool?: AgentTool): ToolSession {
  * Returns what the run observed, in order: each output chunk, then how the run settled.
  */
 async function abortAfterUnhandledPrint(): Promise<string[]> {
-	using dir = TempDir.createSync("@omp-js-cancel-output-");
+	using dir = TempDir.createSync("omp-js-cancel-output-");
 	const go = path.join(dir.path(), "go");
 	const printed = path.join(dir.path(), "printed");
 	const sessionKey = `js-cancel-output:${crypto.randomUUID()}`;
@@ -131,7 +131,7 @@ interface StoppedRun {
  * drain the stop is waiting on.
  */
 async function runtimeDiesWithBridgeCallOutstanding(): Promise<StoppedRun> {
-	using dir = TempDir.createSync("@omp-js-stop-held-result-");
+	using dir = TempDir.createSync("omp-js-stop-held-result-");
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	let aborted = false;
