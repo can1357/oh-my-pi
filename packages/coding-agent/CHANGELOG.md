@@ -16,6 +16,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- The session picker lists hardlinked transcript aliases and their symlink rows as separate sessions instead of merging them into one and dropping the other ([#22503](https://github.com/can1357/oh-my-pi/pull/22503) by [@Dave3991](https://github.com/Dave3991))
 
 ## [19.4.11] - 2026-12-10
 
