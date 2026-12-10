@@ -181,8 +181,9 @@ export interface ToolCallArgShakeRegion extends ShakeRegionBase {
 
 /**
  * A paired `(toolCall, toolResult)` exchange that can be collapsed atomically
- * out of LLM context under tight budgets (removing the `toolCall` from
- * `assistantEntry` with a compact note and stamping `collapsedAt` on `entry`).
+ * out of LLM context under tight budgets (eliding the `toolCall` arguments in
+ * `assistantEntry` and rewriting the paired `toolResult` into a compact note;
+ * see {@link applyCollapsedExchanges}).
  */
 export interface ToolExchangeCollapseRegion extends ShakeRegionBase {
 	kind: "toolExchange";
@@ -1496,9 +1497,13 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
  *   on full elision (`level === "elide"`).
  * - `toolCallArg`: replaces the oversized string argument in `toolCall.arguments`
  *   while keeping `id`, `name`, and short metadata keys (e.g. `path`) intact.
- * - `toolExchange`: removes the paired `toolCall` from `assistantEntry` and
- *   stamps `collapsedAt` on `toolResult` (prefer {@link applyShakeRegions} to
- *   aggregate multiple collapsed calls on one assistant turn into a single note).
+ * - `toolExchange`: keeps the paired `toolCall` on `assistantEntry` with elided
+ *   arguments and rewrites the paired `toolResult` content to a compact note.
+ *   The note must live in the **tool result** (harness voice), never in the
+ *   assistant message: notes written as assistant text teach the model to
+ *   imitate them and stop calling tools (issue #22412). Prefer
+ *   {@link applyShakeRegions} to aggregate multiple collapsed calls on one
+ *   assistant turn.
  * - `block` / `prose`: splices `replacement` over `[start, end)` of the target
  *   text block and updates `elidedOutputTokens` on assistant messages.
  * - `thinking`: removes the turn's thinking blocks, ignoring `replacement`. It
@@ -1564,46 +1569,46 @@ function applyCollapsedExchanges(
 		regionNumber?: number;
 	}>,
 ): void {
-	const byAssistant = new Map<
-		SessionMessageEntry,
-		Array<{ region: ToolExchangeCollapseRegion; replacement: string; regionNumber?: number }>
-	>();
+	// Rewrite each collapsed exchange as a stub pair: keep the `toolCall` block
+	// (with elided arguments) on the assistant message and rewrite the paired
+	// `toolResult` content to a compact note. The note therefore sits in the
+	// tool result — the harness's own voice — never as assistant text. Notes
+	// written as assistant text teach the model to emit them instead of calling
+	// tools (issue #22412).
 	for (const item of exchanges) {
-		const list = byAssistant.get(item.region.assistantEntry);
-		if (list) list.push(item);
-		else byAssistant.set(item.region.assistantEntry, [item]);
+		const tr = item.region.entry.message as ToolResultMessage;
+		const recoverMatch = /— recover: ([^\s]+)/.exec(item.replacement);
+		const recoverNote = recoverMatch ? ` — recover: ${recoverMatch[1]}` : "";
+		const note = `[collapsed 1 tool call (${item.region.toolName})${recoverNote}]`;
+		const kept: typeof tr.content = [];
+		for (const block of tr.content) {
+			if (block.type !== "text") kept.push(block);
+		}
+		kept.push({ type: "text", text: note });
+		tr.content = kept;
+		tr.useless = undefined;
+		invalidateMessageCache(tr as AgentMessage);
 	}
 
-	const now = Date.now();
+	const byAssistant = new Map<SessionMessageEntry, ToolExchangeCollapseRegion[]>();
+	for (const item of exchanges) {
+		const list = byAssistant.get(item.region.assistantEntry);
+		if (list) list.push(item.region);
+		else byAssistant.set(item.region.assistantEntry, [item.region]);
+	}
+
 	for (const [assistantEntry, group] of byAssistant) {
 		const assistant = assistantEntry.message as AssistantMessage;
-		const dropIds = new Set(group.map(item => item.region.toolCallId));
-		const keptContent = assistant.content.filter(block => !(block.type === "toolCall" && dropIds.has(block.id)));
-
-		// Summarize collapsed calls in one compact line, preserving tool counts and artifact recovery pointer.
-		const counts = new Map<string, number>();
-		let callTokensRemoved = 0;
-		for (const item of group) {
-			counts.set(item.region.toolName, (counts.get(item.region.toolName) ?? 0) + 1);
-			callTokensRemoved += item.region.callTokens;
-			const tr = item.region.entry.message as ToolResultMessage;
-			tr.collapsedAt = now;
-			invalidateMessageCache(tr as AgentMessage);
+		const dropIds = new Set(group.map(item => item.toolCallId));
+		let stubOverheadTokens = 0;
+		for (const block of assistant.content) {
+			if (block.type !== "toolCall" || !dropIds.has(block.id)) continue;
+			stubOverheadTokens += COLLAPSED_EXCHANGE_OVERHEAD_TOKENS;
+			block.arguments = {};
+			delete block.rawBlock;
+			delete block.thoughtSignature;
 		}
-		const toolSummary = [...counts.entries()].map(([name, n]) => (n > 1 ? `${name}×${n}` : name)).join(", ");
-		// Extract artifact URL from first placeholder if present (`— recover: local://N.log`).
-		const recoverMatch = /— recover: ([^\s]+)/.exec(group[0].replacement);
-		const recoverNote = recoverMatch ? ` — recover: ${recoverMatch[1]}` : "";
-		const note = `[collapsed ${group.length} tool ${group.length === 1 ? "call" : "calls"} (${toolSummary})${recoverNote}]`;
-
-		const lastBlock = keptContent.at(-1);
-		if (lastBlock?.type === "text") {
-			lastBlock.text = lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note;
-		} else {
-			keptContent.push({ type: "text", text: note });
-		}
-		assistant.content = keptContent;
-		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, callTokensRemoved - 10);
+		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, stubOverheadTokens);
 		invalidateMessageCache(assistant);
 	}
 }
