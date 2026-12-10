@@ -271,7 +271,7 @@
 - Added `omp mv --virtual` to transfer sessions, prompt history, and recaps after moving a project directory yourself. Existing sessions at the destination are preserved.
 - Added per-call cancellation to JS eval cells: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
 - Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
-- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters.
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22474](https://github.com/can1357/oh-my-pi/pull/22474) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
