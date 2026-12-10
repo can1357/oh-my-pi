@@ -243,8 +243,11 @@ to the background on a timer. `--wait-async` restores the default behavior for
 one run.
 
 When a shell command returns, any jobs it leaves running (such as `cmd &` or
-`nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
-open, even with `--wait-async`. Use `wait` before answering if you need their results.
+`nohup cmd &`) get their own job IDs. A job with a finite `timeout` keeps a
+non-interactive run open until it completes and its result reaches the model,
+including under `--wait-async` in print mode; a job without one is observe-only
+and never keeps the run open. Use `wait` before answering if you need a
+deadline-less job's results.
 
 Interactive sessions stop unregistered background work at session end, even
 with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup

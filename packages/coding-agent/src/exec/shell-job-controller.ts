@@ -253,7 +253,11 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		const holdsRun = launch.lifecycle === "interactive" && (launch.strictScope || launch.timeout.kind === "finite");
+		// A finite deadline (or strict scope) holds the owner's run in every lifecycle,
+		// so the job's completion reaches the model: in external hosts (`-p`, RPC) the
+		// async-result wake resumes the run instead of being cleared at idle (#22422).
+		// Without a deadline the job stays observe-only and never holds a run.
+		const holdsRun = launch.strictScope || launch.timeout.kind === "finite";
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
