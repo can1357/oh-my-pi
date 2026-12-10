@@ -1801,7 +1801,17 @@ export class SessionMaintenance {
 					case "spotlight":
 						return explicitSpotlight || spotlightAvailable;
 					case "smolscan":
-						return true;
+						// The `smol` role has no default: without one, `/compact` falls through to a soft
+						// summary, while `/compact smolscan` still reports the missing role.
+						return (
+							compactMode?.name === "smolscan" ||
+							resolveRoleModelFull(
+								this.#host.settings,
+								"smol",
+								this.#host.modelRegistry.getAvailable(),
+								activeModel,
+							).model !== undefined
+						);
 				}
 			};
 			// Every chain starts runnable (soft, or a mode's pinned method) and nested passes start at a

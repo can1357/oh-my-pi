@@ -45,7 +45,8 @@ pub fn mime(content_type: &str) -> String {
 /// True when a body starts like an HTML document rather than Markdown or text,
 /// past a byte-order mark and leading comments.
 pub fn looks_like_html(content: &str) -> bool {
-	let head = without_leading_comments(content.trim_start_matches('\u{feff}'), str::trim_start).as_bytes();
+	let head =
+		without_leading_comments(content.trim_start_matches('\u{feff}'), str::trim_start).as_bytes();
 	let head = &head[..head.len().min(16)];
 	[b"<!doctype".as_slice(), b"<html", b"<head", b"<body"]
 		.iter()
@@ -196,18 +197,26 @@ fn strip_wrapper_tags(text: &str) -> Option<String> {
 }
 
 /// Call `each` with every line of `text` and whether it belongs to a fenced
-/// code block or an HTML `<pre>` block, including its opening and closing lines.
+/// code block or an HTML `<pre>` block, including its opening and closing
+/// lines.
 fn for_each_line(text: &str, mut each: impl FnMut(&str, bool)) {
 	let mut fence: Option<(u8, usize)> = None;
 	let mut pre = false;
 	for line in text.split_inclusive('\n') {
 		let trimmed = line.trim_start();
 		let bytes = trimmed.as_bytes();
-		if pre || (fence.is_none()
-			&& bytes.get(..4).is_some_and(|tag| tag.eq_ignore_ascii_case(b"<pre"))
-			&& bytes.get(4).is_some_and(|ch| *ch == b'>' || ch.is_ascii_whitespace()))
+		if pre
+			|| (fence.is_none()
+				&& bytes
+					.get(..4)
+					.is_some_and(|tag| tag.eq_ignore_ascii_case(b"<pre"))
+				&& bytes
+					.get(4)
+					.is_some_and(|ch| *ch == b'>' || ch.is_ascii_whitespace()))
 		{
-			pre = !bytes.windows(6).any(|tag| tag.eq_ignore_ascii_case(b"</pre>"));
+			pre = !bytes
+				.windows(6)
+				.any(|tag| tag.eq_ignore_ascii_case(b"</pre>"));
 			each(line, true);
 			continue;
 		}
@@ -333,8 +342,14 @@ fn code_indent(line: &str) -> bool {
 
 fn trim_markdown_start(content: &str) -> &str {
 	let first = content.trim_start();
-	let start = content[..content.len() - first.len()].rfind('\n').map_or(0, |i| i + 1);
-	if code_indent(&content[start..]) { &content[start..] } else { first }
+	let start = content[..content.len() - first.len()]
+		.rfind('\n')
+		.map_or(0, |i| i + 1);
+	if code_indent(&content[start..]) {
+		&content[start..]
+	} else {
+		first
+	}
 }
 
 /// Collapse blank-line runs in prose and trim the document edges.
@@ -354,7 +369,14 @@ pub fn finalize(content: &str) -> String {
 		let next_indented = !preformatted
 			&& (indented || blanks > 0 || out.is_empty())
 			&& (code_indent(line) || indented && line.trim().is_empty());
-		out.extend(std::iter::repeat_n('\n', if indented && next_indented { blanks } else { blanks.min(1) }));
+		out.extend(std::iter::repeat_n(
+			'\n',
+			if indented && next_indented {
+				blanks
+			} else {
+				blanks.min(1)
+			},
+		));
 		indented = next_indented;
 		blanks = 0;
 		out.push_str(line);
@@ -576,8 +598,12 @@ mod tests {
 	#[test]
 	fn finalize_keeps_blank_lines_in_source_blocks() {
 		assert_eq!(
-			finalize("    a\n\n\n    b\n\n\n```rust\nc();\n\n\nd();\n```\n\n\n<pre class='source'>e\n\n\nf</pre>\n\n\noutro"),
-			"    a\n\n\n    b\n\n```rust\nc();\n\n\nd();\n```\n\n<pre class='source'>e\n\n\nf</pre>\n\noutro",
+			finalize(
+				"    a\n\n\n    b\n\n\n```rust\nc();\n\n\nd();\n```\n\n\n<pre \
+				 class='source'>e\n\n\nf</pre>\n\n\noutro"
+			),
+			"    a\n\n\n    b\n\n```rust\nc();\n\n\nd();\n```\n\n<pre \
+			 class='source'>e\n\n\nf</pre>\n\noutro",
 		);
 	}
 

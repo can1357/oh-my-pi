@@ -90,7 +90,11 @@ fn mark_hidden(
 			}
 			if hidden == Hidden::Drop {
 				if index < pre_end && matches!(tag.name(), "a" | "button") {
-					source_targets.extend(tag.attr("aria-controls").into_iter().flat_map(str::split_ascii_whitespace));
+					source_targets.extend(
+						tag.attr("aria-controls")
+							.into_iter()
+							.flat_map(str::split_ascii_whitespace),
+					);
 					source_targets.extend(legacy_control_target(tag));
 				} else if index >= pre_end && tag.name() == "pre" {
 					pre_end = tag.children.end;
@@ -150,7 +154,9 @@ fn is_controlled_source(tag: &Element, targets: &HashSet<&str>) -> bool {
 	!targets.is_empty()
 		&& matches!(tag.name(), "span" | "div" | "code")
 		&& tag.attr("id").is_some_and(|id| targets.contains(id))
-		&& !tag.attr("aria-hidden").is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+		&& !tag
+			.attr("aria-hidden")
+			.is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 /// Older disclosure controls name their target in an inline DOM lookup.
@@ -158,7 +164,10 @@ fn is_controlled_source(tag: &Element, targets: &HashSet<&str>) -> bool {
 fn legacy_control_target(tag: &Element) -> Option<&str> {
 	let (_, argument) = tag.attr("onclick")?.split_once("document.getElementById")?;
 	let argument = argument.trim_start().strip_prefix('(')?.trim_start();
-	let quote = argument.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
+	let quote = argument
+		.chars()
+		.next()
+		.filter(|ch| matches!(ch, '\'' | '"'))?;
 	let (id, rest) = argument[1..].split_once(quote)?;
 	rest.trim_start().starts_with(')').then_some(id)
 }
@@ -168,7 +177,10 @@ fn is_hidden_editor_surface(nodes: &[Node], tag: &Element, end: usize) -> bool {
 	if !matches!(tag.name(), "pre" | "div") {
 		return false;
 	}
-	let mut classes = tag.attr("class").unwrap_or_default().split_ascii_whitespace();
+	let mut classes = tag
+		.attr("class")
+		.unwrap_or_default()
+		.split_ascii_whitespace();
 	if tag.name() == "div" {
 		// mavon-editor keeps a separate read-only copy mounted, but its
 		// stylesheet shows that copy only after adding the `show` class.
@@ -177,7 +189,8 @@ fn is_hidden_editor_surface(nodes: &[Node], tag: &Element, end: usize) -> bool {
 			|| classes.any(|class| class == "v-show-content-html") && is_hidden(tag, Hidden::Drop);
 	}
 	classes.any(|class| class == "auto-textarea-block")
-		&& nodes[tag.children.end..end].iter()
+		&& nodes[tag.children.end..end]
+			.iter()
 			.find(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()))
 			.is_some_and(|node| matches!(node, Node::Tag(input) if input.name() == "textarea"))
 }
