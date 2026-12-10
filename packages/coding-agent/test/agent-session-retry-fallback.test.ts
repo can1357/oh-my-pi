@@ -2149,6 +2149,20 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET, MINI, MINI]);
 	});
 
+	it("keeps a scoped subagent on a Fireworks Fast model when its base model is outside enabledModels", async () => {
+		const fast = "fireworks/kimi-k3-fast";
+		const { session, requested } = h.fallback({
+			model: fast,
+			respond: { [fast]: [RATE_LIMITED] },
+			settings: { enabledModels: [fast] },
+			session: { modelFallbackScopedToEnabledModels: true },
+		});
+
+		await turn(session, "Retry on Fast instead of degrading to the excluded base model");
+
+		expect(requested).toEqual([fast, fast]);
+	});
+
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
 		const reasoningRefusal = (demotedReasoningBlocks: number | undefined): MockResponse => ({
 			content: [{ type: "thinking", thinking: "Classifier evaluation before refusal." }],
@@ -2969,6 +2983,21 @@ describe("AgentSession retry fallback", () => {
 			expect(sel(retry.session.model!)).toBe(disableModelFallback ? SONNET : MINI);
 		},
 	);
+
+	it.each([
+		{ scope: [MINI], promoted: false },
+		{ scope: [MINI, GPT4O], promoted: true },
+	])("promotes a scoped subagent's context only inside enabledModels $scope", async ({ scope, promoted }) => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested } = h.fallback({
+			model: windowed(MINI),
+			settings: { ...COMPACTING, enabledModels: scope },
+			session: { modelFallbackScopedToEnabledModels: true },
+		});
+		session.agent.appendMessage({ role: "user", content: [{ type: "text", text: BIG_TEXT }], timestamp: Date.now() });
+		await turn(session);
+		expect(requested.includes(GPT4O)).toBe(promoted);
+	});
 
 	const bigToolCall: ToolCall = {
 		type: "toolCall",

@@ -677,6 +677,8 @@ export class ModelRegistry {
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	/** Catalog discovery passes in flight; see {@link isDiscoveryPending}. */
+	#discoveriesInFlight = 0;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
 	#discoveryRetry?: Promise<void>;
@@ -1510,6 +1512,16 @@ export class ModelRegistry {
 	isBackgroundRefreshPending(): boolean {
 		if (this.#owner) return this.#owner.isBackgroundRefreshPending();
 		return this.#backgroundRefresh !== undefined;
+	}
+
+	/**
+	 * Whether a catalog discovery pass ({@link refresh}, {@link refreshRuntimeProviders} or a
+	 * per-provider refresh) is still running and may add models. Headless SDK sessions start some
+	 * without awaiting, and {@link isBackgroundRefreshPending} covers only the background pass.
+	 */
+	isDiscoveryPending(): boolean {
+		if (this.#owner) return this.#owner.isDiscoveryPending();
+		return this.#discoveriesInFlight > 0;
 	}
 
 	/**
@@ -3208,9 +3220,11 @@ export class ModelRegistry {
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
 	): Promise<void> {
+		this.#discoveriesInFlight++;
 		try {
 			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
 		} finally {
+			this.#discoveriesInFlight--;
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
 			// A pass may land a roster that misses accounts the pool already holds.
@@ -6181,6 +6195,8 @@ export interface ModelRegistryOwner {
 	refreshInBackground(strategy: ModelRefreshStrategy): void;
 	/** {@link ModelRegistry.isBackgroundRefreshPending} on the owner. */
 	isBackgroundRefreshPending(): boolean;
+	/** {@link ModelRegistry.isDiscoveryPending} on the owner. */
+	isDiscoveryPending(): boolean;
 	/** {@link ModelRegistry.awaitBackgroundRefresh} on the owner. */
 	awaitBackgroundRefresh(): Promise<void>;
 	/** {@link ModelRegistry.refreshIfStale} on the owner. */

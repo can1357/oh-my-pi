@@ -41,6 +41,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	enabledModelScope,
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
@@ -5821,18 +5822,28 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			// Leaves resolved out-of-scope candidates out of the child's retry chain; the child's retry
+			// recovery checks the scope again before every switch.
+			const inEnabledModelScope = enabledModelScope(settings, modelRegistry.getAvailable());
+			const isAllowedRetryModel = (candidate: Model<Api> | undefined): boolean =>
+				candidate !== undefined &&
+				(allowedProvider === undefined || candidate.provider === allowedProvider) &&
+				(inEnabledModelScope === undefined || inEnabledModelScope(candidate));
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
+					candidate => isAllowedRetryModel(candidate.model),
 				),
+				// An entry the registry cannot resolve yet stays: the child may register it later, and its
+				// retry recovery checks the enabledModels scope before switching to it. Offline mode keeps
+				// dropping it because only the parent's provider is reachable.
 				inheritedFallbackChain:
-					allowedProvider === undefined
+					allowedProvider === undefined && inEnabledModelScope === undefined
 						? inheritedRetryFallbackChain
 						: inheritedRetryFallbackChain?.filter(entry => {
 								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
+								return candidate === undefined ? allowedProvider === undefined : isAllowedRetryModel(candidate);
 							}),
 				model,
 				authFallbackUsed,
@@ -5985,6 +5996,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						agent: agent.name,
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
+					});
+				} else if (enabledModelScope(settings, modelRegistry.getAvailable())?.(target) === false) {
+					// The hand-off would switch the child onto a model the enabledModels scope excludes.
+					logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
+						agent: agent.name,
+						pattern: prewalkPattern,
+						target: `${target.provider}/${target.id}`,
 					});
 				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
 					// Same model AND same effective thinking level: switching would only

@@ -17,6 +17,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- Subagents no longer run on models outside the active `enabledModels` scope, including through overrides, fallbacks, prewalk or a restored session ([#21534](https://github.com/can1357/oh-my-pi/pull/21534) by [@Xytronix](https://github.com/Xytronix); reported in [#14381](https://github.com/can1357/oh-my-pi/issues/14381)).
 
 ## [19.4.11] - 2026-12-10
 
