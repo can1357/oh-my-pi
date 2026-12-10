@@ -17,6 +17,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- Fixed extension-provided models briefly disappearing from the shared model catalog while a subagent starts, which could make a lookup at that moment (another subagent's model selection, RPC `get_available_models`) miss them ([#19918](https://github.com/can1357/oh-my-pi/pull/19918) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.11] - 2026-12-10
 
