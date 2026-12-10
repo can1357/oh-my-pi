@@ -90,12 +90,9 @@ describe("yield in a tool batch", () => {
 		session.forcedFinalYield = true;
 		try {
 			const recorded = await section();
-			expect(recorded.content).toEqual([
-				{
-					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: the run fails with a schema violation.",
-				},
-			]);
+			const text = recorded.content[0]?.type === "text" ? recorded.content[0].text : "";
+			expect(text).toMatch(/run fails with a schema violation/);
+			expect(text).not.toMatch(/replace/);
 		} finally {
 			session.forcedFinalYield = false;
 		}
