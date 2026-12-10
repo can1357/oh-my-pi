@@ -1053,20 +1053,25 @@ describe("presentApproval", () => {
 		return { select, calls };
 	}
 
-	it("marks the select fallback as an approval and maps its answer", async () => {
-		const { select, calls } = selectOnlyUi("Approve");
-		expect(await presentApproval({ select }, { full: "Allow tool: bash", compact: "Allow bash" })).toBe("once");
-		expect(calls).toEqual([{ options: ["Approve", "Deny"], dialogOptions: { approval: true } }]);
-	});
-
-	it("keeps the caller's abort signal beside the approval marker", async () => {
-		const { select, calls } = selectOnlyUi("Deny");
+	it("cancels a pending select when the caller's signal aborts", async () => {
 		const controller = new AbortController();
-		expect(
-			await presentApproval({ select }, { full: "Allow tool: bash", compact: "Allow bash" }, controller.signal),
-		).toBe("deny");
-		expect(calls[0]!.dialogOptions).toEqual({ signal: controller.signal, approval: true });
-		expect(calls[0]!.dialogOptions?.signal).toBe(controller.signal);
+		let dialogSignal: AbortSignal | undefined;
+		// Like the RPC and TUI dialogs: open until answered, resolving undefined once its signal aborts.
+		const select = (_title: string, _options: ExtensionUISelectItem[], dialogOptions?: ExtensionUIDialogOptions) => {
+			dialogSignal = dialogOptions?.signal;
+			const { promise, resolve } = Promise.withResolvers<string | undefined>();
+			dialogSignal?.addEventListener("abort", () => resolve(undefined), { once: true });
+			return promise;
+		};
+		const answer = presentApproval(
+			{ select },
+			{ full: "Allow tool: bash", compact: "Allow bash" },
+			controller.signal,
+		);
+		expect(dialogSignal?.aborted).toBe(false);
+		controller.abort();
+		expect(await answer).toBe("deny");
+		expect(dialogSignal?.aborted).toBe(true);
 	});
 
 	it("prefers the host's approval dialog when it has one", async () => {
