@@ -3389,7 +3389,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return {
 					label: judge.label,
 					judge: (request, options) =>
-						withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () => judge.judge(request, options)),
+						withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
+							judge.judge(request, options),
+						),
 				};
 			},
 		});
