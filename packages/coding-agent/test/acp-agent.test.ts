@@ -1009,6 +1009,30 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("journals the pre-plan selection a deferred plan switch captures", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		session.thinkingLevel = ThinkingLevel.Low;
+		await promptText(harness, sessionId, "start");
+
+		// Plan mid-turn defers the switch; the effort changes before it lands.
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "medium" });
+		session.isStreaming = false;
+		idle.resolve();
+		await promptText(harness, sessionId, "plan this");
+		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
+		await harness.agent.closeSession({ sessionId });
+
+		const loaded = await loadSession(harness, sessionId);
+		expect([configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([MODEL_A, "medium"]);
+	});
+
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
 		const { harness, session, writePlan } = await openPlanSession(
 			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
