@@ -41,7 +41,8 @@ discovery {
 		"nvfp4" "fp8" "fp4" "bf16" "int8" "int4" \
 		"thinking" "minimal" "low" "medium" "high" "xhigh" "free"
 	// Identity-preserving ONLY when recovering bundled metadata for a proxied
-	// id, never during canonical coalescing: Perplexity's `sonar-pro-search`
+	// id or matching catalog metrics (`int`/`tps`, so edits here change picker
+	// scores), never during canonical coalescing: Perplexity's `sonar-pro-search`
 	// is a distinct model from `sonar-pro`, while `claude-opus-4-6-search`
 	// on a proxy should still inherit upstream pricing/limits. OpenRouter's
 	// `:tee` entries serve the base weights inside a trusted execution
