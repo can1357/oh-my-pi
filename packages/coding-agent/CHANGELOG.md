@@ -102,6 +102,8 @@
 - A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session
 - A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session ([#22484](https://github.com/can1357/oh-my-pi/pull/22484) by [@Xytronix](https://github.com/Xytronix))
 - `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch; a malformed `?detail=` names its kinds
+- `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch
+- `history://` rejects an unknown or repeated query option instead of ignoring it, and a malformed `?detail=` names its kinds
 
 ## [19.4.11] - 2026-12-10
 
