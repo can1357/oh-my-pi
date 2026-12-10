@@ -659,9 +659,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "debug",
+		inline: true,
 		icon: "bug",
 		description: "Open debug tools selector",
-		subcommands: DEBUG_TOOLS.map(tool => ({ name: tool.id, description: tool.detail })),
+		subcommands: DEBUG_TOOLS.map(tool => ({
+			name: tool.id,
+			description: tool.detail,
+			inline: "inline" in tool ? tool.inline : undefined,
+		})),
 		allowArgs: true,
 		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
 		handleTui: thenClear((ctx, command) => {
@@ -817,6 +822,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "dirs",
+		inline: true,
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
