@@ -4,8 +4,8 @@
  * Claude Code, Codex and Antigravity name their tools and arguments their own way (`Bash`, `exec_command`,
  * `run_command`; `file_path`, `CommandLine`) and report results in their own envelopes (`Exit code 1`,
  * `Process exited with code 0`, `N\t` line prefixes). An imported session is rewritten into the OMP tool that
- * does the same thing — `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo`, `task`, MCP
- * tools — with OMP's arguments, result text and render details, so its transcript draws like a native one
+ * does the same thing — `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo`, `task`, `eval`,
+ * MCP tools — with OMP's arguments, result text and render details, so its transcript draws like a native one
  * and the model continues with tools it has. A tool without an OMP counterpart keeps its foreign name,
  * arguments and result.
  *
@@ -33,8 +33,10 @@ import { normalizeToLF } from "../edit/normalize";
 import { createMCPToolName } from "../mcp/tool-bridge";
 import { type BashToolDetails, formatEmptyOutputNotice, formatExitCodeNotice } from "../tools/details/bash";
 import type { EditToolDetails, EditToolPerFileResult, Operation } from "../tools/details/edit";
+import type { EvalCellResult, EvalStatusEvent, EvalToolDetails } from "../tools/details/eval";
 import type { ReadToolDetails } from "../tools/details/read";
 import type { TodoItem, TodoPhase, TodoStatus, TodoToolDetails } from "../tools/details/todo";
+import type { ToolCommandRenderDispatch } from "../tools/details/tool-commands";
 import { formatNumberedLines } from "../tools/hashline-format";
 import { DEFAULT_INIT_PHASE, formatTodoSummary } from "../tools/todo";
 import { quotePosixArgument } from "../utils/shell-quote";
@@ -70,6 +72,11 @@ interface NativeCall {
 	readonly args: Args;
 	/** Why the call ran, in the source's own words (Claude's `description`, agy's `toolSummary`). */
 	readonly intent?: string;
+	/**
+	 * The OMP tool goes by the foreign custom-tool wire name too (Codex's `apply_patch` is OMP's edit in
+	 * apply_patch mode), so the call keeps it; any other translated call replays as OMP's own function.
+	 */
+	readonly keepsWireName?: true;
 	/** The call's result as that OMP tool reports it; absent, or `undefined` from it: the foreign result as is. */
 	readonly result?: (result: ForeignResult) => NativeResult | undefined;
 }
@@ -628,6 +635,7 @@ function codexPatchCall(input: string | undefined): NativeCall | undefined {
 	return {
 		name: "edit",
 		args: { input },
+		keepsWireName: true,
 		result: result => {
 			const ended = codexShellOutcome(result);
 			const failed = ended?.exitCode !== undefined && ended.exitCode !== 0;
@@ -639,6 +647,120 @@ function codexPatchCall(input: string | undefined): NativeCall | undefined {
 			};
 		},
 	};
+}
+
+/** Codex's code-mode result: `Script completed|failed`, the wall time, then `Output:` over the script's output. */
+const CODEX_SCRIPT = /^Script (completed|failed)\nWall time ([\d.]+) seconds\nOutput:\n/;
+/** How much of a nested call's output a status event keeps, as the eval tool bridge records them. */
+const STATUS_PREVIEW_CHARS = 500;
+
+/**
+ * Codex's code mode (`exec`: JavaScript driving Codex's tools) as OMP's JS `eval` cell. What the script did through
+ * those tools (the turn items Codex logged while it ran, the result's `extra`) becomes the cell's status events, and
+ * the files it patched the cell's edit cards.
+ */
+function codexScriptCall(code: string | undefined): NativeCall | undefined {
+	if (!code) return undefined;
+	return {
+		name: "eval",
+		args: { language: "js", code },
+		result: result => {
+			// The envelope and the output arrive as separate parts of one stream.
+			let text = "";
+			for (const part of result.content) if (part.type === "text") text += part.text;
+			const run = CODEX_SCRIPT.exec(text);
+			const failed = run ? run[1] === "failed" : result.isError;
+			const output = run ? text.slice(run[0].length) : text;
+			const { events, changes } = codexScriptActivity(result.extra);
+			const cell: EvalCellResult = {
+				index: 0,
+				code,
+				language: "js",
+				output,
+				status: failed ? "error" : "complete",
+				exitCode: failed ? 1 : 0,
+				...(run ? { durationMs: Number(run[2]) * 1000 } : {}),
+				...(events.length > 0 ? { statusEvents: events } : {}),
+			};
+			const details: EvalToolDetails = {
+				language: "js",
+				languages: ["js"],
+				cells: [cell],
+				...(changes.length > 0 ? { changes } : {}),
+				...(failed ? { isError: true } : {}),
+			};
+			return {
+				content: [
+					{ type: "text", text: output },
+					...result.content.filter((part): part is ImageContent => part.type === "image"),
+				],
+				details,
+				isError: failed,
+			};
+		},
+	};
+}
+
+/** The tool work a Codex script did, from the turn items logged while it ran: eval status events and edit cards. */
+function codexScriptActivity(items: unknown): { events: EvalStatusEvent[]; changes: ToolCommandRenderDispatch[] } {
+	const events: EvalStatusEvent[] = [];
+	const changes: ToolCommandRenderDispatch[] = [];
+	if (!Array.isArray(items)) return { events, changes };
+	for (const item of items) {
+		if (!isRecord(item)) continue;
+		switch (item.type) {
+			case "CommandExecution": {
+				const output = (typeof item.aggregated_output === "string" ? item.aggregated_output : "").slice(
+					0,
+					STATUS_PREVIEW_CHARS,
+				);
+				const code = typeof item.exit_code === "number" ? item.exit_code : undefined;
+				const failed = item.status === "failed" || (code !== undefined && code !== 0);
+				events.push({
+					op: "run",
+					cmd: shellCommand(item.command) ?? "",
+					...(code !== undefined ? { code } : {}),
+					output,
+					...(failed ? { hasError: true, error: output } : {}),
+				});
+				break;
+			}
+			case "McpToolCall": {
+				const server = stringField(item, "server");
+				const tool = stringField(item, "tool");
+				if (!server || !tool) break;
+				const error =
+					typeof item.error === "string"
+						? item.error
+						: isRecord(item.error)
+							? stringField(item.error, "message")
+							: undefined;
+				let chars = 0;
+				const parts = isRecord(item.result) && Array.isArray(item.result.content) ? item.result.content : [];
+				for (const part of parts) if (isRecord(part) && typeof part.text === "string") chars += part.text.length;
+				const failed = error !== undefined || item.status === "failed";
+				events.push({
+					op: createMCPToolName(server, tool),
+					chars,
+					...(failed ? { hasError: true, error: error ?? "failed" } : {}),
+				});
+				break;
+			}
+			case "Extension": {
+				const kind = stringField(item, "kind");
+				if (kind === "web.search") events.push({ op: "web_search", query: stringField(item, "query") ?? "" });
+				else if (kind) events.push({ op: kind });
+				break;
+			}
+			case "FileChange":
+				for (const file of codexPatchFiles(item.changes)) {
+					const args = { path: file.path, ...(file.op === "delete" ? { op: "delete" } : {}) };
+					changes.push({ tool: "edit", mode: "execute", exitCode: 0, args, inner: file });
+				}
+				break;
+		}
+	}
+	return { events, changes };
 }
 
 /** Codex's `read_file` numbers lines `L<n>: `. */
@@ -663,6 +785,7 @@ const CODEX_TOOLS: Readonly<Record<string, CallTranslation>> = {
 	local_shell: args => codexShell(args.command, stringField(args, "working_directory"), args),
 	exec_command: args => codexShell(args.cmd, stringField(args, "workdir"), args),
 	apply_patch: args => codexPatchCall(stringField(args, "input")),
+	exec: args => codexScriptCall(stringField(args, "input")),
 	update_plan: args => todoCall(todoItems(args.plan, "step", "status")),
 	view_image: args => {
 		const file = stringField(args, "path");
@@ -826,10 +949,12 @@ export class ForeignToolTranslator {
 		}
 		this.#calls.set(call.id, native);
 		const { intent } = native;
+		const { customWireName, ...foreign } = call;
 		return {
-			...call,
+			...foreign,
 			name: native.name,
 			arguments: intent ? { [INTENT_FIELD]: intent, ...native.args } : native.args,
+			...(native.keepsWireName && customWireName ? { customWireName } : {}),
 			...(intent ? { intent } : {}),
 		};
 	}

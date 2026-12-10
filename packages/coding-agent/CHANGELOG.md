@@ -19,6 +19,7 @@
 - `/tan` lines name the tangent instead of its job id
 - Sessions imported with `--from-claude`, `--from-codex`, `--from-agy` (and their `/import` pickers) use omp's tools: commands, reads, writes, edits, searches, plans, subagents and MCP calls show as omp's `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo` and `task` cards with exit codes, numbered file lines and edit diffs, and the imported plan becomes the session's todo list
 - The import pickers look and behave like `--resume`: they list the sessions recorded in the current folder, and Tab switches to every project's
+- `--from-codex` reads newer Codex sessions: a code-mode script shows as a JS `eval` card listing the commands, MCP calls and web searches it ran, and replies Codex logged only as turn items are imported
 - Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing

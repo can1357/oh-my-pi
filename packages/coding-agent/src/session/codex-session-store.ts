@@ -323,42 +323,99 @@ function convertedResponseItem(
 	return undefined;
 }
 
+/** The text of a turn item's content parts (`{type: "text" | "Text", text}`). */
+function itemText(content: unknown): string | undefined {
+	if (!Array.isArray(content)) return undefined;
+	let text = "";
+	for (const part of content) {
+		if (isRecord(part) && (part.type === "text" || part.type === "Text") && typeof part.text === "string") {
+			text += part.text;
+		}
+	}
+	return text || undefined;
+}
+
+/**
+ * A completed turn item (`item_completed`, newer rollouts' form of `user_message`, `agent_message` and
+ * `agent_reasoning`) when no response item holds it already. Tool items detail the call they ran under
+ * (see {@link callExtras}).
+ */
+function convertedItem(
+	item: Record<string, unknown>,
+	timestamp: number,
+	model: string,
+	canonical: CanonicalHistory,
+): ConvertedRecord | undefined {
+	const id = stringField(item, "id");
+	if (id && canonical.items.has(id)) return undefined;
+	switch (item.type) {
+		case "UserMessage": {
+			const text = itemText(item.content);
+			return text && !canonical.users.has(text)
+				? { message: { role: "user", content: text, timestamp } }
+				: undefined;
+		}
+		case "AgentMessage": {
+			const text = itemText(item.content);
+			return text && !canonical.assistants.has(text)
+				? { message: assistantMessage([{ type: "text", text }], timestamp, model, "stop") }
+				: undefined;
+		}
+		case "Reasoning": {
+			const content: ThinkingContent[] = [];
+			for (const key of ["summary_text", "raw_content"]) {
+				const parts = item[key];
+				if (!Array.isArray(parts)) continue;
+				for (const part of parts) {
+					if (typeof part === "string" && part && !canonical.assistants.has(part)) {
+						content.push({ type: "thinking", thinking: part });
+					}
+				}
+			}
+			return content.length > 0 ? { message: assistantMessage(content, timestamp, model, "stop") } : undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
 function convertedEvent(
 	payload: Record<string, unknown>,
 	timestamp: number,
 	model: string,
-	canonicalUserText: Set<string>,
-	canonicalAssistantText: Set<string>,
-	canonicalToolCalls: Set<string>,
+	canonical: CanonicalHistory,
 	toolNames: Map<string, string>,
 ): ConvertedRecord | undefined {
 	const type = stringField(payload, "type");
+	if (type === "item_completed") {
+		return isRecord(payload.item) ? convertedItem(payload.item, timestamp, model, canonical) : undefined;
+	}
 	if (type === "user_message") {
 		const text = stringField(payload, "message");
-		if (!text || canonicalUserText.has(text)) return undefined;
+		if (!text || canonical.users.has(text)) return undefined;
 		return { message: { role: "user", content: text, timestamp } };
 	}
 	if (type === "agent_message") {
 		const text = stringField(payload, "message");
-		if (!text || canonicalAssistantText.has(text)) return undefined;
+		if (!text || canonical.assistants.has(text)) return undefined;
 		return { message: assistantMessage([{ type: "text", text }], timestamp, model, "stop") };
 	}
 	if (type === "agent_reasoning") {
 		const text = stringField(payload, "text");
-		if (!text || canonicalAssistantText.has(text)) return undefined;
+		if (!text || canonical.assistants.has(text)) return undefined;
 		return { message: assistantMessage([{ type: "thinking", thinking: text }], timestamp, model, "stop") };
 	}
 	if (type === "dynamic_tool_call_request") {
 		const callId = stringField(payload, "callId") ?? stringField(payload, "call_id");
 		const name = stringField(payload, "tool");
-		if (!callId || !name || canonicalToolCalls.has(callId)) return undefined;
+		if (!callId || !name || canonical.toolCalls.has(callId)) return undefined;
 		toolNames.set(callId, name);
 		const call: ToolCall = { type: "toolCall", id: callId, name, arguments: toolArguments(payload.arguments) };
 		return { message: assistantMessage([call], timestamp, model, "toolUse") };
 	}
 	if (type === "dynamic_tool_call_response") {
 		const callId = stringField(payload, "call_id") ?? stringField(payload, "callId");
-		if (!callId || canonicalToolCalls.has(callId)) return undefined;
+		if (!callId || canonical.toolCalls.has(callId)) return undefined;
 		const error = stringField(payload, "error");
 		return {
 			message: {
@@ -383,7 +440,7 @@ function convertedEvent(
 			isError: false,
 			timestamp,
 		};
-		if (canonicalToolCalls.has(callId) || toolNames.has(callId)) return { message: result };
+		if (canonical.toolCalls.has(callId) || toolNames.has(callId)) return { message: result };
 		toolNames.set(callId, name);
 		const call: ToolCall = {
 			type: "toolCall",
@@ -398,7 +455,7 @@ function convertedEvent(
 	}
 	if (type === "mcp_tool_call_end") {
 		const callId = stringField(payload, "call_id");
-		if (!callId || canonicalToolCalls.has(callId) || !isRecord(payload.invocation)) return undefined;
+		if (!callId || canonical.toolCalls.has(callId) || !isRecord(payload.invocation)) return undefined;
 		const server = stringField(payload.invocation, "server");
 		const tool = stringField(payload.invocation, "tool");
 		if (!server || !tool) return undefined;
@@ -431,29 +488,74 @@ function convertedEvent(
 	return undefined;
 }
 
-/** The file changes of each applied patch (`patch_apply_end`), by call id: what the patch result's diff is drawn from. */
-function patchChanges(records: Record<string, unknown>[]): Map<string, unknown> {
-	const changes = new Map<string, unknown>();
+/** Response item types that open a call its output later answers. */
+const CALL_ITEMS: Readonly<Record<string, true>> = {
+	function_call: true,
+	custom_tool_call: true,
+	local_shell_call: true,
+};
+const CALL_OUTPUT_ITEMS: Readonly<Record<string, true>> = { function_call_output: true, custom_tool_call_output: true };
+
+/**
+ * What calls did beyond their output, by call id: an applied patch's file changes (`patch_apply_end`, or a
+ * `FileChange` item logged while the patch ran), and the turn items a code-mode `exec` script produced through
+ * Codex's tools while it ran. Items logged while another call runs repeat that call and add nothing.
+ */
+function callExtras(records: Record<string, unknown>[]): Map<string, unknown> {
+	const extras = new Map<string, unknown>();
+	// Calls still waiting for their output, oldest first; a logged item belongs to the newest.
+	const running: { id: string; name: string | undefined }[] = [];
 	for (const record of records) {
-		if (record.type !== "event_msg" || !isRecord(record.payload) || record.payload.type !== "patch_apply_end")
+		const payload = record.payload;
+		if (!isRecord(payload) || typeof payload.type !== "string") continue;
+		if (record.type === "response_item") {
+			const callId = stringField(payload, "call_id");
+			if (!callId) continue;
+			if (CALL_ITEMS[payload.type]) running.push({ id: callId, name: stringField(payload, "name") });
+			else if (CALL_OUTPUT_ITEMS[payload.type]) {
+				const at = running.findIndex(call => call.id === callId);
+				if (at >= 0) running.splice(at, 1);
+			}
 			continue;
-		const callId = stringField(record.payload, "call_id");
-		if (callId) changes.set(callId, record.payload.changes);
+		}
+		if (record.type !== "event_msg") continue;
+		if (payload.type === "patch_apply_end") {
+			const callId = stringField(payload, "call_id");
+			if (callId) extras.set(callId, payload.changes);
+			continue;
+		}
+		const call = running.at(-1);
+		if (payload.type !== "item_completed" || !isRecord(payload.item) || !call) continue;
+		if (call.name === "exec") {
+			const items = extras.get(call.id);
+			if (Array.isArray(items)) items.push(payload.item);
+			else extras.set(call.id, [payload.item]);
+		} else if (call.name === "apply_patch" && payload.item.type === "FileChange") {
+			extras.set(call.id, payload.item.changes);
+		}
 	}
-	return changes;
+	return extras;
 }
 
-function canonicalTexts(records: Record<string, unknown>[]): {
+/** What the rollout's response items, the history the model saw, already hold: events repeating them add nothing. */
+interface CanonicalHistory {
 	users: Set<string>;
 	assistants: Set<string>;
 	toolCalls: Set<string>;
-} {
+	/** Response item ids: a turn item shares its id with the response item it repeats. */
+	items: Set<string>;
+}
+
+function canonicalHistory(records: Record<string, unknown>[]): CanonicalHistory {
 	const users = new Set<string>();
 	const assistants = new Set<string>();
 	const toolCalls = new Set<string>();
+	const items = new Set<string>();
 	for (const record of records) {
 		if (record.type !== "response_item" || !isRecord(record.payload)) continue;
-		const callId = stringField(record.payload, "call_id") ?? stringField(record.payload, "id");
+		const id = stringField(record.payload, "id");
+		if (id) items.add(id);
+		const callId = stringField(record.payload, "call_id") ?? id;
 		if (callId && typeof record.payload.type === "string" && record.payload.type.includes("call"))
 			toolCalls.add(callId);
 		if (record.payload.type === "message") {
@@ -465,7 +567,7 @@ function canonicalTexts(records: Record<string, unknown>[]): {
 			for (const part of reasoningContent(record.payload)) assistants.add(part.thinking);
 		}
 	}
-	return { users, assistants, toolCalls };
+	return { users, assistants, toolCalls, items };
 }
 
 function rollback(records: ConvertedRecord[], turns: number): void {
@@ -583,7 +685,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 		const cwd =
 			metadata && isRecord(metadata.payload) ? (stringField(metadata.payload, "cwd") ?? info.cwd) : info.cwd;
 		const manager = SessionManager.inMemory(cwd);
-		const canonical = canonicalTexts(records);
+		const canonical = canonicalHistory(records);
 		const converted: ConvertedRecord[] = [];
 		const toolNames = new Map<string, string>();
 		let model = "codex";
@@ -604,15 +706,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 			} else if (record.type === "response_item") {
 				item = convertedResponseItem(record.payload, timestamp, model, toolNames);
 			} else if (record.type === "event_msg") {
-				item = convertedEvent(
-					record.payload,
-					timestamp,
-					model,
-					canonical.users,
-					canonical.assistants,
-					canonical.toolCalls,
-					toolNames,
-				);
+				item = convertedEvent(record.payload, timestamp, model, canonical, toolNames);
 			} else if (record.type === "compacted") {
 				const sourceSummary = stringField(record.payload, "message")?.trim();
 				const rawReplacementHistory = record.payload.replacement_history;
@@ -644,7 +738,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 		}
 
 		const tools = new ForeignToolTranslator(this.source);
-		const patches = patchChanges(records);
+		const extras = callExtras(records);
 		let parentId: string | null = null;
 		let ordinal = 0;
 		for (const item of converted) {
@@ -660,7 +754,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 					timestamp,
 					message: tools.message(
 						message,
-						message.role === "toolResult" ? patches.get(message.toolCallId) : undefined,
+						message.role === "toolResult" ? extras.get(message.toolCallId) : undefined,
 					),
 				};
 				entry = messageEntry;
