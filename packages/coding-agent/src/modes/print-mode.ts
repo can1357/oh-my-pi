@@ -419,28 +419,28 @@ async function runPrintModeCore(
 		yielded = false;
 		resetYieldTurnState(session.getToolByName("yield"));
 	};
-	if (schemaRun) {
-		const yieldHandler = subprocessToolRegistry.getHandler("yield");
-		session.subscribe(event => {
-			if (event.type === "message_start" && yielded && supersedesYield(event.message)) {
-				forgetYield();
-			} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
-				const item = yieldHandler?.extractData?.({
-					toolName: event.toolName,
-					toolCallId: event.toolCallId,
-					result: event.result,
-					isError: event.isError,
-				});
-				if (isYieldItem(item)) {
-					yieldItems.push(item);
-					yielded = endsRunOnYield(item, session.forcedFinalYield);
-				}
+	const yieldHandler = subprocessToolRegistry.getHandler("yield");
+	/** Records the run's yields; a background result after one supersedes it. */
+	const trackYield = (event: AgentSessionEvent): void => {
+		if (event.type === "message_start" && yielded && supersedesYield(event.message)) {
+			forgetYield();
+		} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			const item = yieldHandler?.extractData?.({
+				toolName: event.toolName,
+				toolCallId: event.toolCallId,
+				result: event.result,
+				isError: event.isError,
+			});
+			if (isYieldItem(item)) {
+				yieldItems.push(item);
+				yielded = endsRunOnYield(item, session.forcedFinalYield);
 			}
-		});
-	}
+		}
+	};
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
+		if (schemaRun) trackYield(event);
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
