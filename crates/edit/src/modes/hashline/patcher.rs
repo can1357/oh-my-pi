@@ -13,9 +13,9 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, path_recovered_from_tag_message,
-		stale_unseen_lines_message, unseen_lines_message, unverified_wide_lines_message,
-		wide_unseen_lines_message,
+		HEADTAIL_DRIFT_WARNING, RevealedLine, UnseenLinesReveal, anchored_context_lines,
+		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
@@ -34,6 +34,9 @@ use crate::{
 };
 
 const SEEN_LINE_REVEAL_CAP: usize = 40;
+/// Most rows an unseen-lines reply prints with their context; past it the reply
+/// shows the unseen lines alone.
+const SEEN_LINE_REVEAL_ROW_CAP: usize = 2 * SEEN_LINE_REVEAL_CAP;
 const SEEN_LINE_REVEAL_MAX_COLUMNS: usize = 512;
 
 #[allow(
@@ -571,7 +574,6 @@ fn assert_seen_lines(
 		}
 	}
 	let source = snapshot.text.split('\n').collect::<Vec<_>>();
-	let mut revealed = Vec::new();
 	// Some display cut a line the reply cannot reveal whole: a plain re-read
 	// cuts it again, so the reply asks for `:raw`.
 	let mut cut = false;
@@ -596,29 +598,49 @@ fn assert_seen_lines(
 			));
 		}
 	}
-	for &line in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
-		let Some(value) = usize::try_from(line)
+	let line_text = |line: u32| {
+		usize::try_from(line)
 			.ok()
 			.and_then(|n| n.checked_sub(1))
 			.and_then(|n| source.get(n))
-		else {
-			continue;
-		};
-		revealed.push(RevealedLine { line, text: (*value).to_owned() });
-	}
-	let truncated = unseen.len() > revealed.len();
+			.copied()
+	};
+	let revealed_unseen: BTreeSet<u32> = unseen
+		.iter()
+		.copied()
+		.take(SEEN_LINE_REVEAL_CAP)
+		.filter(|&line| line_text(line).is_some())
+		.collect();
+	let truncated = unseen.len() > revealed_unseen.len();
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
 			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
+	// A complete reveal also prints the rows around each unseen line, so a
+	// resend whose numbers were off by a row or two needs no read either. Rows
+	// too wide to print whole stay out.
+	let mut displayed = revealed_unseen.clone();
 	if !truncated {
-		store.record_seen_lines(
-			canonical,
-			expected,
-			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
-		);
+		let line_count = source.len() - usize::from(snapshot.text.ends_with('\n'));
+		let unseen_list: Vec<u32> = revealed_unseen.iter().copied().collect();
+		let with_context: BTreeSet<u32> = anchored_context_lines(&unseen_list, line_count)
+			.into_iter()
+			.filter(|&line| {
+				revealed_unseen.contains(&line)
+					|| line_text(line)
+						.is_some_and(|value| value.chars().count() <= SEEN_LINE_REVEAL_MAX_COLUMNS)
+			})
+			.collect();
+		if with_context.len() <= SEEN_LINE_REVEAL_ROW_CAP {
+			displayed = with_context;
+		}
+		store.record_seen_lines(canonical, expected, &displayed.iter().copied().collect::<Vec<_>>());
 	}
+	let revealed = displayed
+		.into_iter()
+		.filter_map(|line| line_text(line).map(|value| RevealedLine { line, text: value.to_owned() }))
+		.collect();
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
 		unseen_lines_message(
@@ -1645,10 +1667,10 @@ mod lifecycle {
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
 		assert!(
-			!err.lines().any(|line| line.starts_with("  20:")),
+			!err.lines().any(|line| line.starts_with("*20:")),
 			"faithful line leaked into reveal: {err}"
 		);
-		assert!(err.contains("  18:let v0016 = 16;"), "stale line missing from reveal: {err}");
+		assert!(err.contains("*18:let v0016 = 16;"), "stale line missing from reveal: {err}");
 	}
 	/// A file whose old lines 16 and 18 carry identical content, for the
 	/// repeated-content ambiguity probes below.
@@ -1888,12 +1910,12 @@ mod lifecycle {
 			 = 250;\n"
 		);
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
-		assert!(err.contains("  25:var v0025 = 25;"), "two.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*25:var v0025 = 25;"), "two.ts not revealed: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 
 		let err = ctx
-			.edit(&format!("[two.ts#{two}]\nPUT 26.=26:\n+var v0026 = 260;\n"))
+			.edit(&format!("[two.ts#{two}]\nPUT 28.=28:\n+var v0028 = 280;\n"))
 			.await
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
@@ -1919,7 +1941,7 @@ mod lifecycle {
 			))
 			.await
 			.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(err.contains("[two.ts]: "), "two.ts rejection missing: {err}");
 		assert_eq!((ctx.text("one.ts"), ctx.text("two.ts")), before);
 	}
@@ -1937,7 +1959,7 @@ mod lifecycle {
 		let two = ctx.read("two.ts", &seen);
 		let patch = format!("[one.ts#{one}]\nCUT 20.=20\n[two.ts#{two}]\nPUT <1\n");
 		let err = ctx.edit(&patch).await.unwrap_err();
-		assert!(err.contains("  20:let v0020 = 20;"), "one.ts not revealed: {err}");
+		assert!(err.contains("*20:let v0020 = 20;"), "one.ts not revealed: {err}");
 		assert!(!err.contains(super::super::messages::EMPTY_PASTE), "bogus paste error: {err}");
 
 		ctx.edit(&patch).await.unwrap();
