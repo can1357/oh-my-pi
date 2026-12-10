@@ -202,10 +202,15 @@
 
 ### Added
 
-- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the assembled JSON, `--output-schema-mode strict` fails the run on a violation (exit 1), and a model that never calls `yield` is reminded before the run fails
+- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4
+
+### Changed
+
+- A strict structured subagent's `yield` now aborts with the schema error once its schema retries are used up, instead of delivering data that fails the schema; `permissive` mode still accepts it.
 
 ### Fixed
 
+- A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it.
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 
 ## [19.4.10] - 2026-12-09
