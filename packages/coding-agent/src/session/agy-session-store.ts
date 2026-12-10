@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +17,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type MessageCodec, type ProtoMessage, pb } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { $env, isEnoent, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { openSqliteReadConnection } from "../tools/sqlite-reader";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-input";
 import { numberField, readForeignJsonRecords, stringField, timestampMs } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
@@ -200,10 +201,10 @@ function decodeSummary(value: Uint8Array | null): AgyTrajectorySummary | undefin
  * subagents (a parent), `run_workflow` agents (`hide_from_conversation_list`) and
  * side questions.
  */
-function readSummaryIndex(root: string, index: Map<string, AgyIndexEntry>): void {
+async function readSummaryIndex(root: string, index: Map<string, AgyIndexEntry>): Promise<void> {
 	let database: Database;
 	try {
-		database = new Database(path.join(root, "conversation_summaries.db"), { readonly: true, create: false });
+		database = await openSqliteReadConnection(path.join(root, "conversation_summaries.db"));
 	} catch {
 		return;
 	}
@@ -246,10 +247,10 @@ function readSummaryIndex(root: string, index: Map<string, AgyIndexEntry>): void
  * trajectory's own metadata: subagents name a parent, `run_workflow` agents set
  * `hide_from_conversation_list`. An unreadable trajectory lists.
  */
-function trajectoryHidden(root: string, id: string): boolean {
+async function trajectoryHidden(root: string, id: string): Promise<boolean> {
 	let database: Database;
 	try {
-		database = new Database(path.join(root, "conversations", `${id}.db`), { readonly: true, create: false });
+		database = await openSqliteReadConnection(path.join(root, "conversations", `${id}.db`));
 	} catch {
 		return false;
 	}
@@ -370,11 +371,11 @@ function orderSteps(steps: Record<string, unknown>[]): Record<string, unknown>[]
  * protobuf trajectory. A checkpoint without a range, or one that does not end
  * before the checkpoint itself, is left out: it summarizes everything before it.
  */
-function checkpointCoverage(root: string, id: string): Map<number, number> {
+async function checkpointCoverage(root: string, id: string): Promise<Map<number, number>> {
 	const coverage = new Map<number, number>();
 	let database: Database;
 	try {
-		database = new Database(path.join(root, "conversations", `${id}.db`), { readonly: true, create: false });
+		database = await openSqliteReadConnection(path.join(root, "conversations", `${id}.db`));
 	} catch {
 		return coverage;
 	}
@@ -558,7 +559,7 @@ export class AgySessionStore implements ForeignSessionStore {
 	/** Lists the conversations agy lists: its index, unsynced conversations on disk, and prompted history. */
 	async list(): Promise<ForeignSessionInfo[]> {
 		const index = new Map<string, AgyIndexEntry>();
-		readSummaryIndex(this.#root, index);
+		await readSummaryIndex(this.#root, index);
 		const indexed = new Set(index.keys());
 		await readHistoryIndex(this.#root, index);
 		const brain = await fs.readdir(path.join(this.#root, "brain"), { withFileTypes: true }).catch(() => []);
@@ -567,7 +568,7 @@ export class AgySessionStore implements ForeignSessionStore {
 		}
 		// agy's index has not synced these yet; their own trajectory says whether agy hides them.
 		for (const [id, entry] of index) {
-			if (!indexed.has(id)) entry.hidden = trajectoryHidden(this.#root, id);
+			if (!indexed.has(id)) entry.hidden = await trajectoryHidden(this.#root, id);
 		}
 		// A conversation with no recorded workspace opens where the import was started.
 		const fallbackCwd = process.cwd();
@@ -628,7 +629,7 @@ export class AgySessionStore implements ForeignSessionStore {
 			// No saved media: nothing is embedded.
 		}
 		const coverage = steps.some(step => step.type === "CHECKPOINT")
-			? checkpointCoverage(this.#root, info.id)
+			? await checkpointCoverage(this.#root, info.id)
 			: new Map<number, number>();
 		const converted: Converted[] = [];
 		// Context agy injected while tool results were still due waits until the batch closes,
