@@ -12,7 +12,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	isIdleCompactionMarkerInfo,
-} from "@oh-my-pi/pi-coding-agent/session/transcript/idle-compaction-marker";
+} from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";

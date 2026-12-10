@@ -5,6 +5,7 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
@@ -12,6 +13,8 @@ import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { compactionLabel } from "../../session/compaction/labels";
+import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
@@ -3545,28 +3548,21 @@ export class EventController {
 	}
 
 	#buildAutoCompactionSpec(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): WorkingSpec {
+		const facts = getCompactionPresentation(event);
 		const reasonText =
 			event.reason === "overflow"
 				? "Context overflow detected, "
 				: event.reason === "incomplete"
 					? "Response incomplete, "
-					: event.reason === "idle"
-						? "Idle "
+					: event.reason === "idle" && !facts?.trigger
+						? "Idle: "
 						: "";
-		const actionLabel =
-			event.action === "remote"
-				? "Auto server compaction"
-				: event.action === "handoff"
-					? "Auto-handoff"
-					: event.action === "shake"
-						? "Auto-shake"
-						: event.action === "spotlight"
-							? "Auto-spotlight"
-							: event.action === "smolscan"
-								? "Auto-smolscan"
-								: event.action === "snapcompact"
-									? "Auto-snapcompact"
-									: "Auto context-full maintenance";
+		const actionLabel = compactionLabel(
+			facts ? facts.method : event.action,
+			"running",
+			currentTheme().symbols,
+			facts?.trigger,
+		);
 		return {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
@@ -3644,29 +3640,13 @@ export class EventController {
 			this.#compactionWorkingSpecs.delete(this.ctx.viewSession);
 		}
 		this.ctx.clearWorking("compaction");
-		const isHandoffAction = event.action === "handoff";
-		const isRemoteAction = event.action === "remote";
-		const isShakeAction = event.action === "shake";
-		const isSpotlightAction = event.action === "spotlight";
-		const isSmolscanAction = event.action === "smolscan";
-		const isSnapcompactAction = event.action === "snapcompact";
+		const facts = getCompactionPresentation(event);
+		const method = facts ? facts.method : completedCompactionMethod(event.result, event.action);
+		const label = (phase: "pending" | "done") =>
+			compactionLabel(method, phase, currentTheme().symbols, facts?.trigger);
 		if (event.aborted) {
-			this.ctx.showStatus(
-				isHandoffAction
-					? "Auto-handoff cancelled"
-					: isRemoteAction
-						? "Auto server compaction cancelled"
-						: isShakeAction
-							? "Auto-shake cancelled"
-							: isSpotlightAction
-								? "Auto-spotlight cancelled"
-								: isSmolscanAction
-									? "Auto-smolscan cancelled"
-									: isSnapcompactAction
-										? "Auto-snapcompact cancelled"
-										: "Auto context-full maintenance cancelled",
-			);
-		} else if (isShakeAction || isSpotlightAction) {
+			this.ctx.showStatus(`${label("pending")} cancelled`);
+		} else if (event.action === "shake" || event.action === "spotlight") {
 			// Shake produces no CompactionResult; rebuild on success, suppress benign skips.
 			// The fallback path (`errorMessage` set, `skipped` false) means shake reclaimed
 			// some tokens before deciding the threshold still wasn't cleared — rebuild so
@@ -3681,29 +3661,26 @@ export class EventController {
 				this.ctx.lastAssistantUsage = undefined;
 				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus("Auto-shake completed");
+				this.ctx.showStatus(label("done"));
 			}
 		} else if (event.result) {
 			this.ctx.rebuildChatFromMessages();
 			this.ctx.statusLine.refresh();
+			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
+			else if (!event.skipped) this.ctx.showStatus(label("done"));
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
-		} else if (isHandoffAction) {
+		} else if (event.skipped) {
+			// Nothing changed: do not claim a successful compaction or handoff.
+		} else if (event.action === "handoff") {
 			this.ctx.clearTransientSessionUi();
 			this.ctx.lastAssistantUsage = undefined;
 			await this.ctx.renderInitialMessages();
 			this.ctx.statusLine.refresh();
 			await this.ctx.reloadTodos();
-			this.ctx.showStatus("Auto-handoff completed");
-		} else if (event.skipped) {
-			// Benign skip: no model selected, no candidate models available, or nothing
-			// to compact yet. Not a failure — suppress the warning.
-		} else if (isSnapcompactAction) {
-			this.ctx.showWarning("Auto-snapcompact maintenance failed; continuing without maintenance");
-		} else if (isRemoteAction) {
-			this.ctx.showWarning("Auto server compaction failed; continuing without maintenance");
+			this.ctx.showStatus(label("done"));
 		} else {
-			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
+			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });

@@ -613,7 +613,7 @@ import {
 	type SpotlightRanker,
 } from "./compaction";
 import { spotlightSessionAccess } from "../spotlight/access";
-import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
+import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
