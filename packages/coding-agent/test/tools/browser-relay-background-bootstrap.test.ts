@@ -1,9 +1,11 @@
 import { expect, it } from "bun:test";
 import { type RelaySocket, RelayBridge } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import type {
+	ExtToRelayMessage,
 	RelayRpcRequest,
 	RelayToExtMessage,
 	TabSnapshot,
+	ToNativeHost,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 
 const PROBE = `${import.meta.dir}/browser-relay-background-probe.ts`;
@@ -39,15 +41,35 @@ interface ProbeReport {
 	injected?: Array<{ tabId: number; files: string[] }>;
 	filenameHeld?: unknown[];
 	filenameSuggested?: unknown[];
+	/** How many times the worker called each counted `chrome.*` method. */
+	calls: { attach: number };
+	/** `calls.attach` right before the relay's attach in the `b8ext` scenario's `orphan` cell. */
+	attachCallsBefore?: number;
 }
 
-function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
+/** How the probe runs: its stubs, its host and its scenario. */
+interface ProbeOptions {
+	downloads?: boolean;
+	downloadEvents?: boolean;
+	scenario?: string;
+	/** The host numbers its links: the prelude's `linked` carries link 1. */
+	linkTag?: boolean;
+	/** The worker's timers run on the stubs' clock, which the scenario moves. */
+	clock?: boolean;
+	/** The cell of a row with several. */
+	cell?: string;
+}
+
+function runProbe(env: ProbeOptions = {}): ProbeReport {
 	const proc = Bun.spawnSync([process.execPath, PROBE], {
 		env: {
 			...Bun.env,
 			PROBE_DOWNLOADS: env.downloads ? "1" : "0",
 			PROBE_DOWNLOAD_EVENTS: env.downloadEvents ? "1" : "0",
 			PROBE_SCENARIO: env.scenario ?? "",
+			PROBE_LINK_TAG: env.linkTag ? "1" : "0",
+			PROBE_CLOCK: env.clock ? "1" : "0",
+			PROBE_CELL: env.cell ?? "",
 		},
 	});
 	expect(proc.exitCode, proc.stderr.toString()).toBe(0);
@@ -509,3 +531,322 @@ it("injects the overlay for a relay mount, draws input only where mounted, and h
 		{ omp: "overlay", op: "hide" },
 	]);
 });
+
+// The link-design rows read what each native port carried on each link. The port's extension adds `link` to the relay
+// envelope and `tabEventsBeforeSnapshot` to the hello, which U's types lack: they are read through the widened types.
+
+/** A native frame as the port's extension posts it: a relay envelope carries its link's number. */
+type TaggedEnvelope = ToNativeHost & { link?: number };
+/** A hello as the port's extension builds it: it counts the tab events its link posted before the tab read. */
+type CountedHello = Extract<ExtToRelayMessage, { t: "hello" }> & { tabEventsBeforeSnapshot?: number };
+
+/** A relay envelope a native port carried. */
+interface PostedEnvelope {
+	/** The link it went out on: n from the host's n-th `linked` on the port, 0 after an `unlinked`. */
+	segment: number;
+	/** The number the envelope carries. */
+	link?: number;
+	message: Frame;
+}
+
+/** Each relay envelope native port `port` posted, in order. */
+function envelopes(report: ProbeReport, port: number): PostedEnvelope[] {
+	const posted: PostedEnvelope[] = [];
+	let links = 0;
+	let segment = 0;
+	for (const { port: on, dir, message } of report.wire) {
+		if (on !== port) continue;
+		if (dir === "in") {
+			if (message.t === "linked") segment = ++links;
+			else if (message.t === "unlinked") segment = 0;
+			continue;
+		}
+		const envelope = message as TaggedEnvelope;
+		if (envelope.t === "relay") posted.push({ segment, link: envelope.link, message: JSON.parse(envelope.line) });
+	}
+	return posted;
+}
+
+/** The relay messages native port `port` posted on its link `link`, parsed, in order. */
+function linkMessages(report: ProbeReport, port: number, link: number): Frame[] {
+	return linkLines(report, port, link).map(line => JSON.parse(line));
+}
+
+/** The hello native port `port` posted on its link `link`. */
+function helloOn(report: ProbeReport, port: number, link: number): CountedHello | undefined {
+	const hello = linkLines(report, port, link).find(line => (JSON.parse(line) as Frame).t === "hello");
+	return hello === undefined ? undefined : JSON.parse(hello);
+}
+
+/** What the `tabUpdated` frames among `messages` report of tab `tabId`, in order. */
+function tabReports(messages: Frame[], tabId: number): TabSnapshot[] {
+	return messages.flatMap(message => {
+		const tab = message.tab as TabSnapshot | undefined;
+		return message.t === "tabUpdated" && tab?.tabId === tabId ? [tab] : [];
+	});
+}
+
+/** A relay that heard, on a socket of its own, the lines native port `port` posted on its link `link`. */
+async function relayHearing(report: ProbeReport, port: number, link: number): Promise<RelayBridge> {
+	const bridge = new RelayBridge({});
+	const socket = new FakeExtSocket();
+	bridge.extConnected(socket);
+	await replay(bridge, socket, linkLines(report, port, link));
+	return bridge;
+}
+
+/** Tab `tabId` as `bridge` lists it, if it does. */
+function listedTab(bridge: RelayBridge, tabId: number): Record<string, string> | undefined {
+	return bridge.listTargets().find(target => target.id.endsWith(`.${tabId}`));
+}
+
+/** The panel's responses to its request `id`, in order. */
+function responses(report: ProbeReport, id: number): PanelFrame[] {
+	return (report.panelReceived ?? []).filter(frame => frame.kind === "response" && frame.id === id);
+}
+
+it("drops an activation report on a link whose tabs were read after the activation, when the answer comes after a newer navigation", async () => {
+	// Link 2 read the tabs after tab 5's activation, and Chrome answered the activation after tab 5 navigated.
+	const report = runProbe({ scenario: "r03", linkTag: true });
+	const newer = "https://example.com/login?who=after";
+	const urls = tabReports(linkMessages(report, 0, 2), 5).map(tab => tab.url);
+	// No report of tab 5 follows the navigation's.
+	expect(urls.slice(urls.indexOf(newer))).toEqual([newer]);
+	const bridge = await relayHearing(report, 0, 2);
+	expect(listedTab(bridge, 5)).toMatchObject({ url: newer, title: "Login after" });
+});
+
+it("drops an activation report whose tab closed before Chrome answered, on the link its hello is about to describe", async () => {
+	// Link 2's hello read the tabs; before it went out, tab 5 was activated and closed, and Chrome answered after.
+	const report = runProbe({ scenario: "b1", linkTag: true });
+	const messages = linkMessages(report, 0, 2);
+	const removal = messages.findIndex(message => message.t === "tabRemoved" && message.tabId === 5);
+	expect(tabReports(messages.slice(removal + 1), 5)).toEqual([]);
+	const bridge = await relayHearing(report, 0, 2);
+	expect(listedTab(bridge, 5)).toBeUndefined();
+});
+
+it("keeps a navigation newer than a live link's delayed activation answer", async () => {
+	// On link 1, tab 5 was activated and navigated before Chrome answered the activation.
+	const report = runProbe({ scenario: "b2", linkTag: true });
+	const newer = "https://example.com/login?who=live";
+	const urls = tabReports(linkMessages(report, 0, 1), 5).map(tab => tab.url);
+	expect(urls.slice(urls.indexOf(newer))).toEqual([newer]);
+	const bridge = await relayHearing(report, 0, 1);
+	expect(listedTab(bridge, 5)).toMatchObject({ url: newer, title: "Login live" });
+});
+
+it("keeps the newest active tab in a window when an earlier activation's answer comes last", async () => {
+	// On link 1, tab 4 and then tab 5 were activated in window 1; Chrome answered 4's activation last.
+	const report = runProbe({ scenario: "b3", linkTag: true });
+	const messages = linkMessages(report, 0, 1);
+	const fifth = messages.findIndex(message => message.t === "tabUpdated" && (message.tab as TabSnapshot).tabId === 5);
+	expect(tabReports(messages.slice(fifth + 1), 4).filter(tab => tab.active)).toEqual([]);
+	const bridge = await relayHearing(report, 0, 1);
+	expect(listedTab(bridge, 4)).toMatchObject({ active: "false" });
+	expect(listedTab(bridge, 5)).toMatchObject({ active: "true" });
+});
+
+it("sends a chat link the tab events of its hello window, tagged as link 1 and counted in its hello", () => {
+	// Tab 5 updated before the chat's hello read the tabs, and tab 9 opened after.
+	const report = runProbe({ scenario: "chatJoin", linkTag: true });
+	const chat = envelopes(report, 1).map(({ link, message }) => ({ link, message }));
+	expect(chat).toEqual([
+		{ link: 1, message: expect.objectContaining({ t: "tabUpdated", tab: expect.objectContaining({ tabId: 5 }) }) },
+		{ link: 1, message: expect.objectContaining({ t: "tabCreated", tab: expect.objectContaining({ tabId: 9 }) }) },
+		{ link: 1, message: expect.objectContaining({ t: "hello", tabEventsBeforeSnapshot: 1 }) },
+	]);
+});
+
+it("after an untagged linked, sends an uncounted hello and untagged frames", () => {
+	// An older host: the relay link's second `linked` and the chat's carry no number.
+	const report = runProbe({ scenario: "untagged" });
+	const posted = report.ports.flatMap((_, port) => envelopes(report, port).map(envelope => ({ port, ...envelope })));
+	const hellos = posted.filter(({ message }) => message.t === "hello");
+	expect(hellos.map(({ port, message }) => [port, "tabEventsBeforeSnapshot" in message])).toEqual([
+		[0, false],
+		[0, false],
+		[1, false],
+	]);
+	expect(posted.filter(({ link }) => link !== undefined)).toEqual([]);
+});
+
+it("counts in each link's hello only the tab events that link sent before Chrome answered its tab read (count)", () => {
+	// Link 1 sent two tab events; on link 2, tab 5 updated before Chrome answered the tab read, and tab 9 opened after.
+	const report = runProbe({ scenario: "count", linkTag: true, cell: "count" });
+	// A count read once both of the hello's answers came would be 2.
+	expect(helloOn(report, 0, 2)?.tabEventsBeforeSnapshot).toBe(1);
+});
+
+it("counts in each link's hello only the tab events that link sent before Chrome answered its tab read (X-R02)", async () => {
+	// R02's obligation: before the read, tab 7 also navigated to /first and closed, and the read lacks it.
+	const report = runProbe({ scenario: "count", linkTag: true, cell: "X-R02" });
+	expect(helloOn(report, 0, 2)?.tabEventsBeforeSnapshot).toBe(3);
+	const bridge = new RelayBridge({});
+	const cdp = new FakeCdpSocket();
+	const conn = bridge.cdpConnected(cdp);
+	await request(bridge, conn, { method: "Target.setDiscoverTargets", params: { discover: true } });
+	const socket = new FakeExtSocket();
+	bridge.extConnected(socket);
+	await replay(bridge, socket, linkLines(report, 0, 2));
+	expect(listedTab(bridge, 9)).toBeDefined();
+	const announced = cdp.messages.flatMap(message => {
+		const info = (message.params as { targetInfo?: { targetId: string } } | undefined)?.targetInfo;
+		return message.method === "Target.targetCreated" && info ? [info.targetId] : [];
+	});
+	expect(announced.filter(targetId => targetId.endsWith(".7"))).toEqual([]);
+});
+
+it("tags every relay envelope with its link's number and keeps the number out of the relay line", () => {
+	// Each link carried a tab event, a debugger event and a download.
+	const report = runProbe({ scenario: "tags", linkTag: true, downloads: true });
+	const posted = envelopes(report, 0);
+	expect(posted.map(({ segment, link, message }) => [segment, message.t, link])).toEqual([
+		[1, "hello", 1],
+		[1, "tabCreated", 1],
+		[1, "cdpEvent", 1],
+		[1, "download", 1],
+		[2, "hello", 2],
+		[2, "tabCreated", 2],
+		[2, "cdpEvent", 2],
+		[2, "download", 2],
+	]);
+	expect(posted.filter(({ message }) => "link" in message)).toEqual([]);
+});
+
+it("sends an activation report only to the links whose tabs were read before the activation", () => {
+	// Tab 5 was activated; a chat then linked and read the tabs before Chrome answered the activation.
+	const report = runProbe({ scenario: "readMoment", linkTag: true });
+	const chat = linkMessages(report, 1, 1);
+	const hello = chat.findIndex(message => message.t === "hello");
+	expect(tabReports(chat.slice(hello + 1), 5)).toEqual([]);
+	// The relay link read its tabs before the activation, so it hears of it.
+	expect(tabReports(linkMessages(report, 0, 1), 5)).toContainEqual(expect.objectContaining({ active: true }));
+});
+
+/** The relay's answer to the probe panel's `collabHosts` call. */
+const COLLAB_HOSTS = [{ instanceId: "host-1", cwd: "/work" }];
+/** How the worker fails a `collabHosts` call the relay did not answer in time. */
+const CALL_TIMEOUT = "omp relay did not answer collabHosts within 15s";
+
+/** Every `call` frame the worker posted, on any link. */
+function callFrames(report: ProbeReport): Frame[] {
+	return report.sent.filter(frame => frame.t === "call");
+}
+
+/** N-CALL's state table: a call made before its link's hello (`held`) or after it (`posted`), then one event. */
+const callCells: Array<{ state: string; event: string; cell: string; check(report: ProbeReport): void }> = [
+	{
+		state: "held",
+		event: "the hello is posted",
+		cell: "held-hello",
+		check(report) {
+			// Link 2's hello, then the call.
+			const kinds = linkMessages(report, 0, 2).map(message => message.t);
+			expect(kinds.filter(kind => kind === "hello" || kind === "call")).toEqual(["hello", "call"]);
+			expect(responses(report, 1)).toEqual([{ kind: "response", id: 1, ok: true, result: COLLAB_HOSTS }]);
+		},
+	},
+	{
+		state: "held",
+		event: "the link ends",
+		cell: "held-unlinked",
+		check(report) {
+			expect(callFrames(report)).toEqual([]);
+			expect(responses(report, 1)).toEqual([{ kind: "response", id: 1, ok: false, error: "omp relay went away" }]);
+		},
+	},
+	{
+		state: "held",
+		event: "15 s pass",
+		cell: "held-timeout",
+		check(report) {
+			expect(responses(report, 1)).toEqual([{ kind: "response", id: 1, ok: false, error: CALL_TIMEOUT }]);
+			expect(callFrames(report)).toEqual([]);
+		},
+	},
+	{
+		state: "held, timed out",
+		event: "the hello is posted later",
+		cell: "held-expired",
+		check(report) {
+			expect(callFrames(report)).toEqual([]);
+		},
+	},
+	{
+		state: "posted",
+		event: "callResult",
+		cell: "posted-result",
+		check(report) {
+			expect(responses(report, 1)).toEqual([{ kind: "response", id: 1, ok: true, result: COLLAB_HOSTS }]);
+		},
+	},
+	{
+		state: "posted",
+		event: "15 s pass",
+		cell: "posted-timeout",
+		check(report) {
+			// The relay's answer after the deadline settles nothing.
+			expect(responses(report, 1)).toEqual([{ kind: "response", id: 1, ok: false, error: CALL_TIMEOUT }]);
+		},
+	},
+];
+
+it.each(callCells)(
+	"holds a panel call made before its link's hello until that hello, within the call's own deadline ($state, $event)",
+	({ cell, check }) => check(runProbe({ scenario: "call", linkTag: true, clock: true, cell })),
+);
+
+it("re-posts busy right after a new link's hello when work is still running", () => {
+	// A panel conversation started working while link 2's hello waited for its tab read.
+	const report = runProbe({ scenario: "busy", linkTag: true });
+	const order = linkMessages(report, 0, 2).flatMap(message => {
+		if (message.t === "hello") return ["hello"];
+		return message.t === "busy" && message.busy === true ? ["busy"] : [];
+	});
+	expect(order.slice(order.indexOf("hello"))).toEqual(["hello", "busy"]);
+});
+
+it.each([{ chrome: "ended" }, { chrome: "live" }])(
+	"does not keep sharing an attachment Chrome ended while its attach was in flight ($chrome)",
+	({ chrome }) => {
+		// The user cancelled the debugging of tab 5 while the relay's attach (rpc 1) waited for Chrome's answer; the
+		// relay then attached again (rpc 2) and sent a command (rpc 3).
+		const report = runProbe({ scenario: "b8ext", cell: chrome });
+		const results = rpcResults(report.sent);
+		expect(results.find(result => result.id === 3)).toMatchObject({ ok: true });
+		// Chrome's answer to the first attach comes back unchanged.
+		expect(results.find(result => result.id === 1)).toMatchObject({ ok: true });
+		// Where Chrome ended the attachment, the second attach asks Chrome again.
+		if (chrome === "ended") expect(report.calls.attach).toBe(2);
+	},
+);
+
+it("does not keep sharing an attachment Chrome ended while its attach was in flight (orphan)", () => {
+	// Chrome ended tab 5's attachment while link 2's hello checked which attachments were this extension's.
+	const report = runProbe({ scenario: "b8ext", cell: "orphan" });
+	expect(helloOn(report, 0, 2)?.attachedTabIds).not.toContain(5);
+	expect(report.calls.attach - report.attachCallsBefore!).toBe(1);
+});
+
+/** N-B8G's cells: Chrome's answer to the relay's attach of tab 5; an error is passed on, else a command follows. */
+const attachAnswers: Array<{ refusal: string; error?: string }> = [
+	{ refusal: "adopt" },
+	{ refusal: "R06 retry" },
+	{ refusal: "R08", error: "Cannot attach to this target." },
+	{ refusal: "R07", error: "Cannot access a chrome-extension:// URL of different extension" },
+];
+
+it.each(attachAnswers)(
+	"adopts Chrome's already-attached refusal and passes on every other attach refusal ($refusal)",
+	({ refusal, error }) => {
+		const report = runProbe({ scenario: "b8guard", cell: refusal });
+		const results = rpcResults(report.sent);
+		if (error !== undefined) {
+			expect(results.find(result => result.id === 2)).toEqual({ t: "rpcResult", id: 2, ok: false, error });
+			return;
+		}
+		expect(results.find(result => result.id === 2)).toMatchObject({ ok: true });
+		expect(results.find(result => result.id === 3)).toMatchObject({ ok: true });
+	},
+);

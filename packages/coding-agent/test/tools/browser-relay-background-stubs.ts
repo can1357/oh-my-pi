@@ -3,9 +3,27 @@
  * probe entry imports it before the worker, so the worker's top level runs against them. `PROBE_DOWNLOADS=1` exposes
  * a `chrome.downloads` API; without it the worker sees none, as in a browser whose permission set predates `downloads`.
  * A stub method behind a gate ({@link gated}) answers when the probe says so, so a scenario can order Chrome's answers
- * against its events.
+ * against its events. `chrome.debugger` answers from a model of this extension's attachments. `PROBE_CLOCK=1` runs the
+ * worker's timers on a clock only the scenario moves ({@link probe.advance}).
  */
 type Listener = (...args: never[]) => unknown;
+
+/** A timer on the probe's clock. */
+interface ClockTimer {
+	at: number;
+	run(): void;
+}
+
+/** What the probe's `setTimeout` returns: a Node timer's `ref` and `unref` do nothing on this clock. */
+interface ClockHandle {
+	id: number;
+	ref(): ClockHandle;
+	unref(): ClockHandle;
+	hasRef(): boolean;
+}
+
+/** The probe's clock under `PROBE_CLOCK=1`: the time {@link probe.advance} reached, and the timers set on it. */
+const clock = { now: 0, nextId: 1, timers: new Map<number, ClockTimer>() };
 
 /** A page tab as the stubbed `chrome.tabs` reports it. */
 export interface StubTab {
@@ -49,6 +67,12 @@ export const probe = {
 	zoom: 1,
 	/** `chrome.runtime.lastError` while a native port's disconnect listeners run. */
 	lastError: undefined as { message: string } | undefined,
+	/** Chrome's debugger as the stubs model it: the tabs whose attachment this extension holds. */
+	chromeAttached: new Set<number>(),
+	/** Refusals the next `chrome.debugger.attach` calls answer with, oldest first, ahead of the model. */
+	attachRefusals: [] as string[],
+	/** How many times the worker called each counted `chrome.*` method. */
+	calls: { attach: 0 },
 	/** The gates by stub name ({@link gated}): how many calls each holds yet, and the calls it holds, oldest first. */
 	gates: new Map<string, { armed: number; held: HeldCall[] }>(),
 	/** Hold the next `times` calls to the stub behind gate `name`, until {@link probe.release} answers each. */
@@ -66,6 +90,24 @@ export const probe = {
 		if (!call) throw new Error(`the probe holds no ${name} call to release`);
 		if (error) call.reject(error);
 		else call.resolve(value === undefined ? call.own() : value);
+	},
+	/**
+	 * Move the clock (`PROBE_CLOCK=1`) on by `ms`, running each timer that comes due, earliest first. A timer's own work
+	 * runs at once; what it awaits runs when the scenario next settles.
+	 */
+	advance(ms: number): void {
+		const until = clock.now + ms;
+		for (;;) {
+			let due: [number, ClockTimer] | undefined;
+			for (const entry of clock.timers) {
+				if (entry[1].at <= until && (due === undefined || entry[1].at < due[1].at)) due = entry;
+			}
+			if (due === undefined) break;
+			clock.timers.delete(due[0]);
+			clock.now = due[1].at;
+			due[1].run();
+		}
+		clock.now = until;
 	},
 };
 
@@ -199,6 +241,32 @@ function gated<Args extends unknown[], Result>(
 	};
 }
 
+/**
+ * `chrome.debugger.attach` against the model ({@link probe.chromeAttached}): a queued refusal first, then Chrome's
+ * refusal of a tab this extension already holds, else a new attachment.
+ */
+const attachDebugger = gated("attach", async ({ tabId }: { tabId: number }) => {
+	const refusal = probe.attachRefusals.shift();
+	if (refusal !== undefined) throw new Error(refusal);
+	if (probe.chromeAttached.has(tabId)) {
+		throw new Error(`Another debugger is already attached to the tab with id: ${tabId}.`);
+	}
+	probe.chromeAttached.add(tabId);
+});
+
+if (Bun.env.PROBE_CLOCK === "1") {
+	// The worker reads both globals when it calls them, and it loads after this module.
+	globalThis.setTimeout = ((run: (...args: unknown[]) => void, delay = 0, ...args: unknown[]): ClockHandle => {
+		const id = clock.nextId++;
+		clock.timers.set(id, { at: clock.now + Math.max(0, delay), run: () => run(...args) });
+		const handle: ClockHandle = { id, ref: () => handle, unref: () => handle, hasRef: () => true };
+		return handle;
+	}) as unknown as typeof setTimeout;
+	globalThis.clearTimeout = ((handle?: ClockHandle) => {
+		if (handle) clock.timers.delete(handle.id);
+	}) as unknown as typeof clearTimeout;
+}
+
 const globals = globalThis as Record<string, unknown>;
 globals.chrome = {
 	runtime: {
@@ -233,9 +301,11 @@ globals.chrome = {
 		onUpdated: event("tabsUpdated"),
 		onActivated: event("tabsActivated"),
 		onRemoved: event("tabsRemoved"),
-		// Every tab in `probe.tabs`, which no scenario fills before the prelude's hello.
+		// Every tab in `probe.tabs`, which only the live-link scenarios fill before the prelude's hello.
 		query: gated("tabsQuery", () => [...probe.tabs.values()]),
-		get: async (id: number) => tabFor(id),
+		// Chrome's answer about one tab. The activation, the user detach and the panel all ask it, so a scenario arms the
+		// gate right before the call it holds.
+		get: gated("tabsGet", (id: number) => tabFor(id)),
 		getZoom: async () => probe.zoom,
 		update: async (id: number) => tabFor(id),
 		sendMessage: async (tabId: number, message: unknown) => {
@@ -262,6 +332,23 @@ globals.chrome = {
 		onEvent: event("debuggerOnEvent"),
 		onDetach: event("debuggerOnDetach"),
 		getTargets: gated("getTargets", () => probe.targets),
+		attach: (target: { tabId: number }) => {
+			probe.calls.attach++;
+			return attachDebugger(target);
+		},
+		// Chrome's own detach fires no `onDetach`; Chrome refuses it, as every request, on a tab no attachment holds.
+		detach: async ({ tabId }: { tabId: number }) => {
+			if (!probe.chromeAttached.delete(tabId)) {
+				throw new Error(`Debugger is not attached to the tab with id: ${tabId}.`);
+			}
+		},
+		// Every command, the hello's ownership probe (`Target.getTargetInfo`) among them, answers `{}` on a held tab.
+		sendCommand: gated("sendCommand", async ({ tabId }: { tabId: number }) => {
+			if (!probe.chromeAttached.has(tabId)) {
+				throw new Error(`Debugger is not attached to the tab with id: ${tabId}.`);
+			}
+			return {};
+		}),
 	},
 	...(Bun.env.PROBE_DOWNLOADS === "1"
 		? {
