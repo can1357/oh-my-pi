@@ -163,6 +163,7 @@
 - Switching between models with the same primary snapcompact frame shape but different dense-middle rules (for example Gemma and Gemini at 2048px) no longer reuses a cached render with dense middle frames the new model forbids ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
 - A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 - A structured subagent that the user, its parent or an extension stops is no longer reminded into yielding again: it ends aborted, even with background jobs still running ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
+- A structured subagent that the user, its parent or an extension stops is no longer reminded or notified into running again: it ends aborted, and under the default `task.pendingJobs: handoff` its background jobs still go to the parent ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 - A structured subagent's string result that looks like JSON but already fits a string schema is kept as written instead of being decoded into a schema violation ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.4.11] - 2026-12-10
