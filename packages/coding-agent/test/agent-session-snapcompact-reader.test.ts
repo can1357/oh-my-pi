@@ -407,6 +407,20 @@ describe("snapcompact archive read by another model", () => {
 		},
 	);
 
+	it("sends Gemini 3.5 Flash-Lite the archive's text in place of its frames while keeping attached images", async () => {
+		const geminiFlashLite = getBundledModel("google-ai-ultra", "gemini-3.5-flash-lite")!;
+		const reader = await setup(gpt, undefined, undefined, gpt);
+		reader.session.modelRegistry.authStorage.keys.setRuntime("google-ai-ultra", "test-key");
+		await reader.session.setModel(geminiFlashLite);
+		await reader.session.prompt("What is in this image?", { images: [IMAGE] });
+		const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
+		const { text, images } = requestContent(sent);
+		expect(images).toHaveLength(1);
+		expect(requestContent(sent.slice(-1)).images).toEqual(images);
+		expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
+		expectOriginalIntact(reader);
+	});
+
 	// Written before `Archive.text` (or by an extension): its middle exists only as frames, or not at all.
 	const framesOnly = (archive: snapcompact.Archive) => delete archive.text;
 	const edgesOnly = (archive: snapcompact.Archive) => {
