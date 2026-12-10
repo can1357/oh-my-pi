@@ -148,6 +148,8 @@ describe("frontierModels", () => {
 		expect(keys("openrouter/moonshotai/kimi-k2-thinking", "moonshot/kimi-k2-thinking")).toEqual(["kimi-k2"]);
 		// Snapshots fold, version-numbered siblings do not.
 		expect(keys("x/deepseek-v3", "x/deepseek-v4")).toEqual(["deepseek-v3", "deepseek-v4"]);
+		// A reference-only marker outside the frontier-fold set names a distinct model.
+		expect(keys("perplexity/sonar-pro-search", "perplexity/sonar-pro")).toEqual(["sonar-pro-search", "sonar-pro"]);
 	});
 
 	test("models without a priced route or an Int are left out; a free route borrows the list price", () => {

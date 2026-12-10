@@ -3,7 +3,7 @@ import {
 	billingVariantPlain,
 	classifyModel,
 	collapseVariantId,
-	referenceMarkerPlain,
+	frontierMarkerPlain,
 	routingVariantPlain,
 } from "../src/compat/taxonomy";
 import { Effort } from "../src/effort";
@@ -113,12 +113,13 @@ describe("collapse and variant vocabulary", () => {
 		expect(billingVariantPlain("-free")).toBeUndefined();
 	});
 
-	test("reference-only markers strip after either separator", () => {
-		expect(referenceMarkerPlain("qwen4-35b-a3b:tee")).toBe("qwen4-35b-a3b");
-		expect(referenceMarkerPlain("Qwen3.8-27B-TEE")).toBe("Qwen3.8-27B");
-		expect(referenceMarkerPlain("deepseek-v4.1-flash-1017-maas")).toBe("deepseek-v4.1-flash-1017");
-		expect(referenceMarkerPlain("guarantee")).toBeUndefined();
-		expect(referenceMarkerPlain("-tee")).toBeUndefined();
+	test("frontier-fold markers strip after either separator; other reference-only markers stay", () => {
+		expect(frontierMarkerPlain("qwen4-35b-a3b:tee")).toBe("qwen4-35b-a3b");
+		expect(frontierMarkerPlain("Qwen3.8-27B-TEE")).toBe("Qwen3.8-27B");
+		expect(frontierMarkerPlain("deepseek-v4.1-flash-1017-maas")).toBe("deepseek-v4.1-flash-1017");
+		expect(frontierMarkerPlain("sonar-pro-search")).toBeUndefined();
+		expect(frontierMarkerPlain("guarantee")).toBeUndefined();
+		expect(frontierMarkerPlain("-tee")).toBeUndefined();
 	});
 
 	test("collapse assigns effort tier from the declared suffix", () => {
