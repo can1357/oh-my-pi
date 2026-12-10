@@ -1,3 +1,4 @@
+// oxlint-disable no-template-curly-in-string -- literal `${…}` is template/shell text the grammar must not read as math
 import { describe, expect, test } from "bun:test";
 import { Marked, type Token } from "../src/marked";
 import {
@@ -30,6 +31,8 @@ describe("math span grammar", () => {
 		expect(mathSpanAt("$x $", 0)).toBeUndefined(); // closer preceded by a space
 		expect(mathSpanAt("$ x$", 0)).toBeUndefined(); // opener followed by a space
 		expect(mathSpanAt("$x\ny$", 0)).toBeUndefined(); // spans a newline
+		expect(mathSpanAt("${a}-${b} costs $x$", 0)).toBeUndefined(); // closer opening `${b}`: template, not `{a}-`
+		expect(mathSpanAt("${}^{14}$C", 0)?.body).toBe("{}^{14}"); // `${` still opens
 		expect(mathSpanAt("$cost = \\$20$", 0)).toEqual({
 			opener: "$",
 			display: false,
@@ -194,6 +197,7 @@ describe("math spans for a marked inline tokenizer", () => {
 			"$a$1 b$ c",
 			"$a\\$ x$ b",
 			"$a\\$\u00a0$ b",
+			"${a}-${b} $1 ${c}$x ${}^{2}$y",
 		];
 		for (const source of sources) {
 			const context = { source };

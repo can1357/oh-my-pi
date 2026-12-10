@@ -161,8 +161,8 @@ const spansByContext = new WeakMap<object, MathSpans>();
  * The span opened at the start of `src`, with `end` counted from there, for a marked inline tokenizer: `src` is the
  * part of `context.source` before `context.end` that the tokenizer received, and the scans are remembered per
  * context, which marked keeps for one inline source and the link labels and emphasis inside it. Only a span that ends
- * by `context.end` counts. Inside a label or emphasis, `context.end` holds its closer (`]`, `*` or `_`), which is not
- * a digit, so a `$` right before it closes there as it would at the end of the text.
+ * by `context.end` counts. Inside a label or emphasis, `context.end` holds its closer (`]`, `*` or `_`), which is
+ * neither a digit nor `{`, so a `$` right before it closes there as it would at the end of the text.
  */
 export function mathSpanInContext(context: { source?: string; end?: number }, src: string): MathSpan | undefined {
 	const source = context.source ?? src;
@@ -343,7 +343,8 @@ function dollarOpens(source: string, open: number): boolean {
  * anti-currency heuristics: the opener must not be followed by whitespace, the
  * closer must not be preceded by whitespace nor followed by a digit, `\$` is a
  * literal dollar, and the span may not cross a newline — so "$5 and $10" is
- * prose, not math.
+ * prose, not math. Nor may the closer be followed by `{`: that `$` opens the
+ * next `${…}`, so `${a}-${b}` is two template interpolations, not `{a}-`.
  */
 function scanDollar(source: string, open: number): { close: number; stop: number } {
 	if (!dollarOpens(source, open)) return { close: -1, stop: open + 1 };
@@ -359,6 +360,7 @@ function scanDollar(source: string, open: number): { close: number; stop: number
 		if (before === " " || before === "\t") return { close: -1, stop: at };
 		const next = source[at + 1];
 		if (next !== undefined && next >= "0" && next <= "9") continue; // currency: keep scanning
+		if (next === "{") return { close: -1, stop: at }; // interpolation: the text is code, no later `$` closes
 		return { close: source.slice(open + 1, at).trim().length > 0 ? at : -1, stop: at };
 	}
 	return { close: -1, stop: source.length };
