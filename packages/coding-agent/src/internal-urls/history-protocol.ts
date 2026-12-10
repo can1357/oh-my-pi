@@ -106,6 +106,9 @@ const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
+
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
@@ -541,8 +544,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const reader = context.session?.getActiveModel?.();
 		let content: string;
 		let note: string;
-		if (url.search) {
-			// A query reads the branch as `history://<id>` does, compacted turns included.
+		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {
+			// A view option reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
 			const messages = branchTranscriptMessages(branch, (options.detail.thinking ?? "omit") !== "omit");
 			content = renderTranscriptMessages(messages, options).text;
