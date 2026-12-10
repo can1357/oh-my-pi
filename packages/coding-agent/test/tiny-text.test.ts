@@ -137,6 +137,12 @@ describe("normalizeGeneratedTitle", () => {
 		"Fix login<|end|>",
 	])("defers unusable title %s", output => expect(normalizeGeneratedTitle(output)).toBeNull());
 
+	it("keeps a control token the user's own message is about", () => {
+		const title = "Handle <|endoftext|> in tokenizer";
+		expect(normalizeGeneratedTitle(title, "handle <|endoftext|> in the tokenizer")).toBe(title);
+		expect(normalizeGeneratedTitle("<|open|>response", "fix the login flow")).toBeNull();
+	});
+
 	it("rejects overlong answers by character or word count (#7303)", () => {
 		const answer =
 			"I don't have context on a \"registration system\" — that's not something I recognize from this conversation, and I don't see any prior discussion or code about it here";
