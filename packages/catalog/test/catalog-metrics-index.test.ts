@@ -57,6 +57,7 @@ describe("CatalogMetricsIndex", () => {
 			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
 			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
 			["Kimi Code global's bare K3.1 Pro id", "kimi-code-global", "k3.1-pro", 46.6],
+			["OpenRouter's TEE lane", "openrouter", "deepseek/deepseek-v4.1-flash-1017:tee", 32.4],
 			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
 		] as const)("%s", (_label, provider, id, int) => {
 			expect(served.resolve(model(provider, id))?.int).toBe(int);
