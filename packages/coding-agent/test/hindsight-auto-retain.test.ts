@@ -487,8 +487,8 @@ describe("Hindsight retain at session end", () => {
 		expect(await h.events()).toEqual([]);
 	});
 
-	it("keeps a newer snapshot that replaced the one a direct send delivered", async () => {
-		const h = makeHarness({ retainEveryNTurns: 3 });
+	it("keeps a newer last-turn snapshot that replaced the one a direct send delivered", async () => {
+		const h = makeHarness({ retainMode: "last-turn", retainEveryNTurns: 3, retainOverlapTurns: 0 });
 		h.client.blocking = true;
 		h.addTurn();
 		const remaining = h.state.retainRemainingTurns();
@@ -497,7 +497,7 @@ describe("Hindsight retain at session end", () => {
 		// A newer snapshot of the same document lands while the older one is still being sent.
 		await h.state.retainQueue.persistTranscript({
 			sessionId: "sess",
-			documentId: "sess",
+			documentId: "sess-1-1",
 			content: "newer snapshot",
 			context: "omp",
 			tags: [],
@@ -508,6 +508,35 @@ describe("Hindsight retain at session end", () => {
 
 		const pending = await h.events();
 		expect(pending.map(event => event.content)).toEqual(["newer snapshot"]);
+	});
+
+	it("drops a stale full-session snapshot once a direct retain delivers the newer transcript", async () => {
+		const first = makeHarness({ retainEveryNTurns: 3 });
+		first.addTurn();
+		first.client.blocking = true;
+		const cancel = new AbortController();
+		const remaining = first.state.retainRemainingTurns(cancel.signal);
+		await first.client.retained.promise;
+		cancel.abort();
+		await remaining;
+		first.state.dispose();
+		expect((await first.events()).map(event => event.content)).toEqual([expect.stringContaining("question 1")]);
+
+		// Resumed while the snapshot is still pending: the startup drain failed or met another process's lease.
+		const next = makeHarness({ retainEveryNTurns: 1 }, undefined, 1);
+		next.addTurn();
+		next.emit(agentEnd);
+		// Joins the in-flight auto retain; it then finds no turn left to send.
+		await next.state.retainRemainingTurns();
+		expect(next.client.calls).toHaveLength(1);
+		expect(next.client.calls[0].options?.documentId).toBe("sess");
+		expect(next.client.calls[0].transcript).toContain("question 2");
+
+		// The retried drain must not replace the newer document with the stale snapshot.
+		next.flush.mockRestore();
+		await next.state.flushRetainQueue();
+		expect(next.client.batches).toEqual([]);
+		expect(await next.events()).toEqual([]);
 	});
 
 	it("gives last-turn shutdown snapshots of different turn ranges distinct server document ids", async () => {
