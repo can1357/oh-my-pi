@@ -10,8 +10,8 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { ToolError } from "../tool-errors";
 import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
-import { type InternalUrlFilesystem, type UrlFileStat, UrlFsError } from "../../internal-urls/url-filesystem";
-import { resolveSearchBase, resolveSearchResultPath } from "../path-utils";
+import { UrlFsError } from "../../internal-urls/url-filesystem";
+import { resolveSearchBase, resolveSearchResultPath, type SearchScopeStatFs } from "../path-utils";
 
 /** One eligible file under the search root. */
 export interface FileEntry {
@@ -31,7 +31,7 @@ export type SearchRoot = { path: string; type: "directory" } | { path: string; t
  * @throws {ToolError} http(s) URL, line-range selector, missing path (naming a `;` list as such), or neither file nor directory.
  */
 export async function resolveSearchRoot(
-	filesystem: InternalUrlFilesystem,
+	filesystem: SearchScopeStatFs,
 	input: string,
 	cwd: string,
 ): Promise<SearchRoot> {
@@ -46,7 +46,7 @@ export async function resolveSearchRoot(
 		throw new ToolError(`find searches whole files; line-range selectors are not supported: ${input}`);
 	}
 	const root = resolveSearchBase(input, cwd);
-	let stat: UrlFileStat;
+	let stat: { type: "file" | "directory" | "other"; size: number };
 	try {
 		stat = await filesystem.stat(root);
 	} catch (error) {
@@ -193,7 +193,9 @@ export function eligibleFile(rel: string, size: number, includeHidden: boolean):
 export interface ListFilesOptions {
 	includeHidden: boolean;
 	/** Filesystem URL roots and their entries resolve through. */
-	filesystem: natives.ShellFilesystem;
+	filesystem?: natives.ShellFilesystem;
+	/** Read-only git tree target used instead of host or shell filesystems when searching a git revision. */
+	gitTree?: natives.GitTreeTarget;
 	signal?: AbortSignal;
 }
 
@@ -221,6 +223,7 @@ export async function listFiles(root: SearchRoot, options: ListFilesOptions): Pr
 		gitignore: true,
 		sortByMtime: true,
 		filesystem: options.filesystem,
+		gitTree: options.gitTree,
 		signal: options.signal,
 	});
 	const entries: FileEntry[] = [];

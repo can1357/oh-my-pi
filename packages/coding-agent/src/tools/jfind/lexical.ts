@@ -23,7 +23,9 @@ function escapeRegex(keyword: string): string {
 export interface GrepIndexOptions {
 	includeHidden: boolean;
 	/** Filesystem URL roots and their entries resolve through. */
-	filesystem: natives.ShellFilesystem;
+	filesystem?: natives.ShellFilesystem;
+	/** Read-only git tree target used instead of host or shell filesystems when searching a git revision. */
+	gitTree?: natives.GitTreeTarget;
 	signal?: AbortSignal;
 	timeoutMs?: number;
 }
@@ -53,6 +55,7 @@ export async function grepIndex(
 		gitignore: true,
 		mode: natives.GrepOutputMode.Content,
 		filesystem: options.filesystem,
+		gitTree: options.gitTree,
 		signal: options.signal,
 		timeoutMs: options.timeoutMs,
 		onMatches: matches => {
