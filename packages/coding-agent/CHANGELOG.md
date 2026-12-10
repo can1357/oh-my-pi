@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+
 ### Changed
 
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
