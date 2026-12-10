@@ -57,6 +57,9 @@ describe("loadSupermemoryConfig", () => {
 			"ftp://localhost",
 			"https://user:pass@api.example",
 			"https://api.example/?token=x",
+			// Empty query or fragment: the appended API route would land in it, not the path.
+			"https://api.example/?",
+			"https://api.example/v1#",
 			"not a url",
 		];
 		for (const baseUrl of rejected) {

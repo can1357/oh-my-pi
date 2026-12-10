@@ -65,18 +65,18 @@ function validateNamespace(raw: string | undefined): string | null | undefined {
 }
 
 /**
- * The API key travels as a bearer token, so only a plain `https:` origin, or `http:` on a
- * literal loopback host, is accepted; userinfo, query and fragment are rejected. Anything
- * else is treated as unconfigured (`backend.start` warns without echoing the URL).
+ * The API key travels as a bearer token, so only an `https:` URL, or `http:` on a literal loopback
+ * host, is accepted, with an optional path prefix; userinfo, query and fragment (even an empty `?` or
+ * `#`, which would swallow the appended API route) are rejected. Anything else is treated as
+ * unconfigured (`backend.start` warns without echoing the URL).
  */
-function validateBaseUrl(raw: string | undefined): string | null {
-	const trimmed = raw?.trim();
-	if (!trimmed || !URL.canParse(trimmed)) return null;
-	const url = new URL(trimmed);
-	if (url.username || url.password || url.search || url.hash) return null;
+function validateBaseUrl(raw: string): string | null {
+	if (!URL.canParse(raw)) return null;
+	const url = new URL(raw);
+	if (url.username || url.password || /[?#]/.test(url.href)) return null;
 	const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
 	if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
-	return url.toString().replace(/\/+$/, "");
+	return url.href.replace(/\/+$/, "");
 }
 
 export function loadSupermemoryConfig(settings: Settings): SupermemoryConfig {
