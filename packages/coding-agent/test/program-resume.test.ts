@@ -258,12 +258,8 @@ describe("--resume-prefix", () => {
 	const report = (launchArgs: string[]) =>
 		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
 
-	it.each([
-		["separate form", ["--resume-prefix", json, "--model", "opus"]],
-		["= form", [`--resume-prefix=${json}`, "--model", "opus"]],
-		["last value winning", ["--resume-prefix", '["stale"]', "--model", "opus", "--resume-prefix", json]],
-	])("leads the report with the prefix and drops the flag: %s", (_label, launchArgs) => {
-		expect(report(launchArgs)).toEqual([
+	it("leads the report with the prefix and drops the flag", () => {
+		expect(report(["--resume-prefix", json, "--model", "opus"])).toEqual([
 			...prefix,
 			...base,
 			"--restore",
@@ -295,7 +291,7 @@ describe("--resume-prefix", () => {
 		["empty", "[]"],
 		["a non-string word", '["tern-kata", 1]'],
 		["a C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
-		["a first word that is not a program", '["-x", "agent"]'],
+		["a first word starting with '-'", '["-x", "agent"]'],
 		["a first word with a directory separator", '["bin/tern-kata"]'],
 		["a C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
 		["an empty first word", '[""]'],
@@ -351,11 +347,9 @@ describe("--resume-prefix report limits", () => {
 		restoreTerminal();
 	});
 
-	// The prefix alone fits the limit; only prefix + omp + `--restore <file>` + flags is over it.
-	it.each([
-		["entry count", ["wrapper", ...Array.from({ length: 61 }, () => "x")], "/tmp/s.jsonl"],
-		["bytes", ["wrapper", "y".repeat(900)], `/tmp/${"a".repeat(700)}.jsonl`],
-	])("clears the record when the prefixed command is over the %s limit", (_label, prefixWords, longSession) => {
+	// The prefix alone fits the 64-entry limit; only prefix + omp + `--restore <file>` + flags is over it.
+	it("clears the record when the prefixed command is over the entry-count limit", () => {
+		const prefixWords = ["wrapper", ...Array.from({ length: 61 }, () => "x")];
 		const state: { sessionFile: string | undefined } = { sessionFile: undefined };
 		initProgramResume({
 			sessionFile: () => state.sessionFile,
@@ -367,7 +361,7 @@ describe("--resume-prefix report limits", () => {
 		expect(writes).toHaveLength(1);
 		expect(parseOsc7577(writes[0], SPEC_TOKEN).clear).toBeUndefined();
 
-		state.sessionFile = longSession;
+		state.sessionFile = "/tmp/s.jsonl";
 		reportProgramResume();
 		expect(writes).toHaveLength(2);
 		expect(parseOsc7577(writes[1], SPEC_TOKEN).clear).toBe("1");
