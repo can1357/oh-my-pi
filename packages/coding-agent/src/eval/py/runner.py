@@ -27,7 +27,7 @@ Wrapper -> host:
   {"type": "done",        "id": ..., "status": "ok"|"error",
                               "executionCount": int, "cancelled": bool}
 
-The runner is intentionally self-contained: no third-party imports, no IPython.
+The runner uses only the standard library, no IPython.
 Magics are translated by a small line-scanner before AST parsing. `print` and
 the trailing-expression echo write plain text to stdout; for images, data
 frames, Markdown objects and large structures they also emit `image`/`view`
@@ -48,7 +48,6 @@ import inspect
 import io
 import itertools
 import json
-import hashlib
 import linecache
 import locale
 import math
@@ -66,6 +65,8 @@ import traceback
 import tokenize
 from pathlib import Path
 from typing import Any, Callable
+
+from _omp_pip_target import PipTarget
 
 # ---------------------------------------------------------------------------
 # Frame writer
@@ -727,16 +728,6 @@ def _magic_pip(args: str) -> None:
         _emit_status("timeout-resume")
 
 
-def _has_pip() -> bool:
-    import importlib.util
-
-    importlib.invalidate_caches()
-    try:
-        return importlib.util.find_spec("pip") is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def _procfs_usable() -> bool:
     # /proc can be missing, unreadable or an empty unmounted directory (some
     # containers and chroots); a mounted procfs lists this process. One
@@ -899,31 +890,11 @@ def _run_guarded_installer(
             proc.wait()
 
 
-def _bootstrap_pip() -> int:
-    # Environments made by `uv venv` ship without pip. Install it from the
-    # stdlib wheel; where ensurepip is missing or disabled (Debian's system
-    # Python), have uv install it into the kernel's interpreter instead.
-    code = _run_installer([sys.executable, "-m", "ensurepip"])
-    uv = shutil.which("uv")
-    if code == 0 or uv is None:
-        return code
-    return _run_installer(
-        [uv, "pip", "install", "pip"],
-        env={**os.environ, "UV_PYTHON": sys.executable},
-    )
+_PIP_TARGET = PipTarget()
+_PIP_TARGET.activate_existing()
 
 
 def _run_pip(argv: list[str], args: str) -> None:
-    if not _has_pip():
-        code = _bootstrap_pip()
-        if code != 0:
-            sys.stderr.write(
-                f"%pip: {sys.executable} has no pip and it could not be bootstrapped"
-                " (ensurepip failed and `uv` is not on PATH). Install `uv`, or your distribution's"
-                " python3-pip/python3-venv package, then retry.\n"
-            )
-            _emit_status("pip", args=args, installed=[], exit_code=code)
-            return
     installed_packages: list[str] = []
 
     def scan_pip_line(raw_line: str) -> None:
@@ -935,7 +906,7 @@ def _run_pip(argv: list[str], args: str) -> None:
                 installed_packages.append(pkg.replace("_", "-"))
 
     scanner = _BoundedLineScanner(_PIP_LINE_SCAN_CHARS, scan_pip_line)
-    returncode = _run_installer([sys.executable, "-m", "pip", *argv], scanner.add)
+    returncode = _PIP_TARGET.run(argv, _run_installer, scanner.add)
     scanner.finish()
     if installed_packages:
         import importlib

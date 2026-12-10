@@ -50,6 +50,35 @@ const HAS_ENSUREPIP = await hasModule("ensurepip");
 const SLEEP = Bun.which("sleep") ?? "/bin/sleep";
 const lines = (...source: string[]) => source.join("\n");
 
+/** Points the externally-managed marker lookup at the fixture, without modifying system Python. */
+async function managedPython(dir: string, sitecustomize = "") {
+	const { env: shellEnv } = (await Settings.init()).getShellConfig();
+	const runtime = resolvePythonRuntime(dir, filterEnv(shellEnv)).pythonPath;
+	// A system interpreter, not a venv: only those can be externally managed.
+	const resolved = Bun.spawnSync([runtime, "-c", "import sys; print(sys._base_executable)"]);
+	if (resolved.exitCode !== 0) throw new Error(`base interpreter lookup failed: ${resolved.stderr.toString()}`);
+	const interpreter = resolved.stdout.toString().trim();
+	const fake = path.join(dir, "fake");
+	const marker = path.join(dir, "stdlib");
+	await Bun.write(path.join(marker, "EXTERNALLY-MANAGED"), "[externally-managed]\nError=test\n");
+	await Bun.write(
+		path.join(fake, "sitecustomize.py"),
+		lines(
+			"import sysconfig",
+			"_get_path = sysconfig.get_path",
+			`sysconfig.get_path = lambda name, *a, **k: ${JSON.stringify(marker)} if name == "stdlib" and not a and not k else _get_path(name, *a, **k)`,
+			sitecustomize,
+		),
+	);
+	const envs = path.join(dir, "envs");
+	const options = {
+		cwd: dir,
+		interpreter,
+		env: { PATH: path.join(dir, "bin"), PYTHONPATH: fake, PI_PYTHON_PIP_ENVS: envs },
+	};
+	return { fake, envs, interpreter, start: () => PythonKernel.start(options) };
+}
+
 /**
  * Fakes for a kernel on a pip-less venv (like `uv venv` makes). `ensurepipMain` shadows the stdlib
  * `ensurepip`'s `__main__`, `sitecustomize` runs at interpreter startup, and `uvScript` (POSIX sh)
@@ -316,6 +345,144 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		expect(missing.output).toContain("Distribution names can differ");
 		expect(missing.output).toContain("%pip install <distribution-name>");
 	});
+
+	it.skipIf(process.platform === "win32" || !HAS_ENSUREPIP)(
+		"%pip bootstraps a managed venv and refreshes its .pth files in the running kernel",
+		async () => {
+			await using scratch = TempDir.createSync("python-pip-env-");
+			const dir = scratch.path();
+			// Keep the kernel's base packages visible but make pip in the managed venv come from ensurepip.
+			const managed = await managedPython(
+				dir,
+				lines(
+					"import site, sys",
+					"if sys.prefix != sys.base_prefix:",
+					"    inherited = {*site.getsitepackages([sys.base_prefix, sys.base_exec_prefix]), site.getusersitepackages()}",
+					"    sys.path[:] = [entry for entry in sys.path if entry not in inherited]",
+				),
+			);
+			const buildWheel = (version: string, value: number) => {
+				const wheel = path.join(dir, `omp_pip_probe-${version}-py3-none-any.whl`);
+				const built = Bun.spawnSync([
+					managed.interpreter,
+					"-c",
+					lines(
+						"import sys, zipfile",
+						"wheel, version, value = sys.argv[1:]",
+						"dist_info = f'omp_pip_probe-{version}.dist-info'",
+						"with zipfile.ZipFile(wheel, 'w') as z:",
+						"    z.writestr('omp-probe-path/omp_pip_probe/__init__.py', f'VALUE = {value}\\n')",
+						"    z.writestr('omp_pip_probe.pth', 'omp-probe-path\\n' +",
+						"        f'import sys; sys._omp_pth_probe = getattr(sys, \"_omp_pth_probe\", 0) + {value}\\n')",
+						"    z.writestr(f'{dist_info}/METADATA', f'Metadata-Version: 2.1\\nName: omp-pip-probe\\nVersion: {version}\\n')",
+						"    z.writestr(f'{dist_info}/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')",
+						"    z.writestr(f'{dist_info}/RECORD', '')",
+					),
+					wheel,
+					version,
+					String(value),
+				]);
+				expect(built.exitCode).toBe(0);
+				return wheel;
+			};
+			const wheel = buildWheel("0.1", 42);
+			const upgrade = buildWheel("0.2", 530);
+			const kernel = await managed.start();
+			try {
+				const installWheel = async (file: string) => {
+					const args = `install --no-index --no-deps ${JSON.stringify(file)}`;
+					const install = await executePythonWithKernel(kernel, `%pip ${args}`);
+					expect(install.displayOutputs).toContainEqual({
+						type: "status",
+						event: { op: "pip", args, installed: ["omp-pip-probe"], exit_code: 0 },
+					});
+				};
+				await installWheel(wheel);
+				const imported = await executePythonWithKernel(
+					kernel,
+					"import omp_pip_probe, sys; print(omp_pip_probe.VALUE, sys._omp_pth_probe, omp_pip_probe.__file__)",
+				);
+				expect(imported.output).toContain("42 42");
+				expect(imported.output).toContain(path.join("omp-probe-path", "omp_pip_probe"));
+				expect(imported.output).toContain(managed.envs);
+				const pipVersion = await executePythonWithKernel(kernel, "%pip --version");
+				expect(pipVersion.output).toContain(managed.envs);
+				expect((await executePythonWithKernel(kernel, "sys._omp_pth_probe")).output.trim()).toBe("42");
+
+				await installWheel(upgrade);
+				const upgraded = await executePythonWithKernel(
+					kernel,
+					"import omp_pip_probe; print(omp_pip_probe.VALUE, sys._omp_pth_probe)",
+				);
+				expect(upgraded.output.trim()).toBe("530 572");
+			} finally {
+				await kernel.shutdown();
+			}
+			// A later kernel on the same interpreter still imports it.
+			const next = await managed.start();
+			try {
+				const imported = await executePythonWithKernel(
+					next,
+					"import omp_pip_probe, sys; print(omp_pip_probe.VALUE, sys._omp_pth_probe)",
+				);
+				expect(imported.output.trim()).toBe("530 530");
+			} finally {
+				await next.shutdown();
+			}
+		},
+		120_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"cancelling %pip during managed venv creation cleans the staging directory and lets another kernel retry",
+		async () => {
+			using scratch = TempDir.createSync("python-pip-env-cancel-");
+			const managed = await managedPython(scratch.path());
+			const fakeVenv = path.join(managed.fake, "venv");
+			await Bun.write(path.join(fakeVenv, "__init__.py"), "");
+			await Bun.write(
+				path.join(fakeVenv, "__main__.py"),
+				lines(
+					"import pathlib, sys, time",
+					"pathlib.Path(sys.argv[-1]).mkdir()",
+					"print('creating managed venv', flush=True)",
+					"time.sleep(30)",
+				),
+			);
+			// Retry uses the real venv module, but does not require the system's pip.
+			await Bun.write(path.join(managed.fake, "pip", "__init__.py"), "");
+			await Bun.write(path.join(managed.fake, "pip", "__main__.py"), "import sys; print(sys.prefix)\n");
+			const kernel = await managed.start();
+			try {
+				const ac = new AbortController();
+				const result = await runWatching(
+					kernel,
+					"%pip --version",
+					/creating managed venv/,
+					() => ac.abort(userCancel()),
+					{ signal: ac.signal },
+				);
+				expect(result.cancelled).toBe(true);
+				const entries = await fs.readdir(managed.envs, { withFileTypes: true });
+				expect(entries.filter(entry => entry.isDirectory())).toEqual([]);
+			} finally {
+				await kernel.shutdown();
+			}
+			await fs.rm(fakeVenv, { recursive: true });
+			const next = await managed.start();
+			try {
+				const retry = await executePythonWithKernel(next, "%pip --version");
+				expect(retry.output).toContain(managed.envs);
+				expect(retry.displayOutputs).toContainEqual({
+					type: "status",
+					event: { op: "pip", args: "--version", installed: [], exit_code: 0 },
+				});
+			} finally {
+				await next.shutdown();
+			}
+		},
+		30_000,
+	);
 
 	it.skipIf(process.platform === "win32" || !HAS_ENSUREPIP)(
 		"%pip bootstraps pip with ensurepip when the venv has no pip",

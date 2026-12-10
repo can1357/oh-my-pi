@@ -963,6 +963,11 @@ export function getPythonEnvDir(): string {
 	return dirs.rootSubdir("python-env", "data");
 }
 
+/** Get the per-interpreter venvs `%pip` installs into when the eval kernel's Python is externally managed (~/.omp/python-pip-envs). */
+export function getPythonPipEnvsDir(): string {
+	return dirs.rootSubdir("python-pip-envs", "data");
+}
+
 /** Get managed Ghidra installs, JDK, PyGhidra venv and Gradle cache (~/.omp/ghidra). */
 export function getGhidraDir(): string {
 	return dirs.rootSubdir("ghidra", "data");
