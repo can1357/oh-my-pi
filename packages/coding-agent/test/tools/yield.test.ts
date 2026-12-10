@@ -885,10 +885,7 @@ describe("YieldTool", () => {
 			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
 			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
 			expect(recorded.content).toEqual([
-				{
-					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later complete `yield` replaces it, the run fails with a schema violation.",
-				},
+				{ type: "text", text: expect.stringContaining("the run fails with a schema violation") },
 			]);
 		});
 

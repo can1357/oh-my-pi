@@ -737,7 +737,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						: `Item ${submittedWorkPoolItem.index} submitted. Remaining item(s): ${remainingWorkPoolItems.map(item => item.index).join(", ")}.`
 					: schemaValidationOverridden
 						? strict
-							? `Result recorded after ${schemaValidationFailureCount} failed attempt(s), but it fails the schema: unless a later complete \`yield\` replaces it, the run fails with a schema violation.`
+							? `Result recorded after ${schemaValidationFailureCount} failed attempt(s), but it fails the schema: unless a later \`yield\` with the whole result in \`data\` replaces it, the run fails with a schema violation.`
 							: `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
 						: "Result submitted.";
 		return {
