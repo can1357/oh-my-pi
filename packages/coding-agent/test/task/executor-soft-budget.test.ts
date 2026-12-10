@@ -246,6 +246,25 @@ describe("runSubprocess soft request budget", () => {
 		expectAdoptedIdle(id, fake);
 	});
 
+	it.each([
+		[true, "numbered `key`", "Terminal `yield` only"],
+		[false, "Terminal `yield` only: report in `data`, `type` omitted.", "numbered `key`"],
+	])("a budget stop prompts a session with workpool items %p to yield %s", async (workPool, expected, absent) => {
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			handle.say(yieldCall("tool-forced-yield", { data: { report: "partial findings" } }));
+			handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
+		});
+		Object.assign(fake.session, { getWorkPoolYieldItems: () => (workPool ? [{ id: "batch#1", index: 1 }] : []) });
+		await runScout("BudgetPoolScout", fake, { outputSchema: {} });
+		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
+		expect(fake.prompts[1]?.text).toContain(expected);
+		expect(fake.prompts[1]?.text).not.toContain(absent);
+	});
+
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
 		const id = "StubbornScout";
 		const eventBus = new EventBus();
