@@ -900,9 +900,24 @@ describe("YieldTool", () => {
 			expect(recorded.content).toEqual([
 				{
 					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a corrected `yield` replaces it, the run fails with a schema violation.",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later `yield` replaces it (the whole result in `data`, or, for a single-value field, the corrected section), the run fails with a schema violation.",
 				},
 			]);
+		});
+
+		it("does not promise a resent section fixes a list-valued field, which appends", async () => {
+			const tool = makeTool(
+				{ type: "object", properties: { findings: { type: "array", items: { type: "string", minLength: 3 } } } },
+				{ outputSchemaMode: "strict" },
+			);
+			const section = () => tool.execute("call-section", { type: ["findings"], data: ["ab"] });
+			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
+			const recorded = await section();
+			expect(recorded.details).toMatchObject({ schemaOverridden: true });
+			const text = recorded.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(text).toContain("the whole result in `data`");
+			expect(text).toContain("for a single-value field");
+			expect(text).not.toContain("unless a corrected");
 		});
 
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {
