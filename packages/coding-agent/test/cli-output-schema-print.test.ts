@@ -126,6 +126,29 @@ describe("omp -p --no-tools --output-schema", () => {
 		}
 	}, 60_000);
 
+	test("fails a result that never fits the schema with exit status 4 unless --output-schema-mode permissive", async () => {
+		using temp = TempDir.createSync("omp-output-schema-e2e-strict-");
+		const { server } = yieldingProvider({ other: 1 });
+		try {
+			const strict = await runCli(temp, server.url, "-p", "--output-schema", SCHEMA, "Answer in JSON.");
+			expect(strict).toMatchObject({ exitCode: 4, stdout: "" });
+			expect(strict.stderr).toContain("does not match schema");
+			const permissive = await runCli(
+				temp,
+				server.url,
+				"-p",
+				"--output-schema",
+				SCHEMA,
+				"--output-schema-mode",
+				"permissive",
+				"Answer in JSON.",
+			);
+			expect(permissive, permissive.stderr).toMatchObject({ exitCode: 0, stdout: '{"other":1}\n' });
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
 	test("rejects a schema file that does not exist with exit status 2 before any request", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-usage-");
 		const result = await runCli(temp, undefined, "-p", "--output-schema", temp.join("missing.json"), "hi");
