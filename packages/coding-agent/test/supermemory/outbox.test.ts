@@ -71,6 +71,7 @@ async function startSession() {
 			getSessionId: () => "transcript-1",
 		},
 		subscribe: () => () => {},
+		subscribeRunState: () => () => {},
 		emitNotice: (_level: string, message: string) => notices.push(message),
 		getSupermemorySessionState: () => state,
 		setSupermemorySessionState(next: SupermemorySessionState | undefined) {
@@ -127,7 +128,8 @@ describe("Supermemory retain outbox", () => {
 
 		status = 200;
 		const next = await startSession();
-		await next.state.drainOutbox();
+		// Startup's own delivery, not a drain the test starts.
+		await next.state.flush();
 		expect(await eventFiles()).toEqual([]);
 		const delivered = requests.at(-1)!;
 		expect(new Set(requests.map(request => request.id))).toEqual(new Set([delivered.id]));
@@ -176,14 +178,14 @@ describe("Supermemory retain outbox", () => {
 		const sent = requests.length;
 		Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-other-account";
 		const other = await startSession();
-		await other.state.drainOutbox();
+		await other.state.flush();
 		await other.state.dispose();
 		expect(requests).toHaveLength(sent);
 		expect(await eventFiles()).toHaveLength(1);
 
 		Bun.env.SUPERMEMORY_API_KEY = API_KEY;
 		const again = await startSession();
-		await again.state.drainOutbox();
+		await again.state.flush();
 		expect(requests.at(-1)?.content).toBe("account A fact");
 		expect(await eventFiles()).toEqual([]);
 	});

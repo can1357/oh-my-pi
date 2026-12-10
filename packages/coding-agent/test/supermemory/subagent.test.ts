@@ -11,7 +11,7 @@ import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall"
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL"] as const;
+const ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"] as const;
 const savedEnv = new Map(ENV.map(name => [name, Bun.env[name]]));
 
 interface WireRequest {
@@ -42,6 +42,8 @@ beforeEach(() => {
 	});
 	Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-subagent-key";
 	Bun.env.SUPERMEMORY_BASE_URL = server.url.origin;
+	// An inherited override would put both test directories in one namespace and mask the child's scoping.
+	delete Bun.env.SUPERMEMORY_NAMESPACE;
 });
 
 afterEach(async () => {
@@ -80,6 +82,7 @@ async function startSession(name: string, cwd: string, taskDepth: number, parent
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
+		subscribeRunState: () => () => {},
 		emitNotice: (_level: string, message: string) => notices.push(message),
 		getXdevToolEntries: () => [],
 		getSupermemorySessionState: () => state,
