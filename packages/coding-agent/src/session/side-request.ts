@@ -5,6 +5,7 @@
  * under the session's credentials, cost gate, telemetry, and offline policy.
  */
 import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Model, SimpleStreamOptions, Tool, ToolChoice, UserMessage } from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -12,8 +13,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { providerRoleCandidatePool, roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import type { CostGateApi } from "../session/cost-gate";
-import { cfgProvidersMaxInFlightRequests } from "../session/settings";
+import type { CostGateApi } from "./cost-gate";
+import { cfgProvidersMaxInFlightRequests } from "./settings";
 
 /** The session plumbing every side request runs under. */
 export interface SideRequestOptions {
@@ -32,11 +33,8 @@ export interface SideRequestOptions {
 	 * run beside its stream.
 	 */
 	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
-	/**
-	 * Each completed request's assistant message (a failed one included), the user-turn text it answered,
-	 * and the model that produced it, for usage accounting.
-	 */
-	onUsage?: (message: AssistantMessage, prompt: string, model: Model) => void;
+	/** Each completed request's assistant message (a failed one included) and the user-turn text it answered, for usage accounting. */
+	onUsage?: (message: AssistantMessage, prompt: string) => void;
 }
 
 /** One request, sent unchanged to each candidate {@link completeSideRequest} tries. */
@@ -67,18 +65,6 @@ export interface SideRequest {
 	avoidCappedProviders?: boolean;
 }
 
-/** A request that ended in an aborted or error reply; carries the reply and the model that produced it. */
-export class SideRequestError extends Error {
-	constructor(
-		readonly response: AssistantMessage,
-		readonly model: Model,
-		fallbackMessage: string,
-	) {
-		super(response.errorMessage ?? fallbackMessage);
-		this.name = "SideRequestError";
-	}
-}
-
 /**
  * Sends a side request. Tries each model of the role's chain with a usable
  * credential in order: the primary (configured, or resolved like the role's
@@ -89,10 +75,10 @@ export class SideRequestError extends Error {
  * may reach several models. Every attempt passes the cost gate and reaches
  * `onUsage`. Offline mode (`models.offline`) keeps the chain on
  * `getSessionProvider`'s provider, and tries none without one.
- * Resolves `undefined` when no candidate is left to try or has a credential. Throws
- * `CostCapError` at the cost cap, a {@link SideRequestError} on an aborted
- * reply and on the last attempt's error once every candidate has replied with
- * one.
+ *
+ * Resolves `undefined` when no candidate is left to try or has a credential.
+ * Throws `CostCapError` at the cost cap, an error on an aborted reply, and the
+ * last attempt's error once every candidate has replied with one.
  */
 export async function completeSideRequest(
 	options: SideRequestOptions,
@@ -102,7 +88,7 @@ export async function completeSideRequest(
 	const { settings, modelRegistry } = options;
 	const sessionId = options.sessionId();
 	const costGate = options.costGate?.();
-	let failure: { response: AssistantMessage; model: Model } | undefined;
+	let failure: AssistantMessage | undefined;
 	const message: UserMessage = {
 		role: "user",
 		content: [{ type: "text", text: request.prompt }],
@@ -124,7 +110,14 @@ export async function completeSideRequest(
 	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
 	for (const { model } of candidates) {
-		if (capped && (capped[model.provider] ?? 0) > 0) continue;
+		if (capped && (capped[model.provider] ?? 0) > 0) {
+			logger.debug("side request: skipping a provider capped by providers.maxInFlightRequests", {
+				kind: request.oneshotKind,
+				provider: model.provider,
+				model: model.id,
+			});
+			continue;
+		}
 		if (!(await modelRegistry.getApiKey(model, sessionId, { signal }))) continue;
 		costGate?.admit();
 		const streamOptions: SimpleStreamOptions = {
@@ -144,13 +137,13 @@ export async function completeSideRequest(
 			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
 		);
 		costGate?.record(response.usage.cost.total);
-		options.onUsage?.(response, request.prompt, model);
+		options.onUsage?.(response, request.prompt);
 		if (response.stopReason === "aborted" || signal.aborted) {
-			throw new SideRequestError(response, model, `${request.oneshotKind} request aborted`);
+			throw new Error(response.errorMessage ?? `${request.oneshotKind} request aborted`);
 		}
 		if (response.stopReason !== "error") return response;
-		failure = { response, model };
+		failure = response;
 	}
-	if (failure) throw new SideRequestError(failure.response, failure.model, `${request.oneshotKind} request failed`);
+	if (failure) throw new Error(failure.errorMessage ?? `${request.oneshotKind} request failed`);
 	return undefined;
 }

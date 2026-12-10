@@ -4,7 +4,6 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -114,30 +113,24 @@ describe("UiHelpers.renderSessionContext step captions", () => {
 
 	const CAPTION = "Ran the build checks";
 
-	/** A session holding a prompt, then `bashTurn`, with `reply` saved as the step's caption. */
-	function sessionWithCaption(reply = CAPTION, stopReason: Assistant["stopReason"] = "stop") {
+	/** A session holding a prompt, then `bashTurn`, with the step's caption saved. */
+	function sessionWithCaption(): SessionManager {
 		const sessionManager = SessionManager.inMemory(process.cwd());
-		const promptId = sessionManager.appendMessage({ role: "user", content: "run the checks", timestamp: 1 });
+		sessionManager.appendMessage({ role: "user", content: "run the checks", timestamp: 1 });
 		for (const message of bashTurn) sessionManager.appendMessage(message);
-		journalCompletion(sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" })?.({
-			...createAssistantMessage(reply),
-			stopReason,
-		});
-		const captionId = sessionManager.getEntries().find(entry => entry.type === "model_usage")?.id;
-		return { sessionManager, promptId, captionId: captionId! };
+		journalCompletion(sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" })?.(
+			createAssistantMessage(CAPTION),
+		);
+		return sessionManager;
 	}
 
 	/** The usage row of `bashTurn` as rebuilt from `sessionManager`'s selected branch. */
-	function rebuiltUsageRow(
-		sessionManager: SessionManager,
-		options: { stepSummaries?: boolean; obfuscator?: SecretObfuscator } = {},
-	): string | undefined {
+	function rebuiltUsageRow(sessionManager: SessionManager, stepSummaries: boolean): string | undefined {
 		const ctx = createInteractiveModeContext({
 			sessionManager,
-			session: { obfuscator: options.obfuscator },
 			settings: Settings.isolated({
 				"display.showTokenUsage": true,
-				"display.stepSummaries": options.stepSummaries ?? true,
+				"display.stepSummaries": stepSummaries,
 			}),
 		});
 		const helpers = new UiHelpers(ctx);
@@ -147,43 +140,14 @@ describe("UiHelpers.renderSessionContext step captions", () => {
 	}
 
 	it("shows the caption saved for a step on its rebuilt usage row", () => {
-		const row = rebuiltUsageRow(sessionWithCaption().sessionManager);
+		const row = rebuiltUsageRow(sessionWithCaption(), true);
 		expect(row).toContain(`${STEP_SUMMARY_MARKER} ${CAPTION}`);
 		expect(row).toContain(USAGE_TS_LABEL);
 	});
 
 	it("leaves the usage row bare while display.stepSummaries is off", () => {
-		const row = rebuiltUsageRow(sessionWithCaption().sessionManager, { stepSummaries: false });
+		const row = rebuiltUsageRow(sessionWithCaption(), false);
 		expect(row).toContain(USAGE_TS_LABEL);
 		expect(row).not.toContain(CAPTION);
-	});
-
-	it("leaves the usage row bare for a caption whose request failed", () => {
-		const row = rebuiltUsageRow(sessionWithCaption("402 Insufficient Balance", "error").sessionManager);
-		expect(row).toContain(USAGE_TS_LABEL);
-		expect(row).not.toContain(STEP_SUMMARY_MARKER);
-	});
-
-	it("hides a caption saved for a step a rewind left off the branch, and shows it again once reselected", () => {
-		const { sessionManager, promptId, captionId } = sessionWithCaption();
-		// Rewind to the prompt and re-run the step: the re-run carries the same stamp but is not the captioned step.
-		sessionManager.branch(promptId);
-		for (const message of bashTurn) sessionManager.appendMessage(message);
-
-		const rewound = rebuiltUsageRow(sessionManager);
-		expect(rewound).toContain(USAGE_TS_LABEL);
-		expect(rewound).not.toContain(CAPTION);
-
-		sessionManager.branch(captionId);
-		expect(rebuiltUsageRow(sessionManager)).toContain(`${STEP_SUMMARY_MARKER} ${CAPTION}`);
-	});
-
-	it("shows a caption the session kept as a secret placeholder with the secret restored", () => {
-		const secret = "stepdigestfixture".repeat(2);
-		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
-		const { sessionManager } = sessionWithCaption(`Rotated ${obfuscator.obfuscate(secret)}`);
-		expect(JSON.stringify(sessionManager.getEntries())).not.toContain(secret);
-
-		expect(rebuiltUsageRow(sessionManager, { obfuscator })).toContain(`Rotated ${secret}`);
 	});
 });

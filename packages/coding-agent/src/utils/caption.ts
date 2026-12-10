@@ -5,7 +5,10 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { shortenEmbeddedPaths } from "./render-utils";
 
-/** Longest step caption, in characters written and in cells shown: the caption prompt asks for 12 words. */
+/**
+ * Longest step caption: the caption prompt asks for 12 words. Applied twice, as UTF-16 units when the reply is
+ * normalized and as terminal cells when the row is drawn, so a caption of wide characters is cut again there.
+ */
 export const STEP_CAPTION_MAX_WIDTH = 120;
 
 /** The first `n` UTF-16 units of `text`, one fewer when the cut would split a surrogate pair. */
@@ -14,6 +17,9 @@ export function safeHead(text: string, n: number): string {
 	const code = text.charCodeAt(n - 1);
 	return text.slice(0, code >= 0xd800 && code <= 0xdbff ? n - 1 : n);
 }
+
+/** A lone final period and the space around it; the last dot of an ellipsis is not one. */
+const FINAL_PERIOD_RE = /\s*(?<!\.)\.?\s*$/;
 
 /**
  * The caption in a model reply: its first non-empty line as plain text with
@@ -27,12 +33,13 @@ export function normalizeCaption(reply: string, maxChars: number): string | unde
 		.map(text => text.trim())
 		.find(text => text.length > 0);
 	if (!line) return undefined;
+	// The final period goes on both sides of the quote pass (`"Done".` and `"Done."`); an ellipsis stays.
 	const cleaned = sanitizeText(line)
 		.replace(/^(?:[-*•>#]+(?:\s+|$))+/, "")
 		.replace(/^(?:summary|caption)\s*:\s*/i, "")
-		.replace(/[.\s]+$/, "")
+		.replace(FINAL_PERIOD_RE, "")
 		.replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, "")
-		.replace(/[.\s]+$/, "")
+		.replace(FINAL_PERIOD_RE, "")
 		.replace(/\s+/g, " ")
 		.trim();
 	if (!cleaned) return undefined;

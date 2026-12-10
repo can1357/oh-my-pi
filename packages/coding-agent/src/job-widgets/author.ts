@@ -8,7 +8,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 import systemPrompt from "../prompts/system/job-widget-system.md" with { type: "text" };
 import userPrompt from "../prompts/system/job-widget-user.md" with { type: "text" };
 import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
-import { completeSideRequest, type SideRequestOptions } from "../utils/side-request";
+import { completeSideRequest, type SideRequestOptions } from "../session/side-request";
 import type { JobWidgetSourceSample } from "./runtime";
 import { JOB_WIDGET_SPEC_SCHEMA, type JobWidgetSpec } from "./spec";
 import type { JobWidgetBrief } from "./types";

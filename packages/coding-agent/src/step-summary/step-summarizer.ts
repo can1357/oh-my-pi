@@ -23,7 +23,7 @@ import type { CompletionJournal } from "../session/model-usage-journal";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { SessionEntry } from "../session/session-entries";
 import { normalizeCaption, safeHead, STEP_CAPTION_MAX_WIDTH } from "../utils/caption";
-import { completeSideRequest } from "../utils/side-request";
+import { completeSideRequest } from "../session/side-request";
 
 const SYSTEM_PROMPT = prompt.render(stepSummaryPrompt);
 
@@ -60,13 +60,27 @@ export function buildStepDigest(
 }
 
 /**
+ * A code span (kept whole, so a glob inside it is never read as emphasis), or paired emphasis (`*x*`, `**x**`,
+ * `***x***`) whose marks touch neither a word, a path, nor another star, and whose text neither starts with a
+ * space or star (nor, after a single star, a dot) nor ends with a space or star. So `src/**`, `*.ts,*.tsx`, and
+ * `2*3` keep their stars while `**.env**` loses them.
+ */
+const EMPHASIS_RE =
+	/(`[^`\n]*`)|(?<![\w*/.\\])(\*{1,3})(?![\s*])(?!(?<=(?:^|[^*])\*)\.)([^\n]*?[^\s*])\2(?![\w*/]|\.\S)/g;
+/** Paired code marks: a backtick never belongs to a caption's text. */
+const CODE_SPAN_RE = /`([^`\n]*)`/g;
+
+/**
  * First line of a reply with markdown, quotes, and the trailing period stripped and home paths shortened;
  * `undefined` when nothing is left.
  */
 export function normalizeStepSummary(reply: string): string | undefined {
-	// Emphasis and code marks go first so the label, quote, and period checks see bare text;
-	// `_` stays because captions name snake_case identifiers.
-	return normalizeCaption(reply.replace(/[*`]/g, ""), STEP_CAPTION_MAX_WIDTH);
+	// Emphasis and code marks go first so the label, quote, and period checks see bare text. Only paired
+	// marks go: a glob's `*` stays, and `_` stays because captions name snake_case identifiers.
+	const plain = reply
+		.replace(EMPHASIS_RE, (_match, code: string | undefined, _mark, text: string) => code ?? text)
+		.replace(CODE_SPAN_RE, "$1");
+	return normalizeCaption(plain, STEP_CAPTION_MAX_WIDTH);
 }
 
 /**

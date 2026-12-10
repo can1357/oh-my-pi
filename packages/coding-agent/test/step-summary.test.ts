@@ -149,6 +149,15 @@ describe("normalizeStepSummary", () => {
 			"Raised max_tokens in the _retry helper",
 		);
 		expect(normalizeStepSummary("  \n ** \n")).toBe(undefined);
+		// Only paired marks are markdown: a glob or product keeps its stars.
+		expect(normalizeStepSummary("Matched **/*.ts and *.tsx under src")).toBe("Matched **/*.ts and *.tsx under src");
+		expect(normalizeStepSummary("Fixed **calc.py**: 2*3 now returns *6*.")).toBe("Fixed calc.py: 2*3 now returns 6");
+		expect(normalizeStepSummary("Fixed `*.ts` glob and `**/*` pattern")).toBe("Fixed *.ts glob and **/* pattern");
+		expect(normalizeStepSummary("Listed **/* and *.ts,*.tsx")).toBe("Listed **/* and *.ts,*.tsx");
+		expect(normalizeStepSummary("Edited **.env** and **.gitignore**")).toBe("Edited .env and .gitignore");
+		expect(normalizeStepSummary('"**Ran** the tests (***3 failed***)."')).toBe("Ran the tests (3 failed)");
+		// An ellipsis is not a final period.
+		expect(normalizeStepSummary('"Build still running..."')).toBe("Build still running...");
 		expect(normalizeStepSummary("word ".repeat(60))?.length).toBe(120);
 		expect(normalizeStepSummary(`Rewrote ${os.homedir()}/project/src/parser.ts`)).toBe(
 			"Rewrote ~/project/src/parser.ts",
