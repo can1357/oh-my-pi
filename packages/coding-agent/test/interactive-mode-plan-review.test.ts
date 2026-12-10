@@ -1470,7 +1470,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	interface TierCase {
 		name: string;
-		plan: string;
+		plan?: string;
 		tier?: string;
 		model: string;
 		auto?: boolean;
@@ -1482,11 +1482,19 @@ describe("InteractiveMode plan review rendering", () => {
 		{ name: "keeps the plan model when the slider picks the plan tier", plan: OPUS, tier: "slow", model: OPUS_ID },
 		{ name: "keeps DEFAULT(auto) on the default tier", plan: OPUS, tier: "default", model: SONNET_ID, auto: true },
 		{ name: "applies the tier after compaction", plan: OPUS, tier: "default", model: SONNET_ID, choice: "compact" },
+		// Without a plan role, plan mode records no pre-plan model to restore; the picked tier still applies (#22392).
+		{
+			name: "applies the tier after compaction without a plan role",
+			tier: "slow",
+			model: OPUS_ID,
+			choice: "compact",
+		},
 		// A lone plan role yields a singleton tier: no slider, no selection, so the pre-plan model returns.
 		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
 		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
-		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, plan } : { plan });
+		const planRole = plan ? { plan } : {};
+		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
 		stubPrompt();
 		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
