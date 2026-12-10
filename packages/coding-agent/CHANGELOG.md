@@ -10,6 +10,7 @@
 
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Approve and compact context now runs the plan on the model picked under "continue with" when no `plan` role model was in use during planning ([#22392](https://github.com/can1357/oh-my-pi/issues/22392))
 
 ## [19.4.10] - 2026-12-09
 
