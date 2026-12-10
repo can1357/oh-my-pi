@@ -565,6 +565,25 @@ describe("runSubprocess", () => {
 		expect(texts[3]).not.toContain("**Resume work**");
 	});
 
+	it("asks a workpool worker for keyed items, never the unkeyed whole-result yield", async () => {
+		const texts: string[] = [];
+		const session = createMockSession(
+			ctx => {
+				texts.push(ctx.text);
+				stop(ctx, "still no yield");
+			},
+			{ getWorkPoolYieldItems: () => [{ id: "batch#1", index: 1 }] },
+		);
+		await run(session, { outputSchema: { type: "object" } });
+		for (const reminder of texts.slice(1)) {
+			expect(reminder).toContain("numbered `key`");
+			expect(reminder).not.toContain("**Yield the result**");
+			expect(reminder).not.toContain("**Yield success**");
+			expect(reminder).not.toContain("incremental section");
+		}
+		expect(texts[3]).toContain("This is the last reminder");
+	});
+
 	it("surfaces abort reason when yield reports aborted status", async () => {
 		const session = createMockSession(ctx => {
 			if (ctx.promptIndex === 1) stop(ctx, "cannot proceed");

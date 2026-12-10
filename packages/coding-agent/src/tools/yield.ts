@@ -16,6 +16,8 @@ import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tr
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
+import yieldSchemaOverriddenReply from "../prompts/tools/yield-schema-overridden.md" with { type: "text" };
+import yieldSchemaRetryHint from "../prompts/tools/yield-schema-retry-hint.md" with { type: "text" };
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -501,8 +503,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
 		const { status, type, complete } = result.details;
-		const owner = this.#session.getAgentSession?.();
-		const forcedFinalYield = owner && isLocalAgentSession(owner) && owner.forcedFinalYield;
+		const forcedFinalYield = this.#runEndsOnForcedYield();
 		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
@@ -526,6 +527,12 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (status === "success" && result.details.data !== undefined) this.#schemaValidationFailures = 0;
 		if (status === "success" && Array.isArray(type)) this.#hasIncrementalSections = true;
 		return result;
+	}
+
+	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run. */
+	#runEndsOnForcedYield(): boolean {
+		const owner = this.#session.getAgentSession?.();
+		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;
 	}
 
 	#submit(params: unknown): AgentToolResult<YieldDetails> & { details: YieldDetails } {
@@ -678,13 +685,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				if (this.#schemaValidationFailures < MAX_SCHEMA_RETRIES) {
 					this.#schemaValidationFailures++;
 					const remaining = MAX_SCHEMA_RETRIES - this.#schemaValidationFailures;
-					const consequence = strict
-						? "the run is set to fail with a schema violation"
-						: "the schema constraint is dropped";
-					const retryHint =
-						remaining > 0
-							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before ${consequence}.`
-							: ` Call yield again with the corrected shape — this is the final retry before ${consequence}.`;
+					const retryHint = prompt.render(yieldSchemaRetryHint, { remaining, strict });
 					const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
 					// A whole array sent for an array field whose elements each fit.
 					const elementsHint =
@@ -736,9 +737,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						? `Item ${submittedWorkPoolItem.index} submitted. All workpool items are complete; ending this turn.`
 						: `Item ${submittedWorkPoolItem.index} submitted. Remaining item(s): ${remainingWorkPoolItems.map(item => item.index).join(", ")}.`
 					: schemaValidationOverridden
-						? strict
-							? `Result recorded after ${schemaValidationFailureCount} failed attempt(s), but it fails the schema: unless a later \`yield\` with the whole result in \`data\` replaces it, the run fails with a schema violation.`
-							: `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
+						? prompt.render(yieldSchemaOverriddenReply, {
+								strict,
+								failureCount: schemaValidationFailureCount,
+								replaceable: isIncremental && !this.#runEndsOnForcedYield(),
+							})
 						: "Result submitted.";
 		return {
 			content: [{ type: "text", text: responseText }],
