@@ -23,6 +23,15 @@
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 - Template and shell interpolations like `${a}-${b}` in chat text stay text instead of rendering as LaTeX math
+- Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
+- Fixed UI hitches when resolving models for judges, job widgets and side requests
+- Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
+- Fixed UI hitches when checking long conversations and tool output for secrets
+- Fixed UI hitches when Spotlight shapes tool output in long sessions
+- Fixed multi-second UI freezes when resuming long sessions with background agents
+- Fixed UI freezes when another omp process holds the judgment answer cache locked
+- Fixed UI freezes while syntax-highlighting large Git diffs
+- Fixed UI freezes when opening large sessions
 
 ## [19.4.11] - 2026-12-10
 
