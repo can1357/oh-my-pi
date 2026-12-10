@@ -851,7 +851,7 @@ describe("async result batch messages", () => {
 
 	it("marks only a passive job's delivery as not holding the run", () => {
 		expect(deliver(makeJob({ type: "bash", holdsRun: false }))?.details?.jobs[0]?.holdsRun).toBe(false);
-		expect(deliver(makeJob())?.details?.jobs[0]).not.toHaveProperty("holdsRun");
+		expect(deliver(makeJob({ type: "bash", holdsRun: true }))?.details?.jobs[0]).not.toHaveProperty("holdsRun");
 	});
 
 	it("advertises the agent:// URL using the task's agent id, not a disambiguated job id", () => {
