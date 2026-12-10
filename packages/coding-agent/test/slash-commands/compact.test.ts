@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
@@ -69,6 +71,26 @@ describe("/compact dispatch (ACP)", () => {
 	});
 });
 
+describe("/compact mode completion", () => {
+	const compactCommand = (offersSpotlight: boolean) => {
+		const ctx = {
+			session: { offersSpotlightCompaction: () => offersSpotlight },
+		} as unknown as InteractiveModeContext;
+		return buildTuiBuiltinSlashCommands({ ctx }).find(command => command.name === "compact")!;
+	};
+	const labels = async (offersSpotlight: boolean, prefix: string) =>
+		(await compactCommand(offersSpotlight).getArgumentCompletions?.(prefix))?.map(item => item.label) ?? null;
+
+	it("offers spotlight only when the session knows Spotlight serves its Stencil account", async () => {
+		expect(await labels(false, "")).not.toContain("spotlight");
+		expect(await labels(false, "sp")).toBeNull();
+		expect(compactCommand(false).getInlineHint?.("sp")).toBeNull();
+		expect(await labels(true, "")).toContain("spotlight");
+		expect(await labels(true, "sp")).toEqual(["spotlight"]);
+		expect(compactCommand(true).getInlineHint?.("sp")).toBe("otlight [focus]");
+	});
+});
+
 describe("/compact dispatch (TUI)", () => {
 	const tui = () => tuiSlash({ handleCompactCommand: vi.fn(async () => "ok" as const) });
 
@@ -78,7 +100,7 @@ describe("/compact dispatch (TUI)", () => {
 	])("routes %j to handleCompactCommand and clears the editor", async (input, focus, mode) => {
 		const h = tui();
 		expect(await h.run(input)).toBe(true);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode);
 	});
 

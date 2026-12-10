@@ -36,12 +36,15 @@
 //! lookups) and port names from the services file; Linux tasks (threads) are
 //! not listed (as with `-Ki`); `-o` always prints `0t` offsets; `-c /re/b`
 //! uses extended syntax; processes whose files cannot be read are skipped
-//! silently unless `-V`.
+//! silently unless `-V`; on Linux a file-system operand also selects the
+//! descriptors open through its mount, which overlayfs needs, since its
+//! regular files report their layer's device.
 
 use std::{
 	borrow::Cow,
 	cell::OnceCell,
 	collections::{HashMap, HashSet},
+	ffi::OsString,
 	fmt::Write as _,
 	io::{self, Write as _},
 	net::{IpAddr, ToSocketAddrs},
@@ -52,7 +55,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	host::{INTERRUPTED_EXIT_CODE, ProcContext, Process, ShellPaths, strip_errno},
+	host::{INTERRUPTED_EXIT_CODE, LossyString, ProcContext, Process, ShellPaths, strip_errno},
 	proc_snapshot::ProcInfo,
 };
 
@@ -73,7 +76,7 @@ use windows as platform;
 #[derive(Parser)]
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct LsofCommand {
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 
@@ -82,9 +85,9 @@ impl Process for LsofCommand {
 
 	/// Puts a `--` ahead of the arguments so clap hands every one through,
 	/// including a later `--` that ends lsof's own option scan.
-	fn rewrite_argv(mut argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(mut argv: Vec<OsString>) -> Vec<OsString> {
 		if !argv.is_empty() {
-			argv.insert(1, "--".to_owned());
+			argv.insert(1, OsString::from("--"));
 		}
 		argv
 	}
@@ -328,6 +331,9 @@ struct Entry {
 	name:    String,
 	/// Device and inode, for file operands and `+d`/`+D`.
 	file_id: Option<(u64, u64)>,
+	/// The mount the descriptor was opened through (Linux `mnt_id`), for
+	/// file-system operands.
+	mount:   Option<u64>,
 	inet:    Option<Inet>,
 }
 
@@ -345,6 +351,7 @@ impl Entry {
 			nlink: None,
 			name: String::new(),
 			file_id: None,
+			mount: None,
 			inet: None,
 		}
 	}
@@ -684,16 +691,28 @@ fn resolve_operand(
 	};
 	let dev = device_key(dev);
 	if metadata.file_type().is_block_device() {
-		return Ok(metadata.rdev().map_or(NameTarget::Unknown, |rdev| NameTarget::FileSystem(device_key(rdev))));
+		let target = |rdev| NameTarget::FileSystem { dev: device_key(rdev), mount: None };
+		return Ok(metadata.rdev().map_or(NameTarget::Unknown, target));
 	}
-	let whole = file_systems.unwrap_or_else(|| is_mount_point(paths, &resolved, dev));
-	Ok(if whole { NameTarget::FileSystem(dev) } else { NameTarget::File(dev, ino) })
+	if !file_systems.unwrap_or_else(|| is_mount_point(paths, &resolved, dev)) {
+		return Ok(NameTarget::File(dev, ino));
+	}
+	Ok(NameTarget::FileSystem { dev, mount: platform::mount_id(&resolved) })
 }
 
+/// Whether `path` is the mounted-on directory of a file system, which lsof
+/// lists whole. The kernel says so where the platform can ask it
+/// (`platform::mount_root`: Linux). Elsewhere, or where the kernel cannot
+/// tell, a device that differs from the parent directory's marks one;
+/// overlayfs defeats that rule, since its regular files report their
+/// layer's device and its directories the overlay's.
 fn is_mount_point(paths: &ShellPaths, path: &Path, dev: u64) -> bool {
 	let Ok(canonical) = paths.fs().canonicalize(path) else {
 		return false;
 	};
+	if let Some(root) = platform::mount_root(&canonical) {
+		return root;
+	}
 	match canonical.parent() {
 		None => true,
 		Some(parent) => paths
@@ -845,7 +864,11 @@ impl InetSpec {
 
 enum NameTarget {
 	File(u64, u64),
-	FileSystem(u64),
+	/// A file system: its device, and the mount the operand is on where the
+	/// kernel names it. A file matches by device, as in lsof, or by being open
+	/// through that mount: on overlayfs a regular file reports its layer's
+	/// device, not the overlay's.
+	FileSystem { dev: u64, mount: Option<u64> },
 	Tree(HashSet<(u64, u64)>),
 	/// A name with no device identity (a virtual path): matches nothing.
 	Unknown,
@@ -863,7 +886,7 @@ impl NameItem {
 		};
 		match &self.target {
 			NameTarget::File(dev, ino) => id == (*dev, *ino),
-			NameTarget::FileSystem(dev) => id.0 == *dev,
+			NameTarget::FileSystem { dev, mount } => id.0 == *dev || (mount.is_some() && entry.mount == *mount),
 			NameTarget::Tree(ids) => ids.contains(&id),
 			NameTarget::Unknown => false,
 		}
@@ -2095,6 +2118,72 @@ mod tests {
 			assert_eq!((code, out), (0, format!("{}\n", own_pid())));
 		}
 
+		/// A regular file whose device differs from its directory's, as in a
+		/// container's overlayfs `/tmp`, is no mount point: another file open
+		/// in its directory is not listed.
+		#[tokio::test]
+		async fn file_operand_off_its_directorys_device_lists_only_its_holder() {
+			use std::os::unix::fs::MetadataExt;
+			let dir = tempfile::tempdir().expect("tempdir");
+			let path = dir.path().join("held.txt");
+			let held = std::fs::File::create(&path).expect("create");
+			let _other = std::fs::File::create(dir.path().join("other.txt")).expect("create");
+			let devices = (
+				std::fs::metadata(dir.path()).expect("stat dir").dev(),
+				held.metadata().expect("stat file").dev(),
+			);
+			let canonical = std::fs::canonicalize(&path).expect("canonical");
+			let (code, out, _) = lsof(&["-Fn", path.to_str().expect("utf-8 path")]).await;
+			let expected = format!("p{}\nf{}\nn{}\n", own_pid(), held.as_raw_fd(), canonical.display());
+			assert_eq!((code, out), (0, expected), "directory and file devices {devices:?}");
+		}
+
+		/// The mount root holding a temp dir lists a file held open in it. In a
+		/// container whose `/` is overlayfs, the file reports its layer's device
+		/// and `/` the overlay's, but the file is open through `/`'s mount.
+		#[cfg(target_os = "linux")]
+		#[tokio::test]
+		async fn mount_root_operand_lists_a_file_held_under_it() {
+			use std::path::Path;
+			let dir = tempfile::tempdir().expect("tempdir");
+			let path = dir.path().join("held.txt");
+			let held = std::fs::File::create(&path).expect("create");
+			let canonical = std::fs::canonicalize(&path).expect("canonical");
+			let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+			let root = mountinfo
+				.lines()
+				.filter_map(|line| line.split(' ').nth(4))
+				.map(Path::new)
+				.filter(|point| canonical.starts_with(point))
+				.max_by_key(|point| point.as_os_str().len())
+				.and_then(Path::to_str)
+				.expect("a mount point holds the temp dir");
+			let fd = held.as_raw_fd().to_string();
+			let (code, out, _) = lsof(&["-a", "-p", &own_pid(), "-d", &fd, "-Fn", root]).await;
+			let expected = format!("p{}\nf{fd}\nn{}\n", own_pid(), canonical.display());
+			assert_eq!((code, out), (0, expected), "mount root {root}");
+		}
+
+		/// The kernel, not a device pair, decides: a regular file given another
+		/// device than its directory's (overlayfs gives `dir dev 1048628 file
+		/// dev 1048662`) is no mount point, and `/proc` is one even given its
+		/// parent's device.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn the_kernel_not_the_device_pair_decides_a_mount_point() {
+			use std::{os::unix::fs::MetadataExt, path::Path};
+
+			use crate::{host::ShellPaths, lsof::is_mount_point};
+			let paths = ShellPaths::default();
+			let dir = tempfile::tempdir().expect("tempdir");
+			let file = dir.path().join("file");
+			std::fs::File::create(&file).expect("create");
+			let dir_dev = std::fs::metadata(dir.path()).expect("stat dir").dev();
+			assert!(!is_mount_point(&paths, &file, dir_dev ^ 1));
+			let root_dev = std::fs::metadata("/").expect("stat /").dev();
+			assert!(is_mount_point(&paths, Path::new("/proc"), root_dev));
+		}
+
 		#[tokio::test]
 		async fn link_count_below_one_finds_deleted_open_file() {
 			let dir = tempfile::tempdir().expect("tempdir");
@@ -2108,7 +2197,7 @@ mod tests {
 
 		#[tokio::test]
 		async fn command_prefix_and_exclusion() {
-			let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+			let mut child = crate::host::sleeper("30");
 			let pid = child.id().to_string();
 			let (code, out, _) = lsof(&["-c", "slee", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;
 			let (excluded_code, excluded_out, _) = lsof(&["-c", "^sleep", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;
