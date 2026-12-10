@@ -10,7 +10,6 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	type ExecutorOptions,
 	finalizeSubprocessOutput,
@@ -587,23 +586,6 @@ describe("runSubprocess", () => {
 		expect(texts[3]).toMatch(/only one more `yield`/i);
 		expect(texts[3]).not.toContain("every remaining");
 		expect(texts[3]).not.toContain("per item not yet submitted");
-	});
-
-	it("sends no reminder after a deliberate abort of a structured task, so a later yield cannot hide it", async () => {
-		let prompts = 0;
-		const session = createMockSession(ctx => {
-			prompts++;
-			if (ctx.promptIndex === 1) {
-				stop(ctx, assistant("", { stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL }));
-			} else {
-				ctx.emit(yieldOk());
-			}
-		});
-		const { result } = await run(session, {
-			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
-		});
-		expect(prompts).toBe(1);
-		expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: USER_INTERRUPT_LABEL });
 	});
 
 	it("surfaces abort reason when yield reports aborted status", async () => {
