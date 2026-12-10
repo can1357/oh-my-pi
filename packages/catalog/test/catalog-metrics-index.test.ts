@@ -49,6 +49,8 @@ describe("CatalogMetricsIndex", () => {
 			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
 			// Other hosts' `deepseek-v4-flash` is still V4 Flash and must not shadow DeepSeek's own row.
 			model("fireworks", "deepseek-v4-flash", { tps: 159.3 }),
+			// DeepSeek's own row carries a baked speed but no Int; its logical id supplies the score.
+			model("deepseek", "deepseek-v4-flash", { tps: 159.3 }),
 		]);
 
 		test.each([
