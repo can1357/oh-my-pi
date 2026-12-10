@@ -4,6 +4,7 @@ import * as Module from "node:module";
 import * as path from "node:path";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
+import * as ptree from "./ptree";
 import { isRecord } from "./type-guards";
 
 /**
@@ -410,10 +411,18 @@ export async function writeRuntimeManifest(runtimeDir: string, install: RuntimeI
 	await Bun.write(path.join(runtimeDir, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
 }
 
+/**
+ * Hard wall-clock deadline for a single `bun install` attempt, matching
+ * {@link STALE_LEGACY_LOCK_MS}. Slow installs that exceed this cap are
+ * terminated with their descendant tree and retried on the next call.
+ */
+const RUNTIME_INSTALL_TIMEOUT_MS = STALE_LEGACY_LOCK_MS;
+
 /** Exit code of a {@link runAsBun} child, with combined diagnostic output on failure. */
 export interface BunRunResult {
 	readonly exitCode: number;
 	readonly output: string;
+	readonly timedOut: boolean;
 }
 
 /**
@@ -426,30 +435,34 @@ export async function runAsBun(
 ): Promise<BunRunResult> {
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const signal = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
-	const proc = Bun.spawn([process.execPath, ...args], {
-		signal,
-		killSignal: "SIGKILL",
+	const result = await ptree.exec([process.execPath, ...args], {
 		cwd: options.cwd,
 		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
-		stdout: "pipe",
-		stderr: "pipe",
+		timeout: options.timeoutMs,
+		detached: true,
+		subreaper: true,
+		allowNonZero: true,
+		allowAbort: true,
+		stderr: "full",
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
-	if (signal?.aborted) throw new Error(`Runtime install timed out after ${options.timeoutMs}ms`);
-	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
+	const timedOut = result.exitError instanceof ptree.TimeoutError;
+	const exitCode = result.exitCode ?? -1;
+	const output = !timedOut && exitCode === 0 ? "" : `${result.stdout}\n${result.stderr}`.trim();
+	return { exitCode, output, timedOut };
 }
 
 async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
-	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
+	const { exitCode, output, timedOut } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
 		env: install.env,
-		timeoutMs: 10 * 60_000,
+		timeoutMs: RUNTIME_INSTALL_TIMEOUT_MS,
 	});
-	if (exitCode === 0) return;
+	if (!timedOut && exitCode === 0) return;
+	if (timedOut) {
+		const details = output ? `: ${output}` : "";
+		throw new Error(
+			`Timed out installing runtime at ${runtimeDir} with ${process.execPath} install after ${RUNTIME_INSTALL_TIMEOUT_MS}ms${details}`,
+		);
+	}
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
 	);
