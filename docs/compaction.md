@@ -184,9 +184,10 @@ Explicit compaction modes and focused instructions retain their existing behavio
   A context reset clears the visible notebook. Each replacement is limited to
   **16,384 UTF-8 bytes**; oversized writes fail without replacing the notes.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
-  retains complete recent tool-call/result units and the notebook without calling
-  a summarization model. Near the automatic threshold, the model receives a
-  once-per-window reminder to save its working state.
+  retains complete recent tool-call/result units, the notebook, and the latest
+  request with its user interjections without calling a summarization model.
+  Near the automatic threshold, the model receives a once-per-window reminder
+  to save its working state.
 - `read` and `grep` can recover original messages and tool outputs through
   `history://current/full`. The text includes stable entry IDs and window
   boundaries. Shared selectors work, for example
