@@ -900,12 +900,14 @@ describe("guest HTML form race", () => {
 			const firstForm = await nextUiRequest(first);
 			const secondForm = await nextUiRequest(second);
 			const firstPeer = send.mock.calls.find(
-				([frame]) =>
-					typeof frame !== "string" && frame.t === "ui-request" && frame.request.reqId === firstForm.request.reqId,
+				([encoded]) => {
+					const frame: CollabFrame = typeof encoded === "string" ? JSON.parse(encoded) : encoded;
+					return frame.t === "ui-request" && frame.request.reqId === firstForm.request.reqId;
+				},
 			)?.[1];
 			if (firstPeer === undefined) throw new Error("form recipient missing");
 			send.mockImplementation((frame, peer) => {
-				if (peer === firstPeer && typeof frame !== "string" && frame.t === "ui-request") return false;
+				if (peer === firstPeer && (typeof frame === "string" ? JSON.parse(frame) : frame).t === "ui-request") return false;
 				return realSend(frame, peer);
 			});
 			first.socket.send({ t: "ui-response", reqId: firstForm.request.reqId, value: { fields: [""] } });
