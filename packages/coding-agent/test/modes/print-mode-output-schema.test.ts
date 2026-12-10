@@ -13,6 +13,7 @@ import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as telemetryExport from "../../src/telemetry-export";
@@ -234,6 +235,28 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("upstream exploded");
+	});
+
+	it("sends no reminder after an extension aborts the turn, and exits 1 though a reminder would yield", async () => {
+		const mock = createMockModel({
+			responses: [{ ...prose("working"), delayMs: 500 }],
+			handler: () => yieldCall({ answer: "42" }),
+		});
+		const code = await run(mock, {
+			onSession: session => {
+				// What an extension's `ctx.abort()` does (modes/runtime-init.ts).
+				setTimeout(() => void session.abort({ reason: USER_INTERRUPT_LABEL }), 50);
+			},
+		});
+		expect(code).toBe(1);
+		expect(mock.calls).toHaveLength(1);
+		expect(stdout.join("")).toBe("");
+	});
+
+	it("prints a string that is valid as submitted instead of decoding it as JSON", async () => {
+		const mock = createMockModel({ handler: () => yieldCall("[]") });
+		expect(await run(mock, { schema: { type: "string" } })).toBe(0);
+		expect(stdout.join("")).toBe('"[]"\n');
 	});
 
 	it("sends no reminder once --max-time has passed between turns", async () => {

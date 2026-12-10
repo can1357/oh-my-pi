@@ -8,6 +8,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import type { AgentSession, PromptOptions } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
+import { isSilentAbort, isUserInterruptAbort } from "../session/messages";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { YieldItem } from "./task-details";
 
@@ -74,7 +75,12 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 			if (loop.yielded() || loop.stopped()) break;
 		}
 		// A terminal model error (rate-limit cap, auth failure) would meet the same wall again.
-		if (session.getLastAssistantMessage()?.stopReason === "error") break;
+		const last = session.getLastAssistantMessage();
+		if (last?.stopReason === "error") break;
+		// A deliberate stop (Esc, an extension's `ctx.abort()`, a parent's kill) is the outcome: a reminder would
+		// restart the run it ended and let a later yield hide the stop. The session's own pauses and a budget
+		// stop abort without that flag, and a silent abort is a transition, so both still get reminded.
+		if (last?.stopReason === "aborted" && isUserInterruptAbort(last) && !isSilentAbort(last)) break;
 		// A run still open once its loop stopped is a scheduling pause: something can wake it. The
 		// caller waits for the run to end before a reminder counts against it.
 		if (!budgetStop && session.isRunActive) break;

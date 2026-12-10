@@ -128,7 +128,11 @@ import { isIrcEnabled } from "../irc/messaging";
 import { LIST_STATUS_ORDER } from "../irc/irc-types";
 import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
-import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
+import {
+	buildOutputValidator,
+	type OutputValidator,
+	summarizeValidationFailure,
+} from "../tools/output-schema-validator";
 import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
@@ -763,6 +767,16 @@ function parseStringifiedJson(value: unknown): unknown {
 	}
 }
 
+/**
+ * Decodes a JSON-encoded string payload, unless the value already satisfies the schema as submitted:
+ * a string schema's `"[]"` is the answer, not an encoded array. Without a validator nothing says the
+ * string is meant literally, so it is decoded.
+ */
+function recoverSubmittedData(value: unknown, validator: OutputValidator | undefined): unknown {
+	if (validator?.validate(value).success) return value;
+	return parseStringifiedJson(value);
+}
+
 function previewOffendingData(value: unknown, maxLength = 500): string {
 	let serialized: string;
 	try {
@@ -795,10 +809,10 @@ function extractCompletionData(parsed: unknown): unknown {
 function resolveFallbackCompletion(rawOutput: string, outputSchema: unknown): { data: unknown } | null {
 	const parsed = tryParseJsonOutput(rawOutput);
 	if (parsed === undefined) return null;
-	const candidate = parseStringifiedJson(extractCompletionData(parsed));
-	if (candidate === undefined) return null;
 	const { validator, error } = buildOutputValidator(outputSchema);
 	if (error) return null;
+	const candidate = recoverSubmittedData(extractCompletionData(parsed), validator);
+	if (candidate === undefined) return null;
 	if (validator && !validator.validate(candidate).success) return null;
 	return { data: candidate };
 }
@@ -916,7 +930,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 				}
 			} else {
 				const { validator, error: schemaError, normalized } = buildOutputValidator(outputSchema);
-				const submittedData = parseStringifiedJson(assembled.data ?? null);
+				const submittedData = recoverSubmittedData(assembled.data ?? null, validator);
 				const completeData =
 					mode === "strict" ? (validator?.normalize(submittedData) ?? submittedData) : submittedData;
 				const validation = validator?.validate(completeData);
@@ -983,7 +997,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 		const fallback = allowFallback ? resolveFallbackCompletion(rawOutput, outputSchema) : null;
 		if (fallback) {
 			const { validator } = buildOutputValidator(outputSchema);
-			const completeData = parseStringifiedJson(fallback.data ?? null);
+			const completeData = fallback.data ?? null;
 			const result = validator?.validate(completeData) ?? { success: true as const };
 			if (!result.success) {
 				const summary = summarizeValidationFailure(result, completeData, validator?.requiredFields ?? []);
