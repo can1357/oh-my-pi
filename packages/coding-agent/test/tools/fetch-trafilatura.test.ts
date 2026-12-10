@@ -68,20 +68,30 @@ describe("read URL content extraction", () => {
 
 	const ARTICLE = `<article><h1>Estuary monitoring</h1>
 <p>Scientists tracked coastal currents by measuring the changing salinity of the estuary every six hours.</p>
-<div class="post-comments"><p>Unrelated reader comments should not become part of the article.</p></div>
+<div class="post-comments"><p>A reader asks how the stations were calibrated.</p></div>
 <ul><li><a href="/">Home</a></li><li><a href="/shop">Shop</a></li><li><a href="/contact">Contact</a></li></ul>
 <p>During the dry season the monitoring stations still detected <em>freshwater</em> flowing seaward below the surface.</p>
 </article>`;
 
-	it("renders the article without comment blocks, link lists, or an unrelated JavaScript notice", async () => {
+	it("renders the complete article alongside comments, link lists, and a visible JavaScript notice", async () => {
 		const content = await readHtml(
-			`<div><p>Please enable JavaScript to load the interactive tide chart.</p></div>${ARTICLE}`,
+			`<div><p>Please enable JavaScript to load the interactive tide chart.</p></div>${ARTICLE}
+<template><p>Hidden tide chart placeholder.</p></template>`,
 		);
 
 		expect(content).toContain("# Estuary monitoring");
-		expect(content).toContain("changing salinity");
-		expect(content).toContain("*freshwater*");
-		expect(content).not.toMatch(/Unrelated reader comments|\[Shop\]|interactive tide chart/);
+		expect(content).toContain(
+			"Scientists tracked coastal currents by measuring the changing salinity of the estuary every six hours.",
+		);
+		expect(content).toContain(
+			"During the dry season the monitoring stations still detected *freshwater* flowing seaward below the surface.",
+		);
+		expect(content).toContain("A reader asks how the stations were calibrated.");
+		expect(content).toContain(`[Home](${ORIGIN}/)`);
+		expect(content).toContain(`[Shop](${ORIGIN}/shop)`);
+		expect(content).toContain(`[Contact](${ORIGIN}/contact)`);
+		expect(content).toContain("Please enable JavaScript to load the interactive tide chart.");
+		expect(content).not.toContain("Hidden tide chart placeholder.");
 	});
 
 	it("keeps useful context when the main outline alone is too short", async () => {
@@ -124,6 +134,7 @@ print(r.time)</code></pre>
 
 		expect(content).toContain("option_11");
 		expect(content).toContain("LAST_NEEDLE");
+		expect(content).toContain(`[Terms of service](${ORIGIN}/legal/terms.pdf)`);
 		expect(details.notes.join("\n")).not.toContain("mostly navigation");
 		expect(requests.every(url => url.startsWith(ORIGIN))).toBe(true);
 		expect(requests).not.toContain(`${ORIGIN}/legal/terms.pdf`);

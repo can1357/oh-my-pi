@@ -87,6 +87,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"version",
 		"resolvedModelIsFallback",
 		"perCallModel",
+		"taskEffortCeiling",
 		"display",
 		"synthetic",
 		"steering",
@@ -114,6 +115,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
+		"errorInternal",
 		"duration",
 		"ttft",
 		"dt",
@@ -222,6 +224,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"perCallThinkingLevel",
 		"configured",
 		"serviceTier",
+		"cacheRetention",
 		"purpose",
 		"stopReason",
 		"source",
@@ -967,7 +970,7 @@ const SUBCOMMANDS: Record<string, true> = {
 };
 
 /** Prefix programs after which a new command name follows. */
-const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "xargs", "do", "then", "else"]);
+const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "setsid", "xargs", "do", "then", "else"]);
 
 /** Programs whose `-N` is a count selector (`head -3`, `git log -3`). */
 const NUMERIC_FLAG_PROGRAMS = new Set(["head", "tail", "git", "jj"]);

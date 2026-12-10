@@ -26,7 +26,7 @@ import {
 	windows,
 } from "@oh-my-pi/pi-coding-agent/tools/jfind/passages";
 import { ReadTextError, readText } from "@oh-my-pi/pi-coding-agent/tools/jfind/text";
-import { eligibleFile, renderTree, resolveSearchRoot } from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
+import * as jfindTree from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
 import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -141,7 +141,7 @@ describe("jfind tree", () => {
 			[".github/ci.yml", 10, true, true],
 			["src/empty.ts", 0, true, false],
 		] as const) {
-			expect(eligibleFile(rel, size, hidden)).toBe(eligible);
+			expect(jfindTree.eligibleFile(rel, size, hidden)).toBe(eligible);
 		}
 	});
 
@@ -151,7 +151,7 @@ describe("jfind tree", () => {
 			{ path: "/r/README.md", rel: "README.md", size: 12 },
 			{ path: "/r/src/two.rs", rel: "src/two.rs", size: 3 * 1024 * 1024 },
 		];
-		expect(renderTree(entries, i => `e${String(i).padStart(3, "0")}`)).toBe(
+		expect(jfindTree.renderTree(entries, i => `e${String(i).padStart(3, "0")}`)).toBe(
 			[
 				"# e001 README.md (12 B)",
 				"",
@@ -415,7 +415,7 @@ describe("jfind cascade", () => {
 	});
 
 	/** Cascades over `body` as one explicitly named file; verification hits passages naming the owner. */
-	async function namedFile(body: string) {
+	async function namedFile(body: string, spotlight?: CascadeSpotlight) {
 		const dir = await tree({ "authority.md": body });
 		const judge = new FakeJudge((request, key) =>
 			waveOf(request) === "file" &&
@@ -429,6 +429,7 @@ describe("jfind cascade", () => {
 			query: "who is in charge of the quarterly rollout?",
 			extraKeywords: [],
 			judge,
+			spotlight,
 			includeHidden: false,
 		});
 		return { judge, search };
@@ -439,8 +440,10 @@ describe("jfind cascade", () => {
 		const body = Array.from({ length: 30 }, (_, i) =>
 			i === 29 ? "The Production Planning team signs off on the release." : `section ${i}: ${"x".repeat(4090)}`,
 		).join("\n");
-		const { judge, search } = await namedFile(body);
+		const { spotlight, requests } = fakeSpotlight(() => []);
+		const { judge, search } = await namedFile(body, spotlight);
 		const result = await search;
+		expect(requests).toHaveLength(0);
 		expect(result.hits).toHaveLength(1);
 		expect(result.hits[0]!.contentScore).toBe(0.9);
 		expect(judge.requests.every(request => waveOf(request) === "file")).toBe(true);
@@ -497,7 +500,7 @@ describe("jfind cascade", () => {
 
 	it("resolves URL scopes in place and rejects unknown docs, range selectors, http URLs, and lists", async () => {
 		const filesystem = urlFs(process.cwd());
-		const resolve = (scope: string) => resolveSearchRoot(filesystem, scope, process.cwd());
+		const resolve = (scope: string) => jfindTree.resolveSearchRoot(filesystem, scope, process.cwd());
 		expect(await resolve("omp://")).toEqual({ path: "omp://", type: "directory" });
 		expect(await resolve("omp://tools/read.md")).toMatchObject({ path: "omp://tools/read.md", type: "file" });
 		for (const [scope, error] of [
@@ -514,7 +517,7 @@ describe("jfind cascade", () => {
 		const filesystem = urlFs(process.cwd());
 		const query = { query: "read the contents of a file by path", extraKeywords: ["read"] };
 
-		const single = await resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
+		const single = await jfindTree.resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
 		const one = await runCascade({
 			root: single,
 			filesystem,
@@ -526,7 +529,7 @@ describe("jfind cascade", () => {
 		expect(one.hits.map(hit => resolveSearchResultPath(single.path, hit.rel))).toEqual(["omp://tools/read.md"]);
 
 		const docs = new Set(((await InternalUrlRouter.instance().complete("omp", "")) ?? []).map(entry => entry.value));
-		const root = await resolveSearchRoot(filesystem, "omp://", process.cwd());
+		const root = await jfindTree.resolveSearchRoot(filesystem, "omp://", process.cwd());
 		const judge = new FakeJudge((request, key) => {
 			const state = stateOf(request);
 			if ("tree" in state) return String(state.tree).includes(`${key} read.md`) ? 0.9 : 0.1;
@@ -653,10 +656,12 @@ describe("jfind cascade", () => {
 		expect(error).toBeInstanceOf(ToolAbortError);
 	});
 
-	/** 30 lexically identical files, so the two lexical picks are `filler0.ts` and `filler1.ts` (path order). */
-	async function fillerTree(): Promise<string> {
+	const fillerName = (i: number) => `filler${String(i).padStart(3, "0")}.ts`;
+
+	/** Lexically tied files; lexical rank breaks ties in path order. */
+	async function fillerTree(count = 30): Promise<string> {
 		const files: Record<string, string> = {};
-		for (let i = 0; i < 30; i++) files[`filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		for (let i = 0; i < count; i++) files[fillerName(i)] = `export const filler${i} = ${i};\n`;
 		return tree(files);
 	}
 
@@ -687,43 +692,94 @@ describe("jfind cascade", () => {
 	});
 
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
-		const dir = await fillerTree();
-		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 100));
-		const judge = new FakeJudge(() => 0.1);
+		const dir = await fillerTree(180);
+		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 180));
+		const judge = new FakeJudge(request =>
+			waveOf(request) === "file" && stateOf(request).file !== fillerName(179) ? 0.1 : 0.9,
+		);
 		const result = await cascade(dir, { judge, spotlight });
 
 		expect(requests).toHaveLength(1);
 		expect(countWave(judge, "tree")).toBe(0);
-		const expected = ["filler0.ts", "filler1.ts"];
-		for (let i = 29; expected.length < 20; i--) expected.push(`filler${i}.ts`);
+		const expected = [fillerName(0), fillerName(1)];
+		for (let i = 179; expected.length < 20; i--) expected.push(fillerName(i));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(179)]);
 		expect(result.ranking.read).toEqual(expected);
 		expect(result.ranking).toMatchObject({
 			ranker: "spotlight",
-			candidates: 30,
-			judgeRequestsSaved: 1,
+			candidates: 180,
+			judgeRequestsSaved: 2,
 			spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
 		});
 		expect(result.ranking.spotlight?.error).toBeUndefined();
-		expect(result.stats.judged).toBe(30);
+		expect(result.stats.judged).toBe(180);
 		expect(result.stats.failures).toEqual([]);
 	});
 
+	it("fits an oversized listing in one path-ordered request, keeping the strongest lexical names", async () => {
+		const dir = await tree({ "sample.ts": "irrelevant source\n" });
+		const file = path.join(dir, "sample.ts");
+		const prefix = `${"界".repeat(75)}/`.repeat(3);
+		const names = Array.from({ length: 5000 }, (_, i) => `${prefix}${String(i).padStart(4, "0")}.ts`);
+		names.push("高/token-parsing.ts"); // last in path order, first by lexical score
+		vi.spyOn(jfindTree, "listFiles").mockResolvedValue(names.map(rel => ({ rel, path: file, size: 18 })));
+		const { spotlight, requests } = fakeSpotlight(request => request.items.map(() => 0));
+		const result = await cascade(dir, { judge: new FakeJudge(() => 0.1), spotlight });
+
+		expect(requests).toHaveLength(1);
+		const items = requests[0]!.items;
+		// UTF-8 bytes aren't tokens: this listing still fits far more than a megabyte of multibyte names.
+		expect(Buffer.byteLength(items.join("\n"))).toBeGreaterThan(1_048_576);
+		expect(items.length).toBeLessThan(names.length);
+		expect(items).toEqual([...names.slice(0, items.length - 1), names.at(-1)!]);
+		expect(result.ranking.read[0]).toBe(names.at(-1)!);
+		expect(result.stats).toMatchObject({ listed: names.length, judged: items.length });
+		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 2 });
+	});
+
+	it("times out Spotlight before the find deadline so the judge can still return hits", async () => {
+		const dir = await tree({ "match.ts": "export const match = 1;\n" });
+		const reserved = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms <= 10_000 ? reserved.signal : realTimeout(ms)));
+		const { spotlight } = fakeSpotlight(() => {
+			reserved.abort();
+			return new Error("ranking cancelled");
+		});
+		const result = await cascade(dir, {
+			judge: new FakeJudge(() => 0.9),
+			spotlight,
+			deadline: realTimeout(20_000),
+			deadlineAt: performance.now() + 20_000,
+		});
+		expect(result.ranking.spotlight?.error).toContain("no answer within");
+		expect(result.ranking.ranker).toBe("judge");
+		expect(result.coverage).toBe("complete");
+		expect(result.hits.map(hit => hit.rel)).toEqual(["match.ts"]);
+	});
+
 	it("falls back to the judge's filename ranking when Spotlight fails, and reports the failure", async () => {
-		const dir = await fillerTree();
+		const dir = await fillerTree(180);
 		const { spotlight } = fakeSpotlight(
 			() => new SpotlightError("spotlight HTTP 503: unavailable", 503, "unavailable"),
 		);
-		// The judge favors low-numbered files, the opposite of the Spotlight test above.
+		// The judge should find 127, not 179: only its top 128 lexical candidates are sent.
 		const judge = new FakeJudge((request, key) => {
 			if (waveOf(request) !== "tree") return 0.1;
 			const name = new RegExp(`${key} (filler\\d+\\.ts)`).exec(String(stateOf(request).tree))![1]!;
-			return 1 - fillerNumber(name) / 100;
+			return fillerNumber(name) / 180;
 		});
 		const result = await cascade(dir, { judge, spotlight });
 
-		expect(countWave(judge, "tree")).toBe(1);
-		expect(result.ranking.read).toEqual(Array.from({ length: 20 }, (_, i) => `filler${i}.ts`));
-		expect(result.ranking).toMatchObject({ ranker: "judge", judgeRequestsSaved: 0 });
+		const batches = judge.requests.filter(request => waveOf(request) === "tree");
+		expect(batches.map(batch => Object.keys(batch.questions).length)).toEqual([64, 64]);
+		expect(result.ranking.read).toEqual([
+			fillerName(0),
+			fillerName(1),
+			...Array.from({ length: 18 }, (_, i) => fillerName(127 - i)),
+		]);
+		expect(result.ranking).toMatchObject({ ranker: "judge", candidates: 128, judgeRequestsSaved: 0 });
+		expect(result.stats.judged).toBe(128);
 		expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
 		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
 		// The judge took over, so the search itself is complete.
