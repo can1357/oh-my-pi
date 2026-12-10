@@ -588,10 +588,14 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
-/** Approval prompt rows for a search: the query it would send to a provider. */
+/** Approval prompt rows for a search: the free text it would send to a provider. */
 function formatSearchApprovalDetails(args: unknown): string[] {
-	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
-	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+	const params = args as Partial<SearchToolParams> | null | undefined;
+	const query = params?.query;
+	const objective = params?.objective;
+	const rows = [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+	if (typeof objective === "string" && objective) rows.push(`Objective: ${truncateForPrompt(objective)}`);
+	return rows;
 }
 
 /**
