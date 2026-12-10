@@ -43,6 +43,11 @@ export interface YieldDetails {
 	 * subagent's acceptance and the parent's view of the result in lockstep.
 	 */
 	schemaOverridden?: boolean;
+	/**
+	 * Set on the aborted result a strict run gets once its schema retries are spent: `data` is the
+	 * offending payload and `error` the schema failure. Distinct from the model's own `yield {error}`.
+	 */
+	schemaViolation?: boolean;
 }
 
 function formatSchema(schema: unknown): string {
@@ -604,7 +609,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					const error = `${scope} does not match schema after ${this.#schemaValidationFailures + 1} attempt(s): ${formatAllValidationIssues(sectionFailure.issues)}.`;
 					return {
 						content: [{ type: "text", text: `Task aborted: ${error}` }],
-						details: { data: undefined, status: "aborted", error, type: yieldType },
+						details: { data, status: "aborted", error, type: yieldType, schemaViolation: true },
 					};
 				}
 				schemaValidationFailureCount = this.#schemaValidationFailures + 1;
@@ -708,6 +713,7 @@ subprocessToolRegistry.register<YieldDetails>("yield", {
 			type: isYieldType(record.type) ? record.type : undefined,
 			complete: record.complete === true ? true : undefined,
 			schemaOverridden: record.schemaOverridden === true ? true : undefined,
+			schemaViolation: record.schemaViolation === true ? true : undefined,
 		};
 	},
 	shouldTerminate: event => {

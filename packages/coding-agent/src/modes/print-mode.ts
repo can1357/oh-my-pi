@@ -16,7 +16,7 @@ import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
-import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
+import { CostCapError, COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -31,6 +31,7 @@ import {
 	endsRunOnYield,
 	isIncrementalYield,
 	isYieldItem,
+	PromptDispatchError,
 	remindUntilYield,
 	supersedesYield,
 } from "../task/yield-driver";
@@ -93,7 +94,7 @@ export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
  * aborted or was superseded and never replaced, a result that fails the schema, or a run left waiting
  * on background jobs. `--max-time` and provider failures keep exit 1.
  */
-export const PRINT_MODE_NO_RESULT_EXIT_CODE = 4;
+const PRINT_MODE_NO_RESULT_EXIT_CODE = 4;
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -211,8 +212,10 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	// through postmortem (130/143/129). Record the reason so the aborted-response
 	// branch below never races that with its own ordinary failure status.
 	let signalReason: postmortem.Reason | undefined;
+	const teardown = new AbortController();
 	const cancelSignalTeardown = postmortem.register("print-mode-session", async reason => {
 		signalReason = reason;
+		teardown.abort();
 		// Join stdout only after dispose: event forwarding stays live through its
 		// bounded run drain, so a tool settling there still enqueues its terminal
 		// record. Postmortem exits once this callback settles (issue #18450).
@@ -226,7 +229,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		await stdout.drained();
 	});
 	try {
-		return await runPrintModeCore(session, options, stdout, () => signalReason !== undefined);
+		return await runPrintModeCore(session, options, stdout, () => signalReason !== undefined, teardown.signal);
 	} finally {
 		cancelSignalTeardown();
 	}
@@ -237,6 +240,7 @@ async function runPrintModeCore(
 	options: PrintModeOptions,
 	stdout: SerialStdout,
 	signalTeardownActive: () => boolean,
+	teardownSignal: AbortSignal,
 ): Promise<number> {
 	const {
 		mode,
@@ -673,12 +677,14 @@ async function runPrintModeCore(
 		// same wall.
 		if (remindsForYield) {
 			const reminderAbort = new AbortController();
+			let reminderFailed = false;
 			const reminderEnv = {
 				session,
-				signal: reminderAbort.signal,
+				// Drop retries stop at --max-time and at signal teardown.
+				signal: AbortSignal.any([reminderAbort.signal, teardownSignal]),
 				costCapRefusal: () =>
 					session.costCapRefusal !== costCapRefusalBeforeTurn ? session.costCapRefusal : undefined,
-				checkAbort: () => reminderAbort.signal.throwIfAborted(),
+				checkAbort: () => AbortSignal.any([reminderAbort.signal, teardownSignal]).throwIfAborted(),
 				awaitAbortable: <T>(promise: Promise<T>): Promise<T> => promise,
 			};
 			await remindUntilYield({
@@ -686,7 +692,7 @@ async function runPrintModeCore(
 				structured: true,
 				yielded: () => yielded,
 				stopped: () => {
-					if (deadlineExpired || signalTeardownActive()) return true;
+					if (deadlineExpired || signalTeardownActive() || reminderFailed) return true;
 					if (options.deadline !== undefined && Date.now() >= options.deadline) {
 						deadlineExpired = true;
 						writeStderrLine("Error: --max-time reached before the model called yield.");
@@ -712,20 +718,16 @@ async function runPrintModeCore(
 					}
 				},
 				onError: error => {
+					const deadlinePassed = options.deadline !== undefined && Date.now() >= options.deadline;
 					// The agent's own deadline abort can reject the prompt before print mode's timer fires.
-					if (
-						options.deadline !== undefined &&
-						Date.now() >= options.deadline &&
-						!deadlineExpired &&
-						!signalTeardownActive() &&
-						!yielded
-					) {
+					if (deadlinePassed && !deadlineExpired && !signalTeardownActive() && !yielded) {
 						deadlineExpired = true;
 						writeStderrLine("Error: --max-time reached before the model called yield.");
-					} else {
-						// A dropped or aborted reminder (a forced section's own abort included) is not a result;
-						// the next reminder, or the missing yield, reports it.
-						logger.debug("Print yield reminder failed", { error: errorMessage(error) });
+					} else if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
+						// An abort print mode sent itself (a forced section, the deadline) is not a failure.
+						writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
+						// Another reminder would meet the same wall.
+						if (error instanceof PromptDispatchError || error instanceof CostCapError) reminderFailed = true;
 					}
 				},
 				afterReminder: async () => {
@@ -805,14 +807,10 @@ async function runPrintModeCore(
 		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
 			schemaFailed = true;
 			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
-		} else if (finalized.structuredOutput?.data === undefined) {
-			// A yield that carried no data (permissive mode lets one through) is no result: never print `undefined`.
-			schemaFailed = true;
-			writeStderrLine("Error: the yield carried no data; no result was produced.");
 		} else {
 			const structured = finalized.structuredOutput;
-			if (mode === "text") stdout.writeLine(`${JSON.stringify(structured.data)}\n`);
-			if (structured.status === "invalid") {
+			if (mode === "text") stdout.writeLine(`${JSON.stringify(structured?.data)}\n`);
+			if (structured?.status === "invalid") {
 				writeStderrLine(
 					`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
 				);

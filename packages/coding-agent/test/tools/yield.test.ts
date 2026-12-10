@@ -885,7 +885,7 @@ describe("YieldTool", () => {
 				await expect(submission).rejects.not.toThrow("dropped");
 			}
 			const aborted = await tool.execute("call-abort", { data: { token: "ab" } } as never);
-			expect(aborted.details).toMatchObject({ data: undefined, status: "aborted" });
+			expect(aborted.details).toMatchObject({ data: { token: "ab" }, status: "aborted", schemaViolation: true });
 			expect(aborted.details?.schemaOverridden).toBeUndefined();
 			expect(aborted.details?.error).toContain("Output does not match schema after 4 attempt(s)");
 			expect(aborted.content).toEqual([{ type: "text", text: `Task aborted: ${aborted.details?.error}` }]);

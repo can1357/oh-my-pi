@@ -192,6 +192,8 @@ export interface YieldItem {
 	 * during post-mortem validation.
 	 */
 	schemaOverridden?: boolean;
+	/** Set by a strict `yield` that gave up on the schema: an aborted item whose `data` is the offending payload. */
+	schemaViolation?: boolean;
 }
 
 /**
