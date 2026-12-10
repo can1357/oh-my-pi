@@ -1302,6 +1302,16 @@ describe("imported tool calls", () => {
 		const records: Array<[string, Record<string, unknown>]> = [
 			["session_meta", { id: "codex-items", cwd }],
 			["turn_context", { model: "gpt-6.1-sol" }],
+			[
+				"response_item",
+				{
+					type: "message",
+					role: "user",
+					content: [
+						{ type: "input_text", text: "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>" },
+					],
+				},
+			],
 			["response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Play music\n" }] }],
 			["event_msg", item({ type: "UserMessage", id: "u1", content: [{ type: "text", text: "Play music\n" }] })],
 			["event_msg", item({ type: "Reasoning", id: "rs_1", summary_text: ["Find a player"], raw_content: [] })],
@@ -1401,6 +1411,19 @@ describe("imported tool calls", () => {
 			"result:eval",
 			"text",
 		]);
+		// Context Codex injected as a user message is no prompt: the transcript hides it, the model still has it.
+		expect(manager.getEntries().filter(entry => entry.type === "custom_message")).toMatchObject([
+			{
+				customType: "codex-context",
+				display: false,
+				content: [{ type: "text", text: "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>" }],
+			},
+		]);
+		expect(
+			buildSessionContext(manager.getEntries()).messages.some(message =>
+				JSON.stringify(message).includes("<environment_context>"),
+			),
+		).toBe(true);
 		const [script, broken] = toolCalls(assistants(manager));
 		// A code-mode script replays as omp's own eval, not as Codex's `exec` custom tool.
 		expect(script).toEqual({

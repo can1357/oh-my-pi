@@ -15,7 +15,13 @@ import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import { ForeignToolTranslator } from "./foreign-tools";
-import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
+import type {
+	CompactionEntry,
+	CustomMessageEntry,
+	ModelChangeEntry,
+	SessionEntry,
+	SessionMessageEntry,
+} from "./session-entries";
 import { SessionManager } from "./session-manager";
 
 interface CodexThreadRow {
@@ -42,6 +48,8 @@ interface CodexCompaction {
 
 interface ConvertedRecord {
 	message?: UserMessage | AssistantMessage | ToolResultMessage;
+	/** Context Codex injected as a user message (environment, instructions): the model keeps it, the transcript hides it. */
+	context?: (TextContent | ImageContent)[];
 	followingMessage?: ToolResultMessage;
 	model?: string;
 	rollbackTurns?: number;
@@ -247,6 +255,7 @@ function convertedResponseItem(
 	payload: Record<string, unknown>,
 	timestamp: number,
 	model: string,
+	prompts: ReadonlySet<string>,
 	toolNames: Map<string, string>,
 ): ConvertedRecord | undefined {
 	const type = stringField(payload, "type");
@@ -254,7 +263,12 @@ function convertedResponseItem(
 		const role = stringField(payload, "role");
 		const content = responseContent(payload.content);
 		if (content.length === 0) return undefined;
-		if (role === "user") return { message: { role: "user", content, timestamp } };
+		if (role === "user") {
+			// Where the rollout records what the user typed, any other user text is context Codex injected.
+			const text = textFromContent(payload.content);
+			if (prompts.size > 0 && text && !prompts.has(text)) return { context: content, timestamp };
+			return { message: { role: "user", content, timestamp } };
+		}
 		if (role === "assistant") return { message: assistantMessage(content, timestamp, model, "stop") };
 		return undefined;
 	}
@@ -546,6 +560,23 @@ interface CanonicalHistory {
 	items: Set<string>;
 }
 
+/** What the user typed, as Codex records each prompt (`user_message` events, `UserMessage` turn items); empty in rollouts that record none. */
+function recordedPrompts(records: Record<string, unknown>[]): Set<string> {
+	const prompts = new Set<string>();
+	for (const record of records) {
+		const payload = record.payload;
+		if (record.type !== "event_msg" || !isRecord(payload)) continue;
+		const text =
+			payload.type === "user_message"
+				? stringField(payload, "message")
+				: payload.type === "item_completed" && isRecord(payload.item) && payload.item.type === "UserMessage"
+					? itemText(payload.item.content)
+					: undefined;
+		if (text) prompts.add(text);
+	}
+	return prompts;
+}
+
 function canonicalHistory(records: Record<string, unknown>[]): CanonicalHistory {
 	const users = new Set<string>();
 	const assistants = new Set<string>();
@@ -686,6 +717,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 			metadata && isRecord(metadata.payload) ? (stringField(metadata.payload, "cwd") ?? info.cwd) : info.cwd;
 		const manager = SessionManager.inMemory(cwd);
 		const canonical = canonicalHistory(records);
+		const prompts = recordedPrompts(records);
 		const converted: ConvertedRecord[] = [];
 		const toolNames = new Map<string, string>();
 		let model = "codex";
@@ -704,7 +736,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 					item = { model, timestamp };
 				}
 			} else if (record.type === "response_item") {
-				item = convertedResponseItem(record.payload, timestamp, model, toolNames);
+				item = convertedResponseItem(record.payload, timestamp, model, prompts, toolNames);
 			} else if (record.type === "event_msg") {
 				item = convertedEvent(record.payload, timestamp, model, canonical, toolNames);
 			} else if (record.type === "compacted") {
@@ -758,6 +790,17 @@ export class CodexSessionStore implements ForeignSessionStore {
 					),
 				};
 				entry = messageEntry;
+			} else if (item.context) {
+				const contextEntry: CustomMessageEntry = {
+					type: "custom_message",
+					id,
+					parentId,
+					timestamp,
+					customType: "codex-context",
+					content: item.context,
+					display: false,
+				};
+				entry = contextEntry;
 			} else if (item.model) {
 				const modelEntry: ModelChangeEntry = {
 					type: "model_change",
