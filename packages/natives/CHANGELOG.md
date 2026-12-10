@@ -24,7 +24,7 @@
 - The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22474](https://github.com/can1357/oh-my-pi/pull/22474) by [@asuffield](https://github.com/asuffield)).
-- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22475](https://github.com/can1357/oh-my-pi/pull/22475) by [@asuffield](https://github.com/asuffield)).
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 
