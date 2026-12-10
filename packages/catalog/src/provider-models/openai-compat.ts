@@ -5671,6 +5671,63 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+const BF16_SEED_BY_ID = new Map(seedModels<"openai-completions">("bf16").map(model => [model.id, model] as const));
+
+/** BF16 rows carry context/output limits, modalities, reasoning support, and per-1M pricing in `bf16.pricing_usd_per_1m` (with per-token `pricing` fallback). */
+function mapBf16Model(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference ?? BF16_SEED_BY_ID.get(defaults.id));
+	const bf16Meta = isRecord(entry.bf16) ? entry.bf16 : undefined;
+	const perMillion = bf16Meta && isRecord(bf16Meta.pricing_usd_per_1m) ? bf16Meta.pricing_usd_per_1m : undefined;
+	const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
+	const perTokenToMillion = (value: unknown): number | undefined => {
+		const parsed = toNumber(value);
+		return parsed !== undefined && parsed >= 0 ? Math.round(parsed * 1_000_000 * 1e6) / 1e6 : undefined;
+	};
+	const input: ("text" | "image")[] = Array.isArray(entry.input_modalities)
+		? toInputCapabilities(entry.input_modalities)
+		: typeof entry.supports_vision === "boolean"
+			? entry.supports_vision
+				? ["text", "image"]
+				: ["text"]
+			: model.input;
+	return {
+		...model,
+		name: toModelName(entry.name, model.name),
+		reasoning: typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : model.reasoning,
+		input,
+		cost: {
+			input: toNumber(perMillion?.input) ?? perTokenToMillion(pricing?.prompt) ?? model.cost.input,
+			output: toNumber(perMillion?.output) ?? perTokenToMillion(pricing?.completion) ?? model.cost.output,
+			cacheRead:
+				toNumber(perMillion?.cached_input) ?? perTokenToMillion(pricing?.input_cache_read) ?? model.cost.cacheRead,
+			cacheWrite: 0,
+		},
+		contextWindow: toPositiveNumber(entry.context_window ?? entry.context_length, model.contextWindow),
+		maxTokens: toPositiveNumber(entry.max_output_tokens ?? entry.max_tokens, model.maxTokens),
+	};
+}
+
+/** BF16: live `/v1/models` carries pricing, modalities, and limits for all models and smart routers. */
+export function bf16ModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("bf16")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "bf16",
+		defaultBaseUrl,
+		config,
+		requireApiKey: true,
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		mapModel: mapBf16Model,
+		staticModels: seedModels<"openai-completions">("bf16"),
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;

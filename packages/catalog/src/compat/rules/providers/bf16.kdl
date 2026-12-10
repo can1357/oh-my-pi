@@ -1,0 +1,59 @@
+// BF16 (bf16.ai): 1M-context uncensored open-weight models and smart router
+// behind an OpenAI-compatible API at https://api.bf16.ai/v1.
+
+provider "bf16" {
+	default-model "deepseek/deepseek-v4.1-flash-uncensored"
+	env "BF16_API_KEY"
+	base-url "https://api.bf16.ai/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="BF16"
+
+	// Live lineup from `GET https://api.bf16.ai/v1/models` (2026-12-10), bundled
+	// so the provider works before live discovery runs. Runtime discovery against
+	// `/v1/models` is authoritative once fetched.
+	seed api="openai-completions" base-url="https://api.bf16.ai/v1" bundle="always" precedence="seed" {
+		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash (Uncensored)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.26 output=1 cache-read=0.045 cache-write=0
+			limits context=1048576 max-tokens=130000
+		}
+		model "deepseek/deepseek-v4.1-flash-uncensored-fast" name="DeepSeek V4.1 Flash (Uncensored Fast)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.28 output=1.12 cache-read=0.055 cache-write=0
+			limits context=1048576 max-tokens=130000
+		}
+		model "zai-org/glm-5.3-flash-uncensored" name="GLM-5.3 Flash Vision (Uncensored)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.3 output=1.12 cache-read=0.065 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-org/glm-5.3-uncensored" name="GLM-5.3 Flagship (Uncensored)" {
+			reasoning #true
+			input "text"
+			cost input=1.35 output=4.2 cache-read=0.25 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "moonshotai/kimi-k3.1-pro-uncensored" name="Kimi K3.1 Pro (Uncensored)" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.95 output=6.9 cache-read=0.28 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "qwen/qwen4-35b-a3b-uncensored" name="Qwen4 35B-A3B (Uncensored)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.058 output=0.34 cache-read=0.02 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+	}
+
+	// Uncensored weights classify as the lineage they derive from, but their
+	// reasoning traces should not be carried to or from base-model hosts.
+	models "*uncensored*" {
+		portable-reasoning #false
+	}
+}
