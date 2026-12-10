@@ -86,6 +86,11 @@ describe("standingYields", () => {
 		expect(standingYields([complete, aborted])).toEqual([complete]);
 	});
 
+	it("keeps the complete result when only a section without a label follows it", () => {
+		const unlabelled = { data: FINDING, type: [" "] };
+		expect(standingYields([complete, unlabelled])).toEqual([complete]);
+	});
+
 	it("keeps every yield when no complete result exists", () => {
 		expect(standingYields([finding, finding])).toEqual([finding, finding]);
 	});

@@ -55,6 +55,11 @@ function appendYieldSection(
 	sectionCounts.set(label, count + 1);
 }
 
+/** Whether a yield sent after a complete result replaces it: a non-aborted section with a label. */
+export function replacesCompleteResult(item: { status?: unknown; type?: YieldItem["type"] }): boolean {
+	return item.status !== "aborted" && isIncrementalYieldType(item.type) && getYieldLabels(item.type).length > 0;
+}
+
 /** Index of the last complete result: a terminal yield (untyped, or string-typed like `type: "result"`) carrying `data`; -1 if none. */
 export function lastCompleteResultIndex(items: readonly { type?: unknown; data?: unknown }[]): number {
 	return items.findLastIndex(item => !(Array.isArray(item.type) && item.type.length > 0) && item.data !== undefined);
@@ -95,6 +100,7 @@ export function assembleYieldResult(
 		if (!isIncrementalYieldType(item.type)) continue;
 		const overridden = item.schemaOverridden === true;
 		const labels = getYieldLabels(item.type);
+		hasSections ||= replacesCompleteResult(item);
 		missingData ||= item.data === undefined || item.data === null;
 		if (labels.length === 0) schemaOverridden ||= overridden;
 		for (const label of labels) {
@@ -106,7 +112,6 @@ export function assembleYieldResult(
 			} else {
 				schemaOverridden ||= overridden;
 			}
-			hasSections = true;
 		}
 	}
 
