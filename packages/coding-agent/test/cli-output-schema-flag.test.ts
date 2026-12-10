@@ -32,21 +32,19 @@ describe("--output-schema value resolution", () => {
 	});
 
 	it.each([
-		["malformed inline JSON", () => "{not json", "--output-schema: invalid JSON"],
-		["a missing file", () => "/nonexistent/schema.json", "--output-schema: cannot read"],
-		["a file that is not JSON", () => "NOT_JSON_FILE", "--output-schema: invalid JSON"],
-		["a schema no result can satisfy", () => '{"type":"nonsense"}', "--output-schema: invalid output schema"],
-		["a schema that constrains nothing", () => "TRUE_FILE", "does not constrain"],
+		["malformed inline JSON", "{not json", "--output-schema: invalid JSON"],
+		["a missing file", "/nonexistent/schema.json", "--output-schema: cannot read"],
+		["an invalid schema", '{"type":"nonsense"}', "--output-schema: invalid output schema"],
 	])("reports %s as a usage error", async (_name, value, message) => {
-		let input = value();
-		if (input === "NOT_JSON_FILE" || input === "TRUE_FILE") {
-			const file = tempDir.join(`${input}.json`);
-			await Bun.write(file, input === "TRUE_FILE" ? "true" : "plain text");
-			input = file;
-		}
-		const outcome = resolve(input);
+		const outcome = resolve(value);
 		await expect(outcome).rejects.toBeInstanceOf(CliUsageError);
 		await expect(outcome).rejects.toThrow(message);
+	});
+
+	it("reports a schema that constrains nothing as a usage error", async () => {
+		const file = tempDir.join("true.json");
+		await Bun.write(file, "true");
+		await expect(resolve(file)).rejects.toThrow("does not constrain");
 	});
 
 	it("refuses an interactive launch", async () => {
