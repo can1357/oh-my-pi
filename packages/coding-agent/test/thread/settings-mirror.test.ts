@@ -8,6 +8,7 @@ import { cfgDisabledProviders } from "../../src/config/model-settings";
 import { Settings } from "../../src/config/settings";
 import type { MainThreadLink } from "../../src/thread/protocol";
 import type { WorkerPeer } from "../../src/thread/services";
+import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { cfgCompactionThresholdPercent } from "../../src/session/context-settings";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -33,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
 	if (peer) {
 		settingsThreadService.onWorkerExit?.(peer, "test end");
+		runtimeThreadService.onWorkerExit?.(peer, "test end");
 		peer.link.close("test end");
 	}
 	peer = undefined;
@@ -76,6 +78,7 @@ async function startWorker(): Promise<Probe> {
 	const link: MainThreadLink = spawned.link;
 	link.handle("ping", nonce => nonce);
 	peer = { threadId: "w1", link };
+	runtimeThreadService.installMain?.(peer);
 	settingsThreadService.installMain?.(peer);
 	let probe: Probe | undefined;
 	await link.call("boot", {
@@ -160,6 +163,21 @@ describe("settings worker mirror", () => {
 		await pushes();
 		expect(await probe("get", "liveOnMain", THRESHOLD)).toBe(15);
 		expect(await probe("get", "parent", THRESHOLD)).toBe(65);
+	});
+
+	it("reads a persisted deny through the worker overlay before the watcher runs", async () => {
+		const cwd = makeDir("cwd");
+		const agentDir = makeDir("agent");
+		const configPath = path.join(agentDir, "config.yml");
+		await Bun.write(configPath, "tools:\n  approval:\n    bash: allow\n");
+		await Settings.init({ cwd, agentDir });
+		const probe = await startWorker();
+		await probe("keepGlobal");
+		await probe("overlay", "global", "session", {});
+
+		expect(await probe("refreshToolApproval", "session")).toEqual({ bash: "allow" });
+		await Bun.write(configPath, "tools:\n  approval:\n    bash: deny\n");
+		expect(await probe("refreshToolApproval", "session")).toEqual({ bash: "deny" });
 	});
 
 	it("never touches disk from the mirror", async () => {
