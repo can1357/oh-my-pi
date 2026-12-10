@@ -254,6 +254,16 @@ describe("edit tool card", () => {
 		expect(rendered).not.toContain("more hunks");
 	});
 
+	it("names an apply_patch payload's files whatever the live edit mode (an imported Codex patch)", () => {
+		const input =
+			"*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** Add File: src/b.ts\n+b\n*** End Patch";
+		for (const editMode of ["sloppy", "hashline", "replace"]) {
+			const rendered = callText({ input }, { editMode });
+			expect(rendered).toContain("src/a.ts");
+			expect(rendered).toContain("(+1 more)");
+		}
+	});
+
 	it("counts extra sloppy sections in the streaming call header", () => {
 		const input = "@@:open a.ts\n@@:find\nfoo\n@@:rep\n@@:open b.ts\n@@:find\nbar\n@@:rep";
 		const rendered = callText({ input }, { editMode: "sloppy" });

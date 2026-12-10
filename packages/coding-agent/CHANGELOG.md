@@ -16,6 +16,8 @@
 - File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
 - The default edit mode is now `sloppy`: edits start with `@@:open path`. Pair `@@:find` with `@@:rep` for one match, `@@:repn` for all matches, or `@@:before` / `@@:after` for insertion. Bodies use raw source text; escape a literal header row with a leading backslash.
 - `/tan` lines name the tangent instead of its job id
+- Sessions imported with `--from-claude`, `--from-codex`, `--from-agy` (and their `/import` pickers) use omp's tools: commands, reads, writes, edits, searches, plans, subagents and MCP calls show as omp's `bash`, `read`, `write`, `edit`, `grep`, `glob`, `web_search`, `todo` and `task` cards with exit codes, numbered file lines and edit diffs, and the imported plan becomes the session's todo list
+- The import pickers look and behave like `--resume`: they list the sessions recorded in the current folder, and Tab switches to every project's
 - Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
@@ -29,6 +31,7 @@
 
 ### Fixed
 
+- `--from-codex` imports sessions whose rollouts Codex has compressed (`.jsonl.zst`) instead of failing to read them
 - The auto-compaction row shows as soon as compaction starts instead of after its first pass, and auto-shake on a long session that was compacted before no longer freezes the terminal for a second before your prompt is sent.
 - Local text prediction no longer crashes while compiling Metal shaders on macOS 27.
 - In Tern, ⌫ at the start of a `?`, `!` or `$` draft removes its btw, bash or python chip instead of doing nothing

@@ -169,9 +169,18 @@ function payloadOf(args: EditArgs): string | undefined {
 	return str(args.input) ?? str(args._input);
 }
 
+/**
+ * The grammar a call's payload is in: an `*** Begin Patch` payload is apply_patch whatever the live edit mode (an
+ * imported Codex patch, or a call made before the mode changed); any other payload is the live mode's.
+ */
+function payloadMode(args: EditArgs, mode: EditMode | undefined): EditMode | undefined {
+	const input = payloadOf(args);
+	return input !== undefined && getPatchInputMode(input) === "apply_patch" ? "apply_patch" : mode;
+}
+
 /** A magic payload: mode `replace` (whose own schema has no `input`) with an `input` string. */
 function magicPayload(args: EditArgs, mode: EditMode | undefined): string | undefined {
-	return mode === "replace" ? payloadOf(args) : undefined;
+	return payloadMode(args, mode) === "replace" ? payloadOf(args) : undefined;
 }
 
 interface MagicChange {
@@ -268,13 +277,14 @@ function distinctPaths(paths: readonly (string | undefined)[]): string[] {
 	return [...new Set(paths.filter((path): path is string => Boolean(path)))];
 }
 
-function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefined): CallFacts {
-	const magic = magicPayload(args, mode);
+function callFacts(args: EditArgs, state: ToolViewState, liveMode: EditMode | undefined): CallFacts {
+	const magic = magicPayload(args, liveMode);
 	if (magic !== undefined) {
 		const files = magicChanges(magic);
 		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
 	}
 	const input = payloadOf(args);
+	let mode = payloadMode(args, liveMode);
 	if (mode === undefined && input !== undefined) mode = getPatchInputMode(input);
 	const hashline = mode === "hashline" && input !== undefined ? hashlineEntries(input) : undefined;
 	let sloppy: FileEntry[] | undefined;

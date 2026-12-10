@@ -23,6 +23,7 @@ import {
 	timestampMs,
 } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
+import { ForeignToolTranslator } from "./foreign-tools";
 import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -37,6 +38,8 @@ interface ClaudeHistoryMetadata {
 interface ConvertedMessage {
 	readonly message: UserMessage | AssistantMessage | ToolResultMessage;
 	readonly suffix: string;
+	/** A tool result's `toolUseResult`: what Claude recorded about it beyond its content. */
+	readonly extra?: unknown;
 }
 
 function isoTimestamp(value: unknown, fallback: number): string {
@@ -197,10 +200,7 @@ function toolResultContent(value: unknown): (TextContent | ImageContent)[] {
 	return userParts(value);
 }
 
-function assistantContent(
-	value: unknown,
-	toolNames: Map<string, string>,
-): (TextContent | ThinkingContent | ToolCall)[] {
+function assistantContent(value: unknown): (TextContent | ThinkingContent | ToolCall)[] {
 	if (!Array.isArray(value)) return [];
 	const content: (TextContent | ThinkingContent | ToolCall)[] = [];
 	for (const block of value) {
@@ -217,7 +217,6 @@ function assistantContent(
 			if (!id || !name) continue;
 			const argumentsValue = isRecord(block.input) ? block.input : {};
 			content.push({ type: "toolCall", id, name, arguments: argumentsValue });
-			toolNames.set(id, name);
 		}
 	}
 	return content;
@@ -246,11 +245,8 @@ function stopReason(value: unknown): AssistantMessage["stopReason"] {
 	return value == null ? "stop" : "error";
 }
 
-function convertRecord(
-	record: Record<string, unknown>,
-	fallbackTimestamp: number,
-	toolNames: Map<string, string>,
-): ConvertedMessage[] {
+/** One transcript record's messages; tool results stay unnamed until {@link ForeignToolTranslator} pairs them. */
+function convertRecord(record: Record<string, unknown>, fallbackTimestamp: number): ConvertedMessage[] {
 	if (
 		(record.type !== "user" && record.type !== "assistant") ||
 		record.isSidechain === true ||
@@ -261,7 +257,7 @@ function convertRecord(
 	if (!isRecord(record.message)) return [];
 	const timestamp = timestampMs(record.timestamp, fallbackTimestamp);
 	if (record.type === "assistant") {
-		const content = assistantContent(record.message.content, toolNames);
+		const content = assistantContent(record.message.content);
 		const errorMessage = stringField(record, "error");
 		if (content.length === 0 && !errorMessage) return [];
 		const model = stringField(record.message, "model") ?? "unknown";
@@ -290,6 +286,10 @@ function convertRecord(
 		const results: ConvertedMessage[] = [];
 		let content: (TextContent | ImageContent)[] = [];
 		let contentStart = 0;
+		// `toolUseResult` describes the record's one tool result: beside several it cannot say whose it is.
+		let toolResultCount = 0;
+		for (const block of rawContent) if (isRecord(block) && block.type === "tool_result") toolResultCount++;
+		const extra = toolResultCount === 1 ? record.toolUseResult : undefined;
 		const flushContent = () => {
 			if (content.length === 0) return;
 			results.push({
@@ -313,12 +313,12 @@ function convertRecord(
 			const message: ToolResultMessage = {
 				role: "toolResult",
 				toolCallId,
-				toolName: toolNames.get(toolCallId) ?? "unknown",
+				toolName: "unknown",
 				content: toolResultContent(block.content),
 				isError: block.is_error === true,
 				timestamp,
 			};
-			results.push({ message, suffix: `tool-${index}` });
+			results.push({ message, suffix: `tool-${index}`, extra });
 		}
 		flushContent();
 		if (results.length > 0) return results;
@@ -445,7 +445,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 		const manager = SessionManager.inMemory(sourceCwd ?? fallbackCwd);
 		const sourceTails = new Map<string, string>();
 		const usedIds = new Set<string>();
-		const toolNames = new Map<string, string>();
+		const tools = new ForeignToolTranslator(this.source);
 		let lastModel: string | undefined;
 		let synthetic = 0;
 		const resolveParent = (sourceId: string | undefined): string | null => {
@@ -461,7 +461,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 		};
 
 		for (const { value, line } of records) {
-			const converted = convertRecord(value, stats.mtimeMs, toolNames);
+			const converted = convertRecord(value, stats.mtimeMs);
 			if (converted.length === 0) continue;
 			const sourceUuid = stringField(value, "uuid") ?? `line-${line}`;
 			let parentId = resolveParent(stringField(value, "parentUuid"));
@@ -485,7 +485,8 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			for (const item of converted) {
 				synthetic += 1;
 				const id = uniqueEntryId(`claude-${sourceUuid}-${item.suffix}-${synthetic}`, usedIds);
-				const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message: item.message };
+				const message = tools.message(item.message, item.extra);
+				const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message };
 				manager.ingestReplicatedEntry(entry);
 				parentId = id;
 			}
