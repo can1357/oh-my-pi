@@ -389,6 +389,7 @@ describe("interactive /usage account visibility", () => {
 	): CommandController {
 		overlays = shell.overlays;
 		const ctx = {
+			settings: Settings.isolated(),
 			session: {
 				sessionId,
 				model: { provider: "anthropic" },

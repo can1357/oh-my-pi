@@ -92,6 +92,27 @@ function makeReport(
 		metadata: typeof identity === "string" ? { email: identity } : identity,
 	};
 }
+describe("runUsageCommand", () => {
+	it("reads display.showZeroUsageMeters for standalone text output", async () => {
+		const provider = "meter-provider";
+		const report = makeReport(provider, "user@example.test", [
+			makeLimit("Base quota", 0.2, { provider }),
+			makeLimit("Unused tier", 0, { provider, tier: "unused-tier" }),
+		]);
+		const authStorage = memoryAuthStorage();
+		vi.spyOn(authStorage.usage, "reports").mockResolvedValue([report]);
+		useUsageEnv(authStorage, Settings.isolated({ display: { showZeroUsageMeters: false } }));
+		const output = captureOutput();
+		try {
+			await runUsageCommand({ noExtensions: true });
+			const text = stripVTControlCharacters(output.stdout);
+			expect(text).toContain("Base quota");
+			expect(text).not.toContain("Unused tier");
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+});
 
 /** Codex's chat (or `tier`) meter: `primary` is the 5-hour window, `secondary` the weekly one. */
 function codexLimit(window: "5h" | "7d", usedFraction: number, tier?: string): UsageLimit {
@@ -1010,6 +1031,28 @@ describe("formatUsageBreakdown", () => {
 		expect(verdict?.[1]).toBe(eligibleNow ? "" : " · not eligible now");
 		expect(text).not.toContain("will be lost");
 		expect(text).toContain("or now:  /usage reset");
+	});
+
+	it("filters zero supplemental meters before expanding multi-account templates", () => {
+		const provider = "meter-provider";
+		const reports = [
+			makeReport(provider, "account-a@example.test", [
+				makeLimit("base", 0.2, { provider, windowId: "weekly" }),
+				makeLimit("supplemental", 0, { provider, tier: "unused-tier", windowId: "weekly" }),
+			]),
+			makeReport(provider, "account-b@example.test", [makeLimit("base", 0.3, { provider, windowId: "weekly" })]),
+		];
+		const visible = stripVTControlCharacters(formatUsageBreakdown(reports, [], Date.now()));
+		const hidden = stripVTControlCharacters(
+			formatUsageBreakdown(reports, [], Date.now(), undefined, [], undefined, undefined, {
+				showZeroUsageMeters: false,
+			}),
+		);
+
+		expect(visible).toContain("supplemental");
+		expect(hidden).toContain("base");
+		expect(hidden).not.toContain("supplemental");
+		expect(hidden).not.toContain("not reported");
 	});
 });
 
