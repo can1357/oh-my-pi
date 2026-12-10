@@ -76,6 +76,16 @@ describe("standingYields", () => {
 		expect(standingYields([finding, complete])).toEqual([complete]);
 	});
 
+	it("keeps the complete result when only a data-less finalize follows it", () => {
+		const finalize = { type: "result" };
+		expect(standingYields([finding, complete, finalize])).toEqual([complete]);
+	});
+
+	it("keeps the complete result when only an aborted section follows it", () => {
+		const aborted = { type: ["findings"], status: "aborted" };
+		expect(standingYields([complete, aborted])).toEqual([complete]);
+	});
+
 	it("keeps every yield when no complete result exists", () => {
 		expect(standingYields([finding, finding])).toEqual([finding, finding]);
 	});
