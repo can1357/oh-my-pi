@@ -121,6 +121,18 @@ describe("Parallel REST", () => {
 		},
 	);
 
+	it("sends the caller's objective as objective and the cleaned query only in search_queries", async () => {
+		const f = fixture();
+		await searchParallel(
+			{ query: "bun release site:bun.com", objective: "find the official changelog entry", fetch: f.fetch },
+			restKey(),
+		);
+		expect(f.request().body).toMatchObject({
+			objective: "find the official changelog entry",
+			search_queries: ["bun release"],
+		});
+	});
+
 	it("keeps in-scope results ahead of the result limit when the domain policy cannot carry a path", async () => {
 		const results = ["news/a", "news/b", "index/codex"].map(path => ({
 			title: path,
@@ -178,6 +190,18 @@ describe("anonymous Parallel MCP", () => {
 					arguments: { objective: "session-aware search", search_queries: ["session-aware search"] },
 				},
 			},
+		});
+	});
+
+	it("sends the caller's objective with the operator-carrying query in search_queries", async () => {
+		const f = fixture(rpc({ result: { structuredContent: payload } }));
+		await searchParallel(
+			{ query: "bun release site:bun.com", objective: "find the official changelog entry", fetch: f.fetch },
+			anonymous,
+		);
+		expect(f.request().body.params.arguments).toEqual({
+			objective: "find the official changelog entry",
+			search_queries: ["bun release site:bun.com"],
 		});
 	});
 

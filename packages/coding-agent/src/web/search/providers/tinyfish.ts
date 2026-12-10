@@ -17,6 +17,8 @@ const TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai";
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 20;
 const MAX_PAGE = 10;
+/** TinyFish's documented upper bound for the `purpose` query parameter. */
+const MAX_TINYFISH_PURPOSE_CHARS = 2000;
 
 /** TinyFish is SERP-backed: common Google-style operators pass through. */
 const TINYFISH_QUERY_SYNTAX: QuerySyntax = { phrases: true, negation: true, filetype: true };
@@ -31,6 +33,8 @@ const RECENCY_MINUTES: Record<NonNullable<SearchParams["recency"]>, number> = {
 export interface TinyFishSearchParams {
 	query: string;
 	num_results?: number;
+	/** Why the caller searches; TinyFish uses it as extra ranking signal. */
+	purpose?: string;
 	recency?: SearchParams["recency"];
 	page?: number;
 	include_domains?: string[];
@@ -77,6 +81,9 @@ async function callTinyFishSearch(apiKey: string, params: TinyFishSearchParams):
 	}
 	if (params.num_results !== undefined) {
 		url.searchParams.set("num_results", String(params.num_results));
+	}
+	if (params.purpose) {
+		url.searchParams.set("purpose", params.purpose.slice(0, MAX_TINYFISH_PURPOSE_CHARS));
 	}
 	if (params.page !== undefined) {
 		url.searchParams.set("page", String(params.page));
@@ -145,6 +152,7 @@ export async function searchTinyFish(params: SearchParams): Promise<SearchRespon
 	const tinyFishParams: TinyFishSearchParams = {
 		query: parsed.hasDirectives ? formatQuery(parsed, TINYFISH_QUERY_SYNTAX) : params.query,
 		num_results: pageSize,
+		purpose: params.objective?.trim() || undefined,
 		recency: params.recency,
 		signal: params.signal,
 		timeoutMs: params.timeoutMs,

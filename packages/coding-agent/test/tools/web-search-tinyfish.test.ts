@@ -173,6 +173,18 @@ describe("TinyFish web search provider", () => {
 		expect(response.sources.at(-1)?.url).toBe(`https://example.com/single-${sources - 1}`);
 	});
 
+	it("sends the search objective as TinyFish's purpose", async () => {
+		const { fetch, requests } = pagedFetch([results("purpose", 10)]);
+		await searchTinyFish({
+			...params("pdf invoice parser"),
+			objective: "Find an open-source library for parsing PDF invoices in Python",
+			fetch,
+		});
+		expect(requests[0]?.url.searchParams.get("purpose")).toBe(
+			"Find an open-source library for parsing PDF invoices in Python",
+		);
+	});
+
 	it.each([
 		[401, "tinyfish: 401 unauthorized", 1],
 		[402, "tinyfish: 402 credits exhausted", 1],

@@ -57,6 +57,9 @@ import {
 export const webSearchSchema = type({
 	query: "string",
 	recency: "'day' | 'week' | 'month' | 'year'?",
+	"objective?": type("string").describe(
+		"goal for this search beyond the query: which documents should rank first, which to exclude, and what facts to pull from them; sent to providers that rank by a goal (Exa with an API key, Parallel, TinyFish), ignored elsewhere",
+	),
 	limit: "number?",
 	max_tokens: "number?",
 	temperature: "number?",
@@ -461,6 +464,7 @@ async function executeSearch(
 				parsedQuery,
 				limit: params.limit,
 				recency: params.recency,
+				objective: params.objective,
 				systemPrompt: webSearchSystemPrompt,
 				maxOutputTokens: params.max_tokens,
 				numSearchResults: params.num_search_results,
@@ -663,10 +667,14 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
-/** Approval prompt rows for a search: the query it would send to a provider. */
+/** Approval prompt rows for a search: the free text it would send to a provider. */
 function formatSearchApprovalDetails(args: unknown): string[] {
-	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
-	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+	const params = args as Partial<SearchToolParams> | null | undefined;
+	const query = params?.query;
+	const objective = params?.objective;
+	const rows = [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+	if (typeof objective === "string" && objective) rows.push(`Objective: ${truncateForPrompt(objective)}`);
+	return rows;
 }
 
 /**

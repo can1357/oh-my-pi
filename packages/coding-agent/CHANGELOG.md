@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added an `objective` parameter to `web_search` for the goal behind a query; Exa receives it as `objective` on API-key requests, Parallel as its `objective` with the query kept in `search_queries`, and TinyFish as `purpose`, so those providers rank by what the search is for instead of the keywords alone, and the approval prompt shows it next to the query ([#22053](https://github.com/can1357/oh-my-pi/pull/22053) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 
