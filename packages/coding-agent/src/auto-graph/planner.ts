@@ -556,7 +556,7 @@ function judgedConditions(
  *   be one quantity under several conditions (`conditions`; likelier than not where their headers
  *   name a before and its after), unless the table writes the pairs itself (`a → b` cells,
  *   `Baseline X | Iter X` headers); and columns that are different quantities share no axis,
- *   whatever their unit.
+ *   whatever their unit — not even the one inside each row's panel.
  */
 function comparesLike(
 	table: TableAnalysis,
@@ -579,7 +579,11 @@ function comparesLike(
 	if (pairwise && !written && conditions < (moved ? 0.5 : SURE_CONDITIONS)) return false;
 	const oneAxis =
 		spec.series.length >= 2 &&
-		(kind === "grouped" || kind === "dots" || kind === "line" || (kind === "heatmap" && spec.shading !== "series"));
+		(kind === "grouped" ||
+			kind === "dots" ||
+			kind === "line" ||
+			(kind === "heatmap" && spec.shading !== "series") ||
+			(kind === "multiples" && spec.transposed));
 	return !(oneAxis && conditions < UNLIKE_QUANTITIES);
 }
 
