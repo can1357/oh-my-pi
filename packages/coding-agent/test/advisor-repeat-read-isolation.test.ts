@@ -11,7 +11,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 // Issue #18834: advisors shared one tool session, so a sibling's reads counted
 // toward another advisor's "identical output N times" warning.
 test("each advisor's repeat-read warning counts only its own reads", async () => {
-	using dir = TempDir.createSync("@pi-advisor-repeat-read-");
+	using dir = TempDir.createSync("pi-advisor-repeat-read-");
 	const authStorage = createInMemoryAuthStorage();
 	const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
 	let factory: sessionAdvisors.AdvisorToolFactory | undefined;

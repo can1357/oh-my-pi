@@ -16,7 +16,7 @@ describe("write tool keeps the replaced file's line endings and BOM", () => {
 	let tmpDir: string;
 	beforeAll(() => Settings.init({ inMemory: true }));
 	beforeEach(() => {
-		temp = TempDir.createSync("@write-line-endings-");
+		temp = TempDir.createSync("write-line-endings-");
 		tmpDir = temp.path();
 	});
 	afterEach(() => temp.remove());

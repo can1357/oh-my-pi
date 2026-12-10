@@ -83,7 +83,10 @@ Session files are JSONL: one JSON object per line. Current files physically begi
 	"previousSessionFiles": ["/old/location/session.jsonl"],
 	"providerPromptCacheKey": "optional inherited cache identity",
 	"taskPromptCacheKey": "optional local-only Task sibling family key",
-	"parentSession": "optional lineage marker"
+	"parentSession": "optional lineage marker",
+	"forkTrigger": "optional: what made this session from parentSession",
+	"forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
+	"branchOf": "optional (rewind/edit/retry): session id it branches off"
 }
 ```
 
@@ -99,6 +102,8 @@ Notes:
    - Each request decides consumption against its own model: an explicit session key wins; otherwise the family key applies only on opted-in models.
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
+- `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `collab`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
 
@@ -239,14 +244,18 @@ identified by `purpose`.
   entry's `parentId` (`title-fork`, `recap`, `btw`). `reply` is the raw reply
   before parsing, or the tool arguments as JSON when the call answered through
   a forced tool call. Either side is left out, never truncated, when it exceeds
-  4,000 characters (a diff, a transcript). Calls whose result the session
-  already stores (`compaction:<method>`, `branch-summary`, `web-search`,
-  `image-gen`, `image-describe`) journal usage and timing only. Compaction
+  4,000 characters (a diff, a transcript). Calls whose content or result the
+  session already stores (`compaction:<method>`, `branch-summary`, `web-search`,
+  `image-gen`, `image-describe`, `edit-repair`, `magic-edit`) journal usage and
+  timing only so file contents and edit diffs are not duplicated. Compaction
   purposes name the method that made the request: `compaction:remote`
   (provider-native compaction, including OpenAI `/responses/compact` and V2
   streaming), `compaction:soft` (local summary requests), `compaction:handoff`
   (the handoff document); an advisor compacting its own history journals
-  `compaction:advisor`.
+  `compaction:advisor`. A `step-summary` entry (`display.stepSummaries`) keeps
+  only the caption as `reply`, secret placeholders as the model wrote them;
+  its `parentId` is the session's newest entry once the step's messages are
+  saved, which ties the caption to that step.
 
 An on-device model call that produced output is journaled with zero usage, so
 its count and `duration` are still visible.
@@ -519,6 +528,10 @@ rather than guessing from the historical-display `resolvedModel`. These fields
 are preserved in anonymized exports under the same flag, model-identity and
 effort rules as other session metadata.
 `isolated: true` marks an isolation-worktree child that cannot be cold-revived.
+`skills` is present when the subagent's agent definition declares a `skills` allowlist: it names
+every skill the subagent was given, and `hiddenSkills` names those kept out of its `<skills>`
+listing. Cold revival restores exactly these skills by name instead of rediscovering every skill.
+Anonymized exports replace both with placeholders.
 `mountedTools` names the entries of `tools` presented as tool commands rather than top-level
 tools; cold revival mounts them again, so the revived session sends the same tool list and tool
 inventory. Files without it revive every name in `tools` top-level. Anonymized exports treat it like
@@ -598,7 +611,7 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 `getEntries()` returns all non-header entries in insertion order. There is no separate persisted leaf field: loading rebuilds the leaf from the last physical entry. Pointer-only `branch()`/`resetLeaf()` changes therefore need a subsequent append to survive reload. `discardEntryDurably()` appends a metadata branch marker and rewrites the journal to make a discarded path durable.
 
-`createBranchedSession(leafId, { copyArtifacts? })` creates a new identity containing only the selected root-to-leaf path. It drops old label records and recreates the resolved labels for retained entries. Like a full fork, it inherits the source's provider prompt-cache key (the source's own key, else its session id); a task sibling candidate is not carried. With `copyArtifacts` (used by `AgentSession.fork(entryId)`), the artifacts directory is copied in the background and the new artifact manager waits for the copy before allocating ids or resolving spills (`local://N.log`), as for a move to a sibling file.
+`createBranchedSession(leafId, { trigger?, origin?, copyArtifacts? })` creates a new identity containing only the selected root-to-leaf path. It drops old label records and recreates the resolved labels for retained entries. Like a full fork, it inherits the source's provider prompt-cache key (the source's own key, else its session id); a task sibling candidate is not carried. With `copyArtifacts` (used by `AgentSession.fork(entryId)`), the artifacts directory is copied in the background and the new artifact manager waits for the copy before allocating ids or resolving spills (`local://N.log`), as for a move to a sibling file. `trigger` becomes the branch's `forkTrigger` (none when omitted); an automatic trigger also records `forkedAt` and `branchOf`, from `origin` when given: `await resolveBranchOrigin(leafId)` walks the ancestors' headers through any storage. Without it, the branch goes off this session or the one it copied `leafId` from, reading no files. `forkFrom(..., { trigger? })` records `fork` unless told otherwise.
 
 ## Context Reconstruction (`buildSessionContext`)
 
@@ -648,7 +661,7 @@ Ordinary completed appends update memory and local file storage synchronously on
 - `flush()` drains async disk/storage queues and the open writer (no `fsync`); `flushSync()` drains synchronously supported work or rewrites a non-current file. It cannot confirm queued remote publication; those backends still require awaited `flush()`/drain.
 - Atomic full rewrites use storage `writeTextAtomic` with a commit guard and expected byte-size precondition; file storage stages then renames over the target, including an EPERM-safe move-aside fallback.
 - Local appends and publication share a cross-process publish lock. A changed byte size raises `SessionWriteConflictError`; lock contention raises `SessionLockError` without publishing the staged rewrite. This is not a content-hash comparison and cannot protect against non-cooperating external writers.
-- `FileSessionStorage` holds a process-owned OS lease on each session a process writes, keyed by the session id rather than the file's path, so every process that reaches one journal (through a symlink, a hard link, or after a move) meets the same lease. The lease is `pi-utils` `tryAcquireFileLock` on `<session-owners>/<session-id>`, where `<session-owners>` is `~/.omp/run/session-owners` (XDG: `$XDG_STATE_HOME/omp/run/session-owners`), shared across profiles: on Windows a named mutex, which creates no file; on Linux an open-file-description (`F_OFD_SETLK`) lock and on macOS and other Unix a `flock`, both on a sidecar in that directory. On Linux a lease whose abstract-socket name an older omp build still binds also counts as held. Only write paths claim it, so the first process to write a session owns it; opening a session to inspect it (`omp share`, `--export`, `render`) never does. Managers in one process share the lease; it is released on close or a session switch, and the kernel drops it when its process exits. Processes with different home or state directories do not meet in this lease. A plain copy of a session file keeps its id, so a process writing the copy while the original's writer is live moves to a sibling; a collab guest's replica takes its own id (`parentSession` is the host's) so it never contends with the host.
+- `FileSessionStorage` holds a process-owned OS lease on each session a process writes, keyed by the session id rather than the file's path, so every process that reaches one journal (through a symlink, a hard link, or after a move) meets the same lease. The lease is `pi-utils` `tryAcquireFileLock` on `<session-owners>/<session-id>`, where `<session-owners>` is `~/.omp/run/session-owners` (XDG: `$XDG_STATE_HOME/omp/run/session-owners`), shared across profiles: on Windows a named mutex, which creates no file; on Linux an open-file-description (`F_OFD_SETLK`) lock and on macOS and other Unix a `flock`, both on a sidecar in that directory. On Linux a lease whose abstract-socket name an older omp build still binds also counts as held. Only write paths claim it, so the first process to write a session owns it; opening a session to inspect it (`omp share`, `--export`, `render`) never does. Managers in one process share the lease; it is released on close or once a switch to another session commits. A failed or refused switch, and a reload of the same session, normally keep it. Rollback releases all of the manager's claims on the outgoing session if the journal's header now names another session. A failed switch also releases those claims if the working directory cannot be restored and the session fails closed. Another process can then claim the session. The kernel drops the lease when its process exits. Processes with different home or state directories do not meet in this lease. A plain copy of a session file keeps its id, so a process writing the copy while the original's writer is live moves to a sibling; a collab guest's replica takes its own id (`parentSession` is the host's) so it never contends with the host.
 - A process never writes a session whose lease another live process holds: its first write moves the session to a fresh sibling `<timestamp>_<new-session-id>.jsonl` in the same directory, publishes the whole in-memory transcript there once, and continues appending incrementally. The owner's file is left untouched. Like `fork`, the sibling gets a new session id with `parentSession` pointing at the old one and keeps the provider prompt-cache key, so resume-by-id, the title index, and the picker never see two files for one id. The artifacts directory is copied in the background without overwriting files the moved session has already written; its artifact manager waits for the copy before allocating ids or resolving spills, and `flush()`/`close()` await it. `local://` and `agent://` reads that bypass the artifact manager can miss pre-move files until the copy finishes.
 - `moveTo()` refuses, before anything moves or any directory is created, to move a session another live process writes or to replace a destination file whose session (by its header id) another live process writes.
 - Another program can check ownership without claiming: `isSessionLeaseHeld(sessionId)`, `omp session lease --json -- <id>...` (`{"held": [...], "unknown": [...]}`), and RPC `get_session_lease` observe the lease without taking it (an `F_OFD_GETLK` query plus a connect probe of the older abstract-socket name on Linux, `F_GETLK` on other Unix, a `\BaseNamedObjects` directory listing on Windows), so they never make a concurrent claim fork the session.
@@ -668,7 +681,7 @@ Ordinary completed appends update memory and local file storage synchronously on
 
 Before persisting entries:
 
-- Strings over 500,000 characters are truncated with `"[Session persistence truncated large content]"`, except signed/encrypted provider blocks, signature fields, validated Anthropic native web/tool-search history blocks, Anthropic server-compaction replay carriers, and Cursor server records (`cursorHistory` payloads), which must remain byte-exact for replay.
+- Strings over 500,000 characters are truncated with `"[Session persistence truncated large content]"`, except signed/encrypted provider blocks, signature fields, validated Anthropic native web/tool-search history blocks, Anthropic server-compaction replay carriers, OpenAI remote-compaction items in `preserveData.openaiRemoteCompaction` (`compactionItem` and `replacementHistory` items of type `compaction` or `compaction_summary` with non-empty `encrypted_content`), and Cursor server records (`cursorHistory` payloads), which must remain byte-exact for replay. Ordinary compaction summaries remain capped.
 - Transient `jsonlEvents` is removed.
 - If an object has both string `content` and numeric `lineCount`, line count is recomputed after truncation.
 - Image data URLs in `image_url` fields are always content-addressed in the blob store and replaced with `blob:sha256:<hash>`, regardless of length. Base64 payloads at least 1,024 characters are externalized in image `content` blocks, `images[]`, snapcompact `frames[]`, and image-generation results.
@@ -739,6 +752,6 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 - Normalizes line endings and surrounding/trailing whitespace, then deduplicates prompts across the database
 - Resubmission updates the latest timestamp/cwd/session provenance and increments `use_count`
 - `add()` writes synchronously before returning its resolved promise; failures are logged rather than thrown
-- The same DB also contains independent `session_titles` and append-only `session_recaps` tables. A session journals its idle recaps in `session_recaps` whichever session storage keeps it (`FileSessionStorage`, `SqlSessionStorage` or `RedisSessionStorage`); only an in-memory session journals none. `session_titles` indexes file-backed sessions only. Idle recaps do not enter the session JSONL or model context.
+- The same DB also contains independent `session_titles` and append-only `session_recaps` tables. A session journals its idle recaps in `session_recaps` whichever session storage keeps it (`FileSessionStorage`, `SqlSessionStorage` or `RedisSessionStorage`); only an in-memory session journals none. A session that `createAgentSession` roots in an `agentDir` other than the process one journals them in that directory's history.db (`SessionManager.getRecapJournalPath()`); its archive `recaps()` view and resumed recap line read them there, and deleting the session purges them there. The archive's session views list sessions under the process agent dir, so they read its journal. `session_titles` indexes file-backed sessions only. Idle recaps do not enter the session JSONL or model context.
 
 Use session files for conversation graph/state replay; use `HistoryStorage` for prompt history UX.

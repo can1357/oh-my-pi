@@ -47,7 +47,7 @@ async function runWorker(options: {
 	const run = ++runs;
 	const sourceId = `executor-exact-model-${run}`;
 	const agentId = `ExactModel${run}`;
-	const dir = await TempDir.create("@omp-executor-exact-model-");
+	const dir = await TempDir.create("omp-executor-exact-model-");
 	const cwd = dir.path();
 	const authStorage = await AuthStorage.create(":memory:");
 	cleanups.push(async () => {

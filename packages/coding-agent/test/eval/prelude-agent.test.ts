@@ -148,7 +148,7 @@ describe("eval js read() URI delegation", () => {
 		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
 			"\n",
 		);
-		using tmp = TempDir.createSync("@eval-prelude-spill-");
+		using tmp = TempDir.createSync("eval-prelude-spill-");
 		await Bun.write(tmp.join("7.log"), largeSpill);
 		const { sandbox, calls, run } = prelude({});
 		sandbox.__omp_helpers__ = createHelpers({
@@ -217,7 +217,7 @@ describe("eval js output() options (issue #17455)", () => {
 	}
 
 	it("selects windows, queries JSON, and formats output", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-");
+		using tmp = TempDir.createSync("eval-prelude-output-");
 		const out = await outputPrelude(tmp);
 
 		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
@@ -248,7 +248,7 @@ describe("eval js output() options (issue #17455)", () => {
 	});
 
 	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-superseded-");
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
 		const out = await outputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {

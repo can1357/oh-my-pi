@@ -13,6 +13,8 @@
  */
 import {
 	type Accessor,
+	computed,
+	effect,
 	type JSXNode,
 	type KeyEvent,
 	type PasteEvent,
@@ -135,10 +137,19 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		"deny",
 	];
 	const selected = signal("once");
-	const drafting = () => options.draft?.hasDraft() ?? false;
+	// Memoized so edits to an existing draft do not re-run the reset below; only its start does.
+	const drafting = computed(() => options.draft?.hasDraft() ?? false);
 	const strict = options.strictKeys === true;
 	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
-	const current = () => (drafting() && !strict ? "deny" : selected());
+	// Navigating while drafting lifts that: the highlight follows the selection and
+	// Enter confirms it, so arrows reach the choices instead of a forced deny.
+	const navigated = signal(false);
+	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
+	// must not turn this draft's Enter into an approval instead of a steer.
+	effect(() => {
+		if (drafting()) navigated.set(false);
+	});
+	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -167,6 +178,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const move = (delta: number) => {
 		const at = ids.indexOf(untrack(selected));
 		selected.set(ids[(at + delta + ids.length) % ids.length]!);
+		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
@@ -237,8 +249,29 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (draft && editing) {
+					// Select up/down still reach the choices while editing: an in-flight
+					// draft must not trap the highlight on deny (custom bindings honored).
+					// Strict keeps the arrows as the draft's, like every other key.
+					if (!strict) {
+						const step = bindings.matches(key, "tui.select.up")
+							? -1
+							: bindings.matches(key, "tui.select.down")
+								? 1
+								: 0;
+						if (step !== 0) {
+							move(step);
+							return true;
+						}
+					}
+					const submit = bindings.matches(key, "tui.input.submit");
+					// A navigated highlight off Deny confirms that choice; on Deny, Enter steers with the draft.
+					const highlighted = untrack(current);
+					if (submit && !strict && highlighted !== "deny") {
+						choose(highlighted);
+						return true;
+					}
 					// Strict: Enter never sends the draft, which would deny this call.
-					if (!(strict && bindings.matches(key, "tui.input.submit"))) draft.handleInput(key);
+					if (!(strict && submit)) draft.handleInput(key);
 					return true;
 				}
 				const id = selectKeyId(key);
