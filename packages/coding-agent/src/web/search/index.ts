@@ -334,7 +334,7 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
-	const selector = options.model;
+	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
 	// in; otherwise (or for `auto`) the whole configured chain runs.
 	const family =
