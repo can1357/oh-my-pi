@@ -27,7 +27,8 @@ function kindsSummary(kinds: ReadonlyMap<UnmergedKind, number>): string {
 
 export class MergeConflictWatcher {
 	#stamp: string | undefined;
-	#announced = false;
+	/** Identity of the announced conflict stop: operation, progress, and paths. */
+	#announced: string | undefined;
 
 	constructor(readonly cwd: () => string | undefined) {}
 
@@ -49,11 +50,20 @@ export class MergeConflictWatcher {
 		this.#stamp = stamp;
 		const state = await repo.mergeState(signal);
 		if (state.entries.length === 0) {
-			this.#announced = false;
+			this.#announced = undefined;
 			return undefined;
 		}
-		if (this.#announced) return undefined;
-		this.#announced = true;
+		// A rebase that stops on the next commit without any clean interval in
+		// between is a new stop, not the same one: identity includes the
+		// operation, its progress, and the paths it stopped on.
+		const identity = [
+			state.operation ?? "",
+			state.applied ?? "",
+			state.total ?? "",
+			...state.entries.map(entry => `${entry.path}:${entry.kind}`),
+		].join("\u0000");
+		if (identity === this.#announced) return undefined;
+		this.#announced = identity;
 		const kinds = new Map<UnmergedKind, number>();
 		for (const entry of state.entries) {
 			const kind = entry.kind as UnmergedKind;

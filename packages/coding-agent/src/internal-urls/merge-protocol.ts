@@ -286,17 +286,27 @@ async function pathDetailText(
 	lines.push(
 		`stages: base ${describe(entry.stages[0])}, ours ${describe(entry.stages[1])}, theirs ${describe(entry.stages[2])}`,
 	);
-	if ((kind === "content" || kind === "add-add") && entry.stages[0] && entry.stages[1] && entry.stages[2]) {
+	if ((kind === "content" || kind === "add-add") && entry.stages[1] && entry.stages[2]) {
 		const stageText = async (stage: number) => {
 			const content = await repo.mergeStageContent(entry.path, stage, signal);
-			return content.binary ? null : new TextDecoder().decode(content.bytes).split("\n").slice(0, -1);
+			if (content.binary) return null;
+			const text = new TextDecoder().decode(content.bytes);
+			// Only a terminal newline ends the last line; keep an unterminated one.
+			const lines = text.split("\n");
+			if (lines[lines.length - 1] === "") lines.pop();
+			return { lines, truncated: content.truncated };
 		};
+		// An add/add conflict has no base stage: treat it as empty.
 		const [base, ours, theirs] = await Promise.all([stageText(1), stageText(2), stageText(3)]);
-		if (base && ours && theirs) {
-			lines.push(`ours vs base: ${sideChanges(base, ours)}`);
-			lines.push(`theirs vs base: ${sideChanges(base, theirs)}`);
-			const oursSet = new Set(ours);
-			const missing = theirs.filter(line => line.trim() !== "" && !oursSet.has(line));
+		const baseLines = base?.lines ?? [];
+		if (ours && theirs) {
+			lines.push(`ours vs base: ${sideChanges(baseLines, ours.lines)}`);
+			lines.push(`theirs vs base: ${sideChanges(baseLines, theirs.lines)}`);
+			if (base?.truncated || ours.truncated || theirs.truncated) {
+				lines.push("stage stats are partial: a stage was truncated at 8 MiB");
+			}
+			const oursSet = new Set(ours.lines);
+			const missing = theirs.lines.filter(line => line.trim() !== "" && !oursSet.has(line));
 			lines.push(`theirs added lines missing from ours: ${missing.length}`);
 			for (const line of missing.slice(0, 40)) lines.push(`+${line}`);
 		}

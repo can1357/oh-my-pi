@@ -163,7 +163,21 @@ impl GitRepo {
 			});
 		}
 		if !applied.is_empty() {
-			self.stage_files(&applied)?;
+			// A staging failure (a lock held elsewhere, a filter error) leaves the
+			// worktree files written but the index untouched: name every applied
+			// path as refused with that reason instead of returning one bare
+			// error.
+			if let Err(err) = self.stage_files(&applied) {
+				let reason = format!("worktree updated but staging failed: {err}");
+				for path in &applied {
+					outcomes.retain(|outcome| outcome.path != *path);
+					outcomes.push(ResolveOutcome {
+						path:   path.clone(),
+						status: ResolveStatus::Refused,
+						reason: Some(reason.clone()),
+					});
+				}
+			}
 		}
 		Ok(MergeResolveReport { remaining: self.unmerged_entries()?.len(), outcomes })
 	}
