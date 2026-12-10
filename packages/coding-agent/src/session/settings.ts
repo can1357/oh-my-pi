@@ -1090,6 +1090,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicDumpRefusals = register({
+	id: "providers.anthropic.dumpRefusals",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Save Refused Requests",
+		description:
+			"When Claude refuses a request, save the request and the reply streamed before the refusal to ~/.omp/logs/http-400-requests/ (kept 7 days, 64 MB total); the error names the file",
+	},
+});
+
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",

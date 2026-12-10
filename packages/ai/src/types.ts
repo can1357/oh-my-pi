@@ -612,6 +612,12 @@ export interface StreamOptions {
 	 */
 	relocateDemotedReasoning?: boolean;
 	/**
+	 * Save each refused request, with the reply streamed before the refusal, to
+	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Anthropic
+	 * Messages only; other providers ignore it.
+	 */
+	dumpRefusals?: boolean;
+	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
 	 * signed summary arrives as an {@link AnthropicCompactionPayload}.

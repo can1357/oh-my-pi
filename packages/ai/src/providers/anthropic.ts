@@ -92,7 +92,11 @@ import {
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
+import {
+	appendRawHttpRequestDumpForRefusal,
+	finalizeErrorMessage,
+	type RawHttpRequestDump,
+} from "../utils/http-inspector";
 import {
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
@@ -2656,10 +2660,11 @@ const streamAnthropicOnce = (
 					openBlocks.clear();
 
 					if (output.stopReason === "aborted" || output.stopReason === "error") {
-						throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-							provider: model.provider,
-							kind: "output",
-						});
+						let message = output.errorMessage ?? "An unknown error occurred";
+						if (options?.dumpRefusals && output.stopDetails?.type === "refusal") {
+							message = await appendRawHttpRequestDumpForRefusal(message, rawRequestDump, output);
+						}
+						throw new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
 					}
 					break;
 				} catch (streamError) {

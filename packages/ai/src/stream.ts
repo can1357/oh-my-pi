@@ -1439,6 +1439,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		relocateDemotedReasoning: options?.relocateDemotedReasoning,
+		dumpRefusals: options?.dumpRefusals,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
