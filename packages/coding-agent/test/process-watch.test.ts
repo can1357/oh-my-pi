@@ -52,6 +52,7 @@ function job(id: string, command: string, output?: string): AsyncJob {
 	const now = Date.now();
 	return {
 		id,
+		generation: 0,
 		type: "bash",
 		status: "running",
 		startTime: now,
