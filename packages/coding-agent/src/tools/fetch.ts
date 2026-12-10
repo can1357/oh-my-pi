@@ -297,7 +297,7 @@ async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
 	try {
 		const tempPath = path.join(tempDir, "payload.sqlite");
 		await Bun.write(tempPath, bytes);
-		db = openSqliteReader(tempPath, { strict: true });
+		db = openSqliteReader(tempPath);
 		return renderTableList(applyListLimit(listTables(db), { limit: URL_LIST_LIMIT }).items);
 	} finally {
 		db?.close();

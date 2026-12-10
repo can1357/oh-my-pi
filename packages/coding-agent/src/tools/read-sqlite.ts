@@ -147,7 +147,7 @@ export async function readSqlite(
 
 	let db: Database | null = null;
 	try {
-		db = openSqliteReader(absolutePath, { strict: true });
+		db = openSqliteReader(absolutePath);
 		throwIfAborted(signal);
 		if (selector.kind !== "list") {
 			const output = renderSelection(db, selector, absolutePath);
