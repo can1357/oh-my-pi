@@ -224,11 +224,11 @@ function assertSupportedRootFields(parameters: TSchema, args: Record<string, unk
 }
 
 /**
- * Max consecutive schema-validation failures before the yield tool overrides validation
- * and lets non-conforming data through. The override is a safety net for schemas the
- * JTD→JSON-Schema converter cannot fully express; it should not be reached during normal
- * model retries. Three matches the existing "3 reminders" pattern elsewhere in the agent
- * runtime.
+ * Max consecutive schema-validation failures before the yield tool gives up on the schema: in
+ * strict mode it aborts the run with the schema error; otherwise it overrides validation and lets
+ * non-conforming data through. The override is a safety net for schemas the JTD→JSON-Schema
+ * converter cannot fully express; it should not be reached during normal model retries. Three
+ * matches the existing "3 reminders" pattern elsewhere in the agent runtime.
  */
 const MAX_SCHEMA_RETRIES = 3;
 
@@ -561,14 +561,16 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				}
 			}
 			if (sectionFailure && !sectionFailure.success) {
+				const strict = this.#session.outputSchemaMode === "strict";
+				const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
 				if (this.#schemaValidationFailures < MAX_SCHEMA_RETRIES) {
 					this.#schemaValidationFailures++;
 					const remaining = MAX_SCHEMA_RETRIES - this.#schemaValidationFailures;
+					const consequence = strict ? "the run is aborted" : "the schema constraint is dropped";
 					const retryHint =
 						remaining > 0
-							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before the schema constraint is dropped.`
-							: " Call yield again with the corrected shape — this is the final retry before the schema constraint is dropped.";
-					const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
+							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before ${consequence}.`
+							: ` Call yield again with the corrected shape — this is the final retry before ${consequence}.`;
 					// A whole array sent for an array field whose elements each fit.
 					const elementsHint =
 						isIncremental &&
@@ -596,6 +598,14 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					throw new Error(
 						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
 					);
+				}
+				if (strict) {
+					// A strict run never delivers data that fails its schema: end it with the violation.
+					const error = `${scope} does not match schema after ${this.#schemaValidationFailures + 1} attempt(s): ${formatAllValidationIssues(sectionFailure.issues)}.`;
+					return {
+						content: [{ type: "text", text: `Task aborted: ${error}` }],
+						details: { data: undefined, status: "aborted", error, type: yieldType },
+					};
 				}
 				schemaValidationFailureCount = this.#schemaValidationFailures + 1;
 				schemaValidationOverridden = true;
