@@ -1587,6 +1587,24 @@ export const cfgProvidersFetch = register({
 });
 
 /**
+ * Whether `web_search` offers the model a per-request `provider` argument. Its
+ * choices are the search families of the configured `web` chain; a named family
+ * runs only its own chain entries and never falls back to another engine.
+ */
+export const cfgProvidersWebSearchProviderChoice = register({
+	id: "providers.webSearchProviderChoice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Model Picks Search Engine",
+		description:
+			"Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain.",
+	},
+});
+
+/**
  * Whether `web_search` and the URL reader may use third-party services the user
  * holds no credential for. Off, they stick to configured services; a per-request
  * `omp q --model` selector still runs.
