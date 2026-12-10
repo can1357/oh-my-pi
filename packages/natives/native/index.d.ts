@@ -1148,6 +1148,8 @@ export declare class VcsGitRepo {
   logSubjects(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent one-line commits. */
   logOnelines(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
+  /** Structured commit log with optional range, path, and grep filters. */
+  logCommits(options: VcsLogOptions, signal?: unknown | undefined | null): Promise<Array<VcsLogEntry>>
   /** Commits in a range. */
   revListRange(base: string, head: string, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Best common ancestor of two revisions. */
@@ -5925,6 +5927,24 @@ export declare function vcsJoinPatches(parts: Array<string>): string
 export interface VcsLinkedWorktree {
   root: string
   primaryRoot: string
+}
+
+/** Commit log entry. */
+export interface VcsLogEntry {
+  sha: string
+  shortSha: string
+  authorName: string
+  date: string
+  subject: string
+}
+
+/** Commit log query options. */
+export interface VcsLogOptions {
+  rev?: string
+  base?: string
+  path?: string
+  grep?: string
+  limit?: number
 }
 
 /** Per-file line counts. */
