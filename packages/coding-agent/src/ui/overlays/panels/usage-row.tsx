@@ -3,10 +3,15 @@
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
  * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  * Natively the same line may close the turn's last tool card instead (role `omp.usage`).
+ * A step caption (`display.stepSummaries`) takes its own line above the metrics once it lands.
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
+import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
 import "../../styles/panels/usage-row";
 
 /** Below this a rate means nothing (cached or instant responses). */
@@ -26,6 +31,8 @@ export interface UsageRowProps {
 	readonly turnElapsedMs?: number;
 	/** The terminal's clock; 24-hour when unset. */
 	readonly hour12?: Reactive<boolean | undefined>;
+	/** The step's caption (`display.stepSummaries`), set once the caption model answers. */
+	readonly summary?: Reactive<string | undefined>;
 }
 
 /** One metric of the terminal strip: an optional icon (symbol key) and its value. */
@@ -81,12 +88,32 @@ export function usageMetrics(props: UsageRowProps): UsageMetric[] {
 	return metrics;
 }
 
-/** `role`: `omp.usage` for the line inside a tool card's body, else the turn's own row. */
-export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
+/** Leads a step caption in the accent color so the italic caption reads apart from transcript prose. */
+export const STEP_SUMMARY_MARKER = "›";
+
+/**
+ * A caption made display-safe: control sequences and line breaks stripped, cut to
+ * {@link STEP_CAPTION_MAX_WIDTH} cells. `undefined` when nothing is left to show.
+ */
+function stepCaption(summary: string | undefined): string | undefined {
+	if (!summary) return undefined;
+	return truncate(sanitizeStatusText(summary), STEP_CAPTION_MAX_WIDTH) || undefined;
+}
+
+/** A step caption as TSP spans: accent marker, then the caption in muted italics. */
+function stepSummarySpans(caption: string): TspSpan[] {
+	return [
+		{ s: "accent", t: `${STEP_SUMMARY_MARKER} ` },
+		{ s: "muted em", t: caption },
+	];
+}
+
+/** The metrics line alone: `omp.usage` inside a tool card's body, else the turn's own row (`omp.usage.turn`). */
+function MetricsRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
 	const rate = throughput(props);
 	const metrics = usageMetrics(props);
 	const shared = sharedMetrics(props).map(({ label, value }) => (label ? `${label} ${value}` : value));
-	return () => {
+	const line = (): string => {
 		const hour12 = read(props.hour12);
 		const parts = [...shared];
 		if (stamped(props)) {
@@ -96,20 +123,37 @@ export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" })
 					: stamp(props.timestamp, false).slice(11, 16),
 			);
 		}
+		return parts.join(" · ");
+	};
+	return (
+		<row
+			role={props.role ?? "omp.usage.turn"}
+			gap="none"
+			align="baseline"
+			title={() => (stamped(props) ? stamp(props.timestamp, read(props.hour12)) : undefined)}
+			term={{ metrics }}
+		>
+			<text spans={() => [{ s: "dim", t: line() }]} />
+			{rate !== undefined && [
+				<text spans={[{ s: "dim", t: " · " }]} />,
+				<rate value={Math.round(rate * 10) / 10} unit="tok/s" />,
+			]}
+		</row>
+	);
+}
+
+/** `role`: `omp.usage` for the line inside a tool card's body, else the turn's own row. */
+export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
+	const metricsRow = <MetricsRow {...props} />;
+	return () => {
+		const caption = stepCaption(read(props.summary));
+		// A caption arriving after the request ends sits above the unchanged metrics.
+		if (!caption) return metricsRow;
 		return (
-			<row
-				role={props.role ?? "omp.usage.turn"}
-				gap="none"
-				align="baseline"
-				title={stamped(props) ? stamp(props.timestamp, hour12) : undefined}
-				term={{ metrics }}
-			>
-				<text spans={[{ s: "dim", t: parts.join(" · ") }]} />
-				{rate !== undefined && [
-					<text spans={[{ s: "dim", t: " · " }]} />,
-					<rate value={Math.round(rate * 10) / 10} unit="tok/s" />,
-				]}
-			</row>
+			<col role="omp.usage.step" gap="none">
+				<text spans={stepSummarySpans(caption)} />
+				{metricsRow}
+			</col>
 		);
 	};
 }

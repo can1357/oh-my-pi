@@ -13,7 +13,7 @@ async function runSlowBashCall(
 	settings: object,
 	extraArgs: string[],
 ): Promise<{ exitCode: number; toolResult: string | undefined }> {
-	using tempDir = TempDir.createSync("@omp-print-auto-bg-");
+	using tempDir = TempDir.createSync("omp-print-auto-bg-");
 	let toolResult: string | undefined;
 	const chunk = (delta: object, finish: string | null) =>
 		`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -32,7 +32,10 @@ async function runSlowBashCall(
 					index: 0,
 					id: "call_1",
 					type: "function",
-					function: { name: "bash", arguments: JSON.stringify({ command: "sleep 2 && echo slow-finished" }) },
+					function: {
+						name: "bash",
+						arguments: JSON.stringify({ command: "sleep 0.6 && echo slow-finished", timeout: 1.3 }),
+					},
 				};
 				body = chunk({ role: "assistant", tool_calls: [call] }, null) + chunk({}, "tool_calls");
 			}
@@ -62,7 +65,6 @@ async function runSlowBashCall(
 				modelRoles: { default: "fake/m" },
 				retry: { enabled: false },
 				compaction: { enabled: false },
-				bash: { autoBackground: { enabled: true, thresholdMs: 500 } },
 				...settings,
 			}),
 		);

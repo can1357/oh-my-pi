@@ -112,6 +112,8 @@ export interface TranscriptHost {
 	replayHistory(options?: ReplayOptions): void;
 	/** Describe again the settled block holding `node` (Tern dropped its description). */
 	redescribe(node: UiNode): void;
+	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
+	renew(): void;
 }
 
 const NOT_COMPACT: Accessor<boolean> = () => false;
@@ -199,9 +201,10 @@ export class Transcript {
 	/**
 	 * Show the staged blocks in place of the shown ones, which are disposed (`preserve`: kept,
 	 * after the staged ones). Head blocks ({@link BlockOptions.head}) stay above the staged ones.
-	 * Scrollback is rebuilt when `history` asks or a removed block had rows there.
+	 * Scrollback is rebuilt when `history` asks or a removed block had rows there. `renew`: the
+	 * staged blocks are another chat (another agent's), which Tern shows from its end.
 	 */
-	commit(options?: { preserve?: boolean; history?: boolean }): void {
+	commit(options?: { preserve?: boolean; history?: boolean; renew?: boolean }): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
 		const shown = this.#shown.take();
@@ -212,6 +215,7 @@ export class Transcript {
 		const retired = !options?.preserve && previous.some(block => this.#host?.retired(block.node) ?? false);
 		this.#shown.push(...head, ...built, ...(options?.preserve ? previous : []));
 		if (!options?.preserve) for (const block of previous) block.dispose();
+		if (options?.renew) this.#host?.renew();
 		if (options?.history || retired) this.#host?.replayHistory();
 	}
 

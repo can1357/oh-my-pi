@@ -17,8 +17,12 @@
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
- * - Markers (served model, cache miss), the `↺ rewound` tag and the turn's
- *   usage line close the turn.
+ * - While the reply shows no progress, the connection line follows its
+ *   provider request (`request-line.tsx`); a settled reply whose request
+ *   retried or stalled keeps a request note among its markers.
+ * - Markers (served model, cache miss, request), the `↺ rewound` tag and the
+ *   turn's usage line close the turn; the usage line's hover adds the
+ *   request's first-token time, duration and request id.
  * - A reply that opens with an emoji reacts on the prompt before it: the
  *   emoji leaves the prose (`onReaction`).
  *
@@ -73,6 +77,9 @@ import { ImageNode } from "./image";
 import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
+import { RequestLine, RequestNote, requestDiagnostics, requestFacts, requestNote } from "./request-line";
+import type { RequestTrace } from "../../../session/request-trace";
+import { cardExpansion } from "../expansion";
 import { turnHoldEntries } from "./turn-actions";
 import type { FleetView } from "../../fleet/types";
 
@@ -143,6 +150,10 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request?: Reactive<RequestTrace | undefined>;
+	/** Show the connection line's details (the transcript-wide expand). */
+	readonly requestExpanded?: Reactive<boolean>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -589,6 +600,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	});
 
 	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
+	const requestFold = cardExpansion(model.requestExpanded ?? false);
+	const showsContent = (): boolean =>
+		reply()?.answer.content.some(
+			block =>
+				block.type === "toolCall" ||
+				hasVisibleText(block) ||
+				(block.type === "thinking" && canonicalizeMessage(block.thinking) !== ""),
+		) ?? false;
+	// A reply split around tool calls keeps its request's note on its first block.
+	const note = computed(() => {
+		const message = reply()?.raw;
+		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
+		return requestNote(message);
+	});
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
@@ -662,6 +687,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
+				} else if (act === "copy-request") {
+					const trace = read(model.request);
+					if (trace) model.onAction?.(act, requestDiagnostics(trace));
 				} else if (act === "copy-answer") {
 					const obfuscator = model.obfuscator?.();
 					const wireRefs = model.wireRefs?.();
@@ -674,8 +702,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					if (blocks?.length) model.onAction?.(act, blocks.join("\n\n"));
 				} else model.onAction?.(act);
 			}}
+			onToggle={(collapsed, event) => {
+				// Thinking sections fold themselves (see `ReplyPart`'s `onFold`).
+				if (event.key === "request") requestFold.toggle(collapsed);
+			}}
 		>
 			{() => (hosted() ? partNodes().filter(node => !isThinkingSlot(node.key())) : partNodes())}
+			<RequestLine
+				trace={() => read(model.request)}
+				content={showsContent}
+				finalized={() => flag(model.finalized, false)}
+				expanded={requestFold.expanded}
+				actions={actions}
+			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
 				return info && <ServedModelMarker info={info} />;
@@ -684,13 +723,25 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const info = read(model.cacheInvalidation);
 				return info && <CacheMissMarker info={info} />;
 			}}
+			{() => {
+				const label = note();
+				return label && <RequestNote label={label} />;
+			}}
 			{() => rewound() && <badge key="rewound" text="↺ rewound" tone="muted" role="omp.assistant.rewound-tag" />}
 			{() => {
 				const summary = usage();
 				if (!summary) return undefined;
 				const line = formatTurnUsage(summary);
+				const message = reply()?.raw;
+				const facts = message && requestFacts(message);
 				return (
-					<row key="turn-usage" role="omp.turn.usage" gap="xs" align="center" title={line.title}>
+					<row
+						key="turn-usage"
+						role="omp.turn.usage"
+						gap="xs"
+						align="center"
+						title={facts ? `${line.title} · ${facts}` : line.title}
+					>
 						{answered() &&
 							actions() && [
 								<icon
@@ -779,8 +830,12 @@ function ReplyPart(props: {
 				marks={() => {
 					const part = text();
 					if (!part) return undefined;
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native);
-					return part.marks?.length ? (fleet?.length ? [...part.marks, ...fleet] : part.marks) : fleet;
+					const own = part.marks;
+					// A mention inside one of the text's own marks stays that mark's text.
+					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
+					if (!own?.length) return fleet;
+					if (!fleet?.length) return own;
+					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
 				}}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.

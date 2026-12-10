@@ -246,7 +246,7 @@ export interface AutocompleteProvider {
 type CommandEntry = SlashCommand | AutocompleteItem;
 /** Optional behaviors for {@link CombinedAutocompleteProvider}. */
 export interface CombinedAutocompleteOptions {
-	/** Usage count per command name; higher counts rank earlier among equal text-match scores. */
+	/** Usage frecency per command name; higher values rank earlier among equal text-match scores. */
 	commandUsage?: (name: string) => number;
 }
 

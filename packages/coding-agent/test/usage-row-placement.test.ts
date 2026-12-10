@@ -8,17 +8,21 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { STEP_SUMMARY_PURPOSE } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
 import type { ToolView } from "@oh-my-pi/pi-coding-agent/ui/tools/contract";
 import { createRoot, nativeRendering, setNativeRenderingForTest, signal, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { STEP_SUMMARY_MARKER } from "../src/ui/overlays/panels/usage-row";
 import { ToolBlock, ToolCall } from "../src/ui/transcript/tool-block";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -431,5 +435,59 @@ describe("a folded card hosting its turn's thinking and usage natively", () => {
 		});
 		// A card that goes away gives both back.
 		expect([hosted(), drawn()]).toEqual([false, false]);
+	});
+});
+
+describe("UiHelpers.renderSessionContext step captions", () => {
+	const bashTurn: Message[] = [
+		assistant([{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "bun check" } }]),
+		{
+			role: "toolResult",
+			toolCallId: "b1",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			timestamp: USAGE_TS,
+			isError: false,
+		},
+	];
+
+	const CAPTION = "Ran the build checks";
+
+	/** A session holding a prompt, then `bashTurn`, with the step's caption saved. */
+	function sessionWithCaption(): SessionManager {
+		const sessionManager = SessionManager.inMemory(process.cwd());
+		sessionManager.appendMessage({ role: "user", content: "run the checks", timestamp: 1 });
+		for (const message of bashTurn) sessionManager.appendMessage(message);
+		journalCompletion(sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" })?.(
+			createAssistantMessage(CAPTION),
+		);
+		return sessionManager;
+	}
+
+	/** The usage row of `bashTurn` as rebuilt from `sessionManager`'s selected branch. */
+	function rebuiltUsageRow(sessionManager: SessionManager, stepSummaries: boolean): string | undefined {
+		const ctx = createInteractiveModeContext({
+			sessionManager,
+			settings: Settings.isolated({
+				"display.showTokenUsage": true,
+				"display.stepSummaries": stepSummaries,
+			}),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = message => helpers.addMessageToChat(message);
+		helpers.renderSessionContext({ messages: bashTurn } as SessionContext);
+		return blockTexts(ctx).find(text => text.includes(USAGE_LABEL));
+	}
+
+	it("shows the caption saved for a step on its rebuilt usage row", () => {
+		const row = rebuiltUsageRow(sessionWithCaption(), true);
+		expect(row).toContain(`${STEP_SUMMARY_MARKER} ${CAPTION}`);
+		expect(row).toContain(USAGE_TS_LABEL);
+	});
+
+	it("leaves the usage row bare while display.stepSummaries is off", () => {
+		const row = rebuiltUsageRow(sessionWithCaption(), false);
+		expect(row).toContain(USAGE_TS_LABEL);
+		expect(row).not.toContain(CAPTION);
 	});
 });

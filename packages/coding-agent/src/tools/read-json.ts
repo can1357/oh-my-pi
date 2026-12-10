@@ -457,6 +457,7 @@ export async function readJson(
 	resolvedJsonPath: ResolvedJsonReadPath | ResolvedJsonReadResource,
 	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 
@@ -469,7 +470,7 @@ export async function readJson(
 
 	let queryOutput: string;
 	if ("content" in resolvedJsonPath) {
-		await using scratch = await TempDir.create("@omp-read-json-");
+		await using scratch = await TempDir.create("omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
 		queryOutput = await executeJsonQuery(inputPath, resolvedJsonPath.selector, signal);
@@ -487,6 +488,7 @@ export async function readJson(
 				sourcePath: file?.absolutePath,
 				sourceInternal: resource?.url,
 				entityLabel: "JSON query output",
+				programmatic,
 				immutable: true,
 			});
 		}
