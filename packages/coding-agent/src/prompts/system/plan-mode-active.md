@@ -107,6 +107,7 @@ Review options:
 - **Approve and execute** — fresh context (session cleared).
 - **Approve and compact context** — discussion distilled, then executes here.
 - **Approve and keep context** — executes here with exploration history.
+- **Approve and prewalk** — keeps exploration context; starts on the planning model and hands off after `todo` + first edit.
 - **Save** — copies the plan to a chosen path; the review stays open.
 
 All require self-contained file.
