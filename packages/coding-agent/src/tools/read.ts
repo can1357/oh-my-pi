@@ -1560,6 +1560,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
+		const rawRev =
+			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
@@ -1575,6 +1577,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const key = approvalTargetKey(this.session.cwd, selectorless);
 		if (key === undefined) return undefined;
+		if (rawRev) return [`git-rev://${encodeURIComponent(rawRev)}/${key}`];
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
@@ -2521,7 +2524,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const imageQuestion = splitImageQuestionTarget(rawPath);
 		const readPath = imageQuestion.path;
 		const question = imageQuestion.question;
-		const { path: rawBasePath, sel } = splitPathAndSel(readPath);
+		const gitRev = await resolveGitRev(this.session, rev, signal);
+		const literalAbs = path.resolve(this.session.cwd, expandPath(readPath));
+		const literalRel = toRepoRelPath(gitRev.repoRoot, literalAbs);
+		const literalEntry =
+			literalRel !== "" ? await gitRev.repo.treeEntryInfo(gitRev.commitSha, literalRel, signal) : null;
+		const { path: rawBasePath, sel } = literalEntry ? { path: readPath, sel: undefined } : splitPathAndSel(readPath);
 		if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
 			throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
 		}
@@ -2535,12 +2543,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError("Cannot use :conflicts selector with `rev`.");
 		}
 
-		const gitRev = await resolveGitRev(this.session, rev, signal);
 		const expandedBase = expandPath(rawBasePath);
 		const absPath = path.resolve(this.session.cwd, expandedBase);
-		const rel = toRepoRelPath(gitRev.repoRoot, absPath);
+		const rel = literalEntry ? literalRel : toRepoRelPath(gitRev.repoRoot, absPath);
 
-		const entry = await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal);
+		const entry = literalEntry ?? (await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal));
 		if (!entry) {
 			throw new ToolError(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
 		}
@@ -2596,11 +2603,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						entityLabel: "file",
 						sourcePath: undefined,
 						programmatic,
+						ignoreResultLimits: programmatic && isRawSelector(parsedSel),
 					});
 				}
 				const encodedRel = rel.split("/").map(encodeURIComponent).join("/");
 				const backing = await writeResourceBackingFile(
-					`git-rev://${gitRev.commitSha}/${encodedRel}`,
+					`git-rev://${gitRev.commitSha}/${crypto.randomUUID()}/${encodedRel}`,
 					blob.data,
 					contentTypeForPath(rel),
 				);
