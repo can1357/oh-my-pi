@@ -5,13 +5,17 @@
  * `global.anthropic.claude-fable-5-1`, `claude-fable-5-1-high`, `k3`), so an
  * index keyed by exact id leaves most of the picker blank.
  *
+ * Rows are indexed per classified identity: a provider-scoped override can
+ * make one id name two models, and neither may score the other.
+ *
  * Resolution order, first hit wins:
- * 1. exact lowercased id;
+ * 1. exact lowercased id, under the row's own identity first, else one that
+ *    does not contradict it; fields that hit lacks come from the taxonomy
+ *    logical id when one is set;
  * 2. candidate ids derived from the wire id (namespace and dotted vendor/region
  *    prefixes, bracket affixes, date/`vN:0` suffixes, declared markers, the
  *    taxonomy logical id) compared on a dot/colon-folded bare name, accepted
  *    only when the classified identities agree.
- *
  * Fields still missing after that (`int`, `tps`) are filled from the dated
  * snapshot the id aliases: a bare `deepseek-v4.1-flash` inherits the score of
  * `deepseek-v4.1-flash-1017` when that is the only dated snapshot of the bare
@@ -135,7 +139,8 @@ interface ResolvedMetricsTagged {
 export class CatalogMetricsIndex {
 	/** Lowercased id → one entry per distinct identity among the rows carrying that id. */
 	#exact = new Map<string, ExactEntry[]>();
-	#canonical = new Map<string, ScoredEntry>();
+	/** Canonical key → one entry per agreeing identity among the rows under that key. */
+	#canonical = new Map<string, ScoredEntry[]>();
 	#scoredClasses = new Set<string>();
 	/** Bare canonical key → canonical key of its sole dated snapshot; null once a second snapshot appears. */
 	#snapshots = new Map<string, string | null>();
@@ -164,9 +169,9 @@ export class CatalogMetricsIndex {
 			else this.#exact.set(exactKey, [{ metrics, identity: model.identity }]);
 
 			const canonical = canonicalKey(model.id);
-			const scored = this.#canonical.get(canonical);
-			if (!scored) {
-				this.#canonical.set(canonical, { ...metrics, identity: model.identity });
+			const scoredEntries = this.#canonical.get(canonical);
+			if (!scoredEntries) {
+				this.#canonical.set(canonical, [{ ...metrics, identity: model.identity }]);
 				if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
 			} else if (scored.int === undefined || scored.tps === undefined) {
 				this.#canonical.set(canonical, { ...metrics, ...scored });
@@ -242,11 +247,15 @@ export class CatalogMetricsIndex {
 		return fallback?.metrics;
 	}
 
-	/** Scored entry under `key`, or under the sole dated snapshot `key` aliases when `viaSnapshot`. */
-	#lookup(key: string, viaSnapshot: boolean): ScoredEntry | undefined {
-		if (!viaSnapshot) return this.#canonical.get(key);
-		const snapshot = this.#snapshots.get(key);
-		return snapshot ? this.#canonical.get(snapshot) : undefined;
+	/** Scored entry under `key` (or under the sole dated snapshot `key` aliases when `viaSnapshot`) whose identity agrees with `identity`. */
+	#lookup(key: string, identity: ModelIdentity, viaSnapshot: boolean): ScoredEntry | undefined {
+		const resolvedKey = viaSnapshot ? this.#snapshots.get(key) : key;
+		const entries = resolvedKey ? this.#canonical.get(resolvedKey) : undefined;
+		if (!entries) return undefined;
+		return (
+			entries.find(entry => sameIdentity(entry.identity, identity) && identitiesAgree(identity, entry.identity)) ??
+			entries.find(entry => identitiesAgree(identity, entry.identity))
+		);
 	}
 
 	#resolveId(id: string, identity: ModelIdentity, viaSnapshot: boolean): ScoredEntry | undefined {
@@ -257,14 +266,14 @@ export class CatalogMetricsIndex {
 			if (!trimmed) return undefined;
 			// getReferenceCandidateIds starts with the trimmed wire id, before any expansion.
 			const firstKey = canonicalKey(trimmed);
-			const first = this.#lookup(firstKey, viaSnapshot);
-			if (first && identitiesAgree(identity, first.identity)) return first;
+			const first = this.#lookup(firstKey, identity, viaSnapshot);
+			if (first) return first;
 			keys = metricCandidateKeys(id, firstKey);
 			start = 1;
 		}
 		for (let index = start; index < keys.length; index++) {
-			const scored = this.#lookup(keys[index], viaSnapshot);
-			if (scored && identitiesAgree(identity, scored.identity)) return scored;
+			const scored = this.#lookup(keys[index], identity, viaSnapshot);
+			if (scored) return scored;
 		}
 		return undefined;
 	}
