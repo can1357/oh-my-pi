@@ -15,7 +15,7 @@
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- A subagent's recorded `yield` is no longer superseded when the only background result that arrives after it is a passive (observe-only) job's, so the run no longer spends reminder turns re-yielding or fails for it, and its wait notice lists only jobs that hold the run ([#22457](https://github.com/can1357/oh-my-pi/pull/22457) by [@Dangerboi](https://github.com/Dangerboi))
+- A subagent's recorded `yield` is no longer superseded when the only background result that arrives after it is a passive (observe-only) job's, so the run no longer spends reminder turns re-yielding or fails for it, and the notice it gets about running jobs lists only those that hold the run ([#22457](https://github.com/can1357/oh-my-pi/pull/22457) by [@Dangerboi](https://github.com/Dangerboi))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 
 ## [19.4.11] - 2026-12-10
