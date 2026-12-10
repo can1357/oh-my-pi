@@ -48,6 +48,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
+import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -1977,6 +1978,7 @@ export class AcpAgent implements Agent {
 			if (!forked) {
 				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
+			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
@@ -2000,6 +2002,7 @@ export class AcpAgent implements Agent {
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
+			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
@@ -2674,7 +2677,7 @@ export class AcpAgent implements Agent {
 		return session.getPlanModeState()?.enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID;
 	}
 
-	async #applyModeChange(record: ManagedSessionRecord, modeId: string): Promise<void> {
+	async #applyModeChange(record: ManagedSessionRecord, modeId: string, approvedPlanFilePath?: string): Promise<void> {
 		const session = record.session;
 		const availableModes = this.#getAvailableModes(session);
 		if (!availableModes.some(mode => mode.id === modeId)) {
@@ -2682,9 +2685,10 @@ export class AcpAgent implements Agent {
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
 			const previous = session.getPlanModeState();
+			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
 				enabled: true,
-				planFilePath: previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL,
+				planFilePath,
 				workflow: previous?.workflow ?? "parallel",
 				reentry: previous !== undefined,
 			});
@@ -2693,12 +2697,61 @@ export class AcpAgent implements Agent {
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
-			if (!previous?.enabled) await this.#syncPlanModel(record);
+			if (previous?.enabled) return;
+			// Journal the pre-plan selection like the TUI so a reopened session can return to it.
+			const prePlan =
+				record.prePlanModel ??
+				(session.model && session.settings.getModelRole("plan")
+					? { model: session.model, thinkingLevel: session.configuredThinkingLevel() }
+					: undefined);
+			session.sessionManager.appendModeChange("plan", {
+				planFilePath,
+				...(prePlan
+					? {
+							prePlanModelIdentity: formatModelStringWithRouting(prePlan.model),
+							...(prePlan.thinkingLevel !== undefined ? { prePlanThinkingLevel: prePlan.thinkingLevel } : {}),
+						}
+					: {}),
+			});
+			await this.#syncPlanModel(record);
 		} else {
+			const wasPlanning = session.getPlanModeState()?.enabled === true;
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
+			if (wasPlanning || approvedPlanFilePath) {
+				session.sessionManager.appendModeChange(
+					"none",
+					approvedPlanFilePath ? { approvedPlanFilePath } : undefined,
+				);
+			}
 			await this.#syncPlanModel(record);
 		}
+	}
+
+	/**
+	 * ACP reopens every session in Default mode. A session journaled in plan mode would otherwise come back on the
+	 * plan model with nothing left to return from, so restore the journaled pre-plan selection and record the exit.
+	 */
+	async #leaveJournaledPlanMode(session: AgentSession): Promise<void> {
+		const { mode, modeData } = session.sessionManager.buildSessionContext();
+		if (mode !== "plan") return;
+		const identity = modeData?.prePlanModelIdentity;
+		const model =
+			typeof identity === "string" ? resolveExactModelIdentity(identity, session.modelRegistry) : undefined;
+		if (model) {
+			const thinkingLevel =
+				typeof modeData?.prePlanThinkingLevel === "string"
+					? parseConfiguredThinkingLevel(modeData.prePlanThinkingLevel)
+					: undefined;
+			try {
+				if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
+				else await session.setModelTemporary(model, thinkingLevel);
+			} catch (error) {
+				// Keep the session loadable when the pre-plan model lost its credentials.
+				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
+			}
+		}
+		session.sessionManager.appendModeChange("none");
 	}
 
 	#syncPlanModel(record: ManagedSessionRecord): Promise<void> | undefined {
@@ -2817,8 +2870,7 @@ export class AcpAgent implements Agent {
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
-		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID);
-		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
+		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID, planFilePath);
 		let autosaveFailed = false;
 		try {
 			await autosaveApprovedPlan({
