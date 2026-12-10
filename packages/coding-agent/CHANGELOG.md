@@ -16,7 +16,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
-- A large rich-text paste holding images (e.g. Discord messages copied from a browser) asks once what to do with all of its text: "Attach as local file" saves every message with `[image N]` where each image stood instead of only the text before the first image, and the images still attach after it; a page's blank placeholder images (a picture it had not loaded yet) are left out instead of attaching a solid grey box
+- A large rich-text paste holding images (e.g. Discord messages copied from a browser) asks once what to do with all of its text: "Attach as local file" saves every message with `[image N]` where each image stood instead of only the text before the first image, and the images still attach after it; a page's blank placeholder images (a picture it had not loaded yet) are left out instead of attaching a solid grey box ([#22490](https://github.com/can1357/oh-my-pi/pull/22490) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.11] - 2026-12-10
 
