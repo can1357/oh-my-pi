@@ -11,9 +11,10 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
+import { ForeignToolTranslator } from "./foreign-tools";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -175,6 +176,20 @@ async function readJsonLines(filePath: string): Promise<Record<string, unknown>[
 	return records;
 }
 
+/**
+ * A rollout's records. Codex compresses a finished rollout to `<name>.jsonl.zst` while its state index keeps
+ * naming `<name>.jsonl`, so a missing `.jsonl` is read from its compressed copy.
+ */
+async function readRollout(filePath: string): Promise<Record<string, unknown>[]> {
+	try {
+		return await readJsonLines(filePath);
+	} catch (error) {
+		if (!isEnoent(error) || filePath.endsWith(".zst")) throw error;
+		return await readJsonLines(`${filePath}.zst`);
+	}
+}
+
+/** Rollout files under `directory`, plain or compressed; a compressed copy beside its plain rollout is skipped. */
 async function rolloutFiles(directory: string): Promise<string[]> {
 	let entries: fs.Dirent[];
 	try {
@@ -182,18 +197,22 @@ async function rolloutFiles(directory: string): Promise<string[]> {
 	} catch {
 		return [];
 	}
+	const names = new Set<string>();
+	for (const entry of entries) names.add(entry.name);
 	const files: string[] = [];
 	for (const entry of entries) {
 		const child = path.join(directory, entry.name);
 		if (entry.isDirectory()) files.push(...(await rolloutFiles(child)));
-		else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(child);
+		else if (!entry.isFile()) continue;
+		else if (entry.name.endsWith(".jsonl")) files.push(child);
+		else if (entry.name.endsWith(".jsonl.zst") && !names.has(entry.name.slice(0, -".zst".length))) files.push(child);
 	}
 	return files;
 }
 
 function rolloutId(filePath: string): string {
-	const match = /([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i.exec(filePath);
-	return match?.[1] ?? path.basename(filePath, ".jsonl");
+	const match = /([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl(?:\.zst)?$/i.exec(filePath);
+	return match?.[1] ?? path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/, "");
 }
 
 async function stateDatabasePath(root: string): Promise<string | undefined> {
@@ -270,6 +289,13 @@ function convertedResponseItem(
 				timestamp,
 			},
 		};
+	}
+	if (type === "local_shell_call") {
+		const callId = stringField(payload, "call_id") ?? stringField(payload, "id");
+		if (!callId || !isRecord(payload.action)) return undefined;
+		toolNames.set(callId, "local_shell");
+		const call: ToolCall = { type: "toolCall", id: callId, name: "local_shell", arguments: payload.action };
+		return { message: assistantMessage([call], timestamp, model, "toolUse") };
 	}
 	if (type === "web_search_call" || type === "tool_search_call") {
 		const callId = stringField(payload, "call_id") ?? stringField(payload, "id");
@@ -405,6 +431,18 @@ function convertedEvent(
 	return undefined;
 }
 
+/** The file changes of each applied patch (`patch_apply_end`), by call id: what the patch result's diff is drawn from. */
+function patchChanges(records: Record<string, unknown>[]): Map<string, unknown> {
+	const changes = new Map<string, unknown>();
+	for (const record of records) {
+		if (record.type !== "event_msg" || !isRecord(record.payload) || record.payload.type !== "patch_apply_end")
+			continue;
+		const callId = stringField(record.payload, "call_id");
+		if (callId) changes.set(callId, record.payload.changes);
+	}
+	return changes;
+}
+
 function canonicalTexts(records: Record<string, unknown>[]): {
 	users: Set<string>;
 	assistants: Set<string>;
@@ -535,7 +573,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 		if (info.source !== "codex") throw new Error(`Cannot load ${info.source} session with CodexSessionStore`);
 		let records: Record<string, unknown>[];
 		try {
-			records = await readJsonLines(info.path);
+			records = await readRollout(info.path);
 		} catch (error) {
 			throw new Error(`Unable to read Codex session ${info.id} at ${info.path}`, { cause: error });
 		}
@@ -605,6 +643,8 @@ export class CodexSessionStore implements ForeignSessionStore {
 			if (item.title) title = item.title;
 		}
 
+		const tools = new ForeignToolTranslator(this.source);
+		const patches = patchChanges(records);
 		let parentId: string | null = null;
 		let ordinal = 0;
 		for (const item of converted) {
@@ -612,12 +652,16 @@ export class CodexSessionStore implements ForeignSessionStore {
 			const timestamp = new Date(item.message?.timestamp ?? item.timestamp ?? fallbackTimestamp).toISOString();
 			let entry: SessionEntry | undefined;
 			if (item.message) {
+				const { message } = item;
 				const messageEntry: SessionMessageEntry = {
 					type: "message",
 					id,
 					parentId,
 					timestamp,
-					message: item.message,
+					message: tools.message(
+						message,
+						message.role === "toolResult" ? patches.get(message.toolCallId) : undefined,
+					),
 				};
 				entry = messageEntry;
 			} else if (item.model) {
