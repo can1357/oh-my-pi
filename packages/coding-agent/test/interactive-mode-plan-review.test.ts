@@ -1493,7 +1493,7 @@ describe("InteractiveMode plan review rendering", () => {
 		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
 		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
-		const planRole = plan ? { plan } : {};
+		const planRole: Record<string, string> = plan ? { plan } : {};
 		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
 		stubPrompt();
