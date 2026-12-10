@@ -35,6 +35,8 @@ There is no `env` input. Every command and named service also gets `PI_SESSION_I
 
 Without `name`, `pty`, or a client terminal, commands run in the embedded bash engine (bash 5.3 semantics), even when `shellPath` points to PowerShell or another external shell. `shellPath` selects the external shell for named services, supported terminal routes, and interactive `!` commands; a bash path may still supply environment and rc snapshots to the embedded session. To use PowerShell syntax in a plain tool call, invoke `pwsh -Command '...'` explicitly, quoting so the embedded shell preserves PowerShell's `$` variables.
 
+Named services run in the external shell under the launch broker, not the embedded engine. Pi's in-process builtins (including `o2ctl`) and mounted tool commands are not injected into that shell. Run `o2ctl services` in a separate ordinary embedded bash call, when available, or stop the service with `write proc://<name>/kill`.
+
 Named service example:
 
 ```json
