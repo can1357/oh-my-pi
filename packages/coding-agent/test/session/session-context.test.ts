@@ -124,18 +124,25 @@ describe("buildSessionContext experimental rollover", () => {
 			const expected = [request, permission, method, ...(scenario === "cancel B" ? [cancellation] : [])];
 			expect(userOrder(messages)).toEqual(expected);
 			const noteAt = messages.findIndex(
-				message => message.role === "custom" && JSON.stringify(message.content).includes("B is waiting for permission."),
+				message =>
+					message.role === "custom" && JSON.stringify(message.content).includes("B is waiting for permission."),
 			);
 			const permissionAt = messages.findIndex(message => message.role === "user" && message.content === permission);
 			expect(noteAt).toBeGreaterThanOrEqual(0);
 			expect(noteAt).toBeLessThan(permissionAt);
 			if (scenario === "cancel B") {
-				const wrapped = wrapSteeringForModel(messages).find(
-					message => message.role === "user" && typeof message.content === "string" && message.content.includes(cancellation),
-				);
-				expect(typeof wrapped?.content === "string" ? wrapped.content : "").toContain(
-					"supersedes conflicting prior instructions",
-				);
+				let envelope = "";
+				for (const message of wrapSteeringForModel(messages)) {
+					if (
+						message.role === "user" &&
+						typeof message.content === "string" &&
+						message.content.includes(cancellation)
+					) {
+						envelope = message.content;
+						break;
+					}
+				}
+				expect(envelope).toContain("supersedes conflicting prior instructions");
 			}
 		},
 	);
