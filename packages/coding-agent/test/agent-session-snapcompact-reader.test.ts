@@ -320,7 +320,8 @@ describe("snapcompact archive read by another model", () => {
 		},
 	);
 
-	it("does not serve a cached dense-middle render to a reader whose dense shape forbids it", async () => {
+	/** A session on a 2048px `8on22-bw` reader with no dense cutoff, its overflowing archive read once (128-row middle). */
+	async function warmDenseMiddle() {
 		const sessionManager = SessionManager.inMemory();
 		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept.", timestamp: Date.now() });
 		const text = Array.from({ length: 8_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n");
@@ -332,7 +333,6 @@ describe("snapcompact archive read by another model", () => {
 		});
 		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept." }]));
 		const { identity: _id, ...base } = getBundledModel("google", "gemini-3.5-flash")!;
-		const geminiNeon = buildModel({ ...base, provider: "google-custom", id: "gemini-4-neon" });
 		const gemma = buildModel({
 			...base,
 			provider: "google-custom",
@@ -343,21 +343,33 @@ describe("snapcompact archive read by another model", () => {
 			"compaction.enabled": false,
 			"contextPromotion.enabled": false,
 		});
-		await session.prompt("Warm.");
-		expect(requestContent(mock.calls.at(-1)?.context.messages).text).toContain("up to 128 rows tall");
-		await session.setModel(geminiNeon);
-		await session.prompt("Read.");
-		const geminiText = requestContent(mock.calls.at(-1)?.context.messages).text;
-		expect(geminiText).toContain("up to 93 rows tall");
-		expect(geminiText).not.toContain("128 rows tall");
-		// Updating the cascade cutoff for a custom provider must invalidate `#shapedViewKey` for the same reader.
-		await session.setModel(gemma);
-		setRuntimeProviderRule("google-custom", { "snapcompact-dense-max-frame-size": 1568 });
+		const statedRows = async (prompt: string) => {
+			await session.prompt(prompt);
+			return requestContent(mock.calls.at(-1)?.context.messages).text.match(/up to \d+ rows tall/g);
+		};
+		expect(await statedRows("Warm.")).toEqual(["up to 93 rows tall", "up to 128 rows tall"]);
+		return { session, statedRows, base };
+	}
+
+	it("does not serve a cached dense-middle render to a reader whose dense shape forbids it", async () => {
+		const { session, statedRows, base } = await warmDenseMiddle();
+		await session.setModel(buildModel({ ...base, provider: "google-custom", id: "gemini-4-neon" }));
+		expect(await statedRows("Read.")).toEqual(["up to 93 rows tall"]);
+	});
+
+	it("re-renders for a dense cutoff its provider registers later, even when the rule changes mid-render", async () => {
+		const { statedRows } = await warmDenseMiddle();
+		const cutoff = { "snapcompact-dense-max-frame-size": 1568 };
+		setRuntimeProviderRule("google-custom", cutoff);
 		try {
-			await session.prompt("After cutoff.");
-			const updatedGemmaText = requestContent(mock.calls.at(-1)?.context.messages).text;
-			expect(updatedGemmaText).toContain("up to 93 rows tall");
-			expect(updatedGemmaText).not.toContain("128 rows tall");
+			const render = snapcompact.compact;
+			vi.spyOn(snapcompact, "compact").mockImplementationOnce((...args) => {
+				setRuntimeProviderRule("google-custom", undefined);
+				return render(...args);
+			});
+			await statedRows("Rule dropped mid-render.");
+			setRuntimeProviderRule("google-custom", cutoff);
+			expect(await statedRows("After cutoff.")).toEqual(["up to 93 rows tall"]);
 		} finally {
 			setRuntimeProviderRule("google-custom", undefined);
 		}
