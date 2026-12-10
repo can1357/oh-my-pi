@@ -348,6 +348,13 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it("exits 4 without a result when a valid yield is recorded but a job still holds the run and async.printWake is off", async () => {
+		const { code } = await runWithJob(holdUntilCancelled, { printWake: false });
+		expect(code).toBe(4);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("async.printWake is off");
+	});
+
 	it("exits 1 without a result when --max-time ends the wait on a job that holds the run after a yield", async () => {
 		const { code } = await runWithJob(holdUntilCancelled, { deadline: Date.now() + 300 });
 		expect(code).toBe(1);

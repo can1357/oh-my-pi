@@ -690,7 +690,13 @@ async function runPrintModeCore(
 	let schemaResult: string | undefined;
 	let schemaFailed = false;
 	if (schemaRun && answered && !signalTeardownActive()) {
-		if (!yielded) {
+		if (!printWake && session.isRunActive) {
+			// A background result may still supersede the recorded yield, and nothing waits for it.
+			schemaFailed = true;
+			writeStderrLine(
+				"Error: the run is still waiting on background jobs and async.printWake is off; pass --wait-async to wait for them.",
+			);
+		} else if (!yielded) {
 			schemaFailed = true;
 			writeStderrLine("Error: the run ended without a yield result.");
 		} else {
