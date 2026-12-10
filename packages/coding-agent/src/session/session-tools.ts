@@ -273,6 +273,12 @@ interface SystemPromptPreparation {
 	commit?(): boolean;
 }
 
+/** How a base-prompt rebuild publishes ({@link SessionTools.refreshBaseSystemPrompt}). */
+export interface BaseSystemPromptRefreshOptions {
+	onPublished?: () => void;
+	memoryRepair?: boolean;
+}
+
 export interface MountedMCPToolRouteSource {
 	readonly name: string;
 	readonly mcpServerName?: unknown;
@@ -3117,12 +3123,9 @@ export class SessionTools {
 	 * renders memory into a fixed prompt. An active per-turn override the repair
 	 * cannot vouch for stays as it is, and its turn stays refused.
 	 */
-	refreshBaseSystemPrompt(
-		commitIf?: () => boolean,
-		options?: { onPublished?: () => void; memoryRepair?: boolean },
-	): Promise<void> {
+	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BaseSystemPromptRefreshOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			const prepared = await this.#prepareBaseSystemPrompt(undefined, options?.onPublished, options?.memoryRepair);
+			const prepared = await this.#prepareBaseSystemPrompt(undefined, options);
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
 		});
@@ -3135,8 +3138,7 @@ export class SessionTools {
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
-		onPublished?: () => void,
-		memoryRepair = false,
+		{ onPublished, memoryRepair = false }: BaseSystemPromptRefreshOptions = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || isCurrent?.() === false) return;
 		if (!this.#rebuildSystemPrompt) {

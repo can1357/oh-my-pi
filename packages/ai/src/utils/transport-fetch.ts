@@ -30,7 +30,7 @@ type TransportFetch = FetchImpl & {
 };
 
 /** Whether `fetchImpl` was built by {@link transportFetch}. */
-export function isTransportFetch(fetchImpl: FetchImpl | undefined): boolean {
+function isTransportFetch(fetchImpl: FetchImpl | undefined): boolean {
 	return (fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH] !== undefined;
 }
 

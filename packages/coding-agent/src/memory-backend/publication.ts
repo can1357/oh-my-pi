@@ -1,5 +1,7 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 
+// The session's branch records the snapshot its prompt was built from, so a resumed
+// process reuses it instead of rereading files another session may have changed.
 export const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
 
 /** The canonical manager owns clear admission, including reads made before AgentSession exists. */

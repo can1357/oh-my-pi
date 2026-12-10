@@ -3564,9 +3564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sharedInstructions: config.advisorSharedInstructions,
 			sharedMaxNotesPerUpdate: config.advisorSharedMaxNotesPerUpdate,
 			contextPrompt: config.advisorContextPrompt,
-			memoryPrompt: isPublishedMemoryCurrent(this, this.#tools.memoryPublication)
-				? config.advisorMemoryPrompt
-				: undefined,
+			memoryPrompt: this.#currentAdvisorMemory(config.advisorMemoryPrompt),
 			configs: config.advisorConfigs,
 			configWarnings: config.advisorConfigWarnings,
 			configDir: config.advisorConfigDir,
@@ -9118,10 +9116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild; `onPublished` runs in the
 	 * turn the rebuild's render becomes the base prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
 	 */
-	refreshBaseSystemPrompt(
-		commitIf?: () => boolean,
-		options?: { onPublished?: () => void; memoryRepair?: boolean },
-	): Promise<void> {
+	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: { onPublished?: () => void }): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
 	}
 
@@ -11089,6 +11084,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#memory.ensurePublishedMemory(signal);
 			} catch (error) {
+				// An aborted or superseded preparation is cancelled, not refused: only a current one's failure is live.
+				if (!isCurrent()) return cancelled;
 				// A refused queued delivery is restored to its queue; the settle drain must not reclaim it at once.
 				if (origin === "queued" && error instanceof MemoryPublicationError) this.#queuedMessageDrainBlocked = true;
 				throw error;
@@ -15998,9 +15995,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} does not support tools: false for ephemeral turns because its transport requires native tools.`,
 			);
 		}
+		const memoryReady = await this.#memory.prepareMemoryRequest(args.signal);
 		// Images, those of earlier side turns too, get a prompt's handling: normalized for the model. The
 		// provider-context transform describes them for a text-only one.
-		const memoryReady = await this.#memory.prepareMemoryRequest(args.signal);
 		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
 		const history = args.history && (await this.#prepareSideHistory(args.history));
 		assertEphemeralTurnReady();
@@ -18745,9 +18742,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * build (compaction, reset, toggle) — see `SessionAdvisors#setMemoryPrompt`.
 	 */
 	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void {
-		this.#advisors.setMemoryPrompt(
-			isPublishedMemoryCurrent(this, this.#tools.memoryPublication) ? memoryPrompt : undefined,
-		);
+		this.#advisors.setMemoryPrompt(this.#currentAdvisorMemory(memoryPrompt));
+	}
+
+	/** `memoryPrompt` while the published memory is current; advisors get no memory from a stale render. */
+	#currentAdvisorMemory(memoryPrompt: string | undefined): string | undefined {
+		return isPublishedMemoryCurrent(this, this.#tools.memoryPublication) ? memoryPrompt : undefined;
 	}
 
 	/**

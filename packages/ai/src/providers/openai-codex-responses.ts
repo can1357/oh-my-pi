@@ -758,7 +758,7 @@ interface CodexRequestSetup {
 	 * The caller's `beforeDispatch`, checked once at each actual WebSocket send or attachment and each HTTP attempt,
 	 * for normal turns and native compaction alike; a thrown refusal ends the request unsent.
 	 */
-	admitDispatch?: () => void;
+	beforeDispatch?: () => void;
 	onDispatchRefusal?: (error: unknown) => void;
 }
 
@@ -1275,7 +1275,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		firstEventTimeoutMs,
 		websocketIdleTimeoutMs,
 		websocketFirstEventTimeoutMs,
-		admitDispatch: options?.beforeDispatch,
+		beforeDispatch: options?.beforeDispatch,
 	};
 }
 
@@ -1794,7 +1794,7 @@ async function openCodexWebSocketTransport(
 						onSseEvent,
 						onOwned,
 						releaseReservation,
-						requestSetup.admitDispatch,
+						requestSetup.beforeDispatch,
 						requestSetup.onDispatchRefusal,
 					),
 					requestBodyForState: cloneJsonTree(requestContext.transformedBody),
@@ -1892,7 +1892,7 @@ async function openCodexWebSocketTransport(
 			onSseEvent,
 			onOwned,
 			releaseReservation,
-			requestSetup.admitDispatch,
+			requestSetup.beforeDispatch,
 			requestSetup.onDispatchRefusal,
 		);
 		return {
@@ -1951,7 +1951,7 @@ async function openCodexSseTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
-	const admit = requestSetup.admitDispatch;
+	const admit = requestSetup.beforeDispatch;
 	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal
 	// aborts the request, so the retry loop stops instead of retrying it as a network failure.
 	const fence =

@@ -18,6 +18,7 @@ import {
 	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import * as publication from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
@@ -27,6 +28,7 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
@@ -35,6 +37,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useSessionHarness } from "./helpers/agent-session-9";
+import { writeLocalUrl } from "./helpers/agent-session-8";
 import { until } from "./helpers/tcodingagen21";
 
 const authStorage = createInMemoryAuthStorage();
@@ -266,6 +269,85 @@ function sessionOn(agent: Agent): AgentSession {
 		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "memory.backend": "local" }),
 		modelRegistry,
 	});
+}
+
+const PLAN_URL = "local://approved-plan.md";
+const PLAN_MARKER = "APPROVED-PLAN-MARKER";
+const CANCELLED_PROMPT = "Prompt cancelled during its memory wait.";
+const QUEUED_FOLLOW_UP = "Follow-up queued behind the cancelled prompt.";
+
+/** Approves a plan for `advised`: the next prompt it delivers carries the plan, once. */
+function approvePlan(advised: AgentSession): void {
+	writeLocalUrl(advised.sessionManager, PLAN_URL, `# Approved Plan\n\n${PLAN_MARKER}\n`);
+	advised.setPlanReferencePath(PLAN_URL);
+}
+
+/** Each prompt `advised` hands back unsent, as the host's dropped-prompt handler receives it. */
+function droppedPrompts(advised: AgentSession): DroppedPrompt[] {
+	const dropped: DroppedPrompt[] = [];
+	advised.setPromptDropped(prompt => void dropped.push(prompt));
+	return dropped;
+}
+
+/**
+ * Leaves the memory of `advised` pending: a clear still removing its files, or, after a finished clear, the repair's
+ * render. `entered` resolves when a request's memory wait reaches it; `release` lets it finish.
+ */
+async function holdPendingMemory(
+	pending: "clear" | "repair",
+	advised: AgentSession,
+): Promise<{ entered: Promise<void>; release: () => Promise<void> }> {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	if (pending === "repair") {
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		// Nothing renders memory between a clear and the next request's repair.
+		const build = localBackend.buildDeveloperInstructions;
+		let held = false;
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			if (!held) {
+				held = true;
+				entered.resolve();
+				await released.promise;
+			}
+			return build.apply(localBackend, args);
+		});
+		return { entered: entered.promise, release: async () => released.resolve() };
+	}
+	const removalStarted = Promise.withResolvers<void>();
+	const root = path.dirname(summaryFile());
+	const rm = fs.rm;
+	vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+		if (String(target) === root) {
+			removalStarted.resolve();
+			await released.promise;
+		}
+		return rm(target, options);
+	});
+	const waitForClears = publication.waitForMemoryClears;
+	vi.spyOn(publication, "waitForMemoryClears").mockImplementation((owner, signal) => {
+		entered.resolve();
+		return waitForClears(owner, signal);
+	});
+	const clearing = localBackend.clear(tempDir.path(), tempDir.path(), advised);
+	await removalStarted.promise;
+	return {
+		entered: entered.promise,
+		release: async () => {
+			released.resolve();
+			await clearing;
+		},
+	};
+}
+
+/** Resolves once `prompting` waits at `checkpoint`; rejects when the prompt settles before it gets there. */
+async function untilPromptWaits(checkpoint: Promise<void>, prompting: Promise<unknown>, what: string): Promise<void> {
+	await Promise.race([
+		checkpoint,
+		prompting.then(outcome => {
+			throw new Error(`The prompt settled before it waited for ${what}`, { cause: outcome });
+		}),
+	]);
 }
 
 describe("advisor memory context", () => {
@@ -570,6 +652,87 @@ describe("advisor memory context", () => {
 			expect(requests[0]).not.toContain("PENDING-CLEAR-MEMORY");
 		},
 	);
+
+	// Failure mode: a prompt aborted while its preparation waits for a pending memory clear or for the memory repair
+	// rejects with the wait's AbortError instead of settling as the cancelled prompt an abort hands back.
+	it.each(["clear", "repair"] as const)(
+		"settles a prompt aborted while its memory %s is pending as cancelled, then sends the next prompt",
+		async pending => {
+			tempDir = TempDir.createSync("pi-memory-aborted-preparation-");
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-PREPARATION-MEMORY");
+			const { session: advised } = await startAdvised("local", { inMemory: true });
+			advised.setAdvisorEnabled(false);
+			approvePlan(advised);
+			const dropped = droppedPrompts(advised);
+			const memory = await holdPendingMemory(pending, advised);
+			const prompting = advised.prompt(CANCELLED_PROMPT, { followUps: [QUEUED_FOLLOW_UP] }).then(
+				() => "settled",
+				(error: unknown) => error,
+			);
+			let aborting: Promise<void> | undefined;
+			try {
+				await untilPromptWaits(memory.entered, prompting, `its memory ${pending}`);
+				aborting = advised.abort();
+				// Settled while its memory is still pending: the abort, not the wait finishing, ended it.
+				expect(await prompting).toBe("settled");
+				expect(dropped).toEqual([{ text: CANCELLED_PROMPT, followUps: [QUEUED_FOLLOW_UP] }]);
+				expect(advised.agent.hasQueuedMessages()).toBe(false);
+				expect(requests).toHaveLength(0);
+			} finally {
+				await memory.release();
+				await aborting;
+			}
+			await advised.prompt("Recovered after the cancelled prompt.");
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toContain("Recovered after the cancelled prompt.");
+			// The cancelled prompt left the approved plan unsent, so the recovered one carries it.
+			expect(requests[0]?.split(PLAN_MARKER)).toHaveLength(2);
+			for (const unsent of [CANCELLED_PROMPT, QUEUED_FOLLOW_UP, "CLEARED-PREPARATION-MEMORY"]) {
+				expect(requests[0]).not.toContain(unsent);
+			}
+		},
+	);
+
+	// Failure mode: a prompt a new session supersedes while its preparation waits for the memory repair rejects with
+	// the wait's AbortError instead of settling as the cancelled prompt the session hands back.
+	it("settles a prompt a new session supersedes during its memory repair as cancelled, then sends in the new session", async () => {
+		tempDir = TempDir.createSync("pi-memory-superseded-preparation-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-SUPERSEDED-MEMORY");
+		const { session: advised } = await startAdvised("local", { inMemory: true });
+		advised.setAdvisorEnabled(false);
+		const dropped = droppedPrompts(advised);
+		const memory = await holdPendingMemory("repair", advised);
+		const prompting = advised.prompt(CANCELLED_PROMPT, { followUps: [QUEUED_FOLLOW_UP] }).then(
+			() => "settled",
+			(error: unknown) => error,
+		);
+		let superseding: Promise<unknown> | undefined;
+		try {
+			await untilPromptWaits(memory.entered, prompting, "its memory repair");
+			superseding = advised.newSession().then(
+				started => started,
+				(error: unknown) => error,
+			);
+			// Settled while the repair is still pending: the new session, not the repair finishing, ended it.
+			expect(await prompting).toBe("settled");
+			expect(dropped).toEqual([{ text: CANCELLED_PROMPT, followUps: [QUEUED_FOLLOW_UP] }]);
+			expect(requests).toHaveLength(0);
+		} finally {
+			await memory.release();
+		}
+		expect(await superseding).toBe(true);
+		expect(advised.agent.hasQueuedMessages()).toBe(false);
+		await advised.prompt("First prompt of the new session.");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toContain("First prompt of the new session.");
+		for (const unsent of [CANCELLED_PROMPT, QUEUED_FOLLOW_UP, "CLEARED-SUPERSEDED-MEMORY"]) {
+			expect(requests[0]).not.toContain(unsent);
+		}
+	});
 
 	it("refuses a side send after clear-refresh failure and recovers without losing an empty clear", async () => {
 		tempDir = TempDir.createSync("pi-memory-failed-refresh-");

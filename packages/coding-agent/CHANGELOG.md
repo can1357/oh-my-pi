@@ -4,12 +4,7 @@
 
 ### Breaking Changes
 
-- Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-
-### Fixed
-
-- Memory startup keeps each session's learned lessons and adopted summary consistent with the prompt it sent, across restarts, and advisors receive only adopted memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
-- `/memory clear` now takes effect for every memory backend: a clear during a failed session switch is no longer undone, and requests wait for memory to be republished and are refused if that fails. A refused request is not retried or moved to a fallback model. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Custom memory hosts must provide memory admission: `SessionMemoryHost` needs `requestMemoryPublication`, `baseMemoryPublication` and `repairMemoryPublication`, and `SessionMaintenanceHost` and `SessionHandoffHost` need `prepareMemoryRequest`. Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A `disabledExtensions` list in a project config or a `--config` file now adds to the global list instead of replacing it, so an extension disabled globally stays disabled there unless that layer lists it in `enabledExtensions`; `disabledExtensions: []` still clears it ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 - SDK: `cfgDisabledExtensions` is now the read-only effective list; write `cfgDisabledExtensionList` instead ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 
@@ -20,6 +15,8 @@
 
 ### Fixed
 
+- Memory startup keeps each session's learned lessons and adopted summary consistent with the prompt it sent, across restarts, and advisors receive only adopted memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- `/memory clear` now takes effect for every memory backend: a clear during a failed session switch is no longer undone, and requests wait for memory to be republished and are refused if that fails. A refused request is not retried or moved to a fallback model. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - `/extensions` no longer copies a project's `disabledExtensions` into the global config when an item is toggled; an item another config layer disables or re-enables shows why its switch is blocked instead of silently doing nothing ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).

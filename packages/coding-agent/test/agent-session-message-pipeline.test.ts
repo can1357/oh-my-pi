@@ -40,7 +40,11 @@ import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
-import { type MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import {
+	type MnemopiConversationTracking,
+	type MnemopiSessionState,
+	setMnemopiSessionState,
+} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import {
 	type CreateAgentSessionOptions,
@@ -53,6 +57,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -1455,6 +1460,17 @@ describe("AgentSession message pipeline", () => {
 			resetConversationTracking() {
 				memory.remembered = false;
 			},
+			conversationTracking(): MnemopiConversationTracking {
+				return {
+					lastRetainedTurn: 0,
+					retentionCursor: undefined,
+					hasRecalledForFirstTurn: memory.remembered,
+					lastRecallSnippet: undefined,
+				};
+			},
+			restoreConversationTracking(tracking: MnemopiConversationTracking) {
+				memory.remembered = tracking.hasRecalledForFirstTurn;
+			},
 			async dispose() {},
 		} as unknown as MnemopiSessionState);
 		return { session, contexts, injected, memory };
@@ -1496,6 +1512,40 @@ describe("AgentSession message pipeline", () => {
 			expect(contexts[1]!.systemPrompt?.join("\n")).not.toContain(injected);
 		},
 	);
+
+	// Failure mode: a switch that fails after resetting the transcript's memory restores the base prompt's bytes but not
+	// the memory state that rendered them, so the next rebuild drops the promoted recall from the base prompt.
+	it("keeps promoted memory in the base prompt when a switch fails after resetting memory", async () => {
+		using tempDir = TempDir.createSync("pi-injected-memory-failed-switch-");
+		const manager = await persistedSessionManager(tempDir);
+		const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
+		const { session, contexts, injected, memory } = promotedMemorySession(manager);
+		// A switch snapshots and restores this state's tracking, as it does the real Mnemopi state's.
+		const state = session.getMnemopiSessionState();
+		expect(typeof state?.conversationTracking).toBe("function");
+		expect(typeof state?.restoreConversationTracking).toBe("function");
+
+		await session.sendUserMessage("first");
+		expect(session.systemPrompt.join("\n")).toContain(injected);
+		// The backend recalls nothing new: only the restored memory state can keep the recall.
+		memory.recallAvailable = false;
+		let targetPrompt: string | undefined;
+		vi.spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
+			targetPrompt = session.systemPrompt.join("\n");
+			throw new Error("forced switch failure");
+		});
+		await expect(session.switchSession(nextSessionFile)).rejects.toThrow("forced switch failure");
+		// Precondition: the switch failed after the target's memory reset rebuilt the prompt without the recall.
+		expect(targetPrompt).toBeString();
+		expect(targetPrompt).not.toContain(injected);
+		expect(session.systemPrompt.join("\n")).toContain(injected);
+		// A rebuild after the rollback renders the restored memory state, not the target's reset one.
+		await session.refreshBaseSystemPrompt();
+		expect(session.systemPrompt.join("\n")).toContain(injected);
+		await session.sendUserMessage("second");
+		expect(contexts).toHaveLength(2);
+		expect((contexts[1]!.systemPrompt?.join("\n") ?? "").split(injected)).toHaveLength(2);
+	});
 
 	it("does not duplicate promoted memory in the base prompt when forking", async () => {
 		using tempDir = TempDir.createSync("pi-injected-memory-fork-");

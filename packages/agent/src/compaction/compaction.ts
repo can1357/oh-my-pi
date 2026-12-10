@@ -1387,7 +1387,6 @@ async function generateShortSummary(
 	promptText += SHORT_SUMMARY_PROMPT;
 
 	let outcome: ShortSummaryOutcome;
-	const fence = summaryRefusalFence(signal, options);
 	try {
 		if (options?.remoteEndpoint) {
 			const text = await requestRemoteSummary(
@@ -1401,6 +1400,7 @@ async function generateShortSummary(
 			);
 			outcome = { kind: "text", text };
 		} else {
+			const fence = summaryRefusalFence(signal, options);
 			const response = await instrumentedCompleteSimple(
 				model,
 				{

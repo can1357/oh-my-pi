@@ -246,9 +246,6 @@ function cachedMemoryToolDeveloperInstructions(
 	return cached;
 }
 
-// The session's branch records the snapshot its prompt was built from, so a resumed
-// process reuses it instead of rereading files another session may have changed.
-
 // The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
 interface PersistedMemoryToolDeveloperInstructionsSnapshot extends MemoryToolDeveloperInstructionsSnapshot {
 	root: string;
