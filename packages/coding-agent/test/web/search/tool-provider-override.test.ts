@@ -156,21 +156,46 @@ describe("web_search provider choice", () => {
 		let limited = true;
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(
 			engine(async params => {
+				if (!limited) return recordAndAnswer(params);
 				attempted.push(`${params.model.provider}/${params.model.id}`);
-				if (limited) throw new SearchProviderError("kagi", "slow down", 429);
-				return recordAndAnswer(params);
+				throw new SearchProviderError("kagi", "slow down", 429);
 			}),
 		);
-		await run({ query: "anything", provider: "kagi" });
-		limited = false;
-		const skipped = await run({ query: "anything", provider: "kagi" });
-		expect(attempted).toEqual(["web/kagi"]);
-		expect(skipped.details.error).toContain("rate-limited");
+		try {
+			await run({ query: "anything", provider: "kagi" });
+			limited = false;
+			const skipped = await run({ query: "anything", provider: "kagi" });
+			expect(attempted).toEqual(["web/kagi"]);
+			expect(skipped.details.error).toContain("rate-limited");
 
-		// Past the cooldown the engine runs again (and its entry clears for later tests).
-		setSystemTime(new Date("2026-01-01T00:06:00Z"));
-		const resumed = await run({ query: "anything", provider: "kagi" });
-		expect(resumed.details.error).toBeUndefined();
+			// The one-shot CLI selector still retries inside the cooldown.
+			const cli = await runSearchQuery(
+				{ query: "anything", model: "web/kagi" },
+				{ authStorage, modelRegistry, settings },
+			);
+			expect(cli.details.error).toBeUndefined();
+			expect(attempted).toEqual(["web/kagi", "web/kagi"]);
+		} finally {
+			// Past the cooldown the engine runs again, which also clears its entry for later tests.
+			setSystemTime(new Date("2026-01-01T00:06:00Z"));
+			limited = false;
+			const resumed = await run({ query: "anything", provider: "kagi" });
+			expect(resumed.details.error).toBeUndefined();
+		}
+	});
+
+	it("pins hosted search to the session model's grounding", async () => {
+		authStorage.keys.setRuntime("xai", "test-xai-key");
+		settings.setModelRole("web", "web/hosted");
+		cfgRetryFallbackChains.set(settings, { web: ["web/kagi"] });
+		const sessionModel = modelRegistry.find("xai", "grok-4.6")!;
+		const result = await runSearchQuery(
+			{ query: "anything", provider: "hosted" },
+			{ authStorage, modelRegistry, settings, sessionModel },
+		);
+		expect(result.details.error).toBeUndefined();
+		expect(attempted).toHaveLength(1);
+		expect(attempted[0]).toStartWith("xai/");
 	});
 
 	it("keeps a keyless family behind providers.webKeyless", async () => {
