@@ -6,7 +6,7 @@ import { ModelsConfigSchema } from "@oh-my-pi/pi-coding-agent/config/models-conf
 import { useRegistryFixture } from "./helpers/t-model-3";
 
 describe("legacy models.json migration", () => {
-	const fx = useRegistryFixture("@model-registry-create-");
+	const fx = useRegistryFixture("model-registry-create-");
 
 	test("the ModelRegistry constructor migrates legacy models.json → models.yml", async () => {
 		const yml = fx.dir.join("models.yml");

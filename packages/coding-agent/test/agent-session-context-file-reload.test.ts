@@ -13,7 +13,7 @@ const promptText = (session: AgentSession) => session.systemPrompt.join("\n");
 
 /** Edits AGENTS.md, runs `reset`, and expects both the prompt and its attribution to show the new file. */
 async function expectContextReload(reset: (session: AgentSession) => Promise<unknown>): Promise<void> {
-	await using kit = new LeanSessionKit("@pi-context-reload-", { keys: ["openai"] });
+	await using kit = new LeanSessionKit("pi-context-reload-", { keys: ["openai"] });
 	await Bun.write(kit.dir.join("AGENTS.md"), "ORIGINAL_RULES");
 	// `contextFiles` unset so discovery runs against disk.
 	const session = await kit.start({ contextFiles: undefined });
@@ -74,6 +74,21 @@ describe("AgentSession context-file reload on session reset", () => {
 			return reset;
 		});
 	});
+
+	// A repository lookup that never settles is a cwd beside a dead network mount. Costs one
+	// startup deadline (5 s): the deadline is a constant inside createAgentSession.
+	it("starts without a repo context when the repository lookup never settles, and newSession() does not retry it", async () => {
+		const lookup = vi
+			.spyOn(repoContext, "resolveActiveRepoContext")
+			.mockImplementation(() => new Promise<never>(() => {}));
+		await using kit = new LeanSessionKit("@pi-dead-mount-", { keys: ["openai"] });
+		const session = await kit.start({ contextFiles: undefined });
+		expect(lookup).toHaveBeenCalledTimes(1);
+		const started = performance.now();
+		expect(await session.newSession()).toBe(true);
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(lookup).toHaveBeenCalledTimes(1);
+	}, 20_000);
 });
 
 describe("workspace tree in the system prompt", () => {
@@ -81,7 +96,7 @@ describe("workspace tree in the system prompt", () => {
 		run: (session: AgentSession, kit: LeanSessionKit) => Promise<void>,
 		options: { persisted?: boolean; workspaceTree?: WorkspaceTree } = {},
 	): Promise<void> {
-		await using kit = new LeanSessionKit("@pi-workspace-tree-", { keys: ["openai"] });
+		await using kit = new LeanSessionKit("pi-workspace-tree-", { keys: ["openai"] });
 		const cwd = kit.dir.join("project");
 		await Bun.write(path.join(cwd, "original_entry.txt"), "x");
 		const session = await kit.start({

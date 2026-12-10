@@ -1,5 +1,6 @@
 import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
+import { describeCover } from "../interactions";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
 import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
 import type { SelectOptionChoice, SelectResult } from "../select-options";
@@ -92,6 +93,8 @@ export interface TernFrameInfo {
 	name: string | null;
 	id: string | null;
 	src: string | null;
+	/** `src` resolved against the owning document, as the frame loaded it. */
+	resolvedSrc: string | null;
 	url: string | null;
 	sameOrigin: boolean;
 }
@@ -271,6 +274,7 @@ const describeElement = el => {
 	const classes = Array.from(el.classList || []).slice(0, 2).map(name => "." + name).join("");
 	return "<" + el.localName + id + classes + ">";
 };
+const describeCoverElement = el => describeElement(el) + describeCover(el).detail;
 const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true, composed: true }));
 const fireInputChange = el => {
 	fire(el, "input");
@@ -720,11 +724,15 @@ const listFrames = (win, prefix, out) => {
 			sameOrigin = false;
 		}
 		const owner = frameElementFor(win, child);
+		const src = owner ? owner.getAttribute("src") : null;
 		out.push({
 			path,
 			name: owner ? owner.getAttribute("name") : null,
 			id: owner ? owner.getAttribute("id") : null,
-			src: owner ? owner.getAttribute("src") : null,
+			src,
+			// The reflected src property resolves an empty attribute to this document's URL, and srcdoc overrides src:
+			// the frame loads neither.
+			resolvedSrc: src && !owner.hasAttribute("srcdoc") ? owner.src : null,
 			url: sameOrigin ? url : null,
 			sameOrigin,
 		});
@@ -842,12 +850,12 @@ const kit = {
 			const hit = hitTest(x, y);
 			if (!hit) return { ok: false, reason: "covered", count, detail: "elementFromPoint-null" };
 			if (!composedContains(el, hit) && !composedContains(hit, el)) {
-				return { ok: false, reason: "covered", count, detail: describeElement(hit) };
+				return { ok: false, reason: "covered", count, detail: describeCoverElement(hit) };
 			}
 		} else if (KEY_ACTIONS.has(action) && inViewport) {
 			const hit = hitTest(x, y);
 			if (hit && !composedContains(el, hit) && !composedContains(hit, el) && behindModalDialog(el)) {
-				return { ok: false, reason: "covered", count, detail: describeElement(hit) };
+				return { ok: false, reason: "covered", count, detail: describeCoverElement(hit) };
 			}
 		}
 		return { ok: true, x, y, width: rect.width, height: rect.height, count };
@@ -1181,6 +1189,7 @@ export const TERN_KIT_SOURCE = [
 	"};",
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
+	`const describeCover = ${describeCover.toString()};`,
 	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,

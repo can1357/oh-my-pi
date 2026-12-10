@@ -108,6 +108,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
+	getSkills: () => [],
+	setSkillHidden: async () => {},
 	...overrides,
 });
 
@@ -214,7 +216,7 @@ describe("ExtensionRunner", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-runner-shared-");
+		sharedTempDir = TempDir.createSync("pi-runner-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);
 	});
@@ -225,7 +227,7 @@ describe("ExtensionRunner", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-runner-test-");
+		tempDir = TempDir.createSync("pi-runner-test-");
 		extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
 		fs.mkdirSync(extensionsDir, { recursive: true });
 		sessionManager = SessionManager.inMemory();
@@ -480,7 +482,7 @@ describe("ExtensionRunner", () => {
 			const { loaded } = await setup({
 				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
 			});
-			expect(makeRunner(loaded, { settings: Settings.isolated({}) }).getAssistantTextRenderers()).toEqual([]);
+			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
@@ -513,7 +515,7 @@ describe("ExtensionRunner", () => {
 			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
 			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
 
-			const off = makeRunner(loaded, { settings: Settings.isolated({}) });
+			const off = makeRunner(loaded, { settings: Settings.isolated() });
 			expect(off.getLinkSchemes()).toEqual([]);
 			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
 
@@ -991,7 +993,7 @@ describe("ExtensionRunner", () => {
 					const session: ToolSession = {
 						cwd: tempDir.path(),
 						hasUI: false,
-						settings: Settings.isolated({ "eval.autoBackground.enabled": false, "eval.tools.enabled": true }),
+						settings: Settings.isolated({ "eval.tools.enabled": true }),
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
 						getEvalSessionId: () => owner,
@@ -1056,7 +1058,7 @@ describe("ExtensionRunner", () => {
 				const bash = new BashTool({
 					cwd: tempDir.path(),
 					hasUI: false,
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					settings: Settings.isolated(),
 					getSessionFile: () => null,
 					getSessionSpawns: () => null,
 					toolCommands,
@@ -3130,6 +3132,96 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+	});
+
+	describe("session.compacting", () => {
+		it("merges preserveData from every handler instead of keeping only the last result (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extA: { version: 1 } } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extB: { version: 2 } } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { extA: { version: 1 }, extB: { version: 2 } } });
+		});
+
+		it("keeps prompt from an earlier handler when a later handler only supplies context (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-prompt.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ prompt: "custom prompt" }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["keep note"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
+		});
+
+		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note A"] }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note B"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ context: ["note A", "note B"] });
+		});
+
+		it("lets a later handler's preserveData value win for a colliding key (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "first", onlyA: true } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "second" } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { shared: "second", onlyA: true } });
 		});
 	});
 });

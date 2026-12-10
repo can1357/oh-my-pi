@@ -11,7 +11,7 @@ import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayWarning } from "../../utils/render-utils";
-import type { ToolPresenter, ToolView } from "./contract";
+import type { ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 
@@ -346,12 +346,14 @@ function FailedLogs(props: { readonly logs: readonly GithubTermFailedLog[] }) {
 	);
 }
 
-function watchView(watch: GithubWatch, title: string, expanded: boolean, failed: boolean): ToolView {
+function watchView(watch: GithubWatch, title: string, state: ToolViewState, failed: boolean): ToolView {
 	const runs = watch.mode === "commit" ? (watch.runs ?? []) : watch.run ? [watch.run] : [];
+	const live = state.isPartial && !state.cancelled;
+	const verb = live ? "watching" : state.cancelled ? "cancelled" : "watched";
 	const subject =
 		watch.mode === "commit"
-			? `watching ${(watch.headSha ?? "").slice(0, 12)} on ${watch.repo ?? ""}`
-			: `watching run #${watch.run?.id ?? "?"} on ${watch.repo ?? ""}`;
+			? `${verb} ${(watch.headSha ?? "").slice(0, 12)} on ${watch.repo ?? ""}`
+			: `${verb} run #${watch.run?.id ?? "?"} on ${watch.repo ?? ""}`;
 	const termRuns = runs.map(run => ({
 		id: run.id,
 		name: replaceTabs(run.workflowName ?? `Run ${run.id}`),
@@ -362,7 +364,7 @@ function watchView(watch: GithubWatch, title: string, expanded: boolean, failed:
 		label: label(title, [subject]),
 		...(failed ? { tone: "error" as const } : {}),
 		body: [
-			...termRuns.map(run => <RunSection run={run} expanded={expanded} />),
+			...termRuns.map(run => <RunSection run={run} expanded={state.expanded} />),
 			failedLogs.length > 0 ? <FailedLogs logs={failedLogs} /> : undefined,
 		],
 		term: {
@@ -399,7 +401,7 @@ export const githubPresenter: ToolPresenter<GithubArgs, GithubDetails> = {
 	result(result, state, args): ToolView {
 		const title = githubTitle(args?.op);
 		const watch = result.details?.watch;
-		if (watch) return watchView(watch, title, state.expanded, result.isError === true);
+		if (watch) return watchView(watch, title, state, result.isError === true);
 		const text = resultText(result);
 		const parts = callSubject(args);
 		const subject = parts.length > 0 ? parts.join(" · ") : undefined;
