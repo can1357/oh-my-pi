@@ -12,6 +12,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import {
@@ -30,6 +31,8 @@ interface AsyncQuiescenceHarness {
 	runEndWaits: () => number;
 	emitTerminalYield: (data: unknown) => void;
 	emitAssistant: (text: string, totalTokens?: number) => void;
+	/** The turn ends the way Esc or an extension's `ctx.abort()` ends it. */
+	emitInterrupt: () => void;
 	finishJob: () => void;
 	/** The model cancels the job: it settles without a delivery and the run ends. */
 	cancelJob: () => void;
@@ -108,6 +111,16 @@ function createAsyncSession(
 		state.messages.push(message);
 		emit({ type: "message_end", message } as AgentSessionEvent);
 	};
+	const emitInterrupt = () => {
+		const message: AssistantMessage = {
+			...assistantStop(""),
+			stopReason: "aborted",
+			errorMessage: USER_INTERRUPT_LABEL,
+		};
+		state.messages.push(message);
+		const event: AgentSessionEvent = { type: "message_end", message };
+		emit(event);
+	};
 	const cancelJob = () => {
 		pendingAsync = false;
 		runningJobs = [];
@@ -121,6 +134,7 @@ function createAsyncSession(
 		runEndWaits: () => runEndWaitCount,
 		emitTerminalYield,
 		emitAssistant,
+		emitInterrupt,
 		finishJob,
 		cancelJob,
 		handOffs,
@@ -370,6 +384,22 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(harness.prompts[1]).toContain("job-1");
 		expect(result.exitCode).toBe(0);
 		expect(result.handedOffJobs).toBeUndefined();
+	});
+
+	it("sends no pending-jobs reminder after a deliberate stop, so a later yield cannot hide it", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitInterrupt();
+			else h.emitTerminalYield({ report: "LATE" });
+		});
+
+		const result = await runChild(harness, "pending-jobs-block-interrupted", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+
+		expect(harness.prompts).toHaveLength(1);
+		expect(result.exitCode).toBe(1);
+		expect(result.output).not.toContain("LATE");
 	});
 
 	it("hands jobs off when a message-result run ends its turn", async () => {
