@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
@@ -147,7 +147,7 @@ export async function readSqlite(
 
 	let db: Database | null = null;
 	try {
-		db = await sqlite.openSqliteReadConnection(absolutePath);
+		db = openSqliteReader(absolutePath, { strict: true });
 		throwIfAborted(signal);
 		if (selector.kind !== "list") {
 			const output = renderSelection(db, selector, absolutePath);

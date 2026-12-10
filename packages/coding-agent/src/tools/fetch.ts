@@ -9,7 +9,7 @@ import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, formatBytes, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -42,7 +42,7 @@ import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
 import type { ParsedSelector } from "./read-selector";
-import { listTables, looksLikeSqlite, openSqliteReadConnection, renderTableList } from "./sqlite-reader";
+import { listTables, looksLikeSqlite, renderTableList } from "./sqlite-reader";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -297,7 +297,7 @@ async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
 	try {
 		const tempPath = path.join(tempDir, "payload.sqlite");
 		await Bun.write(tempPath, bytes);
-		db = await openSqliteReadConnection(tempPath);
+		db = openSqliteReader(tempPath, { strict: true });
 		return renderTableList(applyListLimit(listTables(db), { limit: URL_LIST_LIMIT }).items);
 	} finally {
 		db?.close();
