@@ -547,22 +547,25 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
 		const reader = context.session?.getActiveModel?.();
 		let content: string;
+		let note: string;
 		if (url.search) {
 			// A query reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
 			const messages = branchTranscriptMessages(branch, (options.detail.thinking ?? "omit") !== "omit");
 			content = renderTranscriptMessages(messages, options).text;
+			note = "Source: caller-bound live session branch (transcript view)";
 		} else {
 			content = formatCurrentBranchFullHistory(branch, {
 				includeThinking: reader !== undefined && readerIncludesThinking(reader),
 			});
+			note = "Source: caller-bound live session branch (full, uncompacted)";
 		}
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: ["Source: caller-bound live session branch (full, uncompacted)"],
+			notes: [note],
 		};
 	}
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
