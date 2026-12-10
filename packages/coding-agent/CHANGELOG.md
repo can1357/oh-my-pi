@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added attaching the browser tool to a `ws://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

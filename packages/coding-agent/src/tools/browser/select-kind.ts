@@ -3,7 +3,7 @@ import type { ToolSession } from "../registry";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
-import { normalizeAppArgs } from "./attach";
+import { isCdpWebSocketUrl, normalizeAppArgs } from "./attach";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -136,8 +136,14 @@ export async function resolveBrowserKind(
 	const kind = selectBrowserKind(params, session, env);
 	if (kind.kind === "relay") return resolveRelayEndpoint(kind);
 	// A running relay's URL as `app` drives that relay (one runs per Chrome profile with the
-	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to.
-	if (kind.kind === "connected" && params.app !== undefined && URL_SCHEME.test(params.app)) {
+	// extension), not a bare CDP attach; PI_BROWSER_RELAY=0 leaves it a browser to attach to. A browser websocket
+	// (`ws://…/devtools/browser/<id>`) names a browser to attach to, never a relay.
+	if (
+		kind.kind === "connected" &&
+		params.app !== undefined &&
+		URL_SCHEME.test(params.app) &&
+		!isCdpWebSocketUrl(kind.cdpUrl)
+	) {
 		// The endpoint as discovery spells it, so `localhost:<port>` names the same browser as `targets()` and `relay`.
 		const endpoint = await relayEndpointFor(kind.cdpUrl, cfgBrowserRelayUrl.get(session.settings));
 		const relay = endpoint && selectRelayKind({ settingEnabled: true, url: endpoint }, env);

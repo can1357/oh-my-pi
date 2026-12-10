@@ -25,7 +25,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Default HTTP CDP discovery endpoint (for example http://127.0.0.1:9222) to attach to instead of launching a browser. An explicit app on the tool call takes precedence.",
+			"Default CDP endpoint to attach to instead of launching a browser: an HTTP discovery endpoint (http://127.0.0.1:9222) or a browser websocket (ws://127.0.0.1:9222/devtools/browser/<id>, as Chrome's and Edge's built-in remote debugging serve). An explicit app on the tool call takes precedence.",
 	},
 });
 
