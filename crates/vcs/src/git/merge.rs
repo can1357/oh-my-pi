@@ -273,18 +273,17 @@ impl GitRepo {
 	fn merge_labels(&self, operation: Option<&str>) -> (Option<String>, Option<String>) {
 		let git_dir = &self.info().git_dir;
 		let head_short = |this: &Self| this.head_sha().ok().flatten().map(|sha| short(&sha));
-		// During a rebase the index's stage 2 is the commit being replayed
-		// (`ours`), not the checked-out branch: rebase-merge/head-name names the
-		// branch being rebased, which is the side the result is built onto.
-		let head_branch = read_trimmed(&git_dir.join("rebase-merge/head-name"))
+		// During a rebase stage 2 is the so-far rebased series (the `onto`
+		// side), and stage 3 is the commit being replayed: git reports `ours`
+		// as the upstream side and `theirs` as the working branch. `head-name`
+		// names the branch being rebased, the `theirs` side.
+		let replayed = read_trimmed(&git_dir.join("rebase-merge/head-name"))
 			.map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned());
 		match operation {
 			Some("rebase") => (
-				head_branch
-					.or_else(|| self.current_branch().ok().flatten())
-					.or_else(|| head_short(self)),
+				short_file(git_dir, "rebase-merge/onto").or_else(|| head_short(self)),
 				read_first_line(&git_dir.join("rebase-merge/message"))
-					.or_else(|| short_file(git_dir, "rebase-merge/onto"))
+					.or(replayed)
 					.or_else(|| read_first_line(&git_dir.join("rebase-apply/msg-clean"))),
 			),
 			operation => {
@@ -841,8 +840,16 @@ mod tests {
 
 		let state = repo.merge_state().unwrap();
 		assert_eq!(state.operation, Some("rebase"));
-		assert_eq!(state.ours.as_deref(), Some("topic"));
-		assert!(state.theirs.is_some());
+		// git reports the upstream side as ours and the replayed branch as
+		// theirs.
+		assert!(state.ours.as_deref().is_some_and(|ours| ours.len() == 7), "{state:?}");
+		assert!(
+			state
+				.theirs
+				.as_deref()
+				.is_some_and(|theirs| theirs.contains("topic")),
+			"{state:?}"
+		);
 		assert_eq!(state.applied, Some(1));
 		assert_eq!(state.total, Some(2));
 		assert_eq!(state.entries.len(), 1);
