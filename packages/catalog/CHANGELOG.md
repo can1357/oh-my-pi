@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

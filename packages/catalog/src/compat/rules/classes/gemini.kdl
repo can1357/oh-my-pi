@@ -25,6 +25,11 @@ class "gemini" {
 		revision ">=0" {
 			thinking-efforts "minimal" "low" "medium" "high"
 		}
+		// Gemini 3.5 Flash-Lite cannot read 8px snapcompact frames at 2048px,
+		// 1568px, or `ultra_high` media resolution; give it kept archive text.
+		revision ">=3.5 <3.6" {
+			snapcompact-text-archive #true
+		}
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
