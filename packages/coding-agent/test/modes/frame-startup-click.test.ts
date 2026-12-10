@@ -37,6 +37,7 @@ function sessionRoutes() {
 		"status.tree": vi.fn(),
 		"thinking.cycle": vi.fn(),
 		"thinking.set": vi.fn(),
+		"session.move": vi.fn(),
 		"dictation.toggle": vi.fn(),
 	} satisfies ComposerBarRoutes;
 }
