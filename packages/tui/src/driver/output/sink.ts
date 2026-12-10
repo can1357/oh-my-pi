@@ -35,17 +35,28 @@ export interface StreamSink extends OutputSink {
 	onDrain(callback: () => void): void;
 	/**
 	 * Write synchronously from now on, for teardown that cannot await (a crash, a hard exit).
-	 * `"flush"` first writes every queued byte, blocking; `"drop"` discards a stale frame backlog
-	 * (a tail of at most 8 KiB still goes out) and closes what it cut off ({@link STREAM_RESET})
-	 * before the next write. A write the OS already holds completes either way; `flush()` awaits it.
+	 * `"flush"` first writes every queued byte, blocking, and if an async write is still in
+	 * flight, closes it with {@link STREAM_RESET} and replays {@link STREAM_RESET} after it
+	 * completes without repeating stack-modifying sequences;
+	 * `"drop"` discards a stale frame backlog (a tail of at most 8 KiB still goes out) and closes
+	 * what it cut off ({@link STREAM_RESET}) before the next write. A write the OS already holds
+	 * completes either way; `flush()` awaits it.
 	 */
-	syncWrites?(queued: QueuedBytes): void;
+	syncWrites?(queued: QueuedBytes): SyncWritesResult | void;
 	/** Queue writes asynchronously again: the session restarted after {@link StreamSink.syncWrites}. */
 	asyncWrites?(): void;
+	/**
+	 * Drop queued bytes without entering synchronous write mode or calling `fs.writeSync`.
+	 * Returns `"flushed"` when nothing is in flight and the unsent tail is small enough to keep.
+	 */
+	dropQueued?(): SyncWritesResult;
 }
 
 /** What {@link StreamSink.syncWrites} does with bytes queued but not yet handed to the OS. */
 export type QueuedBytes = "flush" | "drop";
+
+/** Outcome of {@link StreamSink.syncWrites}. */
+export type SyncWritesResult = "flushed" | "dropped" | "in-flight";
 
 /** Largest single write a ConPTY host gets. */
 export const CONPTY_CHUNK_BYTES = 16 * 1024;
@@ -185,13 +196,13 @@ function appendWriteLog(logPath: string, data: string): void {
 }
 
 /**
- * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a POSIX TTY writes
- * queue and go out as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks the
- * event loop; elsewhere they go straight to the stream.
+ * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a TTY (a Windows
+ * console included) writes queue and go out as asynchronous fd writes of up to 64 KiB, so a slow or
+ * stalled terminal never blocks the event loop; elsewhere they go straight to the stream.
  */
 export function streamSink(stream: TtyStream = process.stdout, options: StreamSinkOptions = {}): StreamSink {
 	const { conpty, logPath, onError } = options;
-	let useAsyncFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
+	let useAsyncFd = stream.isTTY === true && typeof stream.fd === "number";
 	const fd = stream.fd ?? -1;
 
 	const drained = (callback: () => void): void => {
@@ -331,6 +342,7 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 						syncReplayTail = "";
 						try {
 							writeSyncAll(fd, Buffer.from(replay, "utf8"));
+							needsSyncReset = false;
 						} catch (err) {
 							writeError = err;
 						}
@@ -396,6 +408,63 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		}
 	};
 
+	const finishPendingWrites = (sync: boolean, queued: QueuedBytes): SyncWritesResult => {
+		const parts = writeError === undefined ? unsent() : [];
+		let unsentBytes = 0;
+		for (const part of parts) unsentBytes += part.byteLength;
+		// An async drop keeps a small idle tail queued; its EAGAIN retry must stay armed to write it.
+		if (!sync && inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
+		if (retryTimer !== undefined) {
+			clearTimeout(retryTimer);
+			retryTimer = undefined;
+		}
+		let result: SyncWritesResult = "flushed";
+		if (!sync) {
+			// Discarded or cut-off bytes may leave a synchronized update (`?2026h`) open.
+			needsSyncReset = true;
+			result = unsentBytes > 0 ? "dropped" : "in-flight";
+		} else if (queued === "flush") {
+			if (inFlightBytes > 0) {
+				if (unsentBytes > 0) {
+					const resetBuf = Buffer.from(STREAM_RESET, "utf8");
+					try {
+						writeSyncAll(fd, Buffer.concat([resetBuf, ...parts], resetBuf.byteLength + unsentBytes));
+					} catch (err) {
+						writeError = err;
+					}
+				} else {
+					needsSyncReset = true;
+				}
+				syncReplayTail = STREAM_RESET;
+				result = "in-flight";
+			} else if (unsentBytes > 0) {
+				try {
+					writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
+				} catch (err) {
+					writeError = err;
+				}
+			}
+		} else if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) {
+			if (unsentBytes > 0) {
+				try {
+					writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
+				} catch (err) {
+					writeError = err;
+				}
+			}
+		} else {
+			needsSyncReset = true;
+			if (inFlightBytes > 0) syncReplayTail = STREAM_RESET;
+			result = unsentBytes > 0 ? "dropped" : "in-flight";
+		}
+		queueGen++;
+		queue.length = 0;
+		headOffset = 0;
+		queuedBytes = 0;
+		resolveWaiters(drainWaiters);
+		if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+		return result;
+	};
 	return {
 		write(data) {
 			if (writeError !== undefined) throw writeError;
@@ -406,17 +475,19 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				for (const chunk of chunks) stream.write(chunk);
 				return;
 			}
+			const takePrefix = (): string => {
+				if (!needsSyncReset) return "";
+				needsSyncReset = false;
+				return STREAM_RESET;
+			};
 			if (syncMode) {
 				try {
-					const resetPrefix = needsSyncReset ? STREAM_RESET : "";
-					needsSyncReset = false;
-					let prefixApplied = false;
 					for (const chunk of chunks) {
 						if (chunk.length === 0) continue;
-						const payload = !prefixApplied && resetPrefix ? `${resetPrefix}${chunk}` : chunk;
-						prefixApplied = true;
+						const prefix = takePrefix();
+						const payload = prefix ? `${prefix}${chunk}` : chunk;
 						if (inFlightBytes > 0 && syncReplayTail.length + payload.length <= SMALL_SYNC_TAIL_BYTES) {
-							syncReplayTail += payload;
+							syncReplayTail += prefix && syncReplayTail === STREAM_RESET ? chunk : payload;
 						}
 						writeSyncAll(fd, Buffer.from(payload, "utf8"));
 					}
@@ -428,7 +499,8 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			}
 			for (const chunk of chunks) {
 				if (chunk.length === 0) continue;
-				const buf = Buffer.from(chunk, "utf8");
+				const prefix = takePrefix();
+				const buf = Buffer.from(prefix ? `${prefix}${chunk}` : chunk, "utf8");
 				queue.push(buf);
 				queuedBytes += buf.byteLength;
 			}
@@ -459,31 +531,11 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		},
 		syncWrites(queued) {
 			syncMode = true;
-			if (retryTimer !== undefined) {
-				clearTimeout(retryTimer);
-				retryTimer = undefined;
-			}
-			const parts = writeError === undefined ? unsent() : [];
-			let unsentBytes = 0;
-			for (const part of parts) unsentBytes += part.byteLength;
-			// A short tail with nothing in flight is cheap to finish; a stale backlog is not worth the wait.
-			if (queued === "flush" || (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES)) {
-				if (unsentBytes > 0) {
-					try {
-						writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
-					} catch (err) {
-						writeError = err;
-					}
-				}
-			} else {
-				needsSyncReset = true;
-			}
-			queueGen++;
-			queue.length = 0;
-			headOffset = 0;
-			queuedBytes = 0;
-			resolveWaiters(drainWaiters);
-			if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+			return finishPendingWrites(true, queued);
+		},
+		dropQueued() {
+			if (!useAsyncFd) return "flushed";
+			return finishPendingWrites(false, "drop");
 		},
 		asyncWrites() {
 			syncMode = false;

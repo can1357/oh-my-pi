@@ -10,7 +10,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 let kit: LeanSessionKit;
 
 beforeEach(() => {
-	kit = new LeanSessionKit("@pi-agent-name-flag-");
+	kit = new LeanSessionKit("pi-agent-name-flag-");
 	clearCache();
 });
 

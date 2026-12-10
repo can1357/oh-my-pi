@@ -1,7 +1,7 @@
 /**
  * Pictures of a form and of its `<booldeck>` cards: an inline `<svg>` is ready
- * at once (its markup, sized from its viewBox) and rasterized in the
- * background for terminals; an `<img>` loads from its source (an http(s) or
+ * at once (its markup in the theme's colors, sized from its viewBox) and
+ * rasterized in the background for terminals; an `<img>` loads from its source (an http(s) or
  * `data:` URL, a `file:` URL, or a path relative to the working directory).
  * A card's pictures also decode to a few pixels, which the terminal draws
  * onto the card as characters.
@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";
 import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
 import { decodePixels, type RgbaPixels, readImageHeaderDimensions } from "../../../utils/image-resize";
@@ -43,18 +44,19 @@ export type MediaState =
 
 type ReadyMedia = Extract<MediaState, { readonly kind: "ready" }>;
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
-
-/** An inline svg as a standalone document: a namespace, and a size from its viewBox when it has none. */
-function standaloneSvg(markup: string): string {
+/**
+ * An inline svg as a standalone document drawn in `theme`: its figure tokens (`var(--fg)` …) resolved
+ * ({@link prepareSvg}), since a native host draws the markup as is, and a size from its viewBox when it has none.
+ * The ask panel and the terminal's streaming ask preview draw form pictures from it.
+ */
+export function standaloneSvg(markup: string, theme: Theme): string {
 	const open = /<svg\b[^>]*>/i.exec(markup)?.[0];
-	if (!open) return markup;
-	const added: string[] = [];
-	if (!/\bxmlns\s*=/i.test(open)) added.push(`xmlns="${SVG_NAMESPACE}"`);
-	const box = /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open);
-	if (box && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open))
-		added.push(`width="${box[1]}"`, `height="${box[2]}"`);
-	return added.length > 0 ? markup.replace(/<svg\b/i, `<svg ${added.join(" ")}`) : markup;
+	const box =
+		open && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open)
+			? /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open)
+			: null;
+	const sized = box ? markup.replace(/<svg\b/i, `<svg width="${box[1]}" height="${box[2]}"`) : markup;
+	return prepareSvg(sized, figurePalette(theme));
 }
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -81,7 +83,7 @@ async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array;
 }
 
 /** Rows a picture takes on a tall terminal. */
-const MAX_PICTURE_ROWS = 14;
+export const MAX_PICTURE_ROWS = 14;
 
 /** Longest side of a card picture's pixels: more than a terminal card has character cells for it. */
 const CARD_PIXELS = 128;
@@ -124,7 +126,7 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 	};
 	const load = (key: string, block: FormBlock, { pixels }: { pixels: boolean }): void => {
 		if (block.kind === "svg") {
-			const svg = standaloneSvg(block.markup);
+			const svg = standaloneSvg(block.markup, currentTheme());
 			const ready = {
 				kind: "ready",
 				blob: registerBlob(new TextEncoder().encode(svg), "image/svg+xml"),
@@ -132,11 +134,7 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 			} as const;
 			set(key, ready);
 			void trackFigureWork(
-				rasterizeFigure(
-					prepareSvg(svg, figurePalette(currentTheme())),
-					options.cell ?? DEFAULT_FIGURE_CELL,
-					options.maxRows,
-				).then(
+				rasterizeFigure(svg, options.cell ?? DEFAULT_FIGURE_CELL, options.maxRows).then(
 					raster => {
 						const rastered = { ...ready, raster };
 						set(key, rastered);

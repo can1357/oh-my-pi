@@ -31,7 +31,7 @@ ${script}`,
 
 describe("bundled extension modules", () => {
 	it("serves the host's own module objects and native default/named exports", async () => {
-		using dir = TempDir.createSync("@omp-bundled-extension-");
+		using dir = TempDir.createSync("omp-bundled-extension-");
 		const entry = dir.join("extension.ts");
 		await Bun.write(
 			entry,
@@ -59,7 +59,7 @@ console.log(JSON.stringify({ sharedTheme: extension.currentTheme === host.curren
 	// Compiled binaries fire no resolve hook for the `<source>/jsx-runtime` import Bun injects
 	// for a `@jsxImportSource` pragma, so the pragma itself must name the bundled module (#20840).
 	it("points a host @jsxImportSource pragma at the bundled runtime", async () => {
-		using dir = TempDir.createSync("@omp-bundled-jsx-extension-");
+		using dir = TempDir.createSync("omp-bundled-jsx-extension-");
 		const entry = dir.join("extension.tsx");
 		const rewrittenEntry = dir.join("rewritten.tsx");
 		await Bun.write(
