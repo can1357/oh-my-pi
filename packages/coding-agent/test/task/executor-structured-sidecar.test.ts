@@ -154,12 +154,11 @@ describe("structured output sidecar lifecycle", () => {
 			expect(result.aborted).toBeFalsy();
 			expect(result.structuredOutput).toMatchObject({ status: "invalid", data: { other: 1 } });
 			expect(result.error ?? "").toContain("schema_violation");
-			expect(result.output).toContain("missingRequired");
+			expect(JSON.parse(result.output)).toMatchObject({ error: "schema_violation", missingRequired: ["ok"] });
 		});
 
 		it("still ends aborted when the model chose yield {error}", async () => {
 			const result = await run("ModelAborted", { status: "aborted", error: "cannot classify" });
-			expect(result.aborted).toBe(true);
 			expect(result).toMatchObject({ aborted: true, abortReason: expect.stringContaining("cannot classify") });
 		});
 	});
