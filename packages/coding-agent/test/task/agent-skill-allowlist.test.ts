@@ -18,7 +18,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
-const workspace = useMockWorkspace("@omp-agent-skill-allowlist-", "test/agent-skill-allowlist");
+const workspace = useMockWorkspace("omp-agent-skill-allowlist-", "test/agent-skill-allowlist");
 
 /** The parent session's skills, in its listing order. */
 const SKILL_NAMES = ["alpha", "beta", "review-code", "review-docs"];
@@ -99,7 +99,6 @@ async function skillParent(): Promise<SkillParent> {
 		hasUI: false,
 		settings: quietWorkerSettings({
 			"task.isolation.enabled": false,
-			"async.enabled": false,
 			"todo.enabled": false,
 			modelRoles: { default: selector, task: selector },
 		}),

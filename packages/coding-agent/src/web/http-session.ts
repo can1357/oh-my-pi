@@ -3,6 +3,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import type { ReaderHeader, ReaderResponse } from "@oh-my-pi/pi-natives";
 import { errorMessage, sleepLong, untilAborted } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { BROWSER_ACCEPT_ENCODING } from "@oh-my-pi/pi-utils/headers";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024;
@@ -167,8 +168,7 @@ export class HttpSession {
 			let url = httpUrl(currentUrl);
 			let method = request.method;
 			const headers = new Headers(request.headers?.map(({ name, value }) => [name, value]));
-			// Cloudflare Markdown-for-Agents can return corrupted bytes when compression is negotiated.
-			if (!headers.has("accept-encoding")) headers.set("accept-encoding", "identity");
+			if (!headers.has("accept-encoding")) headers.set("accept-encoding", BROWSER_ACCEPT_ENCODING);
 			const deadline = AbortSignal.timeout(request.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 			signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
 			let redirects = 0;

@@ -63,13 +63,13 @@ const tempDirs: TempDir[] = [];
 const cleanups: Array<() => unknown> = [];
 
 function makeTempDir(): string {
-	const dir = TempDir.createSync("@pi-revive-");
+	const dir = TempDir.createSync("pi-revive-");
 	tempDirs.push(dir);
 	return dir.path();
 }
 
 /** Inert shared manager exposing the members a revived subagent reads: its tools, change feed and view. */
-function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>): MCPManager {
+function fakeMcpManager(getTools: () => Array<{ name: string; label: string; mcpServerName?: string }>): MCPManager {
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
@@ -208,7 +208,12 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "root-session" },
+		sessionManager: {
+			getCwd: () => cwd,
+			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
+			getStorage: () => new FileSessionStorage(),
+		},
 		sessionFile: path.join(cwd, "parent.jsonl"),
 		get effectiveExtensionRoots() {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
@@ -530,6 +535,26 @@ describe("persisted subagent revival", () => {
 		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
+	});
+
+	it("cold-revives a subagent with the MCP servers it spawned with", async () => {
+		MCPManager.setInstance(
+			fakeMcpManager(() => [
+				{ name: "mcp__alpha_read", label: "alpha/read", mcpServerName: "alpha" },
+				{ name: "mcp__bravo_send", label: "bravo/send", mcpServerName: "bravo" },
+			]),
+		);
+		const scoped = stubCreate();
+		await revivePersisted({ mcpServers: ["alpha"] });
+		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
+	});
+
+	it("cold-revives an `mcp: none` subagent without any MCP manager", async () => {
+		MCPManager.setInstance(fakeMcpManager(() => [{ name: "mcp__alpha_read", label: "alpha/read" }]));
+		const none = stubCreate();
+		await revivePersisted({ mcpServers: [] });
+		expect(none.options).toMatchObject({ enableMCP: false, mcpServers: [] });
+		expect([none.options?.mcpManager, none.options?.mcpTools]).toEqual([undefined, undefined]);
 	});
 
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {

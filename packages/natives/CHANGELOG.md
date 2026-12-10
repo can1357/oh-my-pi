@@ -6,26 +6,62 @@
 
 - The web reader accepts a `steel` remote backend (Steel `POST /v1/scrape`), the only remote reader that also gets a page the site refused ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
 
+## [19.4.11] - 2026-12-10
+
+### Breaking Changes
+
+- `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+
 ### Fixed
 
-- Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text
-- Fixed the built-in `touch`, `mkdir` and `rm` printing a fixed text, such as `Already exists`, in place of the system's own for an OS error ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the bash tool's built-in `grep`, `sed` and `nl` taking a back-reference to a group closed in another alternative of the pattern, such as `\1` in `\(a\)\|\(b\)\1` or in `(a)|(b)\1`: `grep` and `sed` now refuse it with `Invalid back reference`, as GNU grep and sed do, and `nl -bp`, `-hp` and `-fp` refuse such a pattern, as GNU nl does ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar))
-- Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels ([#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed `Process.killTree`, `Process.terminate` and `Process.children` leaving children of a multi-threaded process running under gVisor (GKE Sandbox) after its main thread exited, or when a thread exited mid-walk ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
-- Sloppy-mode edit matcher digests no longer begin with an internal `\0HEADERS` marker when the edit uses `*** Find` headers, so rules that match an edit's content see only the edit text.
-- Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
-- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary FIFO or file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
-- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
-- Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
-- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
-- Fixed the built-in `lsof` on overlayfs, such as a Docker container's file system: a regular-file operand lists only its holders, and a mount root such as `/` lists the files held open under it ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` instead of rsync 3.5.1's `Too many levels of symbolic links (40)` when a directory's destination name is a symlink to a directory with another mode ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the built-in `rsync` sometimes reporting a cancelled read or a protocol stream error, instead of `received SIGUSR1`, for the receiving half of a local copy stopped before its transfer began, such as after a protocol version mismatch on a busy system ([#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
+- Canary builds now clean up native addon caches left by older releases, as release builds do
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces the `file` field. It identifies the stream as the job’s own output (`output`), a pipeline (`pipe`), or a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can now track and cancel background jobs individually, read their output by absolute line number, and subscribe to output and exit events without keeping the host process alive.
+- The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
+
+### Changed
+
+- The first Gemma 4 token count (`Encoding.Gemma4`) in each process now takes about half as long and increases peak memory usage by less than half as much ([#22322](https://github.com/can1357/oh-my-pi/pull/22322) by [@yaacovcorcos](https://github.com/yaacovcorcos)).
+
+### Fixed
+
+- `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
+- The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal text measurement, slicing, and wrapping to treat `ESC 7`, `ESC 8`, `ESC =`, and `ESC >` as zero-width control sequences.
+- Fixed built-in `touch`, `mkdir`, and `rm` to report the operating system’s actual error message ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `grep`, `sed`, and `nl` to reject backreferences to capture groups in a different branch of a regular expression, matching GNU behavior ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed background scrolling in iPhone Mirroring so it works after a takeover tap and honors requested distances up to 6,000 pixels instead of stopping after one wheel event ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz), [#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed a crash that could affect Cinnamon or GTK 3 apps on the first X11 background click or keypress of a session ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `Process.children`, `Process.killTree`, and `Process.terminate` missing child processes on gVisor (GKE Sandbox) when a thread exited during lookup or the main thread had already exited ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed sloppy-mode edit matching so rules see only the edit text when `*** Find` headers are used.
+- Fixed `highlightCode` freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell occasionally dropping the end of a command’s output on busy systems ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed process substitution and large here-documents failing with “File exists” after an earlier shell process left temporary files behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed an embedded shell issue that could drop output written to a named pipe and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` removing registrations for worktrees that were locked or still pointed to an existing checkout through a relative path ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Shell reads now fail with a clear error if input exceeds 256 MiB, rather than consuming memory indefinitely on an endless stream ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+- Fixed shell commands such as `cp -R` failing on paths with doubled slashes inside a Git worktree ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+- Fixed built-in `lsof` on OverlayFS, including Docker filesystems, to list only processes holding the specified file open or, for a mount root, open files beneath that mount ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `rsync` error reporting to match rsync 3.5.1 when `--keep-dirlinks` encounters a destination directory symlink with mismatched permissions or when a local receiver is stopped with `SIGUSR1` before transfer begins ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar), [#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -2521,17 +2557,4 @@
 - Changed default glob pattern behavior to always use recursive matching for simple patterns instead of requiring explicit `**/` prefix
 - Updated `fileType` filter documentation to clarify that symlinks match file/dir filters based on their target type
 
-## [12.4.0] - 2026-02-14
-
-### Added
-
-- Exported `sanitizeText` function to strip ANSI codes, remove binary garbage, and normalize line endings in text output
-
-## [12.1.0] - 2026-02-13
-
-### Added
-
-- Added `cache` option to `glob()`, `grep()`, and `fuzzyFind()` to enable shared filesystem scan caching
-- Added `invalidateFsScanCache()` function to manually invalidate filesystem scan cache entries
-
-Older entries are archived in [packages/natives/CHANGELOG.md@0343ba7ee817](https://github.com/can1357/oh-my-pi/blob/0343ba7ee817276c054e554ddf062702e64af4fe/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@9aaa2a220882](https://github.com/can1357/oh-my-pi/blob/9aaa2a220882a7d1f7edfb7f4ab3f4ffc90e7028/packages/natives/CHANGELOG.md).

@@ -922,6 +922,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
+- `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`
 - `irc_message`, `notice`, `goal_updated`
@@ -1152,6 +1153,15 @@ When `set_subagent_subscription` is `"progress"` or `"events"`, a
 { "id": "req_1", "type": "cancel_subagent", "subagentId": "OmpWorker" }
 { "id": "req_1", "type": "response", "command": "cancel_subagent", "success": true, "data": { "cancelled": true } }
 ```
+
+An agent an extension runs elsewhere (`ctx.startAgent`, see
+[extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent)) is listed
+by `get_subagents` and readable through `get_subagent_messages`. It has no local
+session: `cancel_subagent` kills it the same way (its `aborted` tombstone stops
+the job running it), and `steer_subagent` hands the message to the extension
+while a turn runs, returning the extension's refusal as the error. Like a local
+subagent whose result was accepted, one idle between turns is not reachable
+through `steer_subagent`.
 
 `cancelled` is `false` when the id is not a running subagent of this session:
 unknown, another session's same-name agent, finished (including a subagent

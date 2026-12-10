@@ -9,7 +9,7 @@ import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, formatBytes, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -42,7 +42,7 @@ import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
 import type { ParsedSelector } from "./read-selector";
-import { listTables, looksLikeSqlite, openSqliteReadConnection, renderTableList } from "./sqlite-reader";
+import { listTables, looksLikeSqlite, renderTableList } from "./sqlite-reader";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -310,7 +310,7 @@ async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
 	try {
 		const tempPath = path.join(tempDir, "payload.sqlite");
 		await Bun.write(tempPath, bytes);
-		db = await openSqliteReadConnection(tempPath);
+		db = openSqliteReader(tempPath);
 		return renderTableList(applyListLimit(listTables(db), { limit: URL_LIST_LIMIT }).items);
 	} finally {
 		db?.close();
@@ -379,6 +379,9 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 
 	const output = await readUrl(url, {
 		raw,
+		// The whole visible page, not the reader's main-content guess: measured on LexBench-Web-Fetch, auto
+		// selection kept 8/30 pages' required content, full 18/30.
+		mode: raw ? undefined : "full",
 		hidden: "reachable",
 		browser: !raw,
 		sites: !raw,
@@ -400,14 +403,10 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
+		// The reader's notes already name the failure: HTTP status, wall and transport cause.
 		const status = output.status ?? 0;
-		const notes = [
-			output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
-			...base.notes,
-			...(output.error ? [`Cause: ${output.error}`] : []),
-		];
 		const challenge = wall && status >= 200 && status < 300;
-		return result({ ...base, notes }, mime, challenge ? "blocked" : "failed", "");
+		return result(base, mime, challenge ? "blocked" : "failed", "");
 	}
 	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);

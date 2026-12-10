@@ -89,7 +89,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
+	async function tui(
+		extra?: ExtensionFactory,
+		settings?: Record<string, unknown>,
+		beforeInit?: (session: AgentSession) => void,
+	) {
 		const events: ModeChangedEvent[] = [];
 		let ctx: ExtensionContext | undefined;
 		const { session, provider } = await createSession(pi => {
@@ -112,6 +116,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			createModeTerminal().frame,
 		);
 		cleanups.push(() => mode.stop());
+		beforeInit?.(session);
 		await mode.init();
 		const modes = ctx?.sessionModes;
 		if (!modes) throw new Error("TUI context must expose sessionModes");
@@ -284,6 +289,30 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			["active", true],
 			["paused", false],
 		]);
+	});
+
+	it("lets a mode_changed handler act on modes restored at startup", async () => {
+		const settled = Promise.withResolvers<string>();
+		await tui(
+			pi => {
+				pi.on("mode_changed", async (event, ctx) => {
+					if (event.state.plan.status !== "active") return;
+					const result = await ctx.sessionModes!.set({ mode: "plan", action: "exit" });
+					settled.resolve(result.ok ? "ok" : result.code);
+				});
+			},
+			undefined,
+			session => session.sessionManager.appendModeChange("plan"),
+		);
+		expect(await settled.promise).toBe("ok");
+	});
+
+	it("hides the main session's controls from contexts serving an advisor", async () => {
+		const { session } = await tui();
+		const runner = session.extensionRunner!;
+		const advisor = { kind: "sub" as const, id: "advisor", name: "advisor", depth: 0 };
+		expect(runner.createContext(undefined, undefined, advisor).sessionModes).toBeUndefined();
+		expect(runner.createContext().sessionModes).toBeDefined();
 	});
 
 	it("refuses transitions from session_start until saved modes are restored", async () => {
