@@ -15,14 +15,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { $which } from "@oh-my-pi/pi-utils";
-import { chipLabel } from "../src/ui/composer/attachments";
-import { createInputContext } from "./helpers/tcodingagen16";
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInputContext, gate, nextCall } from "./helpers/tcodingagen16";
 
 type Clipboard = ConstructorParameters<typeof InputController>[1];
 
+const PLATFORM_DESCRIPTOR = Object.getOwnPropertyDescriptor(process, "platform")!;
 const ONE_PX_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 	"base64",
@@ -46,17 +55,17 @@ function createContext(clipboard?: Clipboard) {
 		...t,
 		controller,
 		insertText: vi.spyOn(t.editor, "insertText"),
-		insertAtom: vi.spyOn(t.editor, "insertAtom"),
 		status: () => String(t.fn.showStatus.mock.calls[0]?.[0] ?? ""),
 	};
 }
 
 async function withImageSettings() {
 	resetSettingsForTest();
-	await Settings.init({ inMemory: true, overrides: { "images.autoResize": false } });
+	await Settings.init({ inMemory: true, overrides: { "images.noAutoResize": true } });
 }
 
 afterEach(() => {
+	Object.defineProperty(process, "platform", PLATFORM_DESCRIPTOR);
 	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
@@ -108,8 +117,106 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 
 		expect(await pending).toBe(true);
 		expect(t.editor.text()).toBe("copied text\nsecond line");
-		expect(t.insertAtom).not.toHaveBeenCalled();
+		expect(t.editor.richText()).toEqual(["copied text\nsecond line"]);
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+	});
+});
+
+/** A real session with paste protection on; `await using` disposes it. */
+function createProtectedSession(dir: TempDir) {
+	const settings = Settings.isolated({ "secrets.enabled": "auto" });
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected built-in model");
+	const authStorage = createInMemoryAuthStorage();
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
+		sessionManager: SessionManager.create(dir.path(), dir.path()),
+		settings,
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		secrets: new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path()),
+	});
+	return {
+		settings,
+		session,
+		async [Symbol.asyncDispose]() {
+			await session.dispose();
+			authStorage.close();
+		},
+	};
+}
+
+describe("InputController protected paste", () => {
+	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
+		using dir = TempDir.createSync("omp-input-secret-");
+		await using protectedSession = createProtectedSession(dir);
+		const { settings, session } = protectedSession;
+		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+		const naming = gate();
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		// Esc on the choice protects the value for this session.
+		const showHookSelector = vi.fn(async (_title: string) => {
+			await naming.hold();
+			return undefined;
+		});
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
+		const controller = new InputController(t.ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+
+		let draftBeforeEnter: readonly RichTextPart[] | undefined;
+		let displayedBeforeEnter: string | undefined;
+		const replay = t.fn.shell.input;
+		t.fn.shell.input = event => {
+			draftBeforeEnter = t.editor.richText();
+			displayedBeforeEnter = t.editor.text();
+			return replay(event);
+		};
+		t.paste(`Use ${credential} for this request.`);
+		expect(t.press("enter")).toBe("intercepted");
+		await naming.entered;
+		expect(t.editor.text()).not.toContain(credential);
+		expect(showHookSelector.mock.calls[0]?.[0]).not.toContain(credential);
+		expect(onInputCallback).not.toHaveBeenCalled();
+
+		const submitted = nextCall(onInputCallback);
+		naming.release();
+		await submitted;
+		const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
+		expect(registered).toMatchObject({ ephemeral: true, n: 1 });
+		const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
+		expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
+		expect(draftBeforeEnter).toEqual([
+			"Use ",
+			{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
+			" for this request.",
+		]);
+		const input = onInputCallback.mock.calls[0]?.[0];
+		expect(input?.richText).toEqual(draftBeforeEnter);
+		expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
+		expect(JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input])).not.toContain(
+			credential,
+		);
+	});
+
+	it("pastes a value marked as not a secret verbatim, asking once per distinct value", async () => {
+		using dir = TempDir.createSync("omp-input-secret-");
+		await using protectedSession = createProtectedSession(dir);
+		const { settings, session } = protectedSession;
+		const pasted = "API_KEY=pmovmskb128-public SECRET_KEY=pmovmskb128-public";
+		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+		const showHookSelector = vi.fn(async (_title: string) => "Not a secret");
+		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });
+		const controller = new InputController(t.ctx);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+
+		const submitted = nextCall(onInputCallback);
+		t.paste(pasted);
+		t.press("enter");
+		await submitted;
+		expect(showHookSelector).toHaveBeenCalledTimes(1);
+		expect(onInputCallback.mock.calls[0]?.[0].text).toBe(pasted);
+		expect(session.obfuscator?.getNamedSecrets() ?? []).toEqual([]);
 	});
 });
 
@@ -125,14 +232,18 @@ describe("InputController.handleImagePaste after a sent draft", () => {
 		await t.controller.handleImagePaste();
 		t.editor.insertText("sent");
 		await t.controller.handleFollowUp();
-		expect(t.session.prompt).toHaveBeenCalledWith("[Image #1, 2x2] sent", expect.anything());
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			'<IMG id="1" size="2x2" path="/tmp/h.png"/> sent',
+			expect.anything(),
+		);
 
 		image = { data: ONE_PX_PNG, mimeType: "image/png" };
 		await t.controller.handleImagePaste();
-		expect(t.editor.chips().map(chip => [chip.label, chip.expansion])).toEqual([
-			[chipLabel("image", 1), "[Image #1, 1x1]"],
+		expect(t.editor.richText()).toEqual([
+			expect.objectContaining({ type: "image", n: 1, dims: { w: 1, h: 1 } }),
+			" ",
 		]);
-		expect(t.editor.expandedText()).toBe("[Image #1, 1x1] ");
+		expect(t.editor.expandedText()).toBe('<IMG id="1" size="1x1" path="/tmp/h.png"/> ');
 	});
 });
 
@@ -326,8 +437,11 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 		expect(t.insertText).not.toHaveBeenCalled();
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
-		expect(t.editor.text()).toBe(`${chipLabel("video", 1)} `);
-		expect(t.editor.expandedText()).toBe("[Video #1, 960x480] ");
+		expect(t.editor.richText()).toEqual([
+			expect.objectContaining({ type: "video", n: 1, dims: { w: 960, h: 480 } }),
+			" ",
+		]);
+		expect(t.editor.expandedText()).toBe(`<VID id="1" size="960x480" path="${video}"/> `);
 	});
 });
 
@@ -369,5 +483,113 @@ describe("bracketed paste into the composer", () => {
 		t.paste("/tmp/screenshot.png");
 		expect(t.handleImagePathPaste).toHaveBeenCalledWith("/tmp/screenshot.png");
 		expect(t.handleImagePaste).not.toHaveBeenCalled();
+	});
+
+	it.each(["bracketed paste", "OSC 5522"])(
+		"pastes plain text instead of the staged RTFD path from %s",
+		async source => {
+			Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+			const stagedPath = path.join(
+				os.homedir(),
+				"Library/Group Containers/group.com.apple.coreservices.useractivityd/example.rtfd",
+			);
+			const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
+			const copiedText = "Text copied on iPhone";
+			const readText = vi.fn(async () => copiedText);
+			const t = wired({
+				readImage: async () => null,
+				readText,
+				readMacFileUrls: async () => [stagedPath],
+			});
+			t.fn.shell.paste.mockImplementation((text: string) => {
+				t.input.dispatch(t.ctx, { type: "paste", paste: { text } });
+				return true;
+			});
+			const inserted = nextCall(t.insertText);
+
+			if (source === "bracketed paste") {
+				t.paste(pastedPath);
+			} else {
+				const textMime = Buffer.from("text/plain").toString("base64");
+				for (const raw of [
+					"\x1b]5522;type=read:status=OK\x07",
+					`\x1b]5522;type=read:status=DATA:mime=${textMime}\x07`,
+					"\x1b]5522;type=read:status=DONE\x07",
+					"\x1b]5522;type=read:status=OK\x07",
+					`\x1b]5522;type=read:status=DATA:mime=${textMime};${Buffer.from(pastedPath).toString("base64")}\x07`,
+					"\x1b]5522;type=read:status=DONE\x07",
+				])
+					t.input.dispatch(t.ctx, { type: "osc", raw });
+			}
+
+			await inserted;
+			expect(t.editor.text()).toBe(copiedText);
+			expect(readText).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("keeps a pasted RTFD path when the clipboard file URL belongs to another item", async () => {
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const stagedPath = path.join(
+			os.homedir(),
+			"Library/Group Containers/group.com.apple.coreservices.useractivityd/staged-example.rtfd",
+		);
+		const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
+		const readText = vi.fn(async () => "unrelated clipboard text");
+		const t = wired({
+			readImage: async () => null,
+			readText,
+			readMacFileUrls: async () => [path.join(path.dirname(stagedPath), "other.rtfd")],
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readText).not.toHaveBeenCalled();
+	});
+
+	it("keeps a real RTFD file path outside the Universal Clipboard staging directory", async () => {
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const pastedPath = "/tmp/Notes.rtfd";
+		const readText = vi.fn(async () => "Notes.rtfd");
+		const t = wired({
+			readImage: async () => null,
+			readText,
+			readMacFileUrls: async () => [pastedPath],
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readText).not.toHaveBeenCalled();
+	});
+
+	it("keeps the staged path if the clipboard changes between the file URL and text reads", async () => {
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const stagedPath = path.join(
+			os.homedir(),
+			"Library/Group Containers/group.com.apple.coreservices.useractivityd/staged-example.rtfd",
+		);
+		const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
+		const readMacFileUrls = vi
+			.fn()
+			.mockResolvedValueOnce([stagedPath])
+			.mockResolvedValueOnce(["/tmp/replacement.rtfd"]);
+		const t = wired({
+			readImage: async () => null,
+			readText: async () => "Replacement clipboard text",
+			readMacFileUrls,
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readMacFileUrls).toHaveBeenCalledTimes(2);
 	});
 });

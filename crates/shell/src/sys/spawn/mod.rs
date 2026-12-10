@@ -50,6 +50,20 @@ use parking_lot::Mutex;
 #[cfg(windows)]
 pub(crate) use windows::{break_console_groups, has_console_groups};
 
+/// Whether spawns can track the file changes of their process tree
+/// (Linux `seccomp_unotify`).
+#[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]
+pub fn has_seccomp_tracking() -> bool {
+	#[cfg(unix)]
+	{
+		imp::has_seccomp_tracking()
+	}
+	#[cfg(not(unix))]
+	{
+		false
+	}
+}
+
 #[cfg(unix)]
 use self::unix as imp;
 #[cfg(windows)]
@@ -58,6 +72,14 @@ use crate::{
 	bash::{ExtProc, SpawnSpec, StdioSpec},
 	sys::pump::{End, Feed, Pump, os},
 };
+
+/// Where a spawned tree reports writes its syscalls make.
+pub enum SpawnChanges {
+	/// The spawner owns the collector and flushes it when the child exits.
+	Child(omp_vfs::ChangeCollector),
+	/// The caller owns the collector and flushes it alongside other writers.
+	Shared(omp_vfs::ChangeCollector),
+}
 
 /// Tell the spawners that the process changed a signal's disposition.
 ///
@@ -89,17 +111,21 @@ pub struct SpawnConfig {
 	/// on Windows after any TERM (console control events are often ignored).
 	/// On Windows TERM hangs up an owned external's console, and the system
 	/// ends what still runs on it 5 s later, whatever a longer grace says.
-	pub grace:    Duration,
+	pub grace:       Duration,
 	/// Session layout of externals (Unix; on Windows, whether they get a
 	/// private console).
-	pub sessions: Sessions,
+	pub sessions:    Sessions,
 	/// Who observes the exits of externals (Linux).
-	pub exits:    Exits,
+	pub exits:       Exits,
 	/// The process umask, when the host knows it (Unix): `None` makes the
 	/// spawner read it itself, from `/proc/self/status` on Linux or via a
 	/// forked probe on other Unix systems. Externals asking for exactly this
 	/// mask take the `posix_spawn` path, which cannot set one.
-	pub umask:    Option<u32>,
+	pub umask:       Option<u32>,
+	/// Hand `python` spawns that lead a new session to an interpreter
+	/// started ahead of time, which skips its start-up (Unix; `unix/warm.rs`).
+	/// Agent hosts; a process shell keeps every external its own.
+	pub warm_python: bool,
 }
 
 impl SpawnConfig {
@@ -110,10 +136,11 @@ impl SpawnConfig {
 impl Default for SpawnConfig {
 	fn default() -> Self {
 		Self {
-			grace:    Self::DEFAULT_GRACE,
-			sessions: Sessions::default(),
-			exits:    Exits::default(),
-			umask:    None,
+			grace:       Self::DEFAULT_GRACE,
+			sessions:    Sessions::default(),
+			exits:       Exits::default(),
+			umask:       None,
+			warm_python: false,
 		}
 	}
 }
@@ -305,12 +332,30 @@ impl NativeSpawner {
 	/// non-UTF-8 on Windows). On Windows an extra fd reaches the child only
 	/// as the named pipe its `/dev/fd/N` argument becomes.
 	pub fn spawn(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+		self.spawn_tracked(spec, None)
+	}
+
+	/// [`Self::spawn`], reporting the files the process tree changes to
+	/// `changes` where seccomp tracking is available
+	/// ([`has_seccomp_tracking`]); `changes` says who flushes it.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, false)
+			imp::spawn(&self.shared, spec, false, changes)
 		}
 		#[cfg(windows)]
-		imp::spawn(&self.shared, spec)
+		{
+			drop(changes);
+			imp::spawn(&self.shared, spec)
+		}
 	}
 
 	/// [`Self::spawn`] for a program whose resource usage is reported
@@ -326,12 +371,28 @@ impl NativeSpawner {
 	///
 	/// As [`Self::spawn`].
 	pub fn spawn_measured(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+		self.spawn_measured_tracked(spec, None)
+	}
+
+	/// [`Self::spawn_measured`] with [`Self::spawn_tracked`]'s tracking.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_measured_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, true)
+			imp::spawn(&self.shared, spec, true, changes)
 		}
 		#[cfg(windows)]
-		imp::spawn(&self.shared, spec)
+		{
+			drop(changes);
+			imp::spawn(&self.shared, spec)
+		}
 	}
 
 	/// Processes still alive in the groups, sessions (Unix) or jobs

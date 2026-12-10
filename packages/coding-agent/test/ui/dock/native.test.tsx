@@ -10,11 +10,15 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree, firstDiff } from "@oh-my-pi/pi-tui/testing/corpus";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	BackgroundCompactionModel,
 	HudPills,
 	HudPillsModel,
+	type JobLine,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	ProgressHud,
@@ -29,8 +33,8 @@ import {
 	Tray,
 	type TrayAgentItem,
 	type TrayDoneItem,
-	type TrayJobItem,
 	TrayModel,
+	trayKey,
 	WorkingRow,
 	type WorkingSpec,
 } from "../../../src/ui/dock";
@@ -46,6 +50,10 @@ beforeAll(() => {
 afterAll(() => {
 	Date.now = realNow;
 });
+
+// Key hints draw macOS modifier glyphs (`⌥↑`) here on every host; Linux spells them out (`Alt+↑`).
+beforeAll(() => setKeyHintPlatform("darwin"));
+afterAll(() => setKeyHintPlatform(undefined));
 
 /** A described node in the corpus form. */
 interface DescribedNode {
@@ -133,11 +141,11 @@ test.each([
 	[
 		"queue",
 		[
-			{ label: "Steering", messages: ["also update the README"] },
-			{ label: "After yield", messages: ["then summarize\nthe diff"] },
+			{ kind: "steering", messages: ["also update the README"] },
+			{ kind: "follow-up", messages: ["then summarize\nthe diff"] },
 		],
 	],
-	["queueOne", [{ label: "Steering", messages: ["one"] }]],
+	["queueOne", [{ kind: "steering", messages: ["one"] }]],
 ] as const)("queued messages: %s", (fixture, groups) => {
 	const model = new QueueModel();
 	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));
@@ -145,6 +153,15 @@ test.each([
 		fixtures[fixture],
 		described(() => <QueuedMessages model={model} />),
 	);
+});
+
+test("queued secret atoms render as styled chips without exposing their reference token", () => {
+	const model = new QueueModel();
+	model.groups.set([{ kind: "steering", messages: [["use ", { type: "secret", id: "", ref: "opaque-token" }]] }]);
+	const tree = described(() => <QueuedMessages model={model} />);
+	const text = tree.c?.[0]?.c?.find(child => child.key === "text");
+	expect(text?.p?.spans).toEqual([{ t: "use " }, { t: expect.any(String), s: "warning strong" }]);
+	expect(JSON.stringify(tree)).not.toContain("opaque-token");
 });
 
 test("model cycle track", () => {
@@ -255,21 +272,6 @@ const agent: TrayAgentItem = {
 	duration: undefined,
 	openable: true,
 };
-const job: TrayJobItem = {
-	item: "job",
-	key: "job:j1",
-	ref: "j1",
-	name: "bun test",
-	status: "failed",
-	aria: "bun test, failed",
-	look: false,
-	start: NOW - 10_000,
-	duration: 9000,
-	view: undefined,
-	output: "a\nb\nc",
-	command: "bun test --watch",
-	why: "exit 1",
-};
 const done: TrayDoneItem = {
 	item: "done",
 	key: "done",
@@ -302,12 +304,11 @@ const done: TrayDoneItem = {
 
 describe("tray", () => {
 	const model = new TrayModel();
-	model.items.set([agent, job, done]);
+	model.items.set([agent, done]);
 	const child = (index: number) => (root: UiNode) => root.children()[index]!;
 	const tray = () => <Tray model={model} now={() => NOW} />;
 	test("agent card", () => expectTree(fixtures.trayAgent, described(tray, child(0))));
-	test("job card", () => expectTree(fixtures.trayJob, described(tray, child(1))));
-	test("done card", () => expectTree(fixtures.trayDone, described(tray, child(2))));
+	test("done card", () => expectTree(fixtures.trayDone, described(tray, child(1))));
 	test("peek at an agent", () => {
 		model.peek.set("Anna");
 		model.peekDetail.set({
@@ -317,16 +318,12 @@ describe("tray", () => {
 				{ tool: "grep", text: "greet(", state: "run", age: 6200 },
 			],
 		});
-		expectTree(fixtures.peekAgent, described(tray, child(3)));
-	});
-	test("peek at a job", () => {
-		model.peek.set("j1");
-		model.peekDetail.set(undefined);
-		expectTree(fixtures.peekJob, described(tray, child(3)));
+		expectTree(fixtures.peekAgent, described(tray, child(2)));
 	});
 	test("peek at the done card", () => {
 		model.peek.set("done");
-		expectTree(fixtures.peekDone, described(tray, child(3)));
+		model.peekDetail.set(undefined);
+		expectTree(fixtures.peekDone, described(tray, child(2)));
 	});
 	test("a waiting agent's card says so and its dot holds still", () => {
 		const waiting = new TrayModel();
@@ -462,6 +459,101 @@ describe("todo", () => {
 			},
 			described(() => <TodoHud model={todo} />),
 		);
+	});
+});
+
+describe("job lines", () => {
+	const line = (id: string, extra: Partial<JobLine> = {}): JobLine => ({
+		id,
+		name: `${id} name`,
+		tail: `${id} tail`,
+		start: NOW - 47_300,
+		queued: false,
+		holds: true,
+		...extra,
+	});
+	const row = (id: string, age: number) => ({
+		k: "row",
+		key: trayKey(id),
+		p: {
+			actions: { click: `jobs.open=${id}` },
+			align: "center",
+			aria: `${id} name, ${id} tail`,
+			gap: "xs",
+			ref: id,
+			role: "omp.hud.job",
+			status: "running",
+		},
+		c: [
+			{ k: "text", key: "hook", p: { role: "omp.hud.job.hook", spans: [] } },
+			{ k: "text", key: "dot", p: { role: "omp.hud.job.dot", spans: [] } },
+			{
+				k: "text",
+				key: "name",
+				p: { role: "omp.hud.job.name", shrink: 1, text: `${id} name`, truncate: "end", wrap: "none" },
+			},
+			{
+				k: "text",
+				key: "tail",
+				p: {
+					grow: 1,
+					role: "omp.hud.job.tail",
+					shrink: 1,
+					spans: [{ s: "dim", t: `${id} tail` }],
+					truncate: "end",
+					wrap: "none",
+				},
+			},
+			{ k: "elapsed", key: "time", p: { age, format: "short", role: "omp.hud.job.time" } },
+		],
+	});
+
+	test("running jobs under a working row, the rest counted", () => {
+		const model = new JobLinesModel(() => "working");
+		model.lines.set([line("a"), line("b", { start: NOW - 2000 }), line("c", { holds: false })]);
+		expectTree(
+			{
+				k: "col",
+				p: { role: "omp.hud.jobs" },
+				c: [
+					row("a", 47_300),
+					row("b", 2000),
+					{
+						k: "row",
+						key: "more",
+						p: { actions: { click: "jobs.open" }, align: "center", gap: "xs", role: "omp.hud.job.more" },
+						c: [
+							{ k: "text", key: "hook", p: { role: "omp.hud.job.hook", spans: [] } },
+							{ k: "text", p: { spans: [{ s: "dim", t: "+1 more" }], wrap: "none" } },
+						],
+					},
+				],
+			},
+			described(() => <JobLines model={model} now={() => NOW} />),
+		);
+	});
+
+	test("a host that cannot draw job lines gets none, and gets them back when it can", () => {
+		const model = new JobLinesModel(() => "working");
+		model.lines.set([line("a")]);
+		const root = createRoot(dispose => ({
+			dispose,
+			nodes: resolveChildren(<JobLines model={model} now={() => NOW} />),
+		}));
+		model.hosted.set(false);
+		expect(root.nodes()).toEqual([]);
+		model.hosted.set(true);
+		expect(root.nodes()).toHaveLength(1);
+		root.dispose();
+	});
+
+	test("a queued job's dot has its own role, and with no working row above nothing branches to the line", () => {
+		const model = new JobLinesModel(() => "none");
+		model.lines.set([line("a", { queued: true })]);
+		const [queued] = described(() => <JobLines model={model} now={() => NOW} />).c ?? [];
+		expect(queued?.p?.status).toBe("queued");
+		expect(queued?.c?.map(node => node.key)).toEqual(["dot", "name", "tail", "time"]);
+		expect(queued?.c?.[0]?.p?.role).toBe("omp.hud.job.dot.queued");
 	});
 });
 

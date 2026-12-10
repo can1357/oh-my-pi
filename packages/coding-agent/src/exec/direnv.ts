@@ -1,12 +1,10 @@
-import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type * as Zlib from "node:zlib";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
-let zlibCache: typeof Zlib | undefined;
+const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const CACHE_MAX = 512;
 const MISS_TTL_MS = 5_000;
@@ -106,8 +104,8 @@ async function snapshotNativeWatches(
 	signal: AbortSignal,
 ): Promise<DirenvWatch[] | null> {
 	try {
-		zlibCache ??= require("node:zlib") as typeof Zlib;
-		const decoded: unknown = JSON.parse(zlibCache.inflateSync(Buffer.from(encoded, "base64url")).toString("utf8"));
+		const inflated = Bun.inflateSync(Buffer.from(encoded, "base64url"), { windowBits: 15 });
+		const decoded: unknown = JSON.parse(utf8Decoder.decode(inflated));
 		if (!Array.isArray(decoded) || decoded.length === 0) return null;
 		const watches: DirenvWatch[] = [];
 		let rootPinned = false;
@@ -129,7 +127,7 @@ async function snapshotNativeWatches(
 			if (watch.hash !== undefined) {
 				if (typeof watch.hash !== "string" || !watch.exists) return null;
 				const bytes = await fs.readFile(watch.path, { signal });
-				if (createHash("sha256").update(`${watch.path}\n`).update(bytes).digest("hex") !== watch.hash) return null;
+				if (new Bun.SHA256().update(`${watch.path}\n`).update(bytes).digest("hex") !== watch.hash) return null;
 				if (watch.path === envrc) rootPinned = true;
 			} else if (snapshot.ctimeNs !== null && snapshot.ctimeNs >= loadStartedNs) {
 				// Only a whole-second observation came from the builtin. If this

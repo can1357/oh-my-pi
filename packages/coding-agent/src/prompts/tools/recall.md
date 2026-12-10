@@ -9,5 +9,5 @@ Results: full memory content with `(id: …)` for `memory_edit`; `[document chun
 `[inferred]`: inferred by Supermemory, not stated directly; weigh it below stated facts.
 `read memory://<id>`: a memory's earlier/later versions, linked memories and source document; read it before editing when history matters.
 {% else %}
-Results: content preview. Trailing `…`: truncation (`truncated: true`; `full_length`: original size). Before any `memory_edit update`, MUST fetch full row: `read memory://<id>`.
+Results: content preview. Leading or trailing `…`: truncation. Before any `memory_edit update`, MUST fetch full row: `read memory://<id>`.
 {% endif %}

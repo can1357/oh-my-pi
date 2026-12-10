@@ -20,6 +20,7 @@ import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
+import { DEPENDENCY_INSTALL_ARGS, readDeclaredDependencies } from "./marketplace/cache";
 import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
 import { extractPackageName, parsePluginSpec } from "./parser";
@@ -342,12 +343,12 @@ export class PluginManager {
 							packageName = pkg.name;
 						}
 					} catch (err) {
+						// An unreadable manifest keeps the id's name, so its runtime link still resolves to the plugin.
 						if (!isEnoent(err)) {
 							logger.debug("Failed to inspect marketplace plugin package path", {
 								path: entry.installPath,
 								error: String(err),
 							});
-							return;
 						}
 					}
 
@@ -1141,7 +1142,12 @@ export class PluginManager {
 					}
 					continue;
 				}
-				throw err;
+				checks.push({
+					name: `plugin:${name}`,
+					status: "error",
+					message: `Cannot read package.json: ${err instanceof Error ? err.message : String(err)}`,
+				});
+				continue;
 			}
 			// Config-only entries are live local links whose source version may
 			// change without relinking; drift only applies to managed dependencies.
@@ -1231,6 +1237,49 @@ export class PluginManager {
 							fixed,
 						});
 					}
+				}
+			}
+		}
+
+		// Marketplace plugins install into their own cache directories, which the shared node_modules
+		// check above never reads. Each one's declared dependencies must resolve from its own node_modules,
+		// in the user registry and in the active project's registry.
+		const registryPaths = [getInstalledPluginsRegistryPath(), await resolveActiveProjectRegistryPath(this.#cwd)];
+		const checkedInstallPaths = new Set<string>();
+		for (const registryPath of registryPaths) {
+			if (!registryPath) continue;
+			const marketplaceRegistry = await readInstalledPluginsRegistry(registryPath);
+			for (const [pluginId, entries] of Object.entries(marketplaceRegistry.plugins)) {
+				for (const entry of entries) {
+					if (checkedInstallPaths.has(entry.installPath)) continue;
+					checkedInstallPaths.add(entry.installPath);
+					const isInstalled = (dependency: string) =>
+						fs.existsSync(path.join(entry.installPath, "node_modules", dependency));
+					let declared: string[];
+					try {
+						declared = await readDeclaredDependencies(entry.installPath);
+					} catch (error) {
+						// One unreadable manifest fails its own check, not the whole doctor run.
+						checks.push({
+							name: `marketplace:${pluginId}:dependencies`,
+							status: "error",
+							message: `Cannot read package.json: ${error instanceof Error ? error.message : String(error)}`,
+						});
+						continue;
+					}
+					const missing = declared.filter(dependency => !isInstalled(dependency));
+					if (missing.length === 0) continue;
+					let fixed = false;
+					if (options.fix) {
+						const install = await runBunCli(DEPENDENCY_INSTALL_ARGS, entry.installPath);
+						fixed = install.exitCode === 0 && missing.every(isInstalled);
+					}
+					checks.push({
+						name: `marketplace:${pluginId}:dependencies`,
+						status: fixed ? "ok" : "error",
+						message: `${fixed ? "Installed missing" : "Missing"} dependencies: ${missing.join(", ")}`,
+						fixed,
+					});
 				}
 			}
 		}

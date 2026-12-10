@@ -138,7 +138,12 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			// Resolved before writing, so an unsupported scoping mode is not reported as a storage failure.
 			const target = params.scope === "global" ? state.getGlobalRetainTarget() : undefined;
 			try {
-				rememberToolFact(state, params.memory, { tool: "learn", importance: 0.8, context: params.context }, target);
+				await rememberToolFact(
+					state,
+					params.memory,
+					{ tool: "learn", importance: 0.8, context: params.context },
+					target,
+				);
 			} catch (error) {
 				throw new Error(`Mnemopi did not store the lesson: ${errorMessage(error)}`, { cause: error });
 			}

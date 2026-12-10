@@ -15,7 +15,7 @@ import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { BASH_CHANGE_KEY, type BashStat, type BashTerm } from "../../tools/bash";
+import type { BashStat, BashTerm } from "../../tools/bash";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import {
 	bracketed,
@@ -99,7 +99,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	let header: string | undefined;
 	if (term.header) {
 		const glyph = !term.result
-			? statusIcon(cx, cx.spinnerInterval === 0 ? "pending" : "running")
+			? statusIcon(cx, props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running")
 			: outcome === "success"
 				? theme.fg("accent", theme.symbols.symbol("tool.bash"))
 				: statusIcon(cx, outcome === "running" ? "pending" : outcome === "warning" ? "warning" : "error");
@@ -133,13 +133,11 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
-	// Tool commands the run invoked lead the output; the files it changed follow it.
+	// Tool commands the run invoked lead the output.
 	const cards: string[] = [];
-	const changes: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		const rows = toolCommandRows(child, cx, frameInner(width), expanded);
-		(child.key()?.startsWith(BASH_CHANGE_KEY) ? changes : cards).push(...rows);
+		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
 	}
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
@@ -168,7 +166,6 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
 						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
-					...(changes.length > 0 ? [{ lines: changes }] : []),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,

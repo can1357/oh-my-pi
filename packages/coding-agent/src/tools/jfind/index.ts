@@ -6,8 +6,9 @@
  */
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { FindToolDetails } from "../details/find";
+import { earlierCalls, OBSERVED_BY } from "../earlier-calls";
 import { ToolError } from "../tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sessionResolveContext } from "../../internal-urls/context";
@@ -30,7 +31,7 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "../path-utils";
-import { searchApprovalCacheTargets } from "../search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
 import { toolResult } from "../tool-result";
 import { type CascadeResult, runCascade } from "./cascade";
@@ -83,6 +84,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { query?: unknown; path?: unknown } | null | undefined;
+		const root = typeof a?.path === "string" ? [a.path] : [];
+		return searchApprovalDetails(this.session.cwd, root, { label: "Query", value: a?.query });
+	};
 	readonly loadMode = "essential";
 	readonly label = "Find";
 	readonly summary = "Semantic grep: find files and line ranges by describing what they do";
@@ -97,7 +103,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		params: FindToolInput,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");
 		const cwd = this.session.cwd;
@@ -151,6 +160,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				includeHidden: false,
 				signal,
 				deadline,
+				deadlineAt: started + timeoutMs,
 				threshold: cfgFindHitThreshold.get(this.session.settings),
 				onProgress: message => {
 					// Keep the phase the deadline interrupted; the cascade still reads files after it.

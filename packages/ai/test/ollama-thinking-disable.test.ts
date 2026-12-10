@@ -27,7 +27,7 @@ interface OllamaChatRequestPayload {
 	think?: unknown;
 	messages?: OllamaChatMessagePayload[];
 	tools?: OllamaToolPayload[];
-	options?: { num_predict?: unknown; temperature?: unknown; top_p?: unknown };
+	options?: { num_predict?: unknown; temperature?: unknown; top_p?: unknown; top_k?: unknown };
 }
 
 async function capture(
@@ -235,8 +235,8 @@ describe("Ollama chat thinking controls", () => {
 			provider: "ollama",
 			baseUrl: "http://127.0.0.1:11434",
 		});
-		const payload = await capture(undefined, selfHosted, { temperature: 0, topP: 0.9, maxTokens: 1024 });
-		expect(payload.options).toEqual({ num_predict: 1024, temperature: 0, top_p: 0.9 });
+		const payload = await capture(undefined, selfHosted, { temperature: 0, topP: 0.9, topK: 40, maxTokens: 1024 });
+		expect(payload.options).toEqual({ num_predict: 1024, temperature: 0, top_p: 0.9, top_k: 40 });
 	});
 
 	it("omits options when there are no sampling overrides and the host omits max output tokens", async () => {

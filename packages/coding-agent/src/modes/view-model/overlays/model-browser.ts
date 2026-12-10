@@ -15,7 +15,7 @@ import {
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
-import { configuredProviderIcon } from "../../../config/provider-icons";
+import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
@@ -1102,7 +1102,7 @@ export function defaultProviderMark(providerId: string): TspPickerMark {
 				: `${word.charAt(0).toUpperCase()}${word.charAt(1)}`;
 		markTexts.set(providerId, text);
 	}
-	return { text, seed: providerId, icon: `provider:${providerId}` };
+	return { text, seed: providerId, icon: logoIcon(providerId) };
 }
 
 /** The theme token of a thinking level's dot (`thinkingHigh`); none for inherit and auto. */

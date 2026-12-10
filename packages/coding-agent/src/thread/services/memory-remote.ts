@@ -94,13 +94,13 @@ export class RemoteMnemopiSessionState
 		getScopedRetainTarget: "callSync",
 		getScopedRecallTargets: "callSync",
 		getGlobalRetainTarget: "callSync",
-		getScopedMemory: "callSync",
-		editScopedMemory: "callSync",
+		getScopedMemory: "call",
+		editScopedMemory: "call",
 		collectScopedRecallResults: "call",
 		recallResultsScoped: ["call", "collectScopedRecallResults"],
-		formatScopedRecallContext: "callSync",
-		rememberScoped: "callSync",
-		getScopedStats: "callSync",
+		formatScopedRecallContext: "call",
+		rememberScoped: "call",
+		getScopedStats: "call",
 		consolidate: "call",
 	})
 	implements MnemopiSessionStateApi {}

@@ -283,6 +283,11 @@ impl MessageCounter {
 			b"branchSummary" => tally.field(message, Key::Summary)?,
 			b"compactionSummary" => {
 				tally.field(message, Key::Summary)?;
+				// User prompts kept beside a snapcompact archive: sent between the
+				// summary and its blocks.
+				tally.each(js.get(message, Key::RetainedPrompts)?, |tally, block| {
+					tally.field(block, Key::Text)
+				})?;
 				tally.frames(message)?;
 			},
 			b"bashExecution" | b"pythonExecution" => {

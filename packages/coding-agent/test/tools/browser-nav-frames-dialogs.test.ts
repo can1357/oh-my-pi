@@ -1,5 +1,9 @@
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
 import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
@@ -46,6 +50,13 @@ const server = Bun.serve({
 			const card = `http://localhost:${new URL(request.url).port}/card`;
 			return new Response(
 				`<section id="checkout" aria-label="Checkout"><button>Main</button><iframe id="pay" src="${card}"></iframe></section><iframe srcdoc="<button>Outside</button>"></iframe>`,
+				{ headers },
+			);
+		}
+		if (pathname === "/frames-by-url") {
+			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
+			return new Response(
+				`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
 				{ headers },
 			);
 		}
@@ -130,6 +141,20 @@ test("hands any waitUntil other than load/domcontentloaded to Puppeteer unchange
 	expect(seen).toEqual(["networkidle0", ["load", "networkidle2"]]);
 });
 
+test("lists a file: frame by its home-relative path, unescaped", () => {
+	// A space the file URL escapes as %20, in a directory under the home directory the row shortens to ~.
+	const url = pathToFileURL(path.join(os.homedir(), ".omp frame test", "child-one.html")).href;
+	const refusal = noFrameError("child", [{ name: "", url }]).message;
+	expect(refusal).toMatch(/~[\\/]\.omp frame test[\\/]child-one\.html/);
+	expect(refusal).not.toContain(os.homedir());
+});
+
+test("lists a frame whose URL does not parse without its control characters", () => {
+	const refusal = noFrameError("child", [{ name: "", url: "http://bad host/\u001b[31mred\tline\nnext" }]).message;
+	expect(refusal).not.toMatch(/[\u001b\t]/);
+	expect(refusal).toContain("red line next");
+});
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", () => {
 	test("drives history and SPA navigation without reloading", async () => {
 		const tab = await open("nav", "one");
@@ -187,6 +212,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 	const waitForOpen = `return await wait(async () => {
 		const state = await tab.dialog(); return state.open ? state : false;
 	}, { timeout: 2000, interval: 10 });`;
+
+	test("lets a run's own dialog listener settle the dialog before the tab's default", async () => {
+		const tab = await open("own-dialogs", "card");
+		// Before: the alert auto-accept won the race and the run's accept failed as an unhandled rejection.
+		expect(
+			await tab.run(
+				'page.on("dialog", dialog => dialog.accept()); return await page.evaluate(() => { alert("hi"); return "continued"; });',
+			),
+		).toBe("continued");
+		expect(
+			await tab.run(
+				'page.on("dialog", dialog => dialog.accept()); const answer = await page.evaluate(() => confirm("ok?")); return { answer, state: await tab.dialog() };',
+			),
+		).toEqual({ answer: true, state: { open: false } });
+	}, 30_000);
 
 	test("auto-accepts alerts, accepts pending confirm/prompt dialogs, and can auto-dismiss", async () => {
 		const tab = await open("dialogs");
@@ -284,6 +324,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		).toEqual(["run", expect.stringContaining("run"), expect.stringContaining("selector must be a string")]);
 		await tab.chain(["frame", "#f"], ["fill", "#in", "direct"]);
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
+	}, 30_000);
+
+	test("lists the page's child frames when tab.frame() finds none", async () => {
+		const tab = await open("frames-by-url");
+		// Part of a frame's URL is still no frame name or exact URL.
+		const refusal = await tab.run<string>(
+			`try { await tab.frame("localhost"); } catch (error) { return error.message; }`,
+		);
+		expect(refusal).toContain(`name "card", ${baseUrl}/card`);
+		expect(refusal).toContain(`localhost:${server.port}/card`);
+		expect(refusal).toContain("about:blank");
+		expect(refusal).not.toContain("s3cret");
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

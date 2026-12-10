@@ -38,8 +38,9 @@ use crate::{
 pub struct GitRepo {
 	info:           GitRepoInfo,
 	/// Lazily opened gitoxide repository. `None` until an operation needs
-	/// object database, index, or config access. Never populated for reftable
-	/// repositories (operations route through the CLI fallback instead).
+	/// object database, index, or config access. On a reftable repository it
+	/// serves objects and the index only ([`GitRepo::gix_objects`]); refs
+	/// route through the CLI.
 	pub(crate) gix: OnceLock<gix::ThreadSafeRepository>,
 }
 
@@ -65,6 +66,25 @@ impl GitRepo {
 			return Ok(None);
 		};
 		Ok(Some(Self { info, gix: OnceLock::new() }))
+	}
+
+	/// Like [`GitRepo::discover`], but a git directory the walk reaches — a
+	/// bare repository, or a checkout's `.git` directory — is the repository
+	/// itself, as git discovers it, rather than a step toward an enclosing
+	/// checkout. Such a repository has no work tree
+	/// ([`GitRepo::has_worktree`]); callers use it only for operations that
+	/// need none, such as [`GitRepo::worktree_add`].
+	pub fn discover_with_git_dirs(dir: &Path) -> Result<Option<Self>> {
+		let Some(info) = discover_info_with(dir, true)? else {
+			return Ok(None);
+		};
+		Ok(Some(Self { info, gix: OnceLock::new() }))
+	}
+
+	/// Whether the repository has a work tree here: false when discovery
+	/// stopped at a git directory ([`GitRepo::discover_with_git_dirs`]).
+	pub fn has_worktree(&self) -> bool {
+		self.info.repo_root != self.info.git_dir
 	}
 
 	/// Like [`GitRepo::discover`], but errors with [`Error::NotARepository`]
@@ -154,15 +174,20 @@ pub(crate) fn pin_index_mtime(repo: &GitRepo) {
 /// one. The repository found comes back as spelled only when the spelled
 /// walk reaches the same checkout root.
 pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
+	discover_info_with(dir, false)
+}
+
+/// [`discover_info`], also stopping at a git directory when `git_dirs` is set.
+fn discover_info_with(dir: &Path, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
 	let spelled = std::path::absolute(dir)?;
 	let real = match std::fs::canonicalize(&spelled) {
 		Ok(real) if real != spelled => real,
-		_ => return walk_up(spelled),
+		_ => return walk_up(spelled, git_dirs),
 	};
-	let Some(found) = walk_up(real)? else {
+	let Some(found) = walk_up(real, git_dirs)? else {
 		return Ok(None);
 	};
-	if let Ok(Some(as_spelled)) = walk_up(spelled)
+	if let Ok(Some(as_spelled)) = walk_up(spelled, git_dirs)
 		&& std::fs::canonicalize(&as_spelled.repo_root).is_ok_and(|root| root == found.repo_root)
 	{
 		return Ok(Some(as_spelled));
@@ -171,22 +196,34 @@ pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
 }
 
 /// The repository holding `current` (an absolute path), up its parents as
-/// spelled.
-fn walk_up(mut current: PathBuf) -> Result<Option<GitRepoInfo>> {
+/// spelled. With `git_dirs`, a git directory on the way (git's
+/// `is_git_directory`) is the repository, with no work tree.
+fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
+	let info = |repo_root: PathBuf, git_entry_path: PathBuf, git_dir: PathBuf| {
+		let common_dir = resolve_common_dir(&git_dir);
+		let is_reftable = read_optional(&common_dir.join("config"))
+			.is_some_and(|config| config_has_reftable(&config));
+		GitRepoInfo {
+			repo_root,
+			git_entry_path,
+			head_path: git_dir.join("HEAD"),
+			git_dir,
+			common_dir,
+			is_reftable,
+		}
+	};
 	loop {
-		let git_entry = current.join(".git");
-		if let Some(entry) = entry_type(&git_entry) {
-			match resolve_info(&current, &git_entry, entry) {
-				Ok(Some(info)) => return Ok(Some(info)),
-				Ok(None) => {},
-				Err(err)
-					if entry == EntryType::File
-						&& err.kind() == std::io::ErrorKind::PermissionDenied =>
-				{
-					return Ok(None);
-				},
-				Err(err) => return Err(err.into()),
-			}
+		let git_entry_path = current.join(".git");
+		// Historically a marker (or its HEAD) that cannot be inspected is
+		// skipped. Only errors *reading a gitfile* affect the whole walk.
+		match git_dir_at(&git_entry_path, |p| Ok(std::fs::metadata(p).ok())) {
+			Ok(Some(git_dir)) => return Ok(Some(info(current, git_entry_path, git_dir))),
+			Ok(None) => {},
+			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+			Err(err) => return Err(err.into()),
+		}
+		if git_dirs && is_git_directory(&current) {
+			return Ok(Some(info(current.clone(), current.clone(), current)));
 		}
 		if !current.pop() {
 			return Ok(None);
@@ -194,63 +231,62 @@ fn walk_up(mut current: PathBuf) -> Result<Option<GitRepoInfo>> {
 	}
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryType {
-	Directory,
-	File,
+/// Probe just `dir` for a worktree root, without climbing its ancestors,
+/// reading the index or opening a repository. Linked worktrees return the
+/// shared metadata directory containing `info/exclude`.
+pub fn worktree_common_dir_at(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+	Ok(git_dir_at(&dir.join(".git"), metadata_at)?.map(|git_dir| resolve_common_dir(&git_dir)))
 }
 
-fn entry_type(path: &Path) -> Option<EntryType> {
-	let meta = std::fs::metadata(path).ok()?;
-	if meta.is_dir() {
-		Some(EntryType::Directory)
-	} else if meta.is_file() {
-		Some(EntryType::File)
-	} else {
-		None
+/// Whether `dir` is itself a git directory, as git's `is_git_directory`
+/// decides: a `HEAD` file plus `objects` and `refs` directories in its common
+/// dir (itself, unless it is a linked worktree's admin directory).
+fn is_git_directory(dir: &Path) -> bool {
+	if !dir.join("HEAD").is_file() {
+		return false;
 	}
+	let common = resolve_common_dir(dir);
+	common.join("objects").is_dir() && common.join("refs").is_dir()
 }
 
-fn resolve_info(
-	repo_root: &Path,
-	git_entry: &Path,
-	entry: EntryType,
-) -> std::io::Result<Option<GitRepoInfo>> {
-	let git_dir = match entry {
-		EntryType::Directory => git_entry.to_owned(),
-		EntryType::File => {
-			let content = std::fs::read_to_string(git_entry)?;
-			let Some(target) = parse_gitdir_pointer(&content) else {
-				return Ok(None);
-			};
-			let resolved = normalize_path(&git_entry.parent().unwrap_or(repo_root).join(target));
-			if entry_type(&resolved) != Some(EntryType::Directory) {
-				return Ok(None);
-			}
-			resolved
+fn metadata_at(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+	match std::fs::metadata(path) {
+		Ok(meta) => Ok(Some(meta)),
+		Err(err)
+			if matches!(
+				err.kind(),
+				std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+			) =>
+		{
+			Ok(None)
 		},
-	};
-	// Match git's `is_git_directory()`: a `.git` directory (or gitfile target)
-	// without `HEAD` was never populated by git — typically an empty `.git`
-	// planted as a walk fence or left behind by a wiped store — so it is not a
-	// repository. Returning `None` keeps the walk moving toward the root, as
-	// `git rev-parse` does, instead of adopting the entry and failing later
-	// with a raw ENOENT on the first `HEAD` read. Checking the resolved dir
-	// keeps linked worktrees and submodules valid: their `HEAD` lives there.
-	if !git_dir.join("HEAD").is_file() {
-		return Ok(None);
+		Err(err) => Err(err),
 	}
-	let common_dir = resolve_common_dir(&git_dir);
-	let is_reftable =
-		read_optional(&common_dir.join("config")).is_some_and(|config| config_has_reftable(&config));
-	Ok(Some(GitRepoInfo {
-		repo_root: repo_root.to_owned(),
-		git_entry_path: git_entry.to_owned(),
-		head_path: git_dir.join("HEAD"),
-		git_dir,
-		common_dir,
-		is_reftable,
-	}))
+}
+
+/// Resolve a directory or gitfile marker. An empty `.git` is not a
+/// repository; a fresh checkout with an unborn HEAD is.
+fn git_dir_at(
+	git_entry: &Path,
+	metadata: impl Fn(&Path) -> std::io::Result<Option<std::fs::Metadata>>,
+) -> std::io::Result<Option<PathBuf>> {
+	let Some(meta) = metadata(git_entry)? else {
+		return Ok(None);
+	};
+	let git_dir = if meta.is_dir() {
+		git_entry.to_owned()
+	} else if meta.is_file() {
+		let content = std::fs::read_to_string(git_entry)?;
+		let Some(target) = parse_gitdir_pointer(&content) else {
+			return Ok(None);
+		};
+		normalize_path(&git_entry.with_file_name(target))
+	} else {
+		return Ok(None);
+	};
+	Ok(metadata(&git_dir.join("HEAD"))?
+		.is_some_and(|m| m.is_file())
+		.then_some(git_dir))
 }
 
 /// Parse the `gitdir: <path>` pointer written into linked-worktree `.git`
@@ -423,6 +459,21 @@ mod tests {
 			.expect("enclosing repository");
 		assert_eq!(info.repo_root, std::path::absolute(temp.path()).unwrap());
 		assert_eq!(info.git_dir, info.repo_root.join(".git"));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn discovery_walks_past_a_cyclic_marker_but_exact_probes_are_inconclusive() {
+		let temp = tempfile::tempdir().unwrap();
+		fs::create_dir(temp.path().join(".git")).unwrap();
+		fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+		let nested = temp.path().join("nested");
+		fs::create_dir(&nested).unwrap();
+		std::os::unix::fs::symlink(".git", nested.join(".git")).unwrap();
+
+		assert!(worktree_common_dir_at(&nested).is_err());
+		let info = discover_info(&nested).unwrap().expect("enclosing checkout");
+		assert_eq!(info.repo_root, std::path::absolute(temp.path()).unwrap());
 	}
 
 	#[test]

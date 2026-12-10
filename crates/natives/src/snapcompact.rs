@@ -8,19 +8,22 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, hash_map::Entry},
+	fs::File,
+	io::{Read, Seek, SeekFrom},
 	iter::Peekable,
+	path::Path,
 	str::Chars,
 	sync::{LazyLock, OnceLock},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fontdue::{Font, FontSettings, Metrics};
-use napi::{JsString, bindgen_prelude::*};
+use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use resvg::usvg::fontdb::{FaceInfo, ID, Stretch, Style, Weight};
+use resvg::usvg::fontdb::{FaceInfo, ID, Source, Stretch, Style, Weight};
 use ttf_parser::{Face, Tag, cmap};
 
-use crate::{js, svg::system_font_db, task};
+use crate::{svg::system_font_db, task};
 
 /// Upper bound on the frame edge: a hard stop against absurd allocations
 /// (`size * size` pixel buffer), far above the 2576px production frame.
@@ -65,15 +68,7 @@ impl SystemFace {
 	fn covers(&self, chars: &[char]) -> bool {
 		let Some(table) = self
 			.cmap
-			.get_or_init(|| {
-				system_font_db().with_face_data(self.id, |data, index| {
-					let face = Face::parse(data, index).ok()?;
-					face
-						.raw_face()
-						.table(Tag::from_bytes(b"cmap"))
-						.map(Box::from)
-				})?
-			})
+			.get_or_init(|| read_cmap(self.id))
 			.as_deref()
 			.and_then(cmap::Table::parse)
 		else {
@@ -103,6 +98,71 @@ impl SystemFace {
 			.as_ref()
 			.is_some_and(|font| chars.iter().all(|&ch| glyph_metrics(font, ch).is_some()))
 	}
+}
+
+/// Copy one face's `cmap` table out of its font source. File-backed faces
+/// read only the sfnt directory and the table itself: a collection holds many
+/// faces, and reading the whole file once per face multiplies startup I/O by
+/// the face count.
+fn read_cmap(id: ID) -> Option<Box<[u8]>> {
+	let db = system_font_db();
+	let (source, index) = db.face_source(id)?;
+	if let Source::File(path) = &source {
+		return read_file_cmap(path, index);
+	}
+	db.with_face_data(id, |data, index| {
+		let face = Face::parse(data, index).ok()?;
+		face
+			.raw_face()
+			.table(Tag::from_bytes(b"cmap"))
+			.map(Box::from)
+	})?
+}
+
+/// Read the `cmap` table of face `index` in an sfnt file or collection.
+fn read_file_cmap(path: &Path, index: u32) -> Option<Box<[u8]>> {
+	let mut file = File::open(path).ok()?;
+	let file_len = file.metadata().ok()?.len();
+	let mut read_at = |offset: u64, buf: &mut [u8]| -> Option<()> {
+		file.seek(SeekFrom::Start(offset)).ok()?;
+		file.read_exact(buf).ok()
+	};
+	let be32 = |bytes: &[u8; 4]| u64::from(u32::from_be_bytes(*bytes));
+
+	// Offset table: sfnt version, numTables, then search hints (12 bytes).
+	// A collection header (`ttcf`, version, numFonts) precedes per-face offsets.
+	let mut header = [0; 12];
+	read_at(0, &mut header)?;
+	let face_offset = if header.starts_with(b"ttcf") {
+		let (_, count) = header.split_last_chunk::<4>()?;
+		if u64::from(index) >= be32(count) {
+			return None;
+		}
+		let mut offset = [0; 4];
+		read_at(12 + 4 * u64::from(index), &mut offset)?;
+		let offset = be32(&offset);
+		read_at(offset, &mut header)?;
+		offset
+	} else if index == 0 {
+		0
+	} else {
+		return None;
+	};
+	let [_, _, _, _, hi, lo, ..] = header;
+	let mut records = vec![0; usize::from(u16::from_be_bytes([hi, lo])) * 16];
+	read_at(face_offset + 12, &mut records)?;
+	let (records, _) = records.as_chunks::<16>();
+	let record = records.iter().find(|record| record.starts_with(b"cmap"))?;
+	let [_, _, offset, length] = record.as_chunks::<4>().0 else {
+		return None;
+	};
+	let (offset, length) = (be32(offset), be32(length));
+	if offset.checked_add(length)? > file_len {
+		return None;
+	}
+	let mut table = vec![0; usize::try_from(length).ok()?].into_boxed_slice();
+	read_at(offset, &mut table)?;
+	Some(table)
 }
 
 struct SystemFonts {
@@ -706,11 +766,14 @@ pub struct SnapcompactRenderOptions {
 	pub columns:     Option<u32>,
 }
 
-/// Select one installed face covering every supplied printable character. The
-/// caller supplies distinct scalars, without synthetic markers or controls.
-#[napi(ts_return_type = "number | null")]
-pub fn resolve_snapcompact_font(chars: JsString) -> Result<Option<u32>> {
-	Ok(resolve_font(&js::utf8(chars)?))
+/// Select one installed face covering every supplied printable character.
+///
+/// Runs on a worker: the first call reads every installed face's `cmap` and
+/// parses covering faces' outlines. The caller supplies distinct scalars,
+/// without synthetic markers or controls.
+#[napi(ts_return_type = "Promise<number | null>")]
+pub fn resolve_snapcompact_font(chars: String) -> task::Promise<Option<u32>> {
+	task::blocking("resolve_snapcompact_font", (), move |_| Ok(resolve_font(&chars)))
 }
 
 /// Render pre-normalized text on a worker and return its indexed PNG as base64.
@@ -864,6 +927,32 @@ mod tests {
 		assert!(resolve_font("A\u{10ffff}").is_none());
 		let error = render_snapcompact_png_sync("A".into(), options(64, u32::MAX)).unwrap_err();
 		assert!(error.reason.contains("Unknown snapcompact font ID"));
+	}
+
+	#[test]
+	fn file_cmap_read_matches_the_parsed_face_table() {
+		// Collections place each face's directory at its own offset; a misread
+		// one would silently drop or misjudge every face after the first.
+		let db = system_font_db();
+		for face in db.faces() {
+			let Some((Source::File(path), index)) = db.face_source(face.id) else {
+				continue;
+			};
+			let data = std::fs::read(&path).expect("read font file");
+			// The file read validates only the directory and `cmap`; a face that
+			// does not parse is rejected later by its outlines, so it has no
+			// parsed table to compare against.
+			let Ok(parsed) = Face::parse(&data, index) else {
+				continue;
+			};
+			let expected = parsed.raw_face().table(Tag::from_bytes(b"cmap"));
+			assert_eq!(
+				read_file_cmap(&path, index).as_deref(),
+				expected,
+				"{} #{index}",
+				path.display()
+			);
+		}
 	}
 
 	#[test]

@@ -61,7 +61,7 @@ export function rememberToolFact(
 	content: string,
 	fact: { tool: "retain" | "learn"; importance: number; context: string | undefined },
 	target: MnemopiBankTarget | undefined,
-): string {
+): Promise<string> {
 	return state.rememberScoped(
 		content,
 		{

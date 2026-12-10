@@ -5,14 +5,18 @@
  * (`omp.reads.peek`) and in the lightbox on a click, stepping through the grid; other files (a
  * PDF, a model) as attachment chips that open them, else previews by path. An image file whose
  * result kept no pixels (a resumed session) shows from the file. A file read twice shows once.
+ * The read's own row peeks the same way ({@link readPeek}), so a picture whose gallery folded away
+ * with the work around it still previews where it was read.
  * The images a reply itself shows stay whole (`ImageNode`, the reply's `<img>` embeds).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
-import { readImageHeaderDimensions } from "../../../utils/image-resize";
+import { readMediaPath } from "../../../session/transcript/tool-execution";
+import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 import { shortenPath } from "../../../utils/render-utils";
 import type { ToolResultMedia } from "./assistant-message";
 import { imageBlob, InlineMedia, openableImage } from "./image";
@@ -90,32 +94,85 @@ function fileImage(file: string): ImageContent | undefined {
 
 /** An image of the grid: its name on the picture, the whole of it in its hover card. */
 function Thumbnail(picture: Picture): JSXNode {
-	const size = readImageHeaderDimensions(Buffer.from(picture.image.data, "base64"));
-	const blob = imageBlob(picture.image);
-	const name = picture.path ? path.basename(picture.path) : "Image";
+	const look = lookOf(picture.image, picture.path);
 	const open = openableImage(picture.path);
-	const peek: TspPropNode = {
-		k: "col",
-		p: { role: "omp.reads.peek" },
-		c: [
-			{ k: "image", p: { blob, w: size?.width, h: size?.height, alt: name } },
-			{ k: "text", p: { text: picture.path ? shortenPath(picture.path) : name, truncate: "middle" } },
-		],
-	};
 	return (
 		<image
 			key={picture.key}
 			role="omp.reads.image"
-			blob={blob}
-			w={size?.width}
-			h={size?.height}
-			alt={name}
+			blob={look.blob}
+			w={look.size?.width}
+			h={look.size?.height}
+			alt={look.name}
 			href={open.href}
 			actions={open.actions}
-			hovercard={peek}
+			hovercard={peek(look, picture.path)}
 		>
-			<text key="name" text={name} truncate="middle" />
+			<text key="name" text={look.name} truncate="middle" />
 		</image>
+	);
+}
+
+/** How the gallery draws a picture: its blob, natural size and name. */
+interface Look {
+	readonly blob: string;
+	readonly size: ImageHeaderDimensions | undefined;
+	readonly name: string;
+}
+
+/** The {@link Look} of `image`, read from `file` when one stands behind it. */
+function lookOf(image: ImageContent, file: string | undefined): Look {
+	return {
+		blob: imageBlob(image),
+		size: readImageHeaderDimensions(Buffer.from(image.data, "base64")),
+		name: file ? path.basename(file) : "Image",
+	};
+}
+
+/** The peek: the picture as large as it reads, its path (else its name) under it. */
+function peek(look: Look, file: string | undefined): TspPropNode {
+	return {
+		k: "col",
+		p: { role: "omp.reads.peek" },
+		c: [
+			{ k: "image", p: { blob: look.blob, w: look.size?.width, h: look.size?.height, alt: look.name } },
+			{ k: "text", p: { text: file ? shortenPath(file) : look.name, truncate: "middle" } },
+		],
+	};
+}
+
+/** Where a read's result keeps the card {@link readPeek} made of it (`null`: none). */
+const PEEK = Symbol("readPeek");
+
+/** A `read` call's result: its blocks and details, and its card once {@link readPeek} made it. */
+interface ReadOutcome {
+	readonly content: readonly unknown[];
+	readonly details?: unknown;
+	[PEEK]?: TspPropNode | null;
+}
+
+/**
+ * The gallery's peek of the picture a `read` returned: its pixels, else the image file it read;
+ * `undefined` when it returned none. Made once per result, which never changes once it lands.
+ */
+export function readPeek(result: ReadOutcome): TspPropNode | undefined {
+	if (result[PEEK] === undefined) {
+		const file = readMediaPath(result.details);
+		const image = result.content.find(isPicture) ?? (file ? fileImage(file) : undefined);
+		result[PEEK] = image ? peek(lookOf(image, file), file) : null;
+	}
+	return result[PEEK] ?? undefined;
+}
+
+/** Whether result block `block` is an image that kept its pixels. */
+function isPicture(block: unknown): block is ImageContent {
+	return (
+		isRecord(block) &&
+		block.type === "image" &&
+		typeof block.data === "string" &&
+		block.data.length > 0 &&
+		typeof block.mimeType === "string" &&
+		block.mimeType.length > 0
 	);
 }
 

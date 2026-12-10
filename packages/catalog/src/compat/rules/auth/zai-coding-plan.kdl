@@ -1,5 +1,6 @@
 auth "zai-coding-plan" {
 	name "Z.AI (GLM Coding Plan · Sign in)"
+	logo "zai"
 	login "oauth-code" {
 		client-id "client_P8X5CMWmlaRO9gyO-KSqtg" env="ZAI_OAUTH_CLIENT_ID"
 		authorize-url "https://chat.z.ai/api/oauth/authorize" env="ZAI_OAUTH_AUTHORIZE_URL"

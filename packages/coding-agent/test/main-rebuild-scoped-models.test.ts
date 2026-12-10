@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AuthStorage, Effort, type Model } from "@oh-my-pi/pi-ai";
-import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -231,7 +230,7 @@ describe("buildSessionOptions --models scope selection", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@main-rebuild-scoped-models-");
+		tempDir = await TempDir.create("main-rebuild-scoped-models-");
 		authStorage = createInMemoryAuthStorage();
 	});
 

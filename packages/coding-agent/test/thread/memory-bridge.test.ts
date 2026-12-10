@@ -10,7 +10,8 @@ import { HindsightApi } from "../../src/hindsight/client";
 import { loadHindsightConfig } from "../../src/hindsight/config";
 import { HindsightSessionState } from "../../src/hindsight/state";
 import type { MnemopiBackendConfig } from "../../src/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "../../src/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "../../src/mnemopi/module";
+import { MnemopiSessionState } from "../../src/mnemopi/state";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { SupermemoryClient } from "../../src/supermemory/client";
@@ -141,14 +142,16 @@ describe("memory thread service", () => {
 
 			expect(report.aliasesRemoteParent).toBe(true);
 			// The write is in main's store, visible to main without any sync step.
-			expect(parent.getScopedMemory(report.storedId)?.row.content).toBe("the staging database lives on beta-9");
+			expect((await parent.getScopedMemory(report.storedId))?.row.content).toBe(
+				"the staging database lives on beta-9",
+			);
 			expect(report.readBack).toBe("the staging database lives on beta-9");
 			expect(report.recalledIds).toContain(report.storedId);
 			expect(report.workingCount).toBe(1);
 
 			// An edit from the worker mutates main's row.
 			expect(await probe.mnemopiForget(report.storedId)).toBe("deleted");
-			expect(parent.getScopedMemory(report.storedId)).toBeNull();
+			expect(await parent.getScopedMemory(report.storedId)).toBeNull();
 		} finally {
 			await parent.dispose({ consolidate: false });
 		}

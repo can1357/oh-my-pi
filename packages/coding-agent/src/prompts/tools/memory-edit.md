@@ -2,7 +2,6 @@
 Edit Supermemory long-term memories by id. Only `(id: …)` values returned by `recall`, the `<supermemory_profile>` block, or `preview_forget`; `[document chunk]` results have no editable id.
 
 Operations:
-
 - `update`: `content` (required) is the corrected text. Stored as document D, then memory X forgotten. Supermemory forms the new memory from D asynchronously (instant processing): may take a moment, may be worded differently. `importance` unsupported.
 - `forget`: soft-forget; hidden from memory recall, kept server-side (source document chunks may still surface). Already forgotten counts as done.
 - `invalidate`: same soft forget. `replacement_id` accepted but not recorded (Supermemory keeps no forget reason).
@@ -15,7 +14,6 @@ Prefer `update` for a memory whose content changed; `forget` for memory that sho
 Edit Mnemopi long-term memories by id. Only ids returned by `recall`.
 
 Operations:
-
 - `update`: working memory; replace content and/or importance.
 - `forget`: permanently delete working memory.
 - `invalidate`: softly supersede working or episodic memory; optional `replacement_id`.
@@ -25,5 +23,5 @@ Fact ids — `recall` results marked `[facts]`: read-only. Inspect with `read me
 
 Prefer `invalidate` for stale memory whose history may still be useful. Use `forget` only for content requiring hard deletion.
 
-MUST read full memory before `update`. Recall previews clipped: trailing `…` marks truncation; `full_length` original size. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.
+MUST read full memory before `update`. Recall previews clipped: leading or trailing `…` marks truncation. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.
 {% endif %}

@@ -6,7 +6,6 @@
  * and `^` carry 100% of the model selector's intelligence synchronously on frame 0.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
@@ -25,9 +24,14 @@ import {
 	type SessionModelScope,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { modelMentionDisplayName, modelMentionName } from "../../../session/model-mention-syntax";
+import {
+	type ModelMentionModifiers,
+	modelMentionDisplayName,
+	modelMentionName,
+	withMentionModifiers,
+} from "../../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../../thinking/levels";
-import type { DiscoveryRetryRegistry } from "../../model-mention";
+import { type DiscoveryRetryRegistry, modelSuffixCompletions } from "../../model-mention";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -127,12 +131,13 @@ function buildModelItem(
 	tier: MatchTier,
 	roles: RoleAssignments,
 	source: ModelBrowserSource,
-	effort?: Effort,
+	modifiers: ModelMentionModifiers = {},
 ): MentionItem {
+	const { effort, speed } = modifiers;
 	const displayName = modelMentionDisplayName(item.model);
 	const supported = getSupportedEfforts(item.model);
-	const canonicalSelector = effort ? `${item.selector}:${effort}` : item.selector;
-	const label = effort ? modelMentionName(displayName, effort) : displayName;
+	const canonicalSelector = withMentionModifiers(item.selector, modifiers);
+	const label = modelMentionName(displayName, modifiers);
 	const ctx = formatContextShort(item.model.contextWindow);
 	const price = pickerPrice(item.model);
 	const chips = roleChipsFor(item.selector, roles, source);
@@ -140,6 +145,7 @@ function buildModelItem(
 		const dot = thinkingDotToken(effort);
 		chips.push({ text: effort, on: true, ...(dot ? { dot } : {}) });
 	}
+	if (speed) chips.push({ text: speed, on: true });
 	const facts: Record<string, string> = {};
 	if (ctx) facts.meta = ctx;
 	if (price) facts.right = price;
@@ -172,6 +178,7 @@ function buildModelItem(
 						supported,
 						selected: effort ?? AUTO_THINKING,
 						provider: item.provider,
+						...(speed ? { speed } : {}),
 					},
 				}
 			: {}),
@@ -255,7 +262,7 @@ export class ModelsMentionSource implements MentionSource {
 		const trimmed = q.query.trim();
 
 		// Bare query: return session scope items in MRU/role order.
-		if (!trimmed && q.modelEffortSuffix === undefined) {
+		if (!trimmed && q.modelSuffix === undefined) {
 			const items = scope.items
 				.slice(0, MAX_MODEL_ITEMS)
 				.map(item => buildModelItem(item, MATCH_TIER.Medium, scope.roles, this.#host.source));
@@ -268,23 +275,28 @@ export class ModelsMentionSource implements MentionSource {
 			};
 		}
 
-		// Handle typed `:effort` suffix (e.g. `@opus:h` or `^anthropic/claude-opus-4-6:high`),
-		// keeping literal colon model ids (`qwen3:8b`, `glm-4.7:max`) ahead of effort rows.
-		if (q.modelEffortSuffix !== undefined) {
-			const typedEffort = q.modelEffortSuffix;
+		// Handle typed `:effort`/`:speed` suffixes (e.g. `@opus:h`, `^anthropic/claude-opus-4-6:high:f`),
+		// keeping literal colon model ids (`qwen3:8b`, `glm-4.7:max`) ahead of modifier rows.
+		const suffix = q.modelSuffix;
+		if (suffix !== undefined) {
+			const available = this.#availableIds();
 			const baseCandidates = trimmed ? ranker.rank(trimmed, this.#searchIndex) : scope.items;
 			const levelItems: MentionItem[] = [];
 			for (const candidate of baseCandidates.slice(0, MAX_EFFORT_CANDIDATE_MODELS)) {
-				for (const effort of getSupportedEfforts(candidate.model)) {
-					if (!effort.startsWith(typedEffort)) continue;
+				for (const { modifiers, keyword } of modelSuffixCompletions(
+					candidate.model,
+					candidate.selector,
+					suffix,
+					available,
+				)) {
 					const tier =
-						effort === typedEffort
+						keyword === suffix.typed
 							? MATCH_TIER.Exact
 							: (Math.min(MATCH_TIER.Strong, classifyModelTier(trimmed, candidate, false)) as MatchTier);
-					levelItems.push(buildModelItem(candidate, tier, scope.roles, this.#host.source, effort));
+					levelItems.push(buildModelItem(candidate, tier, scope.roles, this.#host.source, modifiers));
 				}
 			}
-			const fullQuery = `${trimmed}:${typedEffort}`;
+			const fullQuery = suffix.literal;
 			const lowered = fullQuery.toLowerCase();
 			const literalItems: MentionItem[] = [];
 			for (const candidate of ranker.rank(fullQuery, this.#searchIndex)) {
@@ -301,11 +313,10 @@ export class ModelsMentionSource implements MentionSource {
 			}
 			if (levelItems.length > 0 || literalItems.length > 0) {
 				const literalValues = new Set(literalItems.map(item => item.value));
-				const available = this.#availableIds();
-				const combined = [
-					...literalItems,
-					...levelItems.filter(item => !literalValues.has(item.value) && !available.has(item.value)),
-				].slice(0, MAX_MODEL_ITEMS);
+				const combined = [...literalItems, ...levelItems.filter(item => !literalValues.has(item.value))].slice(
+					0,
+					MAX_MODEL_ITEMS,
+				);
 				const bestTier = bestMatchTier(combined);
 				return {
 					category: "models",

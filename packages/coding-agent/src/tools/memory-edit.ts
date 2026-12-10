@@ -77,7 +77,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 		if (op === "update" && content === undefined && importance === undefined) {
 			throw new Error("memory_edit update requires content or importance.");
 		}
-		const result = state.editScopedMemory(op, id, {
+		const result = await state.editScopedMemory(op, id, {
 			content,
 			importance: importance === undefined ? undefined : Math.max(0, Math.min(1, importance)),
 			replacementId: params.replacement_id,

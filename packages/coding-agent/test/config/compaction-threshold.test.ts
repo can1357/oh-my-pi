@@ -13,9 +13,6 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompactionModelThresholds as modelThresholds } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
-	describeModelCompactionPoint as describePoint,
-	planModelCompactionPoint as planPoint,
-	previewModelCompactionPoint,
 	resolveModelCompactionSettings as resolve,
 	setModelCompactionPoint as setPoint,
 } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
@@ -188,54 +185,11 @@ describe("compaction.modelThresholds", () => {
 		expect(setPoint(extended, terra(1_050_000), "400k", { tiers })).toMatchObject({ kind: "saved", entry: 400_000 });
 	});
 
-	it("plans where each kind of typed limit compacts, and nothing for input submit would reject", () => {
-		const settings = Settings.isolated({ extendedContext: false });
-		const model = terra(272_000);
-		const plan = (input: string) => planPoint(settings, model, input, tiers);
-		const scaled = { kind: "scaled", tokens: 340_000, scaledFrom: 400_000, fromBase: true };
-		expect(plan("400k")).toMatchObject({ window: 1_050_000, trigger: scaled });
-		// A base inside the standard window keeps the model on it.
-		expect(plan("200k")).toMatchObject({ window: 272_000, trigger: { tokens: 170_000, fromBase: true } });
-		expect(plan("f400k")).toMatchObject({ window: 1_050_000, trigger: { kind: "fixed", tokens: 400_000 } });
-		expect(plan("50%")).toMatchObject({ window: 272_000, trigger: { tokens: 136_000, share: 50, fromBase: false } });
-		expect(plan("")).toMatchObject({ reset: true, window: 272_000, trigger: { tokens: 231_200, fromBase: false } });
-		// Fractional shares are exact; the reserve policy's is the ratio 100k − 16,384 of 100k.
-		expect(plan("12.5%")?.trigger).toMatchObject({ share: 12.5 });
-		expect(plan("0.5%")?.trigger).toMatchObject({ share: 1 });
-		expect(plan("100k")?.trigger).toMatchObject({ share: 83.616 });
-		for (const rejected of ["abc", "1100k", "f1050k"]) {
-			expect(plan(rejected)).toBeUndefined();
-			expect(previewModelCompactionPoint(settings, model, rejected, tiers)).toBeUndefined();
-		}
-	});
-
-	it("shows a fixed trigger at or past the window as capped at the window less its reserve", () => {
-		// A provider capping the window below the configured trigger (Factory serves Kimi K3 with 196,608).
-		const capped = { provider: "factory-droid", id: "kimi-k3", contextWindow: 196_608 } as Model;
-		const global = Settings.isolated({ "compaction.thresholdTokens": 300_000 });
-		expect(describePoint(global, capped)).toMatchObject({ tokens: 167_117, source: "global" });
-		expect(describePoint(global, capped).basis).toContain("capped by window");
-		const wide = { provider: "anthropic", id: "claude-opus-5-5", contextWindow: 1_000_000 } as Model;
-		expect(describePoint(global, wide)).toMatchObject({ tokens: 300_000, basis: "fixed" });
-		// With nothing configured, the wide window compacts at the default's 690K ceiling.
-		const fallback = { tokens: 690_000, basis: "fixed", source: "default" };
-		expect(describePoint(Settings.isolated({}), wide)).toMatchObject(fallback);
-		const justBelow = Settings.isolated({ "compaction.thresholdTokens": 196_607 });
-		expect(describePoint(justBelow, capped)).toMatchObject({ tokens: 196_607, basis: "fixed" });
-
-		// A prefix entry the model falls back to; an entry below the window stays exact.
-		const prefixed = Settings.isolated({ "compaction.modelThresholds": { "factory-droid/*": "f300000" } });
-		const cappedTrigger = { kind: "fixed", tokens: 167_117, cappedFrom: 300_000 } as const;
-		expect(planPoint(prefixed, capped, "", undefined)?.trigger).toEqual(cappedTrigger);
-		expect(planPoint(prefixed, capped, "f190k", undefined)?.trigger).toEqual({ kind: "fixed", tokens: 190_000 });
-	});
-
 	it("plans and saves a reset as the prefix entry the model falls back to", () => {
 		const settings = Settings.isolated({ extendedContext: false });
 		modelThresholds.set(settings, { "openai/*": "f100000", "openai/gpt-5.6-terra": 400_000 });
 		const model = terra(1_050_000);
 		const trigger = { kind: "fixed", tokens: 100_000 };
-		expect(planPoint(settings, model, "", tiers)).toMatchObject({ reset: true, trigger });
 		expect(setPoint(settings, model, "", { tiers })).toMatchObject({ kind: "saved", entry: undefined, trigger });
 	});
 });

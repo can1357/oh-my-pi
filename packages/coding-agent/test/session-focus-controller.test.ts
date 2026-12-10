@@ -1,11 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import {
-	pickRecentFocusableAgentId,
-	SessionFocusController,
-} from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
+import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 type Listener = (event: AgentSessionEvent) => Promise<void> | void;
@@ -52,6 +49,7 @@ function makeHarness(
 	const main = makeSessionStub({ sessionId: "main-session", steering: options.mainSteering });
 	const log = {
 		handled: [] as unknown[],
+		retarget: [] as Array<[unknown, boolean]>,
 		setSession: [] as Array<[AgentSession, string | undefined]>,
 		reloadTodos: [] as AgentSession[],
 		/** The steering queue the pending bar showed, per `updatePendingMessagesDisplay()`. */
@@ -80,15 +78,24 @@ function makeHarness(
 		eventController: {
 			handleEvent: async (event: unknown) => log.handled.push(event),
 			resetTranscriptAnchors: () => counts.resetAnchors++,
+			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView: (target: unknown, runOpen: boolean) => log.retarget.push([target, runOpen]),
 			showAsyncWait: () => counts.asyncWait++,
+			restoreAdvisorWait() {},
+			compactionWorkingSpec: () => undefined,
+			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
 			refresh() {},
 		},
+		hud: { status: { background: { inView: { set() {} } } }, jobs: { inView: { set() {} } } },
+		clearWorking: () => false,
 		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {
 			counts.render++;
@@ -177,6 +184,8 @@ describe("SessionFocusController", () => {
 		// Main's loop stopped but its run waits on a background job or child agent.
 		h.main.stub.runStartedAt = 1;
 		await h.controller.unfocus();
+		// The worker's view activity is dropped, and main's open run counts from here.
+		expect(h.log.retarget.at(-1)).toEqual([h.main.session, true]);
 		expect(h.log.handled).toContainEqual({ type: "agent_start" });
 		expect(h.counts.asyncWait).toBe(1);
 	});
@@ -261,9 +270,9 @@ describe("SessionFocusController", () => {
 		]);
 	});
 
-	it("reports each attached view change to extensions, and parking the focused agent returns to main (#16546)", async () => {
+	it("reports each attached view change to extensions, and parking the focused agent returns to its parent (#16546)", async () => {
 		const h = makeHarness();
-		h.sub("Parent", { sessionId: "parent-session" });
+		const parent = h.sub("Parent", { sessionId: "parent-session" });
 		h.sub("Worker", { sessionId: "worker-session" }, "Parent");
 
 		await h.controller.focusAgent("Worker");
@@ -290,10 +299,70 @@ describe("SessionFocusController", () => {
 			change("Parent", "Worker", "parent-session"),
 			change(undefined, "Parent", "main-session"),
 			change("Worker", undefined, "worker-session"),
-			change(undefined, "Worker", "main-session"),
+			change("Parent", "Worker", "parent-session"),
 		]);
+		expect(h.controller.focusedAgentId).toBe("Parent");
+		expect(h.log.setSession.at(-1)).toEqual([parent.session, "Parent"]);
+	});
+
+	it("a viewed agent that ends returns to its live parent, else to the main session", async () => {
+		const h = makeHarness();
+		const parent = h.sub("Parent");
+		h.sub("Worker", {}, "Parent");
+		/** Run `end` and wait for the view the controller returns to. */
+		const ending = async (end: () => void) => {
+			const returned = Promise.withResolvers<void>();
+			h.onExtensionEvent(returned.resolve);
+			end();
+			await returned.promise;
+		};
+
+		await h.controller.focusAgent("Worker");
+		// Its run handed its result over: it is done.
+		await ending(() => h.registry.markResultAccepted("Worker"));
+		expect(h.controller.focusedAgentId).toBe("Parent");
+		expect(h.controller.target).toBe(parent.session);
+
+		// Opened after it finished, a reply to the user's own message hands nothing over: the view stays.
+		await h.controller.focusAgent("Worker");
+		h.registry.setStatus("Worker", "running");
+		h.registry.setStatus("Worker", "idle");
+		await flushAsync();
+		expect(h.controller.focusedAgentId).toBe("Worker");
+
+		// A parked parent is not revived for it.
+		await h.controller.unfocus();
+		h.registry.setStatus("Parent", "parked");
+		await h.controller.focusAgent("Worker");
+		await ending(() => h.registry.setStatus("Worker", "aborted"));
 		expect(h.controller.focusedAgentId).toBeUndefined();
-		expect(h.log.setSession.at(-1)).toEqual([h.main.session, undefined]);
+		expect(h.controller.target).toBeUndefined();
+	});
+
+	it("a focus pending when the viewed agent ends lands after the return to its parent", async () => {
+		const parent = makeSessionStub();
+		const worker = makeSessionStub();
+		const slow = Promise.withResolvers<AgentSession>();
+		const h = makeHarness({
+			ensureLive: id =>
+				id === "Slow" ? slow.promise : Promise.resolve(id === "Parent" ? parent.session : worker.session),
+		});
+		h.sub("Parent");
+		h.sub("Worker", {}, "Parent");
+		await h.controller.focusAgent("Worker");
+
+		const slowFocus = h.controller.focusAgent("Slow");
+		const returned = Promise.withResolvers<void>();
+		h.onExtensionEvent(returned.resolve);
+		h.registry.markResultAccepted("Worker");
+		await returned.promise;
+		expect(h.controller.focusedAgentId).toBe("Parent");
+
+		const later = makeSessionStub();
+		slow.resolve(later.session);
+		await slowFocus;
+		expect(h.controller.focusedAgentId).toBe("Slow");
+		expect(h.controller.target).toBe(later.session);
 	});
 
 	type Interrupt = (c: SessionFocusController) => unknown;
@@ -498,45 +567,5 @@ describe("SessionFocusController", () => {
 		await firstFocus;
 		expect(h.controller.target).toBe(newer.session);
 		expect(h.log.pending.at(-1)).toContain("newer view stays active");
-	});
-});
-
-describe("pickRecentFocusableAgentId", () => {
-	const ref = (id: string, overrides: Partial<AgentRef> = {}): AgentRef => ({
-		id,
-		displayName: id,
-		kind: "sub",
-		status: "running",
-		session: null,
-		sessionFile: `${id}.jsonl`,
-		generation: 0,
-		createdAt: 1000,
-		lastActivity: 1000,
-		...overrides,
-	});
-
-	it("picks the most recent focusable agent, skipping main, advisors, and aborted agents but keeping parked ones", () => {
-		const ineligible = [
-			ref(MAIN_AGENT_ID, { kind: "main", lastActivity: 9000 }),
-			ref("Advisor", { kind: "advisor", lastActivity: 8000 }),
-			ref("Dead", { status: "aborted", lastActivity: 7000 }),
-		];
-		const refs = [
-			...ineligible,
-			ref("Old", { status: "idle", lastActivity: 1000 }),
-			ref("Parked", { status: "parked", lastActivity: 2000 }),
-			ref("Live", { status: "running", lastActivity: 3000 }),
-		];
-		expect(pickRecentFocusableAgentId(refs)).toBe("Live");
-		expect(pickRecentFocusableAgentId(refs.filter(r => r.id !== "Live"))).toBe("Parked");
-		expect(pickRecentFocusableAgentId([])).toBeUndefined();
-		expect(pickRecentFocusableAgentId(ineligible)).toBeUndefined();
-	});
-
-	it("cycles to the next-most-recent agent from the focused one, wrapping at the end", () => {
-		const refs = ["Newest", "Middle", "Oldest"].map((id, i) => ref(id, { lastActivity: 3000 - i * 1000 }));
-		expect(pickRecentFocusableAgentId(refs, "Newest")).toBe("Middle");
-		expect(pickRecentFocusableAgentId(refs, "Oldest")).toBe("Newest");
-		expect(pickRecentFocusableAgentId(refs, "Gone")).toBe("Newest");
 	});
 });

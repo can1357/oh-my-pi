@@ -135,6 +135,7 @@ Mnemopi:
    - `hindsight.retainOverlapTurns = 2`
    - `hindsight.retainContext = "omp"`
    - `hindsight.retainMode = "full-session"`
+- Hindsight auto-retain runs after a turn once `hindsight.retainEveryNTurns` new user turns arrived; when the session ends (`/exit`, a closed terminal, a signal) it retains the turns this process added since the last one (in `last-turn` mode, those plus `retainOverlapTurns`). Dispose waits for that final retain at most for the dispose call's memory budget (1.5 s, `SHUTDOWN_CONSOLIDATE_BUDGET_MS`, when it gives none) and cancels it past the deadline.
 - Mnemopi retain settings:
    - `mnemopi.autoRetain = true`
    - `mnemopi.retainEveryNTurns = 4`

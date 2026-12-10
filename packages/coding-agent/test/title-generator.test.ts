@@ -13,7 +13,7 @@ import {
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -409,21 +409,21 @@ describe("title generator", () => {
 	});
 
 	it("preserves routed current-model title fallback for distinct @upstream routes", async () => {
-		const base = bundled("openrouter", "google/gemini-2.5-flash");
+		const base = bundled("openrouter", "google/gemini-3.5-flash");
 		const route = (upstream: string) =>
-			resolveModelOverride([`openrouter/google/gemini-2.5-flash@${upstream}`], {
+			resolveModelOverride([`openrouter/google/gemini-3.5-flash@${upstream}`], {
 				getAvailable: () => [base],
 			} as never).model!;
 		const openaiRouted = route("openai");
-		expect(formatModelStringWithRouting(route("cerebras"))).toBe("openrouter/google/gemini-2.5-flash@cerebras");
-		expect(formatModelStringWithRouting(openaiRouted)).toBe("openrouter/google/gemini-2.5-flash@openai");
+		expect(formatModelStringWithRouting(route("cerebras"))).toBe("openrouter/google/gemini-3.5-flash@cerebras");
+		expect(formatModelStringWithRouting(openaiRouted)).toBe("openrouter/google/gemini-3.5-flash@openai");
 		const complete = mockComplete(model =>
 			formatModelStringWithRouting(model).endsWith("@cerebras")
 				? errorReply("upstream cerebras failed")
 				: textReply("<title>Routed Recovery</title>"),
 		);
 		const settings = Settings.isolated({
-			modelRoles: { tiny: "openrouter/google/gemini-2.5-flash@cerebras" },
+			modelRoles: { tiny: "openrouter/google/gemini-3.5-flash@cerebras" },
 			"retry.modelFallback": true,
 		});
 
@@ -431,8 +431,8 @@ describe("title generator", () => {
 			await generateSessionTitle("Investigate routing", registry([base]), settings, undefined, openaiRouted),
 		).toBe("Routed Recovery");
 		expect(complete.mock.calls.map(call => formatModelStringWithRouting(call[0]))).toEqual([
-			"openrouter/google/gemini-2.5-flash@cerebras",
-			"openrouter/google/gemini-2.5-flash@openai",
+			"openrouter/google/gemini-3.5-flash@cerebras",
+			"openrouter/google/gemini-3.5-flash@openai",
 		]);
 	});
 
@@ -621,30 +621,6 @@ describe("terminal title runtime", () => {
 		expectWorkingSeparator(last, "my-session");
 	});
 
-	it("dedupes direct writes after sanitizing the title", () => {
-		setTerminalTitle("direct title\u0000");
-		setTerminalTitle("direct title");
-
-		expect(emittedTitles()).toEqual(["direct title"]);
-		// The native mock only fires on win32; OSC is the sink elsewhere. Exactly one sink fires once.
-		if (process.platform === "win32") {
-			expect(writes).toHaveLength(0);
-			expect(native.titles).toEqual(["direct title"]);
-		} else {
-			expect(writes).toHaveLength(1);
-			expect(native.titles).toEqual([]);
-		}
-	});
-
-	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
-		withPlatform("win32", () => {
-			setTerminalTitle("native Ω");
-			setTerminalTitle("native Ω");
-			expect(native.titles).toEqual(["native Ω"]);
-			expect(writes).toEqual([]);
-		});
-	});
-
 	it("animates the working title on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitleSpinnerStyle("line");
@@ -716,21 +692,6 @@ describe("terminal title runtime", () => {
 		});
 	});
 
-	it("falls back to OSC verbatim when a direct title fails the native path on Windows, pinning the spinner off", () => {
-		withPlatform("win32", () => {
-			native.succeeds = false;
-			setTerminalTitle("custom direct");
-			expect(emittedTitles()).toEqual(["custom direct"]);
-			expect(native.titles).toEqual([]);
-
-			setTerminalTitleState("working");
-			resetEmitted();
-			vi.advanceTimersByTime(400);
-			expect(emittedTitles()).toEqual([]);
-			expect(vi.getTimerCount()).toBe(0);
-		});
-	});
-
 	it("pins the working title static when the native path fails mid-spinner on Windows", () => {
 		withPlatform("win32", () => {
 			setSessionTerminalTitle("windows-project");
@@ -744,6 +705,23 @@ describe("terminal title runtime", () => {
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
+	it("keeps the title prefix, stripped of control characters, on the static title written after the native path fails on Windows (#20839)", () => {
+		withPlatform("win32", () => {
+			// BEL/ESC in the prefix would end the raw OSC title early and inject sequences.
+			setTerminalTitlePrefix("\u001b🔵\u0007");
+			try {
+				setSessionTerminalTitle("windows-project");
+				setTerminalTitleState("working");
+				resetEmitted();
+				native.succeeds = false;
+				setSessionTerminalTitle("windows-project-2");
+				expect(emittedTitles().at(-1)).toBe("🔵 π : windows-project-2");
+			} finally {
+				setTerminalTitlePrefix("");
+			}
 		});
 	});
 

@@ -1,6 +1,6 @@
 //! arXiv (`arxiv.org/abs/<id>`): paper metadata from the arXiv Atom API in one
-//! request. The `/pdf/` URL shape is matched too, but the paper's PDF is not
-//! fetched or converted here; only the metadata is written.
+//! request. `/pdf/` URLs are declined so the reader converts the PDF itself;
+//! a metadata-only answer would drop the paper text.
 
 use std::{fmt::Write as _, sync::LazyLock};
 
@@ -16,15 +16,14 @@ pub const SITE: Site = Site { name: "arxiv", open };
 const METHOD: &str = "arxiv";
 const API: &str = "https://export.arxiv.org/api/query";
 
-static PATH: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"^/(abs|pdf)/(.+?)(?:\.pdf)?$").unwrap());
+static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/abs/(.+)$").unwrap());
 
 fn open(url: &Url, _: &Context) -> Option<Action> {
 	if url.host_str()? != "arxiv.org" {
 		return None;
 	}
 	let captures = PATH.captures(url.path())?;
-	let paper_id = captures.get(2)?.as_str().to_owned();
+	let paper_id = captures.get(1)?.as_str().to_owned();
 	fetch(Fetch::get(format!("{API}?id_list={paper_id}")), move |reply, _| {
 		let atom = parse_atom(&reply.body_text()?)?;
 		let title = atom
@@ -260,24 +259,18 @@ mod tests {
 	}
 
 	#[test]
-	fn pdf_urls_match_but_write_only_the_metadata() {
-		for url in ["https://arxiv.org/pdf/1706.03762", "https://arxiv.org/pdf/1706.03762.pdf"] {
-			let mut requests = Vec::new();
-			let done = run(url, |request| {
-				requests.push(request.url.clone());
-				Fetched::text("application/atom+xml", feed())
-			})
-			.unwrap();
-			assert_eq!(requests, ["https://export.arxiv.org/api/query?id_list=1706.03762"]);
-			assert_eq!(done.method, "arxiv");
-			assert!(done.markdown.contains("## Abstract"));
-		}
-	}
-
-	#[test]
 	fn other_pages_and_api_failures_fall_through() {
 		assert_eq!(run("https://arxiv.org/list/cs.CL/2401", |_| panic!("no fetch expected")), None);
 		assert_eq!(run("https://example.test/abs/1706.03762", |_| panic!("no fetch expected")), None);
+		// PDF links go to the reader's PDF path, which converts the paper's full
+		// text.
+		for url in [
+			"https://arxiv.org/pdf/1706.03762",
+			"https://arxiv.org/pdf/1706.03762v7",
+			"https://arxiv.org/pdf/1706.03762.pdf",
+		] {
+			assert_eq!(run(url, |_| panic!("no fetch expected")), None, "{url}");
+		}
 		assert_eq!(run("https://arxiv.org/abs/1706.03762", |_| Fetched::status(503)), None);
 		assert_eq!(
 			run("https://arxiv.org/abs/1706.03762", |_| Fetched::text(

@@ -287,9 +287,9 @@ function fileBackedRootUnavailableError(backend: string | undefined): Error {
  * Look up a mnemopi memory row by id across every live session's scoped banks.
  * First hit wins; returns `null` when the id is not stored anywhere in scope.
  */
-function tryResolveMnemopiMemory(id: string): MnemopiScopedMemoryHit | null {
+async function tryResolveMnemopiMemory(id: string): Promise<MnemopiScopedMemoryHit | null> {
 	for (const state of mnemopiSessionStatesFromRegistry()) {
-		const hit = state?.getScopedMemory(id);
+		const hit = await state?.getScopedMemory(id);
 		if (hit) return hit;
 	}
 	return null;
@@ -476,7 +476,9 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 					}
 				}
 				if (backend === "mnemopi") {
-					const hit = caller.session ? callerMnemopiState(caller.session)?.getScopedMemory(namespace) : undefined;
+					const hit = caller.session
+						? await callerMnemopiState(caller.session)?.getScopedMemory(namespace)
+						: undefined;
 					if (hit) return renderMnemopiMemory(url, hit);
 					throw new Error(
 						`Mnemopi memory ${namespace} not found in the calling session's scoped bank. Use \`recall\` to list available ids.`,
@@ -498,7 +500,7 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			if (mnemopiStates.length === 0) {
 				throw unknownNamespaceError(namespace);
 			}
-			const hit = tryResolveMnemopiMemory(namespace);
+			const hit = await tryResolveMnemopiMemory(namespace);
 			if (hit) return renderMnemopiMemory(url, hit);
 			throw new Error(
 				`Mnemopi memory ${namespace} not found in any scoped bank. Use \`recall\` to list available ids.`,

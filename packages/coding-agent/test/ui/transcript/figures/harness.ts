@@ -42,12 +42,14 @@ export const KITTY: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: { w: 8, h: 16 },
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,
+	glyphs: false,
 };
 
 /** A block under test and how its model moves through the stages. */

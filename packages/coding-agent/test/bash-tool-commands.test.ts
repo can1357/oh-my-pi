@@ -15,10 +15,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
@@ -65,16 +68,42 @@ function bashSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionId: () => cwd,
+		backgroundLifecycle: "interactive",
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 		toolCommands,
 		isToolActive: name => name === "bash",
 		...overrides,
 	};
 }
 
-async function run(tool: BashTool, command: string) {
-	const result = await tool.execute("bash-tool-commands", { command });
+/** The context the agent loop hands a tool call; tool commands reach the run's hooks through it. */
+function agentContext(): AgentToolContext {
+	return {
+		sessionManager: SessionManager.inMemory(),
+		modelRegistry: {} as AgentToolContext["modelRegistry"],
+		model: undefined,
+		isIdle: () => false,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	};
+}
+
+/** Auto-background threshold of the verdict-hold tests: long enough for the shell to reach `propose`. */
+const HOLD_THRESHOLD_MS = 500;
+
+/**
+ * Resolve `verdict` once the proposal was asked and the auto-background threshold has passed. Real time:
+ * the native shell runs the line on the platform clock, which fake timers do not drive.
+ */
+async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithResolvers<void>): Promise<void> {
+	await asked;
+	await Bun.sleep(HOLD_THRESHOLD_MS + 300);
+	verdict.resolve();
+}
+
+async function run(tool: BashTool, command: string, context?: AgentToolContext, timeout?: number) {
+	const result = await tool.execute("bash-tool-commands", { command, timeout }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
 }
@@ -165,15 +194,84 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(text).toContain("FAKE:PIPED");
 	});
 
+	it("redirects a large result whole, not its display spill (#21396)", async () => {
+		const json = JSON.stringify({ label: "payload", data: "x".repeat(120_000) });
+		const emptySchema = type({});
+		const large = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "large",
+			label: "Large",
+			description: "Returns JSON past the artifact spill threshold.",
+			parameters: emptySchema,
+			async execute() {
+				return { content: [{ type: "text", text: json }] };
+			},
+		});
+		const out = path.join(cwd, "out.json");
+
+		const { result } = await run(new BashTool(bashSession([large])), `large > '${out}'`, agentContext());
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(out).text()).toBe(`${json}\n`);
+	});
+
+	it("keeps a tool's notices out of its stdout when the caller passes no context", async () => {
+		const emptySchema = type({});
+		const limited = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "limited",
+			label: "Limited",
+			description: "Returns rows with a result-limit notice.",
+			parameters: emptySchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "row" }],
+					details: { meta: { limits: { resultLimit: { reached: 1, suggestion: 2 } } } },
+				};
+			},
+		});
+		const out = path.join(cwd, "out.txt");
+		const tool = new BashTool(bashSession([limited], { getToolContext: agentContext }));
+
+		await run(tool, `limited > '${out}'`);
+
+		expect(await Bun.file(out).text()).toBe("row\n");
+	});
+
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
+		const { result, text } = await run(
+			new BashTool(bashSession([flagTool("fake", executed)])),
+			"fake --flag v --help",
+		);
 
 		expect(text).toContain("--flag");
 		expect(executed).toEqual([]);
 		expect(result.details?.toolCommands).toEqual([
 			expect.objectContaining({ tool: "fake", mode: "help", exitCode: 0 }),
 		]);
+	});
+
+	it("resolves paths from the shell directory after cd unless a tool cwd was supplied", async () => {
+		const reader: Tool = {
+			name: "reader",
+			label: "Reader",
+			description: "Reads a file relative to its working directory.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", "x-omp-path": "cwd" }, path: { type: "string" } },
+				required: ["path"],
+			},
+			async execute(_id, args) {
+				const { cwd: base, path: file } = args as { cwd?: string; path: string };
+				return { content: [{ type: "text", text: await Bun.file(path.resolve(base ?? cwd, file)).text() }] };
+			},
+		};
+		await Bun.write(path.join(cwd, "input.txt"), "session directory\n");
+		await Bun.write(path.join(cwd, "subdir", "input.txt"), "shell directory\n");
+		const bash = new BashTool(bashSession([reader]));
+		const implicit = await run(bash, "cd subdir && reader --path input.txt");
+		expect(implicit.text).toContain("shell directory");
+		const explicit = await run(bash, `cd subdir && reader --cwd '${cwd}' --path input.txt`);
+		expect(explicit.text).toContain("session directory");
 	});
 
 	it("attaches a tool's image to the bash result and saves it to a linked file", async () => {
@@ -249,7 +347,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		await Bun.write(shellPath, "");
 		const tool = new BashTool(
 			bashSession([flagTool("fake")], {
-				settings: Settings.isolated({ "bash.autoBackground.enabled": false, shellPath }),
+				settings: Settings.isolated({ shellPath }),
 				getClientBridge: () => bridge,
 			}),
 		);
@@ -261,6 +359,105 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const { text } = await run(tool, "fake --flag v");
 		expect(text).toContain("fake:v");
 		expect(createTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		let proposals = 0;
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated(),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					proposals++;
+					asked.resolve();
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
+			// The user answers well after the threshold; real time, since the native shell runs the line.
+			await answerPastThreshold(asked.promise, verdict);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("approved my-plan");
+			expect(proposals).toBe(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("holds a line that runs a program beside the proposal in the foreground while the user decides", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated(),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					asked.resolve();
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan && echo decided", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
+			await answerPastThreshold(asked.promise, verdict);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("decided");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("does not count the time the user takes on a proposal against the call's deadline", async () => {
+		const verdict = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				peekPlanProposalHandler: () => async title => {
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		// A 1 s deadline; the user answers after 2 s, then the line goes on.
+		const pending = tool.execute(
+			"bash-tool-commands",
+			{ command: "propose my-plan && echo decided", timeout: 1 },
+			undefined,
+			undefined,
+			agentContext(),
+		);
+		setTimeout(() => verdict.resolve(), 2_000);
+		const result = await pending;
+		const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("approved my-plan");
+		expect(text).toContain("decided");
+	});
+
+	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
+		const manager = new AsyncJobManager({});
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated(),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
+			}),
+		);
+		try {
+			const { result } = await run(tool, "propose my-plan && sleep 0.5", agentContext(), 1.2);
+			expect(result.details?.async?.state).toBe("running");
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 
@@ -287,7 +484,7 @@ describe("eval sh() bash interceptor (#20033)", () => {
 	});
 	function interceptedSession(enabled: boolean): ToolSession {
 		return bashSession([], {
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled }),
+			settings: Settings.isolated({ "bashInterceptor.enabled": enabled }),
 			getToolContext: () => ({ toolNames: ["bash", "read"] }) as unknown as AgentToolContext,
 		});
 	}

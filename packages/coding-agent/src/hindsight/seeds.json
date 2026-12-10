@@ -8,7 +8,7 @@
 			"scopes": ["global", "per-project", "per-project-tagged"],
 			"projectTagged": false,
 			"max_tokens": 4096,
-			"trigger": { "mode": "delta", "refresh_after_consolidation": true }
+			"trigger": { "mode": "delta", "refresh_after_consolidation": true, "full_refresh_cron": "0 3 * * 0" }
 		},
 		{
 			"id": "project-conventions",
@@ -17,7 +17,7 @@
 			"scopes": ["per-project", "per-project-tagged"],
 			"projectTagged": true,
 			"max_tokens": 4096,
-			"trigger": { "mode": "delta", "refresh_after_consolidation": true }
+			"trigger": { "mode": "delta", "refresh_after_consolidation": true, "full_refresh_cron": "0 3 * * 0" }
 		},
 		{
 			"id": "project-decisions",
@@ -26,7 +26,7 @@
 			"scopes": ["per-project", "per-project-tagged"],
 			"projectTagged": true,
 			"max_tokens": 4096,
-			"trigger": { "mode": "delta", "refresh_after_consolidation": true }
+			"trigger": { "mode": "delta", "refresh_after_consolidation": true, "full_refresh_cron": "0 3 * * 0" }
 		}
 	]
 }

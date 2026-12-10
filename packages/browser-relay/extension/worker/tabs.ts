@@ -1,7 +1,7 @@
 /**
  * Tab helpers shared by the relay RPCs and the panel: wire snapshots, panel tab contexts, and tab closing/focusing.
  */
-import type { TabSnapshot } from "../../../coding-agent/src/tools/browser/relay/protocol";
+import type { TabNavigation, TabSnapshot } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import type { Size, TabContext } from "../messages";
 import { ungroupRelayTab } from "./groups";
 import { pageTargetId } from "./identity";
@@ -21,6 +21,8 @@ export function snapshot(tab: chrome.tabs.Tab): TabSnapshot | null {
 		windowId: tab.windowId,
 		pinned: tab.pinned,
 		groupId: tab.groupId,
+		...(tab.openerTabId === undefined ? {} : { openerTabId: tab.openerTabId }),
+		...(tab.status === undefined ? {} : { status: tab.status }),
 	};
 }
 
@@ -71,6 +73,52 @@ export async function removeTab(tabId: number): Promise<void> {
 			await pause.promise;
 		}
 	}
+}
+
+/**
+ * Navigate `tabId` with Chrome's tab API, which needs no debugger: Chrome keeps the debugger out of its PDF viewer and
+ * other extensions' pages, and this moves a tab off them. Resolves with the tab once the navigation finished loading,
+ * or as it is after `timeoutMs`.
+ */
+export async function navigateTab(
+	tabId: number,
+	action: TabNavigation,
+	url: string | undefined,
+	timeoutMs: number,
+): Promise<TabSnapshot> {
+	const { promise: loaded, resolve } = Promise.withResolvers<void>();
+	let started = false;
+	const onUpdated = (id: number, change: chrome.tabs.OnUpdatedInfo): void => {
+		if (id !== tabId) return;
+		if (change.status === "loading" || change.url !== undefined) started = true;
+		if (change.status === "complete" && started) resolve();
+	};
+	chrome.tabs.onUpdated.addListener(onUpdated);
+	const timer = setTimeout(resolve, timeoutMs);
+	try {
+		switch (action) {
+			case "goto":
+				if (!url) throw new Error("navigateTab goto needs a url");
+				await chrome.tabs.update(tabId, { url });
+				break;
+			case "back":
+				await chrome.tabs.goBack(tabId);
+				break;
+			case "forward":
+				await chrome.tabs.goForward(tabId);
+				break;
+			case "reload":
+				await chrome.tabs.reload(tabId);
+				break;
+		}
+		await loaded;
+	} finally {
+		clearTimeout(timer);
+		chrome.tabs.onUpdated.removeListener(onUpdated);
+	}
+	const snap = snapshot(await chrome.tabs.get(tabId));
+	if (!snap) throw new Error(`tab ${tabId} has no id`);
+	return snap;
 }
 
 /** Bring `tabId` to the front: focus its window and select it. */

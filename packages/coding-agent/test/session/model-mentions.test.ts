@@ -14,7 +14,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { parseTypedRichText, richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms";
+import {
+	convertToLlm,
+	projectSkillPromptText,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { expandModelMentionTags } from "@oh-my-pi/pi-coding-agent/session/model-mention-syntax";
 import {
 	MODEL_MENTION_ENTRY_TYPE,
@@ -44,6 +49,7 @@ const models = [
 	model("c", "w", 'W "Three"'),
 	model("d", "r", "R One", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]),
 	model("d", "r:max", "R Max"),
+	model("openai", "g", "G", [Effort.Low, Effort.High]),
 ];
 let auth: AuthStorage;
 let registry: ModelRegistry;
@@ -95,9 +101,22 @@ async function createTaggedSkill() {
 	return { name: "test", filePath, baseDir: dir.path(), description: "Tagged skill", source: "test" };
 }
 
-const tag = (agent: string, name: string) => `<model agent="${agent}" name="${name}"/>`;
+const tag = (agent: string, name: string) => `<MDL id="${agent.slice(1)}" agent="${agent}" name="${name}"/>`;
 const isCustom = (type: string) => (message: AgentMessage) => message.role === "custom" && message.customType === type;
 const isNotice = isCustom("session-agent-notice");
+
+function projectMentions(registry: ModelMentionRegistry, text: string): string {
+	const parts = parseTypedRichText(text, { resolveModel: selector => registry.resolve(selector) });
+	return richTextToLlmText(
+		parts.map(part => {
+			if (typeof part === "string" || part.type !== "model") return part;
+			const mention = registry.register(part.selector);
+			return mention
+				? { type: "model", selector: mention.selector, name: mention.name, agent: mention.agent }
+				: part;
+		}),
+	);
+}
 
 describe("model mentions", () => {
 	// Inherited parent agents stay available and reserve their pseudonyms (m1), so the new mention is m2.
@@ -121,9 +140,9 @@ describe("model mentions", () => {
 		await agentSession.prompt("continue");
 		expect(agent.state.messages.filter(isNotice)).toHaveLength(1);
 		// The synthetic prompt stays literal; only the user prompt is expanded.
-		const turn = JSON.stringify(agent.state.messages);
+		const turn = JSON.stringify(convertToLlm(agent.state.messages));
 		expect(turn).toContain('"ask ^b/y"');
-		expect(turn).toContain('"ask <model agent=\\"m2\\" name=\\"Y\\"/>"');
+		expect(turn).toContain('"ask <MDL id=\\"2\\" agent=\\"m2\\" name=\\"Y\\"/>"');
 	});
 
 	test.each([
@@ -139,7 +158,7 @@ describe("model mentions", () => {
 			queueOnly ? { streamingBehavior: "steer", queueOnly } : undefined,
 		);
 		expect(readModelMentions(session.getBranch())).toEqual([{ agent: "m1", selector: "b/y", name: "Y" }]);
-		expect(built.message).toContain(`User: ask ${tag("m1", "Y")} to help`);
+		expect(projectSkillPromptText(built.message, built.details)).toContain(`User: ask ${tag("m1", "Y")} to help`);
 		expect(built.message).toContain("Skill body: ^c/w");
 		const messages = queueOnly ? agent.peekSteeringQueue() : agent.state.messages;
 		const skill = messages.find(isCustom(SKILL_PROMPT_MESSAGE_TYPE));
@@ -168,11 +187,11 @@ describe("model mentions", () => {
 
 	test("registers only exact in-scope selectors, keeps punctuation outside, and reuses pseudonyms", () => {
 		const scoped = mentionRegistry(SessionManager.inMemory(), () => [models[1]]);
-		expect(scoped.expandMentions("^a/x ^b/y a^b/y")).toBe(`^a/x ${tag("m1", "Y")} a^b/y`);
-		expect(mentions.expandMentions("ask ^a/x, then ^b/y. ignore ^nope/z")).toBe(
+		expect(projectMentions(scoped, "^a/x ^b/y a^b/y")).toBe(`^a/x ${tag("m1", "Y")} a^b/y`);
+		expect(projectMentions(mentions, "ask ^a/x, then ^b/y. ignore ^nope/z")).toBe(
 			`ask ${tag("m1", "X One")}, then ${tag("m2", "Y")}. ignore ^nope/z`,
 		);
-		expect(mentions.expandMentions("^a/x")).toBe(tag("m1", "X One"));
+		expect(projectMentions(mentions, "^a/x")).toBe(tag("m1", "X One"));
 		expect(session.getBranch()).toHaveLength(2);
 		expect(mentions.sessionAgents()[1].model).toEqual(["b/y"]);
 		expect(mentions.sessionAgents()[0].systemPrompt).toBe(getBundledAgent("task")!.systemPrompt);
@@ -185,8 +204,8 @@ describe("model mentions", () => {
 	test("registers a tagged effort once canonically, leaving levels a model cannot run literal; exact ids win", () => {
 		vi.spyOn(registry, "getAvailable").mockReturnValue([...models, model("a", "x,", "Comma")]);
 		const [high, base] = [tag("m1", "R One · high"), tag("m2", "R One")];
-		expect(mentions.expandMentions("^d/r:hi ^d/r ^d/r:auto ^d/r:high")).toBe(`${high} ${base} ${base} ${high}`);
-		expect(mentions.expandMentions("^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ^d/r:max ^a/x, ^a/x,,")).toBe(
+		expect(projectMentions(mentions, "^d/r:hi ^d/r ^d/r:auto ^d/r:high")).toBe(`${high} ${base} ${base} ${high}`);
+		expect(projectMentions(mentions, "^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ^d/r:max ^a/x, ^a/x,,")).toBe(
 			`^d/r:minimal ^d/r:off ^a/x:high ^d/r:ma ${tag("m3", "R Max")} ${tag("m4", "Comma")} ${tag("m4", "Comma")},`,
 		);
 		const [persisted] = readModelMentions(session.getBranch());
@@ -194,8 +213,28 @@ describe("model mentions", () => {
 		expect(mentions.sessionAgents().map(agent => agent.thinkingLevel)).toEqual([Effort.High, "auto", "auto", "auto"]);
 	});
 
-	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels, levels not matching the selector.
-	test("replays first valid entries, including tagged levels, and frees discarded branch numbers", () => {
+	test("tags speeds in either order canonically, leaving ones a model cannot realize literal, and dispatches without them", () => {
+		const [fast, highFast, std] = [tag("m1", "G · fast"), tag("m2", "G · high · fast"), tag("m3", "G · std")];
+		expect(
+			projectMentions(
+				mentions,
+				"^openai/g:fast ^openai/g:high:fast ^openai/g:fa:hi ^openai/g:slow:std ^openai/g:std ^d/r:fast ^d/r:high:ultrafast",
+			),
+		).toBe(`${fast} ${highFast} ${highFast} ^openai/g:slow:std ${std} ^d/r:fast ^d/r:high:ultrafast`);
+		expect(readModelMentions(session.getBranch()).map(mention => [mention.selector, mention.speed])).toEqual([
+			["openai/g:fast", "fast"],
+			["openai/g:high:fast", "fast"],
+			["openai/g:std", "std"],
+		]);
+		expect(mentions.sessionAgents().map(agent => [agent.model, agent.thinkingLevel, agent.serviceTier])).toEqual([
+			[["openai/g"], "auto", "priority"],
+			[["openai/g:high"], Effort.High, "priority"],
+			[["openai/g"], "auto", "none"],
+		]);
+	});
+
+	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels or speeds, modifiers not matching the selector.
+	test("replays first valid entries, including tagged levels and speeds, and frees discarded branch numbers", () => {
 		const append = (data: unknown) => session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, data);
 		const first = append({ agent: "m1", selector: "a/x", name: "X One" });
 		for (const data of [
@@ -207,16 +246,26 @@ describe("model mentions", () => {
 			{ agent: "m7", selector: "d/r:low", name: "R One · low", thinkingLevel: "lo" },
 			{ agent: "m6", selector: "d/r:max", name: "R One · max", thinkingLevel: "high" },
 			{ agent: "m2", selector: "d/r:high", name: "R One · high", thinkingLevel: "high" },
+			{ agent: "m5", selector: "openai/g:fast", name: "G · fast", speed: "fa" },
+			{ agent: "m10", selector: "openai/g:high", name: "G · high · fast", thinkingLevel: "high", speed: "fast" },
+			{ agent: "m4", selector: "openai/g:high:fast", name: "G · high · fast", thinkingLevel: "high", speed: "fast" },
 		])
 			append(data);
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^d/r:hi ^c/w")).toBe(`${tag("m2", "R One · high")} ${tag("m3", "W Three")}`);
-		expect(mentions.mentions.map(mention => mention.thinkingLevel)).toEqual([undefined, Effort.High, undefined]);
+		expect(projectMentions(mentions, "^d/r:hi ^c/w ^openai/g:fast:high")).toBe(
+			`${tag("m2", "R One · high")} ${tag("m3", "W Three")} ${tag("m4", "G · high · fast")}`,
+		);
+		expect(mentions.mentions.map(mention => [mention.thinkingLevel, mention.speed])).toEqual([
+			[undefined, undefined],
+			[Effort.High, undefined],
+			[Effort.High, "fast"],
+			[undefined, undefined],
+		]);
 		session.branch(first);
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^c/w")).toBe(tag("m2", "W Three"));
+		expect(projectMentions(mentions, "^c/w")).toBe(tag("m2", "W Three"));
 		session.resetLeaf();
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^b/y")).toBe(tag("m1", "Y"));
+		expect(projectMentions(mentions, "^b/y")).toBe(tag("m1", "Y"));
 	});
 });

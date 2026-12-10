@@ -8,6 +8,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { logger } from "@oh-my-pi/pi-utils";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
@@ -293,6 +295,75 @@ describe("AsyncJobManager", () => {
 		expect(completions).toHaveLength(0);
 	});
 
+	test("a quick unattended child is silent, but its result reaches one explicit wait", async () => {
+		const { manager, completions } = recordingManager();
+		const id = manager.register("bash", "quick helper", async () => "exit 0", {
+			origin: "shellChild",
+			quietEligible: true,
+			holdsRun: false,
+		});
+		await settle(manager);
+		expect(completions).toEqual([]);
+		const tool = new WaitTool({
+			asyncJobManager: manager,
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			hasUI: false,
+		});
+		const first = await tool.execute("first", {});
+		expect(first.details?.jobs?.map(job => job.id)).toContain(id);
+		expect(manager.getJob(id)?.resultText).toBe("exit 0");
+		expect((await tool.execute("second", {})).details?.jobs).toEqual([]);
+		await manager.dispose();
+	});
+
+	test("a quick shell-child failure and a watched quick success are not quiet", async () => {
+		const { manager, completions } = recordingManager();
+		const options = { origin: "shellChild", quietEligible: true } as const;
+		const failed = manager.register(
+			"bash",
+			"fail",
+			async () => {
+				throw new Error("exit 7");
+			},
+			options,
+		);
+		const done = Promise.withResolvers<string>();
+		const watched = manager.register("bash", "watched", () => done.promise, options);
+		manager.watchJobs([watched]);
+		done.resolve("requested");
+		await settle(manager);
+		manager.unwatchJobs([watched]);
+		await manager.drainDeliveries();
+		expect(completions).toEqual([
+			{ jobId: failed, text: "exit 7" },
+			{ jobId: watched, text: "requested" },
+		]);
+		await manager.dispose();
+	});
+
+	test("a late receipt from an evicted generation cannot consume a new job under the same id", async () => {
+		const delivery = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({ onJobComplete: () => delivery.promise });
+		const old = manager.register("bash", "old", async () => "old", { id: "shared" });
+		await manager.waitForAll();
+		manager.evictCompletedJobs();
+		const fresh = manager.register("bash", "new", async () => "new", {
+			id: "shared",
+			origin: "shellChild",
+			quietEligible: true,
+		});
+		expect(fresh).toBe(old);
+		await manager.waitForAll();
+		delivery.resolve();
+		await manager.drainDeliveries();
+		expect(manager.isJobResultConsumed(fresh)).toBe(false);
+		expect(manager.consumeJobResults([fresh])).toBe(1);
+		await manager.dispose();
+	});
+
 	test("bounds owner-job reap while preserving late settlement", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const release = Promise.withResolvers<void>();
@@ -384,6 +455,35 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
 	});
 
+	test("names who holds the running slots when the job limit refuses a job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "main-a", hold, { ownerId: "Main" });
+		manager.register("task", "main-b", hold, { ownerId: "Main" });
+		for (let i = 0; i < 9; i++) manager.register("bash", `job${i}`, hold, { ownerId: `Agent${i}` });
+		manager.register("bash", "ownerless", hold);
+
+		expect(() => manager.register("bash", "over", async () => "over", { ownerId: "Main" })).toThrow(
+			`Background job limit reached (12). Running: "Main" 2, ${Array.from({ length: 7 }, (_, i) => `"Agent${i}" 1`).join(", ")}, 2 more; 1 without an owner. Wait for running jobs to finish or cancel one.`,
+		);
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
+	test("counts only the ownerless jobs when no running job has an owner", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "a", hold);
+		manager.register("bash", "b", hold);
+		expect(() => manager.register("bash", "c", async () => "c")).toThrow("Running: 2 without an owner. Wait");
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
 	test("evicts completed jobs after retention period", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");
@@ -395,14 +495,14 @@ describe("AsyncJobManager", () => {
 
 	test("never recycles auto ids after settled jobs are evicted", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 0, onJobComplete: async () => {} });
-		const first = manager.register("bash", "first", async () => "one");
-		const second = manager.register("bash", "second", async () => "two");
+		const first = manager.register("bash", "cargo test", async () => "one");
+		const second = manager.register("bash", "cargo test", async () => "two");
 		await manager.waitForAll();
 		expect(manager.getJob(first)).toBeUndefined();
 		expect(manager.getJob(second)).toBeUndefined();
 
-		const third = manager.register("bash", "third", async () => "three");
-		expect([first, second, third]).toEqual(["bg_1", "bg_2", "bg_3"]);
+		const third = manager.register("bash", "cargo test", async () => "three");
+		expect([first, second, third]).toEqual(["cargo-test", "cargo-test-2", "cargo-test-3"]);
 		await manager.dispose();
 	});
 
@@ -411,7 +511,7 @@ describe("AsyncJobManager", () => {
 
 		// Released before its body settles (the foreground waiter wins the race).
 		const pending = Promise.withResolvers<string>();
-		const racing = manager.register("bash", "racing foreground", () => pending.promise, { foreground: true });
+		const racing = manager.register("bash", "cargo build", () => pending.promise, { foreground: true });
 		expect(manager.getAllJobs()).toEqual([]);
 		expect(manager.getRunningJobs()).toEqual([]);
 		manager.releaseForegroundJob(racing);
@@ -419,8 +519,8 @@ describe("AsyncJobManager", () => {
 		await manager.waitForAll();
 		expect(manager.getJob(racing)).toBeUndefined();
 
-		// Settled before promotion: stays hidden until promoted, then delivers once.
-		const promoted = manager.register("bash", "promoted", async () => "slow", { foreground: true });
+		// Settled before promotion: reuses the unexposed foreground slug, stays hidden until promoted, then delivers once.
+		const promoted = manager.register("bash", "cargo build", async () => "slow", { foreground: true });
 		expect(promoted).toBe(racing);
 		await manager.waitForAll();
 		expect(manager.getRecentJobs()).toEqual([]);
@@ -567,6 +667,24 @@ describe("AsyncJobManager", () => {
 		expect(manager.hasPendingDeliveries()).toBe(false);
 	});
 
+	test("filters evicted jobs by an explicitly undefined owner", () => {
+		const manager = new AsyncJobManager({});
+		manager.publishCompleted("task", "unowned", { text: "done" }, { id: "unowned" });
+		manager.publishCompleted("task", "owned", { text: "done" }, { id: "owned", ownerId: "Main" });
+		manager.evictCompletedJobs();
+
+		expect(manager.getEvictedJob("unowned", { ownerId: undefined })?.id).toBe("unowned");
+		expect(manager.getEvictedJob("owned", { ownerId: undefined })).toBeUndefined();
+		expect(manager.getEvictedJobs({ ownerId: undefined }).map(record => record.id)).toEqual(["unowned"]);
+		expect(manager.getEvictedJob("owned", { ownerId: "Main" })?.id).toBe("owned");
+		expect(
+			manager
+				.getEvictedJobs()
+				.map(record => record.id)
+				.sort(),
+		).toEqual(["owned", "unowned"]);
+	});
+
 	test("starts queued deliveries while an earlier sink receipt is pending", async () => {
 		const releaseDeliveries = Promise.withResolvers<void>();
 		const started: string[] = [];
@@ -584,6 +702,44 @@ describe("AsyncJobManager", () => {
 
 		releaseDeliveries.resolve();
 		expect(await manager.drainDeliveries({ timeoutMs: 200 })).toBe(true);
+	});
+
+	test("tells delivery-settle listeners only once the attempt has left the pending deliveries", async () => {
+		const sinkReleased = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", () => sinkReleased.promise);
+		/** What the owner still had pending each time it was told a delivery settled. */
+		const pendingAtNotice: string[][] = [];
+		manager.onDeliverySettled(() => {
+			pendingAtNotice.push(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds);
+		});
+
+		const jobId = manager.register("bash", "build", async () => "built", { ownerId: "Main" });
+		await manager.waitForAll();
+		expect(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds).toEqual([jobId]);
+		expect(pendingAtNotice).toEqual([]);
+
+		sinkReleased.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 200, filter: { ownerId: "Main" } })).toBe(true);
+		expect(pendingAtNotice).toEqual([[]]);
+		await manager.dispose();
+	});
+
+	test("counts an in-flight /tan delivery as pending but not as holding its owner's run", async () => {
+		const sinkReleased = Promise.withResolvers<void>();
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", () => sinkReleased.promise);
+		const options = { ownerId: "Main", agentId: "Tan-1", request: "sketch the design" };
+		const tanId = manager.register("task", "/tan sketch the design", async () => "Design: A", options);
+		const buildId = manager.register("bash", "build", async () => "built", { ownerId: "Main" });
+		await manager.waitForAll();
+
+		expect(manager.getDeliveryState({ ownerId: "Main" }).pendingJobIds).toEqual([tanId, buildId]);
+		expect(manager.getDeliveryState({ ownerId: "Main" }, true).pendingJobIds).toEqual([buildId]);
+
+		sinkReleased.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 200 })).toBe(true);
+		await manager.dispose();
 	});
 
 	test("scoped delivery drain returns once matching owner deliveries finish", async () => {
@@ -698,6 +854,43 @@ describe("AsyncJobManager", () => {
 		expect(mainDeliveries).toEqual(["owned-1"]);
 		expect(completions.map(c => c.jobId)).toEqual(["unowned-1"]);
 		expect(manager.getJob("orphan-1")?.resultText).toBe("orphan result");
+	});
+
+	test("transferJobs re-owns running jobs: the new owner gets the result and the old owner's reap spares them", async () => {
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(`Main:${jobId}`);
+		});
+		manager.registerDeliverySink("Sub", jobId => {
+			delivered.push(`Sub:${jobId}`);
+		});
+		const release = Promise.withResolvers<void>();
+		const build = manager.register(
+			"bash",
+			"build",
+			async () => {
+				await release.promise;
+				return "built";
+			},
+			{ id: "build", ownerId: "Sub", origin: "shellChild", holdsRun: false, quietEligible: true },
+		);
+		const done = manager.register("bash", "done", async () => "done", { id: "done", ownerId: "Sub" });
+		await manager.getJob(done)?.promise;
+
+		expect(manager.transferJobs("Sub", "Main")).toEqual([
+			{ id: build, label: "build", deadlineAt: undefined, observeOnly: true },
+		]);
+		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
+		expect(reap.settled).toBe(true);
+		expect(manager.getJob(build)?.status).toBe("running");
+		expect(manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id)).toEqual([build]);
+
+		release.resolve();
+		await manager.waitForAll();
+		expect(await manager.drainDeliveries({ timeoutMs: 500 })).toBe(true);
+		expect(delivered).toContain("Main:build");
+		expect(delivered).not.toContain("Sub:build");
 	});
 
 	test("delivers a completion that settled while a wait watched it but returned something else", async () => {

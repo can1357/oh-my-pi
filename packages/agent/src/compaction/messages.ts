@@ -61,6 +61,9 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
+	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
+	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
+	retainedPrompts?: TextContent[];
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
 	/** Post-pass dead-end warning attached to this compaction (progress guard). */
@@ -138,6 +141,7 @@ export interface CompactionSummaryMessageOptions {
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
 	blocks?: (TextContent | ImageContent)[];
+	retainedPrompts?: TextContent[];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
@@ -153,7 +157,17 @@ export function createCompactionSummaryMessage(
 	timestamp: string,
 	options: CompactionSummaryMessageOptions = {},
 ): CompactionSummaryMessage {
-	const { shortSummary, providerPayload, images, blocks, warning, method, tokensAfter, historyRewriteAt } = options;
+	const {
+		shortSummary,
+		providerPayload,
+		images,
+		blocks,
+		retainedPrompts,
+		warning,
+		method,
+		tokensAfter,
+		historyRewriteAt,
+	} = options;
 	const imageBlocks =
 		blocks?.filter((block): block is ImageContent => block.type === "image") ??
 		(images && images.length > 0 ? images : undefined);
@@ -166,6 +180,7 @@ export function createCompactionSummaryMessage(
 		method,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
+		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
 		images: imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
 		warning,
 		historyRewriteAt,
@@ -247,8 +262,12 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 				return {
 					role: "user",
 					content:
-						message.blocks !== undefined
-							? [{ type: "text" as const, text: message.summary }, ...message.blocks]
+						message.blocks !== undefined || message.retainedPrompts !== undefined
+							? [
+									{ type: "text" as const, text: message.summary },
+									...(message.retainedPrompts ?? []),
+									...(message.blocks ?? []),
+								]
 							: [
 									{
 										type: "text" as const,
@@ -268,18 +287,23 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
 			return message;
-		case "toolResult":
+		case "toolResult": {
+			const toolResult = message as ToolResultMessage;
+			if (toolResult.collapsedAt !== undefined) return undefined;
 			return {
-				...message,
-				content: getPrunedToolResultContent(message as ToolResultMessage),
-				attribution: message.attribution ?? "agent",
+				...toolResult,
+				content: getPrunedToolResultContent(toolResult),
+				attribution: toolResult.attribution ?? "agent",
 			};
+		}
 		default:
 			return undefined;
 	}

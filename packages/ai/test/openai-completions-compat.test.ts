@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
+import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -384,10 +385,27 @@ describe("openai-completions compatibility", () => {
 		it("sends reasoning_effort:max for the real Z.AI max tier and enables tool streaming", async () => {
 			const payload = await capturePayload(zaiGlm52, withRead, { reasoning: "max", maxTokens: 65_536 });
 			expectFields(payload, {
-				thinking: { type: "enabled" },
+				thinking: { type: "enabled", clear_thinking: false },
 				reasoning_effort: "max",
 				tool_stream: true,
 				max_tokens: 65_536,
+			});
+		});
+
+		it("gives Zhipu GLM-5.4 the GLM-5.2 dialect: tool streaming and the full output cap", async () => {
+			const glm54 = completionsModel({
+				id: "glm-5.4",
+				provider: "zhipu-coding-plan",
+				baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+				reasoning: true,
+				maxTokens: 131_072,
+			});
+			const payload = await capturePayload(glm54, withRead, { reasoning: "max", maxTokens: 200_000 });
+			expectFields(payload, {
+				thinking: { type: "enabled", clear_thinking: false },
+				reasoning_effort: "max",
+				tool_stream: true,
+				max_tokens: 131_072,
 			});
 		});
 
@@ -403,6 +421,67 @@ describe("openai-completions compatibility", () => {
 		it("bakes the honest [high, max] Z.AI GLM-5.2 ladder with no effortMap", () => {
 			expect(zaiGlm52.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
 			expect(zaiGlm52.thinking?.effortMap).toBeUndefined();
+		});
+
+		describe("preserved thinking (thinking.clear_thinking: false)", () => {
+			// docs.z.ai/guides/capabilities/thinking-mode, "Preserved thinking": before GLM-5.4 the standard API
+			// endpoint clears earlier reasoning unless the request sets `thinking.clear_thinking: false`.
+			const zaiThinking = async (
+				spec: Partial<ModelSpec<"openai-completions">> &
+					Pick<ModelSpec<"openai-completions">, "id" | "provider" | "baseUrl">,
+				options: OpenAICompletionsOptions,
+			) => {
+				const model = completionsModel({
+					reasoning: true,
+					compat: { thinkingFormat: "zai", reasoningContentField: "reasoning_content" },
+					...spec,
+				});
+				return (await capturePayload(model, withRead, options)).thinking;
+			};
+			const zaiHost = { provider: "zai", baseUrl: "https://api.z.ai/api/paas/v4" };
+
+			it("is sent to GLM 4.7 on the standard Z.AI endpoint", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.7" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is sent for a local alias whose wire model is GLM 4.7", async () => {
+				const thinking = await zaiThinking(
+					{ ...zaiHost, id: "review-alias", requestModelId: "glm-4.7" },
+					{ reasoning: "high" },
+				);
+				expect(thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is sent to Zhipu's bundled coding endpoint model", async () => {
+				const model = getBundledModel<"openai-completions">("zhipu-coding-plan", "glm-5.3");
+				expect(model.compat.thinkingFormat).toBe("zai");
+				const payload = await capturePayload(model, withRead, { reasoning: "high" });
+				expect(payload.thinking).toEqual({ type: "enabled", clear_thinking: false });
+			});
+
+			it("is left out when thinking is disabled on a Z.AI host", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.7" }, { disableReasoning: true });
+				expect(thinking).toEqual({ type: "disabled" });
+			});
+
+			it("is left out for a GLM 4.7 on a host that is neither Z.AI nor Zhipu", async () => {
+				const thinking = await zaiThinking(
+					{ provider: "custom", baseUrl: "https://gateway.example.com/v1", id: "glm-4.7" },
+					{ reasoning: "high" },
+				);
+				expect(thinking).toEqual({ type: "enabled" });
+			});
+
+			it("is left out for a model that is not GLM on a Z.AI host", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "qwen-4.8" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled" });
+			});
+
+			it("is left out for GLM models before 4.7", async () => {
+				const thinking = await zaiThinking({ ...zaiHost, id: "glm-4.6" }, { reasoning: "high" });
+				expect(thinking).toEqual({ type: "enabled" });
+			});
 		});
 	});
 
@@ -890,8 +969,9 @@ describe("OpenRouter routing variants", () => {
 });
 
 describe("anthropic cache control for OpenAI-compatible chat completions", () => {
+	// Not LiteLLM: its KDL rule opts Claude into Anthropic markers.
 	const claudeProxy = (compat?: OpenAICompat) =>
-		fromGpt4oMini({ provider: "litellm", baseUrl: "https://litellm.example/v1", id: "claude-opus-4-8", compat });
+		fromGpt4oMini({ provider: "custom-proxy", baseUrl: "https://proxy.example/v1", id: "claude-opus-4-8", compat });
 	const sonnet = getBundledModel<"openai-completions">("openrouter", "anthropic/claude-sonnet-4.6");
 
 	it.each([
@@ -1220,6 +1300,326 @@ describe("custom API OpenAI-completions compatibility", () => {
 			throw new Error("unrelated custom streamer must not run");
 		});
 		expect(customModel("custom-anthropic-shaped").compat).toBeUndefined();
+	});
+
+	it("captures and replays opaque reasoning through an opted-in wrapper", async () => {
+		const api = "custom-openai-wrapper";
+		registerCustomApi(api, (custom, messages, options) =>
+			streamOpenAICompletions(
+				custom as Model<"openai-completions">,
+				messages,
+				(options ?? {}) as OpenAICompletionsOptions,
+			),
+		);
+		const model = customModel(api, { reasoningOpaqueReplay: true });
+		const initial = userContext();
+		const reasoning = { reasoning_opaque: "opaque-state", reasoning_text: "Check the input." };
+		const first = await streamSimple(model, initial, {
+			apiKey: "test-key",
+			fetch: recordingFetch(deltaStream([{ role: "assistant", content: "ok", ...reasoning }])),
+		}).result();
+
+		expect(first.stopReason).toBe("stop");
+		expect(first.api).toBe(api);
+		const thinking = first.content.find(block => block.type === "thinking");
+		expect(parseReasoningDetailsSignature(thinking?.thinkingSignature)).toMatchObject({
+			field: "reasoning_text",
+			reasoningOpaque: reasoning.reasoning_opaque,
+		});
+
+		const nextFetch = recordingFetch(deltaStream([{ role: "assistant", content: "ok" }]));
+		const next = await streamSimple(
+			model,
+			{ messages: [...initial.messages, first, user("continue")] },
+			{ apiKey: "test-key", fetch: nextFetch },
+		).result();
+
+		expect(next.stopReason).toBe("stop");
+		expect(nextFetch.bodies[0]?.messages).toEqual(
+			expect.arrayContaining([expect.objectContaining({ role: "assistant", ...reasoning })]),
+		);
+	});
+
+	it("does not replay opaque reasoning when a wrapper truncates a tool call ID", async () => {
+		const api = "custom-openai-wrapper";
+		registerCustomApi(api, (custom, messages, options) =>
+			streamOpenAICompletions(
+				custom as Model<"openai-completions">,
+				messages,
+				(options ?? {}) as OpenAICompletionsOptions,
+			),
+		);
+		const model = customModel(api, { reasoningOpaqueReplay: true, usesOpenAIToolCallIdLimit: true });
+		const initial = userContext();
+		const id = `call_${"a".repeat(48)}`;
+		const first = await streamSimple(model, initial, {
+			apiKey: "test-key",
+			fetch: recordingFetch(
+				deltaStream(
+					[
+						{
+							role: "assistant",
+							content: "ok",
+							reasoning_opaque: "opaque-state",
+							reasoning_text: "Read the file.",
+							...toolCallDelta(id, "read", "{}"),
+						},
+					],
+					"tool_calls",
+				),
+			),
+		}).result();
+		expect(first.stopReason).toBe("toolUse");
+		expect(first.content).toContainEqual(expect.objectContaining({ type: "toolCall", id }));
+
+		const nextFetch = recordingFetch(deltaStream([{ role: "assistant", content: "ok" }]));
+		await streamSimple(
+			model,
+			{ messages: [...initial.messages, first, toolResult(id, "file contents", { toolName: "read" })] },
+			{ apiKey: "test-key", fetch: nextFetch },
+		).result();
+
+		const messages = nextFetch.bodies[0]?.messages as Array<Record<string, unknown>> | undefined;
+		const replayed = messages?.find(message => message.role === "assistant");
+		expect(replayed).toMatchObject({ tool_calls: [{ id: id.slice(0, 40) }] });
+		expect(replayed).not.toHaveProperty("reasoning_opaque");
+	});
+});
+
+describe("GitHub Copilot opaque reasoning replay", () => {
+	const copilotGemini = (overrides?: Partial<ModelSpec<"openai-completions">>) =>
+		completionsModel({
+			id: "gemini-4-neon",
+			provider: "github-copilot",
+			baseUrl: "https://api.githubcopilot.com",
+			reasoning: true,
+			...overrides,
+		});
+
+	it.each([
+		{ name: "interleaved reasoning", first: "Check ", second: "the file.", replayText: "Check the file." },
+		{ name: "opaque-only reasoning", first: undefined, second: undefined, replayText: undefined },
+	])("persists and replays Copilot $name only to the issuing model", async ({ first, second, replayText }) => {
+		const model = copilotGemini();
+		const fetchMock = recordingFetch(
+			deltaStream(
+				[
+					{ reasoning_text: first },
+					{ reasoning_opaque: "earlier-state" },
+					toolCallDelta("call_first", "read", "{}", 0),
+					{ reasoning_text: second },
+					{ reasoning_opaque: "latest-state" },
+					toolCallDelta("call_second", "read", "{}", 1),
+					{ reasoning_opaque: "" },
+				],
+				"tool_calls",
+			),
+		);
+		const context = userContext();
+		const result = await streamOpenAICompletions(model, context, { apiKey: "test-key", fetch: fetchMock }).result();
+		expect(result.stopReason).toBe("toolUse");
+		const stored = result.content.find(block => block.type === "thinking")?.thinkingSignature;
+		expect(JSON.parse(stored ?? "null")).toMatchObject({ reasoningOpaque: "latest-state" });
+
+		const history: Context = {
+			messages: [
+				...context.messages,
+				result,
+				toolResult("call_first", "File contents", { toolName: "read" }),
+				toolResult("call_second", "File contents", { toolName: "read" }),
+			],
+		};
+		const replay = async (target: Model<"openai-completions">) =>
+			(await capturePayload(target, history)).messages.find(message => message.role === "assistant");
+
+		const expectedReplay = {
+			role: "assistant",
+			content: "",
+			tool_calls: [
+				{ id: "call_first", type: "function", function: { name: "read", arguments: "{}" } },
+				{ id: "call_second", type: "function", function: { name: "read", arguments: "{}" } },
+			],
+			reasoning_opaque: "latest-state",
+			...(replayText !== undefined ? { reasoning_text: replayText } : {}),
+		};
+		expect(await replay(model)).toEqual(expectedReplay);
+
+		for (const target of [
+			copilotGemini({ id: "gemini-4-hydrogen" }),
+			copilotGemini({ provider: "openai", baseUrl: "https://api.openai.com/v1" }),
+		]) {
+			const foreign = await replay(target);
+			expect(foreign?.tool_calls).toHaveLength(2);
+			expect(foreign?.reasoning_opaque).toBeUndefined();
+			expect(foreign?.reasoning_text).toBeUndefined();
+		}
+	});
+
+	it.each([{ base: true }, { base: false }])("uses thinking compat for opaque replay ($base)", async ({ base }) => {
+		const model = copilotGemini({
+			compat: { reasoningOpaqueReplay: base, whenThinking: { reasoningOpaqueReplay: !base } },
+		});
+		const context = userContext();
+		const prior = await streamOpenAICompletions(model, context, {
+			apiKey: "test-key",
+			reasoning: base ? undefined : "medium",
+			fetch: recordingFetch(
+				deltaStream([{ content: "Answer", reasoning_text: "Summary", reasoning_opaque: "prior-state" }]),
+			),
+		}).result();
+
+		let assistant: Record<string, unknown> | undefined;
+		const next = await streamOpenAICompletions(
+			model,
+			{ messages: [...context.messages, prior] },
+			{
+				apiKey: "test-key",
+				reasoning: "medium",
+				fetch: recordingFetch(
+					deltaStream([{ content: "Answer", reasoning_text: "Summary", reasoning_opaque: "next-state" }]),
+				),
+				onPayload: payload => {
+					const messages = (payload as WirePayload).messages;
+					assistant = messages.find(message => message.role === "assistant");
+				},
+			},
+		).result();
+
+		expect(assistant?.content).toBe("Answer");
+		expect(assistant?.reasoning_opaque).toBe(base ? undefined : "prior-state");
+		const signature = next.content.find(block => block.type === "thinking")?.thinkingSignature;
+		if (base) {
+			expect(signature).toBe("reasoning_text");
+		} else {
+			expect(JSON.parse(signature ?? "null")).toEqual({ reasoningOpaque: "next-state", field: "reasoning_text" });
+		}
+	});
+
+	it("preserves reasoning_text summary when an opaque-replay delta also mirrors reasoning_content", async () => {
+		const model = copilotGemini();
+		const context = userContext();
+		const result = await streamOpenAICompletions(model, context, {
+			apiKey: "test-key",
+			fetch: recordingFetch(
+				deltaStream([
+					{
+						reasoning_content: "Mirrored summary",
+						reasoning_text: "Mirrored summary",
+						reasoning_opaque: "mirrored-state",
+						content: "Answer",
+					},
+				]),
+			),
+		}).result();
+		const thinking = result.content.find(block => block.type === "thinking");
+		expect(thinking?.thinking).toBe("Mirrored summary");
+		expect(JSON.parse(thinking?.thinkingSignature ?? "null")).toEqual({
+			field: "reasoning_text",
+			reasoningOpaque: "mirrored-state",
+		});
+
+		const assistant = (await capturePayload(model, { messages: [...context.messages, result] })).messages.find(
+			message => message.role === "assistant",
+		);
+		expect(assistant).toEqual({
+			role: "assistant",
+			content: "Answer",
+			reasoning_opaque: "mirrored-state",
+			reasoning_text: "Mirrored summary",
+		});
+	});
+
+	it("drops opaque replay state from errored turns on both capture and replay", async () => {
+		const model = copilotGemini();
+		const context = userContext();
+		const errored = await streamOpenAICompletions(model, context, {
+			apiKey: "test-key",
+			fetch: recordingFetch(
+				deltaStream(
+					[{ reasoning_text: "Partial summary", reasoning_opaque: "error-state" }, { content: "Partial answer" }],
+					"error",
+				),
+			),
+		}).result();
+		expect(errored.stopReason).toBe("error");
+		const thinking = errored.content.find(block => block.type === "thinking");
+		expect(thinking?.thinkingSignature).toBe("reasoning_text");
+
+		const persistedError: AssistantMessage = {
+			...errored,
+			content: [
+				{
+					type: "thinking",
+					thinking: "Partial summary",
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "error-state" }),
+				},
+				{ type: "text", text: "Partial answer" },
+			],
+		};
+		const replayed = (await capturePayload(model, { messages: [...context.messages, persistedError] })).messages.find(
+			message => message.role === "assistant",
+		);
+		expect(replayed?.reasoning_opaque).toBeUndefined();
+		expect(replayed?.reasoning_text).toBeUndefined();
+	});
+
+	it.each([
+		{ label: "opaque", provider: "github-copilot", envelope: { reasoningOpaque: "stale-state" } },
+		{
+			label: "details",
+			provider: "openrouter",
+			envelope: { reasoningDetails: [{ type: "reasoning.encrypted", data: "stale-state" }] },
+		},
+	])("drops turn-scoped reasoning $label with a malformed call", async ({ provider, envelope }) => {
+		const model = copilotGemini({
+			provider,
+			baseUrl: provider === "openrouter" ? "https://openrouter.ai/api/v1" : "https://api.githubcopilot.com",
+		});
+		const assistant = assistantMessage(
+			[
+				{
+					type: "thinking",
+					thinking: "Check the file.",
+					thinkingSignature: JSON.stringify({ ...envelope, field: "reasoning_text" }),
+				},
+				{ type: "toolCall", id: "call_bad", name: "", arguments: {} },
+				{ type: "toolCall", id: "call_good", name: "read", arguments: {} },
+			],
+			{ api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse" },
+		);
+		const history: Context = {
+			messages: [
+				...userContext().messages,
+				assistant,
+				toolResult("call_bad", "call_bad", { toolName: "", isError: true }),
+				toolResult("call_good", "call_good", { toolName: "read" }),
+			],
+		};
+		const messages = (await capturePayload(model, history)).messages;
+		const replay = messages.find(message => message.role === "assistant");
+		expect(replay?.tool_calls).toEqual([
+			{ type: "function", id: "call_good", function: { name: "read", arguments: "{}" } },
+		]);
+		expect(messages.filter(message => message.role === "tool").map(message => message.tool_call_id)).toEqual([
+			"call_good",
+		]);
+		expect(replay?.reasoning_opaque).toBeUndefined();
+		expect(replay?.reasoning_details).toBeUndefined();
+		if (provider === "github-copilot") expect(replay?.reasoning_text).toBeUndefined();
+	});
+
+	it.each([
+		{ name: "no text", text: undefined },
+		{ name: "a newline", text: "\n" },
+	])("does not turn a Copilot empty stop with $name into a replayable turn", async ({ text }) => {
+		const model = copilotGemini();
+		const result = await streamOpenAICompletions(model, userContext(), {
+			apiKey: "test-key",
+			fetch: recordingFetch(deltaStream([{ content: text, reasoning_opaque: "opaque-state" }])),
+			acceptEmptyResponse: true,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual(text === undefined ? [] : [{ type: "text", text }]);
 	});
 });
 

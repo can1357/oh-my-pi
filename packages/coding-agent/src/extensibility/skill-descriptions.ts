@@ -11,7 +11,6 @@ import {
 	isEexist,
 	logger,
 	postmortem,
-	prompt,
 	toError,
 	withFileLockSync,
 } from "@oh-my-pi/pi-utils";
@@ -27,7 +26,6 @@ import type { Settings } from "../config/settings";
 import { trackStep } from "../downloads/activity";
 import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
-import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
 
@@ -177,16 +175,6 @@ export function createSkillDescriptionCompressor(
 	};
 }
 
-function keyFor(skill: Pick<Skill, "name" | "description">): string {
-	return new Bun.CryptoHasher("sha256")
-		.update(compressDescriptionPrompt)
-		.update("\0")
-		.update(skill.name)
-		.update("\0")
-		.update(skill.description)
-		.digest("hex");
-}
-
 /** A deterministic, bounded routing hint while model compression is pending. */
 export function previewSkillDescription(description: string): string {
 	const text = description.replace(/\s+/g, " ").trim();
@@ -249,7 +237,8 @@ export function sharedSkillDescriptionStore(): SkillDescriptionStore | undefined
  * Store under an SDK session's own `agentDir` when it differs from the process
  * agent dir; the caller closes it with the session. `undefined` under the test
  * runner (same isolation as {@link sharedSkillDescriptionStore}) or when it
- * cannot be opened (logged; the catalog then uses the shared store).
+ * cannot be opened (logged; the caller decides the fallback, e.g. the SDK uses
+ * {@link sharedSkillDescriptionStore}).
  */
 export function openSessionSkillDescriptionStore(agentDir: string): SkillDescriptionStore | undefined {
 	if (isBunTestRuntime()) return undefined;
@@ -308,7 +297,7 @@ function adoptLegacyDatabase(legacyPath: string, dbPath: string): void {
 }
 
 /**
- * SQLite store of routing hints (compressed skill descriptions, MCP namespace hints), keyed by a hash
+ * SQLite store of routing hints (MCP namespace hints), keyed by a hash
  * of the prompt and the content it condenses. A `<key>:v<revision>:<provider/id>` row records that
  * model's unusable answer, so it is not asked again while new models and validation revisions still are.
  */
@@ -421,7 +410,7 @@ export interface RoutingHintRequest {
 	readonly description: string;
 	/** Hint shown until the model answer is cached, and remembered for a model whose answer is unusable. */
 	readonly placeholder: string;
-	/** Download-HUD row that counts this hint while the model condenses it (`Optimizing skills`); none when omitted. */
+	/** Download-HUD row that counts this hint while the model condenses it (MCP namespaces show `Optimizing MCP: …`); none when omitted. */
 	readonly activity?: string;
 	/** The model request; rendered only when compression runs. */
 	render(): string;
@@ -436,8 +425,12 @@ export type RoutingHintLock = (job: string) => Promise<() => void>;
 
 /** Store, compressor, deferral and lock shared by every {@link RoutingHintCatalog}. */
 export interface RoutingHintCatalogOptions {
-	/** Defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep placeholders. */
-	store?: SkillDescriptionStore;
+	/**
+	 * Defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep placeholders. A function
+	 * is called once, when the catalog first has a hint to look up, so a catalog that never serves a
+	 * hint opens (and creates) no database.
+	 */
+	store?: SkillDescriptionStore | (() => SkillDescriptionStore | undefined);
 	compress?: SkillDescriptionCompressor;
 	/**
 	 * Hold model work until {@link RoutingHintCatalog.startCompression}: until the owning session's
@@ -451,11 +444,13 @@ export interface RoutingHintCatalogOptions {
 /**
  * One prompt/session snapshot of model-condensed routing hints. A hint is frozen the first time the
  * catalog renders it, so completing a background job never mutates a prompt this catalog already
- * built; the answer reaches the next catalog through the store. Skills
- * ({@link SkillDescriptionCatalog}) and MCP eval namespaces (`mcp/eval-namespaces.ts`) use it.
+ * built; the answer reaches the next catalog through the store. MCP eval namespaces
+ * (`mcp/eval-namespaces.ts`) use it.
  */
 export class RoutingHintCatalog {
-	readonly #store: SkillDescriptionStore | undefined;
+	/** Pending store source; `undefined` once resolved into {@link #store}. */
+	#openStore: (() => SkillDescriptionStore | undefined) | undefined;
+	#store: SkillDescriptionStore | undefined;
 	readonly #compress?: SkillDescriptionCompressor;
 	readonly #lock: RoutingHintLock | undefined;
 	readonly #snapshot = new Map<string, string>();
@@ -463,7 +458,9 @@ export class RoutingHintCatalog {
 	#deferred: Map<string, RoutingHintRequest> | undefined;
 
 	constructor(options: RoutingHintCatalogOptions = {}) {
-		this.#store = options.store ?? sharedSkillDescriptionStore();
+		const store = options.store ?? sharedSkillDescriptionStore;
+		if (typeof store === "function") this.#openStore = store;
+		else this.#store = store;
 		this.#compress = options.compress;
 		this.#lock = options.lock;
 		if (options.deferCompression) this.#deferred = new Map();
@@ -479,7 +476,8 @@ export class RoutingHintCatalog {
 	 * Misses schedule one compression batch (held while compression is deferred).
 	 */
 	hints(requests: readonly RoutingHintRequest[]): string[] {
-		const store = this.#store;
+		if (requests.length === 0) return [];
+		const store = this.#resolveStore();
 		const misses = new Map<string, RoutingHintRequest>();
 		const rendered = requests.map(request => {
 			let hint = this.#snapshot.get(request.key);
@@ -518,6 +516,15 @@ export class RoutingHintCatalog {
 		await Promise.all(pendingForStore(this.#store));
 	}
 
+	#resolveStore(): SkillDescriptionStore | undefined {
+		const open = this.#openStore;
+		if (open) {
+			this.#openStore = undefined;
+			this.#store = open();
+		}
+		return this.#store;
+	}
+
 	#schedule(store: SkillDescriptionStore, misses: ReadonlyMap<string, RoutingHintRequest>): void {
 		const compressor = this.#compress;
 		if (!compressor || store.isClosing) return;
@@ -538,59 +545,13 @@ export class RoutingHintCatalog {
 	}
 }
 
-/** Skill routing hints: one prompt/session snapshot over a {@link RoutingHintCatalog}. */
-export class SkillDescriptionCatalog {
-	readonly #hints: RoutingHintCatalog;
-
-	constructor(options: RoutingHintCatalogOptions = {}) {
-		this.#hints = new RoutingHintCatalog(options);
-	}
-
-	/** Read the session's frozen prompt hints without starting new model work. */
-	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		return skills.map(skill => ({
-			...skill,
-			description: this.#hints.peek(keyFor(skill), previewSkillDescription(skill.description)),
-		}));
-	}
-
-	render(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		if (skills.length === 0) return [];
-		// Authored descriptions already within the preview budget need no model
-		// compression: use them verbatim so exclusions survive. Only truly
-		// short input qualifies — `previewSkillDescription` truncates longer
-		// text to fit, which must still schedule compression. `keyFor` runs
-		// only for long descriptions that may schedule compression.
-		const requests = skills.map((skill): RoutingHintRequest | undefined =>
-			skill.description.replace(/\s+/g, " ").trim().length <= MAX_PREVIEW_CHARS
-				? undefined
-				: {
-						key: keyFor(skill),
-						name: skill.name,
-						description: skill.description,
-						placeholder: previewSkillDescription(skill.description),
-						activity: "Optimizing skills",
-						render: () =>
-							prompt.render(compressDescriptionPrompt, { name: skill.name, description: skill.description }),
-					},
-		);
-		const hints = this.#hints.hints(requests.filter(request => request !== undefined));
-		let next = 0;
-		return skills.map((skill, index) => ({
-			...skill,
-			description: requests[index] ? hints[next++] : previewSkillDescription(skill.description),
-		}));
-	}
-
-	/** Start compression held by `deferCompression`; later renders schedule theirs immediately. */
-	startCompression(): void {
-		this.#hints.startCompression();
-	}
-
-	/** Await background writes already scheduled by this catalog (for shutdown or tests). */
-	waitForPending(): Promise<void> {
-		return this.#hints.waitForPending();
-	}
+/**
+ * Skill descriptions as the system prompt lists them: the authored text, whitespace collapsed to one
+ * line. Never cut and never model-condensed, so the trigger words a description carries reach the
+ * model.
+ */
+export function renderSkillDescriptions(skills: readonly Skill[]): Skill[] {
+	return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
 }
 
 /**

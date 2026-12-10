@@ -4,12 +4,9 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memories";
-import {
-	loadMnemopi,
-	loadMnemopiCore,
-	MnemopiSessionState,
-	setMnemopiSessionState,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { Database } from "bun:sqlite";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -36,6 +33,19 @@ function reset() {
 beforeEach(reset);
 afterEach(reset);
 
+/**
+ * The error `promise` rejects with. Bun's `expect(promise).rejects/.resolves` blocks the
+ * thread while it waits, so a promise settled by a Mnemopi store-worker reply never settles there.
+ */
+async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+	try {
+		await promise;
+	} catch (error) {
+		return error as Error;
+	}
+	throw new Error("Expected the promise to reject");
+}
+
 function registerSession(id: string, session: AgentSession) {
 	AgentRegistry.global().register({ id, displayName: id, kind: "main", session, sessionFile: null });
 }
@@ -52,7 +62,7 @@ function registerLocal(cwd: string, id: string) {
 }
 
 async function withAgentDir(fn: (root: string, agentDir: string) => Promise<void>) {
-	await using tmp = TempDir.createSync("@memory-protocol-");
+	await using tmp = TempDir.createSync("memory-protocol-");
 	const previous = getAgentDir();
 	const agentDir = tmp.join("agent");
 	setAgentDir(agentDir);
@@ -413,7 +423,7 @@ let sharedMnemopiFixture: MnemopiFixture | undefined;
 
 function mnemopiFixture(): MnemopiFixture {
 	if (!sharedMnemopiFixture) {
-		const dbDir = TempDir.createSync("@memory-protocol-mnemopi-");
+		const dbDir = TempDir.createSync("memory-protocol-mnemopi-");
 		const config = {
 			dbPath: dbDir.join("mnemopi.db"),
 			bank: "test-bank",
@@ -459,7 +469,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		const body = "Detail sentence about rollout invariants. ".repeat(20);
 		const tail = "CRITICAL-TAIL: rollback requires restoring the previous DNS weight map first.";
 		const full = `${head}${body}${tail}`;
-		const id = state.rememberInScope(full, { importance: 0.9 });
+		const id = await state.rememberInScope(full, { importance: 0.9 });
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve(`memory://${id}`);
@@ -481,20 +491,19 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("resolves memory://<fact-id> to a read-only fact row (issue #4725)", async () => {
 		const { state } = mnemopiFixture();
-		const beam = state.memory.beam;
-		beam.db
-			.prepare(
-				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			)
-			.run(
-				"0473bbdb8da6df92",
-				beam.sessionId,
-				"Glab",
-				"works-without",
-				"mise prefix",
-				"2026-07-01T00:00:00.000Z",
-				0.9,
-			);
+		await state.memory.opened();
+		using db = new Database(state.memory.dbPath!);
+		db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		).run(
+			"0473bbdb8da6df92",
+			state.getScopedRetainTarget().bank,
+			"Glab",
+			"works-without",
+			"mise prefix",
+			"2026-07-01T00:00:00.000Z",
+			0.9,
+		);
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("memory://0473bbdb8da6df92");
@@ -506,22 +515,29 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("reports not_editable (not not_found) for memory_edit ops on a fact id (issue #4725)", async () => {
 		const { state } = mnemopiFixture();
-		const beam = state.memory.beam;
-		beam.db
-			.prepare(
-				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			)
-			.run("fact-readonly", beam.sessionId, "service", "uses", "postgres", "2026-07-01T00:00:00.000Z", 0.9);
+		await state.memory.opened();
+		using db = new Database(state.memory.dbPath!);
+		db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		).run(
+			"fact-readonly",
+			state.getScopedRetainTarget().bank,
+			"service",
+			"uses",
+			"postgres",
+			"2026-07-01T00:00:00.000Z",
+			0.9,
+		);
 
 		for (const op of ["update", "forget", "invalidate"] as const) {
-			expect(state.editScopedMemory(op, "fact-readonly", { content: "x" })).toMatchObject({
+			expect(await state.editScopedMemory(op, "fact-readonly", { content: "x" })).toMatchObject({
 				status: "not_editable",
 				store: "fact",
 			});
 		}
 
 		// The fact row itself is untouched by the rejected edits.
-		expect(beam.db.prepare("SELECT fact_id FROM facts WHERE fact_id = ?").get("fact-readonly")).not.toBeNull();
+		expect(db.prepare("SELECT fact_id FROM facts WHERE fact_id = ?").get("fact-readonly")).not.toBeNull();
 	});
 
 	it("routes memory://root to the file-backed summary even when mnemopi is active", async () => {
@@ -534,23 +550,23 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("binds memory://<id> to the calling session's own bank", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const peerDbDir = TempDir.createSync("@memory-protocol-mnemopi-peer-");
+		const peerDbDir = TempDir.createSync("memory-protocol-mnemopi-peer-");
 		let peerState: MnemopiSessionState | undefined;
 		try {
 			peerState = peerMnemopi(state, "peer-mnemopi", peerDbDir.path(), peerDbDir);
 
-			const ownId = state.rememberInScope("caller bank row");
-			const peerId = peerState.rememberInScope("peer bank row");
+			const ownId = await state.rememberInScope("caller bank row");
+			const peerId = await peerState.rememberInScope("peer bank row");
 			if (!ownId || !peerId) throw new Error("Expected both mnemopi fixtures to store a memory id");
 
 			const router = InternalUrlRouter.instance();
-			await expect(router.resolve(`memory://${ownId}`, { cwd: dbDir.path() })).resolves.toMatchObject({
+			expect(await router.resolve(`memory://${ownId}`, { cwd: dbDir.path() })).toMatchObject({
 				content: expect.stringContaining("caller bank row"),
 			});
-			await expect(router.resolve(`memory://${peerId}`, { cwd: dbDir.path() })).rejects.toThrow(
+			expect((await rejectionOf(router.resolve(`memory://${peerId}`, { cwd: dbDir.path() }))).message).toMatch(
 				/not found in the calling session's scoped bank/,
 			);
-			await expect(router.resolve(`memory://${peerId}`, { cwd: peerDbDir.path() })).resolves.toMatchObject({
+			expect(await router.resolve(`memory://${peerId}`, { cwd: peerDbDir.path() })).toMatchObject({
 				content: expect.stringContaining("peer bank row"),
 			});
 		} finally {
@@ -561,7 +577,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("keeps peer banks unreachable when a cwd names two live sessions", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const twinDir = TempDir.createSync("@memory-protocol-mnemopi-twin-");
+		const twinDir = TempDir.createSync("memory-protocol-mnemopi-twin-");
 		const previousAgentDir = getAgentDir();
 		let twinState: MnemopiSessionState | undefined;
 		try {
@@ -572,13 +588,13 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 			await Bun.write(path.join(memoryRoot, "memory_summary.md"), "shared cwd summary");
 
 			twinState = peerMnemopi(state, "twin-mnemopi", sharedCwd, twinDir);
-			const twinId = twinState.rememberInScope("twin bank row");
+			const twinId = await twinState.rememberInScope("twin bank row");
 			if (!twinId) throw new Error("Expected the twin mnemopi fixture to store a memory id");
 
 			// Two live sessions share this cwd, so it names no single caller.
 			const context = { cwd: sharedCwd, settings: Settings.isolated({ "memory.backend": "mnemopi" }) };
 			const router = InternalUrlRouter.instance();
-			await expect(router.resolve(`memory://${twinId}`, context)).rejects.toThrow(
+			expect((await rejectionOf(router.resolve(`memory://${twinId}`, context))).message).toMatch(
 				/not found in the calling session's scoped bank/,
 			);
 			await expect(router.resolve("memory://root", context)).rejects.toThrow(
@@ -629,7 +645,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		const { state, dbDir } = mnemopiFixture();
 		const childSessionFile = hindsightChild(dbDir.path(), "hindsight-child");
 
-		const id = state.rememberInScope("mnemopi peer row");
+		const id = await state.rememberInScope("mnemopi peer row");
 		if (!id) throw new Error("Expected the mnemopi fixture to store a memory id");
 
 		await expect(
@@ -642,7 +658,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("fails closed when the named caller is no longer registered", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const id = state.rememberInScope("row of a live peer");
+		const id = await state.rememberInScope("row of a live peer");
 		if (!id) throw new Error("Expected the mnemopi fixture to store a memory id");
 		const context = {
 			cwd: dbDir.path(),
@@ -652,7 +668,9 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		};
 
 		const router = InternalUrlRouter.instance();
-		await expect(router.resolve(`memory://${id}`, context)).rejects.toThrow("Unknown protocol: memory://");
+		expect((await rejectionOf(router.resolve(`memory://${id}`, context))).message).toBe(
+			"Unknown protocol: memory://",
+		);
 		expect(await router.complete("memory", "", context)).toEqual([]);
 	});
 });
