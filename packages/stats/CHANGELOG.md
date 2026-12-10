@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Aligned the trend charts in each row of the stats overview, including tiles without a hint.
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed
