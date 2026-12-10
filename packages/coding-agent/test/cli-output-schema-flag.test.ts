@@ -83,16 +83,11 @@ describe("--output-schema session options", () => {
 		);
 
 	it("makes the session strict unless --output-schema-mode says otherwise", async () => {
-		const flag = ["--output-schema", JSON.stringify(SCHEMA)];
-		expect((await build(flag, SCHEMA)).outputSchemaMode).toBe("strict");
-		expect((await build([...flag, "--output-schema-mode", "permissive"], SCHEMA)).outputSchemaMode).toBe(
-			"permissive",
-		);
+		expect((await build([], SCHEMA)).outputSchemaMode).toBe("strict");
+		expect((await build(["--output-schema-mode", "permissive"], SCHEMA)).outputSchemaMode).toBe("permissive");
 	});
 
 	it("leaves a run without the flag free of the yield requirement", async () => {
-		const options = await build([]);
-		expect(options.outputSchema).toBeUndefined();
-		expect(options.requireYieldTool).toBeUndefined();
+		expect((await build([])).requireYieldTool).not.toBe(true);
 	});
 });

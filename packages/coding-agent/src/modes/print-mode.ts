@@ -413,11 +413,17 @@ async function runPrintModeCore(
 	const schemaRun = options.outputSchema !== undefined;
 	const yieldItems: YieldItem[] = [];
 	let yielded = false;
+	/** Forget the recorded result, sections included: a fresh one must replace it. */
+	const forgetYield = (): void => {
+		yieldItems.length = 0;
+		yielded = false;
+		resetYieldTurnState(session.getToolByName("yield"));
+	};
 	if (schemaRun) {
 		const yieldHandler = subprocessToolRegistry.getHandler("yield");
 		session.subscribe(event => {
 			if (event.type === "message_start" && yielded && supersedesYield(event.message)) {
-				yielded = false;
+				forgetYield();
 			} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
 				const item = yieldHandler?.extractData?.({
 					toolName: event.toolName,
@@ -556,12 +562,8 @@ async function runPrintModeCore(
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		if (schemaRun) {
-			// Each prompt owes its own result; a `/retry` goes on with the same prompt.
-			yieldItems.length = 0;
-			yielded = false;
-			resetYieldTurnState(session.getToolByName("yield"));
-		}
+		// Each prompt owes its own result; a `/retry` goes on with the same prompt.
+		if (schemaRun) forgetYield();
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
@@ -641,7 +643,6 @@ async function runPrintModeCore(
 			structured: true,
 			yielded: () => yielded,
 			stopped: () =>
-				asyncWaitExpired ||
 				signalTeardownActive() ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
