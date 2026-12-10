@@ -263,6 +263,11 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
 			"kinds user, assistant, thinking, call, result",
 		);
+		for (const query of ["detial=brief", "turns=1&turns=-1"]) {
+			await expect(InternalUrlRouter.instance().resolve(`history://HubAgent?${query}`)).rejects.toThrow(
+				"each at most once",
+			);
+		}
 	});
 
 	it("history query options don't opt into thinking implicitly", async () => {
@@ -488,6 +493,44 @@ describe("history:// protocol", () => {
 		expect(first.content).not.toContain("middle raw request survives");
 	});
 
+	it("keeps every entry of the selected branch in queried current history", async () => {
+		const entries = journalEntries([
+			{ type: "message", id: "ask", message: userMessage("run the pending check") },
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "pending-call",
+				tokensBefore: 100,
+			},
+			{
+				type: "message",
+				id: "pending-call",
+				// A late entry naming an earlier sibling as the leaf; the branch is already selected.
+				activeLeafId: "ask",
+				message: assistant([
+					{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo still-running" } },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: {
+					getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+				} as unknown as ToolSession,
+			});
+
+		const call = await read("history://current/full?turns=-1&detail=call:full");
+		expect(call.content).toContain("echo still-running");
+
+		// Claude refuses its own reasoning, archived in a summary or not.
+		const summary = await read("history://current/full?detail=thinking:full,result:full");
+		expect(summary.content).toContain("visible summary reply");
+		expect(summary.content).not.toContain("archived private plan");
+	});
+
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {
@@ -503,13 +546,21 @@ describe("history:// protocol", () => {
 	});
 
 	it("rejects malformed current history routes without consulting agent history", async () => {
-		for (const route of ["history://current/full?unexpected=true", "history://current/extra"]) {
+		for (const route of ["history://current/full/", "history://current/extra", "history://current/full#entry"]) {
 			await expect(
 				InternalUrlRouter.instance().resolve(route, {
 					experimentalContextManagement: true,
 					getSessionBranch: currentBranchFixture,
 				}),
 			).rejects.toThrow("Invalid history://current route");
+		}
+		for (const route of ["history://current/full?unexpected=true", "history://current?turns=-1&detial=brief"]) {
+			await expect(
+				InternalUrlRouter.instance().resolve(route, {
+					experimentalContextManagement: true,
+					getSessionBranch: currentBranchFixture,
+				}),
+			).rejects.toThrow("each at most once");
 		}
 	});
 
