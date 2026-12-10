@@ -140,6 +140,18 @@ describe("Supermemory retain outbox", () => {
 		expect(requests).toHaveLength(sent);
 	});
 
+	it("stores no copy of the API key that only appears once terminal styling is stripped", async () => {
+		status = 503;
+		const { tool, state } = await startSession();
+		const styled = `copied ${API_KEY.slice(0, 8)}\u001b[1m${API_KEY.slice(8)}\u001b[0m from a terminal`;
+		await tool.execute("styled", { items: [{ content: styled }] });
+		await state.drainOutbox();
+		const [file] = await eventFiles();
+		const stored = await Bun.file(file).text();
+		expect(stored).not.toContain(API_KEY);
+		expect(JSON.parse(stored).content).toBe("copied [REDACTED] from a terminal");
+	});
+
 	it.each([422, 410, 404])("quarantines a memory the server refuses (HTTP %d) and never resends it", async refused => {
 		status = refused;
 		const { tool, state, notices } = await startSession();

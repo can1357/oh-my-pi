@@ -83,9 +83,11 @@ export function outboxEventId(identity: unknown[]): string {
 	return `omp-retain-${new Bun.CryptoHasher("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32)}`;
 }
 
-/** Events are stored at rest: strip terminal controls, the backend credential, and recognizable secrets. */
+/** Events are stored at rest: strip terminal controls, then the backend credential and recognizable secrets. */
 export function cleanOutboxText(text: string, secret: string | null | undefined): string {
-	return redactMemorySecrets(sanitizeText(secret ? text.replaceAll(secret, "[REDACTED]") : text));
+	// Redact after stripping controls: a styled copy of the credential only becomes contiguous once they are gone.
+	const clean = sanitizeText(text);
+	return redactMemorySecrets(secret ? clean.replaceAll(secret, "[REDACTED]") : clean);
 }
 
 /** A refused request body quarantines; anything else is retried. */
