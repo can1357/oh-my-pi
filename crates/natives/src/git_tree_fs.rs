@@ -289,8 +289,23 @@ impl FileSystem for GitTreeFileSystem {
 		{
 			return Err(permission_denied());
 		}
-		let bytes = self.read(path).await?;
-		Ok(File::from_handle(GitBlobFileHandle::new(bytes)))
+		const MAX_BLOB_READ_BYTES: u64 = 32 * 1024 * 1024;
+		let rel = self.rel_path(path)?;
+		let (resolved_rel, info) = self.resolve_path_sync(&rel, true)?;
+		if info.kind != TreeNodeKind::Blob {
+			return Err(omp_vfs::invalid_argument());
+		}
+		if info.size > MAX_BLOB_READ_BYTES {
+			return Err(io::Error::other(format!(
+				"Blob '{}' ({} bytes) exceeds {} byte search read limit",
+				resolved_rel, info.size, MAX_BLOB_READ_BYTES
+			)));
+		}
+		let res = self
+			.repo
+			.read_tree_blob(&self.commit_sha, &resolved_rel, Some(MAX_BLOB_READ_BYTES as usize))
+			.map_err(map_vcs_err)?;
+		Ok(File::from_handle(GitBlobFileHandle::new(res.bytes)))
 	}
 
 	async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
