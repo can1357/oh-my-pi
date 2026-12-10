@@ -497,6 +497,37 @@ describe("TTSR stream buffers", () => {
 			expect(followUp.mock.calls.length + (reminder === undefined ? 0 : 1)).toBe(1);
 		});
 	}
+
+	it("leaves a rule an interrupt carries out of the tool reminder of the same message", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "prose-only",
+			repeatMode: "once",
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const message = assistantMessage([toolCall, { type: "text", text: CONDITION }]);
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "text_delta", contentIndex: 1, delta: CONDITION, partial: message as AssistantMessage }),
+		);
+
+		expect(host.agent.abort).toHaveBeenCalled();
+		// The tool may still complete before the interrupt's retry; it must not deliver the rule first.
+		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
+	});
 });
 
 /**
