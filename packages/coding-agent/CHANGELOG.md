@@ -9,6 +9,7 @@
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- A structured subagent's last no-yield reminder now says it is the last and asks for the whole result in one `yield`, and under a strict session the task tool and `yield` retries describe strict mode instead of permissive ([#22456](https://github.com/can1357/oh-my-pi/pull/22456) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.4.11] - 2026-12-10
 
