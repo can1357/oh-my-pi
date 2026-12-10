@@ -50,6 +50,9 @@ describe("CatalogMetricsIndex", () => {
 
 		test.each([
 			["DeepSeek's bare Flash alias", "deepseek", "deepseek-flash", 32.4],
+			["DeepSeek's retired V4 Flash name", "deepseek", "deepseek-v4-flash", 32.4],
+			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 32.4],
+			["another host's V4 Flash", "opencode-go", "deepseek-v4-flash", undefined],
 			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
 		] as const)("%s", (_label, provider, id, int) => {
 			expect(served.resolve(model(provider, id))?.int).toBe(int);
@@ -92,7 +95,7 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
 		expect(index.resolve(model("openrouter", "openai/gpt-5.5"))).toBeUndefined();
 		// A different revision never borrows the snapshot.
-		expect(index.resolve(model("deepseek", "deepseek-v4-flash"))).toBeUndefined();
+		expect(index.resolve(model("deepinfra", "deepseek-ai/DeepSeek-V4-Flash"))).toBeUndefined();
 	});
 
 	test("an explicitly dated id never inherits a different dated snapshot's metrics", () => {
