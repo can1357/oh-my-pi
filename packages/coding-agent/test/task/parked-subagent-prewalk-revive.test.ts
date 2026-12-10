@@ -215,7 +215,6 @@ it("revives a parked per-call worker on its spawn model after a runtime fallback
 	const settings = quietWorkerSettings({
 		"task.perCallModel": "on",
 		"task.perCallModelFallbacks": "runtime",
-		"async.enabled": false,
 		"retry.enabled": true,
 		"retry.baseDelayMs": 1,
 		"retry.maxRetries": 1,
