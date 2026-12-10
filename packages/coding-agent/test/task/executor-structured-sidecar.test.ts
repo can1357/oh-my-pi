@@ -17,6 +17,7 @@ import {
 	executorOptions,
 	mockCreateAgentSession,
 	sessionEvents,
+	toolEnd,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
 
@@ -124,5 +125,42 @@ describe("structured output sidecar lifecycle", () => {
 		const sidecarPath = path.join(artifactsDir, `${id}.json`);
 		const sidecar = JSON.parse(await fs.readFile(sidecarPath, "utf-8"));
 		expect(sidecar).toEqual({ ok: "not-a-boolean" });
+	});
+
+	describe("a strict yield that gave up on the schema", () => {
+		const run = async (id: string, details: Record<string, unknown>) => {
+			const { emit, subscribe } = sessionEvents();
+			mockCreateAgentSession({
+				...childSessionDefaults(),
+				subscribe,
+				prompt: async () => {
+					emit(toolEnd("yield", "yield", "Task aborted", details));
+					return true;
+				},
+			} as unknown as AgentSession);
+			return runSubprocess(
+				executorOptions(id, { outputSchema: schema, outputSchemaMode: "strict", settings: Settings.isolated() }),
+			);
+		};
+
+		it("fails with the schema_violation payload and keeps the offending data", async () => {
+			const result = await run("StrictGaveUp", {
+				status: "aborted",
+				data: { other: 1 },
+				error: "Output does not match schema after 4 attempt(s): missing ok.",
+				schemaViolation: true,
+			});
+			expect(result.exitCode).toBe(1);
+			expect(result.aborted).toBeFalsy();
+			expect(result.structuredOutput).toMatchObject({ status: "invalid", data: { other: 1 } });
+			expect(result.error ?? "").toContain("schema_violation");
+			expect(result.output).toContain("missingRequired");
+		});
+
+		it("still ends aborted when the model chose yield {error}", async () => {
+			const result = await run("ModelAborted", { status: "aborted", error: "cannot classify" });
+			expect(result.aborted).toBe(true);
+			expect(result).toMatchObject({ aborted: true, abortReason: expect.stringContaining("cannot classify") });
+		});
 	});
 });

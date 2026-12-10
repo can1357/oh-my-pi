@@ -905,7 +905,24 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 
 	if (hasYield) {
 		const lastYield = yieldItems[yieldItems.length - 1];
-		if (lastYield?.status === "aborted") {
+		if (lastYield?.status === "aborted" && lastYield.schemaViolation) {
+			// A strict yield gave up on the schema: a violation, not a report the model chose to abort with.
+			const { validator } = buildOutputValidator(outputSchema);
+			const failure = { message: lastYield.error ?? "schema violation", missingRequired: [] as string[] };
+			if (!Array.isArray(lastYield.type) && validator) {
+				const validation = validator.validate(lastYield.data);
+				if (!validation.success) {
+					Object.assign(failure, summarizeValidationFailure(validation, lastYield.data, validator.requiredFields));
+				}
+			}
+			if (includeStructuredOutput) {
+				structuredOutput = { source, mode, status: "invalid", data: lastYield.data, error: failure.message };
+			}
+			const outcome = buildSchemaViolationOutcome(failure, lastYield.data);
+			rawOutput = outcome.rawOutput;
+			stderr = outcome.stderr;
+			exitCode = outcome.exitCode;
+		} else if (lastYield?.status === "aborted") {
 			abortedViaYield = true;
 			exitCode = 0;
 			stderr = lastYield.error || "Subagent aborted task";
