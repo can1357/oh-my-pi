@@ -14,6 +14,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsCommitDetails, VcsDiffOptions, VcsGitRepo, VcsHeadState, VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { formatBytes, spillUrl } from "@oh-my-pi/pi-utils";
+import { saveOutputArtifact } from "../tools/streaming-output";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import { resolveCwd } from "./forge-diff";
 import type {
@@ -27,7 +29,9 @@ import type {
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const MAX_COMMIT_PATCH_BYTES = 256 * 1024;
+const INLINE_PATCH_BYTES = 64 * 1024;
+const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
+const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;
 const OVERVIEW_TAG_LIMIT = 20;
 const OVERVIEW_COMMIT_LIMIT = 15;
 const BRANCH_COMMIT_LIMIT = 15;
@@ -307,10 +311,76 @@ async function resolveOverview(
 	return buildResource(url, lines.join("\n"), { immutable: false });
 }
 
+async function renderPatchSection(
+	repo: VcsGitRepo,
+	diffOptions: VcsDiffOptions,
+	context: ResolveContext | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ lines: string[]; notes: string[] }> {
+	try {
+		const patch = (
+			await repo.diffText(
+				{
+					...diffOptions,
+					maxBytes: MAX_RENDERED_PATCH_BYTES,
+					maxInputBytes: MAX_DIFF_INPUT_BYTES,
+					skipLargeFiles: true,
+				},
+				signal,
+			)
+		).trimEnd();
+		if (!patch) return { lines: [], notes: [] };
+		const patchBytes = Buffer.byteLength(patch, "utf8");
+		if (patchBytes <= INLINE_PATCH_BYTES) {
+			return { lines: ["", "## Patch", "```diff", patch, "```"], notes: [] };
+		}
+		if (context?.session?.allocateOutputArtifact) {
+			const artifactId = await saveOutputArtifact(context.session, patch);
+			const artifactUrl = artifactId ? spillUrl(artifactId) : undefined;
+			if (artifactUrl) {
+				let lineCount = 1;
+				for (let idx = patch.indexOf("\n"); idx !== -1; idx = patch.indexOf("\n", idx + 1)) {
+					lineCount++;
+				}
+				return {
+					lines: [
+						"",
+						"## Patch",
+						`Full patch (${formatBytes(patchBytes)}, ${lineCount} lines) saved to \`${artifactUrl}\`.`,
+						`- Search patch: \`grep(pattern="...", path="${artifactUrl}")\``,
+						`- Page lines: \`read(path="${artifactUrl}:1-200")\``,
+					],
+					notes: [`Full patch saved to ${artifactUrl}`],
+				};
+			}
+		}
+		const truncated = Buffer.from(patch, "utf8").subarray(0, INLINE_PATCH_BYTES).toString("utf8").trimEnd();
+		return {
+			lines: [
+				"",
+				"## Patch",
+				"```diff",
+				truncated,
+				"```",
+				"",
+				"[Patch truncated at 64 KiB; no artifact store available.]",
+			],
+			notes: ["Patch truncated at 64 KiB"],
+		};
+	} catch (err) {
+		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+		return {
+			lines: ["", "[Patch exceeds 64 MiB; stats only. Read individual files for details.]"],
+			notes: ["Patch omitted: larger than 64 MiB"],
+		};
+	}
+}
+
 async function resolveCommit(
 	repo: VcsGitRepo,
 	rev: string,
 	url: InternalUrl,
+	context: ResolveContext | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<InternalResource> {
 	let details: VcsCommitDetails;
@@ -322,9 +392,9 @@ async function resolveCommit(
 	}
 
 	const diffBase = details.parents[0] ?? EMPTY_TREE_SHA;
-	const [stats, showResult] = await Promise.all([
+	const [stats, patchSection] = await Promise.all([
 		repo.numstat({ base: diffBase, head: details.sha }, signal).catch(() => [] as VcsNumstatEntry[]),
-		repo.showCommit(details.sha, MAX_COMMIT_PATCH_BYTES, signal).catch(() => null),
+		renderPatchSection(repo, { base: diffBase, head: details.sha }, context, signal),
 	]);
 
 	const subject = commitSubject(details.message);
@@ -338,21 +408,8 @@ async function resolveCommit(
 		lines.push("", "## Stats", ...statLines);
 	}
 
-	const notes: string[] = [];
-	if (showResult) {
-		const rawText = showResult.data.toString("utf8");
-		const patch = extractPatchSection(rawText).trimEnd();
-		if (patch) {
-			lines.push("", "## Patch", "```diff", patch);
-			if (showResult.truncated) {
-				lines.push("[Patch truncated at 256 KiB]");
-				notes.push("Patch truncated at 256 KiB");
-			}
-			lines.push("```");
-		} else if (showResult.truncated) {
-			notes.push("Commit output truncated at 256 KiB");
-		}
-	}
+	const notes = [...patchSection.notes];
+	lines.push(...patchSection.lines);
 
 	return buildResource(url, lines.join("\n"), {
 		immutable: FULL_SHA_RE.test(rev),
@@ -365,6 +422,7 @@ async function resolveDiff(
 	mode: GitDiffMode,
 	base: string | undefined,
 	url: InternalUrl,
+	context: ResolveContext | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<InternalResource> {
 	let options: VcsDiffOptions;
@@ -400,25 +458,9 @@ async function resolveDiff(
 	}
 	lines.push(...formatNumstat(stats));
 
-	const notes: string[] = [];
-	try {
-		const patch = (
-			await repo.diffText(
-				{
-					...options,
-					maxBytes: MAX_COMMIT_PATCH_BYTES,
-					maxInputBytes: 256 * 1024 * 1024,
-					skipLargeFiles: true,
-				},
-				signal,
-			)
-		).trimEnd();
-		if (patch) lines.push("", "## Patch", "```diff", patch, "```");
-	} catch (err) {
-		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
-		lines.push("", "[Patch exceeds 256 KiB; stats only. Read individual files for details.]");
-		notes.push("Patch omitted: larger than 256 KiB");
-	}
+	const patchSection = await renderPatchSection(repo, options, context, signal);
+	lines.push(...patchSection.lines);
+	const notes = [...patchSection.notes];
 	return buildResource(url, lines.join("\n"), { immutable: false, notes });
 }
 
@@ -568,13 +610,13 @@ export class GitProtocolHandler implements ProtocolHandler {
 				return resolveOverview(repo, url, signal);
 			case "commit":
 			case "rev":
-				return resolveCommit(repo, parsed.rev, url, signal);
+				return resolveCommit(repo, parsed.rev, url, context, signal);
 			case "branch":
 				return resolveBranch(repo, parsed.name, url, signal);
 			case "tag":
 				return resolveTag(repo, parsed.name, url, signal);
 			case "diff":
-				return resolveDiff(repo, parsed.mode, parsed.base, url, signal);
+				return resolveDiff(repo, parsed.mode, parsed.base, url, context, signal);
 		}
 	}
 
