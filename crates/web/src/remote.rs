@@ -18,6 +18,9 @@ const FIRECRAWL_DEFAULT_BASE: &str = "https://api.firecrawl.dev/v2";
 const PARALLEL_DEFAULT_BASE: &str = "https://api.parallel.ai";
 /// Jina answers this much at most; a larger reply is cut and rejected.
 const JINA_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Age in seconds of a cached Jina rendering a read accepts (Jina keeps a page
+/// for an hour; `X-No-Cache` would force a fresh scrape every time).
+const JINA_CACHE_TOLERANCE_SECS: u32 = 3600;
 /// API replies carrying a whole page as JSON.
 const API_MAX_BYTES: usize = 8 * 1024 * 1024;
 const JINA_MARKDOWN_MARKER: &str = "Markdown Content:";
@@ -154,7 +157,9 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 		Kind::Jina if plain_target(target) => {
 			let mut headers = vec![
 				("Accept".to_owned(), "text/markdown".to_owned()),
-				("X-No-Cache".to_owned(), "true".to_owned()),
+				// Jina caches a read page for an hour; accept that copy instead of
+				// forcing a fresh scrape on every repeat read.
+				("X-Cache-Tolerance".to_owned(), JINA_CACHE_TOLERANCE_SECS.to_string()),
 			];
 			if let Some(key) = key(backend) {
 				headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
@@ -311,6 +316,8 @@ mod tests {
 		let jina = request(&backend(Kind::Jina, None, None), &target).unwrap();
 		assert_eq!(jina.url, "https://r.jina.ai/https://x.test/post");
 		assert!(header(&jina.headers, "authorization").is_none());
+		assert_eq!(header(&jina.headers, "x-cache-tolerance"), Some("3600"));
+		assert!(header(&jina.headers, "x-no-cache").is_none());
 		assert!(request(&backend(Kind::Firecrawl, None, None), &target).is_none());
 		let firecrawl =
 			request(&backend(Kind::Firecrawl, Some("k"), Some("http://fc.local/")), &target).unwrap();
