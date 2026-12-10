@@ -241,7 +241,7 @@ function parseGitUrl(url: InternalUrl): ParsedGitUrl {
 		return { kind: "diff", mode: "branch", base: targetPath };
 	}
 	if (lowered === "tree") {
-		throw new Error("git://tree/ is not supported.");
+		throw new Error('git://tree/ is not supported. Use read(path="<path>", rev="<rev>") instead.');
 	}
 	const rev = host ? (targetPath ? `${host}/${targetPath}` : host) : targetPath;
 	return { kind: "rev", rev };
