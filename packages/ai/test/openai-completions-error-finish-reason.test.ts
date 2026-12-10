@@ -146,12 +146,13 @@ describe("retryable finish reasons", () => {
 		expect(result.errorMessage).toBe("Provider finish_reason: 42");
 	}, 10_000);
 
-	// Gemini-fronting gateways emit native uppercase reasons.
+	// Native finish reasons: Gemini-fronting gateways' uppercase ones, Mistral's `model_length`.
 	it.each([
 		["STOP", "stop"],
 		["MAX_TOKENS", "length"],
+		["model_length", "length"],
 	] as const)(
-		"folds uppercase %s to %s",
+		"maps native finish reason %s to %s",
 		async (reason, expected) => {
 			const result = await run([text("Hel"), finish(reason)]);
 			expect(result.stopReason).toBe(expected);

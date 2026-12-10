@@ -53,27 +53,28 @@ function mcpReply(result: unknown, sse = false) {
 }
 
 describe("Exa request and summary helpers", () => {
-	it("omits empty filters and defaults to auto search", () => {
+	it("omits empty filters and defaults to lite search with highlights", () => {
 		expect(buildExaRequestBody({ query: "q", include_domains: [], exclude_domains: [] })).toEqual({
 			query: "q",
 			numResults: 10,
-			type: "auto",
-			contents: { summary: { query: "q" } },
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
 		});
 	});
 
-	it("renames keyword search and translates populated filters", () => {
+	it("asks for auto search with summaries in full mode and translates populated filters", () => {
 		expect(
 			buildExaRequestBody({
 				query: "q",
-				type: "keyword",
+				mode: "full",
 				include_domains: ["example.com"],
 				exclude_domains: ["bad.com"],
 				start_published_date: "2024-01-01",
 				end_published_date: "2024-12-31",
 			}),
 		).toMatchObject({
-			type: "fast",
+			type: "auto",
+			contents: { summary: { query: "q" } },
 			includeDomains: ["example.com"],
 			excludeDomains: ["bad.com"],
 			startPublishedDate: "2024-01-01",
@@ -119,11 +120,11 @@ describe("Exa REST", () => {
 
 	it("posts explicit options and maps results, excluding URL-less entries even from the answer", async () => {
 		const f = fixture(() => Response.json({ ...payload, results: [{ summary: "orphan" }, hit] }));
-		const result = await searchExa({ query: "q", num_results: 5, type: "neural", fetch: f.fetch });
+		const result = await searchExa({ query: "q", num_results: 5, mode: "full", fetch: f.fetch });
 		expect(f.request().body).toEqual({
 			query: "q",
 			numResults: 5,
-			type: "neural",
+			type: "auto",
 			contents: { summary: { query: "q" } },
 		});
 		expect(result).toMatchObject({
@@ -184,8 +185,8 @@ describe("Exa REST", () => {
 		expect(f.request().body).toEqual({
 			query: cleanQuery,
 			numResults: 10,
-			type: "auto",
-			contents: { summary: { query: cleanQuery } },
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
 			...filters,
 		});
 	});

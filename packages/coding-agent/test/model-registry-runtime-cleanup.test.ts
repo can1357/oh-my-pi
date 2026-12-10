@@ -33,7 +33,7 @@ const customApiProvider = runtimeProvider({
 });
 
 describe("ModelRegistry runtime source cleanup", () => {
-	const fx = useRegistryFixture("@omp-model-registry-cleanup-");
+	const fx = useRegistryFixture("omp-model-registry-cleanup-");
 	afterEach(() => {
 		vi.restoreAllMocks();
 		clearCustomApis();
