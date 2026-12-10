@@ -17,6 +17,8 @@
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 - `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch; a malformed `?detail=` names its kinds
+- `history://current/full` and bare `history://current` honor `?detail=`, `?budget=` and `?turns=` as `history://<id>` does, instead of rejecting them or returning the whole branch
+- `history://` rejects an unknown or repeated query option instead of ignoring it, and a malformed `?detail=` names its kinds
 
 ## [19.4.11] - 2026-12-10
 
