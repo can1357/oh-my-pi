@@ -660,7 +660,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	const SOFT_TOOL_ABORT =
-		"Soft tool requirement 'bash' was not satisfied after 3 forced turns; aborting to avoid an unbounded force loop.";
+		"Soft tool requirement 'bash' was not satisfied after 3 retries; aborting to avoid an unbounded retry loop.";
 	it.each([
 		{
 			cause: "a failed request",
