@@ -6,7 +6,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { shortenPath } from "../utils/render-utils";
-import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { memoryNoticeErrorText } from "./messages";
 import { redactMemorySecrets } from "./redact";
@@ -54,7 +54,7 @@ export interface DrainResult {
 export interface MemoryOutboxOptions<E extends MemoryOutboxEvent> {
 	/** Backend outbox root, e.g. `<agentDir>/hindsight-outbox`. */
 	root: string;
-	/** Server URL and container (bank, container tag) events are for; credentials never reach the key. */
+	/** Server URL and container (bank or namespace scope) events are for; credentials never reach the key. */
 	apiUrl: string;
 	container: string;
 	/** Backend name in error messages. */
@@ -93,7 +93,7 @@ export function cleanOutboxText(text: string, secret: string | null | undefined)
 /** A refused request body quarantines; anything else is retried. */
 export function sendFailure(error: unknown, status: number | undefined): OutboxSendOutcome {
 	if (REJECTED_PAYLOAD_STATUSES.has(status ?? 0)) return "rejected";
-	return { error: error instanceof Error ? error.message : String(error) };
+	return { error: errorMessage(error) };
 }
 
 /**
@@ -197,7 +197,7 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 			await this.#pruneQuarantine();
 		} catch (error) {
 			logger.warn(`${this.#options.label} quarantine cleanup failed`, {
-				error: error instanceof Error ? error.message : String(error),
+				error: errorMessage(error),
 			});
 		}
 		return result;
@@ -343,7 +343,7 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 export interface MemoryOutboxQueueOptions<E extends MemoryOutboxEvent, I> {
 	/** Backend name in notices. */
 	label: string;
-	/** Destination (bank, container tag) named in log warnings; never a credential. */
+	/** Destination (bank or namespace scope) named in log warnings; never a credential. */
 	destination: string;
 	/** Called on first use: queues that never write touch no disk. */
 	createOutbox: () => MemoryOutbox<E>;
@@ -438,7 +438,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 			outbox = this.#box;
 			result = await outbox.drain();
 		} catch (err) {
-			const errorText = err instanceof Error ? err.message : String(err);
+			const errorText = errorMessage(err);
 			logger.warn(`${label} outbox drain failed`, { destination, error: errorText });
 			notice(`${label} outbox unavailable: ${memoryNoticeErrorText(errorText)}. Undelivered memories stay on disk.`);
 			this.#schedule(FLUSH_INTERVAL_MS);
