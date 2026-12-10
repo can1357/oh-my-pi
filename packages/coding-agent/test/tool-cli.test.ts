@@ -225,6 +225,104 @@ describe("tool command help and runner", () => {
 		expect(await parse(schema, ["--tags", '{"team":"ops"}'])).toEqual({ tags: { team: "ops" } });
 	});
 
+	// A map whose flag spelling collides with an older one takes nothing from that older flag.
+	const map = { type: "object", properties: {}, additionalProperties: str };
+	const dispatch = (schema: unknown, argv: string[], stdin = "") => {
+		const dispatched: Record<string, unknown>[] = [];
+		const host: ToolCliHost = {
+			definition: async name => ({ name, schema }),
+			call: async (_name, args) => {
+				dispatched.push(args);
+				return { stdout: JSON.stringify(args), stderr: "", exitCode: 0 };
+			},
+		};
+		return runToolCli({ name: "fixture", argv, cwd: "/", stdin }, host).then(result => ({ ...result, dispatched }));
+	};
+
+	it("keeps older spellings a colliding map flag does not displace", async () => {
+		// `foo_bar` is positional, so `--foo-bar` is its flag spelling; the map `foo-bar` wants the same one.
+		const clash = obj({ foo_bar: str, "foo-bar": map }, ["foo_bar"]);
+		for (const [argv, stdin] of [
+			[["--foo-bar", "hello"], ""],
+			[["hello"], ""],
+			[["-"], "hello\n"],
+		] as const) {
+			expect(await dispatch(clash, [...argv], stdin)).toEqual({
+				stdout: '{"foo_bar":"hello"}',
+				stderr: "",
+				exitCode: 0,
+				dispatched: [{ foo_bar: "hello" }],
+			});
+		}
+		// Both remain reachable by name.
+		expect(await parse(clash, ["--json", '{"foo_bar":"hello","foo-bar":{"k":"v"}}'])).toEqual({
+			foo_bar: "hello",
+			"foo-bar": { k: "v" },
+		});
+		const help = renderToolHelp({ name: "fixture", schema: clash });
+		// Help keeps the older spelling and lists the map as reachable by name only.
+		expect(help).toContain("  <foo_bar> <STRING>");
+		expect(help).toContain("  --foo-bar <STRING>  (required)");
+		expect(help).toContain('  "foo-bar"  Set through -j/--json; their derived flag names collide.');
+		// A boolean keeps its negated alias when a map wants that alias.
+		const switchClash = obj({ on: bool, "no-on": map });
+		expect(await dispatch(switchClash, ["--on"])).toMatchObject({ exitCode: 0, dispatched: [{ on: true }] });
+		expect(await dispatch(switchClash, ["--no-on"])).toMatchObject({ exitCode: 0, dispatched: [{ on: false }] });
+	});
+
+	it("retains positional scalars with empty properties when their spelling is unambiguous", async () => {
+		const target = obj({ name: { type: "string", properties: {} } }, ["name"]);
+		expect(await parse(target, ["hello"])).toEqual({ name: "hello" });
+		expect(await parse(target, ["-"], { stdin: "hello\r\n" })).toEqual({ name: "hello" });
+		expect(await parse(target, ["--name", "hello"])).toEqual({ name: "hello" });
+		expect(renderToolHelp({ name: "fixture", schema: target })).toContain("fixture <name> [OPTIONS]");
+		await expect(parse(target, ["hello", "extra"])).rejects.toThrow("unexpected argument");
+	});
+
+	it("keeps the bare-source binding a map flag displaced", async () => {
+		// A bare source was the content of the required free-form `query`; an explicit `--tags` still sets the map.
+		const both = obj({ query: { type: "object" }, tags: map }, ["query", "tags"]);
+		for (const argv of [
+			["-", "--json", '{"tags":{"a":"b"}}'],
+			["--tags", '{"a":"b"}', "-"],
+		]) {
+			expect(await parse(both, argv, { stdin: '{"where":{"id":1}}' })).toEqual({
+				query: { where: { id: 1 } },
+				tags: { a: "b" },
+			});
+		}
+		// A sole free-form object whose own flag a map collides with still takes the whole source.
+		const sole = obj({ foo_bar: { type: "object" }, "foo-bar": map }, ["foo_bar"]);
+		expect(await parse(sole, ["-"], { stdin: '{"k":"value"}' })).toEqual({ foo_bar: { k: "value" } });
+		// The retry binds nothing that was still missing (the map stays unset): it is dropped and the first error is reported.
+		await expect(parse(both, ["-"], { stdin: '{"where":{"id":1}}' })).rejects.toThrow(
+			"missing required argument `query`",
+		);
+		// Nothing else is displaced: an ambiguous spelling stays refused and an unambiguous map flag stays a flag.
+		await expect(parse(obj({ first_key: str, "first-key": str }), ["--first-key", "x"])).rejects.toThrow(
+			"unknown flag `--first-key`",
+		);
+		const mapOnly = obj({ tags: map, other: str }, ["tags"]);
+		expect(await parse(mapOnly, ["--tags", '{"other":"v"}'])).toEqual({ tags: { other: "v" } });
+		expect(await parse(mapOnly, ["-"], { stdin: '{"other":"v"}' })).toEqual({ tags: { other: "v" } });
+	});
+
+	it("binds a source read for a retried binding only once per argument", async () => {
+		const both = obj({ query: { type: "object" }, tags: map }, ["query", "tags"]);
+		let reads = 0;
+		const readSource = async (file: string) => {
+			reads++;
+			return file === "/first" ? '{"where":{"a":1}}' : '{"where":{"b":2}}';
+		};
+		expect(await parse(both, ["@first", "@second", "--json", '{"tags":{"p":"value"}}'], { readSource })).toEqual({
+			query: { where: { a: 1 } },
+			where: { b: 2 },
+			tags: { p: "value" },
+		});
+		// The map was required, so the first binding failed and was retried: neither file was read again.
+		expect(reads).toBe(2);
+	});
+
 	it("lists the fields of array items, which no flag spells out (#21045)", () => {
 		const item = obj(
 			{
