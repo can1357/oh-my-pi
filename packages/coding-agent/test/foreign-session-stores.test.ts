@@ -144,6 +144,73 @@ async function loadClaudeModelHistory(models: string[]): Promise<SessionManager>
 }
 
 describe("ClaudeSessionStore", () => {
+	it("imports a ! command and its streams as one native bash execution on the branch that ran it", async () => {
+		const file = await writeJsonl(path.join(tempRoot, "shell.jsonl"), [
+			claudeUser([
+				{ type: "text", text: "Compare this output" },
+				{ type: "text", text: "<bash-input> printf '<a>&b\\n'</bash-input>" },
+			]),
+			{ type: "attachment", uuid: "attachment", parentUuid: "u" },
+			claudeUser("<bash-stdout><a>&b\n</bash-stdout><bash-stderr>warning\n</bash-stderr>", {
+				uuid: "out",
+				parentUuid: "attachment",
+			}),
+			claudeUser("Explain <bash-input> here, don't run it.", { uuid: "follow", parentUuid: "out" }),
+			claudeUser("Branched before completion", { uuid: "fork", parentUuid: "u" }),
+			claudeUser("<bash-stdout>orphaned output</bash-stdout>", { uuid: "orphan", parentUuid: "fork" }),
+			claudeUser("<bash-stderr>Command failed: missing executable</bash-stderr>", { uuid: "err", parentUuid: "u" }),
+			claudeUser("[Request interrupted by user]", { uuid: "cancel", parentUuid: "u" }),
+			claudeUser("<bash-input>true</bash-input>", { uuid: "silent", parentUuid: "cancel" }),
+			claudeUser("<bash-stdout></bash-stdout><bash-stderr></bash-stderr>", { uuid: "empty", parentUuid: "silent" }),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "shell",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+		const entries = manager.getEntries();
+		const runs = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "bashExecution" ? [entry.message] : [],
+		);
+		expect(runs.map(run => [run.command, run.output, run.cancelled, run.exitCode])).toEqual([
+			[" printf '<a>&b\\n'", "", false, undefined],
+			[" printf '<a>&b\\n'", "<a>&b\nwarning\n", false, undefined],
+			[" printf '<a>&b\\n'", "Command failed: missing executable", false, undefined],
+			[" printf '<a>&b\\n'", "", true, undefined],
+			["true", "", false, undefined],
+		]);
+		const follow = entries.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string",
+		);
+		if (!follow) throw new Error("Missing follow-up prompt");
+		expect(buildSessionContext(entries, follow.id).messages).toMatchObject([
+			{ role: "user", content: [{ type: "text", text: "Compare this output" }] },
+			{ role: "bashExecution", output: "<a>&b\nwarning\n" },
+			{ role: "user", content: "Explain <bash-input> here, don't run it." },
+		]);
+		const orphan = entries.find(entry => entry.type === "custom_message" && entry.customType === "claude-context");
+		if (!orphan) throw new Error("Missing orphaned output");
+		expect(buildSessionContext(entries, orphan.id).messages).toMatchObject([
+			{ role: "user" },
+			{ role: "bashExecution", output: "" },
+			{ role: "user", content: "Branched before completion" },
+			{
+				role: "custom",
+				display: false,
+				content: [{ type: "text", text: "<bash-stdout>orphaned output</bash-stdout>" }],
+			},
+		]);
+		expect(manager.buildSessionContext().messages.map(message => message.role)).toEqual([
+			"user",
+			"bashExecution",
+			"bashExecution",
+		]);
+	});
+
 	it("hides what Claude Code added to user turns, which the model keeps, and shows commands run with arguments", async () => {
 		const file = await writeJsonl(path.join(tempRoot, "claude-harness.jsonl"), [
 			claudeUser(

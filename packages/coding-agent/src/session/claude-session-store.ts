@@ -24,7 +24,8 @@ import {
 } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import { ForeignToolTranslator } from "./foreign-tools";
-import type { CustomMessageEntry, ModelChangeEntry, SessionMessageEntry } from "./session-entries";
+import type { BashExecutionMessage } from "./messages";
+import type { CustomMessageEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
 interface ClaudeHistoryMetadata {
@@ -43,7 +44,39 @@ type ConvertedMessage =
 			readonly extra?: unknown;
 	  }
 	/** Text Claude Code added as a user turn itself (reminders, notices, commands): the model keeps it, the transcript hides it. */
-	| { readonly context: (TextContent | ImageContent)[]; readonly suffix: string };
+	| { readonly context: (TextContent | ImageContent)[]; readonly suffix: string }
+	| (BashModePart & { readonly suffix: string });
+
+type BashModePart = { command: string } | { output: string; raw: string };
+
+/** Claude writes a `!` command and its streams in separate user records, without an exit status. */
+function bashModePart(text: string): BashModePart | undefined {
+	if (!text.trimStart().startsWith("<bash-")) return undefined;
+	const command = /^\s*<bash-input>([\s\S]*)<\/bash-input>\s*$/.exec(text);
+	if (command) return { command: command[1]! };
+	const streams = /^\s*<bash-stdout>([\s\S]*?)<\/bash-stdout>(?:\s*<bash-stderr>([\s\S]*)<\/bash-stderr>)?\s*$/.exec(
+		text,
+	);
+	if (streams) {
+		const stdout = streams[1]!;
+		const stderr = streams[2] ?? "";
+		const separator = stdout && stderr && !stdout.endsWith("\n") && !stderr.startsWith("\n") ? "\n" : "";
+		return { output: stdout + separator + stderr, raw: text };
+	}
+	const stderr = /^\s*<bash-stderr>([\s\S]*)<\/bash-stderr>\s*$/.exec(text);
+	return stderr ? { output: stderr[1]!, raw: text } : undefined;
+}
+
+function isBashInterruption(message: UserMessage): boolean {
+	const { content } = message;
+	const text =
+		typeof content === "string"
+			? content
+			: content.length === 1 && content[0]?.type === "text"
+				? content[0].text
+				: undefined;
+	return text === "[Request interrupted by user]";
+}
 
 function isoTimestamp(value: unknown, fallback: number): string {
 	return new Date(timestampMs(value, fallback)).toISOString();
@@ -338,6 +371,8 @@ function convertRecord(record: Record<string, unknown>, fallbackTimestamp: numbe
 	}
 	if (typeof rawContent === "string") {
 		if (!rawContent) return [];
+		const bash = bashModePart(rawContent);
+		if (bash) return [{ ...bash, suffix: "bash" }];
 		const shown = userText(rawContent);
 		return [
 			shown === undefined
@@ -370,6 +405,12 @@ function convertRecord(record: Record<string, unknown>, fallbackTimestamp: numbe
 		if (part) {
 			let shown: TextContent | ImageContent | undefined = part;
 			if (part.type === "text") {
+				const bash = bashModePart(part.text);
+				if (bash) {
+					flushContent();
+					results.push({ ...bash, suffix: `bash-${index}` });
+					continue;
+				}
 				const text = userText(part.text);
 				shown = text === undefined ? undefined : text === part.text ? part : { type: "text", text };
 			}
@@ -518,6 +559,21 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 		const sourceTails = new Map<string, string>();
 		const usedIds = new Set<string>();
 		const tools = new ForeignToolTranslator(this.source);
+		const inputs = new Map<
+			string,
+			{ message: BashExecutionMessage; parentId: string | null; folded: boolean; referenced: boolean }
+		>();
+		const staged: SessionEntry[] = [];
+		// Once a `!` input appears, defer ingestion: one branch can finish it while another keeps the bare command.
+		const ingest = (entry: SessionEntry) => {
+			if (!inputs.size) {
+				manager.ingestReplicatedEntry(entry);
+				return;
+			}
+			const input = entry.parentId && inputs.get(entry.parentId);
+			if (input) input.referenced = true;
+			staged.push(entry);
+		};
 		let lastModel: string | undefined;
 		let synthetic = 0;
 		const resolveParent = (sourceId: string | undefined): string | null => {
@@ -549,7 +605,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 						timestamp,
 						model: `anthropic/${model}`,
 					};
-					manager.ingestReplicatedEntry(entry);
+					ingest(entry);
 					parentId = id;
 					lastModel = model;
 				}
@@ -557,22 +613,58 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			for (const item of converted) {
 				synthetic += 1;
 				const id = uniqueEntryId(`claude-${sourceUuid}-${item.suffix}-${synthetic}`, usedIds);
-				const entry: SessionMessageEntry | CustomMessageEntry =
-					"context" in item
-						? {
-								type: "custom_message",
-								id,
-								parentId,
-								timestamp,
-								customType: "claude-context",
-								content: item.context,
-								display: false,
-							}
-						: { type: "message", id, parentId, timestamp, message: tools.message(item.message, item.extra) };
-				manager.ingestReplicatedEntry(entry);
+				const parentInput = parentId ? inputs.get(parentId) : undefined;
+				const cancelled =
+					parentInput && "message" in item && item.message.role === "user" && isBashInterruption(item.message);
+				let entry: SessionMessageEntry | CustomMessageEntry;
+				if (parentInput && (cancelled || "output" in item)) {
+					parentInput.folded = true;
+					entry = {
+						type: "message",
+						id,
+						parentId: parentInput.parentId,
+						timestamp,
+						message: {
+							...parentInput.message,
+							output: "output" in item ? item.output : "",
+							cancelled: cancelled === true,
+						},
+					};
+				} else if ("command" in item) {
+					const message: BashExecutionMessage = {
+						role: "bashExecution",
+						command: item.command,
+						output: "",
+						exitCode: undefined,
+						cancelled: false,
+						truncated: false,
+						timestamp: timestampMs(value.timestamp, stats.mtimeMs),
+					};
+					inputs.set(id, { message, parentId, folded: false, referenced: false });
+					entry = { type: "message", id, parentId, timestamp, message };
+				} else if ("message" in item) {
+					entry = { type: "message", id, parentId, timestamp, message: tools.message(item.message, item.extra) };
+				} else {
+					// Orphaned shell output is context, not a command the user typed.
+					entry = {
+						type: "custom_message",
+						id,
+						parentId,
+						timestamp,
+						customType: "claude-context",
+						content: "context" in item ? item.context : [{ type: "text", text: item.raw }],
+						display: false,
+					};
+				}
+				ingest(entry);
 				parentId = id;
 			}
 			if (parentId) sourceTails.set(sourceUuid, parentId);
+		}
+
+		for (const entry of staged) {
+			const input = inputs.get(entry.id);
+			if (!input?.folded || input.referenced) manager.ingestReplicatedEntry(entry);
 		}
 
 		// The sidecar is rewritten on every /rename, so it outranks older transcript titles.

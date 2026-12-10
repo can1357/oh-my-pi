@@ -22,6 +22,7 @@
 - `--from-codex` reads newer Codex sessions: a code-mode script shows as a JS `eval` card listing the commands, MCP calls and web searches it ran, and replies Codex logged only as turn items are imported
 - Imported Codex sessions no longer show the context Codex injects as user messages (`<environment_context>`, app state) as your prompts; the model still sees it
 - Imported Claude Code sessions no longer show the reminders, task notifications, IDE notes and slash-command records Claude Code adds to user turns as your prompts; a command run with arguments shows as `/name args`, and the model still sees all of it
+- Claude Code `!` commands import as native bash executions with their recorded output instead of separate prompts for the command and its output
 - Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
