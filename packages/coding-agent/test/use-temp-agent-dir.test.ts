@@ -36,7 +36,7 @@ const HELPERS: TempAgentDirHelper[] = [
 			return () => dirs.dir;
 		},
 	},
-	{ name: "helpers/ucodingagen22", use: () => useConfigTempAgentDir("@omp-temp-agent-dir-") },
+	{ name: "helpers/ucodingagen22", use: () => useConfigTempAgentDir("omp-temp-agent-dir-") },
 ];
 
 /** What a test observes of the dirs state: the active profile, the agent dir and the env a child process inherits. */
@@ -124,7 +124,7 @@ for (const helper of HELPERS) {
 		let explicitDir: TempDir | undefined;
 		let found: DirsState | undefined;
 		arrangeDirs(() => {
-			explicitDir = TempDir.createSync("@omp-explicit-agent-dir-");
+			explicitDir = TempDir.createSync("omp-explicit-agent-dir-");
 			setAgentDir(explicitDir.path());
 			setProfile(PROFILE);
 			found = dirsState();

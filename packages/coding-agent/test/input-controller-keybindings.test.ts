@@ -4,16 +4,18 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { HtmlFormData } from "../src/tools/html-form/data";
+import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
 import type { Composer } from "../src/ui/composer/composer";
 import { HtmlFormModel } from "../src/ui/forms/html-form";
 import type { OverlayHandle } from "../src/ui/shell";
 import type { InputHarness } from "./helpers/input-harness";
+import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import {
 	createInputContext,
@@ -159,7 +161,7 @@ describe("InputController keybinding setup", () => {
 	] as const)(
 		"%s on the retry key, keeping the draft and its attachments",
 		async (_name, overrides, retried, status) => {
-			const target = { retry: vi.fn(async () => status !== "Nothing to retry") };
+			const target = { retry: vi.fn(async () => status !== "Nothing to retry"), requests: new RequestMonitor() };
 			const focused = "focusedAgentId" in overrides;
 			const { ctx, editor, press, session } = wired({
 				ctx: focused ? { ...overrides, viewSession: target } : overrides,
@@ -305,6 +307,48 @@ describe("InputController keybinding setup", () => {
 		expect(press("ctrl+shift+k")).toBe("composer");
 		expect(handler).toHaveBeenCalledTimes(1);
 	});
+	it.each([
+		[
+			"async rejection",
+			async () => {
+				throw new Error("boom");
+			},
+		],
+		[
+			"sync throw",
+			() => {
+				throw new Error("boom");
+			},
+		],
+	] as const)(
+		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
+		async (_name, handler) => {
+			const emitError = vi.fn();
+			const extensionRunner = {
+				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
+				isExtensionActive: () => true,
+				createCommandContext: () => ({}),
+				runScoped: <T>(run: () => T) => run(),
+				emitError,
+			};
+			const { press } = wired({ session: { extensionRunner } });
+			const tracker = trackUnhandled();
+			try {
+				expect(press("ctrl+shift+k")).toBe("composer");
+				// Let the event loop report any unhandled rejection before checking.
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+				expect(tracker.capture()).toEqual([]);
+			} finally {
+				tracker.release();
+			}
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
+			);
+		},
+	);
 
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
@@ -533,7 +577,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		tempDir = await TempDir.create("@omp-prompt-image-");
+		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
@@ -548,14 +592,16 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		Object.assign(t.fn.sessionManager, { getCwd: () => tempDir.path(), getArtifactsDir: () => tempDir.path() });
 		const node = fakeNode("editor");
 		const attachImage = vi.fn<(image: ImageContent) => void>();
-		if (options.acceptImages) Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn() } });
+		const insertText = vi.fn<(text: string) => void>();
+		if (options.acceptImages)
+			Object.assign(t.ctx, { promptPasteTarget: { node, attachImage, setText: vi.fn(), insertText } });
 		t.setFocused(node);
 		/** The source path of the single image the prompt received. */
 		const attachedSource = () => {
 			expect(attachImage).toHaveBeenCalledTimes(1);
 			return imageAttachmentSource(attachImage.mock.calls[0]![0])?.path;
 		};
-		return { ...t, attachImage, attachedSource };
+		return { ...t, attachImage, insertText, attachedSource };
 	}
 
 	async function writePng(name: string): Promise<string> {
@@ -650,7 +696,9 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		const videoPath = tempDir.join("clip.mp4");
 		await new InputController(t.ctx).handleImagePathPaste(videoPath);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
-		expect(t.fn.shell.paste).toHaveBeenCalledWith(videoPath);
+		// Typed into the prompt, never pasted again: the prompt would read the path as a path paste, forever.
+		expect(t.insertText).toHaveBeenCalledWith(videoPath);
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.attachImage).not.toHaveBeenCalled();
 	});
 
@@ -759,7 +807,7 @@ describe("InputController paste into an ask form", () => {
 	/** A focused one-field form wired like the extension UI controller's, its pastes routed through the shell. */
 	function mountForm(
 		clipboard: { image?: { data: Uint8Array; mimeType: string }; text?: string },
-		onSubmit: (data: HtmlFormData) => void = () => {},
+		onSubmit: (result: HtmlFormResult) => void = () => {},
 	) {
 		const t = createContext();
 		const controller = new InputController(t.ctx, {
@@ -800,14 +848,14 @@ describe("InputController paste into an ask form", () => {
 
 	it("holds Ctrl+V followed by Enter until the clipboard text arrives", async () => {
 		const submitted = Promise.withResolvers<HtmlFormData>();
-		const t = mountForm({ text: "from clipboard" }, data => submitted.resolve(data));
+		const t = mountForm({ text: "from clipboard" }, result => submitted.resolve(result.data));
 		t.press("ctrl+v");
 		t.press("enter");
 		expect(await submitted.promise).toEqual({ answer: "from clipboard" });
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("refuses a Ctrl+V image while no note is open", async () => {
+	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
 		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
 		const refused = nextCall(t.fn.showStatus);
 		t.press("ctrl+v");
@@ -815,6 +863,36 @@ describe("InputController paste into an ask form", () => {
 		expect(t.fn.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
 		expect(t.editor.pendingImages).toHaveLength(0);
 		expect(t.model.data()).toEqual({ answer: "" });
+	});
+
+	it("types a video path dropped into a field that takes images, never pasting it again", async () => {
+		const t = createContext();
+		const controller = new InputController(t.ctx);
+		let dropped: Promise<void> | undefined;
+		const model = new HtmlFormModel(parseHtmlForm(`<form><label>Answer <input name="answer"></label></form>`), {
+			onSubmit: () => {},
+			onCancel: () => {},
+			onPasteImage: () => void controller.handleImagePaste(),
+			onPasteImagePath: path => {
+				dropped = controller.handleImagePathPaste(path);
+			},
+		});
+		const node = fakeNode();
+		const target = {
+			node,
+			attachImage: vi.fn(),
+			setText: vi.fn(),
+			insertText: (text: string) => model.insertText(text),
+		};
+		Object.assign(t.ctx, { promptPasteTarget: target });
+		t.setFocused(node);
+		// A re-paste would reach the form as a fresh path paste and loop without yielding (the shell mock does not forward it).
+		const path = "/Users/me/Videos/Screen Recording 2026-12-09 at 12.01.37.mov";
+		model.paste(path);
+		await dropped;
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Video paste is not supported in this prompt");
+		expect(t.fn.shell.paste).not.toHaveBeenCalled();
+		expect(model.data()).toEqual({ answer: path });
 	});
 });
 

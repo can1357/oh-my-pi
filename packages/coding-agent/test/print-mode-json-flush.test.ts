@@ -1,13 +1,13 @@
 /**
  * `--mode json` must not exit until the final record's stdout write has drained:
- * every print-mode stdout write is serialized on its own completion callback and
+ * print-mode stdout batches are serialized on their completion callbacks and
  * shutdown blocks on the tail (#7635), including signal teardown (#18450).
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { postmortem } from "@oh-my-pi/pi-utils";
-import { fakePrintSession } from "./helpers/ucodingagen17";
+import { assistantText, fakePrintSession } from "./helpers/ucodingagen17";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -71,7 +71,7 @@ function makeLargeAgentEnd(payload: string): AgentSessionEvent {
  */
 function holdAgentEndWrite() {
 	const writes: string[] = [];
-	let releaseHeld: (() => void) | undefined;
+	let releaseHeld: ((error?: Error) => void) | undefined;
 	const issued = Promise.withResolvers<void>();
 	vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
 		const chunk = args[0];
@@ -80,17 +80,17 @@ function holdAgentEndWrite() {
 		const cb = args[args.length - 1];
 		const invoke = typeof cb === "function" ? (cb as (err?: Error | null) => void) : undefined;
 		if (text.includes('"type":"agent_end"')) {
-			releaseHeld = () => invoke?.(null);
+			releaseHeld = error => invoke?.(error);
 			issued.resolve();
-		} else {
-			invoke?.(null);
+			return false;
 		}
+		invoke?.(null);
 		return true;
 	});
 	return {
 		writes,
 		issued: issued.promise,
-		release: () => releaseHeld!(),
+		release: (error?: Error) => releaseHeld!(error),
 	};
 }
 
@@ -102,6 +102,64 @@ async function nextMacrotask(): Promise<void> {
 }
 
 describe("print-mode JSON flush (#7635)", () => {
+	it("delivers a queued burst of text deltas in order after the pipe becomes writable", async () => {
+		const held = holdAgentEndWrite();
+		const harness = createFlushHarness();
+		const run = runPrintMode(harness.session, { mode: "json", initialMessage: "hello" });
+		await harness.promptStarted;
+		harness.emit(makeLargeAgentEnd("before burst"));
+		await held.issued;
+		const message = assistantText("streaming");
+		const deltas = Array.from({ length: 512 }, (_, i) => `${i}\n✓`);
+		for (const delta of deltas) {
+			harness.emit({
+				type: "message_update",
+				message,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial: message },
+			});
+		}
+		await nextMacrotask();
+		expect(held.writes.join("")).not.toContain("message_update");
+		held.release();
+		harness.resolvePrompt();
+		await run;
+		const records = held.writes
+			.join("")
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(records.slice(1).map(event => event.assistantMessageEvent.delta)).toEqual(deltas);
+	});
+
+	it("waits for the last record emitted during normal disposal", async () => {
+		const held = holdAgentEndWrite();
+		const harness = createFlushHarness(async () => harness.emit(makeLargeAgentEnd("during disposal")));
+		const run = runPrintMode(harness.session, { mode: "json", initialMessage: "hello" });
+		await harness.promptStarted;
+		harness.resolvePrompt();
+		await held.issued;
+		const error = new Error("final record failed");
+		held.release(error);
+		await expect(run).rejects.toBe(error);
+	});
+
+	it("rejects with a write failure after disposal without emitting queued lines", async () => {
+		const held = holdAgentEndWrite();
+		const harness = createFlushHarness();
+		const run = runPrintMode(harness.session, { mode: "json", initialMessage: "hello" });
+		await harness.promptStarted;
+		harness.emit(makeLargeAgentEnd("first"));
+		await held.issued;
+		harness.emit(makeLargeAgentEnd("must not be written"));
+		const error = new Error("pipe closed");
+		held.release(error);
+		await nextMacrotask();
+		harness.resolvePrompt();
+		await expect(run).rejects.toBe(error);
+		expect(harness.disposed()).toBe(true);
+		expect(held.writes.join("")).not.toContain("must not be written");
+	});
+
 	it("blocks exit until the final agent_end write drains, then delivers it in full", async () => {
 		const held = holdAgentEndWrite();
 		const payload = "x".repeat(1_500_000);
