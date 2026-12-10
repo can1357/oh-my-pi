@@ -345,7 +345,8 @@ describe("print mode with an output schema", () => {
 				return options.first ?? yieldCall({ answer: "first" });
 			},
 		});
-		const session = await open(mock, { printWake: options.printWake, deadline: options.deadline });
+		// Only print mode holds the deadline, so a slow session start cannot cut the first turn short.
+		const session = await open(mock, { printWake: options.printWake });
 		const code = await runPrintMode(session, {
 			mode: "text",
 			initialMessage: "answer with the schema",
