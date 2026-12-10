@@ -305,6 +305,23 @@ function addTemporalAnnotations(beam: BeamMemoryState, memoryId: string, timesta
 	}
 }
 
+/** Budget of the link cleanup slice each write runs; see {@link compactGraphLinks}. */
+const WRITE_LINK_COMPACTION_MS = 20;
+
+/**
+ * Runs a slice of the one-time cleanup that caps links written before ingest limited them (#22061). Bounded by
+ * `budgetMs` so a write never stalls on it; a store whose cleanup finished pays one key lookup.
+ */
+export function compactGraphLinks(beam: BeamMemoryState, budgetMs: number): void {
+	if (!(beam.episodicGraph instanceof EpisodicGraph)) return;
+	try {
+		beam.episodicGraph.compactLinks(budgetMs);
+	} catch (error) {
+		// Maintenance only: a busy store resumes from its cursor on a later write.
+		logger.debug("Mnemopi: link compaction slice failed", { error: String(error) });
+	}
+}
+
 function proactiveLinkingAllowed(beam: BeamMemoryState): boolean {
 	const override = process.env.MNEMOPI_PROACTIVE_LINKING;
 	return override === undefined ? beam.config.proactiveLinking === true : override === "1";
@@ -732,6 +749,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 		Boolean(options.extractEntities ?? options.extract_entities),
 	);
 	trimWorkingMemory(beam);
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	emitEvent(beam, "MEMORY_ADDED", {
 		memoryId,
 		content,
@@ -818,6 +836,7 @@ export function rememberBatch(
 			scheduleFactExtraction(beam, id, item.content);
 		}
 	});
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	return ids;
 }
 

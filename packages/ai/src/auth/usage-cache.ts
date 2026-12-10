@@ -53,7 +53,7 @@ export type UsageCacheEntry<T> = { value: T; expiresAt: number };
  * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
  * is a plain invalidate. `cleared` holds the restored limit ids when the
  * provider named them. `spentAt` bounds when a spend that was confirmed late
- * happened: a report fetched at or after it may already show the spend.
+ * happened: a report fetched after it may already show the spend.
  */
 export type SpentReset = { credentialId?: number; cleared?: readonly string[]; spentAt?: number };
 
@@ -79,10 +79,12 @@ function withoutRawPayload(value: unknown): unknown {
  * What survives of a report once its account spends a saved reset: the spent
  * inventory and the restored limits go. Without the restored limit ids no
  * quota value is known to still hold, so nothing survives. A report fetched
- * no earlier than the spend is kept: its limits may already be used up again.
+ * after the spend is kept: its limits may already be used up again. Both stamps
+ * have millisecond resolution, and a report fetched in the millisecond the
+ * claim was sent cannot reflect it, so a tie counts as pre-spend.
  */
 function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
-	if (spentAt !== undefined && report.fetchedAt >= spentAt) return report;
+	if (spentAt !== undefined && report.fetchedAt > spentAt) return report;
 	if (!cleared) return null;
 	const { resetCredits: _spent, ...rest } = report;
 	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };

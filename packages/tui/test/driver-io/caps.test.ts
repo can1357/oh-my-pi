@@ -11,7 +11,14 @@ import {
 	synchronizedOutputDefault,
 	synchronizedOutputOverride,
 } from "../../src/driver/caps/env";
-import { detectTerminalId, emojiSupportFor, resolveJamoWidth, type TerminalId } from "../../src/driver/caps/identity";
+import { detectTerminal } from "../../src/driver/caps/detect";
+import {
+	detectTerminalId,
+	emojiSupportFor,
+	replaysPromptMarks,
+	resolveJamoWidth,
+	type TerminalId,
+} from "../../src/driver/caps/identity";
 import {
 	tmuxAllowsPassthrough,
 	tmuxClientNamesFromReport,
@@ -107,6 +114,20 @@ describe("terminal identity", () => {
 		const plain = { TERM: "xterm-256color", COLORTERM: "truecolor" };
 		expect(resolveJamoWidth(detectTerminalId(plain), plain)).toBe("platform");
 		expect(resolveJamoWidth("ghostty", {})).toBe(2);
+	});
+
+	it.each([
+		[{ TERM_PROGRAM: "vscode" }, false],
+		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "vscode", VSCODE_PID: "1" }, false],
+		[{ VSCODE_PID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, false],
+		[{ TERM_PROGRAM: "vscode", TMUX: "/tmp/t,1,0" }, false],
+		[{ TERM_PROGRAM: "ghostty" }, true],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+		[{ TERM: "xterm-256color", SSH_CONNECTION: "a 1 b 22" }, false],
+		[{ TERM_PROGRAM: "ghostty", SSH_CONNECTION: "a 1 b 22" }, false],
+	] as const)("replays prompt marks for %j: %s", (env, expected) => {
+		const { identity } = detectTerminal(env, { platform: "darwin", tmux: () => null });
+		expect(replaysPromptMarks(identity)).toBe(expected);
 	});
 });
 

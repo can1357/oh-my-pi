@@ -181,6 +181,14 @@ function resultRanIn(result: ToolCallResult, held: ShellRanIn | undefined): Shel
 	return separator ? { cwd: details.cwd, cdSeparator: separator } : { cwd: details.cwd };
 }
 
+/** Whether `result` is the frame of a backgrounded job still running. */
+function runningJob(result: ToolCallResult | undefined): boolean {
+	const details = result?.details;
+	if (typeof details !== "object" || details === null || !("async" in details)) return false;
+	const job = details.async;
+	return typeof job === "object" && job !== null && "state" in job && job.state === "running";
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly id: string;
@@ -202,6 +210,7 @@ export class ToolCall {
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
 	readonly #sealed = signal(false);
+	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
@@ -269,13 +278,12 @@ export class ToolCall {
 				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
 		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
+		// While a frame renders (a newer trace of the run, a replay seek, a view toggle), keep the
+		// call's last one: dropping it would flash the plain command in between.
 		const nativeFrame = scoped(() =>
-			computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(previous => {
+			computed<ShellVizPresentation | undefined>(previous => {
 				const frame = this.#shellFrame();
-				const trace = this.#shellTrace();
-				// While a replay seek or view toggle renders, keep the same run's last frame.
-				if (frame === null && previous && previous.trace === trace) return previous;
-				return { trace, frame: frame ?? undefined };
+				return frame === null ? previous : frame;
 			}),
 		);
 		const shellOutput = scoped(() =>
@@ -286,7 +294,7 @@ export class ToolCall {
 		);
 		this.#shellPresentation = scoped(() =>
 			computed(() => {
-				const { frame } = nativeFrame();
+				const frame = nativeFrame();
 				if (!frame || frame.preferences.cursor !== undefined) return frame;
 				const output = shellOutput();
 				return output === undefined ? frame : { ...frame, output };
@@ -409,6 +417,9 @@ export class ToolCall {
 			}
 			this.#result.set(shown);
 			this.#partial.set(partial);
+			if (!partial && (shown.details as { async?: { state?: string } } | undefined)?.async?.state !== "running") {
+				this.#backgroundParked.set(false);
+			}
 			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 		});
 	}
@@ -422,6 +433,11 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+	}
+
+	/** Marks this tool call as parked in the background (live viewport-only card). */
+	parkAsBackground(): void {
+		this.#backgroundParked.set(true);
 	}
 
 	/** No more events will arrive (turn over, or aborted while running). */
@@ -466,7 +482,11 @@ export class ToolCall {
 		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
 		const trace = this.#shellTrace();
 		const preferences = shell.preferences();
-		if (trace) return presentShellTrace(trace, preferences, this.#partial(), this.#shellRun);
+		if (trace) {
+			// A backgrounded job's frames can arrive settled (a plain terminal) while its executor still polls the run.
+			const polled = this.#partial() || runningJob(this.#result());
+			return presentShellTrace(trace, preferences, polled, this.#shellRun);
+		}
 		const command = isRecord(args) ? args.command : undefined;
 		return typeof command === "string" && command !== ""
 			? presentShellScript(command, preferences, !this.#argsComplete())
@@ -530,6 +550,7 @@ export class ToolCall {
 		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
 			if (result) context.output = output();
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial() && !this.#backgroundParked());
 			context.expanded = this.#expanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
@@ -553,6 +574,7 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial());
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;
