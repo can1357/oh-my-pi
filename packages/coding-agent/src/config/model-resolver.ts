@@ -1492,12 +1492,21 @@ export interface AgentModelPatternResolutionOptions {
 	fallbackModelPattern?: string;
 }
 
-/** Effective agent model patterns and the selector they came from; no `source` means the session fallback. */
+/**
+ * Effective agent model selection: the configured selector it came from (`source`) and its
+ * expansion into model patterns, tried in order. No `source` means the session fallback.
+ */
 export interface EffectiveAgentModelSelection {
 	source?: string | string[];
 	patterns: string[];
 }
 
+/**
+ * Expand the highest-priority configured selector (request, then `task.agentModelOverrides`,
+ * then the agent's frontmatter `model`) into ordered model patterns, falling back to the
+ * session model. Availability and credentials are not checked: a returned pattern is a
+ * candidate, not the model that will run; `resolveModelOverride` picks among them at spawn.
+ */
 export function resolveEffectiveAgentModelSelection(
 	options: AgentModelPatternResolutionOptions,
 ): EffectiveAgentModelSelection {

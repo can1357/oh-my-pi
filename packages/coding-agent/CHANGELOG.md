@@ -146,6 +146,7 @@
 - ACP sessions closed in plan mode reopen on the model and effort they used before planning instead of staying on the plan model; ACP now records plan mode in the session like the TUI, so the TUI resumes such a session in plan mode ([#22426](https://github.com/can1357/oh-my-pi/pull/22426) by [@antiquelooper](https://github.com/antiquelooper))
 - The task tool's agent list names the model each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow = <model>`), so an agent no longer assumes a reviewer runs on the model its own role uses
 - The task tool's agent list names the model each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow = <model>`), so an agent no longer assumes a reviewer runs on the model its own role uses ([#22485](https://github.com/can1357/oh-my-pi/pull/22485) by [@Xytronix](https://github.com/Xytronix))
+- The task tool's agent list names the models each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow` and its candidates in order), so an agent no longer assumes a reviewer runs on the model its own role uses ([#22485](https://github.com/can1357/oh-my-pi/pull/22485) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.11] - 2026-12-10
 
