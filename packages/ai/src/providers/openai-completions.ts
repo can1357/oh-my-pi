@@ -89,6 +89,7 @@ import type {
 	ChatCompletionContentPart,
 	ChatCompletionContentPartImage,
 	ChatCompletionContentPartText,
+	ChatCompletionContentPartVideo,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
 	ChatCompletionMistralThinkingPart,
@@ -155,6 +156,7 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import {
+	isOpenAICompletionsVideoSupported,
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
@@ -2914,6 +2916,7 @@ export function convertMessages(
 				});
 			} else {
 				const supportsImages = isOpenAICompletionsVisionSupported(model);
+				const supportsVideo = isOpenAICompletionsVideoSupported(model);
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
 				for (const item of msg.content) {
@@ -2924,6 +2927,15 @@ export function convertMessages(
 							type: "text",
 							text,
 						} satisfies ChatCompletionContentPartText);
+					} else if (supportsVideo && item.video && (item.video.data || item.video.url)) {
+						// The video attachment's preview frames are a lossy stand-in; a
+						// model that declares video input reads the media itself.
+						content.push({
+							type: "video_url",
+							video_url: {
+								url: item.video.url ?? `data:${item.video.mimeType};base64,${item.video.data}`,
+							},
+						} satisfies ChatCompletionContentPartVideo);
 					} else if (supportsImages) {
 						if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });

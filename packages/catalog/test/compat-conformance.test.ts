@@ -30,6 +30,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"factory-droid",
 	"refuseless",
 	"cloudflare-workers-ai",
+	// 千问AI平台 is seed-served until the next models.json regen (its `/models` roster is authoritative at runtime).
+	"qianwenai",
 	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",
 ]);

@@ -6,7 +6,7 @@ import {
 	inheritReferenceThinking,
 	resolveModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
-import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
@@ -158,7 +158,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image")[],
+		input: input as InputModality[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,

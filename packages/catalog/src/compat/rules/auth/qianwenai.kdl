@@ -1,0 +1,10 @@
+auth "qianwenai" {
+	name "千问AI平台"
+	logo "qwen-portal"
+	login "api-key" {
+		auth-url "https://platform.qianwenai.com/home/api-keys"
+		instructions "Copy your API key from the 千问AI平台 console"
+		prompt "Paste your 千问AI平台 API key" placeholder="sk-..."
+		validate "models-endpoint" label="千问AI平台" url="https://maas.qianwenaiapi.com/compatible-mode/v1/models"
+	}
+}

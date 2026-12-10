@@ -1,0 +1,56 @@
+// Provider-wire compat for "qianwenai" (千问AI平台, Alibaba Cloud Model Studio
+// China rebrand behind https://maas.qianwenaiapi.com).
+
+provider "qianwenai" {
+	default-model "qwen4-max"
+	env "QIANWENAI_API_KEY"
+	discovery label="千问AI平台"
+
+	// 千问AI平台 CNY list prices converted to USD at the 0.1494 USD/CNY rate
+	// used by providers/minimax-cn.kdl. `/models` is not authoritative — it
+	// omits models the platform serves (`qwen4-35b-a3b` answers while absent
+	// from the roster) — so these rows stay merged, and a same-id discovery
+	// row takes its capabilities from the seed.
+	seed api="openai-completions" base-url="https://maas.qianwenaiapi.com/compatible-mode/v1" bundle="fallback" precedence="seed" {
+		model "qwen4-max" name="Qwen4 Max" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.494 output=4.482 cache-read=0.0747 cache-write=1.8675
+			limits context=1000000 max-tokens=262144
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "xhigh"
+			thinking-default-level "high"
+			supports-developer-role #false
+			supports-reasoning-effort #true
+		}
+		model "qwen4-35b-a3b" name="Qwen4 35B A3B" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=0.0598 output=0.3586 cache-read=0.003 cache-write=0.0747
+			limits context=1000000 max-tokens=262144
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "xhigh"
+			thinking-default-level "high"
+			supports-developer-role #false
+			supports-reasoning-effort #true
+		}
+	}
+
+	// Replaces the Alibaba-compatible thinking-format branch.
+	thinking-format "qwen"
+	thinking-mode "effort"
+	supports-developer-role #false
+	// The seeds carry input, costs, limits and the low/high/xhigh ladder. Qwen4
+	// steers thinking depth through OpenAI `reasoning_effort` and replays
+	// reasoning_content across turns (preserve_thinking defaults on).
+	models "qwen4-max" "qwen4-35b-a3b" {
+		thinking-upgrade-neutral #true
+		replay-reasoning-content #true
+		when-thinking {
+			thinking-format "openai"
+			extra-body {
+				enable_thinking #true
+			}
+		}
+	}
+}

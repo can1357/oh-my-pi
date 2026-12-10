@@ -282,6 +282,11 @@ behavior {
 	// cannot route.
 	exclude-models provider="alibaba-token-plan" prefix="fun-asr" prefix="happyhorse-" \
 		prefix="qwen-audio-" prefix="qwen-image-" prefix="text-embedding-" prefix="wan2.7-"
+	// 千问AI平台 likewise lists image/audio/ASR/TTS/embedding/video SKUs the
+	// chat picker cannot route; text chat ids are left alone.
+	exclude-models provider="qianwenai" prefix="qwen-image-" prefix="qwen-audio-" prefix="qwen-tts-" \
+		prefix="text-embedding-" prefix="fun-asr" prefix="wan2" prefix="wan3" prefix="happyhorse-" \
+		prefix="qwen3-asr"
 	// Reviewed Copilot transport routes stay KDL-owned: Claude ids ride
 	// Anthropic Messages, the reviewed Responses roster rides Responses, and
 	// reviewed chat-completions families stay on chat completions even if

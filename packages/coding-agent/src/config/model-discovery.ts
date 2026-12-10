@@ -33,6 +33,7 @@ import {
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
+	type InputModality,
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
@@ -304,26 +305,26 @@ type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
 	supportsTools?: boolean;
-	input: ("text" | "image")[];
+	input: InputModality[];
 	contextWindow?: number;
 };
 
 type LlamaCppDiscoveredServerMetadata = {
 	contextWindow?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	maxTokens?: "contextWindow";
 };
 
 type DiscoveredModelRuntimeMetadata = {
 	contextWindow?: number;
 	maxTokens?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 };
 
 type LlamaCppModelListEntry = {
 	id: string;
 	decision: boolean;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	runtimeContextWindow?: number;
 	/**
 	 * `--ctx-size` extracted from the entry's `status.args` (rendered CLI arg

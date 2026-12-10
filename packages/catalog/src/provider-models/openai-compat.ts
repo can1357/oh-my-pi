@@ -38,6 +38,7 @@ import {
 	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
+	type InputModality,
 	type Model,
 	type ModelKind,
 	type ModelSpec,
@@ -124,8 +125,12 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown): InputModality[] {
+	const input: InputModality[] = ["text"];
+	if (!Array.isArray(value)) return input;
+	if (value.includes("image")) input.push("image");
+	if (value.includes("video")) input.push("video");
+	return input;
 }
 
 /**
@@ -1282,7 +1287,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -2374,7 +2379,7 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const input: InputModality[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]
@@ -3600,6 +3605,39 @@ export function qwenPortalModelManagerOptions(config?: ProviderConfig): ModelMan
 
 export function qianfanModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return createSimpleOpenAICompletionsOptions("qianfan", "https://qianfan.baidubce.com/v2", config);
+}
+
+/** 千问AI平台: Alibaba's China-facing Model Studio endpoint (OpenAI-compatible). */
+export function qianwenAiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const staticModels = seedModels<"openai-completions">("qianwenai");
+	const seedsById = new Map(staticModels.map(model => [model.id, model]));
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "qianwenai",
+		defaultBaseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
+		config,
+		requireApiKey: true,
+		// The platform's `/models` rows carry no capabilities; the seeds hold the
+		// published Qwen4 limits, prices and video input, so they win over a bare
+		// id. Discovery is not authoritative here either: `/models` omits models
+		// the platform serves (`qwen4-35b-a3b` answers while absent from the
+		// roster), so pruning the merge to the endpoint would hide them.
+		staticModels,
+		filterModel: (_entry, model) => !isExcludedModel("qianwenai", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const seed = seedsById.get(defaults.id);
+			if (seed) {
+				return {
+					...seed,
+					id: defaults.id,
+					api: defaults.api,
+					provider: defaults.provider,
+					baseUrl: defaults.baseUrl,
+				};
+			}
+			return mapWithBundledReference(entry, defaults, reference);
+		},
+	});
 }
 
 export function cloudflareAiGatewayModelManagerOptions(

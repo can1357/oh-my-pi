@@ -10019,6 +10019,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return normalizeModelContextImages(images, {
 			model: this.model,
 			autoResize: !cfgImagesNoAutoResize.get(this.settings),
+			cwd: this.sessionManager.getCwd(),
 		});
 	}
 

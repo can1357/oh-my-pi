@@ -1151,10 +1151,33 @@ export interface ProviderFileReference {
 	expiresAt?: number;
 }
 
+/** Native video carried by an {@link ImageContent} preview block. */
+export interface VideoPayload {
+	/** Base64-encoded video bytes, read at the provider boundary. */
+	data?: string;
+	/** Remote URL serving the same bytes; providers that fetch media may prefer it. */
+	url?: string;
+	/**
+	 * Local file the attachment previews. Persisted instead of `data`, because
+	 * session persistence truncates large base64; the provider boundary reads
+	 * the file per request so a resumed session sends intact bytes.
+	 */
+	path?: string;
+	/** Video MIME type, e.g. `video/mp4`. */
+	mimeType: string;
+}
+
 export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
 	mimeType: string; // e.g., "image/jpeg", "image/png"
+	/**
+	 * Native video this block previews (a video attachment lands as a contact-sheet
+	 * image plus this payload). Providers whose model declares `video` input send
+	 * the video instead of the preview frames; every other provider ignores it and
+	 * receives the image, so the attachment still degrades to frames.
+	 */
+	video?: VideoPayload;
 	/**
 	 * OpenAI-only resolution hint. `"original"` preserves native resolution
 	 * (required for snapcompact frames, whose glyphs do not survive the

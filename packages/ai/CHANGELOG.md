@@ -15,6 +15,10 @@
 
 ### Changed
 
+- The auth gateway now relays Spotlight requests up to 32 MiB over HTTP or stdio, including zstd and gzip uploads
+- Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+- Video attachments now reach OpenAI-compatible models whose catalog row declares `video` input as native `video_url` content parts (inline base64 or a remote URL) instead of only their contact-sheet preview frames.
+- Gemini Interactions (Google AI Ultra) streams now fail as a retryable stall after 5 minutes without an event, instead of waiting up to an hour
 - The auth gateway now supports Spotlight requests up to 32 MiB over HTTP or stdio, including gzip- and zstd-compressed uploads.
 
 ### Fixed

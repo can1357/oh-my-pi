@@ -157,7 +157,10 @@ provider "alibaba-token-plan" {
 		thinking-upgrade-neutral #true
 		supports-reasoning-effort #true
 		replay-reasoning-content #true
-		input-modalities "text" "image"
+		// Qwen4-Max is documented with text, image and video input on every
+		// region of Model Studio; the OpenAI-compatible wire carries the video as
+		// a `video_url` part (base64 data URL for local files).
+		input-modalities "text" "image" "video"
 		when-thinking {
 			thinking-format "openai"
 			extra-body {

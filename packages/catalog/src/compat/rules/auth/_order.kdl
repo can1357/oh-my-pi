@@ -5,7 +5,7 @@
 login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
 	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
-	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
+	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "qianwenai" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
 	"sambanova" "minimax-code" "minimax-code-cn" "xiaomi" "xiaomi-token-plan-sgp" "xiaomi-token-plan-ams" "xiaomi-token-plan-cn" \
 	"firepass" "fireworks" "cline-pass" "factory-droid" "commandcode" "charm-hyper" "deepseek" "stepfun" "muse-code" "meta" \
 	"inception" "cerebras" "chutes" "baseten" "helmcode" "together" "nvidia" "novita" "deepinfra" "huggingface" "perplexity" \

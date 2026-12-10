@@ -27,6 +27,9 @@ export type KnownApi =
 	| "apple-foundation-models";
 export type Api = KnownApi | (string & {});
 
+/** Media a model reads: text, images, and native video. */
+export type InputModality = "text" | "image" | "video";
+
 /** Catalog kinds used to isolate role-specific runners from session chat models. */
 export const MODEL_KINDS = [
 	"chat",
@@ -1812,7 +1815,12 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image")[];
+	/**
+	 * Media the model reads. `video` names models that consume a native video
+	 * payload (`video_url` on OpenAI-compatible wires); their rows also keep
+	 * `image`, because the same attachment ships a contact-sheet preview.
+	 */
+	input: InputModality[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
