@@ -99,6 +99,7 @@
 ### Fixed
 
 - HTML session exports now show Python code and output in the transcript and let you preview and search the code in the sidebar ([#22531](https://github.com/can1357/oh-my-pi/pull/22531) by [@Epiphany-Leave](https://github.com/Epiphany-Leave)).
+- A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session
 
 ## [19.4.11] - 2026-12-10
 
