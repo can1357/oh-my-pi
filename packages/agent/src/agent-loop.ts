@@ -2540,10 +2540,22 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
-							context.tools ?? [],
-						);
+						const result = await response.result();
+						const streamedContent = turnSnapshot?.content;
+						// The shared watchdog can finish with an empty error after the UI
+						// received output. Preserve the last snapshot so recovery sees it.
+						const timedOutAfterOutput =
+							result.stopReason === "error" &&
+							result.content.length === 0 &&
+							AIError.is(result.errorId, AIError.Flag.Timeout) &&
+							streamedContent !== undefined &&
+							streamedContent.length > 0;
+						let finalMessage = timedOutAfterOutput
+							? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
+							: recoverTransientErrorToolTurn(
+									retainCompletedToolCalls(result, completedToolCallIds),
+									context.tools ?? [],
+								);
 						if (harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {
