@@ -9,7 +9,6 @@
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- The model frontier chart folds OpenRouter `:tee` and Vertex AI `-maas` routes into the model they serve instead of plotting duplicate points ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - The model frontier chart folds TEE routes (`:tee`, `-TEE`) and Vertex AI `-maas` routes into the model they serve instead of plotting duplicate points ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Worker threads show the same intelligence and speed as the main thread for a model id that two providers classify as different models ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 
