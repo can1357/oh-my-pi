@@ -237,9 +237,9 @@ export function formatPrCheckoutResult(options: {
 	remoteUrl: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
-	warnings: string[];
+	warnings?: string[];
 }): string {
-	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, warnings } = options;
+	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, warnings = [] } = options;
 	const lines: string[] = [
 		reused ? `# Pull Request #${data.number ?? "?"} Worktree` : `# Checked Out Pull Request #${data.number ?? "?"}`,
 		"",
@@ -334,16 +334,13 @@ export async function ensureCheckoutWorktree(
 	}
 	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
 	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-	const result = await repository.worktreeAdd(
-		finalWorktreePath,
-		localBranch,
-		{
-			detach: false,
-			clone: cfgWorktreeClone.get(session.settings),
-			backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
-		},
-		signal,
-	);
+	// No signal: the native add cannot be cancelled, and passing one only discards the result of an add that
+	// still finishes, leaving a registered worktree whose owed hook is never recorded.
+	const result = await repository.worktreeAdd(finalWorktreePath, localBranch, {
+		detach: false,
+		clone: cfgWorktreeClone.get(session.settings),
+		backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
+	});
 	if (result.cloneError) {
 		logger.warn("worktree clone fell back to plain checkout", {
 			path: finalWorktreePath,
@@ -464,15 +461,23 @@ export interface PrCheckoutOptions {
 /** Marker in a PR worktree's git dir while its `post-checkout` hook has not exited 0. */
 const POST_CHECKOUT_OWED = "omp-post-checkout-owed";
 
-/** The hooks directory git resolves in `worktreePath` (absolute), or `undefined` when git cannot say. */
+/**
+ * The hooks directory git resolves in `worktreePath` (absolute), or `undefined` when git cannot say.
+ *
+ * Runs `git` itself because git's own resolution of `--git-path hooks` (includes, `~`, includeIf) is what
+ * decides which hooks run, and `vcs` has no such call. No `--path-format=absolute`: git before 2.31 prints
+ * that option back as a line. `--git-path` is relative to the cwd, the worktree.
+ */
 async function resolveHooksDir(worktreePath: string, signal: AbortSignal | undefined): Promise<string | undefined> {
-	const result = await ptree.exec(["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], {
+	const result = await ptree.exec(["git", "rev-parse", "--git-path", "hooks"], {
 		cwd: worktreePath,
 		signal,
 		allowNonZero: true,
 	});
 	if (!result.ok) return undefined;
-	return result.stdout.replace(/\r?\n$/, "") || undefined;
+	const lines = result.stdout.split(/\r?\n/).filter(line => line !== "");
+	if (lines.length !== 1) return undefined;
+	return path.resolve(worktreePath, lines[0]);
 }
 
 /**
@@ -486,8 +491,10 @@ async function resolveHooksDir(worktreePath: string, signal: AbortSignal | undef
  * hooks directory inside the worktree (a relative `core.hooksPath` such as husky's `.husky/_`): the
  * PR controls those files, and hook managers in the repository's own hooks directory (lefthook,
  * pre-commit) read their config from the PR tree, so the agent's checkout must not run them for a
- * fork. The hook cannot be killed once started (`vcs.runPostCheckoutHook` takes no signal), so an
- * abort waits for it. Two omp processes do not share the lock and may both run the hook.
+ * fork. The hook cannot be killed once started (`vcs.runPostCheckoutHook` takes no signal): an abort
+ * returns at once, but the repo lock stays held until the hook exits. An abort before the hook starts
+ * leaves the marker, so the next `pr_checkout` runs it. Two omp processes do not share the lock and may
+ * both run the hook.
  */
 async function settleOwedHook(options: {
 	enabled: boolean;
@@ -503,20 +510,28 @@ async function settleOwedHook(options: {
 	const marker = path.join(repository.info().gitDir, POST_CHECKOUT_OWED);
 	const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
 	let owed: boolean;
+	// Whether the marker is on disk, so a failure can promise a retry only when there is one.
+	let markerKept: boolean;
 	if (created) {
 		// The hook runs even when the marker cannot be written: only its retry is lost.
 		owed = true;
-		await fs.writeFile(marker, "").catch(error => {
-			warnings.push(`post-checkout hook state could not be recorded: ${describe(error)}`);
-		});
+		markerKept = await Bun.write(marker, "").then(
+			() => true,
+			error => {
+				warnings.push(`post-checkout hook state could not be recorded: ${describe(error)}`);
+				return false;
+			},
+		);
 	} else {
 		owed = await fs.access(marker).then(
 			() => true,
 			() => false,
 		);
+		markerKept = owed;
 	}
-	// Without a `git` executable no hook can run: the marker stays for a later call.
-	if (!owed || !$which("git")) return;
+	// Without a `git` executable no hook can run, and after an abort none should start: the marker stays.
+	if (!owed || !$which("git") || signal?.aborted) return;
+	const retry = markerKept ? " (will retry on next pr_checkout)" : "";
 
 	const dropMarker = () =>
 		fs.rm(marker, { force: true }).catch(error => {
@@ -525,9 +540,7 @@ async function settleOwedHook(options: {
 	const hooksDir = isFork ? undefined : await resolveHooksDir(worktreePath, signal);
 	// Git failing to answer says nothing about the PR's hooks: keep the marker so the next call asks again.
 	if (!isFork && !hooksDir) {
-		warnings.push(
-			"post-checkout hook failed (will retry on next pr_checkout): git could not locate the hooks directory",
-		);
+		warnings.push(`post-checkout hook not run${retry}: git could not locate the hooks directory`);
 		return;
 	}
 	const skipped = isFork
@@ -544,7 +557,7 @@ async function settleOwedHook(options: {
 	if (!head) return;
 	const failure = await runNewWorktreeHook(worktreePath, head);
 	if (failure) {
-		warnings.push(`post-checkout hook failed (will retry on next pr_checkout): ${failure}`);
+		warnings.push(`post-checkout hook failed${retry}: ${failure}`);
 		return;
 	}
 	await dropMarker();
