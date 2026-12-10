@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- `omp gc` no longer stops on the first directory or file it cannot read (for example a root-owned directory under `sessions/`): it skips it, reports it among the run's errors, and carries on. While any session directory or transcript goes unread, the blob sweep deletes no blobs, archiving leaves usage stats in place, and collab replicas are kept unless every terminal breadcrumb was read ([#21433](https://github.com/can1357/oh-my-pi/pull/21433) by [@Xytronix](https://github.com/Xytronix))
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 

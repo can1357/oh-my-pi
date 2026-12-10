@@ -15,6 +15,7 @@ import { COMPRESS_SCRATCH_PREFIX } from "@oh-my-pi/omp-stats/parser";
 import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
 import { FileSessionStorage } from "../session/session-storage";
 import { sha256File } from "../utils/file-hash";
+import { reportScanErrors, scanTree } from "./gc-scan";
 
 const SCRATCH_GLOB = new Bun.Glob(`**/${COMPRESS_SCRATCH_PREFIX}*`);
 /** Written into each scratch dir first, so the sweep recursively removes only dirs gc created. */
@@ -153,16 +154,8 @@ export async function compressCandidate(file: string): Promise<CompressCandidate
 export async function sweepCompressScratch(roots: string[], apply: boolean, errors: string[]): Promise<number> {
 	let found = 0;
 	for (const root of roots) {
-		const dirs: string[] = [];
-		try {
-			for await (const name of SCRATCH_GLOB.scan({ cwd: root, dot: true, onlyFiles: false })) {
-				dirs.push(path.join(root, name));
-			}
-		} catch (error) {
-			if (!isEnoent(error)) errors.push(`${root}: ${errorMessage(error)}`);
-			continue;
-		}
-		for (const dir of dirs) {
+		const names = await scanTree(root, SCRATCH_GLOB, reportScanErrors(errors), { dot: true, onlyFiles: false });
+		for (const dir of names.map(name => path.join(root, name))) {
 			try {
 				if (!(await fs.lstat(dir)).isDirectory()) continue;
 				const owned = await fs.exists(path.join(dir, SCRATCH_OWNER_MARKER));
