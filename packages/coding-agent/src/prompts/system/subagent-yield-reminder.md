@@ -17,6 +17,13 @@ Request budget crossed; in-flight turn stopped → forced wrap-up. Tools disable
 {% else %}
 <system-reminder>
 Last turn had no tool call → session idle. Reminder {{retryCount}} of {{maxRetries}}.
+{% if retryCount >= maxRetries %}
+
+This is the last reminder. Call `yield` now; do not call any other tool. First applicable:
+1. **Yield the result**: terminal `yield` carrying the report in `data`, `type` omitted. If the work is incomplete, yield what you have and say what is missing.
+2. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): describe attempts and exact blocker.
+
+{% else %}
 
 Every turn MUST end with a tool call. First applicable:
 1. **Resume work** (assignment incomplete and not recording an incremental section): call next intended tool (edit, write, bash, grep, etc.). NEVER treat this reminder as forced stop.
@@ -26,6 +33,7 @@ Every turn MUST end with a tool call. First applicable:
 
 Default option 1 unless work done, blocked, or ready for an incremental section.
 
+{% endif %}
 NEVER end this turn with text only.
 </system-reminder>
 {% endif %}

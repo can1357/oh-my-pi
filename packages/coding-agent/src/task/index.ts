@@ -157,6 +157,7 @@ interface TaskDescriptionOptions {
 	ircEnabled: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
+	strictSchemaDefault: boolean;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -203,6 +204,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		hasModelMentions: options.sessionAgents.length > 0,
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
+		strictSchemaDefault: options.strictSchemaDefault,
 	});
 }
 /**
@@ -912,6 +914,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			strictSchemaDefault: this.session.outputSchemaMode === "strict",
 		});
 	}
 	private constructor(
