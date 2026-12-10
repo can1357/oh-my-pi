@@ -53,6 +53,7 @@ describe("CatalogMetricsIndex", () => {
 			["DeepSeek's retired V4 Flash name", "deepseek", "deepseek-v4-flash", 32.4],
 			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 32.4],
 			["another host's V4 Flash", "opencode-go", "deepseek-v4-flash", undefined],
+			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
 			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
 		] as const)("%s", (_label, provider, id, int) => {
 			expect(served.resolve(model(provider, id))?.int).toBe(int);
