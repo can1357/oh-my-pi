@@ -21,8 +21,6 @@ use omp_vfs::{
 	ReadDir, normalize_lexically, permission_denied,
 };
 
-use crate::shell::vfs::ShellFilesystem;
-
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Git repository root and revision target passed by search tools when `rev`
@@ -368,16 +366,9 @@ fn is_full_hex_oid(rev: &str) -> bool {
 	(rev.len() == 40 || rev.len() == 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Resolve either a host-injected `ShellFilesystem`, a read-only
-/// [`GitTreeFileSystem`], or the default native filesystem.
-pub fn resolve_search_fs(
-	filesystem: Option<ShellFilesystem>,
-	git_tree: Option<GitTreeTarget>,
-) -> Result<omp_vfs::Fs> {
-	if filesystem.is_some() && git_tree.is_some() {
-		return Err(Error::from_reason("Cannot supply both `filesystem` and `gitTree`"));
-	}
-	if let Some(target) = git_tree {
+impl GitTreeFileSystem {
+	/// Open a [`GitTreeFileSystem`] for the given repository root and revision.
+	pub fn open(target: &GitTreeTarget) -> Result<Self> {
 		let repo = GitRepo::require(Path::new(&target.repo_root))
 			.map_err(|err| Error::from_reason(err.to_string()))?;
 		let commit_sha = if is_full_hex_oid(&target.rev) {
@@ -388,13 +379,8 @@ pub fn resolve_search_fs(
 				.map_err(|err| Error::from_reason(err.to_string()))?
 				.ok_or_else(|| Error::from_reason(format!("Git revision not found: {}", target.rev)))?
 		};
-		return Ok(omp_vfs::Fs::new(Arc::new(GitTreeFileSystem::new(
-			Arc::new(repo),
-			PathBuf::from(&target.repo_root),
-			commit_sha,
-		))));
+		Ok(Self::new(Arc::new(repo), PathBuf::from(&target.repo_root), commit_sha))
 	}
-	Ok(ShellFilesystem::resolve(filesystem))
 }
 
 #[cfg(test)]
@@ -402,6 +388,7 @@ mod tests {
 	use std::{fs, process::Command};
 
 	use super::*;
+	use crate::shell::vfs::resolve_search_fs;
 
 	fn git(cwd: &Path, args: &[&str]) {
 		let out = Command::new("git")

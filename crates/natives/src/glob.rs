@@ -20,8 +20,8 @@ use napi::{
 use napi_derive::napi;
 
 use crate::{
-	git_tree_fs::{GitTreeTarget, resolve_search_fs},
-	shell::vfs::ShellFilesystem,
+	git_tree_fs::GitTreeTarget,
+	shell::vfs::{ShellFilesystem, resolve_search_fs},
 	task,
 };
 

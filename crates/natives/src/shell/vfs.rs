@@ -1725,3 +1725,18 @@ mod tests {
 		assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
 	}
 }
+
+/// Resolve either a host-injected `ShellFilesystem`, a read-only
+/// [`crate::git_tree_fs::GitTreeFileSystem`], or the default native filesystem.
+pub fn resolve_search_fs(
+	filesystem: Option<ShellFilesystem>,
+	git_tree: Option<crate::git_tree_fs::GitTreeTarget>,
+) -> napi::Result<omp_vfs::Fs> {
+	if filesystem.is_some() && git_tree.is_some() {
+		return Err(napi::Error::from_reason("Cannot supply both `filesystem` and `gitTree`"));
+	}
+	if let Some(target) = git_tree {
+		return Ok(omp_vfs::Fs::new(Arc::new(crate::git_tree_fs::GitTreeFileSystem::open(&target)?)));
+	}
+	Ok(ShellFilesystem::resolve(filesystem))
+}
