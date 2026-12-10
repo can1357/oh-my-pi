@@ -430,6 +430,7 @@ therefore completes through the paste-code path.
 | `FIRECRAWL_API_KEY`                                 | Firecrawl search provider (keyless hosted search without a key, see below) and fetch reader backend (required)                                                 |
 | `FIRECRAWL_BASE_URL`                                | Firecrawl API endpoint override (`FIRECRAWL_API_URL` is a fallback alias)                                                                                      |
 | `TAVILY_API_KEY`                                    | Tavily search provider                                                                                                                                         |
+| `SERPAPI_API_KEY`                                   | SerpApi search provider                                                                                                                                        |
 | `ZAI_API_KEY`                                       | z.ai search provider (also checks stored OAuth in `agent.db`)                                                                                                  |
 | `OPENAI_CODEX_OAUTH_TOKEN`                          | Codex search auth; alternatively use stored `openai-codex` OAuth in `agent.db`                                                                                 |
 | `OPENAI_API_KEY`                                    | OpenAI Responses search auth                                                                                                                                   |

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `web/serpapi` search engine model and SerpApi API-key login (`/login serpapi` or `SERPAPI_API_KEY`) ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))

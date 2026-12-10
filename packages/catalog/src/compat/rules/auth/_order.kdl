@@ -11,7 +11,7 @@ login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "ant
 	"inception" "cerebras" "chutes" "baseten" "helmcode" "together" "nvidia" "novita" "deepinfra" "huggingface" "perplexity" \
 	"modal" "qianfan" "venice" "siliconflow" "siliconflow-cn" "synthetic" "nanogpt" "wafer-serverless" "coreweave" \
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
-	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
+	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "serpapi" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
 	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "stencil" "singularityapi-dev" "singularityapi-tech" "coralbricks" "modular" \
 	"mistral" "scaleway" "otari" "verda"
 

@@ -25,6 +25,7 @@ const PROVIDER_LOADERS: ProviderRegistry<SearchEngineId> = {
 	jina: () => import("./providers/jina").then(m => new m.JinaProvider()),
 	kagi: () => import("./providers/kagi").then(m => new m.KagiProvider()),
 	tavily: () => import("./providers/tavily").then(m => new m.TavilyProvider()),
+	serpapi: () => import("./providers/serpapi").then(m => new m.SerpApiProvider()),
 	firecrawl: () => import("./providers/firecrawl").then(m => new m.FirecrawlProvider()),
 	brave: () => import("./providers/brave").then(m => new m.BraveProvider()),
 	deepseek: () => import("./providers/deepseek").then(m => new m.DeepSeekProvider()),
