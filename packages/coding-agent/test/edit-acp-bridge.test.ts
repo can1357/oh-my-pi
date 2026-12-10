@@ -52,7 +52,7 @@ let tmp: TempDir;
 
 beforeEach(async () => {
 	resetSettingsForTest();
-	tmp = TempDir.createSync("@omp-acp-edit-");
+	tmp = TempDir.createSync("omp-acp-edit-");
 	await Settings.init({ inMemory: true, cwd: tmp.path() });
 });
 

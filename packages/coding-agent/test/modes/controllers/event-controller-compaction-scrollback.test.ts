@@ -38,6 +38,11 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 		await initSettings();
 		const ctx = createInteractiveModeContext({
 			session: { compact: vi.fn(async () => ({ summary: "s", firstKeptEntryId: "e", tokensBefore: 1 })) },
+			eventController: {
+				compactionWorkingSpec: () => undefined,
+				setManualCompactionSpec: () => {},
+				clearManualCompactionSpec: () => {},
+			},
 		});
 		await new CommandController(ctx).executeCompaction();
 		expect(ctx.showWorking).toHaveBeenCalledWith(

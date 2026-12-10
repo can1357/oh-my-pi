@@ -48,11 +48,13 @@ import {
 	automaticThinkingLevel,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
+	effortCeilingFor,
 	modelSupportsEffortCeiling,
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	takesPerMessageEffort,
+	type ThinkingLevelCeiling,
 	toReasoningEffort,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -160,7 +162,7 @@ export class ModelControls {
 	#scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
-	readonly #thinkingLevelCeiling: Effort | undefined;
+	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
@@ -172,7 +174,7 @@ export class ModelControls {
 		options: {
 			scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 			thinkingLevel?: ConfiguredThinkingLevel;
-			thinkingLevelCeiling?: Effort;
+			thinkingLevelCeiling?: ThinkingLevelCeiling;
 			serviceTierByFamily?: ServiceTierByFamily;
 		},
 	) {
@@ -186,13 +188,13 @@ export class ModelControls {
 			this.#thinkingLevel = clampThinkingLevelToCeiling(
 				this.#model,
 				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
+				this.thinkingLevelCeilingFor(this.#model),
 			);
 		} else {
 			this.#thinkingLevel = clampThinkingLevelToCeiling(
 				this.#model,
 				options.thinkingLevel,
-				this.#thinkingLevelCeiling,
+				this.thinkingLevelCeilingFor(this.#model),
 			);
 		}
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
@@ -207,9 +209,9 @@ export class ModelControls {
 		return this.#thinkingLevel;
 	}
 
-	/** Hard per-session effort ceiling every thinking-level change is clamped to. */
-	get thinkingLevelCeiling(): Effort | undefined {
-		return this.#thinkingLevelCeiling;
+	/** Hard per-session effort ceiling on `model`; every thinking-level change is clamped to the active model's. */
+	thinkingLevelCeilingFor(model: Model | undefined): Effort | undefined {
+		return effortCeilingFor(this.#thinkingLevelCeiling, model);
 	}
 
 	/** Configured selector, preserving `auto` while classification is active. */
@@ -258,11 +260,11 @@ export class ModelControls {
 				? clampThinkingLevelToCeiling(
 						this.#model,
 						resolveProvisionalAutoLevel(this.#model),
-						this.#thinkingLevelCeiling,
+						this.thinkingLevelCeilingFor(this.#model),
 					)
 				: resolveThinkingLevelForModel(
 						this.#model,
-						clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
+						clampThinkingLevelToCeiling(this.#model, level, this.thinkingLevelCeilingFor(this.#model)),
 					);
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
@@ -392,15 +394,11 @@ export class ModelControls {
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
 		const disabled = disabledProviderIds(settings);
-		const ceiling = this.#thinkingLevelCeiling;
-		const models = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabled.has(model.provider) &&
-					(!offline || model.provider === provider) &&
-					(ceiling === undefined || modelSupportsEffortCeiling(model, ceiling)),
-			);
+		const models = modelRegistry.getAvailable().filter(model => {
+			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
+			const ceiling = this.thinkingLevelCeilingFor(model);
+			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
+		});
 		const lookup = { getAvailable: () => models };
 		let refused: unknown;
 		for (const pattern of change.patterns) {
@@ -640,7 +638,7 @@ export class ModelControls {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
 				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
+				this.thinkingLevelCeilingFor(this.#model),
 			);
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
@@ -666,7 +664,7 @@ export class ModelControls {
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		const model = this.#model;
-		const ceiling = this.#thinkingLevelCeiling;
+		const ceiling = this.thinkingLevelCeilingFor(model);
 		const resolved = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, level, ceiling));
 		const effectiveLevel =
 			resolved === ThinkingLevel.Off ? resolved : clampThinkingLevelToCeiling(model, resolved, ceiling);
@@ -704,7 +702,7 @@ export class ModelControls {
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
 		if (!this.#model?.reasoning) return [];
 		const efforts = this.getAvailableThinkingLevels();
-		const ceiling = this.#thinkingLevelCeiling;
+		const ceiling = this.thinkingLevelCeilingFor(this.#model);
 		const selectable =
 			ceiling === undefined
 				? efforts
@@ -797,7 +795,7 @@ export class ModelControls {
 		const effort = clampThinkingLevelToCeiling(
 			model,
 			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
-			this.#thinkingLevelCeiling,
+			this.thinkingLevelCeilingFor(model),
 		);
 		if (effort === undefined) return;
 		this.#resolveAutoThinkingLevel(effort);
