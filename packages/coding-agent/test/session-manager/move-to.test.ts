@@ -420,6 +420,35 @@ describe("SessionManager.moveTo", () => {
 		expect(session.getSessionFile()).toBe(movedFile);
 	});
 
+	it("keeps the manager on the moved file when moveTo cannot rename it back, and the next write extends it", async () => {
+		const session = await persistedSession();
+		const oldFile = session.getSessionFile()!;
+		const oldArtifacts = artifactsOf(session);
+		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+		const renameSpy = failRename(from => {
+			if (from === oldArtifacts) return fsError("EACCES", "artifact move denied");
+			if (from !== oldFile && path.basename(from) === path.basename(oldFile))
+				return fsError("EIO", "rollback denied");
+		});
+
+		await withSpies([renameSpy], () =>
+			expect(session.moveTo(cwdB)).rejects.toThrow("Failed to move session file and rollback: rollback denied"),
+		);
+		const movedFile = session.getSessionFile()!;
+		session.appendMessage({ role: "user", content: "after failed move", timestamp: 9 });
+		await session.flush();
+
+		// One transcript: the moved file, with the earlier turns and the new entry; nothing restarts at the source.
+		const entries = await loadEntriesFromFile(movedFile);
+		expect({
+			moved: movedFile !== oldFile,
+			oldFile: fs.existsSync(oldFile),
+			header: entries[0]?.type,
+			holds: [hasUserMessage(entries, "hello"), hasUserMessage(entries, "after failed move")],
+		}).toEqual({ moved: true, oldFile: false, header: "session", holds: [true, true] });
+		await session.close();
+	});
+
 	/** A cwdA session now in cwdB with a spill saved there, and an empty `<stem>/` back home for collisions. */
 	async function sessionAwayFromHome() {
 		const session = await persistedSession();

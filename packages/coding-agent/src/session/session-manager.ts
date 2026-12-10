@@ -154,6 +154,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	undoSessionKeyMoves,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -1290,9 +1291,10 @@ export class SessionManager {
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
 	 * once rename has landed (source gone). Never recreates a vacated source.
+	 * On a store that defers its publishes they wait instead (`waiting`).
 	 * `null` outside an active relocation.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#sessionFileRelocating: { source: string; dest: string; copying?: boolean; waiting?: boolean } | null = null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -2280,7 +2282,10 @@ export class SessionManager {
 		// a Windows EPERM replace could detach from the current JSONL path.
 		// - moveTo: write a full body to the live relocation path (source pre-
 		//   rename, destination post-rename) so completed entries are durable
-		//   without recreating a vacated source.
+		//   without recreating a vacated source. Not on a store that defers its
+		//   publishes, for the reason below: there the entry waits, marked
+		//   unsaved, for the rewrite that ends the move, or, after a move that
+		//   fails, for the one in the transcript the session ends on.
 		// - in-place atomic fence: supersede the pending publish with a
 		//   synchronous full-body rewrite; bumping `#diskEpoch` abandons the
 		//   in-flight atomic via its `commitGuard`. Not on a store that defers
@@ -2290,6 +2295,12 @@ export class SessionManager {
 		//   appends it once its body lands, and an authoritative repair
 		//   publishes the whole transcript again with it.
 		if (this.#sessionFileRelocating) {
+			if (this.#storage.defersSyncPublish) {
+				this.#sessionFileRelocating.waiting = true;
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				return;
+			}
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -3294,6 +3305,8 @@ export class SessionManager {
 				sessionFileExisted = this.#storage.existsSync(oldSessionFile);
 				let sessionMoved = false;
 				let artifactsRenamed = false;
+				// The renames a storage that moves sessions made, which the rollback undoes.
+				let storedMoves: [string, string][] | undefined;
 
 				try {
 					if (sessionFileExisted && sessionPathChanged) {
@@ -3301,12 +3314,20 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
-						try {
-							await fs.promises.rename(oldSessionFile, newSessionFile);
-						} catch (error) {
-							if (!isFsError(error) || error.code !== "EXDEV") throw error;
-							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+						if (this.#storage.renameSessionWithArtifacts) {
+							// A storage that moves sessions keeps keys, not local files: it
+							// moves the transcript with the session's stored rows, the saved
+							// draft among them. The local artifacts directory (`local://`
+							// spills) moves below.
+							storedMoves = await this.#storage.renameSessionWithArtifacts(oldSessionFile, newSessionFile);
+						} else {
+							try {
+								await fs.promises.rename(oldSessionFile, newSessionFile);
+							} catch (error) {
+								if (!isFsError(error) || error.code !== "EXDEV") throw error;
+								if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
+								await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+							}
 						}
 						sessionMoved = true;
 					}
@@ -3326,31 +3347,54 @@ export class SessionManager {
 						}
 					}
 				} catch (err) {
-					if (artifactsRenamed && oldArtifactsDir && newArtifactsDir) {
-						try {
-							await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
-						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
-						}
-					}
-
-					if (sessionMoved) {
-						try {
+					try {
+						if (artifactsRenamed && oldArtifactsDir && newArtifactsDir) {
 							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
+							} catch (rollbackErr) {
+								throw new Error(
+									`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+								);
 							}
-						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
 						}
-					}
 
+						if (storedMoves) {
+							// Only this move's renames go back; a key that was at the destination before stays there.
+							await undoSessionKeyMoves(this.#storage, storedMoves, err);
+						} else if (sessionMoved) {
+							try {
+								try {
+									await fs.promises.rename(newSessionFile, oldSessionFile);
+								} catch (error) {
+									if (!isFsError(error) || error.code !== "EXDEV") throw error;
+									await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								}
+							} catch (rollbackErr) {
+								throw new Error(
+									`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+								);
+							}
+						}
+					} finally {
+						// A transcript that could not move back stays the session's, as
+						// rollbackMove() keeps the manager on the moved file: later writes
+						// extend it instead of starting a second transcript at the source.
+						if (
+							sessionFileExisted &&
+							sessionPathChanged &&
+							!this.#storage.existsSync(oldSessionFile) &&
+							this.#storage.existsSync(newSessionFile)
+						) {
+							this.#sessionFile = newSessionFile;
+							this.#artifactManager = null;
+							this.#artifactManagerLocalRoot = null;
+							this.#rememberSessionStorageDir(nextSessionDir);
+							this.#rememberBreadcrumb(this.#cwd, newSessionFile);
+							this.#notifyLocationListeners();
+						}
+						// Entries that waited for the rewrite ending the move go to the transcript the session ends on.
+						if (this.#sessionFileRelocating?.waiting) this.#rewriteSynchronously();
+					}
 					throw err;
 				}
 

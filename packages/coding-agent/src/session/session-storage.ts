@@ -281,6 +281,23 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
+	/**
+	 * Move a session's transcript to `nextSessionPath`, replacing a key there as
+	 * {@link rename} does, and every key below its artifacts directory (the
+	 * transcript path without `.jsonl`: the saved draft, the draft-only marker,
+	 * subagent transcripts) to the same place below the destination's. A key
+	 * whose destination this storage's index already holds stays at the
+	 * source, as a file-storage merge leaves a name taken on both sides. A
+	 * destination key is replaced, as {@link rename} replaces, when another
+	 * process wrote it after this storage loaded its index or, on an indexed
+	 * storage, when this process writes it after the check and before that
+	 * key's rename runs. Resolves with the renames it made, the transcript's
+	 * first, so the caller can move them back. When a rename fails, it tries to
+	 * move back those it made; a failed rollback reports both paths. Optional: a
+	 * backend whose keys are local files omits it, and `SessionManager.moveTo()`
+	 * renames the file and directory on disk.
+	 */
+	renameSessionWithArtifacts?(sessionPath: string, nextSessionPath: string): Promise<[string, string][]>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1861,6 +1878,85 @@ function memoryFileNotFound(path: string): FsError {
 	return Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
 }
 
+/**
+ * The renames that move the session `sessionPath` to `nextSessionPath`: the
+ * transcript first, then each of `keys` below its artifacts directory at any
+ * depth (the path without `.jsonl`, a separator, then more), compared as
+ * written, to the same place below the destination's artifacts directory.
+ */
+export function sessionKeyMoves(
+	keys: Iterable<string>,
+	sessionPath: string,
+	nextSessionPath: string,
+): [source: string, destination: string][] {
+	const moves: [string, string][] = [[sessionPath, nextSessionPath]];
+	if (!sessionPath.endsWith(".jsonl") || !nextSessionPath.endsWith(".jsonl")) return moves;
+	const from = sessionPath.slice(0, -".jsonl".length);
+	const to = nextSessionPath.slice(0, -".jsonl".length);
+	for (const key of keys) {
+		const separator = key[from.length];
+		if (key.length > from.length + 1 && key.startsWith(from) && (separator === "/" || separator === path.sep)) {
+			moves.push([key, to + key.slice(from.length)]);
+		}
+	}
+	return moves;
+}
+
+/**
+ * Move the session `sessionPath` of `storage`, whose keys are `keys`, to
+ * `nextSessionPath` with one {@link SessionStorage.rename} per key, the
+ * transcript first ({@link sessionKeyMoves}). A key other than the transcript
+ * whose destination `storage.existsSync()` reports (for an indexed storage, a
+ * key its index holds) stays at the source; any other destination key is
+ * replaced by the rename. Resolves
+ * with the renames it made. When one fails, tries to move those back
+ * ({@link undoSessionKeyMoves}); a failed rollback reports the paths left moved.
+ */
+export async function renameSessionKeys(
+	storage: Pick<SessionStorage, "existsSync" | "rename">,
+	keys: Iterable<string>,
+	sessionPath: string,
+	nextSessionPath: string,
+): Promise<[string, string][]> {
+	if (sessionPath === nextSessionPath) return [];
+	const moves = sessionKeyMoves(keys, sessionPath, nextSessionPath);
+	const moved: [string, string][] = [];
+	try {
+		for (const [index, move] of moves.entries()) {
+			if (index > 0 && storage.existsSync(move[1])) continue;
+			await storage.rename(...move);
+			moved.push(move);
+		}
+	} catch (err) {
+		await undoSessionKeyMoves(storage, moved, err);
+		throw err;
+	}
+	return moved;
+}
+
+/**
+ * Move each of `moves` back, the last first, trying every one even after one
+ * fails. When one fails, rejects with the error `SessionManager.moveTo()`
+ * gives for a failed rollback, naming the two paths of each rename left in
+ * place, with `cause`, the failure that the rollback answers.
+ */
+export async function undoSessionKeyMoves(
+	storage: Pick<SessionStorage, "rename">,
+	moves: readonly [string, string][],
+	cause: unknown,
+): Promise<void> {
+	const left: string[] = [];
+	for (let index = moves.length - 1; index >= 0; index--) {
+		const [source, destination] = moves[index]!;
+		try {
+			await storage.rename(destination, source);
+		} catch (err) {
+			left.push(`${destination} -> ${source}: ${toError(err).message}`);
+		}
+	}
+	if (left.length > 0) throw new Error(`Failed to move session file and rollback: ${left.join("; ")}`, { cause });
+}
+
 export class MemorySessionStorage implements SessionStorage {
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
@@ -1993,6 +2089,10 @@ export class MemorySessionStorage implements SessionStorage {
 		_options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		return Promise.resolve();
+	}
+
+	renameSessionWithArtifacts(sessionPath: string, nextSessionPath: string): Promise<[string, string][]> {
+		return renameSessionKeys(this, this.#files.keys(), sessionPath, nextSessionPath);
 	}
 
 	drain(): Promise<void> {
