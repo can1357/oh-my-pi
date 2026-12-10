@@ -160,9 +160,20 @@ impl FileSystem for DelayedFilesystem {
 			.await
 	}
 
+	/// `virtual://posixless/…` stands in for a filesystem where Windows'
+	/// delete that ignores the read-only attribute fails (as in an
+	/// `AppContainer`): a read-only file refuses removal.
 	async fn remove_file(&self, path: &Path) -> io::Result<()> {
 		delay().await;
-		Fs::native().remove_file(self.path(path)?).await
+		let target = self.path(path)?;
+		if path
+			.to_str()
+			.is_some_and(|path| path.starts_with("virtual://posixless"))
+			&& fs::symlink_metadata(&target)?.permissions().readonly()
+		{
+			return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+		}
+		Fs::native().remove_file(target).await
 	}
 
 	async fn remove_dir(&self, path: &Path) -> io::Result<()> {
@@ -904,6 +915,28 @@ async fn forced_rm_of_a_read_only_directory_gone_mid_retry_succeeds() {
 		(0, String::new())
 	);
 	assert!(!dir.exists());
+}
+
+/// On Windows `rm` clears a file's read-only attribute to remove it where
+/// deleting it as is fails, as `rm -rf` of an unpacked archive's tree needs.
+#[cfg(windows)]
+#[tokio::test]
+async fn forced_rm_of_a_tree_with_a_read_only_file_succeeds() {
+	let provider = tempfile::tempdir().expect("isolated provider filesystem");
+	let host = tempfile::tempdir().expect("host working directory");
+	let tree = provider.path().join("posixless");
+	fs::create_dir(&tree).expect("tree");
+	let file = tree.join("LICENSE");
+	fs::write(&file, b"x").expect("file");
+	let mut permissions = fs::metadata(&file).expect("metadata").permissions();
+	permissions.set_readonly(true);
+	fs::set_permissions(&file, permissions).expect("read-only attribute");
+
+	assert_eq!(
+		run_from_host_dir(provider.path(), host.path(), "rm -rf virtual://posixless").await,
+		(0, String::new())
+	);
+	assert!(!tree.exists());
 }
 
 /// A rename from the host into a provider is `EXDEV`, so `mv` copies and

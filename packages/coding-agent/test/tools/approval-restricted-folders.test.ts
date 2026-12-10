@@ -59,7 +59,7 @@ let cwd: string;
 let restricted: string;
 
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-restricted-folders-");
+	temp = TempDir.createSync("omp-restricted-folders-");
 	cwd = temp.path();
 	restricted = path.join(cwd, "restricted");
 	fs.mkdirSync(path.join(restricted, "nested"), { recursive: true });
