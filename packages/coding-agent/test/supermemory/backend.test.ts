@@ -90,6 +90,11 @@ function makeSession(options: { settings?: Record<string, unknown>; cwd?: string
 			runStateListeners.add(listener);
 			return () => runStateListeners.delete(listener);
 		},
+		/** An in-place `/clear`: the boundary lands before memory resets its tracking, as `AgentSession` orders it. */
+		resetInPlace() {
+			append({ type: "reset_boundary", id: `r${entries.length}`, timestamp: "" });
+			state?.resetConversationTracking();
+		},
 		/** The run closes without `agent_end`: `/new` or a session switch cancelled it. */
 		emitIdle() {
 			// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
@@ -1694,23 +1699,32 @@ describe("supermemoryBackend", () => {
 		expect(docs[0]?.content).not.toContain("three");
 	});
 
-	it("after an in-place transcript reset, retains only turns added since the reset", async () => {
+	it("after an in-place transcript reset, retains only turns added since the reset, also on resume", async () => {
 		const create = vi
 			.spyOn(SupermemoryClient.prototype, "addDocument")
 			.mockResolvedValue({ id: "d", status: "queued" });
-		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 1 } });
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 3 } });
 		await start(session);
-		for (const text of ["one", "two", "three", "four"]) {
+		for (const text of ["one", "two", "three", "pre-four", "pre-five"]) {
 			session.addTurn(text);
 			await session.endTurn();
 		}
 		create.mockClear();
-		session.getSupermemorySessionState()?.resetConversationTracking();
-		session.addTurn("after reset");
+		session.resetInPlace();
+		session.addTurn("post-one");
 		await session.endTurn();
-		expect(create.mock.calls.map(call => call[1]?.metadata)).toMatchObject([{ turnStart: 4, turnEnd: 5 }]);
-		expect(create.mock.calls[0]?.[1]?.content).toContain("after reset");
-		expect(create.mock.calls[0]?.[1]?.content).not.toContain("four");
+		// A resumed process re-derives retention from the persisted transcript.
+		await session.getSupermemorySessionState()?.dispose();
+		await start(session);
+		for (const text of ["post-two", "post-three"]) {
+			session.addTurn(text);
+			await session.endTurn();
+		}
+		expect(create.mock.calls.map(call => call[1]?.metadata)).toMatchObject([{ turnStart: 0, turnEnd: 3 }]);
+		const content = create.mock.calls[0]?.[1]?.content;
+		expect(content).toContain("post-one");
+		expect(content).toContain("reply to post-three");
+		expect(content).not.toContain("pre-");
 	});
 
 	it("lets the shutdown flush finish every queued due window", async () => {

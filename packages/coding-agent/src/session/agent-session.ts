@@ -8451,14 +8451,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-prime the advisors across the conversation boundary and undo any
 		// memory promotion so the next turn rebuilds from the base system prompt.
 		this.#advisors.resetSessionState();
-		await this.#memory.resetContextForNewTranscript();
-
 		// Record a durable boundary on the persisted branch. The collapsed live
 		// transcript and the model-context rebuild start emission after the latest
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
+		// Memory retention re-derives its start from it, so it lands first.
 		this.sessionManager.appendResetBoundary();
+		await this.#memory.resetContextForNewTranscript();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;

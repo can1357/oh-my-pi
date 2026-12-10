@@ -752,11 +752,12 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		if (failure !== undefined) throw failure;
 	}
 
-	/** The active branch's entries and where retention starts: a `/tan` fork skips the transcript it copied. */
+	/** The active branch's entries and where retention starts: after a `/tan` fork's copied transcript and the latest `/clear`. */
 	#retainedEntries(): [SessionEntry[], number] {
 		const manager = this.session.sessionManager;
 		const entries = manager.getBranch();
-		return [entries, retentionStart(entries, manager.getHeader?.())];
+		const afterReset = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		return [entries, Math.max(afterReset, retentionStart(entries, manager.getHeader?.()))];
 	}
 
 	/**
