@@ -712,7 +712,7 @@ fn mode_changed(
 
 #[cfg(test)]
 mod tests {
-	use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+	use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::Path};
 
 	use uucore::display::Quotable;
 
@@ -764,7 +764,7 @@ mod tests {
 			&["-fI", "f"],
 			&["--", "-a", "everyone deny delete", "f"],
 		] {
-			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(str::to_owned).collect();
+			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(OsString::from).collect();
 			assert!(lacks_option("chmod", argv), "{args:?}");
 		}
 
@@ -776,7 +776,7 @@ mod tests {
 			&["--reference", "+a", "f"],
 			&["--reference=f", "+a"],
 		] {
-			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(str::to_owned).collect();
+			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(OsString::from).collect();
 			assert!(!lacks_option("chmod", argv), "{args:?}");
 		}
 	}

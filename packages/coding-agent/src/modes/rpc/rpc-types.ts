@@ -210,6 +210,8 @@ export interface RpcSessionState {
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Texts that, submitted alone, are the continue shortcut (`resume`) rather than a prompt. */
+	continueShortcuts: string[];
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;

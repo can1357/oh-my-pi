@@ -34,7 +34,7 @@ describe("read tool ACP fs routing", () => {
 	let tmpDir: TempDir;
 
 	beforeEach(async () => {
-		tmpDir = await TempDir.create("@read-acp-fs-test-");
+		tmpDir = await TempDir.create("read-acp-fs-test-");
 	});
 
 	afterEach(async () => {

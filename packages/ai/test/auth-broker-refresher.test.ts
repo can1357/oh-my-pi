@@ -18,7 +18,7 @@ describe("AuthBrokerRefresher", () => {
 	beforeEach(async () => {
 		savedEnv = ENV_KEYS.map(key => Bun.env[key]);
 		for (const key of ENV_KEYS) delete Bun.env[key];
-		temp = await TempDir.create("@auth-broker-refresher-");
+		temp = await TempDir.create("auth-broker-refresher-");
 		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 	});
 
