@@ -4,6 +4,7 @@
  * timeout, cancellation) — never the API key, request body, or response body.
  */
 import { asRecord, nonEmptyString } from "@oh-my-pi/pi-utils";
+import { withTimeoutSignal } from "../utils/fetch-timeout";
 import type { SupermemorySearchMode } from "./config";
 
 export interface SupermemoryDocument {
@@ -264,8 +265,7 @@ export class SupermemoryClient {
 		timeoutMs = this.#timeoutMs,
 	): Promise<unknown> {
 		if (callerSignal?.aborted) throw new Error("Supermemory request cancelled.");
-		const timeoutSignal = AbortSignal.timeout(timeoutMs);
-		const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+		const signal = withTimeoutSignal(timeoutMs, callerSignal);
 		let response: Response;
 		try {
 			response = await fetch(`${this.#baseUrl}/ns/${encodeURIComponent(namespace)}/${resource}`, {
@@ -276,15 +276,19 @@ export class SupermemoryClient {
 				signal,
 			});
 		} catch {
-			if (callerSignal?.aborted) throw new Error("Supermemory request cancelled.");
-			if (timeoutSignal.aborted) throw new Error("Supermemory request timed out.");
-			throw new Error("Supermemory request failed.");
+			throw abortError(signal, callerSignal) ?? new Error("Supermemory request failed.");
 		}
 		if (!response.ok) throw new SupermemoryHttpError(response.status);
 		try {
 			return await response.json();
 		} catch {
-			throw new Error("Supermemory returned invalid JSON.");
+			throw abortError(signal, callerSignal) ?? new Error("Supermemory returned invalid JSON.");
 		}
 	}
+}
+
+function abortError(signal: AbortSignal, callerSignal: AbortSignal | undefined): Error | undefined {
+	if (callerSignal?.aborted) return new Error("Supermemory request cancelled.");
+	if (signal.aborted) return new Error("Supermemory request timed out.");
+	return undefined;
 }

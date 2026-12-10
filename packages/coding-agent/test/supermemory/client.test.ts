@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { SupermemoryClient, SupermemoryHttpError } from "@oh-my-pi/pi-coding-agent/supermemory/client";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const KEY = "sm-synthetic-key";
 
@@ -12,18 +13,15 @@ interface Captured {
 
 function serve(respond: (init: RequestInit | undefined) => Promise<Response> | Response): Captured[] {
 	const captured: Captured[] = [];
-	const fetchMock: typeof globalThis.fetch = Object.assign(
-		async (input: string | URL | Request, init?: RequestInit | BunFetchRequestInit): Promise<Response> => {
-			captured.push({
-				url: String(input),
-				method: init?.method,
-				headers: new Headers(init?.headers),
-				body: JSON.parse(String(init?.body ?? "null")),
-			});
-			return respond(init);
-		},
-		{ preconnect: globalThis.fetch.preconnect },
-	);
+	const fetchMock = asGlobalFetch(async (input, init) => {
+		captured.push({
+			url: String(input),
+			method: init?.method,
+			headers: new Headers(init?.headers),
+			body: JSON.parse(String(init?.body ?? "null")),
+		});
+		return respond(init);
+	});
 	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 	return captured;
 }
@@ -225,6 +223,28 @@ describe("SupermemoryClient", () => {
 
 		const controller = new AbortController();
 		const pending = client.profile("omp-global", controller.signal);
+		controller.abort();
+		await expect(pending).rejects.toThrow("Supermemory request cancelled.");
+	});
+
+	it("reports a body that stalls after successful headers as a timeout or cancellation, not invalid JSON", async () => {
+		const stalledBody = (init: RequestInit | undefined) =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode('{"profile":'));
+						init?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")));
+					},
+				}),
+				{ status: 200 },
+			);
+		serve(stalledBody);
+		const client = new SupermemoryClient("http://127.0.0.1:1", KEY, 1_000);
+		await expect(client.profile("omp-global")).rejects.toThrow("Supermemory request timed out.");
+
+		const controller = new AbortController();
+		const pending = client.profile("omp-global", controller.signal);
+		await Bun.sleep(10);
 		controller.abort();
 		await expect(pending).rejects.toThrow("Supermemory request cancelled.");
 	});
