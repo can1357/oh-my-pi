@@ -646,6 +646,11 @@
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
 
+### Removed
+
+- Removed the deprecated `@oh-my-pi/pi-coding-agent/ui/keys/format` re-export; import from `@oh-my-pi/pi-tui/theme/keys` instead
+- Removed the backward-compatible `execCommand` re-export from the hooks runner; import it from `@oh-my-pi/pi-coding-agent/exec/exec` instead
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes

@@ -207,6 +207,10 @@
 
 - Anthropic subscription replies no longer continue automatically after a server pause or when an output or time limit is reached. The partial reply is returned instead.
 
+### Removed
+
+- Removed the unused `asStrict` re-export from `@oh-my-pi/pi-ai/providers/aws-sigv4`; import `asStrictBytes` from `@oh-my-pi/pi-utils/bytes` instead.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
