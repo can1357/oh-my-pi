@@ -604,7 +604,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			const reason = isIncremental
 				? `Section ${formatYieldLabels(yieldType as string[])} carries no \`data\`.`
 				: yieldType !== undefined
-					? "A data-less `type` only finalizes previously submitted sections, and none were submitted."
+					? "A data-less `type` only finalizes sections submitted since the last complete result, and none were submitted since. Send the result in `data`."
 					: "yield must contain either `data` or `error`.";
 			throw new Error(`${reason} ${YIELD_FORMAT_HINT} Empty result retries remaining before abort: ${remaining}.`);
 		}

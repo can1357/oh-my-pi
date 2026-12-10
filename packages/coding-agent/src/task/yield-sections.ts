@@ -55,6 +55,11 @@ function appendYieldSection(
 	sectionCounts.set(label, count + 1);
 }
 
+/** Index of the last complete result: a terminal yield (untyped, or string-typed like `type: "result"`) carrying `data`; -1 if none. */
+export function lastCompleteResultIndex(items: readonly { type?: unknown; data?: unknown }[]): number {
+	return items.findLastIndex(item => !(Array.isArray(item.type) && item.type.length > 0) && item.data !== undefined);
+}
+
 /**
  * Assemble typed yield calls into the final payload consumed by schema validation.
  *
@@ -71,10 +76,7 @@ export function assembleYieldResult(
 ): AssembledYieldResult | undefined {
 	if (yieldItems.length === 0) return undefined;
 
-	// A terminal yield (untyped, or string-typed like `type: "result"`) that carries `data` is a complete result.
-	const completeIndex = yieldItems.findLastIndex(
-		item => !isIncrementalYieldType(item.type) && item.data !== undefined,
-	);
+	const completeIndex = lastCompleteResultIndex(yieldItems);
 	const complete = completeIndex >= 0 ? yieldItems[completeIndex] : undefined;
 
 	// Sections come ONLY from incremental (array-typed) yields. A string `type`

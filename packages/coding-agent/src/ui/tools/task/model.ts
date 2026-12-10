@@ -16,7 +16,7 @@ import {
 	type TaskParams,
 	type YieldItem,
 } from "../../../task/task-details";
-import { assembleYieldResult, type YieldSectionShapes } from "../../../task/yield-sections";
+import { assembleYieldResult, lastCompleteResultIndex, type YieldSectionShapes } from "../../../task/yield-sections";
 
 /** Agent rows a collapsed list shows; the rest fold into one `… N more agents` row. */
 export const COLLAPSED_AGENT_LIMIT = 4;
@@ -281,7 +281,7 @@ function isSubmitReview(value: unknown): value is SubmitReviewDetails {
 	return value !== null && typeof value === "object" && "overall_correctness" in value;
 }
 
-/** The review a reviewer's yields assemble into, else the last legacy verdict object, else undefined. */
+/** The review a reviewer's yields assemble into (a lone verdict object counts), else undefined. */
 export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | undefined {
 	const items: YieldItem[] = records.map(item => ({
 		data: item.data,
@@ -310,11 +310,15 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 			};
 		}
 	}
-	// A legacy verdict object stands only while no section was sent after it: sections replace it, and
-	// they are shown as they are rather than under the superseded verdict.
-	const lastLegacy = records.findLastIndex(item => isSubmitReview(item.data));
-	if (lastLegacy < 0 || records.slice(lastLegacy + 1).some(item => Array.isArray(item.type) && item.type.length > 0))
-		return undefined;
-	const legacy = records[lastLegacy].data;
-	return isSubmitReview(legacy) ? { summary: legacy, findings: [] } : undefined;
+	return isSubmitReview(data) ? { summary: data, findings: [] } : undefined;
+}
+
+/**
+ * The yields that make up the standing result: those after the last complete result, or that result
+ * itself when nothing was sent after it. Yields before it were replaced and are not shown.
+ */
+export function standingYields(records: readonly YieldRecord[]): readonly YieldRecord[] {
+	const complete = lastCompleteResultIndex(records);
+	if (complete < 0) return records;
+	return records.slice(complete === records.length - 1 ? complete : complete + 1);
 }
