@@ -203,6 +203,7 @@ import type {
 	SessionBeforeTreeResult,
 	SessionStopEventResult,
 	TodoBackendChange,
+	ToolCallEventResult,
 	ToolInfo,
 	TreePreparation,
 } from "../extensibility/extensions";
@@ -6917,7 +6918,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
 			: ctx.args;
 		runner.markToolCallEmitted(ctx.toolCall.id, ctx.tool.name);
-		let callResult: Awaited<ReturnType<ExtensionRunner["emitToolCall"]>>;
+		let callResult: ToolCallEventResult | undefined;
 		try {
 			callResult = await runner.emitToolCall(
 				{
