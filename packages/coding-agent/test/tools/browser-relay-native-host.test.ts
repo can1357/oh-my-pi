@@ -69,9 +69,10 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-/** A frame as the port's extension sends it (H1): a relay envelope carries its link's number, which U's type lacks. */
+// Keep the shared fixtures compatible with before-controls whose unextended protocol types lack `link`.
+/** A frame as the extension sends it (H1): a relay envelope carries its link's number. */
 type TaggedToNativeHost = ToNativeHost & { link?: number };
-/** A host frame as the port's extension reads it (H1): `linked` carries the link's number, which U's type lacks. */
+/** A host frame as the extension reads it (H1): `linked` carries the link's number. */
 type TaggedFromNativeHost = FromNativeHost & { link?: number };
 
 interface Harness {

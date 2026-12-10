@@ -532,8 +532,8 @@ it("injects the overlay for a relay mount, draws input only where mounted, and h
 	]);
 });
 
-// The link-design rows read what each native port carried on each link. The port's extension adds `link` to the relay
-// envelope and `tabEventsBeforeSnapshot` to the hello, which U's types lack: they are read through the widened types.
+// The link-design rows read each native port's relay-envelope `link` and hello `tabEventsBeforeSnapshot`.
+// Keep the shared fixtures compatible with before-controls whose unextended protocol types lack those fields.
 
 /** A native frame as the port's extension posts it: a relay envelope carries its link's number. */
 type TaggedEnvelope = ToNativeHost & { link?: number };

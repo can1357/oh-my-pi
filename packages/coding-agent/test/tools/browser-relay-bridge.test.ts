@@ -432,8 +432,8 @@ function expectNoRetirementSince(cdp: FakeCdpSocket, start: number): void {
 }
 
 /** Public-wire helpers for the approved forced schedules. Each delivered frame drains separately. */
-// `tabEventsBeforeSnapshot`, the counted prefix the relay's pre-hello buffer reads, is the test's own field until the
-// relay's protocol carries it.
+// Keep the shared fixture compatible with before-controls whose unextended hello protocol lacks
+// `tabEventsBeforeSnapshot`, the counted prefix the relay's pre-hello buffer reads.
 type HelloMessage = Extract<ExtToRelayMessage, { t: "hello" }> & { tabEventsBeforeSnapshot?: number };
 type TargetKind = "page" | "tab";
 type Disconnect = "close-first" | "replacement";
@@ -708,8 +708,8 @@ describe("RelayBridge tab grouping", () => {
 	});
 
 	// Scripted FakeExtSocket schedule: first answer before its own update, then ordinary concurrency while
-	// chrome.tabGroups.update runs (background.ts:158): the user moves the second tab out before the answer.
-	// This does not assume Chrome reorders an answer. Predicted at the fix head: both orders preserve the opt-out.
+	// chrome.tabGroups.update runs: the user moves the second tab out before the answer.
+	// This does not assume Chrome reorders an answer. Both orders must preserve the opt-out.
 	it("keeps a group answer before its own update but preserves a user opt-out before the answer", async () => {
 		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 		const ext = new FakeExtSocket();
@@ -1391,9 +1391,7 @@ describe("RelayBridge attachment release", () => {
 		expect(cdp.sessionFor(retryId)).toBeDefined();
 	});
 
-	// Predicted: fails at 67016335; passes at the fix head. The relay keeps a lost socket's error apart from Chrome's
-	// refusal, so the tab stays attachable, but it answers the caller with the bare "Cannot attach to tab", which says
-	// nothing of the lost socket.
+	// A lost socket must stay distinct from Chrome's refusal: leave the tab attachable and tell the caller the cause.
 	it("tells an attach caller cut off by a lost extension socket that the socket was lost", async () => {
 		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 		const tabs = [tab({ tabId: 1 }), tab({ tabId: 2 })];
@@ -2247,6 +2245,8 @@ describe("RelayBridge front app on a window omp's input opens", () => {
 				.map(rpc => rpc.method),
 		).toEqual(["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]);
 		const replies = cdp.messages.filter(m => typeof m.id === "number" && m.id > msgSeq - 2);
+		const replyIds = replies.flatMap(m => (typeof m.id === "number" ? [m.id] : [])).sort((a, b) => a - b);
+		expect(replyIds).toEqual([msgSeq - 1, msgSeq].sort((a, b) => a - b));
 		expect(replies.every(m => "result" in m && !("error" in m))).toBe(true);
 		expect(reads).toBe(1);
 	});
@@ -3163,9 +3163,7 @@ describe("RelayBridge events a socket sends before its hello", () => {
 			attachedTabIds: [],
 		});
 
-	// Predicted: passes at the fix head. Control: `superseded = 0`, the default of `#applyEarlyEvents` (bridge.ts), made
-	// `Number.POSITIVE_INFINITY`, so a hello without the count drops every early tab event: fails. (Removing the default
-	// alone changes nothing, since `undefined > 0` is false.)
+	// Without a snapshot count, no early tab event is superseded.
 	it("applies every early tab event, in order, after a hello that does not count them", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
@@ -3185,8 +3183,7 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		]);
 	});
 
-	// Predicted: passes at the fix head. Control: `isEarlyEvent` (bridge.ts) without its `cdpEvent` and `detached` tests,
-	// so the relay drops those uncounted, as it did before: the socket stays open, and the row fails.
+	// Early debugger events and detach reports count toward the same bound as tab events.
 	it("closes a socket whose early messages, debugger ones counted, pass the bound, and applies none of them", () => {
 		const logged: Array<[string, Record<string, unknown> | undefined]> = [];
 		const bridge = new RelayBridge({ log: (message, data) => logged.push([message, data]) });
@@ -3208,10 +3205,8 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		expect(bridge.listTargets().map(target => target.id)).toEqual([]);
 	});
 
-	// B7 — Source-derived prediction, not a run: at 30f6bae0 the not-ready assertion fails. bridge.ts:704 starts
-	// another early buffer after overflow, and :646-648 still adopts a late hello. Injected FakeExtSocket frames
-	// fill the 1,000-event bound, overflow it, then send more events and a hello before extClosed runs.
-	// Predicted at the fix head: the later frames, hello included, are rejected, and only one overflow is logged.
+	// B7: overflow the 1,000-event bound, then send more events and a hello before extClosed runs.
+	// Reject every later frame, including the hello, and log the overflow only once.
 	it("rejects further events and a late hello from a socket closed for early-event overflow", () => {
 		const logged: string[] = [];
 		const bridge = new RelayBridge({ log: message => logged.push(message) });
@@ -3247,11 +3242,10 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(4)]);
 	});
 
-	// The rows below hold U's own pre-hello kinds (Port 3, rule 5). U and the carry without the buffer drop every frame a
-	// socket sends before its hello (`Ub:831-832`); the buffer keeps `framesHidden` and `download` with the debugger
-	// events, under the same bound, and never keeps `call`, `busy` or `rpcResult`.
+	// The buffer keeps `framesHidden` and `download` with debugger and tab events under the same bound.
+	// It never keeps `call`, `busy` or `rpcResult`.
 
-	/** Another extension's frame the extension hid, well formed (`Up:239-248`). */
+	/** Another extension's frame the extension hid, well formed. */
 	const hiddenFrame = { extensionId: "a".repeat(32), path: "inline/menu/menu.html", title: "Vault" };
 	/** Chrome's download 9, as the extension reports it. */
 	const download9: Extract<ExtToRelayMessage, { t: "download" }>["download"] = {
@@ -3432,20 +3426,15 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		expect(c.messages.filter(message => message.id === id)).toEqual([{ id, result: {} }]);
 	}
 
-	// X-FH. Predicted: fails at P1 and P2 (the frames are dropped, so C takes none), passes at P3.
-	it.each([{ hello: "uncounted" }, { hello: "counted" }] as const)(
+	// X-FH: counted hello; the uncounted case runs in the exhaustive dispositions below.
+	it.each([{ hello: "counted" }] as const)(
 		"keeps hidden frames a socket reports before its hello for the worker that takes them ($hello)",
 		async ({ hello }) => {
 			await expectHiddenFramesKept(hello);
 		},
 	);
 
-	// X-DL. Predicted: fails at P1 and P2 (C gets no `OMP.download`), passes at P3.
-	it("attributes a download a socket reports before its hello to the tab it names", async () => {
-		await expectDownloadKept();
-	});
-
-	// X-BOUND. Predicted: fails at P1 and P2 (the socket is never closed), passes at P3.
+	// X-BOUND.
 	it("closes a socket whose early messages, hidden frames and downloads counted, pass the bound", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
@@ -3463,24 +3452,8 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		expect(bridge.listTargets()).toEqual([]);
 	});
 
-	// N-BUSYR (guard).
-	it("starts a socket idle whatever busy frame it sent before its hello", async () => {
-		await expectBusyNotKept();
-	});
-
-	// N-CALLG (guard).
-	it("answers no panel call a socket sent before its hello", async () => {
-		await expectCallNotKept();
-	});
-
-	// N-RPCG (guard).
-	it("drops an rpcResult a socket sends before its hello", async () => {
-		await expectRpcResultDropped();
-	});
-
-	// X-INV: each kind's frame before a hello, with the observation of its row. A kind that gains no entry fails the type
-	// check. Predicted: the kept kinds (tab events, `cdpEvent`, `detached`, `framesHidden`, `download`) fail at P1 and
-	// P2 and pass at P3; `hello` and the kinds never kept (`call`, `busy`, `rpcResult`) pass at every commit.
+	// X-INV: each kind's frame before a hello, with the observation of its row.
+	// A kind that gains no entry fails the type check.
 	const dispositions = {
 		hello: async () => {
 			const { bridge } = await sendBeforeHello([]);
@@ -3535,8 +3508,7 @@ describe("RelayBridge events a socket sends before its hello", () => {
 });
 
 describe("RelayBridge multiple extension instances", () => {
-	// SOURCE-DERIVED predictions, not observed: b645a3d4 fails restoration because it permanently records
-	// a hello omission for the named browser session. Deployed base 9058ab9d restores the target through both branches.
+	// A stale hello's omission must not prevent a later live report from restoring the target.
 	for (const recovery of ["tabUpdated", "hello"] as const) {
 		it(`restores a live target through ${recovery} after a stale uncounted hello omits it`, () => {
 			const bridge = new RelayBridge({});
@@ -3573,8 +3545,7 @@ describe("RelayBridge multiple extension instances", () => {
 			return cdp.messages.filter(message => message.method === method);
 		}
 
-		// B12 — Source prediction at 7e5490dd: :614-639 retains global announcement and D's sessions.
-		// With no interrupted attach, :888-901 skips C. First expected failure: C's tab creation count is zero.
+		// B12: catch up C without disturbing D's sessions or duplicating announcements.
 		// Existing-client, repeated-hello, other-instance and fresh-connection assertions are isolation guards.
 		it("catches up an offline client before attaching without duplicating other clients or instances", async () => {
 			const bridge = new RelayBridge({});
@@ -3697,10 +3668,8 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(reconnected.rpcs("detach")).toEqual([]);
 		});
 
-		// B12 — Source prediction at 7e5490dd: :888-901 first fails C's catch-up creation precondition.
-		// After catch-up, cancellation/restoration is an informed-client lifecycle guard (:1775-1815,
-		// :1840,2049-2052), not separate failing-control evidence. Navigation, not explicit removal,
-		// permits the new creation pair for the same id in the same named browser run.
+		// B12: after catch-up, cancellation/restoration follows each informed client's lifecycle.
+		// Navigation, not explicit removal, permits the new creation pair for the same id in the same browser run.
 		it("retracts and recreates both clients' targets after offline catch-up and navigation", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -3759,9 +3728,7 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([[pageTarget, restored.url]]);
 		});
 
-		// B12 — Source prediction at 7e5490dd: browser-run retirement (:780-790) precedes catch-up,
-		// but :2049-2052 sends destruction to every discovering client. First expected failure:
-		// never-informed C receives an old-key destruction. D's destruction is legitimate, not a failure.
+		// B12: retire the old browser run before catch-up, notifying informed D but not never-informed C.
 		it("retires an old browser run only for clients told of its targets before catch-up", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -3813,9 +3780,7 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([[freshPage, fresh.url]]);
 		});
 
-		// B12 — Source prediction at 7e5490dd: replay at :843 reaches the global-only change fan-out
-		// at :1874-1879. First expected failure: C receives targetInfoChanged before any creation.
-		// D must still receive both changes; catch-up must use the replayed URL and title, not the snapshot.
+		// B12: D receives both replayed changes; C receives creation with the replayed URL and title, not the snapshot.
 		it("delivers replayed changes to informed clients and creates surviving targets with final metadata", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -3870,9 +3835,8 @@ describe("RelayBridge multiple extension instances", () => {
 			]);
 		});
 
-		// B12 — Delivery guard predicted to pass at 7e5490dd: :730-743,843 replay the debugger event
-		// before tabRemoved retires D's sessions. First expected failure: :2049-2052 tells never-informed C
-		// that this removed target was destroyed. An uncounted hello must not skip the buffered removal.
+		// B12: replay the debugger event before removal retires D's sessions, without notifying never-informed C.
+		// An uncounted hello must not skip the buffered removal.
 		it("delivers a buffered debugger event before removal without notifying an uninformed client", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -3923,9 +3887,7 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(reconnected.rpcs("attach")).toEqual([]);
 		});
 
-		// B12 — Exclusion guards derive from :891,2279-2284 and should pass at 7e5490dd.
-		// Reconnect occurs after C enables discovery, so the new pass, not initial discovery, must filter.
-		// First expected control failure is the final eligible-target creation assertion (:888-901).
+		// B12: reconnect occurs after C enables discovery, so catch-up, not initial discovery, must filter.
 		it("filters refused, discarded, restricted-URL and incompatible targets during offline-client catch-up", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4123,10 +4085,8 @@ describe("RelayBridge multiple extension instances", () => {
 		}
 
 		for (const recovery of ["tabUpdated", "hello"] as const) {
-			// B13 — Injected schedule, source prediction at 7e5490dd: live creation starts helper A
-			// (:1864-1903); same-socket omission preserves its RPC (:766-779,823-879).
-			// Answer replacement B, then A successfully. First expected failure is the no-retirement
-			// assertion: :1910-1913 retracts replacement sessions by key (:2031-2047) and detaches it.
+			// B13: live creation starts helper A; same-socket omission leaves its RPC pending.
+			// Answer replacement B, then A successfully. A must not retire or detach B's sessions.
 			it(`preserves replacement sessions when a live-tab attach succeeds after ${recovery} recovery`, async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
@@ -4166,10 +4126,8 @@ describe("RelayBridge multiple extension instances", () => {
 			});
 		}
 
-		// B13 — Source prediction at 7e5490dd: INITIAL setAutoAttach captures old tab objects
-		// (:1497-1498). After same-socket omission and fresh-update recovery, B succeeds before A fails.
-		// First expected failure is no retirement after A: :1499-1503 retracts and detaches by the shared
-		// key even though B's tab/page sessions are current. A guard only at :1903 cannot protect this loop.
+		// B13: initial setAutoAttach captures A before same-socket omission and fresh-update recovery.
+		// B succeeds before A fails; A must not retract or detach B's current tab/page sessions.
 		it("preserves replacement sessions when the initial auto-attach command's old attach fails", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4229,10 +4187,8 @@ describe("RelayBridge multiple extension instances", () => {
 			return { attach, sessionId };
 		}
 
-		// B13 — Injected-wire prediction at 7e5490dd: a listed tab losing probe attachment starts
-		// the hello reattach at bridge.ts:867-876. After replacement B succeeds, old A's failure
-		// calls :869 by key and retires B's sessions via :1776,1814. First expected failure:
-		// the no-retirement assertion, not a claim that the extension naturally sends these hellos.
+		// B13: injected hellos start reattach A, then replace its tab object before B succeeds.
+		// A's later failure must not retire B's sessions.
 		it("preserves replacement sessions when an old hello reattach fails", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4262,7 +4218,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const sessions = cdp.attachedSessions();
 			const settledAt = cdp.messages.length;
 			await answerCapturedRpc(bridge, ext, oldAttach, { ok: false, error: "original reattach failed" });
-			// Drain any erroneous retry by id so a failing control leaves no held RPC timer.
+			// Drain any erroneous retry by id so a failure leaves no held RPC timer.
 			for (const rpc of ext.pending("attach").filter(rpc => rpc.tabId === 2)) {
 				await answerCapturedRpc(bridge, ext, rpc, { ok: false, error: "unexpected reattach" });
 			}
@@ -4284,10 +4240,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, b.sessionId);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: initial setAutoAttach captures old tab 2 at
-		// bridge.ts:1497. Its attach A succeeds after omission/restoration but before replacement B.
-		// :1506 mints this client's tab session from the obsolete object, so :2206 suppresses B's.
-		// First expected failure: the client's only tab-2 attachment carries the obsolete URL.
+		// B13: initial setAutoAttach captures A before omission/restoration.
+		// A succeeds before replacement B, but must not mint an obsolete session or suppress B's session.
 		it("does not mint an initial auto-attach session from an obsolete tab whose attach succeeds first", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4335,10 +4289,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, pageSession);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: explicit attach captures the old object
-		// before bridge.ts:1528, then :1540-1543 mints a session with its obsolete metadata.
-		// B succeeds before A on the same adopted socket. First expected failure: original A
-		// replies successfully instead of returning one truthful error for the replaced object.
+		// B13: explicit attach A captures the old object; B succeeds before A on the same adopted socket.
+		// A must return one error rather than minting a session with obsolete metadata.
 		describe.each(["page", "tab"] as const)("%s target", kind => {
 			it("rejects an obsolete explicit attach without minting a stale replacement session", async () => {
 				const bridge = new RelayBridge({});
@@ -4414,10 +4366,8 @@ describe("RelayBridge multiple extension instances", () => {
 			});
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: a valid createTab answer starts A;
-		// bridge.ts:1599-1603 later uses old A's refusal to close by the replacement's shared key.
-		// First expected failure: an extension removeTab RPC for B. The original create command
-		// must still return one error, not a stale target id or an unanswered command.
+		// B13: a valid createTab answer starts A; its later refusal must not close replacement B by their shared key.
+		// The original create command must return one error, not a stale target id or an unanswered command.
 		it("does not close a replacement when a create command's original attach is refused", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4459,7 +4409,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const settledAt = cdp.messages.length;
 			await answerCapturedRpc(bridge, ext, oldAttach, { ok: false, error: "original create attach refused" });
 			const obsoleteCloses = ext.pending("removeTab").filter(rpc => rpc.tabId === 2);
-			// The control awaits this erroneous close before replying; settle only captured ids.
+			// Settle only captured erroneous closes so the create can reply.
 			for (const rpc of obsoleteCloses) await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
 			expect(obsoleteCloses).toEqual([]);
 			expectCommandError(cdp, originalCommand);
@@ -4475,10 +4425,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, b.sessionId);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: explicit A waits behind old tab.detaching
-		// at bridge.ts:2228. Omission/restoration replaces that object during the await.
-		// First expected failure: settling the old detach issues an obsolete extra attach RPC.
-		// A pre-await guard alone cannot prevent it; A must instead receive one error reply.
+		// B13: explicit A waits behind the old detach while omission/restoration replaces its tab object.
+		// Settling that detach must give A one error, not issue an obsolete extra attach.
 		it("rejects an obsolete attach after its old detach wait without issuing another attach", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4512,7 +4460,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const settledAt = cdp.messages.length;
 			await answerCapturedRpc(bridge, ext, oldDetach, { ok: true, result: {} });
 			const attempts = ext.rpcs("attach").slice(attaches);
-			// Answer even the control's obsolete request before the causal count assertion.
+			// Answer any obsolete request before the causal count assertion.
 			for (const rpc of attempts) {
 				await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
 			}
@@ -4532,10 +4480,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, replacementSession);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: discard cancels A's waiter (:1849-1852),
-		// revival joins that canceled attempt with retry enabled (:2234-2236). After replacement,
-		// A's failure runs the old retry at :2266-2268 before the helper's continuation guard.
-		// First expected failure: a third attach RPC for tab 2, despite B already owning sessions.
+		// B13: discard cancels A's waiter; revival joins that canceled attempt with retry enabled.
+		// After replacement B owns sessions, A's failure must not issue a third attach.
 		it("does not retry an obsolete revived tab after its canceled attach fails", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4593,10 +4539,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, b.sessionId);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: initial setAutoAttach waits at bridge.ts:1498
-		// for every captured tab, so replacement B is attached (:2248) but holds no session while tab 1's
-		// attach is held. Old discarded A's late success reaches :2250; :2092-2107 then see an attached,
-		// unheld replacement. First expected failure: a detach RPC for B. Every frame is drained apart.
+		// B13: initial setAutoAttach waits for all captured tabs, so attached replacement B has no session yet
+		// while tab 1's attach is held. Old discarded A's late success must not detach B. Drain each frame apart.
 		it("does not detach an attached replacement while the initial auto-attach command waits for another tab", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4679,10 +4623,8 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectPageUsable(bridge, ext, cdp, connId, pageSession);
 		});
 
-		// B13 — Injected-wire prediction at 7e5490dd: releasing the final page session starts
-		// a focus reset and makes bridge.ts:2106 await its switch transition. Omission/restoration
-		// can install and attach B during that wait. First expected failure: :2107 then sends
-		// the old detach despite B's current holder. Same-object detach serialization is unchanged.
+		// B13: releasing the final page session waits for a focus reset.
+		// Omission/restoration can attach replacement B during that wait; the old detach must respect B's holder.
 		it("does not send an old detach after a held switch reset when a replacement has a session", async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
@@ -4845,11 +4787,9 @@ describe("RelayBridge retained-state inventory", () => {
 	// Complete E1-E9 behavioral inventory across reconnect/hello and live replies.
 	// Per-client cases include both informed discoverer D and uninformed discoverer C (enabled discovery while
 	// offline or hidden). Cases where per-client discovery cannot change the recipient (E1 holder routing,
-	// E7 ping, E9 create/group/other) state that explicitly and remain passing guards at S.
+	// E9 create/group/other) state that explicitly and remain guards.
 	type InventoryCase = {
 		event: string;
-		predictionAtS: string;
-		frames: readonly ExtToRelayMessage[];
 		run: () => Promise<void>;
 	};
 
@@ -4912,9 +4852,7 @@ describe("RelayBridge retained-state inventory", () => {
 	const events: InventoryCase[] = [
 		{
 			event: "E1 root debugger event",
-			predictionAtS:
-				"guard, passes at S: S:1768-1771 routes root cdpEvent only to page-session holders (D receives it; discovering non-holder C receives none).",
-			frames: [e1RootFrame],
+			// Root debugger events reach page-session holders, not discovering non-holders.
 			run: async () => {
 				const { bridge, d, pages, c, back } = await setupInformedAndOffline([tab({ tabId: 2 })]);
 				const page = pages.get(2)!;
@@ -4936,9 +4874,7 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E1 Runtime event",
-			predictionAtS:
-				"guard, passes at S: S:1715-1747 routes Runtime events only to page-session holders whose runtimeState is not disabled (D receives it; discovering non-holder C receives none).",
-			frames: [e1RuntimeFrame],
+			// Runtime events reach page-session holders whose Runtime domain is not disabled.
 			run: async () => {
 				const { bridge, d, pages, c, back } = await setupInformedAndOffline([tab({ tabId: 2 })]);
 				const page = pages.get(2)!;
@@ -4960,9 +4896,7 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E1 real child event",
-			predictionAtS:
-				"guard, passes at S: S:1688-1713 and S:1752-1766 route real child attach/event/detach through tab.realSessions and conn.childParents to the armed page-session holder (D) only, not to an unarmed page-session holder/discoverer (C).",
-			frames: [CHILD_ATTACH_FRAME, CHILD_EVENT_FRAME, CHILD_DETACH_FRAME],
+			// Real child lifecycle events reach the armed page-session holder, not an unarmed holder/discoverer.
 			run: async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
@@ -5039,9 +4973,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E2 debugger detach",
-			predictionAtS:
-				"fails at S: S:2049-2052 sends Target.targetDestroyed to uninformed C on retraction (tabs 2 and 3) because tab.announced is global, and S:891 sends C no creation pair for surviving relay-echo tab 4.",
-			frames: [e2NonCancelFrame, e2CancelFrame, e2RelayEchoFrame],
 			run: async () => {
 				const initial = [tab({ tabId: 2 }), tab({ tabId: 3 }), tab({ tabId: 4 })];
 				const { bridge, d, pages, c, back } = await setupInformedAndOffline(initial, [2, 3]);
@@ -5108,9 +5039,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E3 create",
-			predictionAtS:
-				"fails at S: both D and C receive Target.targetCreated for new tab 3, but S:891 gates hello catch-up on global !tab.announced so uninformed C never receives Target.targetCreated for surviving tab 2.",
-			frames: [e3CreateFrame],
 			run: async () => {
 				const { bridge, d, c, back } = await setupInformedAndOffline([tab({ tabId: 2 })]);
 				const dStart = d.messages.length;
@@ -5133,9 +5061,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E4 update",
-			predictionAtS:
-				"fails at S: S:1874-1879 sends uninformed C Target.targetInfoChanged without Target.targetCreated, and S:891 skips creation because global tab.announced is true; corrected: D gets change pair, C gets creation pair with title Updated.",
-			frames: [e4UpdateFrame],
 			run: async () => {
 				const { bridge, d, c, back } = await setupInformedAndOffline([tab({ tabId: 2 })]);
 				const dStart = d.messages.length;
@@ -5164,9 +5089,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E5 activation",
-			predictionAtS:
-				"fails at S: S:1874-1879 sends uninformed C Target.targetInfoChanged without Target.targetCreated, and S:891 skips creation because global tab.announced is true; corrected: D gets change pair, C gets creation pairs and listTargets shows tab 2 active and tab 1 inactive.",
-			frames: [e5ActivationFrame],
 			run: async () => {
 				const initial = [tab({ tabId: 1, active: true }), tab({ tabId: 2, active: false })];
 				const { bridge, d, c, back } = await setupInformedAndOffline(initial, [2]);
@@ -5192,9 +5114,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E6 removal",
-			predictionAtS:
-				"fails at S: S:2049-2052 sends Target.targetDestroyed to uninformed C using global tab.announced; corrected: D gets session detach and destruction pair, uninformed C gets zero notices for tab 2.",
-			frames: [e6RemovalFrame],
 			run: async () => {
 				const { bridge, d, pages, c, back } = await setupInformedAndOffline([tab({ tabId: 2 })]);
 				const page = pages.get(2)!;
@@ -5220,14 +5139,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E8 delayed hello",
-			predictionAtS:
-				"fails at S: S:1874-1879 sends uninformed C Target.targetInfoChanged for tab 1 without creation, S:2049-2052 sends C Target.targetDestroyed for omitted tab 2, and S:891 sends C no Target.targetCreated for surviving tab 1.",
-			frames: [
-				{ t: "tabUpdated", tab: tab({ tabId: 1, title: "Stale Pre-Snapshot" }) },
-				{ t: "cdpEvent", tabId: 2, method: "Page.frameNavigated", params: { frame: { id: "before-omit" } } },
-				{ t: "tabUpdated", tab: tab({ tabId: 1, title: "Fresh Post-Snapshot" }) },
-				e8DelayedHelloFrame,
-			],
 			run: async () => {
 				const initial = [tab({ tabId: 1, title: "Keep" }), tab({ tabId: 2, title: "Drop" })];
 				const { bridge, d, pages, c, back } = await setupInformedAndOffline(initial, [2]);
@@ -5292,13 +5203,7 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E9 create reply",
-			predictionAtS:
-				"guard, passes at S: S:1579-1588 upserts only an unknown tab, refuses an explicitly removed id with one error reply, and replies once with targetId on success (cross-run authority is covered by F6-create-run).",
-			frames: [
-				{ t: "rpcResult", id: 1, ok: true, result: { tab: tab({ tabId: 3, title: "Unknown Created" }) } },
-				{ t: "rpcResult", id: 2, ok: true, result: { tab: tab({ tabId: 4, title: "Stale Create Snapshot" }) } },
-				{ t: "rpcResult", id: 3, ok: true, result: { tab: tab({ tabId: 5, title: "Removed Before Reply" }) } },
-			],
+			// Only unknown ids adopt the reply snapshot; known ids keep their newer state and removed ids stay removed.
 			run: async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
@@ -5332,7 +5237,7 @@ describe("RelayBridge retained-state inventory", () => {
 				]);
 				expectCreationPair(d, 3, { title: "Unknown Created" });
 				expectCreationPair(c, 3, { title: "Unknown Created" });
-				// 2. Already-known-id create reply: earlier tabCreated wins (S:1588 unknown-only upsert), no duplicate creation.
+				// 2. Already-known-id create reply: earlier tabCreated wins the unknown-only upsert, no duplicate creation.
 				const knownReq = sendCommand(bridge, creatorConn, "Target.createTarget", { url: "https://example.com/4" });
 				await flush();
 				const create4 = ext.pending("createTab")[0]!;
@@ -5371,12 +5276,6 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E9 attach reply",
-			predictionAtS:
-				"fails at S: initial/helper/hello/create success and refusal pass, but explicit attach refusal (S:1529-1538, V3) fails to retract tab 3 for informed D (and later recovery fails V1 for uninformed discoverer C).",
-			frames: [
-				{ t: "rpcResult", id: 1, ok: true, result: {} },
-				{ t: "rpcResult", id: 2, ok: false, error: "Cannot attach to this target." },
-			],
 			run: async () => {
 				const refusal = "Cannot attach to this target.";
 				// Consumer 1 & 2: initial auto-attach and helper auto-attach (success + refusal).
@@ -5623,12 +5522,6 @@ describe("RelayBridge retained-state inventory", () => {
 			event: "E9 group reply",
 			// Group replies update tab.grouped/ompGroupId/groupOptOut and emit no discovery lifecycle notices,
 			// so per-client discovery knowledge does not alter group-reply recipients.
-			predictionAtS:
-				"guard, passes at S: S:1985-2009 sets grouped/ompGroupId when the reply precedes its own update and preserves user opt-out when a conflicting group update precedes the reply, emitting no target lifecycle notices.",
-			frames: [
-				{ t: "rpcResult", id: 1, ok: true, result: { grouped: { "1": 42 } } },
-				{ t: "rpcResult", id: 2, ok: true, result: { grouped: { "2": 43 } } },
-			],
 			run: async () => {
 				const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 				const ext = new FakeExtSocket();
@@ -5690,18 +5583,8 @@ describe("RelayBridge retained-state inventory", () => {
 		},
 		{
 			event: "E9 other replies",
-			// detach, removeTab, activateTab, send, findDownload and ungroup replies carry no tab snapshot and emit
+			// send, activateTab, detach, ungroup and removeTab replies carry no tab snapshot and emit
 			// no discovery notices, so per-client discovery knowledge does not change their behavior.
-			predictionAtS:
-				"guard, passes at S: S:670-686, S:1331-1334, S:1620-1635, S:1943-1947, S:2107 and S:2347-2365 deliver one reply to the original pending caller and emit no target lifecycle notices.",
-			frames: [
-				{ t: "rpcResult", id: 1, ok: true, result: { currentIndex: 0 } },
-				{ t: "rpcResult", id: 2, ok: true, result: { filename: "/downloads/inv.csv", state: "complete" } },
-				{ t: "rpcResult", id: 3, ok: true, result: {} },
-				{ t: "rpcResult", id: 4, ok: true, result: {} },
-				{ t: "rpcResult", id: 5, ok: true, result: {} },
-				{ t: "rpcResult", id: 6, ok: true, result: {} },
-			],
 			run: async () => {
 				const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 				const ext = new FakeExtSocket();
@@ -5730,14 +5613,14 @@ describe("RelayBridge retained-state inventory", () => {
 				expect(caller.messages.filter(message => message.id === sendId)).toEqual([
 					{ id: sendId, sessionId: page, result: { currentIndex: 0 } },
 				]);
-				// 3. activateTab
+				// 2. activateTab
 				const activateId = sendCommand(bridge, callerConn, "Target.activateTarget", { targetId: targetId(2) });
 				await flush();
 				await deliverRpcResult(bridge, ext, ext.pending("activateTab")[0]!, { ok: true, result: {} });
 				expect(caller.messages.filter(message => message.id === activateId)).toEqual([
 					{ id: activateId, result: {} },
 				]);
-				// 4. detach (releasing last session triggers detach RPC; its reply emits no target lifecycle)
+				// 3. detach (releasing last session triggers detach RPC; its reply emits no target lifecycle)
 				const detachCmd = sendCommand(bridge, callerConn, "Target.detachFromTarget", { sessionId: page });
 				await flush();
 				expect(caller.messages.filter(message => message.id === detachCmd)).toEqual([
@@ -5746,13 +5629,13 @@ describe("RelayBridge retained-state inventory", () => {
 				const detachRpc = ext.pending("detach")[0]!;
 				expect(detachRpc.tabId).toBe(2);
 				await deliverRpcResult(bridge, ext, detachRpc, { ok: true, result: {} });
-				// 5. ungroup (closing claimant triggers ungroup RPC; its reply emits no target lifecycle)
+				// 4. ungroup (closing claimant triggers ungroup RPC; its reply emits no target lifecycle)
 				bridge.cdpClosed(callerConn);
 				await flush();
 				const ungroupRpc = ext.pending("ungroup")[0]!;
 				expect(ungroupRpc.tabIds).toEqual([2]);
 				await deliverRpcResult(bridge, ext, ungroupRpc, { ok: true, result: {} });
-				// 6. removeTab (Target.closeTarget reply carries no tab snapshot; tab lifecycle waits for tabRemoved)
+				// 5. removeTab (Target.closeTarget reply carries no tab snapshot; tab lifecycle waits for tabRemoved)
 				const closer = new FakeCdpSocket();
 				const closerConn = bridge.cdpConnected(closer);
 				await flush();
@@ -5766,7 +5649,7 @@ describe("RelayBridge retained-state inventory", () => {
 				expect(closer.messages.filter(message => message.id === closeId)).toEqual([
 					{ id: closeId, result: { success: true } },
 				]);
-				// None of the six replies emitted any target lifecycle notification.
+				// None of the five replies emitted any target lifecycle notification.
 				expect(
 					d.messages.slice(dLifecycleStart).filter(message => LIFECYCLE_METHODS.includes(String(message.method))),
 				).toEqual([]);
@@ -6232,7 +6115,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 		},
 	);
 
-	it("retires an explicitly refused current target only for clients that knew it", async () => {
+	it("retires an explicitly refused current target without notifying a non-discovering client", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
@@ -8569,7 +8452,6 @@ describe("RelayBridge acquired-candidate lifetimes", () => {
 		await expectPageUsable(bridge, ext, y, yc, fresh);
 	});
 
-	// Corrected-head guards: no candidate implementation existed at S.
 	it.each([{ shape: "a" }, { shape: "b" }, { shape: "c" }, { shape: "d" }] as const)(
 		"consumes an obsolete candidate when Chrome ends the attachment ($shape)",
 		async ({ shape }) => {
@@ -9724,13 +9606,10 @@ describe("RelayBridge physical-operation and send inventories", () => {
 		}
 	});
 
-	// SA1 walks the synchronous guards, the throwing-send hook cleanup, and every entry assigned to SA1
-	// in table v10's "Authority inheritance and bounded entries" table (reusing dedicated schedules through
-	// shared helpers where applicable). Additional async sites bind dedicated rows: CS1 -> SA2; CS4 -> SA6/SA7;
-	// CS7 -> SA4; CS8 -> SA3/SA5; CS11 -> S1/S4 and their changed-run rows. The nine keyed release triggers
-	// bind V2, K10, B13 2a, N1, V8, B13 5a, K14, B13 S3 and the retained last-client cleanup respectively.
-	// The U:line entries are the upstream-only send sites that go through the fence on U (a29f7a2), which S lacks: a
-	// causal cell where the fence changes what is sent, its entry naming its first failure at U, else a guard cell.
+	// SA1 covers synchronous guards, throwing-send cleanup and shared authority schedules.
+	// Additional async sites have dedicated rows: CS1 -> SA2; CS4 -> SA6/SA7; CS7 -> SA4;
+	// CS8 -> SA3/SA5; CS11 -> S1/S4 and their changed-run rows. The nine keyed release triggers
+	// bind V2, K10, B13 2a, N1, V8, B13 5a, K14, B13 S3 and the last-client cleanup respectively.
 	const currentSites: Array<{
 		site:
 			| "CS6 activate"
@@ -9757,121 +9636,80 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			| "U:3080 PDF download"
 			| "U:3123 nameDownload"
 			| "U:2723 #releaseAutoAttach";
-		firstFailureAtS: string;
 	}> = [
 		{
 			site: "CS6 activate",
-			firstFailureAtS: "guard, passes at S (no await between S:1624-1627 capture and S:1628 activateTab send)",
 		},
 		{
 			site: "CS13 explicit close",
-			firstFailureAtS: "guard, passes at S (no await between S:1614-1620 capture and S:2415 removeTab send)",
 		},
 		{
 			site: "CS13 hello drain",
-			firstFailureAtS: "guard, passes at S (no await between S:885-886 drain capture and S:2415 removeTab send)",
 		},
 		{
 			site: "CS5 reconnect child",
-			firstFailureAtS:
-				"guard, passes at S (bounded child captures connected instance after S:1559-1560 before S:1570 createTab send)",
 		},
 		{
 			site: "throwing send",
-			// Predicted result at S: S:2377-2396 creates the timeout and inserts the pending RPC entry before
-			// inst.socket.send throws without cleanup, leaving both behind. The entry blocks the idle
-			// updateExtension, so the updater assertion fails first. The timer assertion after it carries a
-			// leaked timer: a timer-only leak (entry cleaned, timer kept) passes the updater assertion and fails there.
-			firstFailureAtS:
-				"S:2377-2396 leaves pending RPC entry and timer after socket.send throws, blocking idle updateExtension (updater assertion fails first); a timer-only leak (entry cleaned, timer kept) fails first at the timer assertion: an RPC timer not passed to clearTimeout by the time its request's error settled",
+			// A leaked pending entry blocks idle updateExtension. A timer-only leak must still fail the timer assertion
+			// after the request's error settles.
 		},
 		{
 			site: "CS10 queued RUN invalidation",
-			firstFailureAtS: "guard, passes at S (corrected-head invalidation guard; S7-run carries S:2107 detach)",
 		},
 		{
 			site: "CS2/CS3 Runtime leg 2 and #send",
-			firstFailureAtS: "S:1230 through #send at S:1248 sends Runtime.enable for stale tabId 2 into run-2",
 		},
 		{
 			site: "CS13 S:1572 late create",
-			firstFailureAtS: "S:1572 through #closeTab at S:2415 sends removeTab for stale tabId 2 into run-2",
 		},
 		{
 			site: "CS13 S:1592 departed creator",
-			firstFailureAtS: "S:1592 through #closeTab at S:2415 sends removeTab for stale tabId 9 into run-2",
 		},
 		{
 			site: "S:1600/S:1602 created-tab attach and cleanup",
-			firstFailureAtS: "S:1602 after S:1600 attach refusal sends removeTab at S:2415 for stale tabId 2 into run-2",
 		},
 		{
 			site: "CS9 release",
-			firstFailureAtS: "S:2107 sends detach for stale tabId 2 into run-2 (and after explicit tabRemoved)",
 		},
 		{
 			site: "CS13 sixth post-rejection drain",
-			firstFailureAtS:
-				"S:882-887 drains before S:2416-2419 queues closeOnHello and S lacks the post-rejection replacement drain, so replacement socket sends no removeTab retry for tabId 2",
 		},
 		{
 			site: "S:873 hello reattach continuation",
-			firstFailureAtS:
-				"S:873 through #sendSwitch at S:2182 sends Emulation.setFocusEmulationEnabled for stale tabId 2 to the replacement tab",
 		},
 		{
 			site: "S:2268 discard/revival retry",
-			firstFailureAtS: "S:2268 through #attach at S:2241 sends a retry attach for stale tabId 2 into run-2",
 		},
 		{
 			site: "CS10 replacement switch repair",
-			firstFailureAtS:
-				"S:859-864 reads unsettledSwitches before S:776 rejection settles S:2183/S:1145, so replacement hello sends no Emulation.setFocusEmulationEnabled repair for tabId 2",
 		},
 		{
 			site: "U:1803 queued overlay action",
-			firstFailureAtS:
-				"upstream-only; at U, U:1800-1803 reads the socket only as the queued unmount runs, after a new socket failed the mount ahead of it, and sends overlay unmount for tabId 2 on the replacement socket",
 		},
 		{
 			site: "U:1653 #sendAroundOverlay capture",
-			firstFailureAtS:
-				"upstream-only; at U, U:1653 sends through #send at U:1508 on the socket current after the U:1767-1769 hide wait, so a new socket that failed the hide gets the old socket's Page.captureScreenshot",
 		},
 		{
 			site: "U:1621 input frame",
-			firstFailureAtS:
-				"upstream-only; at U, U:1621 sends the input frame on the socket current once Chrome's answer resumes the command: the replacing hello rejects only unanswered RPCs (U:959) and remounts the claimed tab's overlay (U:1025, U:1059), so the new socket gets the old command's input",
 		},
 		{
 			site: "U:2034 navigateTab",
-			firstFailureAtS:
-				"guard, upstream-only, passes at U (no await between the U:2017 tab lookup and the U:2034 send)",
 		},
 		{
 			site: "U:2947/U:2995 allowDownloads",
-			firstFailureAtS:
-				"upstream-only; at U, U:2947 sends the wait's allowDownloads on the socket current after the U:2936 naming-switch wait, so a new socket that failed the switch gets the old socket's request (U:2995 is a guard: no await before its send)",
 		},
 		{
 			site: "U:3015 nameDownloads",
-			firstFailureAtS:
-				"guard, upstream-only, passes at U (no await between the U:3005-3006 instance read and the U:3015 send)",
 		},
 		{
 			site: "U:3080 PDF download",
-			firstFailureAtS:
-				"guard, upstream-only, passes at U (no await between the U:3075-3078 tab and instance reads and the U:3080 send)",
 		},
 		{
 			site: "U:3123 nameDownload",
-			firstFailureAtS:
-				"guard, upstream-only, passes at U (no await between the U:3104 download report and the U:3123 send)",
 		},
 		{
 			site: "U:2723 #releaseAutoAttach",
-			firstFailureAtS:
-				"upstream-only; at U, U:2720-2723 reads the tab and socket only as the queued release runs, after a new socket failed the arming ahead of it, and sends a sessionless peer's Target.setAutoAttach release for tabId 2 on the replacement socket",
 		},
 	];
 	/** bridge.ts `RPC_TIMEOUT_MS`: the deadline `#rpc` registers for both throwing requests of the cell below. */
@@ -9921,7 +9759,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 	}
 	/** What an extension that draws the page overlay says in its hello. */
 	const OVERLAY_HELLO = { overlayProtocol: 1 };
-	/** What an extension that tracks downloads at U's protocol says in its hello. */
+	/** What an extension that tracks downloads says in its hello. */
 	const DOWNLOADS_HELLO = { downloadsProtocol: 2 };
 	/**
 	 * {@link connectInstanceEach} for browser run "run-1" with {@link helloFrame}'s capability `fields`: connect, drain,
@@ -9940,9 +9778,8 @@ describe("RelayBridge physical-operation and send inventories", () => {
 	}
 	it.each(currentSites)("sends only with current authority ($site)", async ({ site }) => {
 		if (site === "throwing send") {
-			// Contract: when socket.send throws after hook admission, clear the timer and pending entry,
-			// reject, and leave no phantom committed record. At S:2377-2396 the pending entry and timer leak,
-			// so idle updateExtension stays blocked and the abandoned timer rejects later.
+			// When socket.send throws after hook admission, clear the timer and pending entry,
+			// reject, and leave no phantom committed record that could block idle updateExtension.
 			jest.useFakeTimers();
 			const timers = spyOnRequestTimers();
 			const unhandled: unknown[] = [];
@@ -9977,7 +9814,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 				const detachId = sendCommand(bridge, cc, "Target.detachFromTarget", { sessionId: page });
 				await flush();
 				expect(c.messages.filter(message => message.id === detachId)).toEqual([{ id: detachId, result: {} }]);
-				// The committed detach swallows its error (S:2109); its rejection has settled within the drain above.
+				// The committed detach swallows its error; its rejection has settled within the drain above.
 				timers.settled();
 				bridge.cdpClosed(cc);
 				await flush();
@@ -9985,10 +9822,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 				expect(calls).toEqual([extensionId]);
 				// Only each request's RPC deadline (delay RPC_TIMEOUT_MS) is asserted on. Ignored: timers created outside
 				// the two recorded windows (setup's attach RPC, the later fresh operation) and any other timer inside them
-				// with another delay. None is the throwing request's own deadline: S's other timers are the late-result
-				// expiry (LATE_RPC_KEEP_MS, armed only when a timed-out request has a late-result handler), the
-				// reconnect wait (AFFINE_RECONNECT_WAIT_MS, new tabs only) and the detach-report wait (Bun.sleep, not
-				// setTimeout). Vacuity guard: each throwing request registered its RPC deadline inside its window.
+				// with another delay. Each throwing request must register its own RPC deadline inside its window.
 				expect(timers.observed.map(({ request, rpcTimers }) => ({ request, registered: rpcTimers > 0 }))).toEqual([
 					{ request: "Page.enable", registered: true },
 					{ request: "Target.detachFromTarget", registered: true },
@@ -10139,8 +9973,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			return;
 		}
 		if (site === "S:873 hello reattach continuation") {
-			// Compact SA1-only schedule (B13 1a answers oldAttach with failure to test S:869 #onTabDetached,
-			// whereas S:873 runs on oldAttach success with a held switch).
+			// SA1: unlike B13's old-reattach failure, this continuation succeeds with a held switch.
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const original = tab({ tabId: 2, url: "https://example.com/original" });
@@ -10332,7 +10165,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
 			await flush();
-			// OMP.allowDownloads (U:2995): each connected browser's request goes out as the command arrives.
+			// OMP.allowDownloads: each connected browser's request goes out as the command arrives.
 			const origin = "https://example.com";
 			const setting = { origin, setting: "allow", changed: true };
 			const allow = sendCommand(bridge, cc, "OMP.allowDownloads", { origin });
@@ -10343,7 +10176,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			expect(c.messages.filter(message => message.id === allow)).toEqual([
 				{ id: allow, result: { settings: [setting] } },
 			]);
-			// OMP.armDownloads (U:2947): a wait's setting goes out after the naming switch's answer. A new socket fails the
+			// OMP.armDownloads: a wait's setting goes out after the naming switch's answer. A new socket fails the
 			// switch: the setting the old socket's command asked for must not reach the new one.
 			const arm = sendCommand(bridge, cc, "OMP.armDownloads", {
 				targetId: targetId(2),
@@ -10572,7 +10405,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			await answerCapturedRpc(bridge, back, create[0]!, { ok: true, result: { tab: tab({ tabId: 9 }) } });
 			expect(c.messages.filter(message => message.id === id)).toEqual([{ id, result: { targetId: targetId(9) } }]);
 			await expectPageUsable(bridge, back, c, cc, page);
-		} else {
+		} else if (site === "CS10 queued RUN invalidation") {
 			const page = await attachPageEach(bridge, ext, c, cc, 2, "chrome/run-1");
 			await setSwitch(bridge, ext, cc, page, FOCUS, true);
 			sendCommand(bridge, cc, FOCUS, { enabled: false, testCommand: "old-tail" }, page);
@@ -10593,6 +10426,8 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			for (const rpc of obsolete) await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
 			expect(ext.rpcs("send").slice(start)).toEqual([]);
 			await expectPageUsable(bridge, ext, c, cc, fresh);
+		} else {
+			throw new Error(`Unknown currentSites scenario: ${site}`);
 		}
 	});
 });
@@ -10824,14 +10659,11 @@ describe("RelayBridge complete-round continuations", () => {
 	}
 
 	/**
-	 * CR2's two lifts U makes beyond navigation (`Ub:2371-2373`, `Ub:1257-1260`): a page-caused refusal lifted by a
-	 * load-state change or a claim makes every attach answer already in flight stale, or one refused after the lift
-	 * bars the tab again. Attach A is first refused over another extension's frame.
-	 * `load-state`: a load-state change lifts that refusal, a fresh attach B goes out, and a second load-state change,
-	 * which lifts again because the refusal was the page's, comes before B is refused.
-	 * `claim`: a same-socket hello while A waits ends A's attempt at U (`Ub:1021`) but not its RPC, so B goes out beside
-	 * A; A is refused, then a worker's claim lifts that refusal before B is refused. P2 keeps A's attempt across a
-	 * same-socket hello and joins B to it, so there no second attach goes out and none is answered after the claim.
+	 * CR2: a load-state change or a claim lifts a page-caused refusal and invalidates older attach answers.
+	 * `load-state`: refuse A over another extension's frame, lift that refusal, start B, then change load-state
+	 * again before B is refused.
+	 * `claim`: a same-socket hello keeps A's attempt, so B joins it. Refuse A, then let a worker's claim lift the
+	 * refusal. If a separate B attempt was sent, answer it only after the claim; joined attempts leave none to answer.
 	 */
 	async function expectLiftedRefusalIgnored(lift: "load-state" | "claim") {
 		const original = tab({ tabId: 2, url: "https://example.com/original", status: "complete" });
@@ -10887,7 +10719,7 @@ describe("RelayBridge complete-round continuations", () => {
 		{ consumer: "create" },
 		{ consumer: "load-state" },
 		{ consumer: "claim" },
-	] as const)("does not apply an old attach refusal after navigation ($consumer)", async ({ consumer }) => {
+	] as const)("ignores old attach refusals after navigation or a refusal lift ($consumer)", async ({ consumer }) => {
 		if (consumer === "load-state" || consumer === "claim") await expectLiftedRefusalIgnored(consumer);
 		else await expectNavigatedRefusalIgnored(consumer);
 	});
@@ -11116,18 +10948,8 @@ describe("RelayBridge complete-round continuations", () => {
 	const throwingSendConsumers: Array<{ consumer: "explicit" | "initial" | "hello" | "helper" | "create" }> = (
 		["explicit", "initial", "hello", "helper", "create"] as const
 	).map(consumer => ({ consumer }));
-	// AF1, plan v15. Source prediction, not a run result. At C every cell first fails at a false-refusal assertion: C's
-	// #rpc cleans up the throwing send and rejects with its raw error (C bridge.ts:3434-3441), and the attach rejection
-	// handler stores that error as Chrome's refusal (C bridge.ts:3176-3186, written at :3184-3185), which hides the
-	// target (:3294-3299). Explicit and initial then fail at zero Target.targetDestroyed (:1887-1888, :1840-1843), hello
-	// at its retained held session (reattach_failed, :2457-2460), helper at zero Target.targetDestroyed (:2431-2435),
-	// create at not "Chrome refused to attach" (:2147-2150). At S, no credit and no blame: the throw leaves the non-async
-	// #rpc (S bridge.ts:2390-2403) before #attach chains its handlers (S bridge.ts:2241-2253), so no refusal is written
-	// (S bridge.ts:2257) and the RPC's timer and pending entry leak. Explicit first fails at the uncleared deadline;
-	// initial at its reply (S bridge.ts:1066-1068 answers the raw error); hello at the armed throw, which never fires
-	// (extClosed cleared attached at S bridge.ts:631, and S bridge.ts:867 reattaches only a tab seen attached). Helper
-	// and create leave S bridge.ts:1903's rejection unhandled; their own first assertion failures are the uncleared
-	// deadline and the owned-tab close (the raw error leaves the handler at S bridge.ts:1600, before S bridge.ts:1602).
+	// AF1: a throwing attach send must clear its RPC deadline and pending entry without storing a Chrome refusal.
+	// Preserve existing targets and sessions; a failed create still closes its own unreturned tab.
 	describe("AF1 throwing attach send", () => {
 		// bun ends a cell that fails on an unhandled rejection while its body still runs: the next case waits for that
 		// body, so its finally restores the clock, the timer spy and the listener before any later case starts.
@@ -11348,9 +11170,7 @@ describe("RelayBridge complete-round continuations", () => {
 		return { bridge, ext, c, a, b, start };
 	}
 
-	// AF2, plan v15. Source prediction, not a run result: fails at S and at C at A's not "B-error" assertion. A's success
-	// answer comes after a Chrome detach invalidated it, and that branch returns the tab's current refusal, which B wrote
-	// after the navigation: S bridge.ts:2245-2246, C bridge.ts:3153-3159.
+	// AF2: a detached attempt keeps its own cause, not the newer refusal written after navigation.
 	it("does not borrow a newer attach refusal for an older detached attempt", async () => {
 		const { bridge, ext, c, a, b, start } = await attachAcrossDetachAndRefusal("replaced_with_devtools");
 		// Finish an erroneous cleanup by its own id, so a pending one cannot hide behind the assertions below.
@@ -11369,9 +11189,7 @@ describe("RelayBridge complete-round continuations", () => {
 		expect(errorMessage(c, a)).toContain("Chrome detached the tab during the attach");
 	});
 
-	// AF2-cancel, plan v15. Source prediction, not a run result: fails at S and at C at A's not "B-error" assertion, at
-	// the same read (S bridge.ts:2245-2246, C bridge.ts:3153-3159): the navigation clears the user cancel's refusal, and
-	// B's refusal replaces it before A's answer.
+	// AF2-cancel: navigation lifts the user cancellation, but a later refusal must not replace the old attempt's cause.
 	it("preserves user-cancel cause on a detached attach attempt without borrowing a later refusal", async () => {
 		const { c, a, b } = await attachAcrossDetachAndRefusal("canceled_by_user");
 		expectCommandError(c, b);

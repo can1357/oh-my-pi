@@ -1597,8 +1597,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension socket", () => {
 			await ext.whenPassed(frame => frame.t === "tabRemoved" && frame.tabId === tabId);
 			ext.release();
 			const reply = await creating;
-			expect(reply).toBeDefined();
 			expect(reply.error?.message).toBeDefined();
+			expect(typeof reply.error?.code).toBe("number");
+			expect(typeof reply.error?.message).toBe("string");
 			expect(reply.result?.targetId).toBeUndefined();
 			expect(fixture.server.bridge.listTargets().map(target => chromeTabId(target.id))).not.toContain(tabId);
 		});
