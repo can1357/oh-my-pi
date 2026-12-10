@@ -677,66 +677,69 @@ impl GitRepo {
 		if options.rev.is_none() && options.base.is_none() && self.head_sha()?.is_none() {
 			return Ok(Vec::new());
 		}
-		if self.is_reftable() {
-			let mut args = vec![
-				"log".to_owned(),
-				"--no-show-signature".to_owned(),
-				"-z".to_owned(),
-				format!("--max-count={}", options.limit),
-				"--format=%H%x00%h%x00%an%x00%aI%x00%s".to_owned(),
-			];
-			if let Some(needle) = options.grep.as_deref().filter(|s| !s.is_empty()) {
-				args.push("--fixed-strings".to_owned());
-				args.push("-i".to_owned());
-				args.push(format!("--grep={needle}"));
-			}
-			args.push("--end-of-options".to_owned());
-			let rev_spec = match (&options.base, &options.rev) {
-				(Some(base), Some(rev)) => format!("{base}..{rev}"),
-				(Some(base), None) => format!("{base}..HEAD"),
-				(None, Some(rev)) => rev.clone(),
-				(None, None) => "HEAD".to_owned(),
-			};
-			args.push(rev_spec);
-			args.push("--".to_owned());
-			if let Some(path) = options
-				.path
-				.as_deref()
-				.map(|p| p.trim_matches('/'))
-				.filter(|p| !p.is_empty())
-			{
-				args.push(literal_pathspec(path));
-			}
-			let raw = cli_text_owned(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
-			if super::cli::is_truncated(&raw) {
-				return Err(Error::OutputTooLarge {
-					operation: "logCommits",
-					limit:     super::cli::OUTPUT_LIMIT_BYTES,
-				});
-			}
-			let mut out = Vec::new();
-			let mut fields = raw.split('\0');
-			while let Some(sha) = fields.next() {
-				if sha.is_empty() {
-					continue;
+		let mut args = vec![
+			"log".to_owned(),
+			"--no-show-signature".to_owned(),
+			"-z".to_owned(),
+			format!("--max-count={}", options.limit),
+			"--format=%H%x00%h%x00%an%x00%aI%x00%s".to_owned(),
+		];
+		if let Some(needle) = options.grep.as_deref().filter(|s| !s.is_empty()) {
+			args.push("--fixed-strings".to_owned());
+			args.push("-i".to_owned());
+			args.push(format!("--grep={needle}"));
+		}
+		args.push("--end-of-options".to_owned());
+		let rev_spec = match (&options.base, &options.rev) {
+			(Some(base), Some(rev)) => format!("{base}..{rev}"),
+			(Some(base), None) => format!("{base}..HEAD"),
+			(None, Some(rev)) => rev.clone(),
+			(None, None) => "HEAD".to_owned(),
+		};
+		args.push(rev_spec);
+		args.push("--".to_owned());
+		if let Some(path) = options
+			.path
+			.as_deref()
+			.map(|p| p.trim_matches('/'))
+			.filter(|p| !p.is_empty())
+		{
+			args.push(literal_pathspec(path));
+		}
+		match cli_text_owned(self.root(), &args, super::cli::COMMAND_TIMEOUT) {
+			Ok(raw) => {
+				if super::cli::is_truncated(&raw) {
+					return Err(Error::OutputTooLarge {
+						operation: "logCommits",
+						limit:     super::cli::OUTPUT_LIMIT_BYTES,
+					});
 				}
-				let Some(short_sha) = fields.next() else {
-					break;
-				};
-				let Some(author_name) = fields.next() else {
-					break;
-				};
-				let Some(date) = fields.next() else { break };
-				let Some(subject) = fields.next() else { break };
-				out.push(LogEntry {
-					sha:         sha.to_owned(),
-					short_sha:   short_sha.to_owned(),
-					author_name: author_name.to_owned(),
-					date:        date.to_owned(),
-					subject:     subject.trim_end_matches(['\r', '\n']).to_owned(),
-				});
-			}
-			return Ok(out);
+				let mut out = Vec::new();
+				let mut fields = raw.split('\0');
+				while let Some(sha) = fields.next() {
+					if sha.is_empty() {
+						continue;
+					}
+					let Some(short_sha) = fields.next() else {
+						break;
+					};
+					let Some(author_name) = fields.next() else {
+						break;
+					};
+					let Some(date) = fields.next() else { break };
+					let Some(subject) = fields.next() else { break };
+					out.push(LogEntry {
+						sha:         sha.to_owned(),
+						short_sha:   short_sha.to_owned(),
+						author_name: author_name.to_owned(),
+						date:        date.to_owned(),
+						subject:     subject.trim_end_matches(['\r', '\n']).to_owned(),
+					});
+				}
+				return Ok(out);
+			},
+			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {},
+			Err(err) => return Err(err),
 		}
 		let repo = self.gix()?;
 		let rev_name = options.rev.as_deref().unwrap_or("HEAD");
@@ -783,7 +786,11 @@ impl GitRepo {
 			.map(|p| p.trim_matches('/'))
 			.filter(|p| !p.is_empty());
 		let mut out = Vec::new();
-		for item in walk {
+		const MAX_IN_PROCESS_LOG_SCAN: usize = 50_000;
+		for (scanned, item) in walk.enumerate() {
+			if scanned >= MAX_IN_PROCESS_LOG_SCAN {
+				break;
+			}
 			let info = item.map_err(|err| Error::backend("git log", err))?;
 			let commit = repo
 				.find_commit(info.id)
