@@ -36,6 +36,7 @@ import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { findCredential } from "../web/search/providers/utils";
 import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
+import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
 import { parseTailCount } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
@@ -370,7 +371,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		// selection kept 8/30 pages' required content, full 18/30.
 		mode: raw ? undefined : "full",
 		hidden: "reachable",
-		browser: !raw,
+		browser: !raw && cfgBrowserEnabled.get(session.settings),
 		sites: !raw,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),

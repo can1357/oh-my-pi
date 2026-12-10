@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- URL reads no longer launch a headless browser when `browser.enabled` is off ([#22403](https://github.com/can1357/oh-my-pi/issues/22403), [#22427](https://github.com/can1357/oh-my-pi/pull/22427) by [@Yahiro025](https://github.com/Yahiro025))
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes
