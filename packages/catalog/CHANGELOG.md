@@ -6,6 +6,10 @@
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Added
+
+- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames when `snapcompact.toolResults` is on.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
