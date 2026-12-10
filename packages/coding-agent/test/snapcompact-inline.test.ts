@@ -269,6 +269,13 @@ describe("SnapcompactInlineTransformer", () => {
 		const haiku = await transformer().transform(context, makeModel({ id: "claude-haiku-5-5" }));
 		expect(haiku.messages[1]).toBe(context.messages[1]);
 		expect(haiku.messages.map(imaged)).toEqual([false, false, true]);
+		const carbon = await transformer().transform(context, getBundledModel("google-ai-ultra", "gemini-4-carbon")!);
+		expect(carbon.messages.map(imaged)).toEqual([false, true, true]);
+		const neonModel = getBundledModel("google-ai-ultra", "gemini-4-neon")!;
+		const neon = await transformer().transform(context, neonModel);
+		expect(neon.messages[1]).toBe(context.messages[1]);
+		const prefixedNeon = await transformer().transform(context, { ...neonModel, id: "acme-carbon/gemini-4-neon" });
+		expect(prefixedNeon.messages[1]).toBe(context.messages[1]);
 	});
 
 	describe("read results", () => {

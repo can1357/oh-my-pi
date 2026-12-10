@@ -115,6 +115,16 @@ class "gemini" {
 	revision ">=4 <5" {
 		fold-user-after-tool-result #true
 	}
+	// On Google AI Ultra (Interactions API), Gemini 4 Carbon edits from imaged
+	// `read` results within 2 misses over 80 attempts (1 per 40; 77/80 vs 79/80
+	// text at 2048px, 82.6% fewer input tokens); Neon missed the strict bar
+	on "google-ai-ultra" {
+		on-api "google-interactions" {
+			models "gemini-4-carbon" {
+				snapcompact-image-reads #true
+			}
+		}
+	}
 	// Gemini 4 models decode past one 65,536-token streaming segment only when
 	// the request's `maxOutputTokens` is larger (up to 1,048,576 minus input);
 	// the provider then follows Google's continuation tokens. The reported caps
