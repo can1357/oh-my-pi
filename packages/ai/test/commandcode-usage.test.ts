@@ -184,7 +184,10 @@ describe("command code usage provider", () => {
 				},
 			},
 		],
-		["subscription lookup fails", { ...WINDOWED_ROUTES, "/alpha/billing/subscriptions": { status: 500, body: "{}" } }],
+		[
+			"subscription lookup fails",
+			{ ...WINDOWED_ROUTES, "/alpha/billing/subscriptions": { status: 500, body: "{}" } },
+		],
 		[
 			"subscription route denies the key",
 			{ ...WINDOWED_ROUTES, "/alpha/billing/subscriptions": { status: 401, body: { success: false } } },
@@ -207,7 +210,11 @@ describe("command code usage provider", () => {
 		],
 	])("omits only the monthly limit when the grant or its billing period is unknown: %s", async (_name, routes) => {
 		const report = await fetchUsage(routes);
-		expect(report!.limits.map(limit => limit.id)).toEqual(["commandcode:5h", "commandcode:7d", "commandcode:balance"]);
+		expect(report!.limits.map(limit => limit.id)).toEqual([
+			"commandcode:5h",
+			"commandcode:7d",
+			"commandcode:balance",
+		]);
 	});
 
 	it.each<[number, UsageStatus]>([
@@ -259,18 +266,15 @@ describe("command code usage provider", () => {
 	});
 
 	it("keeps a spent monthly grant from hard-blocking a credential with purchased credits", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: {
-						credits: { monthlyCredits: 0, monthlyCreditsGranted: 70, purchasedCredits: 25 },
-						windowLimits: { fiveHour: { used: 4, cap: 10 }, weekly: { used: 3, cap: 100 } },
-					},
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": {
+				body: {
+					credits: { monthlyCredits: 0, monthlyCreditsGranted: 70, purchasedCredits: 25 },
+					windowLimits: { fiveHour: { used: 4, cap: 10 }, weekly: { used: 3, cap: 100 } },
 				},
-			}),
-		);
+			},
+		});
 		const monthly = report!.limits.find(limit => limit.id === "commandcode:monthly");
 		expect(isUsageLimitReached(monthly ? [monthly] : [])).toBe(true);
 		expect(isUsageLimitReached(scopedUsageLimits(commandCodeRankingStrategy, report!, {}))).toBe(false);
