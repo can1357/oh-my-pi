@@ -37,6 +37,7 @@ describe("managed-skills primitives", () => {
 		await removeWithRetries(tempHome);
 	});
 
+	const origin: ManagedSkillOrigin = { generator: "manage_skill" };
 	const skillFile = (name: string) => path.join(getManagedSkillsDir(), name, "SKILL.md");
 	const exists = (file: string) => Bun.file(file).exists();
 	const parseSkill = async (name: string) =>
@@ -46,8 +47,8 @@ describe("managed-skills primitives", () => {
 		name: string,
 		body = "b",
 		description = "d",
-		origin: ManagedSkillOrigin = { generator: "manage_skill" },
-	) => writeManagedSkill({ action, name, description, body, origin });
+		writeOrigin: ManagedSkillOrigin = origin,
+	) => writeManagedSkill({ action, name, description, body, origin: writeOrigin });
 	/** A scratch directory inside the temp home (removed with it). */
 	const outsideDir = (name: string) => fs.mkdtemp(path.join(tempHome, `${name}-`));
 
@@ -221,6 +222,93 @@ describe("managed-skills primitives", () => {
 			expect(updated).toContain("replaced");
 			expect(updated).not.toContain("original");
 			await expect(write("update", "missing")).rejects.toThrow(/does not exist/);
+		});
+
+		it("strips a frontmatter block the body leads with, keeping the explicit name and description", async () => {
+			const body = "---\nname: other-name\ndescription: From the body.\n---\n\n# Foo\n\nSteps.";
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Explicit.", body });
+			const content = await Bun.file(skillFile("foo")).text();
+			expect(content.match(/^---$/gm)).toHaveLength(2);
+			const parsed = parseFrontmatter(content, { source: "test" });
+			expect(parsed.frontmatter.name).toBe("foo");
+			expect(parsed.frontmatter.description).toBe("Explicit.");
+			expect(parsed.body).toBe("# Foo\n\nSteps.");
+		});
+
+		it("never takes the description from a stripped body block", async () => {
+			const body = "---\ndescription: From the body.\n---\nnew";
+			await expect(writeManagedSkill({ origin, action: "create", name: "foo", body })).rejects.toThrow(
+				/requires both/,
+			);
+			expect(await exists(skillFile("foo"))).toBe(false);
+
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Stored.", body });
+			// A body-only update strips the block but keeps the stored description.
+			await writeManagedSkill({
+				origin,
+				action: "update",
+				name: "foo",
+				body: "---\nname: foo\ndescription: Replaced.\n---\nnewer",
+			});
+			const parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Stored.");
+			expect(parsed.body).toBe("newer");
+		});
+
+		it("keeps a leading horizontal rule, including one followed by a colon-bearing Setext heading", async () => {
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Old.", body: "old" });
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "---\n\nAfter a rule." });
+			let parsed = await parseSkill("foo");
+			expect(parsed.body).toBe("---\n\nAfter a rule.");
+
+			const setext = "---\n\nStatus: ready\n---\n\n# Steps";
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: setext });
+			parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Old.");
+			expect(parsed.body).toBe(setext);
+
+			await writeManagedSkill({ origin, action: "create", name: "bar", description: "Bar.", body: setext });
+			parsed = await parseSkill("bar");
+			expect(parsed.body).toBe(setext);
+		});
+
+		it("a description-only update keeps the stored body's CRLF line endings", async () => {
+			const body = "# Foo\r\n\r\nStep one.\r\nStep two.";
+			await writeManagedSkill({ origin, action: "create", name: "foo", description: "Old.", body });
+			expect(await Bun.file(skillFile("foo")).text()).toEndWith(`\n${body}\n`);
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "New." });
+			const raw = await Bun.file(skillFile("foo")).text();
+			expect(raw).toEndWith(`\n${body}\n`);
+			expect(parseFrontmatter(raw, { source: "test" }).frontmatter.description).toBe("New.");
+		});
+
+		it("partial updates keep the stored field the call leaves out", async () => {
+			await writeManagedSkill({
+				origin,
+				action: "create",
+				name: "foo",
+				description: "When to foo.",
+				body: "# Foo\nv1",
+			});
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "When fooing." });
+			let parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("When fooing.");
+			expect(parsed.body).toBe("# Foo\nv1");
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "# Foo\nv2" });
+			parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("When fooing.");
+			expect(parsed.body).toBe("# Foo\nv2");
+
+			await expect(writeManagedSkill({ origin, action: "update", name: "foo" })).rejects.toThrow(/requires/);
+			await expect(writeManagedSkill({ origin, action: "create", name: "baz", body: "b" })).rejects.toThrow(
+				/requires both/,
+			);
+			await expect(writeManagedSkill({ origin, action: "update", name: "missing", body: "b" })).rejects.toThrow(
+				/does not exist/,
+			);
 		});
 
 		it.each([
