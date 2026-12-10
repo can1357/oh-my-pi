@@ -60,6 +60,15 @@ async function list(dir: string): Promise<fs.Dirent[]> {
 	}
 }
 
+/** Whether `file` itself is a symlink; a path that cannot be read is not. */
+function isSymlink(file: string): boolean {
+	try {
+		return fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+	} catch {
+		return false;
+	}
+}
+
 async function requireAbsent(file: string): Promise<void> {
 	if (await lstat(file)) throw new CliUsageError(`Destination already exists: ${file}`);
 }
@@ -180,6 +189,21 @@ async function readPointer(file: string): Promise<{ text: string; stat: fs.Stats
 	}
 }
 
+interface Pointer {
+	file: string;
+	text: string;
+	stat: fs.Stats;
+}
+
+/** Read every pointer in `dir` and hand it to `visit`, many at a time: a registry holds one small file per session. */
+async function forEachPointer(dir: string, visit: (pointer: Pointer) => Promise<void> | void): Promise<void> {
+	const entries = (await list(dir)).filter(entry => entry.isFile() && !entry.name.startsWith("."));
+	await mapWithConcurrencyLimit(entries, 16, async entry => {
+		const file = path.join(dir, entry.name);
+		await visit({ file, ...(await readPointer(file)) });
+	});
+}
+
 async function collectPointers(
 	journals: Map<string, Journal>,
 	rebase: MapPath,
@@ -187,13 +211,10 @@ async function collectPointers(
 ): Promise<TextEdit[]> {
 	const edits: TextEdit[] = [];
 	const custom = getCustomSessionFilesDir();
-	for (const marker of await list(custom)) {
-		if (!marker.isFile() || marker.name.startsWith(".")) continue;
-		const file = path.join(custom, marker.name);
-		const { text: stored, stat } = await readPointer(file);
-		const session = stored.trim();
+	await forEachPointer(custom, async ({ file, text, stat }) => {
+		const session = text.trim();
 		// Marker text is untrusted: a NUL byte cannot name any file.
-		if (!path.isAbsolute(session) || session.includes("\0")) continue;
+		if (!path.isAbsolute(session) || session.includes("\0")) return;
 		const target = moveFile(session);
 		if (target !== session) edits.push({ file, target: path.join(custom, hashPath(target)), text: target, stat });
 		if (!journals.has(session) && (await lstat(session))?.isFile()) {
@@ -202,22 +223,18 @@ async function collectPointers(
 			if (journal && typeof cwd === "string" && (rebase(cwd) !== cwd || target !== session))
 				journals.set(session, journal);
 		}
-	}
-	const terminal = getTerminalSessionsDir();
-	for (const pointer of await list(terminal)) {
-		if (!pointer.isFile() || pointer.name.startsWith(".")) continue;
-		const file = path.join(terminal, pointer.name);
-		const { text: raw, stat } = await readPointer(file);
+	});
+	await forEachPointer(getTerminalSessionsDir(), ({ file, text: raw, stat }) => {
 		const crumb = parseTerminalBreadcrumb(raw);
-		if (!crumb) continue;
+		if (!crumb) return;
 		const cwd = rebase(crumb.cwd);
 		const resolved = path.resolve(crumb.cwd, crumb.sessionFile);
 		const moved = moveFile(resolved);
-		if (cwd === crumb.cwd && moved === resolved) continue;
+		if (cwd === crumb.cwd && moved === resolved) return;
 		const session = path.isAbsolute(crumb.sessionFile) ? moved : path.relative(cwd, moved);
 		const [, , ...extra] = raw.split("\n");
 		edits.push({ file, target: file, text: [cwd, session, ...extra].join("\n"), stat });
-	}
+	});
 	return edits;
 }
 
@@ -440,12 +457,31 @@ export async function moveProject(
 	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
+	// Stores share few directories across many paths (and dead ones across many dangling pointers):
+	// resolve each directory once.
+	const physicalPaths = new Map<string, string>();
+	const physicalPath = (value: string) => resolveEquivalentPath(value, { throughMissing: true, cache: physicalPaths });
+	const rebasePhysical: MapPath = value => {
+		// A path resolves into a root only from a directory at or inside the root's parent, or through
+		// its own symlink: any other path keeps its spelling without a realpath of its leaf.
+		const resolved = path.resolve(value);
+		const dir = physicalPath(path.dirname(resolved));
+		const near = roots.some(
+			root => dir === path.dirname(root.from) || relativePathWithinNormalizedRoot(root.from, dir) !== null,
+		);
+		if (!near && !isSymlink(resolved)) return value;
+		const physical = physicalPath(value);
+		const mapped = mapPath(physical, ...roots);
+		return mapped === physical ? value : mapped;
+	};
+	// Stores repeat the same cwd across many sessions and rows.
+	const rebased = new Map<string, string>();
 	const rebase: MapPath = value => {
 		const lexical = mapPath(value, ...roots);
 		if (lexical !== value || !path.isAbsolute(value)) return lexical;
-		const physical = resolveEquivalentPath(value, { throughMissing: true });
-		const mapped = mapPath(physical, ...roots);
-		return mapped === physical ? value : mapped;
+		let result = rebased.get(value);
+		if (result === undefined) rebased.set(value, (result = rebasePhysical(value)));
+		return result;
 	};
 	const sessions = getSessionsDir();
 	const stores = [
@@ -459,7 +495,7 @@ export async function moveProject(
 		getCustomSessionFilesDir(),
 		...stores.map(([, file]) => file),
 	]) {
-		const canonical = resolveEquivalentPath(internal, { throughMissing: true });
+		const canonical = physicalPath(internal);
 		if (rebase(canonical) !== canonical) throw new CliUsageError("Cannot move the active OMP profile directory");
 	}
 
