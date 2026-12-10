@@ -540,13 +540,19 @@ describe("subagent runs routed into pooled workers", () => {
 			});
 			settings = Settings.isolated({ ...BASE_SETTINGS, "memory.backend": "supermemory" });
 			// The memory tools exist only with a configured backend; workers read it, never open a state from it.
-			const saved = { key: Bun.env.SUPERMEMORY_API_KEY, url: Bun.env.SUPERMEMORY_BASE_URL };
+			const saved = {
+				key: Bun.env.SUPERMEMORY_API_KEY,
+				url: Bun.env.SUPERMEMORY_BASE_URL,
+				namespace: Bun.env.SUPERMEMORY_NAMESPACE,
+			};
 			Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-routing-key";
 			Bun.env.SUPERMEMORY_BASE_URL = memoryServer.url.origin;
+			delete Bun.env.SUPERMEMORY_NAMESPACE;
 			cleanups.push(() => {
 				for (const [name, value] of [
 					["SUPERMEMORY_API_KEY", saved.key],
 					["SUPERMEMORY_BASE_URL", saved.url],
+					["SUPERMEMORY_NAMESPACE", saved.namespace],
 				] as const) {
 					if (value === undefined) delete Bun.env[name];
 					else Bun.env[name] = value;
@@ -638,7 +644,8 @@ describe("subagent runs routed into pooled workers", () => {
 			const rootB = memoryRoot("omp-root-b");
 			await goCold(home, rootB);
 			const again = await runSubagentFollowUpTurn({ id: "Mem", agent: MEMORY_AGENT, message: RECALL_TASK });
-			expect(again.output).toContain("Supermemory backend is not initialised for this session.");
+			// Without a parent state the worker offers no memory tool at all.
+			expect(again.output).toContain("Tool recall not found");
 			expect(searches).toEqual([`/ns/omp-root-a/search ${RECALL_QUERY}`]);
 		});
 

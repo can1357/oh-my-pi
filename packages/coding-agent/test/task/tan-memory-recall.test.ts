@@ -16,6 +16,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { supermemoryBackend } from "@oh-my-pi/pi-coding-agent/supermemory/backend";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
 
 const MEMORY = "The deploy host is alpha-7.";
@@ -103,7 +104,7 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 	const documents = new Map<string, string>();
 	const parentRetained = Promise.withResolvers<void>();
 	const forkRetained = Promise.withResolvers<void>();
-	const captureRetain = async (input: string | URL | Request, init?: RequestInit | BunFetchRequestInit) => {
+	const captureRetain = (input: string | URL | Request, init?: RequestInit) => {
 		const url = String(input);
 		if (!url.startsWith(`${apiUrl}/`)) throw new Error(`Unexpected request: ${url}`);
 		if (url.endsWith("/memories") && init?.method === "POST") {
@@ -115,8 +116,7 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		}
 		return Response.json({});
 	};
-	const fetchMock = Object.assign(captureRetain, { preconnect: globalThis.fetch.preconnect });
-	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(captureRetain));
 	let reply = "The parent deploy host is alpha-7.";
 	mockSessionStream(() => reply);
 	const parentStarted = Promise.withResolvers<void>();
@@ -171,18 +171,23 @@ async function supermemoryTan(beforeClone?: (parent: AgentSession) => void) {
 	using dir = TempDir.createSync("omp-tan-supermemory-recall-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
-	const saved = { key: Bun.env.SUPERMEMORY_API_KEY, url: Bun.env.SUPERMEMORY_BASE_URL };
+	const saved = {
+		key: Bun.env.SUPERMEMORY_API_KEY,
+		url: Bun.env.SUPERMEMORY_BASE_URL,
+		namespace: Bun.env.SUPERMEMORY_NAMESPACE,
+	};
 	Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-tan-key";
 	Bun.env.SUPERMEMORY_BASE_URL = "http://127.0.0.1:9";
+	delete Bun.env.SUPERMEMORY_NAMESPACE;
 	const recalls: string[] = [];
-	const serve = async (input: string | URL | Request) => {
+	const serve = (input: string | URL | Request) => {
 		const { pathname } = new URL(String(input));
 		if (pathname.endsWith("/profile") || pathname.endsWith("/search")) recalls.push(pathname);
 		if (pathname.endsWith("/profile")) return Response.json({ profile: { static: [], dynamic: [] } });
 		if (pathname.endsWith("/search")) return Response.json({ results: [{ id: "m1", memory: MEMORY }] });
 		return Response.json({ id: "d", status: "queued" });
 	};
-	vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(serve, { preconnect: globalThis.fetch.preconnect }));
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(serve));
 	const systemPrompts: string[][] = [];
 	mockSessionStream("alpha-7", (_model, context) => {
 		systemPrompts.push([...(context.systemPrompt ?? [])]);
@@ -231,6 +236,7 @@ async function supermemoryTan(beforeClone?: (parent: AgentSession) => void) {
 		for (const [name, value] of [
 			["SUPERMEMORY_API_KEY", saved.key],
 			["SUPERMEMORY_BASE_URL", saved.url],
+			["SUPERMEMORY_NAMESPACE", saved.namespace],
 		] as const) {
 			if (value === undefined) delete Bun.env[name];
 			else Bun.env[name] = value;
