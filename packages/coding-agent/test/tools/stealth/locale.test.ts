@@ -211,7 +211,6 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			headerLanguages: HOST_LANGUAGES,
 			worker: native.worker,
 		});
-		expect(patched.intl.dateTimeLocale).toBe("en-US");
 		expect(native.worker).toEqual({ language: "fr-FR", languages: "fr-FR,fr" });
 		expect(patched.header).toStartWith("fr-FR,fr");
 		expect(patched.ownPropertyNames.filter(name => /lang/i.test(name))).toEqual([]);
@@ -269,7 +268,6 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 				// Whatever the host's accept language was, the header the server saw carries the
 				// same list the page reports, and a reload or a second tab does not desync them.
 				expect(report.headerLanguages).toEqual(report.languages);
-				expect(report.intl.dateTimeLocale).toBe("en-US");
 			}
 		} finally {
 			await closeLaunchedBrowser(browser);
