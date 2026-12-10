@@ -38,6 +38,7 @@ import { StatsFoot } from "./search-common";
 export interface ReadArgs {
 	readonly path?: unknown;
 	readonly file_path?: unknown;
+	readonly rev?: unknown;
 	/** Legacy/foreign range args translated by {@link ReadTool}. */
 	readonly offset?: number | string;
 	readonly limit?: number | string;
@@ -198,6 +199,8 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 	target += legacyRange(args, split.sel);
 	const meta: string[] = [];
 	if (suffix) meta.push(`corrected from ${shortenPath(suffix.from)}`);
+	const rev = (typeof args?.rev === "string" && args.rev.trim() ? args.rev.trim() : undefined) ?? details?.rev;
+	if (rev) meta.push(`rev:${rev}`);
 	const summary = (details as { summary?: { elidedSpans: number } } | undefined)?.summary;
 	if (summary) meta.push(`summary: ${summary.elidedSpans} elided span${summary.elidedSpans === 1 ? "" : "s"}`);
 	const conflicts = (details as { conflictCount?: number } | undefined)?.conflictCount ?? 0;
