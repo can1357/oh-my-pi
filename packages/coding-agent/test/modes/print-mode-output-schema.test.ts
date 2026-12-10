@@ -330,6 +330,31 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(3);
 	});
 
+	it("does not take a yield as the result when an extension's steer is queued as it completes", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => {
+				// Queued while the model's turn is streaming, so it is waiting when the yield completes.
+				void session!.sendCustomMessage(
+					{ customType: "ext-note", content: "new input from an extension", display: false },
+					{ deliverAs: "steer" },
+				);
+				return yieldCall({ answer: "stale" });
+			},
+			() => prose("on it, in prose"),
+			() => yieldCall({ answer: "fresh" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+		expect(mock.calls).toHaveLength(3);
+	});
+
 	it("fails a later prompt that never yields instead of printing the earlier prompt's yield", async () => {
 		const mock = createMockModel({
 			responses: [yieldCall({ answer: "first" })],

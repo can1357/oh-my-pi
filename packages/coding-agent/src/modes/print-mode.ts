@@ -462,6 +462,18 @@ async function runPrintModeCore(
 			if (isYieldItem(item)) {
 				yieldItems.push(item);
 				yielded = endsRunOnYield(item, session.forcedFinalYield);
+				// A steer queued behind the yield is input the model has not seen: the loop that delivers it
+				// answers something this payload predates, so it is not the result. Like the executor, a
+				// workpool-completing yield and the forced final keep theirs.
+				if (
+					yielded &&
+					!session.forcedFinalYield &&
+					item.status !== "aborted" &&
+					item.complete !== true &&
+					session.hasQueuedSteering()
+				) {
+					forgetYield();
+				}
 			}
 		}
 	};
