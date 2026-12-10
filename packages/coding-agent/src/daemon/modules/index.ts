@@ -4,6 +4,7 @@ import { agentsModule } from "./agents";
 import { blobModule } from "./blob";
 import { disasmModule } from "./disasm";
 import { inferModule } from "./infer";
+import { judgmentModule } from "./judgment";
 import { lspModule } from "./lsp";
 import { mcpModule } from "./mcp";
 import { mutexModule } from "./mutex";
@@ -26,4 +27,5 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
 	mcpModule,
 	transcriptsModule,
 	perfModule,
+	judgmentModule,
 ];
