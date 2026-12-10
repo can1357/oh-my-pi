@@ -1869,8 +1869,10 @@ export class Composer {
 				(!explicitTab ||
 					((commandName || extractAtFilePrefix(before) === null) && inCompletionContext(before, lines, line)));
 			this.#forceFiles = !regular;
-			if (regular && commandName && provider.trySyncSlashCompletion) {
-				const result = provider.trySyncSlashCompletion(before);
+			if (regular && before.includes("/")) {
+				const result = commandName
+					? provider.trySyncSlashCompletion?.(before)
+					: provider.trySyncMidPromptSlashCompletion?.(lines, line, col);
 				if (result) {
 					show(result);
 					return;
@@ -1965,7 +1967,7 @@ export class Composer {
 		const { from, to, insert } = projectionEdit(before.text, text, previousCursor, cursor, start);
 		// Completing a textual token must not replace any existing atom, even if an old
 		// provider's full-text result or a chip-looking prefix reaches into its range.
-		if (before.atoms.some(atom => atom.from < to && atom.to > from)) return false;
+		if (before.overlapsAtom(from, to)) return false;
 		const edited = text === before.text ? { document: before, cursor } : before.applyEdit(from, to, insert, cursor);
 		const parse = this.#typedRichText;
 		const options: ParseTypedRichTextOptions = {
@@ -1985,7 +1987,7 @@ export class Composer {
 		return true;
 	}
 
-	/** Accept the displayed item. Only Enter can submit; Tab and pointer picks complete in place. */
+	/** Only Enter submits the draft; accepting an inline subcommand runs just the chosen row. */
 	#accept(open: Completion, via: "enter" | "complete", index = open.selected): void {
 		const item = open.items[index];
 		if (this.#completion() !== open || !item) return;
@@ -2025,7 +2027,16 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
-			if (enter) this.submit();
+			if (enter && !item.inlineAction) this.submit();
+			return;
+		}
+		if (item.inlineAction && (enter || item.inlineAction.accept === "pick")) {
+			const to = this.#cursor();
+			const from = to - open.prefix.length;
+			this.#closeCompletion();
+			if (!before.endsWith(open.prefix) || this.#document.peek().overlapsAtom(from, to)) return;
+			this.#change(from, to, "", from, "edit");
+			item.inlineAction.run();
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -2040,7 +2051,7 @@ export class Composer {
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
 		if (run) this.submit();
-		else if (name || isNamespace) void this.#complete();
+		else if (name || item.inlineAction || isNamespace) void this.#complete();
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
 			else if (!enter) void this.#complete(true);
@@ -2361,6 +2372,7 @@ export class Composer {
 				}
 				const atEnd =
 					right &&
+					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
 					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
@@ -3039,7 +3051,10 @@ export class Composer {
 				);
 			}
 
-			const mark = this.#completionMark(open.prefix);
+			const mark =
+				open.items[0]?.inlineAction?.accept === "pick"
+					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
+					: this.#completionMark(open.prefix);
 			const pick = (value: string) => {
 				const index = open.items.findIndex(item => item.value === value);
 				if (index !== -1) this.#accept(open, "complete", index);
