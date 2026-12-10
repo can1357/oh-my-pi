@@ -28,7 +28,6 @@ import type {
 } from "./types";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const INLINE_PATCH_BYTES = 64 * 1024;
 const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;
@@ -310,28 +309,27 @@ async function renderPatchSection(
 	signal: AbortSignal | undefined,
 ): Promise<{ lines: string[]; notes: string[] }> {
 	try {
-		const patch = (
-			await repo.diffText(
-				{
-					...diffOptions,
-					maxBytes: MAX_RENDERED_PATCH_BYTES,
-					maxInputBytes: MAX_DIFF_INPUT_BYTES,
-					skipLargeFiles: true,
-				},
-				signal,
-			)
-		).trimEnd();
-		if (!patch) return { lines: [], notes: [] };
-		const patchBytes = Buffer.byteLength(patch, "utf8");
+		const rawPatch = await repo.diffText(
+			{
+				...diffOptions,
+				maxBytes: MAX_RENDERED_PATCH_BYTES,
+				maxInputBytes: MAX_DIFF_INPUT_BYTES,
+				skipLargeFiles: true,
+			},
+			signal,
+		);
+		const trimmedPatch = rawPatch.trimEnd();
+		if (!trimmedPatch) return { lines: [], notes: [] };
+		const patchBytes = Buffer.byteLength(rawPatch, "utf8");
 		if (patchBytes <= INLINE_PATCH_BYTES) {
-			return { lines: ["", "## Patch", "```diff", patch, "```"], notes: [] };
+			return { lines: ["", "## Patch", "```diff", trimmedPatch, "```"], notes: [] };
 		}
 		if (context?.session?.allocateOutputArtifact) {
-			const artifactId = await saveOutputArtifact(context.session, patch);
+			const artifactId = await saveOutputArtifact(context.session, rawPatch);
 			const artifactUrl = artifactId ? spillUrl(artifactId) : undefined;
 			if (artifactUrl) {
 				let lineCount = 1;
-				for (let idx = patch.indexOf("\n"); idx !== -1; idx = patch.indexOf("\n", idx + 1)) {
+				for (let idx = rawPatch.indexOf("\n"); idx !== -1; idx = rawPatch.indexOf("\n", idx + 1)) {
 					lineCount++;
 				}
 				return {
@@ -372,10 +370,23 @@ async function resolveCommit(
 		throw new Error(`Git commit '${rev}' could not be resolved: ${message}`);
 	}
 
-	const diffBase = details.parents[0] ?? EMPTY_TREE_SHA;
-	const [stats, patchSection] = await Promise.all([
-		repo.numstat({ base: diffBase, head: details.sha }, signal).catch(() => [] as VcsNumstatEntry[]),
-		renderPatchSection(repo, { base: diffBase, head: details.sha }, context, signal),
+	const diffBase = details.parents[0];
+	const diffOpts: VcsDiffOptions = {
+		base: diffBase,
+		head: details.sha,
+		maxBytes: MAX_RENDERED_PATCH_BYTES,
+		maxInputBytes: MAX_DIFF_INPUT_BYTES,
+		skipLargeFiles: true,
+	};
+	const [statsResult, patchResult] = await Promise.all([
+		repo.numstat(diffOpts, signal).then(
+			stats => ({ ok: true as const, stats }),
+			err => ({ ok: false as const, err }),
+		),
+		renderPatchSection(repo, diffOpts, context, signal).then(
+			section => ({ ok: true as const, section }),
+			err => ({ ok: false as const, err }),
+		),
 	]);
 
 	const subject = commitSubject(details.message);
@@ -384,13 +395,28 @@ async function resolveCommit(
 		: `# Commit \`${shortSha(details.sha)}\``;
 	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
 
-	const statLines = formatNumstat(stats);
-	if (statLines.length > 0) {
-		lines.push("", "## Stats", ...statLines);
+	const notes: string[] = [];
+	if (statsResult.ok) {
+		const statLines = formatNumstat(statsResult.stats);
+		if (statLines.length > 0) {
+			lines.push("", "## Stats", ...statLines);
+		}
+	} else if (details.parents.length > 0) {
+		lines.push("", "## Stats", "[Stats unavailable (shallow commit boundary or diff error).]");
+		notes.push("Stats unavailable");
+	} else {
+		throw statsResult.err;
 	}
 
-	const notes = [...patchSection.notes];
-	lines.push(...patchSection.lines);
+	if (patchResult.ok) {
+		notes.push(...patchResult.section.notes);
+		lines.push(...patchResult.section.lines);
+	} else if (details.parents.length > 0) {
+		lines.push("", "## Patch", "[Patch unavailable (shallow commit boundary or diff error).]");
+		notes.push("Patch unavailable");
+	} else {
+		throw patchResult.err;
+	}
 
 	return buildResource(url, lines.join("\n"), {
 		immutable: FULL_SHA_RE.test(rev),
@@ -431,13 +457,33 @@ async function resolveDiff(
 		}
 	}
 
-	const stats = await repo.numstat(options, signal).catch(() => [] as VcsNumstatEntry[]);
+	let stats: VcsNumstatEntry[];
+	let statsUnavailable = false;
+	try {
+		stats = await repo.numstat(
+			{
+				...options,
+				maxBytes: MAX_RENDERED_PATCH_BYTES,
+				maxInputBytes: MAX_DIFF_INPUT_BYTES,
+				skipLargeFiles: true,
+			},
+			signal,
+		);
+	} catch (err) {
+		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+		stats = [];
+		statsUnavailable = true;
+	}
 	const lines: string[] = [`# ${heading}`, ""];
-	if (stats.length === 0) {
+	if (!statsUnavailable && stats.length === 0) {
 		lines.push("No changes.");
 		return buildResource(url, lines.join("\n"), { immutable: false });
 	}
-	lines.push(...formatNumstat(stats));
+	if (statsUnavailable) {
+		lines.push("[Stats unavailable: diff exceeds limits.]");
+	} else {
+		lines.push(...formatNumstat(stats));
+	}
 
 	const patchSection = await renderPatchSection(repo, options, context, signal);
 	lines.push(...patchSection.lines);
