@@ -77,7 +77,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -421,7 +421,7 @@ function nextSessionEvent(session: AgentSession, type: AgentSessionEvent["type"]
 
 /** Runs `run` against a throwaway dir and auth DB, isolated from the shared fixture's keys and caches. */
 async function withScratchAuth(run: (dir: TempDir, auth: AuthStorage) => Promise<void>): Promise<void> {
-	using dir = TempDir.createSync("@omp-fallback-scratch-");
+	using dir = TempDir.createSync("omp-fallback-scratch-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		await run(dir, auth);
@@ -2234,8 +2234,6 @@ describe("AgentSession retry fallback", () => {
 
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
 			const dir = path.join(h.tempDir.path(), "omit-restart");
-			// Keep the transcript registration out of the real custom-session-files registry.
-			setAgentDir(path.join(dir, "agent"));
 			const omits: string[] = [];
 			const first: FallbackRun = h.fallback({
 				chains: [MINI],
@@ -2575,8 +2573,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An abort during the fallback's request ends the turn without closing the retry saga, and an
-		// extension-started turn skips prompt()'s reset; the aborted turn's walk must still not carry over.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
@@ -3603,8 +3600,6 @@ describe("AgentSession retry fallback", () => {
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
 		const dir = path.join(h.tempDir.path(), "fork");
-		// Keep the fork's transcript registration out of the real custom-session-files registry.
-		setAgentDir(path.join(dir, "agent"));
 		const { session, sessionManager } = h.fallback({
 			chains: [MINI],
 			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },

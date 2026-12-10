@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
 ### Fixed
 
-- Fixed the memory graph growing without bound and freezing the terminal for up to a minute during recall and retain: each memory now keeps at most 8 links of each type, graph reads no longer scan every edge of a type, and links already over the limit are trimmed a little at a time as you keep using memory ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal freezes of up to a minute when recalling or saving memories. The memory graph now limits links per memory and gradually trims excess links from existing memories during normal use ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
 
 ## [19.4.4] - 2026-12-04
 

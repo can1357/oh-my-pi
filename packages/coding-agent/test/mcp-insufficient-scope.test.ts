@@ -75,7 +75,7 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 		authorize: (current: MCPServerConfig) => MCPServerConfig | undefined,
 		challenge = STEP_UP_CHALLENGE,
 	) {
-		const workDir = TempDir.createSync("@omp-mcp-step-up-");
+		const workDir = TempDir.createSync("omp-mcp-step-up-");
 		const remote = startScopedServer(challenge);
 		const manager = new MCPManager(workDir.path());
 		cleanup = async () => {

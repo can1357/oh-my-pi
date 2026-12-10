@@ -18,6 +18,12 @@ import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 /** What a blocked run waits on: an approval (`permission`) or an answer (`question`). */
 export type BlockedKind = "permission" | "question";
 
+/**
+ * What an open dialog waits on: a {@link BlockedKind} reports the run `blocked`; `user`, a dialog the
+ * user opened themselves (a paste, a command, a key), reports nothing, since they are already there.
+ */
+export type DialogKind = BlockedKind | "user";
+
 /** A dialog waiting on the user; `msg` says for what. */
 export type BlockedStatus = { readonly state: "blocked"; readonly kind: BlockedKind; readonly msg?: string };
 

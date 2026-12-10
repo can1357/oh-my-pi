@@ -38,7 +38,7 @@ describe("session-maintenance V2 compaction cache-key provenance", () => {
 	let requests: Array<{ url: string; sessionHeader: string | null; promptCacheKey?: string }>;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-compaction-provenance-");
+		tempDir = TempDir.createSync("pi-compaction-provenance-");
 		// Go model opted into task-sibling prompt-cache affinity, with V2 streaming compaction.
 		goModel = {
 			...getTestModel(

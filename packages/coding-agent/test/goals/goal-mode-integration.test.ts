@@ -60,7 +60,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-goal-mode-");
+		tempDir = TempDir.createSync("pi-goal-mode-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });

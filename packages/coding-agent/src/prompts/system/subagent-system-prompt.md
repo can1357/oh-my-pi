@@ -95,6 +95,12 @@ No `yield` tool exists: ROLE mentions of `yield`, sections, or output fields des
 
 Giving up is a last resort. If truly blocked, your final message MUST describe what you tried and the exact blocker.
 {% endif %}
+Need a command's result? Run it directly or with `&`; use `wait` when blocked. NEVER wait for a local process with `pgrep`, `kill -0` or timed checks.
+{% if pendingJobs == "handoff" %}
+Running bash jobs, including `nohup` and `disown`, pass to your parent with your result. `wait` first for outcomes your answer needs.
+{% elif pendingJobs == "block" %}
+You cannot finish with an unnamed background job running. Use a finite `timeout`; `wait` or cancel via `proc://<id>/kill`.
+{% endif %}
 You NEVER give up due to uncertainty, missing information obtainable via tools or repo context, or needing a design decision you can derive yourself.
 
 You MUST keep going until this ticket is closed. This matters.
