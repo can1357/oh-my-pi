@@ -111,17 +111,21 @@ pub struct SpawnConfig {
 	/// on Windows after any TERM (console control events are often ignored).
 	/// On Windows TERM hangs up an owned external's console, and the system
 	/// ends what still runs on it 5 s later, whatever a longer grace says.
-	pub grace:    Duration,
+	pub grace:       Duration,
 	/// Session layout of externals (Unix; on Windows, whether they get a
 	/// private console).
-	pub sessions: Sessions,
+	pub sessions:    Sessions,
 	/// Who observes the exits of externals (Linux).
-	pub exits:    Exits,
+	pub exits:       Exits,
 	/// The process umask, when the host knows it (Unix): `None` makes the
 	/// spawner read it itself, from `/proc/self/status` on Linux or via a
 	/// forked probe on other Unix systems. Externals asking for exactly this
 	/// mask take the `posix_spawn` path, which cannot set one.
-	pub umask:    Option<u32>,
+	pub umask:       Option<u32>,
+	/// Hand `python` spawns that lead a new session to an interpreter
+	/// started ahead of time, which skips its start-up (Unix; `unix/warm.rs`).
+	/// Agent hosts; a process shell keeps every external its own.
+	pub warm_python: bool,
 }
 
 impl SpawnConfig {
@@ -132,10 +136,11 @@ impl SpawnConfig {
 impl Default for SpawnConfig {
 	fn default() -> Self {
 		Self {
-			grace:    Self::DEFAULT_GRACE,
-			sessions: Sessions::default(),
-			exits:    Exits::default(),
-			umask:    None,
+			grace:       Self::DEFAULT_GRACE,
+			sessions:    Sessions::default(),
+			exits:       Exits::default(),
+			umask:       None,
+			warm_python: false,
 		}
 	}
 }

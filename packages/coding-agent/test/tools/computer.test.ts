@@ -39,6 +39,7 @@ import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { DesktopKeyboardReturn } from "@oh-my-pi/pi-natives";
 import type {
+	Application,
 	ApplicationOpenOptions,
 	AxNode,
 	AxQuery,
@@ -274,14 +275,24 @@ class FakeNativeSession implements NativeDesktopSession {
 	async moveMouse(_target: string, _x: number, _y: number, opts?: PointerOptions | null): Promise<void> {
 		this.takeovers.push(opts?.takeover);
 	}
+	/** What a posted drag notes about its outcome. */
+	dragNote: string | null = null;
 	async drag(
 		_target: string,
 		_points: DesktopPoint[],
 		_opts?: PointerOptions | null,
 	): Promise<DesktopDragResult | null | void> {
-		return this.dragSelection ? { selection: this.dragSelection } : null;
+		if (this.dragSelection) return { selection: this.dragSelection };
+		return this.dragNote ? { note: this.dragNote } : null;
 	}
-	async scroll(): Promise<void> {}
+	async scroll(
+		_target: string,
+		_x: number,
+		_y: number,
+		_dx: number,
+		_dy: number,
+		_opts?: PointerOptions | null,
+	): Promise<void> {}
 	async typeText(_target: string, _text: string, _opts?: PointerOptions | null): Promise<DesktopTypeResult | void> {}
 	async keyChord(_target: string, _keys: string[], _opts?: PointerOptions | null): Promise<void> {}
 	async raiseWindow(_windowId: string): Promise<void> {}
@@ -1519,7 +1530,7 @@ describe("computer worker round trips", () => {
 		},
 	);
 
-	it("scopes a display-sleep notice to the session's display, and names the app holding secure input unless locked", async () => {
+	it("scopes a display-sleep notice to the session's display, and names the app holding secure input unless locked, in full once per holder", async () => {
 		const native = new FakeNativeSession();
 		const session = toolSession();
 		const prelude = workerPrelude(session, native);
@@ -1542,6 +1553,14 @@ describe("computer worker round trips", () => {
 		const held = await run();
 		expect(held).toContain("secure input");
 		expect(held).toContain("held by `SecurityAgent`");
+		// The same holder again: one line instead of the full note, still naming the holder and what it stops.
+		const reminder = await run();
+		expect(reminder).toContain("`SecurityAgent`");
+		expect(reminder).toContain("Escape");
+		expect(reminder).toContain("`UserIntervened`");
+		expect(reminder).not.toContain("\n");
+		native.secureInputApp = "Terminal";
+		expect(await run()).toContain("held by `Terminal`: a password field");
 
 		// The lock screen's own password field holds it: the lock note already says keys fail.
 		native.screenLocked = true;
@@ -1553,6 +1572,9 @@ describe("computer worker round trips", () => {
 		native.screenLocked = false;
 		native.secureInputApp = undefined;
 		expect(await run()).not.toContain("secure input");
+		// On again after it ended: the full note, though the holder is the one named before.
+		native.secureInputApp = "Terminal";
+		expect(await run()).toContain("held by `Terminal`: a password field");
 	});
 
 	it("adds the lock state to a run timed out by a hung native call without reading capabilities", async () => {
@@ -1883,6 +1905,16 @@ describe("computer worker round trips", () => {
 			expect(longText).toContain(full.slice(0, 4));
 			expect(longText).not.toContain(full);
 		}
+	});
+
+	it("reports what a posted drag noted about its outcome", async () => {
+		const native = new FakeNativeSession();
+		native.dragNote = "the AXSlider reads 56; the path's end would be 75 on a straight-line scale";
+		const result = await worker(native).run(
+			'const win = await desktop.window("42"); await win.drag([[1, 2], [30, 2]])',
+		);
+		expect(payloadOf(result).returnValue).toBeUndefined();
+		expect(payloadOf(result).displays).toEqual([{ type: "text", text: native.dragNote }]);
 	});
 
 	it("resolves numeric window ids, never as titles", async () => {
@@ -3248,6 +3280,27 @@ describe("menu.items beneath a named menu", () => {
 	});
 });
 
+describe("apps.open of an app that comes forward by itself", () => {
+	it("returns the app it came in front of and names both in the run output", async () => {
+		const native = new FakeNativeSession();
+		const tern = { id: "dev.tern", name: "Tern", path: "/Applications/Tern.app", running: true, pid: 300 };
+		let inFrontOf: Application | undefined = tern;
+		native.openApplication = async () => ({
+			...(await native.listApplications())[0]!,
+			window: windowFixture,
+			inFrontOf,
+		});
+		const code = 'return (await desktop.apps.open("test.editor")).inFrontOf;';
+		const forward = await worker(native).run(code);
+		expect(payloadOf(forward).returnValue).toEqual(tern);
+		expect(textsOf(forward)).toEqual([expect.stringMatching(/`Editor` was in front .*`Tern`/)]);
+		inFrontOf = undefined;
+		const behind = await worker(native).run(code);
+		expect(payloadOf(behind).returnValue).toBeUndefined();
+		expect(textsOf(behind)).toEqual([]);
+	});
+});
+
 describe("computer.takeover opt-in modes, where omp decides", () => {
 	/** Records each input call as `method:target:delivery`; window 42 holds input focus while `front` is set. */
 	class DecidingSession extends FakeNativeSession {
@@ -3463,6 +3516,33 @@ describe("computer background fallback", () => {
 			native.refusal = `BackgroundUnavailable: ${reason}${unsent}`;
 			expect(await texts(native, clickTarget), unsent).toEqual([`${ran}focus returned to Notes`]);
 		}
+	});
+
+	it("drops the unsent clause of a WPF scroll refused before its first step", async () => {
+		/** Refuses the background scroll as Windows' WPF scroll route does before it sends a step. */
+		class ScrollSession extends RefusingSession {
+			override refusal = "BackgroundUnavailable: UI Automation unavailable (provider gone); nothing was sent";
+			override async scroll(
+				_target: string,
+				_x: number,
+				_y: number,
+				_dx: number,
+				_dy: number,
+				opts?: PointerOptions | null,
+			): Promise<void> {
+				this.sent.push(opts);
+				if (opts?.takeover !== true) throw new Error(this.refusal);
+			}
+		}
+		const native = new ScrollSession();
+		const result = await run(native, 'await (await desktop.window("42")).scroll(1, 2, { dy: 3 })', "fallback");
+		const [text, ...rest] = textsOf(result);
+		expect(rest).toEqual([]);
+		// One notice: the refusal's reason, the rerun delivered, no unsent claim.
+		expect(text).toContain("UI Automation unavailable (provider gone)");
+		expect(text).toContain("delivered");
+		expect(text).not.toContain("was sent");
+		expect(native.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
 	});
 
 	it("says when typed text went out but the target was not seen reading it, through the fallback and directly", async () => {

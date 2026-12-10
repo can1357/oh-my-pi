@@ -210,7 +210,7 @@ impl Extra {
 						(id, label)
 					});
 					let label = own.map_or(self.child.label, |(_, label)| label);
-					let lineage = Lineage { label, detached: false };
+					let lineage = Lineage { label, detached: false, unit: None };
 					let builtin = matches!(program, Program::Builtin);
 					let (script, lone_program) = script(*command, &program, &running.env_names);
 					// A held job passes to the subshell of a command that is one

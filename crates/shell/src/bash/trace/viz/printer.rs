@@ -376,6 +376,29 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
+/// Each run of one setter binds anew (a command prefix per run, a function
+/// body per subshell): only the latest binding of each variable a setter
+/// assigns annotates it, in the place of its first. Watches are in setter
+/// order; an unlocated one names no setter and stays.
+fn latest_bindings(watches: &[Watch]) -> Vec<&Watch> {
+	let mut latest: Vec<&Watch> = Vec::with_capacity(watches.len());
+	let mut setters: HashMap<(NodeKey, &str, Option<&str>), usize> = HashMap::new();
+	for watch in watches {
+		let Some(node) = watch.node else {
+			latest.push(watch);
+			continue;
+		};
+		match setters.entry((node, watch.name.as_str(), watch.scope.as_deref())) {
+			Entry::Occupied(slot) => latest[*slot.get()] = watch,
+			Entry::Vacant(slot) => {
+				slot.insert(latest.len());
+				latest.push(watch);
+			},
+		}
+	}
+	latest
+}
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -383,7 +406,10 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
-	for watch in watches {
+	// Rows already noting a local without binding identity, by id: one note per
+	// row, however many of its locals lack one.
+	let mut noted: HashSet<String> = HashSet::new();
+	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
 			continue;
@@ -409,7 +435,9 @@ fn attach_annotations(
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
+				&& !noted.contains(&row.id)
 			{
+				noted.insert(row.id.clone());
 				row.detail
 					.get_or_insert_with(String::new)
 					.push_str("\nLocal binding identity unavailable; no function frame inferred.");

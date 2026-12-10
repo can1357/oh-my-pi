@@ -8,9 +8,10 @@
  */
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
-import { $env, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
+import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	INFER_CONNECTION_CLOSED,
+	INFER_EMBED_INIT_TIMEOUT_MS,
 	InferConnection,
 	type InferOpenSpec,
 	smokeTestInferWorker,
@@ -96,17 +97,35 @@ export class MnemopiEmbedClient {
 		return { embed: (texts, batchSize) => this.#streamEmbed(model, cacheDir, texts, batchSize) };
 	}
 
-	/** Load the model; resolves `undefined` once ready, else the failure text. */
-	async load(model: MnemopiEmbedModelId, cacheDir: string | undefined): Promise<string | undefined> {
+	/** Load the model; resolves `undefined` once ready, else the failure text (including a timed-out wait). */
+	async load(
+		model: MnemopiEmbedModelId,
+		cacheDir: string | undefined,
+		// Past the daemon's own init bound the worker is wedged (issue #12276): the caller falls back to
+		// keyword-only memory instead of waiting forever on a turn or on shutdown.
+		timeoutMs: number = INFER_EMBED_INIT_TIMEOUT_MS,
+	): Promise<string | undefined> {
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		let key: string;
+		let connection: EmbedConnection;
 		try {
-			const { key, connection } = this.#ensureConnection(model, cacheDir);
+			({ key, connection } = this.#ensureConnection(model, cacheDir));
 			this.#pending.set(id, { kind: "init", key, resolve });
 			connection.send({ type: "init", id, model, cacheDir });
-			return await promise;
 		} catch (error) {
+			this.#pending.delete(id);
 			return error instanceof Error ? error.message : String(error);
+		}
+		try {
+			return await withTimeout(promise, timeoutMs, `mnemopi embed worker did not finish init within ${timeoutMs}ms`);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			// The worker is wedged on `init`: stop waiting on it (releasing the keep-alive and the
+			// lease) and drop the tunnel, so the next load opens a fresh one instead of queueing
+			// behind the wedge. Requests still riding this tunnel would never be answered either.
+			this.#dropConnection(key, connection, reason);
+			return reason;
 		} finally {
 			this.#pending.delete(id);
 		}
@@ -190,6 +209,19 @@ export class MnemopiEmbedClient {
 		}
 		logger.debug("mnemopi-embed: worker returned error", { error: message.error });
 		settle(pending, message.error);
+	}
+
+	/** Close a wedged tunnel ourselves: fail its requests and forget it so the next call re-opens. */
+	#dropConnection(key: string, connection: EmbedConnection, reason: string): void {
+		void connection.close();
+		// Already replaced: its requests were failed when it closed, and pending ones belong to the successor.
+		if (this.#connections.get(key) !== connection) return;
+		this.#connections.delete(key);
+		for (const [id, pending] of this.#pending) {
+			if (pending.key !== key) continue;
+			this.#pending.delete(id);
+			settle(pending, reason);
+		}
 	}
 
 	/** The tunnel ended (daemon restart, unit stopped, open failed): fail its requests; the next call re-opens. */

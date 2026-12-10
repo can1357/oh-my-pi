@@ -186,6 +186,7 @@ impl<'a> Runtime<'a> {
 			options.cursor.unwrap_or(length).min(length)
 		};
 		let replay = options.cursor.is_some() || options.cursor_seq.is_some();
+		let collect_output = replay || !options.omit_output;
 		let duration = history.clone().last().map_or(t_ns, |ev| ev.t_ns.max(t_ns));
 		let mut result = Self {
 			observations: HashMap::new(),
@@ -306,7 +307,9 @@ impl<'a> Runtime<'a> {
 						}
 					}
 				},
-				HistoryData::Output { text, .. } => result.output.push_str(&text.to_str_lossy()),
+				HistoryData::Output { text, .. } if collect_output => {
+					result.output.push_str(&text.to_str_lossy());
+				},
 				HistoryData::RunStart if root_event(event, root_vpid) => {
 					ended = false;
 					result.executing = true;

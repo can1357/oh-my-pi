@@ -36,8 +36,6 @@ function createFocused<V extends object = object, S extends object = object>(
 		handleUsageCommand: vi.fn(async () => {}),
 		handleExportCommand: vi.fn(async (_text: string) => {}),
 		handleJobsCommand: vi.fn(async (_options: unknown) => {}),
-		// A text host: no tray, so `/jobs` lists the jobs.
-		focusFleet: vi.fn(() => false),
 		showResetUsageSelector: vi.fn(async () => {}),
 	};
 	const t = createInputContext({
@@ -78,7 +76,7 @@ describe("focused subagent view slash commands", () => {
 			const t = await submitFocused(shortcut);
 			expect(t.view.resume).toHaveBeenCalledTimes(1);
 			expect(t.view.prompt).not.toHaveBeenCalled();
-			expect(t.editor.addToHistory).toHaveBeenCalledWith(shortcut);
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(shortcut);
 			expect(t.editor.text()).toBe("");
 			expect(t.ctx.withLocalSubmission).not.toHaveBeenCalled();
 		}
