@@ -5,6 +5,7 @@
 ### Added
 
 - Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
+- With Save Refused Requests on, `refusal-<request id>.txt` lists each response event in arrival order, with timing, block changes and token counts. Raw payloads stay in a separate private log.
 - Run a command without sending your draft: Enter on `/ultrafas` toggles Ultrafast, and picking `status` after `/advisor ` runs `/advisor status`. Tab completes a command name or runs the highlighted subcommand.
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))

@@ -57,6 +57,7 @@ import type {
 	ProviderSessionState,
 	RawSseEvent,
 	RedactedThinkingContent,
+	RefusalTimeline,
 	ServiceTier,
 	SimpleStreamOptions,
 	StopReason,
@@ -231,6 +232,7 @@ import {
 	settleClaudeCacheKeepalive,
 	stopClaudeCacheKeepalive,
 } from "./anthropic-cache-keepalive";
+import { AnthropicRefusalCapture } from "./anthropic-refusal-timeline";
 import {
 	type ClaudeCodeTurn,
 	claudeCodeBillingFields,
@@ -783,8 +785,10 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 /** Anthropic SSE events of a raw Response, pings kept for liveness; malformed envelopes are logged and skipped. */
 async function* iterateAnthropicEvents(
 	response: Response,
+	requestId: string | null,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	capture?: AnthropicRefusalCapture,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	if (!response.body) {
 		throw new AIError.AnthropicStreamEnvelopeError("Attempted to iterate over an Anthropic response with no body");
@@ -794,11 +798,19 @@ async function* iterateAnthropicEvents(
 	// A `message_delta` with `stop_reason` already ends generation (some gateways
 	// omit `message_stop`), so a later `error` frame is not a truncation.
 	let sawTerminalDelta = false;
-	const sseOptions = onSseEvent
-		? { captureRaw: true, onComment: (comment: ServerSentEvent) => notifyRawSseEvent(onSseEvent, comment) }
-		: undefined;
+	const sseOptions =
+		onSseEvent || capture
+			? {
+					captureRaw: !!onSseEvent,
+					onComment: (comment: ServerSentEvent) => {
+						capture?.receive("comment");
+						notifyRawSseEvent(onSseEvent, comment, requestId);
+					},
+				}
+			: undefined;
 	for await (const sse of readSseEvents(response.body, signal, sseOptions)) {
-		notifyRawSseEvent(onSseEvent, sse);
+		const row = capture?.receive(sse.event);
+		notifyRawSseEvent(onSseEvent, sse, requestId);
 		if (sse.event === "error") {
 			throw createAnthropicSseStreamError(sse.data, sawMessageStart && !sawMessageEnd && !sawTerminalDelta);
 		}
@@ -809,6 +821,7 @@ async function* iterateAnthropicEvents(
 		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) continue;
 		try {
 			const event = JSON.parse(sse.data) as RawMessageStreamEvent;
+			if (row) capture?.decoded(row, event);
 			if (event.type !== sse.event) {
 				reportAnthropicEnvelopeAnomaly(`event type ${event.type} does not match SSE event ${sse.event}`);
 			}
@@ -896,38 +909,62 @@ type AnthropicStreamResponse = {
 	events: AsyncIterable<AnthropicStreamEvent>;
 	response: Response;
 	requestId: string | null;
-	recordsRawSseEvents: boolean;
+	capture?: AnthropicRefusalCapture;
 };
 
 async function getAnthropicStreamResponse(
 	request: unknown,
 	signal?: AbortSignal,
 	onSseEvent?: AnthropicOptions["onSseEvent"],
+	clientStart?: number,
+	fetchStarts?: WeakMap<Response, number>,
 ): Promise<AnthropicStreamResponse> {
 	if (hasAnthropicRawResponseRequest(request)) {
 		const response = await request.asResponse();
+		const requestId = response.headers.get("request-id") ?? response.headers.get("x-request-id");
+		const capture =
+			clientStart === undefined
+				? undefined
+				: new AnthropicRefusalCapture("sse", clientStart, fetchStarts?.get(response));
 		return {
-			events: iterateAnthropicEvents(response, signal, onSseEvent),
+			events: iterateAnthropicEvents(response, requestId, signal, onSseEvent, capture),
 			response,
-			requestId: response.headers.get("request-id"),
-			recordsRawSseEvents: true,
+			requestId,
+			capture,
 		};
 	}
 	if (hasAnthropicWithResponseRequest<AsyncIterable<AnthropicStreamEvent>>(request)) {
 		const { data, response, request_id } = await request.withResponse();
-		return { events: data, response, requestId: request_id, recordsRawSseEvents: false };
+		const requestId = response.headers.get("request-id") ?? request_id ?? response.headers.get("x-request-id");
+		const capture =
+			clientStart === undefined
+				? undefined
+				: new AnthropicRefusalCapture("sdk", clientStart, fetchStarts?.get(response));
+		// Observe the decoded transport here, before resumption rewrites or drops protocol events.
+		const events = onSseEvent || capture ? observeDecodedAnthropicEvents(data, requestId, onSseEvent, capture) : data;
+		return { events, response, requestId, capture };
 	}
 	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a stream response");
 }
 
 async function* observeDecodedAnthropicEvents(
 	events: AsyncIterable<AnthropicStreamEvent>,
-	observer: (event: RawSseEvent) => void,
+	requestId: string | null,
+	observer?: (event: RawSseEvent) => void,
+	capture?: AnthropicRefusalCapture,
 ): AsyncGenerator<AnthropicStreamEvent> {
 	for await (const event of events) {
-		const data = JSON.stringify(event);
-		// Reconstructed from decoded transport events; not literal wire bytes.
-		notifyRawSseEvent(observer, { event: event.type, data, raw: [`event: ${event.type}`, `data: ${data}`] });
+		const row = capture?.receive(event.type);
+		if (row) capture?.decoded(row, event);
+		if (observer) {
+			const data = JSON.stringify(event);
+			// Only the explicitly raw observer gets reconstructed lines; they are not literal wire bytes.
+			notifyRawSseEvent(
+				observer,
+				{ event: event.type, data, raw: [`event: ${event.type}`, `data: ${data}`] },
+				requestId,
+			);
+		}
 		yield event;
 	}
 }
@@ -1456,6 +1493,7 @@ const streamAnthropicOnce = (
 			timestamp: Date.now(),
 		};
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let pendingRefusal: { error: AIError.ProviderResponseError; timeline: RefusalTimeline } | undefined;
 		let transportPayload: unknown;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
 
@@ -1605,6 +1643,18 @@ const streamAnthropicOnce = (
 			}
 			const targetModelId = options?.requestModelId ?? model.requestModelId ?? model.id;
 
+			// Identity/encoding negotiation can issue another physical fetch within one Messages call.
+			// Key the clock by the returned Response, not by the most recent request on the client.
+			const fetchStarts =
+				options?.dumpRefusals && !options.client && !transport ? new WeakMap<Response, number>() : undefined;
+			const fetchImpl: FetchImpl | undefined = fetchStarts
+				? async (input, init) => {
+						const start = performance.now();
+						const response = await (options?.fetch ?? fetch)(input, init);
+						fetchStarts.set(response, start);
+						return response;
+					}
+				: options?.fetch;
 			let clientArgs: AnthropicClientOptionsArgs | undefined;
 			// The Claude Code version the current client sent, so a
 			// `claude_code_version_too_old` rejection is judged against it.
@@ -1731,7 +1781,7 @@ const streamAnthropicOnce = (
 					cacheKeepalive,
 					thinkingEnabled: options?.thinkingEnabled,
 					thinkingDisplay: options?.thinkingDisplay,
-					fetch: options?.fetch,
+					fetch: fetchImpl,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					copilotCacheKey,
 					copilotCacheSnapshot: copilotCached ?? null,
@@ -1976,6 +2026,7 @@ const streamAnthropicOnce = (
 				output.upstreamModel = undefined;
 				output.errorMessage = undefined;
 				output.stopDetails = undefined;
+				pendingRefusal = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
 				output.providerPayload = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
@@ -2158,7 +2209,17 @@ const streamAnthropicOnce = (
 					output.stopReason = "length";
 					break;
 				}
-				const anthropicRequest = createMessage({ ...wireParams, stream: true });
+				const sendStream = (body: MessageCreateParams): Promise<AnthropicStreamResponse> => {
+					const clientStart = options?.dumpRefusals ? performance.now() : undefined;
+					return getAnthropicStreamResponse(
+						createMessage(body),
+						requestSignal,
+						rawSseObserver,
+						clientStart,
+						fetchStarts,
+					);
+				};
+				let capture: AnthropicRefusalCapture | undefined;
 				let streamedReplayUnsafeContent = false;
 
 				try {
@@ -2173,7 +2234,7 @@ const streamAnthropicOnce = (
 					// Cleared per attempt: one that throws before its response must not keep the last id.
 					output.requestId = undefined;
 					try {
-						streamResponse = await getAnthropicStreamResponse(anthropicRequest, requestSignal, rawSseObserver);
+						streamResponse = await sendStream({ ...wireParams, stream: true });
 					} catch (error) {
 						if (error instanceof AnthropicConnectionTimeoutError && !activeAbortTracker.wasCallerAbort()) {
 							throw firstEventTimeoutAbortError;
@@ -2183,6 +2244,7 @@ const streamAnthropicOnce = (
 						clearTimeout(requestTimeout);
 					}
 					const { response, requestId } = streamResponse;
+					capture = streamResponse.capture;
 					// A live keepalive record replaces the session's last; any other answer ends it.
 					if (cacheKeepalive && options?.sessionId) {
 						const keepaliveSession = options.sessionId;
@@ -2273,11 +2335,7 @@ const streamAnthropicOnce = (
 						onGraceEnd: () => drainRequestAbortController.abort(),
 						awaitDrainOnReturn: options?.waitForTerminalDrain,
 					});
-					const observedAnthropicStream =
-						rawSseObserver && !streamResponse.recordsRawSseEvents
-							? observeDecodedAnthropicEvents(drainedAnthropicStream, rawSseObserver)
-							: drainedAnthropicStream;
-					for await (const event of observedAnthropicStream) {
+					for await (const event of drainedAnthropicStream) {
 						sawEvent = true;
 
 						if (event.type === "message_start") {
@@ -2590,14 +2648,20 @@ const streamAnthropicOnce = (
 					openBlocks.clear();
 
 					if (output.stopReason === "aborted" || output.stopReason === "error") {
-						let message = output.errorMessage ?? "An unknown error occurred";
-						if (options?.dumpRefusals && output.stopDetails?.type === "refusal") {
-							message = await appendRawHttpRequestDumpForRefusal(message, rawRequestDump, output);
+						const error = new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
+							provider: model.provider,
+							kind: "output",
+						});
+						if (capture && output.stopDetails?.type === "refusal") {
+							pendingRefusal = { error, timeline: capture.finish() };
+							capture = undefined;
 						}
-						throw new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
+						throw error;
 					}
+					capture?.discard();
 					break;
 				} catch (streamError) {
+					capture?.discard();
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					if (transport) {
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
@@ -2950,6 +3014,10 @@ const streamAnthropicOnce = (
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
 			});
+			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
+				output.refusalTimeline = pendingRefusal.timeline;
+				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+			}
 			applyFinalizeResult(output, result);
 			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
 			output.duration = performance.now() - startTime;

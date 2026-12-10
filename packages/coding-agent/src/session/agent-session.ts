@@ -538,7 +538,12 @@ import {
 	type PrewalkCoordinatorHost,
 	type PrewalkRestartResult,
 } from "./prewalk";
-import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
+import {
+	formatRefusalReport,
+	PROVIDER_REFUSAL_CUSTOM_TYPE,
+	providerRefusalData,
+	refusalReportFileName,
+} from "./provider-refusal";
 import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
@@ -5533,7 +5538,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5571,13 +5576,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
-		// skips it); keep a non-context record of it instead. Recorded here, once per
-		// message_end, because mid-run compaction re-offers unpersisted turn messages.
+		// skips it); keep a non-context record of it instead, with the provider frames
+		// that produced it. Recorded here, once per message_end, because mid-run
+		// compaction re-offers unpersisted turn messages.
 		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
+			await this.#saveRefusalReport(message);
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message);
+	}
+
+	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
+	async #saveRefusalReport(message: AssistantMessage): Promise<void> {
+		const dir = this.sessionManager.getArtifactsDir();
+		if (!dir) return;
+		let file = path.join(dir, refusalReportFileName(message));
+		let privateLog: string | undefined;
+		const { requestId, refusalTimeline } = message;
+		if (requestId && refusalTimeline) {
+			const frames = this.rawSseDebugBuffer.toRequestText(message.provider, requestId);
+			if (frames)
+				privateLog = `: source=${refusalTimeline.source} observed_events=${refusalTimeline.events.length}\n${frames}`;
+		}
+		try {
+			await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+			const bytes = await writeArtifact(file, formatRefusalReport(message));
+			logger.debug("Saved refusal report", { file, bytes });
+			if (privateLog) {
+				file = path.join(dir, `${path.parse(file).name}.private.sse.log`);
+				await writeArtifact(file, privateLog);
+			}
+		} catch (error) {
+			logger.warn("Failed to save refusal diagnostics", { file, error: toError(error).message });
+		}
 	}
 
 	/**

@@ -76,6 +76,20 @@ export function stripRawHttpRequestDiagnostics(message: string): string {
 		.join("\n");
 }
 
+/**
+ * Path of the rejected-request dump an error message references, for callers
+ * that keep their own record of the refusal and want to point at the request
+ * body that produced it. Undefined when the message carries no dump line.
+ */
+export function rawHttpRequestDumpPath(message: string): string | undefined {
+	for (const line of message.split("\n")) {
+		if (!line.startsWith(RAW_HTTP_REQUEST_LINE)) continue;
+		const filePath = line.slice(RAW_HTTP_REQUEST_LINE.length).trim();
+		if (filePath.length > 0) return filePath;
+	}
+	return undefined;
+}
+
 export async function appendRawHttpRequestDumpFor400(
 	message: string,
 	error: unknown,
@@ -99,11 +113,11 @@ export async function appendRawHttpRequestDumpForRefusal(
 	reply: AssistantMessage,
 ): Promise<string> {
 	if (!dump) return message;
-	const { requestId, stopDetails, content } = reply;
+	const { requestId, stopDetails, content, refusalTimeline } = reply;
 	return writeRequestDump(message, {
 		...sanitizeDump(dump),
 		errorResponse: { message },
-		reply: { requestId, stopDetails, content },
+		reply: { requestId, stopDetails, content, refusalTimeline },
 	});
 }
 
