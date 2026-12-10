@@ -294,7 +294,7 @@ describe("--resume-prefix", () => {
 		["not an array", '"tern-kata"'],
 		["empty", "[]"],
 		["a non-string word", '["tern-kata", 1]'],
-		["a control character", '["tern-kata", "a\nb"]'],
+		["a C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
 		["a first word that is not a program", '["-x", "agent"]'],
 		["a first word with a directory separator", '["bin/tern-kata"]'],
 		["a C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
