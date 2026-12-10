@@ -938,14 +938,6 @@ fn format_line_ranges(lines: &[u32]) -> String {
 	parts.join(", ")
 }
 
-/// One anchored line whose actual content is being surfaced in an error
-/// message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevealedLine {
-	pub line: u32,
-	pub text: String,
-}
-
 /// A wide unseen anchor cannot be safely promoted by a column-capped reveal.
 pub fn wide_unseen_lines_message(section_path: &str, unseen_lines: &[u32]) -> String {
 	let ranges = format_line_ranges(unseen_lines);
@@ -969,33 +961,20 @@ pub fn unverified_wide_lines_message(section_path: &str, wide_lines: &[u32]) -> 
 	)
 }
 
-/// Content preview handed to [`unseen_lines_message`].
-///
-/// `lines` are the rows whose actual file content we surface inline (from the
-/// tagged snapshot the caller matched), ascending: the unseen anchor lines and,
-/// unless `truncated`, the rows around them. `truncated` = true means the
-/// anchor range exceeded the inline reveal cap; the caller only revealed a
-/// prefix of the unseen lines and the rest still require a range re-read.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UnseenLinesReveal {
-	pub lines:     Vec<RevealedLine>,
-	pub truncated: bool,
-}
-
 /// Edit referenced lines never displayed by the cited tag's read.
 ///
 /// Editing lines not read (partial range or collapsed summary) mangles files.
-/// When `reveal.lines` is non-empty, the caller has already inlined the actual
-/// file content at and around those lines and merged them into the snapshot's
-/// seen-line set, so the message points the model at a straight retry under
-/// the same `[path#tag]` header; when the reveal is empty or truncated, the
-/// message falls back to instructing a range re-read, `:raw` when `raw` says a
-/// display cap cut one of the lines.
+/// Non-empty `rows` are a numbered preview. If `truncated_after` is given, it
+/// counts the unseen lines in a capped preview that still needs a range read.
+/// Otherwise the caller has credited the displayed rows to the same snapshot
+/// and the message points the model at a straight retry. Read-first guidance
+/// uses `:raw` when `raw` says a display cap cut a line.
 pub fn unseen_lines_message(
 	section_path: &str,
 	unseen_lines: &[u32],
 	tag: &str,
-	reveal: &UnseenLinesReveal,
+	rows: &[String],
+	truncated_after: Option<usize>,
 	raw: bool,
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
@@ -1007,19 +986,18 @@ pub fn unseen_lines_message(
 		"This edit anchors to lines {ranges} of {section_path} that {section_header} never \
 		 displayed (it showed a partial range, a search hit, or a folded summary)."
 	);
-	if reveal.lines.is_empty() {
+	if rows.is_empty() {
 		return format!(
 			"{header} Read `{section_path}:{selector}{raw}` first, then re-issue the edit. A plain \
 			 re-read folds them again."
 		);
 	}
-	let preview = format_revealed_rows(&reveal.lines, unseen_lines);
-	if reveal.truncated {
+	let preview = rows.join("\n");
+	if let Some(count) = truncated_after {
 		return format!(
-			"{header} Preview of the actual file content at the first {} unseen \
+			"{header} Preview of the actual file content at the first {count} unseen \
 			 line(s):\n{preview}\nThe preview is capped: read `{section_path}:{selector}{raw}` \
-			 first, then re-issue the edit.",
-			reveal.lines.len()
+			 first, then re-issue the edit."
 		);
 	}
 	format!(
@@ -1028,22 +1006,6 @@ pub fn unseen_lines_message(
 		 {section_header}; otherwise fix its line numbers against the rows shown and resend under \
 		 the same header."
 	)
-}
-
-/// Numbered rows for a reveal, `*`-marking `marked`, `...` between
-/// non-adjacent runs.
-fn format_revealed_rows(lines: &[RevealedLine], marked: &[u32]) -> String {
-	let mut rows = Vec::with_capacity(lines.len());
-	let mut previous: Option<u32> = None;
-	for row in lines {
-		if previous.is_some_and(|prev| row.line > prev + 1) {
-			rows.push("...".to_string());
-		}
-		previous = Some(row.line);
-		let marker = if marked.contains(&row.line) { "*" } else { " " };
-		rows.push(format!("{marker}{}", format_numbered_line(row.line, &row.text)));
-	}
-	rows.join("\n")
 }
 
 /// [`unseen_lines_message`]'s fallback for a stale tag.
@@ -1211,13 +1173,7 @@ mod tests {
 	#[test]
 	fn test_unseen_lines_message() {
 		// Empty reveal
-		let msg_empty = unseen_lines_message(
-			"src/foo.ts",
-			&[5, 6, 7, 10],
-			"AB12",
-			&UnseenLinesReveal::default(),
-			false,
-		);
+		let msg_empty = unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &[], None, false);
 		assert_eq!(
 			msg_empty,
 			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
@@ -1227,12 +1183,9 @@ mod tests {
 
 		// Non-empty reveal, not truncated: context rows unmarked, runs split by
 		// `...`
-		let row = |line: u32, text: &str| RevealedLine { line, text: text.to_string() };
-		let reveal = UnseenLinesReveal {
-			lines:     vec![row(4, "{"), row(5, "let x = 1;"), row(6, "}"), row(9, "f();")],
-			truncated: false,
-		};
-		let msg_reveal = unseen_lines_message("src/foo.ts", &[5, 9], "AB12", &reveal, false);
+		let file = ["", "", "", "{", "let x = 1;", "}", "", "", "f();"];
+		let reveal = format_context_rows(&BTreeSet::from([4, 5, 6, 9]), &[5, 9], &file);
+		let msg_reveal = unseen_lines_message("src/foo.ts", &[5, 9], "AB12", &reveal, None, false);
 		assert_eq!(
 			msg_reveal,
 			"This edit anchors to lines 5, 9 of src/foo.ts that [src/foo.ts#AB12] never displayed \
@@ -1244,11 +1197,8 @@ mod tests {
 		);
 
 		// Truncated reveal
-		let reveal_trunc = UnseenLinesReveal {
-			lines:     vec![RevealedLine { line: 5, text: "let x = 1;".to_string() }],
-			truncated: true,
-		};
-		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal_trunc, false);
+		let reveal = format_context_rows(&BTreeSet::from([5]), &[5, 6], &file);
+		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal, Some(1), false);
 		assert_eq!(
 			msg_trunc,
 			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
