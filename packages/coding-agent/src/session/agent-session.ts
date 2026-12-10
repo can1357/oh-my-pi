@@ -11004,6 +11004,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return prepareSkillTurn({
 			settings: this.settings,
 			skills: this.skills,
+			hiddenSkillNames: this.hiddenSkillNames,
 			request: invoked ? `${prompt}\n/skill:${invoked}` : prompt,
 			history: invoked ? [...history, message] : history,
 			isCurrent,

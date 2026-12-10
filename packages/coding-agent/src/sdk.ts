@@ -4966,7 +4966,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Only the main agent receives per-turn skill hints, so only it may list fewer skills.
 				progressiveSkills:
 					agentKind === "main"
-						? promptSkills => progressiveSkillProjection(settings, promptSkills)?.mandatory
+						? promptSkills =>
+								progressiveSkillProjection(settings, promptSkills, session?.hiddenSkillNames)?.mandatory
 						: undefined,
 				hiddenSkills: session?.hiddenSkillNames,
 				contextFiles,

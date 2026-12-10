@@ -8,7 +8,7 @@
 import { type JsonValue, judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath } from "../discovery/contained-path";
-import type { Skill } from "../extensibility/skills";
+import { isSkillListed, type Skill } from "../extensibility/skills";
 import questionFile from "../prompts/judge/skill-selection.json" with { type: "json" };
 import taskContextNote from "../prompts/system/decision-task-context.md" with { type: "text" };
 import { askDecisionJudge, type DecisionJudgeDeps } from "./judge";
@@ -60,6 +60,8 @@ export interface SkillSelection {
 
 export interface SkillSelectionInput {
 	skills: readonly Skill[];
+	/** Skill names an extension hid from the session (`ctx.hideSkill`); never retrieved, suggested, or loaded. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	request: string;
 	taskContext?: TaskContext;
 	backend: Exclude<DecisionBackend, "off">;
@@ -68,19 +70,22 @@ export interface SkillSelectionInput {
 }
 
 /** Content digest of the catalogue's metadata; changes whenever a listing or search could. */
-export function skillCatalogueDigest(skills: readonly Skill[]): string {
+export function skillCatalogueDigest(skills: readonly Skill[], hidden?: ReadonlySet<string>): string {
 	return Bun.hash(
-		JSON.stringify(skills.map(skill => [skill.name, skill.description, skill.hide === true, skill.filePath])),
+		JSON.stringify(
+			skills.map(skill => [skill.name, skill.description, !isSkillListed(skill, hidden), skill.filePath]),
+		),
 	).toString(16);
 }
 
-function ambient(skills: readonly Skill[]): Skill[] {
-	return skills.filter(skill => skill.hide !== true);
+/** Skills the model may be pointed at: neither `hide` nor named in `hidden`. */
+function ambient(skills: readonly Skill[], hidden: ReadonlySet<string> | undefined): Skill[] {
+	return skills.filter(skill => isSkillListed(skill, hidden));
 }
 
 /** Non-hidden skills matching `query` lexically, best first; every non-hidden skill by name when blank. */
-export function searchSkills(skills: readonly Skill[], query: string): Skill[] {
-	const visible = ambient(skills);
+export function searchSkills(skills: readonly Skill[], query: string, hidden?: ReadonlySet<string>): Skill[] {
+	const visible = ambient(skills, hidden);
 	if (!query.trim()) return visible.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	return lexicalRank(
 		query,
@@ -104,8 +109,13 @@ function retrieve(visible: readonly Skill[], text: string): Skill[] {
 }
 
 /** Candidates for the request, interleaved with candidates for its follow-up context. */
-export function retrieveSkillCandidates(skills: readonly Skill[], request: string, taskContext?: TaskContext): Skill[] {
-	const visible = ambient(skills);
+export function retrieveSkillCandidates(
+	skills: readonly Skill[],
+	request: string,
+	taskContext?: TaskContext,
+	hidden?: ReadonlySet<string>,
+): Skill[] {
+	const visible = ambient(skills, hidden);
 	const current = retrieve(visible, request);
 	if (!taskContext) return current;
 	const earlier = retrieve(visible, taskContext.messages.map(message => message.text).join("\n"));
@@ -142,17 +152,21 @@ function explicitNames(skills: readonly Skill[], request: string): string[] {
 }
 
 /** Non-hidden skills whose normalized name appears as words in the request ("the release notes skill"). */
-function mentionedNames(skills: readonly Skill[], request: string): string[] {
+function mentionedNames(skills: readonly Skill[], request: string, hidden: ReadonlySet<string> | undefined): string[] {
 	const text = ` ${normalizeName(request)} `;
-	return ambient(skills)
+	return ambient(skills, hidden)
 		.filter(skill => text.includes(` ${normalizeName(skill.name)} `))
 		.map(skill => skill.name);
 }
 
 /** `ids` with their dependencies; an invalid dependency graph never adds a dependency. */
-function withDependencies(skills: readonly Skill[], ids: readonly string[]): string[] {
+function withDependencies(
+	skills: readonly Skill[],
+	ids: readonly string[],
+	hidden: ReadonlySet<string> | undefined,
+): string[] {
 	if (ids.length === 0) return [];
-	const closure = skillDependencyClosure(skills, ids);
+	const closure = skillDependencyClosure(skills, ids, hidden);
 	return closure.diagnostics.length > 0 ? [...new Set(ids)] : closure.skills.map(skill => skill.name);
 }
 
@@ -189,7 +203,7 @@ export function decisionState(
 
 /** Select skills for one request; never throws. */
 export async function selectSkills(input: SkillSelectionInput, deps: DecisionJudgeDeps): Promise<SkillSelection> {
-	const { skills, request, backend } = input;
+	const { skills, hiddenSkillNames, request, backend } = input;
 	const explicit = explicitNames(skills, request);
 	const finish = (
 		reason: SkillSelectionReason,
@@ -198,7 +212,7 @@ export async function selectSkills(input: SkillSelectionInput, deps: DecisionJud
 		unverified: readonly Skill[] = [],
 	): SkillSelection => {
 		if (deps.signal?.aborted) return { ids: [], unverified: [], candidates, reason: "cancelled" };
-		const ids = withDependencies(skills, [...explicit, ...selected.slice(0, SKILL_POLICY.topK)]);
+		const ids = withDependencies(skills, [...explicit, ...selected.slice(0, SKILL_POLICY.topK)], hiddenSkillNames);
 		return {
 			ids,
 			unverified: unverified.filter(skill => !ids.includes(skill.name)).slice(0, SKILL_POLICY.unverifiedShortlist),
@@ -207,10 +221,10 @@ export async function selectSkills(input: SkillSelectionInput, deps: DecisionJud
 		};
 	};
 	if (backend === "deterministic") {
-		const mentioned = mentionedNames(skills, request).filter(name => !explicit.includes(name));
+		const mentioned = mentionedNames(skills, request, hiddenSkillNames).filter(name => !explicit.includes(name));
 		return finish(mentioned.length > 0 ? "selected" : "no_candidates", mentioned, mentioned.length);
 	}
-	const candidates = retrieveSkillCandidates(skills, request, input.taskContext).filter(
+	const candidates = retrieveSkillCandidates(skills, request, input.taskContext, hiddenSkillNames).filter(
 		skill => !explicit.includes(skill.name),
 	);
 	if (candidates.length === 0) return finish("no_candidates");

@@ -17,7 +17,9 @@ import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse"
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { useSessionHarness } from "./helpers/agent-session-9";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { resourceText } from "./helpers/resource-text";
 
@@ -315,6 +317,41 @@ describe("progressive skill catalogue", () => {
 				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.details,
 			),
 		).toEqual([{ name: "policy", path: skills[0]!.filePath }]);
+	});
+
+	describe("with a skill an extension hid", () => {
+		const h = useSessionHarness();
+
+		it("neither autoloads nor suggests it", async () => {
+			const deploy: Skill = { ...(await writeSkill("deploy", "Deploy the service")), alwaysApply: true };
+			const policy: Skill = { ...(await writeSkill("policy", "House policy")), alwaysApply: true };
+			const { session, mock } = h.create({
+				settings: {
+					"compaction.enabled": false,
+					"decision.backend": "deterministic",
+					"decision.skills.mode": "automatic",
+					"decision.skills.variant": "progressive",
+				},
+				skills: [deploy, policy],
+			});
+			await session.setSkillHidden("deploy", true);
+			await session.prompt("use the deploy skill now");
+			const request = JSON.stringify(mock.calls[0]!.context.messages);
+			expect(request).toContain("Procedure body for policy.");
+			expect(request).not.toContain("Procedure body for deploy.");
+			expect(request).not.toContain("Relevant: deploy");
+		});
+
+		it("leaves it out of the skill:// catalogue", async () => {
+			const settings = Settings.isolated(progressive);
+			const session = { hiddenSkillNames: new Set(["terraform-plan"]) } as unknown as ToolSession;
+			const catalogue = JSON.parse(
+				resourceText(
+					await new SkillProtocolHandler().resolve(parseInternalUrl("skill://"), { skills, settings, session }),
+				),
+			);
+			expect(catalogue.skills.map((skill: Skill) => skill.name)).toEqual(["postgres-migrations", "release-notes"]);
+		});
 	});
 
 	it("reads alwaysApply and requires-skills from SKILL.md frontmatter", async () => {

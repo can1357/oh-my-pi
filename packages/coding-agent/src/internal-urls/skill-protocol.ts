@@ -310,10 +310,15 @@ async function readSkillTarget(url: InternalUrl, target: LocatedSkillTarget): Pr
 /**
  * `skill://` (every non-hidden skill by name) or `skill://?q=<query>` (local lexical search), paged
  * by `limit` (1–100, default 50) and an opaque `cursor` that a changed catalogue or query rejects.
+ * Skills in `hidden` (the session's extension-hidden set) are left out, like `hide` ones.
  */
-function skillCatalogue(url: InternalUrl, skills: readonly Skill[]): InternalResource {
+function skillCatalogue(
+	url: InternalUrl,
+	skills: readonly Skill[],
+	hidden: ReadonlySet<string> | undefined,
+): InternalResource {
 	if (url.pathname && url.pathname !== "/") throw new Error("skill:// catalogue URLs cannot include a path");
-	const digest = skillCatalogueDigest(skills);
+	const digest = skillCatalogueDigest(skills, hidden);
 	const query = (url.searchParams.get("q") ?? "").trim();
 	const rawLimit = url.searchParams.get("limit") ?? "50";
 	const limit = Number(rawLimit);
@@ -340,7 +345,7 @@ function skillCatalogue(url: InternalUrl, skills: readonly Skill[]): InternalRes
 		}
 		offset = decoded[2];
 	}
-	const matches = searchSkills(skills, query);
+	const matches = searchSkills(skills, query, hidden);
 	if (offset > matches.length) throw new Error("Skill catalogue cursor is outside the result set");
 	const end = Math.min(offset + limit, matches.length);
 	const nextCursor =
@@ -381,7 +386,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 		// The catalogue backs the progressive variant's discovery guidance; otherwise every
 		// non-hidden skill is already listed in the system prompt.
 		if (!(url.rawHost || url.hostname) && context?.settings && progressiveSkillsRequested(context.settings)) {
-			return skillCatalogue(url, context.skills ?? getActiveSkills());
+			return skillCatalogue(url, context.skills ?? getActiveSkills(), context.session?.hiddenSkillNames);
 		}
 		let target: LocatedSkillTarget;
 		try {
