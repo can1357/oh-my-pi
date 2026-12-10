@@ -41,10 +41,11 @@ import {
 } from "../ui/dock";
 import { formatCost } from "./view-model/overlays/agent-hub-renderer";
 import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
-import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import type { ObservableSession } from "../task/session-observer-registry";
 import {
+	cardLine,
 	HomeTextMemo,
+	plainLine,
 	previewLine,
 	shortenEmbeddedPaths,
 	shortenToolArgumentPaths,
@@ -298,44 +299,14 @@ function memoFor<K>(memos: Map<K, HomeTextMemo>, key: K, derive: (source: string
 /** {@link line}'s memos, by width. */
 const lineMemos = new Map<number, HomeTextMemo>();
 
-function deriveLine(value: string, width: number): string {
-	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
-}
-
 /** One line of model-written or tool text, sanitised for a card. */
 function line(value: string, width: number = TRUNCATE_LENGTHS.CONTENT): string {
-	return memoFor(lineMemos, width, deriveLine).get(value);
+	return memoFor(lineMemos, width, cardLine).get(value);
 }
 
 /** The first non-blank line of `value`. */
 function firstLine(value: string): string {
 	return value.split("\n").find(part => part.trim().length > 0) ?? "";
-}
-
-/** A code fence's opening or closing line. */
-const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
-/** A thematic break (`---`, `***`, `___`). */
-const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-
-/**
- * The first line of model-written markdown that says something, as plain
- * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text. The tray's outcome
- * lines and the fleet's receipts ({@link FleetThreads}) read through it.
- */
-export function plainLine(lines: readonly string[]): string {
-	for (const raw of lines) {
-		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
-		const text = raw
-			.trim()
-			.replace(/^(>\s?)+/, "")
-			.replace(/^#{1,6}(\s+|$)/, "")
-			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
-			.replace(/^\[[ xX]\](\s+|$)/, "");
-		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
-		if (plain) return line(plain);
-	}
-	return "";
 }
 
 /** {@link plainLine} of multi-line `text`, memoised by it. */

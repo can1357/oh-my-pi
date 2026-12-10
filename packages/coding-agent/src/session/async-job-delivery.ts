@@ -25,6 +25,7 @@ import {
 } from "./messages";
 import type { OutputMeta } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
+import { reportLine } from "../utils/render-utils";
 
 /**
  * `customType` of the injected async-result follow-up message. The task
@@ -160,6 +161,7 @@ export function buildTanResultMessages(
 		work: request,
 		failed,
 		durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+		summary: reportLine(((failed ? job.errorText : job.resultText) ?? "").split("\n")),
 	};
 	const record = prompt.render(tanResultTemplate, {
 		agentId,

@@ -985,9 +985,13 @@ describe("async result batch messages", () => {
 		expect(record.content).toContain("Output: agent://Tan-1, history://Tan-1");
 		expect(record.content).not.toContain("Design: A");
 		expect(breadcrumb.excludeFromContext).toBe(true);
+		// The user's receipt opens with the report; a failed tan's with why it failed.
+		expect(breadcrumb.details?.summary).toBe("Design: A");
 
 		// A failed tan published no output, so `agent://` would not answer with its turn.
-		const failedRecord = buildTanResultMessages(failedId, failed, request).record.content;
+		const failedMessages = buildTanResultMessages(failedId, failed, request);
+		expect(failedMessages.breadcrumb.details?.summary).toBe("provider error");
+		const failedRecord = failedMessages.record.content;
 		expect(failedRecord).toContain("`Tan-2` failed");
 		expect(failedRecord).toContain("Output: history://Tan-2");
 		expect(failedRecord).not.toContain("agent://Tan-2");
