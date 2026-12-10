@@ -21,6 +21,25 @@ export function fileToolSession(cwd: string, settings: Settings): ToolSession {
 const cli = new URL("../../src/cli.ts", import.meta.url).href;
 const mcpFixture = path.join(import.meta.dir, "../fixtures/resources-no-templates-mcp.ts");
 
+/** Host env the CLI child may legitimately need; provider credentials stay out so a test
+ * never resolves through the host's live API keys. */
+function testChildEnv(overrides: Record<string, string>): Record<string, string> {
+	const env: Record<string, string> = { ...overrides };
+	for (const [key, value] of Object.entries(Bun.env)) {
+		if (value === undefined || key in env) continue;
+		if (
+			key === "PATH" ||
+			key === "SHELL" ||
+			key === "LANG" ||
+			key === "LC_ALL" ||
+			key === "TERM" ||
+			key.startsWith("PI_")
+		) {
+			env[key] = value;
+		}
+	}
+	return env;
+}
 export async function withReadProject(run: (project: ReadProject) => Promise<void>): Promise<void> {
 	const temp = TempDir.createSync("omp-test-read-");
 	try {
@@ -39,14 +58,13 @@ export async function withReadProject(run: (project: ReadProject) => Promise<voi
 					cwd: projectDir,
 					stdout: "pipe",
 					stderr: "pipe",
-					env: {
-						...Bun.env,
+					env: testChildEnv({
 						HOME: home,
 						USERPROFILE: home,
 						NO_COLOR: "1",
 						PI_CODING_AGENT_DIR: agentDir,
 						PI_TEST_RUNTIME: "1",
-					},
+					}),
 				});
 				const [exitCode, output, error] = await Promise.all([
 					child.exited,
