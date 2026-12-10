@@ -196,6 +196,45 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(4);
 	});
 
+	it("lets a turn a background result starts after the last reminder send sections again", async () => {
+		// The mock API pins no tool choice, so the last reminder's turn may start a job instead of yielding.
+		const job = Promise.withResolvers<string>();
+		const replies: Array<() => MockResponse> = [
+			() => prose("one"),
+			() => prose("two"),
+			() => prose("three"),
+			() => {
+				session.asyncJobManager!.register("bash", "holding", () => job.promise, { ownerId: "Main" });
+				return prose("started a job");
+			},
+			() => yieldSection("a", "1"),
+			() => yieldSection("b", "2"),
+			() => yieldRaw({ type: "result" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const session = await open(mock, { schema: SECTIONS_SCHEMA });
+		const prompt = session.prompt.bind(session);
+		let reminders = 0;
+		vi.spyOn(session, "prompt").mockImplementation((text, promptOptions) => {
+			if (promptOptions?.synthetic) reminders++;
+			return prompt(text, promptOptions);
+		});
+		const waitForRunEnd = session.waitForRunEnd.bind(session);
+		vi.spyOn(session, "waitForRunEnd").mockImplementation(() => {
+			// The job finishes once the last reminder's own turn is over, so its result wakes a later turn.
+			if (reminders === 3) job.resolve("h-done");
+			return waitForRunEnd();
+		});
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SECTIONS_SCHEMA,
+			outputSchemaMode: "strict",
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"a":"1","b":"2"}\n');
+	});
+
 	it("assembles incremental sections and ends the ladder on the terminal finalize", async () => {
 		const mock = createMockModel({
 			responses: [

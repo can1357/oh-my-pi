@@ -63,8 +63,9 @@ export interface PrintModeOptions {
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
 	deadline?: number;
-	/** `--output-schema`: the run's result is its `yield`, checked against this schema; without a valid one it exits 4. */
+	/** `--output-schema`: the run's result is its `yield`, checked against this schema; without an accepted one it exits 4. */
 	outputSchema?: unknown;
+	/** Pass the session's `outputSchemaMode`; unset, the result is checked permissively, as the SDK's default. */
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 }
 
@@ -648,6 +649,8 @@ async function runPrintModeCore(
 				(options.deadline !== undefined && Date.now() >= options.deadline),
 			send: async (reminder, promptOptions) => {
 				await session.prompt(reminder, { ...promptOptions, runCommands: false });
+				// Forced for the reminder's own turn only: a turn a background result starts may send sections again.
+				session.forcedFinalYield = false;
 				await waitForRunEnd();
 			},
 		});
