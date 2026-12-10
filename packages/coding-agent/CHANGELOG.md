@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Idle compaction is now on by default (`compaction.idleEnabled`): sessions over 200K tokens are compacted with Spotlight, or shake without Spotlight access, before your first prompt after the prompt cache goes cold. Turn it off in Settings → Context → Idle Compaction.
 - File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
 - The default edit mode is now `sloppy`: edits start with `@@:open path`. Pair `@@:find` with `@@:rep` for one match, `@@:repn` for all matches, or `@@:before` / `@@:after` for insertion. Bodies use raw source text; escape a literal header row with a leading backslash.
 - `/tan` lines name the tangent instead of its job id
