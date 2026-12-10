@@ -278,5 +278,4 @@ export function encodePollResponse(job: VideoJob, req: Request, gatewayId: strin
 	return encodeJobResponse(job, req, gatewayId);
 }
 
-/** @deprecated Use `codedErrorResponse` from `auth-gateway/http`. */
 export { codedErrorResponse as formatError } from "../auth-gateway/http";
