@@ -44,9 +44,6 @@ import type {
  */
 export type HookErrorListener = (error: HookError) => void;
 
-// Re-export execCommand for backward compatibility
-export { execCommand } from "../../exec/exec";
-
 /**
  * HookRunner executes hooks and manages event emission.
  */
