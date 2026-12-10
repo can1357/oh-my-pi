@@ -598,11 +598,16 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+const kAvailability = Symbol("modelRegistry.fullAvailability");
+interface FullCatalog extends Array<Model<Api>> {
+	[kAvailability]?: { known: readonly string[]; providers: Map<string, boolean> };
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#models: FullCatalog = [];
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -5023,6 +5028,41 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/**
+	 * Identity of the full snapshot's available rows, including live credential, environment,
+	 * keyless and disabled-provider state. Lazy projections can run arbitrary model modifiers;
+	 * readers must compare the actual available rows there.
+	 */
+	get availableCatalogRevision(): object | undefined {
+		if (!this.#hasFullSnapshot) return undefined;
+		const known = this.#knownStaticProviders();
+		const available = this.#createProviderAvailabilityCheck();
+		const previous = this.#models[kAvailability];
+		let providers: Map<string, boolean>;
+		if (previous && previous.known === known) {
+			providers = previous.providers;
+			let changed = false;
+			for (const [provider, wasAvailable] of providers) {
+				const nowAvailable = available(provider);
+				if (wasAvailable === nowAvailable) continue;
+				providers.set(provider, nowAvailable);
+				changed = true;
+			}
+			if (!changed) return previous;
+		} else {
+			// getAvailableForProviders matches requested names case-insensitively, but
+			// checks credentials against the spelling on each model, including projected rows.
+			const requested = new Set(known.map(provider => provider.trim().toLowerCase()).filter(Boolean));
+			providers = new Map();
+			for (const { provider } of this.#models) {
+				if (!providers.has(provider) && requested.has(provider.toLowerCase())) {
+					providers.set(provider, available(provider));
+				}
+			}
+		}
+		return (this.#models[kAvailability] = { known, providers });
 	}
 
 	/** The models.yml this registry reads (its YAML fallback when only that exists). */
