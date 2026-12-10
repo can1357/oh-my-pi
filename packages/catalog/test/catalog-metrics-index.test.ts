@@ -43,6 +43,19 @@ describe("CatalogMetricsIndex", () => {
 		expect(scored.resolve(model(provider, id))?.int).toBe(int);
 	});
 
+	describe("provider aliases of a scored model", () => {
+		const served = new CatalogMetricsIndex([
+			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+		]);
+
+		test.each([
+			["DeepSeek's bare Flash alias", "deepseek", "deepseek-flash", 32.4],
+			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
+		] as const)("%s", (_label, provider, id, int) => {
+			expect(served.resolve(model(provider, id))?.int).toBe(int);
+		});
+	});
+
 	test("an incompatible first canonical key falls through to wire candidates before the logical id", () => {
 		const base = model("openai", "gpt-5.5", { int: 10 });
 		const logical = "gpt-5.5-logical";
