@@ -1245,6 +1245,12 @@ class VariantAliasIndex {
 }
 
 const dynamicAliasIndexes = new Map<string, VariantAliasIndex>();
+let dynamicAliasRevision = 0;
+
+/** Changes when collapse learns a new alias that can retarget catalog references or model overrides. */
+export function collapsedVariantAliasRevision(): number {
+	return dynamicAliasRevision;
+}
 const kAliasIndex = Symbol("compat-collapse.aliasIndex");
 
 /**
@@ -1268,7 +1274,10 @@ function registerCollapsedVariantAliases(provider: Provider, specs: readonly Var
 			index ??= new VariantAliasIndex();
 			registered = index.add(spec.requestModelId, spec.id) || registered;
 		}
-		if (registered) index?.markFamily(spec.id);
+		if (registered) {
+			index?.markFamily(spec.id);
+			dynamicAliasRevision++;
+		}
 	}
 	if (index) dynamicAliasIndexes.set(providerId, index);
 }
