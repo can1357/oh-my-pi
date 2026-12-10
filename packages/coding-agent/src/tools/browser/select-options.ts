@@ -3,6 +3,19 @@ import { ToolError } from "../tool-errors";
 /** A `select()` choice as the model writes it: a string (value, then label) or exactly one of label, value or index. */
 export type SelectOptionInput = string | { label: string } | { value: string } | { index: number };
 
+/** An option `select()` left chosen: its value, its label (the `label` attribute, else its collapsed text) and index. */
+export interface SelectedOption {
+	value: string;
+	label: string;
+	index: number;
+}
+
+/**
+ * What `select()` returns once the page's input and change handlers have run: the chosen option of a single
+ * `<select>` (null when none is), every chosen option of a `multiple` one.
+ */
+export type SelectResult = SelectedOption | SelectedOption[] | null;
+
 /** A validated choice, the shape the page-side matchers (Chromium, Tern's page kit, cmux) consume. */
 export type SelectOptionChoice =
 	| { kind: "string" | "label" | "value"; value: string }

@@ -9,7 +9,7 @@ import {
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -136,6 +136,7 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitlePrefix("");
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -174,22 +175,6 @@ describe("disposeTerminalTitleState", () => {
 			release();
 			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
 		}
-	});
-
-	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
-		// `setTerminalTitle` is exported and writes straight out, bypassing the composed state; a
-		// delayed caller after teardown would land in the tab `popTerminalTitle()` restored.
-		const writesFor = (title: string) => {
-			reset();
-			setTerminalTitle(title);
-			return titles();
-		};
-		expect(writesFor("live write").length).toBeGreaterThan(0);
-		disposeTerminalTitleState();
-		expect(writesFor("after teardown")).toEqual([]);
-		// The latch releases only on the explicit ownership path.
-		initTerminalTitleState();
-		expect(writesFor("owned again").length).toBeGreaterThan(0);
 	});
 
 	it.each([
@@ -275,6 +260,23 @@ describe("disposeTerminalTitleState", () => {
 		// Other states are unaffected by the static spinner.
 		setTerminalTitleState("idle");
 		expect(titles()).toEqual(["π > my-project"]);
+	});
+
+	it("puts the title prefix before the live title but not before an extension's title", () => {
+		setTerminalTitlePrefix(" 🔵 ");
+		expect(titles()).toEqual(["🔵 π > my-project"]);
+		reset();
+		setTerminalTitleState("working");
+		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		expect(ticks.length).toBeGreaterThan(0);
+		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
+		reset();
+		setExtensionTerminalTitle("owned");
+		expect(titles()).toEqual(["owned"]);
+		reset();
+		setSessionTerminalTitle("next");
+		setTerminalTitlePrefix("");
+		expect(titles().at(-1)).toMatch(/^π \S next$/);
 	});
 
 	it("clears the title before popping the saved one on shutdown", () => {

@@ -161,11 +161,6 @@ export class StreamMarkupHealing {
 		return clean;
 	}
 
-	/** True once any configured tool-call section/envelope has fully closed. */
-	get sectionClosed(): boolean {
-		return this.#sectionTerminated;
-	}
-
 	#markSectionClosed(text: string): void {
 		if (this.#sectionTerminated || !this.#toolScanner) return;
 		if (this.#pattern === "kimi") {

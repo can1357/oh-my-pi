@@ -37,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
@@ -329,7 +330,7 @@ export interface InternalUrlFilesystemOptions {
 	 */
 	onWrite?: (report: UrlWriteReport) => void;
 	/**
-	 * Receives each host text file git would track that a command changed itself, with its
+	 * Receives each eligible host text file a command changed, with its
 	 * content before and after: a builtin's write, rename or removal (`sed -i`, `cp`, `mv`, `rm`)
 	 * and a redirection's target, once the command is done with it. Absent: changes are not tracked.
 	 */
@@ -387,6 +388,7 @@ export class InternalUrlFilesystem {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
 			nativeLocalPaths: true,
+			changePrivacy: onFileChange ? getFileChangePrivacy(this.#context) : undefined,
 			onFileChange:
 				onFileChange &&
 				((error, change) => {

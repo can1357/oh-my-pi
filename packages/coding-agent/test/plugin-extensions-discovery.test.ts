@@ -26,8 +26,8 @@ describe("plugin extension discovery", () => {
 	const originalXdg = new Map<string, string | undefined>();
 
 	beforeEach(() => {
-		project = TempDir.createSync("@pi-plugin-project-");
-		home = TempDir.createSync("@pi-plugin-home-");
+		project = TempDir.createSync("pi-plugin-project-");
+		home = TempDir.createSync("pi-plugin-home-");
 		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
 			originalXdg.set(key, process.env[key]);
 			delete process.env[key];

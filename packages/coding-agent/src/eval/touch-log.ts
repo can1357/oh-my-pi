@@ -12,20 +12,32 @@
  * ends ({@link CellTouchLog.record}), or midway when a call reads the change journal
  * ({@link CellTouchLog.sync}).
  */
-import { resolveTouchScope, type ShellFileChange, TouchSession, type TouchScope } from "@oh-my-pi/pi-natives";
+import { type ShellFileChange, TouchSession } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { openDaemonTouch } from "../daemon/touch-client";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import type { FileChange } from "../tools/file-changes";
+
+/** Send a filtered native snapshot to the eval card and the same session's change journal. */
+export function recordEvalChange(
+	change: ShellFileChange,
+	session: ToolSession | undefined,
+	onFileChange?: (change: FileChange) => void,
+): void {
+	const snapshots = shellChangeSnapshots(change);
+	onFileChange?.(snapshots);
+	session?.recordFileChange?.({ tool: "eval", ...snapshots });
+}
 
 /** One eval cell's touch log. */
 export interface CellTouchLog {
 	/** Shared daemon touch endpoint and capability for this cell. */
 	sock: string;
 	id: string;
-	/** Resolved git worktree scope for fast-path filtering (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`). */
-	scope: TouchScope | null;
+	/** Snapshot one host-side helper write using this cell's destination-directory cache. */
+	beforeWrite(path: string): Promise<TouchSession>;
 	/**
 	 * Record what the cell changed so far, as {@link record} does, and keep logging from a fresh
 	 * baseline. For a call that reads the change journal while the cell runs (`commit.draft()`). Never throws.
@@ -43,7 +55,6 @@ export interface CellTouchLog {
 export async function openCellTouchLog(
 	session: ToolSession | undefined,
 	onFileChange?: (change: FileChange) => void,
-	cwd?: string,
 	stepId?: string,
 ): Promise<CellTouchLog | undefined> {
 	if (!session?.recordFileChange && !onFileChange) return undefined;
@@ -51,26 +62,18 @@ export async function openCellTouchLog(
 	if (!route) return undefined;
 	let live: TouchSession;
 	try {
-		live = TouchSession.open(route.id);
+		live = TouchSession.open(route.id, getFileChangePrivacy({ session }));
 	} catch (error) {
 		route.close();
 		logger.warn("Eval touch channel unavailable", { error: String(error) });
 		return undefined;
 	}
-	const scope = resolveTouchScope(cwd ?? session?.cwd ?? process.cwd());
-	const emit = (changes: ShellFileChange[]): void => {
-		for (const change of changes) {
-			const snapshots = shellChangeSnapshots(change);
-			onFileChange?.(snapshots);
-			session?.recordFileChange?.({ tool: "eval", ...snapshots });
-		}
-	};
 	// Syncs and the final record run one at a time, in call order.
 	let queue = Promise.resolve();
 	const drain = (what: string, run: () => Promise<ShellFileChange[]>) =>
 		(queue = queue.then(async () => {
 			try {
-				emit(await run());
+				for (const change of await run()) recordEvalChange(change, session, onFileChange);
 			} catch (error) {
 				logger.warn(what, { stepId, error: String(error) });
 			}
@@ -78,7 +81,7 @@ export async function openCellTouchLog(
 	return {
 		sock: route.sock,
 		id: route.id,
-		scope,
+		beforeWrite: path => live.beforeWrite(path),
 		sync: () => drain("Eval touch channel not synced", () => live.flush()),
 		record: () => {
 			route.close();

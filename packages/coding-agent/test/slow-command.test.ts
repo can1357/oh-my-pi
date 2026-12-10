@@ -10,6 +10,7 @@ import { anthropicSlowModeLanes } from "@oh-my-pi/pi-coding-agent/session/anthro
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersAnthropicSlowMode } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
+import { sessionModeRows } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/session-modes";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -25,7 +26,7 @@ describe("/slow", () => {
 	});
 
 	function createSession(provider: string, api: Api, settings = Settings.isolated()): AgentSession {
-		const tempDir = TempDir.createSync("@slow-command-");
+		const tempDir = TempDir.createSync("slow-command-");
 		const authStorage = createInMemoryAuthStorage();
 		cleanups.push(() => {
 			authStorage.close();
@@ -66,12 +67,17 @@ describe("/slow", () => {
 		return outputs.join("\n");
 	}
 
+	/** The `/session info` row that now carries slow-mode status. */
+	function slowModeValue(session: AgentSession): string | undefined {
+		return sessionModeRows(session).find(([label]) => label === "Slow mode")?.[1];
+	}
+
 	it("switches OpenAI models to the flex tier and leaves a priority tier alone on off", async () => {
 		const session = createSession("openai", "openai-responses");
 
 		await slow(session, "on");
 		expect(session.serviceTierByFamily).toEqual({ openai: "flex" });
-		expect(await slow(session, "status")).toContain("on (flex tier)");
+		expect(slowModeValue(session)).toBe("flex tier");
 
 		await slow(session, "");
 		expect(session.serviceTierByFamily).toEqual({});
@@ -106,11 +112,13 @@ describe("/slow", () => {
 		expect(await slow(session, "on")).toContain("continuing at low priority");
 		expect(cfgProvidersAnthropicSlowMode.get(session.settings)).toBe("auto");
 		expect(lane.activeResetsAtSec()).toBe(resetsAtSec);
+		expect(slowModeValue(session)).not.toBe("off");
 
 		await slow(session, "off");
 		expect(cfgProvidersAnthropicSlowMode.get(session.settings)).toBe("off");
 		expect(lane.isActive()).toBe(false);
 		expect(session.serviceTierByFamily).toEqual({});
+		expect(slowModeValue(session)).toBe("off");
 	});
 
 	it("reports models without a slow mode and leaves settings untouched", async () => {
@@ -120,6 +128,7 @@ describe("/slow", () => {
 		expect(session.serviceTierByFamily).toEqual({});
 		expect(cfgProvidersAnthropicSlowMode.get(session.settings)).toBe("off");
 		expect(await slow(session, "sideways")).toContain("Usage: /slow");
+		expect(await slow(session, "status")).toContain("Usage: /slow");
 	});
 
 	it.each([

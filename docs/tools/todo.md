@@ -140,7 +140,7 @@ The same file also exposes non-tool helpers used by `/todo`:
 - Renderer collapsed preview: `PREVIEW_LIMITS.COLLAPSED_ITEMS = 8` (`packages/coding-agent/src/utils/render-utils.ts`).
 - Execution-time repair: an omitted `op` is inferred only for the unambiguous payloads described above; the schema itself still requires `op`.
 - HUD auto-hide delay: `tasks.todoClearDelay` default `60` seconds; `< 0` disables hiding, `0` hides immediately. Applies only when all tasks are closed; pending or in-progress work keeps the HUD visible. Canonical state survives the display change and session resume.
-- Tool execution mode: `concurrency = "exclusive"`, `strict = true`, `loadMode = "discoverable"`.
+- Tool execution mode: each call waits for the batch's earlier `todo` calls, `strict = true`, `loadMode = "discoverable"`.
 
 ## Errors
 
@@ -173,5 +173,5 @@ The same file also exposes non-tool helpers used by `/todo`:
    - plain `todo` calls survive in transcript tool-result details;
    - `/todo` command edits additionally append `customType: "user_todo_edit"` entries and inject a visible-to-model `<system-reminder>` developer message describing the manual edit.
 - On resume, rewind, fork, or branch rehydration, `TodoTracker.syncFromBranch()` restores the latest successful mutation/custom-entry snapshot, including completed and abandoned tasks. Pure `view` results do not replace canonical state.
-- Tool availability is gated by `todo.enabled`, and the registry excludes it when `includeYield` is enabled unless the session is prewalk-armed (`packages/coding-agent/src/tools/index.ts`).
+- Tool availability is gated by `todo.enabled`, and the registry excludes it when `includeYield` is enabled, unless prewalk claims it (`ToolSession.prewalkOwnsTodo`, `packages/coding-agent/src/tools/registry.ts`): a startup prewalk arm or the first prewalk plan nudge adds `todo` whatever `todo.enabled` says, and `/new` releases it.
 - Subagents do not inherit `todo`; `packages/coding-agent/src/task/executor.ts` also filters it from the active set as a parent-owned tool. Exception (both layers): prewalk-armed subagents keep it — the prewalk plan nudge and todo gate require the child to commit its own todo list before the hand-off.

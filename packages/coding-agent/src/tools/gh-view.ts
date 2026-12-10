@@ -150,7 +150,6 @@ export const GH_PR_FIELDS_NO_COMMENTS = [
 	"updatedAt",
 	"url",
 ];
-export const GH_REPO_CLONE_FIELDS = ["nameWithOwner", "sshUrl", "url"];
 
 export const REVIEW_COMMENTS_PAGE_SIZE = 100;
 

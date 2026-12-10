@@ -4,7 +4,7 @@ import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-db-range-");
+installStatsTestIsolation("pi-stats-db-range-");
 
 function makeMessage(timestamp: number, entryId: string, folder = "/tmp/project"): MessageStats {
 	return {

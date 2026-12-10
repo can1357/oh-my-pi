@@ -13,9 +13,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	CHANGES, CLOSE, DELIVERY, ENVELOPE, HELLO, MAX_CONTROL_TEXT, MAX_LIVE_BYTES, OPEN, OPENED,
-	OWNER_DELIVERIES, OWNER_ROUTES, RECEIPT, REQUEST_TIMEOUT, TOUCH, WELCOME, fields, platform,
-	read_len, read_payload, write_frame,
+	CHANGES, CLOSE, DELIVERY, ENVELOPE, FILTERED_TOUCH, HELLO, MAX_CONTROL_TEXT, MAX_LIVE_BYTES,
+	OPEN, OPENED, OWNER_DELIVERIES, OWNER_ROUTES, RECEIPT, REQUEST_TIMEOUT, SKIP_PARENT, TOUCH,
+	WELCOME, fields, platform, read_len, read_payload, write_frame,
 };
 
 const MAX_COMMANDS: usize = 2 * OWNER_ROUTES + OWNER_DELIVERIES;
@@ -164,7 +164,7 @@ enum Command {
 	Close(Arc<str>),
 	/// Only an authorized, successful snapshot carries its route to the final
 	/// write check.
-	Receipt(u64, Option<Arc<str>>),
+	Receipt(u64, Option<(Arc<str>, u8)>),
 }
 
 impl Shared {
@@ -250,9 +250,11 @@ async fn transmit(
 					write_frame(stream, OPEN, "", &request.to_le_bytes(), step.as_bytes()).await
 				},
 				Command::Close(id) => write_frame(stream, CLOSE, &id, &[], &[]).await,
-				Command::Receipt(seq, id) => {
-					let ok = id.is_some_and(|id| shared.book.lock().routes.contains_key(&id));
-					write_frame(stream, RECEIPT, "", &seq.to_le_bytes(), &[u8::from(ok)]).await
+				Command::Receipt(seq, result) => {
+					let ack = result
+						.filter(|(id, _)| shared.book.lock().routes.contains_key(id))
+						.map_or(0, |(_, ack)| ack);
+					write_frame(stream, RECEIPT, "", &seq.to_le_bytes(), &[ack]).await
 				},
 			}
 		})
@@ -294,7 +296,7 @@ async fn receive(shared: &Arc<Shared>, stream: &platform::Stream) -> io::Result<
 					.ok_or(io::ErrorKind::InvalidData)?;
 				let seq = u64::from_le_bytes(*seq);
 				let (kind, id, data) = fields(event)?;
-				if seq == 0 || id.is_empty() || !matches!(kind, TOUCH | CHANGES) {
+				if seq == 0 || id.is_empty() || !matches!(kind, TOUCH | FILTERED_TOUCH | CHANGES) {
 					return Err(io::ErrorKind::InvalidData.into());
 				}
 				let body_at = len - data.len();
@@ -328,24 +330,30 @@ async fn snapshot(shared: &Arc<Shared>, mut jobs: mpsc::Receiver<Delivery>) -> i
 	while let Some(job) = jobs.recv().await {
 		let seq = job.seq;
 		let owner = Arc::clone(shared);
-		let id = tokio::task::spawn_blocking(move || {
+		let result = tokio::task::spawn_blocking(move || {
 			// Validate again at admission to disk work, not just at admission to
 			// the queue.
 			if !owner.book.lock().routes.contains_key(&job.id) {
 				return None;
 			}
 			let body = &job.frame[job.body_at..];
-			let ok = if job.kind == TOUCH {
-				omp_vfs::decode_touch_path(body)
-					.is_some_and(|path| omp_vfs::report_touch(&job.id, path))
-			} else {
-				omp_vfs::report_touch_changes(&job.id, body)
+			let ack = match job.kind {
+				TOUCH => u8::from(omp_vfs::report_touch(&job.id, omp_vfs::decode_touch_path(body)?)),
+				FILTERED_TOUCH => {
+					match omp_vfs::report_filtered_touch(&job.id, omp_vfs::decode_touch_path(body)?) {
+						omp_vfs::TouchDisposition::Refused => 0,
+						omp_vfs::TouchDisposition::Handled => 1,
+						omp_vfs::TouchDisposition::SkipParent => SKIP_PARENT,
+					}
+				},
+				CHANGES => u8::from(omp_vfs::report_touch_changes(&job.id, body)),
+				_ => unreachable!("validated delivery kind"),
 			};
-			ok.then_some(job.id)
+			(ack != 0).then_some((job.id, ack))
 		})
 		.await
 		.map_err(io::Error::other)?;
-		shared.enqueue(Command::Receipt(seq, id))?;
+		shared.enqueue(Command::Receipt(seq, result))?;
 	}
 	Ok(())
 }
@@ -431,7 +439,7 @@ mod tests {
 				.unwrap();
 		};
 		let mut next = async || {
-			let Some(Command::Receipt(seq, Some(_))) =
+			let Some(Command::Receipt(seq, Some((_, 1)))) =
 				timeout(REQUEST_TIMEOUT, events.recv()).await.unwrap()
 			else {
 				panic!("expected a successful snapshot receipt");

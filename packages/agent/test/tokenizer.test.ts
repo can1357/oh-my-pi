@@ -886,31 +886,39 @@ describe("replayed Responses reasoning", () => {
 		).toBe(replaying.countTokens(THINKING));
 	});
 
-	test("prices the thinking a filtered route rebuilds into a synthetic item for a tool-call turn", async () => {
-		// A filtering route that requires reasoning on tool calls and accepts a synthetic item rebuilds
-		// the dropped item from the turn's thinking text (OpenRouter's Claude routes, filter forced on).
-		const claude = bundled<"openrouter">("openrouter", "anthropic/claude-sonnet-4.5");
-		const openRouter = { ...claude, compat: { ...claude.compat, filterReasoningHistory: true } };
-		const tokenizer = new Tokenizer(openRouter);
-		const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
-			// The whole thinking text rides as `reasoning_text`, never a placeholder.
-			[toolCall, "toolUse", [THINKING, "read", '{"path":"a.ts"}']],
-			// Without a tool call nothing is rebuilt and the thinking text is dropped.
-			[{ type: "text", text: "answer" }, "stop", ["answer"]],
-		];
-		for (const [last, stopReason, expected] of cases) {
-			const turn = responsesTurn(
-				openRouter,
-				undefined,
-				[{ type: "thinking", thinking: THINKING }, last],
-				stopReason,
-			);
-			const sent = assistantWireText(await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }));
-			expect(sent).toEqual(expected);
-			expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
-			expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
-		}
-	});
+	test.each([
+		["moonshotai/kimi-k2.5", true],
+		["anthropic/claude-sonnet-4.5", false],
+	] as const)(
+		"prices filtered tool-call thinking for %s according to its reconstruction policy",
+		async (id, rebuilds) => {
+			// Force filtering on two routes: Kimi requires synthetic reasoning for tool calls,
+			// while Claude must not receive synthetic reasoning.
+			const model = bundled<"openrouter">("openrouter", id);
+			const openRouter = { ...model, compat: { ...model.compat, filterReasoningHistory: true } };
+			const tokenizer = new Tokenizer(openRouter);
+			const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
+				// When required, the whole thinking text rides as `reasoning_text`, never a placeholder.
+				[toolCall, "toolUse", [...(rebuilds ? [THINKING] : []), "read", '{"path":"a.ts"}']],
+				// Without a tool call nothing is rebuilt and the thinking text is dropped.
+				[{ type: "text", text: "answer" }, "stop", ["answer"]],
+			];
+			for (const [last, stopReason, expected] of cases) {
+				const turn = responsesTurn(
+					openRouter,
+					undefined,
+					[{ type: "thinking", thinking: THINKING }, last],
+					stopReason,
+				);
+				const sent = assistantWireText(
+					await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }),
+				);
+				expect(sent).toEqual(expected);
+				expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
+				expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
+			}
+		},
+	);
 
 	test("charges nothing, signature included, for a turn whose replay sends no reasoning", () => {
 		const tokenizer = new Tokenizer(sol);
@@ -973,7 +981,7 @@ describe("replayed Responses reasoning", () => {
 	});
 
 	test("follows a cold Responses session, which rebuilds encrypted reasoning out of the request", async () => {
-		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.4");
+		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.2");
 		const encrypted = responsesTurn(copilot, history(copilot.provider));
 		// Plaintext reasoning bound to no server state replays natively even cold.
 		const plaintext = responsesTurn(

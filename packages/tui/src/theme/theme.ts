@@ -107,11 +107,9 @@ export function withAttribute(attribute: Attribute, text: string): string {
 }
 
 export const bold = (text: string): string => withAttribute(BOLD, text);
-export const italic = (text: string): string => withAttribute(ITALIC, text);
 export const underline = (text: string): string => withAttribute(UNDERLINE, text);
 export const strikethrough = (text: string): string => withAttribute(STRIKE, text);
 export const inverse = (text: string): string => withAttribute(INVERSE, text);
-export const faint = (text: string): string => withAttribute(FAINT, text);
 
 const FOREGROUND_RESET = /\x1b\[(?:0|39)m/g;
 const BACKGROUND_RESET = /\x1b\[(?:0|49)m/g;
