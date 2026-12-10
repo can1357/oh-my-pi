@@ -14,6 +14,10 @@ provider "google-ai-ultra" {
 	// answers "not supported for per-user quota requests" (2026-12-08).
 	web-search "gemini"
 	web-search-model "gemini-3.5-flash-lite"
+	// The per-user quota method throttles each signed-in account on its own: on
+	// 2026-12-10 one account of a five-account pool kept answering 503 "high
+	// demand" for gemini-4-neon while another served the same minutes with none.
+	account-scoped-capacity #true
 
 	// Per-user quota Interactions requests on generativelanguage.googleapis.com
 	// allow up to 200 images and 120 MB of inline image data. A custom baseUrl

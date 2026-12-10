@@ -1778,37 +1778,6 @@ describe("AgentSession retry fallback", () => {
 		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
 	});
 
-	it("moves to a sibling account on the second 503 high-demand refusal instead of backing off on the same one", async () => {
-		const overloaded =
-			"Gemini API error (503 service_unavailable): gemini-4-neon is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.";
-		let currentKey = "key-A";
-		const keys: string[] = [];
-		vi.spyOn(h.registry.authStorage.credentials, "list").mockReturnValue([{}, {}] as never);
-		const markReached = vi.spyOn(h.registry.authStorage.limits, "markReached").mockImplementation(async () => {
-			currentKey = "key-B";
-			return { switched: true };
-		});
-		const getApiKey = () => {
-			keys.push(currentKey);
-			return currentKey;
-		};
-		const { session, requested } = h.fallback({
-			model: GPT4O,
-			chains: { [GPT4O]: [FLASH] },
-			settings: { "retry.maxRetries": 3, "retry.baseDelayMs": 1, "retry.modelFallback": false },
-			respond: { [GPT4O]: [{ throw: overloaded }, { throw: overloaded }] },
-			agent: { getApiKey },
-		});
-
-		await turn(session);
-
-		// The first refusal backs off on key-A; the second blocks key-A for the model and the retry uses key-B.
-		expect(markReached).toHaveBeenCalledTimes(1);
-		expect(markReached.mock.calls[0]?.[2]).toMatchObject({ modelScoped: true, modelId: expect.any(String) });
-		expect(keys).toEqual(["key-A", "key-A", "key-B"]);
-		expect(requested).toEqual([GPT4O, GPT4O, GPT4O]);
-	});
-
 	// The mock reduces a thrown error to its message text, so the 402 lives in the message.
 	it.each(["HTTP 402 Payment is required", "HTTP 402"])(
 		"rotates sibling credentials on %p without invoking model fallback",

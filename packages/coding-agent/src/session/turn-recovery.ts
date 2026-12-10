@@ -24,6 +24,7 @@ import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReas
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { hasAccountScopedCapacity } from "@oh-my-pi/pi-catalog/compat/account-scoped-capacity";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -122,11 +123,18 @@ const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
-/** Capacity refusals in one retry saga on the same account and model before it rotates to a sibling. */
+/** Capacity refusals from one account for one model in a retry saga before the session leaves it. */
 const CAPACITY_ROTATE_AFTER = 2;
 /** How long a sibling stays preferred over an account that kept refusing for capacity. */
 const CAPACITY_BLOCK_MS = 10 * 60_000;
-const CAPACITY_REFUSAL_RE = /\b503\b|\bservice[_ ]unavailable\b|\bhigh demand\b/i;
+// Gemini Interactions stream errors carry the canonical status name as their code and no HTTP status.
+const STREAM_SERVICE_UNAVAILABLE_RE = /\(service_unavailable\)/;
+
+/** A capacity refusal: HTTP 503, or a stream error naming `service_unavailable` with no status. */
+function isCapacityRefusal(message: AssistantMessage): boolean {
+	if (message.errorStatus !== undefined) return message.errorStatus === 503;
+	return STREAM_SERVICE_UNAVAILABLE_RE.test(message.errorMessage ?? "");
+}
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
@@ -470,7 +478,7 @@ export class TurnRecovery {
 	readonly #refusalWalkTried = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
-	/** Per-model capacity refusals on the current account, cleared when the retry saga ends. */
+	/** Per-account capacity refusals (`provider/model/credentialId`), cleared when the retry saga ends. */
 	readonly #capacityRefusals = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
@@ -1061,6 +1069,57 @@ export class TurnRecovery {
 	#refusalWalkKey(selector: string): string {
 		const parsed = parseRetryFallbackSelector(selector, this.#host.modelRegistry);
 		return parsed ? formatRetryFallbackBaseSelector(parsed) : selector;
+	}
+
+	/**
+	 * Counts a capacity refusal against the account that served it and, on the
+	 * second one, blocks that account for this model only when another account
+	 * can serve it now. Returns whether the next attempt resolves to a sibling.
+	 * Leaves every block untouched while no sibling is free, so the old path
+	 * (backoff on the same account) still runs. The block write is bounded like
+	 * usage-limit bookkeeping; `signal` cancels it with the retry.
+	 */
+	async #rotateOffCapacityRefusal(model: Model, servedCredentialId: number, signal: AbortSignal): Promise<boolean> {
+		const key = `${model.provider}/${model.id}/${servedCredentialId}`;
+		const refusals = (this.#capacityRefusals.get(key) ?? 0) + 1;
+		if (refusals < CAPACITY_ROTATE_AFTER) {
+			this.#capacityRefusals.set(key, refusals);
+			return false;
+		}
+		this.#capacityRefusals.delete(key);
+		const storage = this.#host.modelRegistry.authStorage;
+		const sessionId = this.#host.sessionId();
+		const now = Date.now();
+		const blocked = new Set(
+			storage.limits
+				.credentialBlocks(model.provider, sessionId, model.id)
+				.filter(block => block.blockedUntilMs !== undefined && block.blockedUntilMs > now)
+				.map(block => block.credentialId),
+		);
+		const siblingFree = storage.credentials
+			.list(model.provider)
+			.some(
+				credential =>
+					credential.id !== servedCredentialId &&
+					credential.disabledCause === null &&
+					!blocked.has(credential.id) &&
+					storage.sessions.permits(model.provider, sessionId, credential.id),
+			);
+		if (!siblingFree) return false;
+		const bookkeepingTimeout = AbortSignal.timeout(USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS);
+		try {
+			const mark = await storage.limits.markReached(model.provider, sessionId, {
+				retryAfterMs: CAPACITY_BLOCK_MS,
+				modelScoped: true,
+				modelId: model.id,
+				credentialId: servedCredentialId,
+				signal: AbortSignal.any([bookkeepingTimeout, signal]),
+			});
+			return mark.switched;
+		} catch (error) {
+			if (bookkeepingTimeout.aborted && !signal.aborted) return false;
+			throw error;
+		}
 	}
 
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
@@ -3227,35 +3286,37 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
-		// One account in a pool can keep answering 503 "high demand" while its siblings serve
-		// (Google AI Ultra throttles per account). Backing off on the same account only spends
-		// the budget, so the second capacity refusal in a saga moves the session to a sibling.
+		// Pools whose provider throttles capacity per account (`account-scoped-capacity`,
+		// e.g. Google AI Ultra) can have one account keep refusing with 503 while its
+		// siblings serve. Backing off on that account only spends the budget, so the
+		// second refusal from the same account in a saga moves the session to a free sibling.
+		// Gated on the remaining budget, so the fallback consult and the exhausted-budget
+		// exit below run exactly as before once it is spent.
 		if (
 			!switchedCredential &&
+			!retryBudgetExhausted &&
 			!accountPolicyDenial &&
 			currentModel &&
+			message.credentialId !== undefined &&
 			!AIError.is(id, AIError.Flag.UsageLimit) &&
-			message.errorStatus !== 429 &&
-			(message.errorStatus === 503 || CAPACITY_REFUSAL_RE.test(errorMessage))
+			isCapacityRefusal(message) &&
+			hasAccountScopedCapacity(currentModel)
 		) {
-			const capacityKey = `${currentModel.provider}/${currentModel.id}`;
-			const refusals = (this.#capacityRefusals.get(capacityKey) ?? 0) + 1;
-			this.#capacityRefusals.set(capacityKey, refusals);
-			if (
-				refusals >= CAPACITY_ROTATE_AFTER &&
-				this.#host.modelRegistry.authStorage.credentials.list(currentModel.provider).length > 1
-			) {
-				this.#capacityRefusals.delete(capacityKey);
-				const mark = await this.#host.modelRegistry.authStorage.limits.markReached(
-					currentModel.provider,
-					this.#host.sessionId(),
-					{ retryAfterMs: CAPACITY_BLOCK_MS, modelScoped: true, modelId: currentModel.id },
+			const capacityAbortController = this.#armRetryWait();
+			try {
+				switchedCredential = await this.#rotateOffCapacityRefusal(
+					currentModel,
+					message.credentialId,
+					capacityAbortController.signal,
 				);
-				if (mark.switched) {
-					switchedCredential = true;
-					delayMs = 0;
-				}
+			} catch (error) {
+				if (!capacityAbortController.signal.aborted) throw error;
+				if (this.#retryAbortController !== capacityAbortController) return false;
+				return this.#endCancelledRetry();
+			} finally {
+				if (this.#retryAbortController === capacityAbortController) this.#retryAbortController = undefined;
 			}
+			if (switchedCredential) delayMs = 0;
 		}
 		// A thinking-loop failure is not a provider failure: the model looped even
 		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`

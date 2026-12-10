@@ -1142,6 +1142,90 @@ describe("AgentSession retry delay cap", () => {
 		expect([...keys].sort()).toEqual(["devin-key-1", "devin-key-2"]);
 	});
 
+	describe("account-scoped 503 capacity refusals", () => {
+		const ULTRA = "google-ai-ultra/gemini-4-neon";
+		// Gemini Interactions streams name the status in the code and carry no HTTP status.
+		const OVERLOADED =
+			"Gemini stream error (service_unavailable): gemini-4-neon is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.";
+
+		async function ultraPool(keys: readonly string[]) {
+			const storage = await isolatedStorage({ usageProviderResolver: () => undefined });
+			await storage.credentials.set("google-ai-ultra", apiKeys(keys));
+			const idOf = new Map(
+				storage.credentials
+					.list("google-ai-ultra")
+					.map(stored => [stored.credential.type === "api_key" ? stored.credential.key : "", stored.id]),
+			);
+			return { storage, idOf, registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")) };
+		}
+
+		function activeBlocks(storage: AuthStorage, sessionId: string, modelId: string): number[] {
+			return storage.limits
+				.credentialBlocks("google-ai-ultra", sessionId, modelId)
+				.filter(block => block.blockedUntilMs !== undefined && block.blockedUntilMs > Date.now())
+				.map(block => block.credentialId);
+		}
+
+		it("moves the session to a sibling on the second refusal from the same account, for that model only", async () => {
+			const { storage, idOf, registry } = await ultraPool(["ultra-key-A", "ultra-key-B"]);
+			const sessionId = "ultra-capacity-session";
+			const keys: string[] = [];
+			const { session } = await run({
+				model: ULTRA,
+				registry,
+				pool: sessionId,
+				simple: true,
+				settings: { "retry.maxRetries": 3, "retry.baseDelayMs": 1, "retry.modelFallback": false },
+				replies: ({ options }) => {
+					const key = keyOf(options);
+					keys.push(key);
+					// Whichever account the session starts on is the throttled one.
+					return key === keys[0] ? { throw: OVERLOADED } : { content: ["answered on the sibling"] };
+				},
+			});
+
+			const [throttled] = keys;
+			expect(keys).toHaveLength(3);
+			expect(keys.slice(0, 2)).toEqual([throttled, throttled]);
+			expect(keys[2]).not.toBe(throttled);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: "answered on the sibling" }],
+			});
+			// The block names the account that refused, for gemini-4-neon only: other models still use it.
+			expect(activeBlocks(storage, sessionId, "gemini-4-neon")).toEqual([idOf.get(throttled!)!]);
+			expect(activeBlocks(storage, sessionId, "gemini-4-hydrogen")).toEqual([]);
+		});
+
+		it("writes no block and keeps backing off on the account when its only sibling is already blocked", async () => {
+			const { storage, idOf, registry } = await ultraPool(["ultra-key-A", "ultra-key-B"]);
+			const sessionId = "ultra-capacity-no-free-sibling";
+			const siblingId = idOf.get("ultra-key-B")!;
+			await storage.limits.markReached("google-ai-ultra", "another-session", {
+				retryAfterMs: 60 * 60_000,
+				modelScoped: true,
+				modelId: "gemini-4-neon",
+				credentialId: siblingId,
+			});
+			const keys: string[] = [];
+			await run({
+				model: ULTRA,
+				registry,
+				pool: sessionId,
+				simple: true,
+				settings: { "retry.maxRetries": 3, "retry.baseDelayMs": 1, "retry.modelFallback": false },
+				replies: ({ options }) => {
+					keys.push(keyOf(options));
+					return keys.length <= 2 ? { throw: OVERLOADED } : { content: ["answered after backoff"] };
+				},
+			});
+
+			// Blocking A as well would leave no account for the model; A keeps serving after backoff.
+			expect(keys).toEqual(["ultra-key-A", "ultra-key-A", "ultra-key-A"]);
+			expect(activeBlocks(storage, sessionId, "gemini-4-neon")).toEqual([siblingId]);
+		});
+	});
+
 	it("tries every Codex account before the configured model fallback on cyber-policy denials", async () => {
 		authStorage.keys.setRuntime("openai", "openai-fallback-key");
 		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C", "D"].map(id => `codex-key-${id}`)));

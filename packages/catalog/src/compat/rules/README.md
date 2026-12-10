@@ -252,6 +252,8 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `prompt-cache-persistent #true` marks a provider whose own endpoint keeps prompt-cache entries indefinitely (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips idle compaction, which would only discard a prefix that stays warm; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means entries expire.
 
+`account-scoped-capacity #true` marks a provider whose own endpoint throttles capacity per account, so one pooled account can keep refusing with 503 while its siblings serve (Google AI Ultra). The coding agent reads it through `hasAccountScopedCapacity` and, on the second 503 from the same account within a retry saga, blocks that account for the model and retries on a free sibling; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means a 503 is model-wide and the retry stays on the account.
+
 `shared-prompt-cache #true` marks a lane that rewards routing related requests under one shared prompt-cache key instead of each conversation's own identity. Missing or `#false` keeps per-conversation routing. Two consumers read it against the model each request actually sends (primary turns, handoff, side requests, and remote compaction under its `remoteCompaction.api`/`model` override):
 
 - The coding agent gives a Task child the derived sibling key `<parent cache key>:<agent>` only on opted-in models; an explicit key (`--prompt-cache-key`, an SDK key, or a full fork's inherited key) always wins. The candidate is persisted on the session header at its first eligible request and survives full forks, `/tan`, and reopening; new and partial sessions discard it.
