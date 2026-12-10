@@ -1043,7 +1043,7 @@ export interface CreateAgentSessionOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
-	/** Parent Supermemory state to alias for subagent memory tools. */
+	/** Parent Supermemory state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentSupermemorySessionState?: SupermemorySessionStateApi;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;

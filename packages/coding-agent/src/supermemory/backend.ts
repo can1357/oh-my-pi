@@ -57,6 +57,13 @@ export const supermemoryBackend: MemoryBackend = {
 				automatic: options.taskDepth === 0,
 				agentDir: options.agentDir,
 			});
+			// A top-level fork with its system prompt copied (`/tan`) already carries the parent's recall: it starts
+			// with that recall delivered instead of recalling again and appending a duplicate block.
+			const inherited = options.parentSupermemorySessionState;
+			if (inherited instanceof SupermemorySessionState) {
+				state.hasRecalledForFirstTurn = inherited.hasRecalledForFirstTurn;
+				state.lastRecallSnippet = inherited.lastRecallSnippet;
+			}
 			session.setSupermemorySessionState(state);
 			state.attachSessionListeners();
 			// Deliver what earlier processes left in this destination's outbox.

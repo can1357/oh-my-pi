@@ -14,6 +14,7 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { supermemoryBackend } from "@oh-my-pi/pi-coding-agent/supermemory/backend";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
 
@@ -158,5 +159,68 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		}
 	} finally {
 		auth.close();
+	}
+});
+
+it("sends the parent's Supermemory-recalled system prompt unchanged from a /tan clone, without a fresh lookup", async () => {
+	using dir = TempDir.createSync("omp-tan-supermemory-recall-");
+	const auth = await AuthStorage.create(dir.join("auth.db"));
+	auth.keys.setRuntime("muse-code", "test-key");
+	const saved = { key: Bun.env.SUPERMEMORY_API_KEY, url: Bun.env.SUPERMEMORY_BASE_URL };
+	Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-tan-key";
+	Bun.env.SUPERMEMORY_BASE_URL = "http://127.0.0.1:9";
+	const recalls: string[] = [];
+	const serve = async (input: string | URL | Request) => {
+		const { pathname } = new URL(String(input));
+		if (pathname.endsWith("/profile") || pathname.endsWith("/search")) recalls.push(pathname);
+		if (pathname.endsWith("/profile")) return Response.json({ profile: { static: [], dynamic: [] } });
+		if (pathname.endsWith("/search")) return Response.json({ results: [{ id: "m1", memory: MEMORY }] });
+		return Response.json({ id: "d", status: "queued" });
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(serve, { preconnect: globalThis.fetch.preconnect }));
+	const systemPrompts: string[][] = [];
+	mockSessionStream("alpha-7", (_model, context) => {
+		systemPrompts.push([...(context.systemPrompt ?? [])]);
+	});
+	const parentStarted = Promise.withResolvers<void>();
+	const cloneStarted = Promise.withResolvers<void>();
+	const realStart = supermemoryBackend.start;
+	vi.spyOn(supermemoryBackend, "start").mockImplementation(async options => {
+		await realStart.call(supermemoryBackend, options);
+		(options.session.sessionId.includes(":tan:") ? cloneStarted : parentStarted).resolve();
+	});
+	const settings = Settings.isolated({
+		"marketplace.autoUpdate": "off",
+		"compaction.enabled": false,
+		"task.enableLsp": false,
+		"memory.backend": "supermemory",
+		"supermemory.autoRetain": false,
+	});
+	try {
+		const parent = await createParent(dir, auth, settings);
+		try {
+			await parentStarted.promise;
+			await parent.prompt("Where is the deploy host?");
+			await parent.prompt("And which host serves staging?");
+			const parentPrompt = systemPrompts.at(-1)!;
+			expect(parentPrompt.join("\n").split(MEMORY)).toHaveLength(2);
+			const recallsBeforeClone = recalls.length;
+
+			const requestsBeforeClone = systemPrompts.length;
+			await runTan(parent, "Check the deploy host", () => cloneStarted.promise);
+			expect(systemPrompts[requestsBeforeClone]).toEqual(parentPrompt);
+			expect(recalls).toHaveLength(recallsBeforeClone);
+		} finally {
+			await parent.dispose();
+		}
+	} finally {
+		auth.close();
+		for (const [name, value] of [
+			["SUPERMEMORY_API_KEY", saved.key],
+			["SUPERMEMORY_BASE_URL", saved.url],
+		] as const) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
 	}
 });
