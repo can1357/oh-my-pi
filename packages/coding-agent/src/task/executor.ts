@@ -3306,6 +3306,7 @@ async function driveSessionToResult(
 						maxRetries: MAX_YIELD_RETRIES,
 						budgetStop,
 						structured,
+						workPool: session.getWorkPoolYieldItems().length > 0,
 					});
 
 					const isFinalRetry = retryCount >= MAX_YIELD_RETRIES;

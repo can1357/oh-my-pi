@@ -77,6 +77,30 @@ describe("yield in a tool batch", () => {
 		}
 	});
 
+	it("does not offer a replacement for a strict incremental section recorded under the forced final yield", async () => {
+		const { session } = harness.create();
+		const tool = new YieldTool({
+			...toolSession(),
+			outputSchemaMode: "strict",
+			outputSchema: { type: "object", properties: { token: { type: "string", minLength: 3 } }, required: ["token"] },
+			getAgentSession: () => session,
+		});
+		const section = () => tool.execute("forced", { type: ["token"], data: "ab" });
+		for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
+		session.forcedFinalYield = true;
+		try {
+			const recorded = await section();
+			expect(recorded.content).toEqual([
+				{
+					type: "text",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: the run fails with a schema violation.",
+				},
+			]);
+		} finally {
+			session.forcedFinalYield = false;
+		}
+	});
+
 	it("holds a forced incremental report but delivers an ordinary section with the same predecessor pending", async () => {
 		const { session } = harness.create();
 		const tool = new YieldTool({ ...toolSession(), getAgentSession: () => session });
