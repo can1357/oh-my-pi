@@ -7,10 +7,12 @@
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 - Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
+- **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
 
 ### Changed
 
-- A finished `/tan` leaves the same receipt in Tern as other background agents: its report's first line and Show, which opens the tangent's chat (Retry when it failed); tangent lines name the tangent instead of its job id
+- `/tan` lines name the tangent instead of its job id
+- Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))

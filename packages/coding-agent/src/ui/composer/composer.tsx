@@ -149,6 +149,8 @@ export interface ComposerState {
 	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean };
 	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip that leads back to the chat. */
 	readonly btw?: boolean;
+	/** Drafts go to this `/tan` tangent, whose card the user clicked: a `tan <id>` chip that leads back to Main. */
+	readonly tangent?: string;
 	/**
 	 * The viewed subagent's lineage, outermost first and the viewed agent last; undefined on the main
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
@@ -163,7 +165,7 @@ export interface ComposerState {
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
-	if (a.running !== b.running || a.btw !== b.btw || a.skipsAsk !== b.skipsAsk) return false;
+	if (a.running !== b.running || a.btw !== b.btw || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
 	if (a.shell === b.shell) return true;
 	return (
@@ -2763,6 +2765,22 @@ export class Composer {
 						actions={{ click: "interrupt" }}
 					>
 						<text key="label" spans={[{ s: "accent", t: "btw" }]} wrap="none" />
+					</row>
+				);
+			}
+			const tangent = this.#state().tangent;
+			if (!s && tangent !== undefined) {
+				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+				return (
+					<row
+						key="mode"
+						role="omp.composer.mode"
+						align="center"
+						gap="xs"
+						title={`Messaging the tangent · back to Main  ${key}`}
+						actions={{ click: "interrupt" }}
+					>
+						<text key="label" spans={[{ s: "accent", t: "tan" }, { t: ` ${tangent}` }]} wrap="none" />
 					</row>
 				);
 			}

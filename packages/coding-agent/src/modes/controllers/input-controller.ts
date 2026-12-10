@@ -1142,6 +1142,9 @@ export class InputController {
 		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) {
 			return;
 		}
+		if (this.ctx.handleTangentEscape()) {
+			return;
+		}
 		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgEscape()) {
 			return;
 		}
@@ -1562,6 +1565,25 @@ export class InputController {
 						inputImages,
 						inputImageLinks,
 					);
+				return;
+			}
+
+			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
+			// Enter does nothing); commands and shell drafts run as usual.
+			if (
+				this.ctx.tangentFocus !== undefined &&
+				!text.startsWith("/") &&
+				!text.startsWith("!") &&
+				parsePythonCommandInput(text) === undefined
+			) {
+				if (!text && !hasPendingImages && !richText?.length) return;
+				this.#clearDraft(text, richText);
+				try {
+					await this.ctx.submitTangentMessage(text, inputImages, richText);
+				} catch (error) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
 				return;
 			}
 

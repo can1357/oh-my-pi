@@ -61,6 +61,7 @@ import {
 } from "../../ui/transcript/messages/summaries";
 import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import type { TangentView } from "../../ui/fleet/tangent";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
@@ -101,6 +102,8 @@ export interface MessageFaceEnv {
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
+	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
+	readonly tangents?: TangentView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -244,7 +247,7 @@ function customFace(
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
 	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };

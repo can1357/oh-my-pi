@@ -153,6 +153,7 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 		record: row => rows.push(row),
 		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
+		isTangent: () => false,
 		now: () => 10_000,
 		...overrides,
 	});

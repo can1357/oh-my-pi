@@ -66,6 +66,7 @@ import type {
 	QueueModel,
 	StatusHudModel,
 	SubagentHudModel,
+	TangentsModel,
 	TodoHudModel,
 	TrayModel,
 	WorkingSpec,
@@ -183,6 +184,8 @@ export interface DockModels {
 	readonly pills: HudPillsModel;
 	/** Native only, `tray` slot: background agent cards. */
 	readonly tray: TrayModel;
+	/** Native only, `tangents` slot: running `/tan` tangents' cards at the transcript's end. */
+	readonly tangents: TangentsModel;
 }
 
 /** What the composer chrome draws a status bar from. */
@@ -1143,6 +1146,12 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
+	readonly tangentFocus: string | undefined;
+	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
+	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
+	handleTangentEscape(): boolean;
 	handleBtwBranchKey(): Promise<boolean>;
 	canBranchBtw(): boolean;
 	handlesBtwBranchKey(): boolean;

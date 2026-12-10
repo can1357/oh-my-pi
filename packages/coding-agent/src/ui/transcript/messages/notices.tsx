@@ -14,13 +14,14 @@
  *
  * Terminal looks: `src/ui/styles/messages/notice.ts`.
  */
-import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { actionRef, type JSXNode, nativeRendering, type Reactive, read, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
-import { FleetReceipt } from "../../fleet/thread";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
+import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
 import { cardExpansion } from "../expansion";
@@ -228,7 +229,7 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 		{ t: agentId ?? `task ${jobId}`, s: "dim" },
 	];
 	if (work) message.push({ t: " · ", s: "dim" }, { t: work, s: "dim" });
-	return (
+	const block = (
 		<StatusBlock
 			rows={[
 				{
@@ -246,22 +247,32 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 			]}
 		/>
 	);
+	// Natively a named tangent is its card: live at the transcript's end, then its result's.
+	return agentId === undefined ? block : <col hidden={() => nativeRendering() || undefined}>{block}</col>;
 }
 
 /**
- * A finished `/tan` breadcrumb, never shown to the model: natively the receipt every finished
- * background agent leaves (its outcome line; Show opens its chat), one compact line in a text terminal.
+ * A finished `/tan` breadcrumb (or a tangent's reply to a message from Main), never shown to the
+ * model: natively the tangent's card with its report in full ({@link TanNote}), one compact line
+ * in a text terminal. The card folds in place; its other acts go to `tangents`.
  */
-export function TangentResult(props: { details?: Partial<TanResultDetails> }): JSXNode {
+export function TangentResult(props: { details?: Partial<TanResultDetails>; tangents?: TangentView }): JSXNode {
 	const details = props.details;
 	const name = details?.agentId ?? details?.jobId ?? "unknown";
 	const work = details?.work ? previewWork(details.work) : undefined;
-	const durationMs = typeof details?.durationMs === "number" ? details.durationMs : undefined;
-	const duration = durationMs === undefined ? undefined : formatDuration(durationMs);
+	const duration = typeof details?.durationMs === "number" ? formatDuration(details.durationMs) : undefined;
 	const failed = details?.failed === true;
 	const title = failed ? "Tangent failed" : "Tangent finished";
+	const report = details?.report ?? "";
+	const meta = [
+		duration,
+		details?.tokens ? `${formatNumber(details.tokens)} tok` : undefined,
+		details?.cost ? formatCost(details.cost) : undefined,
+	]
+		.filter(Boolean)
+		.join(" · ");
 	const symbols = currentTheme().symbols;
-	// The terminal reads only the parts (`paintStatusBlock`); natively the receipt stands for the row.
+	// The terminal reads only the parts (`paintStatusBlock`); natively the card stands for the row.
 	const parts: StatusRow["parts"] = [
 		{
 			text: `${symbols.symbol(failed ? "status.error" : "status.success")} ${title}`,
@@ -271,18 +282,38 @@ export function TangentResult(props: { details?: Partial<TanResultDetails> }): J
 		work ? { text: `${symbols.symbol("format.dash")} ${work}`, color: "dim" } : undefined,
 		duration ? { text: `(${duration})`, color: "dim" } : undefined,
 	];
+	const folded = signal(false);
+	const onAction = (act: string, value: string | undefined): void => {
+		const { name: verb, ref } = actionRef(act, value);
+		switch (verb) {
+			case "tan.fold":
+				folded.set(true);
+				return;
+			case "tan.expand":
+				folded.set(false);
+				return;
+			case "tan.copy":
+				props.tangents?.copy(report);
+				return;
+			default:
+				props.tangents?.act(verb, ref);
+		}
+	};
 	return (
-		<col role="omp.status-block" term={{ rows: [{ parts }] }}>
-			<FleetReceipt
-				details={{
-					ref: name,
-					kind: "agent",
-					name,
-					status: failed ? "failed" : "done",
-					durationMs,
-					summary: details?.summary ?? "",
-				}}
-			/>
+		<col role="omp.status-block" term={{ rows: [{ parts }] }} onAction={(act, event) => onAction(act, event.value)}>
+			{() => (
+				<TanNote
+					card={{
+						id: name,
+						status: failed ? "failed" : "done",
+						work: details?.work ?? "",
+						meta,
+						body: { kind: "report", text: report },
+						folded: folded(),
+						focused: props.tangents?.focused() === name,
+					}}
+				/>
+			)}
 		</col>
 	);
 }
