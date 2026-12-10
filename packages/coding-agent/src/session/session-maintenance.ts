@@ -6411,7 +6411,8 @@ export class SessionMaintenance {
 					renders = new Map();
 					this.#shapedRenders.set(entry, renders);
 				}
-				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}`;
+				const dense = snapcompact.denseCompanion(shape, model);
+				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}|${JSON.stringify(dense)}`;
 				let render = renders.get(renderKey);
 				if (!render) {
 					render = this.#renderInShape(entry, source, model, maxFrames, includeThinking);

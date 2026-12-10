@@ -64,6 +64,7 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactDenseMaxFrameSize,
 	resolveSnapcompactFrameSize,
 	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
@@ -2140,12 +2141,15 @@ export function capFrameDataBytes(
 
 /** Denser companion of `high` for the foveated archive middle: same family and
  *  frame size (identical per-frame bill) but a tighter cell. Returns `high`
- *  unchanged for doc layouts, CJK grids, or when no denser
- *  variant exists (foveation off). */
-function denseCompanion(high: Shape, api: Api | undefined): Shape {
+ *  unchanged for doc layouts, CJK grids, frames larger than the reader's
+ *  `snapcompact-dense-max-frame-size`, or when no denser variant exists
+ *  (foveation off). */
+export function denseCompanion(high: Shape, reader?: ShapeTarget): Shape {
 	if (high.columns === 2 || high.wideCells === false) return high;
+	const maxEdge = reader ? resolveSnapcompactDenseMaxFrameSize(reader) : undefined;
+	if (maxEdge !== undefined && high.frameSize > maxEdge) return high;
 	const low: Shape = {
-		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(api)]],
+		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(reader?.api)]],
 		frameSize: high.frameSize,
 		frameTokenEstimate: high.frameTokenEstimate,
 		...(high.imageDetail && { imageDetail: high.imageDetail }),
@@ -2168,7 +2172,7 @@ export function archiveInShape(
 	reader: ShapeTarget | undefined,
 	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
 ): boolean {
-	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
+	const tiers = [shape, denseCompanion(shape, reader)].map(tier => ({ tier, ...geometry(tier) }));
 	const laidOut = archive.frames.every(frame =>
 		tiers.some(
 			({ tier, cols, rows }) =>
@@ -2642,7 +2646,7 @@ export async function compact<TMessage = Message>(
 		const baseShape = options?.shape ?? resolveShapeForText(archiveText, options?.model);
 		const frameSize = options?.frameSize ?? baseShape.frameSize;
 		const high = frameSize === baseShape.frameSize ? baseShape : { ...baseShape, frameSize };
-		const low = denseCompanion(high, options?.model?.api);
+		const low = denseCompanion(high, options?.model);
 		// The engine default caps archive growth; a caller-supplied maxFrames only
 		// lowers it further (an upper limit), never raising it past the default.
 		const maxFrames = Math.max(1, Math.min(options?.maxFrames ?? MAX_FRAMES_DEFAULT, MAX_FRAMES_DEFAULT));

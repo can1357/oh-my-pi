@@ -6,6 +6,10 @@
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- Overflowing 2048px Gemini snapcompact archives now keep their middle frames in the readable `8on22-bw` (`256x93`) grid instead of dropping them into `8on16-bw` (`256x128`), while smaller Gemini frames still use dense middle foveation.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

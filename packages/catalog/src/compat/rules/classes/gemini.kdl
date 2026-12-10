@@ -230,7 +230,12 @@ class "gemini" {
 // tool output (snapcompact research/bench_tool.py: F1 .998; 1568px 1.000 on
 // 1.5x the frames; `8on16-bw` .549, denser grids exhaust reasoning) and
 // recalls 800k chars of prose better than at 1568px (mono_prod.py: .925 vs .898).
+// Keep foveated middle pages out of `8on16-bw` above 1568px: at 2048px,
+// `8on16-bw` packs 256x128 cells into the same fixed token budget, dropping
+// Neon/Hydrogen/Carbon recall sharply and driving Carbon into 65k-token
+// thinking timeouts, while 1568px (`196x98`) stays legible.
 class "gemini" {
 	snapcompact-variant "8on22-bw"
+	snapcompact-dense-max-frame-size 1568
 	snapcompact-frame-size 2048
 }
