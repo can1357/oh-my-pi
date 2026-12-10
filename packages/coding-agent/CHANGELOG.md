@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `tavily.searchMode` setting: `basic` (default) keeps Tavily's basic search with its written answer; `fast` uses Tavily's fast search depth and returns sources and snippets only, so standalone `omp search` shows no answer in that mode ([#22054](https://github.com/can1357/oh-my-pi/pull/22054) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

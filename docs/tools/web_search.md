@@ -230,10 +230,10 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output: `sources` (concatenated `data.search` + `data.video` + `data.news` + `data.infobox`, with video/news/infobox results tagged in the title), `relatedQuestions` (`data.adjacent_question` + `data.related_search` `props.question`), `answer` (`data.direct_answer[0].snippet ?? title`), `requestId` (`meta.trace`).
    - **Tavily** — `packages/coding-agent/src/web/search/providers/tavily.ts`
       - Availability: `TAVILY_API_KEY` or a configured/stored `tavily` credential through AuthStorage.
-      - Querying: POST `https://api.tavily.com/search`.
+      - Querying: POST `https://api.tavily.com/search`. `tavily.searchMode: basic` (default) sends `search_depth: "basic"` with `include_answer: "advanced"`; `fast` sends `search_depth: "fast"` and no `include_answer`, so the response has sources and snippets only and standalone `omp search` shows no answer (an agent writes one from the sources).
       - `recency` maps to `time_range` without narrowing to news. Query domain/date filters map to native fields; absolute dates override recency. Empty time-filtered responses retry once without time filters.
       - `num_search_results ?? limit` is clamped to `1..20`, default `5`.
-      - Output: `answer`, `sources`, `requestId`, `authMode: "api_key"`.
+      - Output: `answer` (basic mode only), `sources`, `requestId`, `authMode: "api_key"`.
    - **Firecrawl** — `packages/coding-agent/src/web/search/providers/firecrawl.ts`
       - Availability: always available; uses keyless mode when no credential or self-hosted endpoint is configured. A configured credential that fails to resolve against the hosted API errors instead of downgrading to keyless mode.
       - Querying: POST `https://api.firecrawl.dev/v2/search` with `sources: [{ type: "web" }]`. The endpoint is built by the shared resolver in `packages/coding-agent/src/web/firecrawl.ts`, which applies the `FIRECRAWL_BASE_URL` (alias `FIRECRAWL_API_URL`) self-hosting override. Google-style operators are formatted into the query; `recency` and parsed absolute dates map to `tbs`.

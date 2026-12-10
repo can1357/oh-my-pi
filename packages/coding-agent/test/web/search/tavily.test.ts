@@ -28,6 +28,12 @@ describe("Tavily buildRequestBody", () => {
 		expect(body).not.toHaveProperty("time_range");
 	});
 
+	it("sends fast depth and no answer mode in fast mode", () => {
+		const body = buildRequestBody({ query: "q", num_results: 3, mode: "fast" });
+		expect(body).toMatchObject({ query: "q", max_results: 3, search_depth: "fast", include_raw_content: false });
+		expect(body).not.toHaveProperty("include_answer");
+	});
+
 	it("prefers explicit start_date/end_date over time_range", () => {
 		const body = buildRequestBody({ query: "q", recency: "week", start_date: "2026-01-01", end_date: "2026-02-01" });
 		expect(body).toMatchObject({ start_date: "2026-01-01", end_date: "2026-02-01" });

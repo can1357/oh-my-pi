@@ -42,6 +42,32 @@ export const cfgExaSearchMode = register({
 	},
 });
 
+// Tavily
+export const cfgTavilySearchMode = register({
+	id: "tavily.searchMode",
+	type: "enum",
+	values: ["basic", "fast"] as const,
+	default: "basic",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Tavily Search Mode",
+		description: "How Tavily searches",
+		options: [
+			{
+				value: "basic",
+				label: "Basic",
+				description: "Basic search depth with a Tavily-written answer beside the sources",
+			},
+			{
+				value: "fast",
+				label: "Fast",
+				description: "Fast search depth with sources and query-relevant snippets only; no Tavily answer",
+			},
+		],
+	},
+});
+
 export const cfgExaSearchDelayMs = register({
 	id: "exa.searchDelayMs",
 	type: "number",

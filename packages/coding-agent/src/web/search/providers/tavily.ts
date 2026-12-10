@@ -1,11 +1,14 @@
 /**
  * Tavily Web Search Provider
  *
- * Uses Tavily's agent-focused search API to return structured results with an
- * optional synthesized answer.
+ * Uses Tavily's agent-focused search API to return structured results. With
+ * `tavily.searchMode: basic` (default) Tavily also writes an answer; `fast` asks
+ * for fast depth and returns sources and snippets only.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { settings } from "../../../config/settings";
+import { cfgTavilySearchMode } from "../../settings";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery } from "../query";
@@ -22,6 +25,8 @@ export interface TavilySearchParams {
 	query: string;
 	num_results?: number;
 	recency?: "day" | "week" | "month" | "year";
+	/** `basic` (default): basic depth plus a Tavily answer. `fast`: fast depth, sources and snippets only. */
+	mode?: "basic" | "fast";
 	/** `site:` hosts mapped to Tavily's `include_domains`. */
 	include_domains?: string[];
 	/** `-site:` hosts mapped to Tavily's `exclude_domains`. */
@@ -68,9 +73,9 @@ export function buildRequestBody(params: TavilySearchParams): Record<string, unk
 	// the default "general" topic and only send `time_range` when recency is set.
 	const body: Record<string, unknown> = {
 		query: params.query,
-		search_depth: "basic",
+		// Fast depth leaves the answer to the calling model; basic keeps Tavily's.
+		...(params.mode === "fast" ? { search_depth: "fast" } : { search_depth: "basic", include_answer: "advanced" }),
 		max_results: numResults,
-		include_answer: "advanced",
 		include_raw_content: false,
 	};
 	if (params.include_domains?.length) {
@@ -160,12 +165,16 @@ function hasRenderableResponse(response: SearchResponse): boolean {
 	return response.sources.length > 0;
 }
 
-/** Execute Tavily web search. */
-export async function searchTavily(params: SearchParams): Promise<SearchResponse> {
+/** Execute Tavily web search; `mode` is `tavily.searchMode`, read by the provider. */
+export async function searchTavily(
+	params: SearchParams,
+	mode: TavilySearchParams["mode"] = "basic",
+): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const tavilyParams: TavilySearchParams = {
 		query: params.query,
 		num_results: params.numSearchResults ?? params.limit,
+		mode,
 		recency: params.recency,
 		signal: params.signal,
 		timeoutMs: params.timeoutMs,
@@ -217,6 +226,6 @@ export class TavilyProvider extends SearchProvider {
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
-		return searchTavily(params);
+		return searchTavily(params, cfgTavilySearchMode.get(settings));
 	}
 }
