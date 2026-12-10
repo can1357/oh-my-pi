@@ -57,10 +57,20 @@ describe("status line model segment", () => {
 	};
 	const id = { display: "id", showProvider: true } as const;
 	it.each([
-		[{ ...opus, fastTier: "priority" }, {}, "Opus 4.8 >>"],
-		[{ ...opus, fastTier: "ultrafast" }, {}, "Opus 4.8 >>>"],
-		[dirty, id, "anthropic/claude opus 4-8"],
-	] as const)("renders the model label %p on one terminal row", (facts, options, expected) => {
+		[
+			"renders the model label priority tier on one terminal row",
+			{ ...opus, fastTier: "priority" },
+			{},
+			"Opus 4.8 >>",
+		],
+		[
+			"renders the model label ultrafast tier on one terminal row",
+			{ ...opus, fastTier: "ultrafast" },
+			{},
+			"Opus 4.8 >>>",
+		],
+		["renders the model label escaped model text on one terminal row", dirty, id, "anthropic/claude opus 4-8"],
+	] as const)("%s", (_label, facts, options, expected) => {
 		const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
 		const settings: StatusLineSettings = {
 			preset: "custom",
