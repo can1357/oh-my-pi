@@ -1,11 +1,10 @@
-// Integration tests: every case drives a real daemon process in a private runtime
-// dir (see test/fixtures/daemon-harness.ts); state is observed by polling with a deadline.
+// Integration tests on isolated daemon endpoints (see test/fixtures/daemon-harness.ts).
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import { procmgr } from "@oh-my-pi/pi-utils";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
@@ -81,9 +80,9 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
 /**
  * An in-process stand-in daemon on the harness endpoint: it welcomes with an older build and answers
  * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
- * welcomes later clients with this process's own build, as the re-exec'd daemon would.
+ * welcomes later clients with this process's own build. It can also drop the old link after welcome.
  */
-async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>) {
+async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handoverOnWelcome = false } = {}) {
 	let build = "0.0.1+1";
 	let upgrades = 0;
 	const waiters: Array<{ count: number; resolve: () => void }> = [];
@@ -102,6 +101,11 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>) {
 							caps: {},
 						}),
 					);
+					if (handoverOnWelcome) {
+						handoverOnWelcome = false;
+						build = daemonBuildId();
+						connection.end();
+					}
 					return;
 				}
 				const request = JSON.parse(line) as { id: string; op: string };
@@ -206,6 +210,44 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
+		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
+		const dial = IpcConnection.connect.bind(IpcConnection);
+		const connect = vi.spyOn(IpcConnection, "connect").mockImplementationOnce(async (endpoint, options) => {
+			const conn = await dial(endpoint, options);
+			const start = conn.start.bind(conn);
+			// Deliver welcome and EOF in one turn so the old link is already closed before upgrade starts.
+			vi.spyOn(conn, "start").mockImplementationOnce((onLine, onClose) => {
+				let welcome: string | undefined;
+				start(
+					line => {
+						welcome = line;
+					},
+					reason => {
+						if (welcome !== undefined) onLine(welcome);
+						onClose(reason);
+					},
+				);
+			});
+			return conn;
+		});
+		const connected = daemonClient("startup-only");
+		try {
+			const ping = connected.then(client => client.request({ op: "ping" }));
+			expect(await withTimeout(ping, 3_000, "The daemon successor did not answer")).toEqual({
+				pid: process.pid,
+				build: daemonBuildId(),
+			});
+		} finally {
+			connect.mockRestore();
+			void connected.then(
+				client => client.close(),
+				() => {},
+			);
+			await daemon.close();
+		}
+	});
+
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
 		const children = [0, 1].map(() =>
 			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {
@@ -242,11 +284,13 @@ describe("daemon client", () => {
 		}
 	});
 
-	it("starts the daemon outside the spawning process's cwd", async () => {
-		// The shared daemon outlives its spawner; holding a project dir as cwd blocks removing it on Windows.
+	it("starts the daemon outside the spawning process's cwd and project dotenv", async () => {
+		// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
+		// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
 		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
 		try {
-			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-cwd.ts")], {
+			await Bun.write(path.join(project, ".env"), "OMP_DAEMON_LAUNCH_PROBE=from-project-dotenv\n");
+			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
 				cwd: project,
 				stdout: "pipe",
 				stderr: "ignore",
@@ -254,13 +298,20 @@ describe("daemon client", () => {
 			});
 			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
 				pid?: number;
+				probe?: string | null;
 				error?: string;
 			};
 			await child.exited;
 			if (answer.pid !== undefined) harness.track(answer.pid);
 			expect(answer.error).toBeUndefined();
-			const daemonCwd = await Bun.file(path.join(harness.dir, "daemon-cwd")).text();
-			expect(await fs.realpath(daemonCwd)).toBe(await fs.realpath(harness.dir));
+			// The spawner itself loaded the project's dotenv file.
+			expect(answer.probe).toBe("from-project-dotenv");
+			const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
+				cwd: string;
+				probe: string | null;
+			};
+			expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
+			expect(launch.probe).toBeNull();
 		} finally {
 			await fs.rm(project, { recursive: true, force: true });
 		}

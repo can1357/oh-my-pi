@@ -1330,15 +1330,18 @@ async function runLoopBody(
 	let preserveSoftRequirementState = false;
 
 	let pendingMessages: AgentMessage[] = [];
-	// From the run's start or a dequeue of input to the request carrying it: that input shows in
-	// the transcript only once the request opens, so the wait is logged (debug) with its phases.
+	// From the run's start or a dequeue of input to the request carrying it: the next request's
+	// preparation timing starts there, since that input shows in the transcript only once it opens.
 	let deliveryLaps: Laps | undefined = new Laps();
+	// The request being prepared; its phases log once it goes out or its turn ends first.
+	let preparation: RequestPreparation | undefined;
 	// Steering the provider took from the queue during the last response:
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
+		preparation?.end("aborted", messages.length);
 		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
 		for (const list of [currentContext.messages, newMessages]) {
 			for (let i = list.length - 1; i >= 0; i--) {
@@ -1457,8 +1460,9 @@ async function runLoopBody(
 					await waitForProcessPause(config, signal);
 					deliveryLaps?.lap("pausedMs");
 				}
-				let laps = deliveryLaps;
+				const prep = new RequestPreparation(deliveryLaps);
 				deliveryLaps = undefined;
+				preparation = prep;
 
 				// Build the provider-bound context before opening the turn. Queue
 				// messages are added now but their events remain deferred until
@@ -1478,11 +1482,6 @@ async function runLoopBody(
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const emitTurnInputs = () => {
-					if (laps) {
-						laps.lap("requestSetupMs");
-						logger.debug("Input reached its model request", { count: turnMessages.length, ...laps.record() });
-						laps = undefined;
-					}
 					emitInputMessages(
 						stream,
 						signal?.aborted
@@ -1494,7 +1493,7 @@ async function runLoopBody(
 					if (config.syncContextBeforeModelCall) {
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
-					laps?.lap("syncContextMs");
+					prep.laps.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 
 					if (!directiveResolvedForTurn) {
@@ -1524,14 +1523,14 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
-					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
-					laps?.lap("prepareProviderMs");
+					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
-					laps?.lap("beforeModelCallMs");
+					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					prep.end("failed", turnMessages.length);
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
 						emitTurnInputs();
@@ -1544,6 +1543,7 @@ async function runLoopBody(
 					gateResult = { stop: true };
 				}
 				if (gateResult?.stop) {
+					prep.end(signal?.aborted ? "aborted" : "stopped", turnMessages.length);
 					if (gateResult.reason) {
 						logger.debug("Agent loop stopped before the model call", { reason: gateResult.reason });
 					}
@@ -1607,6 +1607,8 @@ async function runLoopBody(
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
+							prep.laps.lap("requestSetupMs");
+							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
 							inputsEmitted = true;
 						},
@@ -1638,6 +1640,7 @@ async function runLoopBody(
 				} catch (err) {
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
@@ -2013,7 +2016,13 @@ async function runLoopBody(
 			yieldLaps.lap("steeringMs");
 			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
 			yieldLaps.lap("asidesMs");
-			const followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+			let followUpMessages: AgentMessage[];
+			try {
+				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+			} catch (error) {
+				discardAsides(asideMessages, toError(error));
+				throw error;
+			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
@@ -2064,6 +2073,35 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
+	laps?: Laps;
+}
+
+/** Request preparation that took at least this long logs at warn, so a slow step shows without debug logs. */
+const SLOW_REQUEST_PREPARATION_MS = 1_000;
+
+/**
+ * Wall-clock phases of one model request's preparation, from its turn (or the earlier
+ * dequeue of the input it carries) to the provider call, logged once: as the request
+ * goes out (`sent`), or when its turn ends before it does (`aborted`, `stopped` by a
+ * before-model gate, `failed`). Debug normally; warn from {@link SLOW_REQUEST_PREPARATION_MS}.
+ */
+class RequestPreparation {
+	readonly laps: Laps;
+	#ended = false;
+
+	constructor(laps: Laps = new Laps()) {
+		this.laps = laps;
+	}
+
+	/** Logs the phases unless already logged; `inputMessages` counts the input the request carries. */
+	end(outcome: "sent" | "aborted" | "stopped" | "failed", inputMessages: number): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		const fields = { outcome, inputMessages, ...this.laps.record() };
+		if (fields.totalMs >= SLOW_REQUEST_PREPARATION_MS) logger.warn("Slow model request preparation", fields);
+		else logger.debug("Model request preparation", fields);
+	}
 }
 
 /**
@@ -2135,6 +2173,7 @@ async function prepareProviderCall(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
+	laps?: Laps,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
@@ -2143,8 +2182,10 @@ async function prepareProviderCall(
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
 	}
+	laps?.lap("transformContextMs");
 
 	const llmMessages = await config.convertToLlm(messages, model);
+	laps?.lap("convertToLlmMs");
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
 	const ownedDialect: Dialect | undefined =
 		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
@@ -2177,9 +2218,11 @@ async function prepareProviderCall(
 		const standbyTools = normalizeTools(context.standbyTools, toolOptions);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
 	}
+	laps?.lap("buildContextMs");
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
+	laps?.lap("transformProviderContextMs");
 
 	let promptToolWireTools: Context["tools"];
 	if (ownedDialect && llmContext.tools && llmContext.tools.length > 0) {
@@ -2198,7 +2241,8 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	laps?.lap("finishContextMs");
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
 }
 
 /**
@@ -2264,6 +2308,7 @@ async function streamAssistantResponse(
 	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
 		resolvedCredential = resolved;
 	});
+	providerCall.laps?.lap("apiKeyMs");
 	const apiKey = isApiKeyResolver(requestApiKey)
 		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
 		: requestApiKey;
@@ -3835,6 +3880,7 @@ async function executeToolCalls(
 					toolCalls: toolCallInfos,
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
+					detachSignal: config.detachSignal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
 						if (isNonBlankContext(context)) record.reportedContext.push(context);
