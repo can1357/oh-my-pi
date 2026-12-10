@@ -24,7 +24,7 @@ import {
 } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import { ForeignToolTranslator } from "./foreign-tools";
-import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
+import type { CustomMessageEntry, ModelChangeEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
 interface ClaudeHistoryMetadata {
@@ -35,12 +35,15 @@ interface ClaudeHistoryMetadata {
 	messageCount: number;
 }
 
-interface ConvertedMessage {
-	readonly message: UserMessage | AssistantMessage | ToolResultMessage;
-	readonly suffix: string;
-	/** A tool result's `toolUseResult`: what Claude recorded about it beyond its content. */
-	readonly extra?: unknown;
-}
+type ConvertedMessage =
+	| {
+			readonly message: UserMessage | AssistantMessage | ToolResultMessage;
+			readonly suffix: string;
+			/** A tool result's `toolUseResult`: what Claude recorded about it beyond its content. */
+			readonly extra?: unknown;
+	  }
+	/** Text Claude Code added as a user turn itself (reminders, notices, commands): the model keeps it, the transcript hides it. */
+	| { readonly context: (TextContent | ImageContent)[]; readonly suffix: string };
 
 function isoTimestamp(value: unknown, fallback: number): string {
 	return new Date(timestampMs(value, fallback)).toISOString();
@@ -187,11 +190,50 @@ function userParts(blocks: unknown[]): (TextContent | ImageContent)[] {
 	return content;
 }
 
-function userContent(value: unknown): string | (TextContent | ImageContent)[] | undefined {
-	if (typeof value === "string") return value;
-	if (!Array.isArray(value)) return undefined;
-	const content = userParts(value);
-	return content.length > 0 ? content : undefined;
+/** Tags Claude Code wraps around what it adds to user turns: reminders, notices, IDE context, slash commands and their output. */
+const HARNESS_TAGS: Readonly<Record<string, true>> = {
+	"system-reminder": true,
+	"command-name": true,
+	"command-message": true,
+	"command-args": true,
+	"local-command-stdout": true,
+	"local-command-stderr": true,
+	"local-command-caveat": true,
+	"task-notification": true,
+	"user-prompt-submit-hook": true,
+	ide_opened_file: true,
+	ide_selection: true,
+};
+const OPENING_TAG = /^<([\w-]+)>/;
+
+/** Whether text is nothing but harness-tagged blocks; a user's own text quoting such a tag is not. */
+function isHarnessText(text: string): boolean {
+	let rest = text.trim();
+	if (!rest) return false;
+	while (rest) {
+		const tag = OPENING_TAG.exec(rest)?.[1];
+		if (!tag || !HARNESS_TAGS[tag]) return false;
+		const close = `</${tag}>`;
+		const end = rest.indexOf(close);
+		if (end < 0) return false;
+		rest = rest.slice(end + close.length).trimStart();
+	}
+	return true;
+}
+
+const COMMAND_NAME = /<command-name>([^<]*)<\/command-name>/;
+const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
+
+/**
+ * A user text part as the import shows it: the user's own words; a slash command run with arguments, as typed
+ * (`/name args`); or `undefined` for text Claude Code added itself.
+ */
+function userText(text: string): string | undefined {
+	if (!isHarnessText(text)) return text;
+	const name = COMMAND_NAME.exec(text)?.[1]?.trim();
+	const args = COMMAND_ARGS.exec(text)?.[1]?.trim();
+	if (!name || !args) return undefined;
+	return `${name.startsWith("/") ? name : `/${name}`} ${args}`;
 }
 
 function toolResultContent(value: unknown): (TextContent | ImageContent)[] {
@@ -250,7 +292,7 @@ function convertRecord(record: Record<string, unknown>, fallbackTimestamp: numbe
 	if (
 		(record.type !== "user" && record.type !== "assistant") ||
 		record.isSidechain === true ||
-		record.isMeta === true
+		(record.isMeta === true && record.type !== "user")
 	) {
 		return [];
 	}
@@ -282,50 +324,80 @@ function convertRecord(record: Record<string, unknown>, fallbackTimestamp: numbe
 		return [{ message, suffix: "message" }];
 	}
 	const rawContent = record.message.content;
-	if (Array.isArray(rawContent)) {
-		const results: ConvertedMessage[] = [];
-		let content: (TextContent | ImageContent)[] = [];
-		let contentStart = 0;
-		// `toolUseResult` describes the record's one tool result: beside several it cannot say whose it is.
-		let toolResultCount = 0;
-		for (const block of rawContent) if (isRecord(block) && block.type === "tool_result") toolResultCount++;
-		const extra = toolResultCount === 1 ? record.toolUseResult : undefined;
-		const flushContent = () => {
-			if (content.length === 0) return;
-			results.push({
-				message: { role: "user", content, timestamp },
-				suffix: `user-${contentStart}`,
-			});
-			content = [];
-		};
-		for (let index = 0; index < rawContent.length; index += 1) {
-			const block = rawContent[index];
-			const part = userPart(block);
-			if (part) {
-				if (content.length === 0) contentStart = index;
-				content.push(part);
-				continue;
-			}
-			if (!isRecord(block) || block.type !== "tool_result") continue;
-			const toolCallId = stringField(block, "tool_use_id");
-			if (!toolCallId) continue;
-			flushContent();
-			const message: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId,
-				toolName: "unknown",
-				content: toolResultContent(block.content),
-				isError: block.is_error === true,
-				timestamp,
-			};
-			results.push({ message, suffix: `tool-${index}`, extra });
-		}
-		flushContent();
-		if (results.length > 0) return results;
+	// A meta turn (an expanded command, a caveat, a reminder) reached the model, but nobody typed it.
+	if (record.isMeta === true) {
+		const context: (TextContent | ImageContent)[] =
+			typeof rawContent === "string"
+				? rawContent
+					? [{ type: "text", text: rawContent }]
+					: []
+				: Array.isArray(rawContent)
+					? userParts(rawContent)
+					: [];
+		return context.length > 0 ? [{ context, suffix: "meta" }] : [];
 	}
-	const content = userContent(rawContent);
-	if (content === undefined || (typeof content === "string" && content.length === 0)) return [];
-	return [{ message: { role: "user", content, timestamp }, suffix: "message" }];
+	if (typeof rawContent === "string") {
+		if (!rawContent) return [];
+		const shown = userText(rawContent);
+		return [
+			shown === undefined
+				? { context: [{ type: "text", text: rawContent }], suffix: "context" }
+				: { message: { role: "user", content: shown, timestamp }, suffix: "message" },
+		];
+	}
+	if (!Array.isArray(rawContent)) return [];
+	const results: ConvertedMessage[] = [];
+	// Consecutive text and image parts, all the user's or all Claude Code's.
+	let content: (TextContent | ImageContent)[] = [];
+	let contentStart = 0;
+	let contentHidden = false;
+	// `toolUseResult` describes the record's one tool result: beside several it cannot say whose it is.
+	let toolResultCount = 0;
+	for (const block of rawContent) if (isRecord(block) && block.type === "tool_result") toolResultCount++;
+	const extra = toolResultCount === 1 ? record.toolUseResult : undefined;
+	const flushContent = () => {
+		if (content.length === 0) return;
+		results.push(
+			contentHidden
+				? { context: content, suffix: `context-${contentStart}` }
+				: { message: { role: "user", content, timestamp }, suffix: `user-${contentStart}` },
+		);
+		content = [];
+	};
+	for (let index = 0; index < rawContent.length; index += 1) {
+		const block = rawContent[index];
+		const part = userPart(block);
+		if (part) {
+			let shown: TextContent | ImageContent | undefined = part;
+			if (part.type === "text") {
+				const text = userText(part.text);
+				shown = text === undefined ? undefined : text === part.text ? part : { type: "text", text };
+			}
+			const hidden = shown === undefined;
+			if (hidden !== contentHidden) flushContent();
+			if (content.length === 0) {
+				contentStart = index;
+				contentHidden = hidden;
+			}
+			content.push(shown ?? part);
+			continue;
+		}
+		if (!isRecord(block) || block.type !== "tool_result") continue;
+		const toolCallId = stringField(block, "tool_use_id");
+		if (!toolCallId) continue;
+		flushContent();
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId,
+			toolName: "unknown",
+			content: toolResultContent(block.content),
+			isError: block.is_error === true,
+			timestamp,
+		};
+		results.push({ message, suffix: `tool-${index}`, extra });
+	}
+	flushContent();
+	return results;
 }
 
 function uniqueEntryId(base: string, used: Set<string>): string {
@@ -485,8 +557,18 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			for (const item of converted) {
 				synthetic += 1;
 				const id = uniqueEntryId(`claude-${sourceUuid}-${item.suffix}-${synthetic}`, usedIds);
-				const message = tools.message(item.message, item.extra);
-				const entry: SessionMessageEntry = { type: "message", id, parentId, timestamp, message };
+				const entry: SessionMessageEntry | CustomMessageEntry =
+					"context" in item
+						? {
+								type: "custom_message",
+								id,
+								parentId,
+								timestamp,
+								customType: "claude-context",
+								content: item.context,
+								display: false,
+							}
+						: { type: "message", id, parentId, timestamp, message: tools.message(item.message, item.extra) };
 				manager.ingestReplicatedEntry(entry);
 				parentId = id;
 			}
