@@ -5,7 +5,7 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
@@ -34,6 +34,7 @@ import {
 	runEvalStatus,
 	runEvalWait,
 } from "../handle-bridge";
+import { evalSpeculationFor } from "../speculation/completion-store";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
@@ -328,6 +329,13 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		}
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
+		options.signal?.throwIfAborted();
+		const claim = isRecord(args) ? evalSpeculationFor(options.session)?.claim(name, args) : undefined;
+		if (claim) {
+			const settled = await untilAborted(options.signal, claim);
+			options.signal?.throwIfAborted();
+			if (settled.ok) return settled.value;
+		}
 		return await runEvalCompletion(args, options);
 	}
 	if (name === EVAL_JUDGMENT_BRIDGE_NAME) {

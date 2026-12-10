@@ -34,11 +34,13 @@ import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
+import type { EvalSpeculationStore } from "../eval/speculation/completion-store";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
+import type { CodingAgentSpeculativeExecutionHost } from "../speculation/host";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -204,6 +206,8 @@ export interface InitialRetryFallbackState {
 /** Dependencies and initial state used to construct an AgentSession. */
 export interface AgentSessionConfig {
 	agent: Agent;
+	/** The caller owns speculative eval dispatch because it owns the tool session. */
+	evalSpeculation?: { store: EvalSpeculationStore; host: CodingAgentSpeculativeExecutionHost };
 	sessionManager: SessionManager;
 	settings: Settings;
 	/**

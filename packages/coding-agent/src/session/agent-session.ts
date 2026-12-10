@@ -187,6 +187,7 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import { livePythonKernelsOwnedBy, type PythonResult } from "../eval/py/executor";
 import { PythonMemoryGuard } from "../eval/py/memory-guard";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
+import type { EvalSpeculationStore } from "../eval/speculation/completion-store";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
@@ -1648,6 +1649,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
+	/** Speculations launched from partial eval source. Injected; undefined leaves speculation off. */
+	readonly #evalSpeculation: EvalSpeculationStore | undefined;
 	#promptInFlightCount = 0;
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
@@ -2627,6 +2630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(previous, next) =>
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
+		this.#evalSpeculation = config.evalSpeculation?.store;
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
@@ -3423,6 +3427,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}),
 				registry.awaits.onChange(() => this.#notifyWakeState()),
 			);
+		}
+		if (config.evalSpeculation) {
+			const { store, host } = config.evalSpeculation;
+			const authorize = (toolCall: ToolCall, args: Readonly<Record<string, unknown>>): boolean => {
+				const tool = this.agent.state.tools.find(tool => tool.name === toolCall.name);
+				return tool !== undefined && host.authorizeLaunch({ tool, toolCall, args }).allowed;
+			};
+			this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
+				store.observeEvent({ type: "message_update", message, assistantMessageEvent }, authorize);
+			});
 		}
 		// Tool-result hook owns synchronous post-tool actions that must affect the current loop.
 		this.agent.afterToolCall = ctx => this.#afterToolCall(ctx);
@@ -5708,7 +5722,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
-		if (event.type === "turn_start") this.#streamingEditGuard.reset();
+		if (event.type === "turn_start") {
+			this.#streamingEditGuard.reset();
+			// Abandon speculations the finished turn never claimed: each one is a
+			// billable request that no longer has a caller.
+			this.#evalSpeculation?.reset();
+		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run
 		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the

@@ -94,6 +94,31 @@ export function evalEnvPassthrough(settings: Settings): EnvPassthrough {
 	};
 }
 
+export const cfgEvalSpeculationEnabled = register({
+	id: "eval.speculation.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "shell",
+		group: "Eval & Runtimes",
+		label: "Speculative Tool Calls",
+		description:
+			"Start literal JavaScript completion() calls before the eval cell runs. Unused requests may incur charges. Off by default.",
+	},
+});
+
+export const cfgEvalSpeculationMaxPerTurn = register({
+	id: "eval.speculation.maxPerTurn",
+	type: "number",
+	default: 4,
+	ui: {
+		tab: "shell",
+		group: "Eval & Runtimes",
+		label: "Speculation Ceiling",
+		description: "Most speculative calls launched per turn. Each one is a billable model request.",
+	},
+});
+
 // Runtime knobs (consumed by eval backends and the /python slash command)
 export const cfgPythonKernelMode = register({
 	id: "python.kernelMode",
