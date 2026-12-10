@@ -10,6 +10,8 @@
  * every completion — regardless of owner — into the first top-level session.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
+import { unseenTerminalOutput } from "../async/wait-output";
+import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
@@ -180,7 +182,10 @@ export function buildTanResultMessages(
 	};
 }
 
-export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
+export function buildAsyncResultBatchMessage(
+	entries: AsyncResultEntry[],
+	manager?: AsyncJobManagerApi,
+): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	const jobs = entries.map(entry => {
 		const structured = entry.job?.structured;
@@ -203,12 +208,13 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
 		const headerLabel = command === undefined ? entry.job?.label : commandIdentity(command);
 		const exitCode = entry.job?.latestDetails?.exitCode;
+		const tail = entry.job && unseenTerminalOutput(entry.job, entry.job.ownerId ?? "", manager);
 		return {
 			jobId: entry.jobId,
 			agentUrlId,
 			showAgentUrl: handles === "agent",
 			showHistoryUrl: handles === "history",
-			result: escapeHarnessTags(entry.result),
+			result: escapeHarnessTags(tail ? `${entry.result}\n${tail}` : entry.result),
 			type: entry.job?.type,
 			status: entry.job?.status,
 			agentId: entry.job?.agentId,

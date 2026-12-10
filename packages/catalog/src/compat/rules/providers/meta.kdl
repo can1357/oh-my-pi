@@ -1,7 +1,8 @@
 // Provider-wire compat for "meta"; regenerated from the frozen census using deployment contract selectors.
 
 provider "meta" {
-	default-model "muse-spark-1.1"
+	// Meta recommends Muse Spark 1.3 for new work (dev.meta.ai/docs/muse-spark).
+	default-model "muse-spark-1.3"
 	env "MODEL_API_KEY" "META_API_KEY"
 	discovery label="Meta Model API"
 

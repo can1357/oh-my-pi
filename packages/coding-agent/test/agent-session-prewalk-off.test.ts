@@ -60,7 +60,7 @@ describe("AgentSession /prewalk off", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
-			composer: { setText: vi.fn() },
+			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const run = (command: string) => executeBuiltinSlashCommand(command, { ctx });
@@ -122,18 +122,21 @@ describe("AgentSession /prewalk off", () => {
 			smolRole: settings.getModelRole("smol"),
 		});
 		const before = snapshot();
-		const pendingContinuation: AgentMessage = {
+		// Steering a turn end queued for the new cycle and not yet delivered.
+		const pending = (customType: string, content: string): AgentMessage => ({
 			role: "custom",
-			customType: "prewalk-continue",
-			content: "Pending continuation for the new prewalk cycle.",
+			customType,
+			content,
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
-		};
+		});
+		const pendingPlan = pending("prewalk-plan", "Pending plan nudge for the new prewalk cycle.");
+		const pendingContinuation = pending("prewalk-continue", "Pending continuation for the new prewalk cycle.");
 		const ordinarySteering: AgentMessage = { role: "user", content: "Keep this steering.", timestamp: Date.now() };
+		agent.steer(pendingPlan);
 		agent.steer(pendingContinuation);
 		agent.steer(ordinarySteering);
-		const pendingPlan = agent.peekSteeringQueue().find(isPlan)!;
 
 		await run("/prewalk off");
 		expect(session.getPrewalkState()).toBeUndefined();
