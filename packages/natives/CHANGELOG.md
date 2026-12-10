@@ -38,6 +38,7 @@
 - `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
 - The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
 - Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+- Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks.
 
 ## [19.4.9] - 2026-12-08
 
