@@ -102,23 +102,21 @@ export async function runTrial(opts: {
 			throw new Error(`Overall trial deadline exceeded (${Math.round(deadlineMs / 1000)}s)`);
 		}
 	};
-	const beforeDeadline = <T>(operation: Promise<T>): Promise<T> =>
-		Promise.race([
-			operation,
-			new Promise<T>((_, reject) => {
-				const remainingMs = deadlineMs - (performance.now() - wallStartedAt);
-				if (remainingMs <= 0) {
-					reject(new Error(`Overall trial deadline exceeded (${Math.round(deadlineMs / 1000)}s)`));
-					return;
-				}
-				const timer = setTimeout(
-					() => reject(new Error(`Overall trial deadline exceeded (${Math.round(deadlineMs / 1000)}s)`)),
-					remainingMs,
-				);
-				timer.unref();
-				void operation.finally(() => clearTimeout(timer)).catch(() => {});
-			}),
-		]);
+	const beforeDeadline = <T>(operation: Promise<T>): Promise<T> => {
+		const { promise: deadlineHit, reject } = Promise.withResolvers<T>();
+		const remainingMs = deadlineMs - (performance.now() - wallStartedAt);
+		if (remainingMs <= 0) {
+			reject(new Error(`Overall trial deadline exceeded (${Math.round(deadlineMs / 1000)}s)`));
+		} else {
+			const timer = setTimeout(
+				() => reject(new Error(`Overall trial deadline exceeded (${Math.round(deadlineMs / 1000)}s)`)),
+				remainingMs,
+			);
+			timer.unref();
+			void operation.finally(() => clearTimeout(timer)).catch(() => {});
+		}
+		return Promise.race([operation, deadlineHit]);
+	};
 
 	try {
 		await ensureHostDir(opts.trialDir);
