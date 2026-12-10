@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail
+- Experimental context rollover keeps the request that started the work, together with later user corrections and cancellations, when those later messages are already in the retained tail ([#22429](https://github.com/can1357/oh-my-pi/pull/22429) by [@vgy789](https://github.com/vgy789))
 
 ## [19.4.11] - 2026-12-10
 
