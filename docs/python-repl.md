@@ -133,7 +133,7 @@ If a cell fails, definitions and mutations completed before the error can remain
 
 The host reapplies the session cwd before each cell and puts it first on `sys.path`. `%cd` or `os.chdir()` affects the rest of that cell, not the starting cwd of the next tool call. File-backed `%load` also sets `__file__` and adds the script directory to `sys.path`.
 
-Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. Use top-level `await` rather than `asyncio.run()`, which cannot start a second loop in that thread. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
+Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh event loop, then gets back its result or exception. Main-thread-only APIs such as `loop.add_signal_handler()` and `signal.signal()` fail inside that coroutine. Interrupting the cell cancels the coroutine, and the cell settles only once the call has stopped: a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second, which also stops code that never yields to its event loop. The cleanup `asyncio.run()` does after the coroutine is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; if one is still running 5 s after the interrupt, the host shuts the kernel down. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
 
 ## Environment filtering and runtime resolution
 
@@ -177,7 +177,7 @@ The pause/resume events are the sole mechanism that suspends the budget; `%pip` 
 
 ### Auto-backgrounding
 
-`eval.autoBackground.enabled` (default `false`) allows a cell to become a managed eval job after `eval.autoBackground.thresholdMs` (default 60,000 ms), or earlier when a steering message arrives. A cell that finishes within the foreground wait returns normally. At job-manager capacity, execution stays foreground. Backgrounding does not extend or disable the cell watchdog.
+By default, a cell still running after 60 seconds returns a job ID and continues running. A shorter timeout or an incoming steering message can end the foreground wait sooner. At the job limit, the cell stays in the foreground. Use `wait` before relying on the cell’s result; backgrounding does not extend its timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless you pass `--wait-async`.
 
 ### Kernel execution cancellation
 

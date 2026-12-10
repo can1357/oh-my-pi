@@ -44,11 +44,11 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_compaction_start";
 			reason: "threshold" | "overflow" | "idle" | "incomplete";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	  }
 	| {
 			type: "auto_compaction_end";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -97,6 +97,12 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The primary loop is parked at a turn boundary until the listed advisors
+	// catch up on their review (`advisor.syncBacklog`); the matching end follows
+	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
+	// advisors are not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	/** A TTSR rewind ended without its rerun (cancelled or skipped): the rewound request was the turn's last. */
 	| { type: "ttsr_rewind_cancelled" }
@@ -128,9 +134,9 @@ export type AgentSessionEvent =
  * stops; see {@link AgentSession.wakeSources}.
  */
 export interface WakeSources {
-	/** Owned background jobs whose result will be delivered into the run. */
+	/** Owned background jobs whose result will be delivered into the run; never a `/tan`, which starts no turn. */
 	readonly jobs: readonly string[];
-	/** Child agents whose run is still open; a message from one wakes the run. */
+	/** Child agents whose run is still open, a `/tan`'s clone aside; a message from one wakes the run. */
 	readonly agents: readonly string[];
 	/** Job results, launch completions or peer messages already queued for a wake turn. */
 	readonly queued: boolean;

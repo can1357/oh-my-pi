@@ -54,7 +54,7 @@ export interface ModeHarness {
 export async function createModeHarness(options: ModeHarnessOptions = {}): Promise<ModeHarness> {
 	initTheme();
 	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-mode-harness-");
+	const tempDir = TempDir.createSync("pi-mode-harness-");
 	const dir = tempDir.path();
 	await Settings.init({ inMemory: true, cwd: dir });
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));

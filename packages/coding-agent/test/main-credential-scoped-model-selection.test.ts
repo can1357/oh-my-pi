@@ -20,7 +20,7 @@ let root: TempDir;
 let savedAgentDir: string | undefined;
 beforeEach(async () => {
 	savedAgentDir = process.env.PI_CODING_AGENT_DIR;
-	root = await TempDir.create("@omp-14075-agent-dir-");
+	root = await TempDir.create("omp-14075-agent-dir-");
 	const agentDir = root.join("agent");
 	await fsp.mkdir(agentDir);
 	setAgentDir(agentDir);

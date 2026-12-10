@@ -11,6 +11,10 @@
  * `from_version=<installed>` makes the answer carry an HDiffPatch patch from that
  * version when the service has it (else it starts making it, `patch_pending`).
  * `404 {"error":"no_build"}` means nothing is published for the target.
+ *
+ * The service is not trusted with what a build is: for a product with
+ * `trustedKeys`, the version, file size and SHA-256 come only from the build's
+ * signed manifest ({@link verifyBuildManifest}), fetched from the same origin.
  */
 import * as fs from "node:fs";
 import { Transform } from "node:stream";
@@ -23,6 +27,14 @@ import {
 	unsupportedProxyMessage,
 	withTimeoutSignal,
 } from "../utils/fetch-timeout";
+import {
+	type BuildManifest,
+	buildManifestFileNames,
+	MAX_BUILD_MANIFEST_BYTES,
+	MAX_BUILD_MANIFEST_SIGNATURE_BYTES,
+	STENCIL_RELEASE_KEYS,
+	verifyBuildManifest,
+} from "./build-manifest";
 
 export type UpdateChannel = "stable" | "canary";
 
@@ -57,12 +69,19 @@ export interface BuildProduct {
 	id: string;
 	/** The file name a build of `version` has for `host`; an answer naming another file is refused. */
 	fileName(host: BuildHost, version: string): string;
+	/**
+	 * Public keys (SPKI PEM) a build's signed manifest must verify under; every
+	 * answer without one is refused. Unset only for products whose publisher does
+	 * not sign yet.
+	 */
+	trustedKeys?: readonly string[];
 }
 
 /** omp's standalone binary, named like its GitHub release asset: `omp-darwin-arm64`, `omp-windows-x64.exe`. */
 export const OMP_BUILD: BuildProduct = {
 	id: "omp",
 	fileName: host => `${APP_NAME}-${host.asset}${host.windows ? ".exe" : ""}`,
+	trustedKeys: STENCIL_RELEASE_KEYS,
 };
 
 /** Service target OS and release file OS per platform (Linux depends on libc). */
@@ -275,11 +294,84 @@ export async function fetchBuild(selector: BuildSelector, options: FetchBuildOpt
 		throw new Error(`No ${what} is published on ${origin} yet.${hint}`);
 	}
 	if (!response.ok) throw new Error(`${origin} answered ${response.status} ${response.statusText} for the ${what}`);
+	let answer: BuildAnswer;
 	try {
-		return parseBuildAnswer(body, product, host, options.fromVersion);
+		answer = parseBuildAnswer(body, product, host, options.fromVersion);
 	} catch (err) {
 		throw new Error(`Invalid answer from ${origin} for the ${what}: ${err instanceof Error ? err.message : err}`);
 	}
+	if (!product.trustedKeys) return answer;
+
+	const names = buildManifestFileNames(product.id);
+	const base = `${origin}/web/${product.id}/${encodeURIComponent(answer.version)}/`;
+	const fetchSigned = (name: string, maxBytes: number) =>
+		fetchSmallFile(`${base}${name}`, maxBytes, options.fetchImpl ?? fetch, timeoutMs).catch((err: unknown) => {
+			throw mapFetchError(
+				err,
+				`Timed out fetching the signed manifest of ${product.id} ${answer.version} after ${Math.round(timeoutMs / 1000)}s`,
+			);
+		});
+	const [manifestBytes, signature] = await Promise.all([
+		fetchSigned(names.manifest, MAX_BUILD_MANIFEST_BYTES),
+		fetchSigned(names.signature, MAX_BUILD_MANIFEST_SIGNATURE_BYTES),
+	]);
+	try {
+		const manifest = verifyBuildManifest(manifestBytes, signature, product.trustedKeys);
+		return applyBuildManifest(answer, manifest, product, host, selector);
+	} catch (err) {
+		throw new Error(
+			`Refusing ${product.id} ${answer.version} from ${origin}: ${err instanceof Error ? err.message : err}`,
+		);
+	}
+}
+
+/** GET `url` into memory, refusing a missing file or a body over `maxBytes`. */
+async function fetchSmallFile(url: string, maxBytes: number, fetchImpl: Fetch, timeoutMs: number): Promise<Uint8Array> {
+	const response = await fetchImpl(url, { redirect: "follow", signal: withTimeoutSignal(timeoutMs) });
+	if (!response.ok || !response.body) {
+		await response.body?.cancel();
+		throw new Error(`${url} answered ${response.status} ${response.statusText}; the build has no signed manifest`);
+	}
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (const chunk of response.body) {
+		size += chunk.byteLength;
+		if (size > maxBytes) throw new Error(`${url} is larger than ${maxBytes} bytes`);
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks, size);
+}
+
+/**
+ * Bind an unsigned `answer` to its verified `manifest`: same product and version,
+ * the channel or exact version asked for, and this host's file. The returned
+ * answer's file size and SHA-256 are the manifest's; only the download and patch
+ * locations still come from the service, and both are checked against them.
+ */
+export function applyBuildManifest(
+	answer: BuildAnswer,
+	manifest: BuildManifest,
+	product: BuildProduct,
+	host: BuildHost,
+	selector: BuildSelector,
+): BuildAnswer {
+	if (manifest.product !== product.id) throw new Error(`manifest is for ${manifest.product}, not ${product.id}`);
+	if (manifest.version !== answer.version) {
+		throw new Error(`manifest is for version ${manifest.version}, not the answered ${answer.version}`);
+	}
+	if ("version" in selector && manifest.version !== selector.version) {
+		throw new Error(`manifest is for version ${manifest.version}, not the requested ${selector.version}`);
+	}
+	// A canary request may be answered with a newer stable build; never the reverse.
+	if ("channel" in selector && selector.channel === "stable" && manifest.channel !== "stable") {
+		throw new Error(`manifest is for the ${manifest.channel} channel, not stable`);
+	}
+	const fileName = product.fileName(host, manifest.version);
+	const file = manifest.files.find(entry => entry.name === fileName && entry.target === host.target);
+	if (!file) throw new Error(`manifest lists no ${fileName} for ${host.target}`);
+	// A patch at least as large as the file saves nothing and only feeds the patcher more untrusted input.
+	const patch = answer.patch && answer.patch.size < file.size ? answer.patch : undefined;
+	return { ...answer, file: { name: file.name, size: file.size, sha256: file.sha256 }, patch };
 }
 
 export interface BuildFileDownloadOptions {

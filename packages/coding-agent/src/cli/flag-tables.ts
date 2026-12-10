@@ -69,6 +69,8 @@ const LIST_FIELDS = {
 	/** Workspace directories beyond cwd for this session. */
 	"--add-dir": "addDir",
 	"--hook": "hooks",
+	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
+	"--skill": "skillPaths",
 	"--extension": "extensions",
 	"-e": "extensions",
 	"--trusted-extension": "trustedExtensions",
@@ -86,6 +88,7 @@ const BOOLEAN_FIELDS = {
 	"-c": "continue",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
+	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
 	"--no-lsp": "noLsp",
@@ -258,6 +261,11 @@ export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
 	},
 };
 
+/** A session arg naming a file rather than an id. */
+export function isSessionPathArg(arg: string): boolean {
+	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+}
+
 /** Whether an optional-value flag consumes `next`. */
 export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
 	return next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0);
@@ -314,6 +322,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	"--from-agy": true,
 	"--goal": true,
 	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
 	"--session-id": true,

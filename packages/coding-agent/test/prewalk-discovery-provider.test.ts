@@ -39,7 +39,7 @@ describe("issue #11820 prewalk into a models.yml discovery provider target", () 
 	let requestedUrls: string[];
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-prewalk-discovery-");
+		tempDir = TempDir.createSync("pi-prewalk-discovery-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("my-provider", "test-provider-key");
 		authStorage.keys.setRuntime("anthropic", "test-key");

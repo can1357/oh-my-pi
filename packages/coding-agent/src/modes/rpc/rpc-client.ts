@@ -182,6 +182,8 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	ttsr_rewind_cancelled: true,
 	todo_reminder: true,
