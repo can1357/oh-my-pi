@@ -18,7 +18,7 @@ import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
-import { isSilentAbort } from "../session/messages";
+import { isSilentAbort, isUserWrittenPrompt } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -30,8 +30,10 @@ import {
 	endedByDeliberateStop,
 	endsRunOnYield,
 	isYieldItem,
+	MAX_YIELD_TOOL_ERRORS,
 	remindUntilYield,
 	supersedesYield,
+	toolResultText,
 } from "../task/yield-driver";
 import { resetYieldTurnState } from "../tools/yield";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
@@ -427,11 +429,30 @@ async function runPrintModeCore(
 		resetYieldTurnState(session.getToolByName("yield"));
 	};
 	const yieldHandler = subprocessToolRegistry.getHandler("yield");
-	/** Records the run's yields; a background result after one supersedes it. */
+	/** Set once the model has had {@link MAX_YIELD_TOOL_ERRORS} yield calls in a row rejected; the run is stopped. */
+	let invalidYieldLoop: string | undefined;
+	let consecutiveYieldErrors = 0;
+	/**
+	 * Records the run's yields. A background result after one supersedes it, and so does input the user wrote
+	 * (a steer queued behind the yield): the model is now answering something the recorded payload predates.
+	 * The run's own prompt and reminders are sent while no yield is recorded, and session-injected hidden messages
+	 * (advisors, todo reminders, notices) are neither written by the user nor background results.
+	 */
 	const trackYield = (event: AgentSessionEvent): void => {
-		if (event.type === "message_start" && yielded && supersedesYield(event.message)) {
+		if (
+			event.type === "message_start" &&
+			yielded &&
+			(supersedesYield(event.message) || isUserWrittenPrompt(event.message))
+		) {
 			forgetYield();
 		} else if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			if (!event.isError) consecutiveYieldErrors = 0;
+			else if (invalidYieldLoop === undefined && ++consecutiveYieldErrors >= MAX_YIELD_TOOL_ERRORS) {
+				// Rejected calls spend no schema retry and no reminder, so only this cutoff ends the loop.
+				const lastError = toolResultText(event.result);
+				invalidYieldLoop = `the model submitted invalid yield results ${consecutiveYieldErrors} times; stopped to avoid an infinite submit loop.${lastError ? ` Last yield error: ${singleLine(lastError)}` : ""}`;
+				session.abort().catch(() => {});
+			}
 			const item = yieldHandler?.extractData?.({
 				toolName: event.toolName,
 				toolCallId: event.toolCallId,
@@ -651,6 +672,7 @@ async function runPrintModeCore(
 			yielded: () => yielded,
 			stopped: () =>
 				signalTeardownActive() ||
+				invalidYieldLoop !== undefined ||
 				endedByDeliberateStop(session) ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
@@ -685,6 +707,7 @@ async function runPrintModeCore(
 	// transitions) and aborts initiated by signal teardown stay non-fatal here;
 	// postmortem owns the signal-specific exit code (130/143/129).
 	const terminalFailure =
+		invalidYieldLoop === undefined &&
 		!strictMCPFailure &&
 		!costCapped &&
 		assistantMsg !== undefined &&
@@ -709,7 +732,10 @@ async function runPrintModeCore(
 					outputSchemaMode: options.outputSchemaMode,
 				})
 			: undefined;
-		if (finalized?.abortedViaYield) {
+		if (invalidYieldLoop !== undefined) {
+			schemaFailed = true;
+			writeStderrLine(`Error: ${invalidYieldLoop}`);
+		} else if (finalized?.abortedViaYield) {
 			// With printWake off nothing waits for the background work, so the model's own stated blocker is the report.
 			schemaFailed = true;
 			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);

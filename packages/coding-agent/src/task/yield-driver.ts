@@ -14,6 +14,20 @@ import type { YieldItem } from "./task-details";
 
 const MAX_YIELD_RETRIES = 3;
 
+/** Consecutive rejected `yield` calls after which a run stops asking: a model that never gets one accepted would loop on paid requests forever. */
+export const MAX_YIELD_TOOL_ERRORS = 6;
+
+/** The text parts of a tool result, joined by newlines and trimmed; empty when it has none. */
+export function toolResultText(result: { content?: unknown } | undefined): string {
+	const content = result?.content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (isRecord(block) && block.type === "text" && typeof block.text === "string") parts.push(block.text);
+	}
+	return parts.join("\n").trim();
+}
+
 /** Whether `value` is what the `yield` tool's extractor returns for an accepted or aborted call. */
 export function isYieldItem(value: unknown): value is YieldItem {
 	return isRecord(value) && (value.status === "success" || value.status === "aborted");
