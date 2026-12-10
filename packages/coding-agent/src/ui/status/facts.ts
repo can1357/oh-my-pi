@@ -112,6 +112,8 @@ export interface StatusFacts {
 	readonly autoResolvedLevel?: string;
 	/** The fast tier the active model can serve at, if any. */
 	readonly fastTier?: FastServiceTier;
+	/** Priority was requested but the account or provider could not serve it. */
+	readonly fastBlocked?: boolean;
 	/** Anthropic usage-limit stage label (wrap-up allowance, low priority). */
 	readonly slowModeLabel?: string;
 	readonly advisor?: StatusAdvisor;

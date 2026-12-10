@@ -221,6 +221,20 @@
 - Z.AI account ranking now handles usage reports that have multiple quota meters or no absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Pi-native streaming now honors a configured `Authorization` header regardless of capitalization and falls back to the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
 - Requests canceled while they are being prepared are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
+- Context-window errors now trigger conversation compaction and a retry when the provider’s error code identifies the overflow, even if the message wording is unfamiliar ([#20401](https://github.com/can1357/oh-my-pi/pull/20401) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Unresolved image references are now replaced with text placeholders instead of causing invalid image requests in OpenAI Responses, Chat Completions, and Cursor ([#20903](https://github.com/can1357/oh-my-pi/issues/20903), [#20906](https://github.com/can1357/oh-my-pi/pull/20906) by [@koeria](https://github.com/koeria)).
+- Claude usage reports now correctly label premium Team seats as “Team 5x” rather than “Max 5x.” ([#20677](https://github.com/can1357/oh-my-pi/pull/20677) by [@ndecool](https://github.com/ndecool))
+- OpenAI Chat Completions now preserves declared tool calls and their results when replaying conversation history, including tools with dotted names such as `power.state` ([#20633](https://github.com/can1357/oh-my-pi/pull/20633) by [@joshuaswarren](https://github.com/joshuaswarren)).
+- Devin sessions now switch to another stored login when the current login has exhausted its weekly quota and has no on-demand balance ([#20524](https://github.com/can1357/oh-my-pi/pull/20524) by [@will-bogusz](https://github.com/will-bogusz)).
+- Thinking-loop detection now catches genuine loops in Chinese, Japanese, Thai, and other scripts that don’t separate words with spaces, without interrupting valid reasoning that repeats English tool or metric names ([#20096](https://github.com/can1357/oh-my-pi/issues/20096)).
+- Pi-native streaming now honors the configured `Authorization` header regardless of capitalization and uses the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
+- Inference requests canceled during preparation are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
+- Replaying stored OpenAI Responses output no longer causes an unknown-parameter error for `created_by` on OpenAI, Azure, Codex, or WebSocket routes ([#20617](https://github.com/can1357/oh-my-pi/pull/20617) by [@sjawhar](https://github.com/sjawhar)).
+- Anthropic sessions now avoid rebuilding the entire prompt cache when a tool-heavy turn follows a pause of more than about 4.5 minutes ([#20606](https://github.com/can1357/oh-my-pi/pull/20606) by [@Phantasma98](https://github.com/Phantasma98)).
+- Z.AI account ranking now handles usage reports with multiple quota meters or missing absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
+- Opening the credential store at startup no longer fails with `database is locked` when another process is writing to the agent database ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+- OpenAI relays no longer show Fast mode as blocked when they echo a different tier ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
+- Reject malformed priority entitlement in usage reports so it cannot break Fast mode status ([#15783](https://github.com/can1357/oh-my-pi/pull/15783) by [@mvid](https://github.com/mvid)).
 
 ## [19.3.0] - 2026-11-28
 

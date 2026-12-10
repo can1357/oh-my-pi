@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageStatusSchema, usageUnitSchema } from "../usage";
+import { priorityEntitlementSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -293,6 +293,7 @@ const arkUsageReportSchema = type({
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"priorityEntitlement?": priorityEntitlementSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	"raw?": "unknown",

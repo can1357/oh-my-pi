@@ -57,6 +57,7 @@ function createRuntime() {
 	};
 	const session = {
 		fastMode: false,
+		fastState: "off" as "off" | "active" | "blocked",
 		forcedToolChoice: undefined as string | undefined,
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
@@ -72,6 +73,7 @@ function createRuntime() {
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,
 		isSlowModeEnabled: () => false,
+		fastModeState: () => session.fastState,
 		getEvalPreludes: () => [],
 		setForcedToolChoice(toolName: string) {
 			session.forcedToolChoice = toolName;
@@ -332,6 +334,38 @@ describe("ACP builtin slash commands", () => {
 			"Extended context disabled.",
 			"Extended context is off.",
 		]);
+	});
+	it("reports active automatic fast mode as on", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.model = { provider: "openai", id: "gpt-5.2" };
+		session.fastState = "active";
+
+		const result = await run("/fast status", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output).toEqual(["Fast mode is on."]);
+	});
+
+	it("excludes an uncontrollable Fireworks-only priority tier from fast status", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.model = { provider: "fireworks", id: "some-fireworks-model" };
+		session.fastState = "active";
+
+		const result = await run("/fast status", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output).toEqual(["Fast mode is off."]);
+	});
+
+	it("reports refused priority as blocked", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.model = { provider: "openai", id: "gpt-5.2" };
+		session.fastState = "blocked";
+
+		const result = await run("/fast status", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output).toEqual(["Fast mode is blocked."]);
 	});
 
 	it("forces a tool and returns remaining prompt text", async () => {

@@ -253,8 +253,8 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 	});
 
 	it.each([
-		{ name: "the previous built-in", seededVersion: 2, cacheVersion: claude.cacheVersion },
-		{ name: "the built-in when the configured provider declares its own", seededVersion: 3, cacheVersion: 4 },
+		{ name: "the previous built-in", seededVersion: 3, cacheVersion: claude.cacheVersion },
+		{ name: "the built-in when the configured provider declares its own", seededVersion: 4, cacheVersion: 5 },
 	])("ignores reports cached under $name cache version", async ({ seededVersion, cacheVersion }) => {
 		const { provider, state } = sourcedProvider("fresh", cacheVersion);
 		const { store, storage } = await setup({ provider });
@@ -847,7 +847,7 @@ describe("AuthStorage usage cache: terminal refresh failure", () => {
 	])("expired token + $kind refresh failure: keepsLastGood=$keepsLastGood", async ({ error, keepsLastGood }) => {
 		const row = oauthRow(3, "expired@example.com", Date.now() - 1000);
 		const { store, storage } = await setup({ refreshOAuthCredential: failRefresh(error) }, [row]);
-		const key = "3:anthropic:default:oauth|account:account-3|email:expired@example.com";
+		const key = "4:anthropic:default:oauth|account:account-3|email:expired@example.com";
 		seedCache(store, key, makeReport("expired@example.com"), 1);
 		const fetchSpy = stubClaude(null);
 

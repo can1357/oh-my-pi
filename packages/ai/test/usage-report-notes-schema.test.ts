@@ -73,3 +73,19 @@ it("preserves normalized reset eligibility and credit metadata in both schema co
 
 	for (const decoded of decodedReports(report)) expect(decoded?.resetCredits).toEqual(report.resetCredits);
 });
+
+it.each([null, { available: "false" }, { available: false, reason: null }])(
+	"rejects invalid priority entitlement %p in local and broker reports",
+	priorityEntitlement => {
+		const report = { ...reportWithNotes(), priorityEntitlement };
+		expect(usageReportSchema(report)).toBeInstanceOf(type.errors);
+		expect(usageResponseSchema({ generatedAt: 1, reports: [report] })).toBeInstanceOf(type.errors);
+	},
+);
+
+it("preserves a known priority entitlement in local and broker reports", () => {
+	const priorityEntitlement = { available: false, reason: "usage credits are disabled" };
+	for (const decoded of decodedReports({ ...reportWithNotes(), priorityEntitlement })) {
+		expect(decoded?.priorityEntitlement).toEqual(priorityEntitlement);
+	}
+});
