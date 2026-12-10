@@ -684,7 +684,7 @@ async function runPrintModeCore(
 				signal: AbortSignal.any([reminderAbort.signal, teardownSignal]),
 				costCapRefusal: () =>
 					session.costCapRefusal !== costCapRefusalBeforeTurn ? session.costCapRefusal : undefined,
-				checkAbort: () => AbortSignal.any([reminderAbort.signal, teardownSignal]).throwIfAborted(),
+				checkAbort: () => reminderEnv.signal.throwIfAborted(),
 				awaitAbortable: <T>(promise: Promise<T>): Promise<T> => promise,
 			};
 			await remindUntilYield({
@@ -725,7 +725,10 @@ async function runPrintModeCore(
 						writeStderrLine("Error: --max-time reached before the model called yield.");
 					} else if (!signalTeardownActive() && !yieldAbortSent && !deadlinePassed) {
 						// An abort print mode sent itself (a forced section, the deadline) is not a failure.
-						writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
+						// The cost gate's own notice already reports a refusal.
+						if (!(error instanceof CostCapError)) {
+							writeStderrLine(`Error: yield reminder failed: ${singleLine(errorMessage(error))}`);
+						}
 						// Another reminder would meet the same wall.
 						if (error instanceof PromptDispatchError || error instanceof CostCapError) reminderFailed = true;
 					}
