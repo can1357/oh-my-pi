@@ -68,15 +68,22 @@ export class CodexSteerPump {
 	#run: Promise<void> | undefined;
 	#uncertain = false;
 	#submitted = false;
+	readonly #admit: (() => void) | undefined;
 
+	/**
+	 * `admit` is the steered request's own admission, run right before each `response.steer` frame: its refusal ends
+	 * that request (the request's root records it), so the pump stops and hands the claimed input back unsent.
+	 */
 	constructor(
 		source: LiveSteering,
 		socket: CodexSteerSocket,
 		toInput: (messages: readonly UserMessage[]) => InputItem[] | undefined,
+		admit?: () => void,
 	) {
 		this.#source = source;
 		this.#socket = socket;
 		this.#toInput = toInput;
+		this.#admit = admit;
 	}
 
 	/** The response this pump steers, once started. */
@@ -119,6 +126,12 @@ export class CodexSteerPump {
 				// delivers it with its next request instead.
 				const input = signal.aborted ? undefined : this.#toInput(claim.messages);
 				if (!input) {
+					claim.reject();
+					return;
+				}
+				try {
+					this.#admit?.();
+				} catch {
 					claim.reject();
 					return;
 				}

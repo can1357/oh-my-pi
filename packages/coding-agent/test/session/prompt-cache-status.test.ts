@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Message,
+	type Model,
+	type StopReason,
+	streamSimple,
+	type Usage,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -254,6 +263,47 @@ describe("AgentSession prompt-cache status", () => {
 				touchedAt: sentAt,
 				warming: { state: "scheduled", nextWarmAt: sentAt + REFRESH_DELAY_MS },
 			});
+		});
+
+		// Failure mode: a warm refresh replays the turn's options with the turn's refusal observer, so a refusal of the
+		// refresh is recorded as the running turn's own, and that turn's next failure then ends as a refusal nothing
+		// retries, falls back from or recovers.
+		it("keeps a refused warm refresh's refusal from the turn it warms for", async () => {
+			const source = "prompt-cache-status-refused-refresh";
+			registerMockApi(source);
+			try {
+				const provider = createMockModel({ handler: { content: ["warm"] } });
+				warmer.cancel();
+				warmer = new CacheWarmer({
+					getMode: () => cfgProvidersCacheWarming.get(settings),
+					getPromptTokens: () => 100_000,
+					stream: (_model, context, options) => streamSimple(provider, context, options),
+				});
+				session = harness.create({ model, settings, cacheWarmer: warmer }).session;
+				session.setCacheWarmingMode("idle");
+				const refusal = new Error("memory publication changed");
+				let admissions = 0;
+				const told: unknown[] = [];
+				session.startCacheWarming(
+					model,
+					{ messages: [] },
+					{
+						cacheRetention: "short",
+						beforeDispatch: () => {
+							admissions++;
+							throw refusal;
+						},
+						onDispatchRefusal: error => told.push(error),
+					},
+				);
+				warmer.onResponse(reply(model, usage({ cacheWrite: 50_000 })));
+				await tick();
+				expect(admissions).toBe(1);
+				expect(provider.calls).toHaveLength(0);
+				expect(told).toEqual([]);
+			} finally {
+				unregisterCustomApis(source);
+			}
 		});
 
 		it("holds expiry off only for a refresh the provider sent before the entry lapsed", async () => {

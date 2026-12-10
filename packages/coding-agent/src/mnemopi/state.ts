@@ -262,6 +262,14 @@ export function renderMnemopiInstructions(settings: Settings, subagent: boolean)
 	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings) });
 }
 
+/** The outgoing transcript's recall and retention state, restored only when no clear intervened. */
+export interface MnemopiConversationTracking {
+	readonly lastRetainedTurn: number;
+	readonly retentionCursor: Promise<void> | undefined;
+	readonly hasRecalledForFirstTurn: boolean;
+	readonly lastRecallSnippet: string | undefined;
+}
+
 export class MnemopiSessionState implements MnemopiSessionStateApi {
 	sessionId: string;
 	readonly config: MnemopiBackendConfig;
@@ -353,6 +361,23 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.#retentionCursor = undefined;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
+	}
+
+	conversationTracking(): MnemopiConversationTracking {
+		return {
+			lastRetainedTurn: this.lastRetainedTurn,
+			retentionCursor: this.#retentionCursor,
+			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
+			lastRecallSnippet: this.lastRecallSnippet,
+		};
+	}
+
+	restoreConversationTracking(tracking: MnemopiConversationTracking): void {
+		this.#recallGeneration++;
+		this.lastRetainedTurn = tracking.lastRetainedTurn;
+		this.#retentionCursor = tracking.retentionCursor;
+		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
+		this.lastRecallSnippet = tracking.lastRecallSnippet;
 	}
 
 	getScopedRecallTargets(): readonly MnemopiScopedMemory[] {

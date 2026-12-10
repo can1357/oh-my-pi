@@ -5,7 +5,11 @@
  * Responses `response.steer`) pulls queued steering through a
  * {@link LiveSteeringChannel}. The loop records what the provider accepted right
  * after that response, so the transcript matches what the model saw; anything
- * it declined is injected at the next boundary like ordinary steering.
+ * it declined is injected at the next boundary like ordinary steering. Steering
+ * the call's own admission refused is not: the refusal ends the request, and
+ * the agent keeps that input queued, withheld, for a later explicit request.
+ * Steering the provider accepted before the refusal was delivered, and stays
+ * recorded.
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -22,6 +26,8 @@ export interface LiveSteeringQueue {
 	 * `undefined` when that view is not purely user messages.
 	 */
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
+	/** Told of steering the provider delivered into the in-flight response, as it accepts it. */
+	accepted?(messages: AgentMessage[]): void;
 }
 
 /** One provider call's {@link LiveSteering} source. */
@@ -78,6 +84,7 @@ export class LiveSteeringChannel implements LiveSteering {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
+				this.#queue.accepted?.(messages);
 			},
 			reject: () => {
 				if (settled) return;

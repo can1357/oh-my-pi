@@ -10,6 +10,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { runMemoryClear } from "../memory-backend/publication";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -112,18 +113,20 @@ export const hindsightBackend: MemoryBackend = {
 	},
 
 	async clear(_agentDir, _cwd, session): Promise<void> {
-		// Hindsight memory is server-side. The local cache is what we can wipe —
-		// operators who want to delete the upstream bank should use the Hindsight
-		// UI / `deleteBank` directly. Drain pending tool-initiated retains first
-		// so we don't lose them.
-		const state = session?.getHindsightSessionState();
-		if (state) await state.flushRetainQueue();
-		const previous = session?.setHindsightSessionState(undefined);
-		previous?.dispose();
-		logger.warn(
-			"Hindsight memory is server-side; only the local recall cache was cleared. " +
-				"Delete the Hindsight bank from the UI to wipe upstream state.",
-		);
+		await runMemoryClear(session, async () => {
+			// Hindsight memory is server-side. The local cache is what we can wipe —
+			// operators who want to delete the upstream bank should use the Hindsight
+			// UI / `deleteBank` directly. Drain pending tool-initiated retains first
+			// so we don't lose them.
+			const state = session?.getHindsightSessionState();
+			if (state) await state.flushRetainQueue();
+			const previous = session?.setHindsightSessionState(undefined);
+			previous?.dispose();
+			logger.warn(
+				"Hindsight memory is server-side; only the local recall cache was cleared. " +
+					"Delete the Hindsight bank from the UI to wipe upstream state.",
+			);
+		});
 	},
 
 	async enqueue(_agentDir, _cwd, session): Promise<void> {

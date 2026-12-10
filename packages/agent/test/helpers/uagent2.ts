@@ -30,6 +30,25 @@ export async function withEnv(key: string, value: string | undefined, fn: () => 
 	}
 }
 
+/** Runs `run` with `env` applied, restoring every value and resetting dependent caches before and after it. */
+export async function withEnvValues<T>(
+	env: Record<string, string | undefined>,
+	run: () => Promise<T>,
+	reset: () => void = () => {},
+): Promise<T> {
+	const previous = Object.keys(env).map(key => [key, Bun.env[key]] as const);
+	const apply = (entries: Iterable<readonly [string, string | undefined]>) => {
+		for (const [key, value] of entries) setEnv(key, value);
+		reset();
+	};
+	apply(Object.entries(env));
+	try {
+		return await run();
+	} finally {
+		apply(previous);
+	}
+}
+
 /** Runs every test of the calling scope without `PI_DIALECT`, so native tool calling is in effect. */
 export function clearDialectPerTest(): void {
 	let saved: string | undefined;

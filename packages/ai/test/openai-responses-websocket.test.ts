@@ -295,6 +295,30 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 0, upgrades: 1, http: 0 });
 	});
 
+	// Failure mode: a payload whose admission was withdrawn after provider entry still leaves on the socket, or the
+	// refused WebSocket send falls back to HTTP and leaves there.
+	it("admits each WebSocket send once, at the send, and neither retries nor reroutes a refusal", async () => {
+		const f = endpoint();
+		let withdrawn = false;
+		const refusal = new RangeError("publication withdrawn");
+		const beforeDispatch = mock(() => {
+			if (withdrawn) throw refusal;
+		});
+		// The admission is withdrawn after the provider entered, while it builds the payload.
+		const onPayload = () => {
+			withdrawn = true;
+			return undefined;
+		};
+		const outcome = await f.simple({ beforeDispatch, onPayload }).catch(error => error);
+		expect(f.counts()).toMatchObject({ ws: 0, http: 0 });
+		expect(outcome).toBe(refusal);
+		expect(beforeDispatch).toHaveBeenCalledTimes(1);
+		withdrawn = false;
+		expectText(await f.simple({ beforeDispatch }), "WS");
+		expect(f.counts()).toMatchObject({ ws: 1, http: 0 });
+		expect(beforeDispatch).toHaveBeenCalledTimes(2);
+	});
+
 	it("finishes response.done even when local handling crosses the first-event deadline", async () => {
 		const clock = shiftClock();
 		const f = endpoint(script([{ ...textEvents("WS", "resp_done").at(-1), type: "response.done" }]));

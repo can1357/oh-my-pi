@@ -21,6 +21,7 @@ import {
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -35,7 +36,9 @@ function createHandoffFileName(date = new Date()): string {
 	return `handoff-${fileTimestamp}.md`;
 }
 
-function throwIfHandoffAborted(signal: AbortSignal): void {
+/** Restore an accepted memory refusal before considering a later cancellation. */
+function throwIfHandoffStopped(signal: AbortSignal, memoryRefusal: DispatchRefusalRecord): void {
+	memoryRefusal.throwIfRefused();
 	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
 
@@ -54,6 +57,8 @@ export interface HandoffGenerationOptions {
 	autoTriggered?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
+	/** The compaction pass's shared memory refusal record, read before cancellation or result projection. */
+	memoryRefusal: DispatchRefusalRecord;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -63,6 +68,11 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/**
+	 * Admits the handoff against the base prompt it sends; a stale per-turn override does not refuse it. A refusal,
+	 * the returned send-time check's included, is recorded through `onRefusal` before it is thrown.
+	 */
+	prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<() => void>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -94,17 +104,19 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt, memoryRefusal }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
-			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffStopped(cancelSignal, memoryRefusal);
 
 			const cacheSessionId = this.#host.sessionId();
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const memoryReady = await this.#host.prepareMemoryRequest(signal, memoryRefusal.refuse);
+			memoryRefusal.throwIfRefused();
 			const handoffSnapshot: AgentMessage[] = [
 				...(messages ?? this.#host.agent.state.messages),
 				{
@@ -126,6 +138,7 @@ export class SessionHandoff {
 				this.#host.baseSystemPrompt(),
 				signal,
 			);
+			memoryReady();
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -136,16 +149,18 @@ export class SessionHandoff {
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
+					beforeDispatch: memoryReady,
 				},
 				model.provider,
 			);
-			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffStopped(cancelSignal, memoryRefusal);
 			const handoffText = await generateHandoffFromContext(
 				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
 				model,
 				{
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						memoryReady();
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 						const message = await stream.result();
 						journal?.(message);
@@ -157,7 +172,7 @@ export class SessionHandoff {
 				},
 			);
 
-			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffStopped(cancelSignal, memoryRefusal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			const failure = !handoffText?.trim()
 				? "no content"
@@ -192,10 +207,10 @@ export class SessionHandoff {
 				}
 			}
 
-			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffStopped(cancelSignal, memoryRefusal);
 			return handoffText;
 		} catch (error) {
-			throwIfHandoffAborted(cancelSignal);
+			throwIfHandoffStopped(cancelSignal, memoryRefusal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			throw error;
 		}

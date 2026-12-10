@@ -233,6 +233,19 @@ export class HindsightRetainQueue {
 	}
 }
 
+/** The outgoing transcript's recall, mental models and retention cache. No numeric generation is restored. */
+export interface HindsightConversationTracking {
+	readonly lastRetainedTurn: number;
+	readonly hasRecalledForFirstTurn: boolean;
+	readonly lastRecallSnippet: string | undefined;
+	readonly lastRetainedMessageIndex: number;
+	readonly cachedTranscript: string;
+	readonly lastRetainedPrefixKey: string;
+	readonly turnsAtTrackingStart: number;
+	readonly mentalModelsSnippet: string | undefined;
+	readonly mentalModelsLoadedAt: number | undefined;
+}
+
 /**
  * Rolling hash of messages[0, to) for retention-cache validation (see #lastRetainedPrefixKey),
  * continued from `key` = the rolling hash of messages[0, from).
@@ -336,6 +349,34 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+	}
+
+	conversationTracking(): HindsightConversationTracking {
+		return {
+			lastRetainedTurn: this.lastRetainedTurn,
+			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
+			lastRecallSnippet: this.lastRecallSnippet,
+			lastRetainedMessageIndex: this.#lastRetainedMessageIndex,
+			cachedTranscript: this.#cachedTranscript,
+			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
+			turnsAtTrackingStart: this.#turnsAtTrackingStart,
+			mentalModelsSnippet: this.mentalModelsSnippet,
+			mentalModelsLoadedAt: this.mentalModelsLoadedAt,
+		};
+	}
+
+	restoreConversationTracking(tracking: HindsightConversationTracking): void {
+		this.#recallGeneration++;
+		this.#mentalModelsLoadGeneration++;
+		this.lastRetainedTurn = tracking.lastRetainedTurn;
+		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
+		this.lastRecallSnippet = tracking.lastRecallSnippet;
+		this.#lastRetainedMessageIndex = tracking.lastRetainedMessageIndex;
+		this.#cachedTranscript = tracking.cachedTranscript;
+		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
+		this.#turnsAtTrackingStart = tracking.turnsAtTrackingStart;
+		this.mentalModelsSnippet = tracking.mentalModelsSnippet;
+		this.mentalModelsLoadedAt = tracking.mentalModelsLoadedAt;
 	}
 
 	resetConversationTracking(): void {

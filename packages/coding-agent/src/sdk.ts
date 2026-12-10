@@ -206,6 +206,7 @@ import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
+import { isPublishedMemoryCurrent, memoryPublicationStamp } from "./memory-backend/publication";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -4686,11 +4687,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			pruneToolDescriptions = prune;
 			if (agent) agent.pruneToolDescriptions = prune;
 		};
-		// Latest memory backend instructions rendered for advisor system prompts.
-		// Populated by the initial rebuildSystemPrompt below (before the session is
-		// constructed) and refreshed on every later rebuild via
-		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		// Either opens only when a hint is first looked up, so a session that
@@ -4740,11 +4736,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
-		const rebuildSystemPrompt: SystemPromptRebuilder = async (
-			toolNames,
-			tools,
-			toolCommands,
-		): Promise<BuildSystemPromptResult> => {
+		const memoryOwner = { sessionManager };
+		const rebuildSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, toolCommands) => {
 			const promptCwd = sessionManager.getCwd();
 			let activeRepoContext = initialActiveRepoContext;
 			// Re-discover rules and context files from disk on every session-scoped
@@ -4808,6 +4801,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+			const memoryStamp = memoryPublicationStamp(memoryOwner);
 			const memoryInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(
 						agentDir,
@@ -4820,9 +4814,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. It goes out with
+			// this build's commit, never for a build the session refuses or keeps out.
+			const advisorMemory = {
+				prompt: isPublishedMemoryCurrent(memoryOwner, memoryStamp)
+					? formatAdvisorMemoryPrompt(memoryInstructions)
+					: undefined,
+				stamp: memoryStamp,
+			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
 			// Preserve the bookkeeping above, but skip discovering or rendering a
@@ -4831,6 +4830,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					advisorMemory,
 				};
 			}
 
@@ -5012,7 +5012,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
-				return defaultPrompt;
+				return { ...defaultPrompt, advisorMemory };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5022,6 +5022,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
+				advisorMemory,
 			};
 		};
 
@@ -5185,7 +5186,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			advisorMemory,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -5545,6 +5550,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
+				// A refusal here comes before the stream installs its refusal callback: the capture records it first.
+				const memoryReady = session.capturePublishedMemoryRequest(
+					streamOptions?.signal,
+					streamOptions?.onDispatchRefusal,
+				);
 				mainRequestProvider = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
@@ -5576,6 +5586,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
+					beforeDispatch: () => {
+						streamOptions?.beforeDispatch?.();
+						memoryReady();
+					},
 				};
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
@@ -5944,7 +5958,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			costGate: options.costGate,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
-			advisorMemoryPrompt,
+			advisorMemoryPrompt: advisorMemory?.prompt,
+			memoryPublication: advisorMemory?.stamp,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

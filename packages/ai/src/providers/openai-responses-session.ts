@@ -68,6 +68,8 @@ export class StandardResponsesWebSocketSession {
 			onSseEvent?: (event: RawSseEvent) => void;
 			/** Reports whether a sent continuation anchor was accepted or definitely rejected as stale. */
 			onChainResult?: (accepted: boolean) => void;
+			/** Synchronous admission run right before each `response.create` is sent; a throw leaves it unsent. */
+			beforeSend?: () => void;
 		},
 	): AsyncGenerator<ResponseStreamEvent> {
 		this.#completed = false;
@@ -99,6 +101,8 @@ export class StandardResponsesWebSocketSession {
 					{},
 					options.signal,
 					options.onSseEvent,
+					undefined,
+					options.beforeSend,
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;

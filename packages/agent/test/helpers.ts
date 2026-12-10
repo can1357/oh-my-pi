@@ -2,6 +2,8 @@ import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core/
 import type { AssistantMessage, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
+export * from "./helpers/queued-message-preparation";
+
 /** Creates a Codex model whose provider policy enables Harmony leak mitigation. */
 export function createHarmonyMitigationModel(): Model<"openai-codex-responses"> {
 	return buildModel({

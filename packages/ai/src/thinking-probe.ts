@@ -16,6 +16,7 @@ import * as AIError from "./error";
 import prompt from "./prompts/thinking-probe.md" with { type: "text" };
 import type { Api, Context, FetchImpl, Model, OpenAIReasoningDisableMode, SimpleStreamOptions } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
+import type { DispatchRefusalRecord } from "./utils/transport-fetch";
 
 const PROBE_TIMEOUT_MS = 45_000;
 const PROBE_OUTPUT_TOKENS = 1024;
@@ -52,6 +53,10 @@ interface ProbeFlight {
 	controller: AbortController;
 	promise: Promise<ThinkingCapability>;
 	waiters: number;
+	/** The root of the request that started the flight, whose admission its probes are sent under. */
+	root: DispatchRefusalRecord | undefined;
+	/** Set once that request was cancelled or refused, which ends the flight: no probe is sent under its admission. */
+	ended: boolean;
 }
 
 const flights = new Map<string, ProbeFlight>();
@@ -109,12 +114,16 @@ interface ProbeOutcome {
  */
 type ProbeResult = ProbeOutcome | "server-error" | undefined;
 
-/** One small real request; `undefined` when it did not finish (quota, auth, transport, timeout). */
+/**
+ * One small real request; `undefined` when it did not finish (quota, auth, transport, timeout). A probe the request's
+ * admission refused ends the request it negotiates for: the refusal is rethrown, never read as an inconclusive probe.
+ */
 async function probeRequest<TApi extends Api>(
 	candidate: Model<TApi>,
 	request: Pick<SimpleStreamOptions, "reasoning" | "disableReasoning" | "maxTokens">,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ProbeResult> {
 	const controller = new AbortController();
 	const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
@@ -170,6 +179,7 @@ async function probeRequest<TApi extends Api>(
 			);
 		return { accepted: true, observed };
 	} catch (error) {
+		root?.throwIfRefused();
 		options.signal?.throwIfAborted();
 		const status = responseStatus ?? AIError.status(error);
 		if (status === 400 || status === 422) return { accepted: false, observed: false };
@@ -188,13 +198,20 @@ async function probeAttempt<TApi extends Api>(
 	sent: Effort | undefined,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ThinkingProbeAttempt | "server-error" | undefined> {
 	// The plain control carries no thinking fields at all, whatever the model's ladder.
 	const candidate =
 		format === "none"
 			? { ...model, reasoning: false, thinking: undefined }
 			: applyThinkingCapability(model, { enable: hypothesis(format) });
-	const outcome = await probeRequest(candidate, { reasoning: sent, maxTokens: PROBE_OUTPUT_TOKENS }, options, run);
+	const outcome = await probeRequest(
+		candidate,
+		{ reasoning: sent, maxTokens: PROBE_OUTPUT_TOKENS },
+		options,
+		run,
+		root,
+	);
 	return outcome === "server-error" || !outcome ? outcome : { format, effort, ...outcome };
 }
 
@@ -233,6 +250,7 @@ async function probe<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ProbeSelection> {
 	const batches = formatBatches(model);
 	// A known ladder is lineage truth; only an unverified one tries every tier.
@@ -261,7 +279,7 @@ async function probe<TApi extends Api>(
 				jobs.push({
 					format,
 					effort,
-					promise: probeAttempt(model, format, effort, effort ?? toggleEffort, options, run),
+					promise: probeAttempt(model, format, effort, effort ?? toggleEffort, options, run, root),
 				});
 			}
 		}
@@ -269,10 +287,12 @@ async function probe<TApi extends Api>(
 			jobs.push({
 				format: "none",
 				effort: undefined,
-				promise: probeAttempt(model, "none", undefined, undefined, options, run),
+				promise: probeAttempt(model, "none", undefined, undefined, options, run, root),
 			});
 		}
 		const results = await Promise.all(jobs.map(job => job.promise));
+		// A refused request learns nothing from the probes it sent before the refusal.
+		root?.throwIfRefused();
 		options.signal?.throwIfAborted();
 		const plain = index === 0 ? results.at(-1) : undefined;
 		if (plain && plain !== "server-error") {
@@ -369,6 +389,7 @@ async function probeDisable<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ThinkingDisableCapability | undefined> {
 	const resolved = isChatCompletions(model) ? model.compat.reasoningDisableMode : undefined;
 	const modes = resolved === undefined ? DISABLE_CANDIDATES : [...new Set([resolved, ...DISABLE_CANDIDATES])];
@@ -379,9 +400,11 @@ async function probeDisable<TApi extends Api>(
 				{ disableReasoning: true, maxTokens: DISABLE_PROBE_OUTPUT_TOKENS },
 				options,
 				run,
+				root,
 			),
 		),
 	);
+	root?.throwIfRefused();
 	options.signal?.throwIfAborted();
 	const attempts: ThinkingDisableAttempt[] = [];
 	let winner: OpenAIReasoningDisableMode | undefined;
@@ -415,30 +438,57 @@ function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: s
 	]);
 }
 
-/** One probe per key across concurrent turns; it is cancelled only when every waiter has gone. */
+/**
+ * One probe per key across concurrent turns; it is cancelled only when every waiter has gone. Its probes are sent
+ * under the admission of the request that started it, so the flight ends with that request: with its refusal by that
+ * admission, and with its cancellation, which leaves no live admission to send the flight's later probes under. A
+ * waiter of another request, which neither ends, then negotiates again under its own admission, in a flight of its
+ * own the other waiters left may join. A flight started without an admission keeps running for the waiters left when
+ * its starter is cancelled.
+ */
 async function shareProbe(
 	key: string,
 	options: SimpleStreamOptions,
+	root: DispatchRefusalRecord | undefined,
 	start: (shared: SimpleStreamOptions) => Promise<ThinkingCapability>,
 ): Promise<ThinkingCapability> {
-	let flight = flights.get(key);
-	if (!flight) {
-		const controller = new AbortController();
-		const promise = start({ ...options, signal: controller.signal });
-		flight = { controller, promise, waiters: 0 };
-		flights.set(key, flight);
-		const held = flight;
-		void promise
-			.finally(() => {
-				if (flights.get(key) === held) flights.delete(key);
-			})
-			.catch(() => {});
-	}
-	flight.waiters++;
-	try {
-		return await untilAborted(options.signal, () => flight.promise);
-	} finally {
-		if (--flight.waiters === 0) flight.controller.abort();
+	for (;;) {
+		let flight = flights.get(key);
+		if (!flight) {
+			const controller = new AbortController();
+			const promise = start({ ...options, signal: controller.signal });
+			const started: ProbeFlight = { controller, promise, waiters: 0, root, ended: false };
+			flights.set(key, started);
+			flight = started;
+			// The starter's signal, which its root's refusal aborts too, ends a flight sent under its admission at once,
+			// before a later probe could be admitted under it.
+			const starter = root ? options.signal : undefined;
+			const end = (): void => {
+				started.ended = true;
+				if (flights.get(key) === started) flights.delete(key);
+				controller.abort();
+			};
+			if (starter?.aborted) end();
+			else starter?.addEventListener("abort", end, { once: true });
+			void promise
+				.finally(() => {
+					starter?.removeEventListener("abort", end);
+					if (flights.get(key) === started) flights.delete(key);
+				})
+				.catch(() => {});
+		}
+		const joined = flight;
+		joined.waiters++;
+		try {
+			return await untilAborted(options.signal, () => joined.promise);
+		} catch (error) {
+			// Only the end of a flight another request started, by that request's refusal or cancellation, is not this
+			// request's outcome. The ended flight is already forgotten, so the next pass starts or joins a newer flight
+			// under this request's admission.
+			if (joined.root === root || options.signal?.aborted || !(joined.ended || joined.root?.refusal)) throw error;
+		} finally {
+			if (--joined.waiters === 0) joined.controller.abort();
+		}
 	}
 }
 
@@ -446,12 +496,13 @@ async function learnEnable<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ThinkingCapability> {
 	const dbPath = options.thinkingCapabilityDbPath;
 	const cached = readThinkingCapability(model, dbPath);
 	if (cached?.enable) return cached;
-	return shareProbe(flightKey("enable", model, dbPath), options, async shared => {
-		const selection = await probe(model, shared, run);
+	return shareProbe(flightKey("enable", model, dbPath), options, root, async shared => {
+		const selection = await probe(model, shared, run, root);
 		if (!selection.persist) return { ...cached, enable: selection.dispatch };
 		const saved = writeThinkingCapability(model, { enable: selection.persist }, dbPath);
 		const enable = saved.enable ?? selection.persist;
@@ -472,14 +523,15 @@ async function learnDisable<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root: DispatchRefusalRecord | undefined,
 ): Promise<ThinkingCapability> {
 	const dbPath = options.thinkingCapabilityDbPath;
 	const cached = readThinkingCapability(model, dbPath);
 	if (cached?.disable) return cached;
-	return shareProbe(flightKey("disable", model, dbPath), options, async shared => {
+	return shareProbe(flightKey("disable", model, dbPath), options, root, async shared => {
 		// Probe from the learned dialect, so its own off switch is the first candidate.
 		const base = cached?.enable ? applyThinkingCapability(model, { enable: cached.enable }) : model;
-		const disable = await probeDisable(base, shared, run);
+		const disable = await probeDisable(base, shared, run, root);
 		if (!disable) return { ...cached };
 		const saved = writeThinkingCapability(model, { disable }, dbPath);
 		logger.debug("Learned thinking off switch", {
@@ -526,13 +578,16 @@ function dispatchLearned<TApi extends Api>(
  * transcript and session state. An effort request learns the on controls of an unverified
  * ladder or host dialect; an off request on an unverified chat-completions dialect learns
  * which encoding actually stops reasoning. `forceReasoningOff` (external scratchpads,
- * internal summaries) never probes: it applies only what earlier requests learned.
+ * internal summaries) never probes: it applies only what earlier requests learned. Probes
+ * belong to the request `root` governs: its refusal of one ends the request, stops further
+ * probes and the real send, and saves no capability.
  */
 export function withProbedThinking<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	root?: DispatchRefusalRecord,
 ): AssistantMessageEventStream {
 	const thinking = model.thinking;
 	if (!thinking || model.transport === "pi-native") return run(model, context, options);
@@ -547,7 +602,7 @@ export function withProbedThinking<TApi extends Api>(
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
 		return dispatchLearned(
-			async () => applyThinkingCapability(model, await learnDisable(model, options, run)),
+			async () => applyThinkingCapability(model, await learnDisable(model, options, run, root)),
 			context,
 			options,
 			run,
@@ -563,7 +618,7 @@ export function withProbedThinking<TApi extends Api>(
 	// Use a format this run accepted, or the first unrejected one; fall back to
 	// the primary hypothesis only if even the plain check was refused.
 	return dispatchLearned(
-		async () => applyThinkingCapability(model, await learnEnable(model, options, run)),
+		async () => applyThinkingCapability(model, await learnEnable(model, options, run, root)),
 		context,
 		options,
 		run,

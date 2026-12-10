@@ -5,6 +5,7 @@ import {
 	type OpenAICodexResponsesOptions,
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { stream as rootedStream } from "@oh-my-pi/pi-ai/stream";
 import type {
 	FetchImpl,
 	LiveSteerClaim,
@@ -434,6 +435,109 @@ describe("codex live steering", () => {
 			steerInput("Hello"),
 			steerInput("one more thing"),
 		]);
+	});
+});
+
+describe("codex live steering under the request's admission", () => {
+	/** One turn through pi-ai's `stream`, which owns the request's admission, on `state`'s provider session. */
+	function admittedTurn(state: State, messages: Message[], extra: OpenAICodexResponsesOptions) {
+		return rootedStream(
+			MODEL,
+			{ systemPrompt: SYSTEM, messages },
+			{
+				apiKey: createCodexTestToken(accountId),
+				sessionId: "ws-steer-session",
+				providerSessionState: state,
+				fetch: noSse,
+				...extra,
+			},
+		).result();
+	}
+
+	/** The first response streams part of an answer and waits for a steer; later creates are answered. */
+	const installWaitingResponse = () =>
+		installScript(
+			[created("resp_1"), ...messageFrames("msg_1", "Plan")],
+			socket => emit(socket, ACCEPTED, completed("resp_1")),
+			socket => answerNext(socket, "Tabs it is"),
+		);
+
+	// Failure mode: a steer frame leaves without the request's admission, so the request goes on with input the
+	// admission would have refused.
+	it.each([
+		["an Error", new RangeError("publication withdrawn")],
+		["a string", "publication withdrawn"],
+	])(
+		"ends the request whose steer its admission refused with %s, sending no steer and keeping the input",
+		async (_, refusal) => {
+			installWaitingResponse();
+			const state: State = new Map();
+			const steering = oneShotSteering("use tabs");
+			const hello = user("Draft a plan");
+			let admissions = 0;
+			// The create is admitted; the steer, the request's next send, is refused.
+			const beforeDispatch = () => {
+				if (++admissions === 2) throw refusal;
+			};
+			let rejected: { error: unknown } | undefined;
+			await admittedTurn(state, [hello], { liveSteering: steering.source, beforeDispatch }).catch(
+				(error: unknown) => {
+					rejected = { error };
+				},
+			);
+			expect(steers()).toEqual([]);
+			expect(admissions).toBe(2);
+			expect(creates()).toHaveLength(1);
+			expect(rejected).toBeDefined();
+			expect(rejected?.error).toBe(refusal);
+			expect(steering.settled()).toBe("rejected");
+			// A later explicit request is a new request: it sends the unsent steering as ordinary input.
+			const next = await admittedTurn(state, [hello, user("use tabs")], { beforeDispatch });
+			expect(next.stopReason).toBe("stop");
+			expect(JSON.stringify(creates().at(-1)?.input)).toContain("use tabs");
+		},
+	);
+
+	// Failure mode: a steer admission that throws once the caller cancelled is read as a refusal of the request.
+	it("ends a request cancelled before its steer's admission throws as cancelled, telling no refusal", async () => {
+		installWaitingResponse();
+		const controller = new AbortController();
+		const steering = oneShotSteering("use tabs");
+		const told: unknown[] = [];
+		let admissions = 0;
+		const outcome = await admittedTurn(new Map(), [user("Draft a plan")], {
+			signal: controller.signal,
+			liveSteering: steering.source,
+			onDispatchRefusal: error => told.push(error),
+			beforeDispatch: () => {
+				if (++admissions !== 2) return;
+				controller.abort(new Error("caller cancelled"));
+				throw new RangeError("publication withdrawn");
+			},
+		}).then(
+			message => ({ stopReason: message.stopReason }),
+			(error: unknown) => ({ error }),
+		);
+		expect(outcome).toEqual({ stopReason: "aborted" });
+		expect(told).toEqual([]);
+		expect(steers()).toEqual([]);
+	});
+
+	it("still replays without steering when the native lane rejects an admitted steer", async () => {
+		installScript([created("resp_1")], refuseOnNativeLane, socket => answerNext(socket, "Hi"));
+		const steering = oneShotSteering("one more thing");
+		let admissions = 0;
+		const first = await admittedTurn(new Map(), [user("Hello")], {
+			liveSteering: steering.source,
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(first.stopReason).toBe("stop");
+		expect(steering.settled()).toBe("rejected");
+		expect(steers()).toHaveLength(1);
+		// The create, its steer and the replayed create were each admitted.
+		expect(admissions).toBe(3);
 	});
 });
 

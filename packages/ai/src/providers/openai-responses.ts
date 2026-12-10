@@ -998,6 +998,7 @@ const streamOpenAIResponsesOnce = (
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,
 							onChainResult: accepted => lease.recordChainResult(accepted),
+							beforeSend: options?.beforeDispatch,
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(

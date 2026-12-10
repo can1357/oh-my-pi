@@ -31,6 +31,7 @@ import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { rootDispatchOptions } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
@@ -808,6 +809,10 @@ export interface SummaryOptions {
 	fetch?: FetchImpl;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Synchronous final admission, including remote/native requests that bypass completeImpl. */
+	beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+	/** Observe a native dispatch refusal; it is terminal, even when the observer throws. */
+	onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	/**
 	 * Optional completion transport override for host-level request wrappers
 	 * (e.g. the coding-agent provider-concurrency limiter). When provided,
@@ -968,6 +973,8 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	// One root spans every window: a refusal of any window's request ends the fold, replanning nothing.
+	const { root: fold, options: windowOptions } = rootDispatchOptions(options, signal);
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1026,9 +1033,10 @@ export async function generateSummary(
 				apiKey,
 				signal,
 				customInstructions,
-				options,
+				windowOptions,
 			);
 		} catch (error) {
+			fold?.throwIfRefused();
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1055,7 +1063,7 @@ export async function generateSummary(
 	return carriedSummary ?? "";
 }
 
-/** Summarizes `promptText` through the configured remote compaction endpoint. */
+/** Summarizes `promptText` through the configured remote compaction endpoint, its credential retries under one root. */
 async function requestRemoteSummary(
 	endpoint: string,
 	promptText: string,
@@ -1063,19 +1071,29 @@ async function requestRemoteSummary(
 	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	options: SummaryOptions,
+	summaryOptions: SummaryOptions,
 ): Promise<string> {
+	const { root, options } = rootDispatchOptions(summaryOptions, signal);
 	const remote = await withAuth(
 		apiKey,
 		key =>
 			requestRemoteCompaction(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				root?.signal ?? signal,
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					onPayload: options.onPayload,
+					beforeDispatch: options.beforeDispatch,
+					onDispatchRefusal: options.onDispatchRefusal,
+				},
 			),
-		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-	);
+		{ signal, missingKeyMessage: "Remote compaction credentials unavailable", dispatchRefusal: root },
+	).catch(error => {
+		throw root ? root.outcome(error) : error;
+	});
 	return remote.summary;
 }
 
@@ -1103,6 +1121,7 @@ function completeSummaryPrompt(
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
+			beforeDispatch: options?.beforeDispatch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
@@ -1387,6 +1406,7 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
+					beforeDispatch: options?.beforeDispatch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
@@ -1898,8 +1918,7 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
-
-	const summaryOptions: SummaryOptions = {
+	const callerSummaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
@@ -1931,12 +1950,18 @@ export async function compact(
 		tools: options?.tools,
 		fetch: options?.fetch,
 		onPayload: options?.onPayload,
+		beforeDispatch: options?.beforeDispatch,
+		onDispatchRefusal: options?.onDispatchRefusal,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
 	};
+	// One root for the whole compaction: every request of it, with its native, prefix and credential retries and the
+	// protocol fallbacks, admits through it, so a refusal ends the compaction with the refused value whatever its text
+	// resembles.
+	const { root, options: summaryOptions } = rootDispatchOptions(callerSummaryOptions, signal);
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
 		if (extraContextLoaded || !options?.loadExtraContext) return;
@@ -2066,6 +2091,7 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
+			root?.throwIfRefused();
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
@@ -2250,8 +2276,10 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
-				{ signal },
+				{ signal, dispatchRefusal: root },
 			);
 			reportRemoteUsage(remote.usage, startedAt);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
@@ -2272,6 +2300,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2322,8 +2351,10 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
-				{ signal },
+				{ signal, dispatchRefusal: root },
 			);
 			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
@@ -2360,6 +2391,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2484,6 +2516,8 @@ export async function compact(
 					initiatorOverride: summaryOptions.initiatorOverride,
 					metadata: summaryOptions.metadata,
 					fetch: summaryOptions.fetch,
+					beforeDispatch: summaryOptions.beforeDispatch,
+					onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
@@ -2498,6 +2532,7 @@ export async function compact(
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.

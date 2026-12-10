@@ -23,7 +23,9 @@ memory:
 
 At session start, if a consolidated summary or manually captured lesson exists for the current project, it is injected into the system prompt as a **Memory Guidance** block. The summary and lessons share `memories.summaryInjectionTokenLimit`.
 
-If startup consolidation finishes after the first prompt build, the active session's summary snapshot is refreshed. Captured lessons remain pinned to the initial snapshot, so a concurrent `learn` call still affects only later sessions.
+Startup consolidation can update the active session's summary only before its first request starts. Otherwise, the new summary waits for the next session. Lessons stay pinned to the session's initial snapshot, so lessons learned during the session appear in later sessions. Advisors use the same adopted memory. Deliberate tree navigation restores the selected branch's saved memory snapshot.
+
+After `/memory clear`, with any memory backend, requests wait for the clear and a successful prompt refresh. If that refresh fails, requests stop instead of reusing the previous memory snapshot; a stopped request, turn or compaction is not retried, moved to a fallback model or tried with another compaction method. The next request retries the refresh. A clear that runs while a session switch fails stays in effect.
 
 - Treat memory as heuristic context — useful for process and prior decisions, not authoritative on current repo state.
 - Cite the memory artifact path when memory changes the plan, and pair it with current-repo evidence before acting.

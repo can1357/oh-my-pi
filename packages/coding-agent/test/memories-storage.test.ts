@@ -18,8 +18,11 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 const GLOBAL_KIND = "memory_consolidate_global";
 const PROJECT_CWD = "/repo";
@@ -133,7 +136,11 @@ describe("memories/storage", () => {
 			]
 				.map(entry => JSON.stringify(entry))
 				.join("\n") + "\n";
-		await Bun.write(currentSessionFile, journal("current-thread"));
+		// The session's manager opens this file, so its title slot is the fixed-width one a session writes.
+		await Bun.write(
+			currentSessionFile,
+			`${serializeTitleSlot({ title: "current-thread", updatedAt: "2026-06-27T00:00:00.000Z" })}${JSON.stringify({ type: "session", id: "current-thread", cwd: PROJECT_CWD })}\n`,
+		);
 		await Bun.write(
 			rolloutFile,
 			journal("rollout-header-id", {
@@ -150,17 +157,16 @@ describe("memories/storage", () => {
 			"memories.phase2HeartbeatSeconds": 1,
 		});
 		const settled = Promise.withResolvers<void>();
+		// The header's project dir is absent on this machine, so the manager would resume in the launch cwd without this.
+		const sessionManager = await SessionManager.open(currentSessionFile, sessionDir, undefined, {
+			initialCwd: PROJECT_CWD,
+		});
+		await sessionManager.close();
 		const session = {
-			sessionManager: {
-				getSessionFile: () => currentSessionFile,
-				getSessionDir: () => sessionDir,
-				getSessionId: () => "current-thread",
-				getCwd: () => PROJECT_CWD,
-				getBranch: () => [],
-				appendCustomEntry: () => "",
-			},
+			sessionManager,
 			settings,
 			model,
+			...memoryStartupSession(),
 			refreshBaseSystemPrompt: async () => settled.resolve(),
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {

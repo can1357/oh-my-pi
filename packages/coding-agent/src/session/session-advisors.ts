@@ -3193,6 +3193,11 @@ export class SessionAdvisors {
 		this.#advisorMemoryPrompt = memoryPrompt;
 	}
 
+	/** The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
+	get memoryPrompt(): string | undefined {
+		return this.#advisorMemoryPrompt;
+	}
+
 	/**
 	 * Whether the advisor setting is enabled for this session.
 	 */

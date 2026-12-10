@@ -93,6 +93,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
@@ -244,6 +245,7 @@ import type { IrcMessage } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
+import { isPublishedMemoryCurrent, refuseMemoryRequest, withdrawPublishedMemory } from "../memory-backend/publication";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
@@ -1780,6 +1782,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
+	/** The primary request's admission, retained across later hooks and asynchronous payload construction. */
+	#primaryMemoryRequestReady: (() => void) | undefined;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 	/** The main loop's provider request in flight, traced for the transcript's connection line. */
 	readonly requests = new RequestMonitor();
@@ -2008,7 +2012,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// non-streaming session, so without this guard it would wake/fold into the still-old context
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
-		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
+		if (this.#canAutoContinueForFollowUp() && this.agent.hasDeliverableQueuedMessages()) return;
 		// Parked and windowed wake records resume alongside ordinary stranded asides;
 		// they were already decided wake-intended when queued.
 		const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
@@ -2948,20 +2952,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
-		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
+		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async (signal, onRefusal) => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
 			}
-			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+			if (!(await this.#runQueuedUsageAwarePreflight(signal, onRefusal))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
-		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+		// The primary stream function admits each request against the check this hook prepares, so the hook lives as
+		// long as the agent and keeps print mode's sends after dispose checked against live memory. It steps aside once
+		// a later session binds the agent: `agent.providerSessionState`, which only the constructor sets and dispose
+		// leaves, names the session whose requests the agent sends. Every refusal of this call's memory, the request
+		// capture's included, is recorded in the run's record (`onRefusal`), captured before any wait.
+		this.agent.addBeforeModelCallHook(async (signal, _context, onRefusal) => {
+			if (this.#isDisposed && this.agent.providerSessionState !== this.#providerSessionState) return;
+			this.#primaryMemoryRequestReady = await this.#memory.prepareMemoryRequest(signal, "installed", onRefusal);
+		});
+		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async (signal, _context, onRefusal) => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -2969,7 +2982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#usagePreflightReadyModel = undefined;
 				if (checkedModel === this.model) return;
 			}
-			if (!(await this.#runUsageAwarePreflight(signal))) {
+			if (!(await this.#runUsageAwarePreflight(signal, onRefusal))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
@@ -3000,6 +3013,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.setSystemPrompt(prompt);
 			},
 			refreshBaseSystemPrompt: () => this.#tools.refreshBaseSystemPrompt(),
+			requestMemoryPublication: () => this.#tools.requestMemoryPublication,
+			baseMemoryPublication: () => this.#tools.memoryPublication,
+			repairMemoryPublication: () => this.#tools.refreshBaseSystemPrompt(undefined, { memoryRepair: true }),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
 		this.#memory = new SessionMemory(memoryHost, {
@@ -3242,6 +3258,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -3267,6 +3284,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
+			memoryPublication: config.memoryPublication,
 			systemPromptSources: config.systemPromptSources,
 			skills: config.skills,
 			explicitSkills: config.explicitSkills,
@@ -3544,7 +3562,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sharedInstructions: config.advisorSharedInstructions,
 			sharedMaxNotesPerUpdate: config.advisorSharedMaxNotesPerUpdate,
 			contextPrompt: config.advisorContextPrompt,
-			memoryPrompt: config.advisorMemoryPrompt,
+			memoryPrompt: this.#currentAdvisorMemory(config.advisorMemoryPrompt),
 			configs: config.advisorConfigs,
 			configWarnings: config.advisorConfigWarnings,
 			configDir: config.advisorConfigDir,
@@ -3558,6 +3576,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			prepareMemoryRequest: (signal, onRefusal) => this.#memory.prepareMemoryRequest(signal, "installed", onRefusal),
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
@@ -3653,6 +3672,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				) {
 					prefixLength++;
 				}
+				// No memory check here: the compaction's send-time admission refuses a prompt a clear made stale, and
+				// its recorded refusal ends the compaction instead of a failed build falling back to another protocol.
 				const live = await this.agent.buildSideRequestContext(whole, undefined, signal);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
@@ -3732,6 +3753,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
+			// The handoff sends the base prompt, never a per-turn override: only the base must be current.
+			prepareMemoryRequest: (signal, onRefusal) => this.#memory.prepareMemoryRequest(signal, "base", onRefusal),
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
@@ -4476,13 +4499,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether something besides the current turn starts this agent's next one: queued input
-	 * (steering, follow-up, IRC), a live service it owns, or a {@link wakeSources} entry. A
-	 * background job of a subagent that waits on this agent does not count: it cannot settle
+	 * Whether something besides the current turn starts this agent's next one: queued input a drain would deliver
+	 * (steering, follow-up, IRC; not the input a refused request left withheld), a live service it owns, or a
+	 * {@link wakeSources} entry. A background job of a subagent that waits on this agent does not count: it cannot settle
 	 * before this agent acts. Without one, the agent stays idle once its turn ends until messaged.
 	 */
 	hasWakeAfterTurn(): boolean {
-		if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) return true;
+		if (this.agent.hasDeliverableQueuedMessages() || this.#irc.hasPending()) return true;
 		if (this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) return true;
 		const sources = this.#wakeSources();
 		if (!sources) return false;
@@ -6150,6 +6173,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outside the session transcript (issue #6177).
 			logTurnError(msg);
 
+			// A request its own admission refused ended there (`TurnRecovery.isTerminalRefusal`): its error text is the
+			// refusal's, not a provider's, so nothing below reads it as a credential, quota, overflow or transient failure.
+			const refusedTurn = this.#recovery.isTerminalRefusal(msg);
+
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.
 			// Account usage caps and concurrency caps leave the credential valid: the
@@ -6157,7 +6184,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// a short backoff without touching the credential pool. Model-policy 403s
 			// (plan, model policy, org restriction) also preserve the credential: the
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
-			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
+			if (msg.stopReason === "error" && msg.provider === "github-copilot" && !refusedTurn) {
 				const errorId = AIError.classifyMessage(msg);
 				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
 				if (
@@ -6181,7 +6208,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					msg.provider === model.provider &&
 					msg.model === model.id &&
 					(msg.stopReason === "length" ||
-						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
+						(msg.stopReason === "error" &&
+							!refusedTurn &&
+							AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
 				const speculationCompletion = requiresSpeculativeRecovery ? skippedSpeculationCompletion : undefined;
 				if (speculationCompletion) {
 					const promptSequence = this.#promptSequence;
@@ -6234,6 +6263,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
+
+			// The refused turn ends before any automatic continuation decision: no retry, credential or quota
+			// bookkeeping, model or Fireworks fallback, recovery compaction or reminder acts on it. It ends like an
+			// unrecovered error turn, and a `session_stop` hook still hears of the stop (it continues nothing).
+			if (refusedTurn) {
+				maintenanceRoute("dispatch-refused");
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				this.#recovery.resolveRetry();
+				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
+				if (!msg.content.some(content => content.type === "toolCall") && !this.#wakeSources()) {
+					await this.#emitSessionStopEvent(activeMessages, msg);
+				}
+				endLoop();
+				return;
+			}
 
 			// Empty-stop cleanup MUST run before any compaction continuation: an
 			// empty toolUse stop must be stripped from active context + session
@@ -6752,13 +6796,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		suppressContinuation: boolean;
 	}): boolean {
 		if (options.suppressContinuation) return false;
-		if (this.agent.hasQueuedMessages()) {
+		if (this.agent.hasDeliverableQueuedMessages()) {
 			this.#scheduleAgentContinue({
 				source: "compaction-queued-message",
 				queuedOnly: true,
 				delayMs: 100,
 				generation: options.generation,
-				shouldContinue: () => this.agent.hasQueuedMessages(),
+				shouldContinue: () => this.#queuedInputDrainable(),
 			});
 			return true;
 		}
@@ -6797,12 +6841,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			async signal => {
 				await Promise.resolve();
 				if (signal.aborted) return;
-				if (this.agent.hasQueuedMessages()) {
+				if (this.agent.hasDeliverableQueuedMessages()) {
 					this.#scheduleAgentContinue({
 						source: "auto-continue-queued-message",
 						queuedOnly: true,
 						generation,
-						shouldContinue: () => this.agent.hasQueuedMessages(),
+						shouldContinue: () => this.#queuedInputDrainable(),
 					});
 					return;
 				}
@@ -7180,6 +7224,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resetSessionStopContinuationState();
 			return false;
 		}
+		// The hook hears of a terminal refusal's stop, but neither its `continue` nor its `block` starts a turn: that
+		// turn would send the refused operation again before any new input.
+		if (lastAssistantMessage && this.#recovery.isTerminalRefusal(lastAssistantMessage)) {
+			this.#resetSessionStopContinuationState();
+			return false;
+		}
 		const additionalContext = this.#sessionStopContinuationContext(result);
 		if (!additionalContext) {
 			this.#resetSessionStopContinuationState();
@@ -7315,8 +7365,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
 		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
+		// A refresh is a request of its own: a refusal of it is not the turn's, so it carries no turn observer.
 		const warmingOptions = {
 			...options,
+			onDispatchRefusal: undefined,
 			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
 		};
 		const armShape = this.#promptCacheShape(model);
@@ -8529,8 +8581,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: undefined;
 	}
 
+	/** New input lifts every hold on the queued drain: a denial's block, and the withheld input a refused request left. */
 	#allowQueuedMessageDrainRetry(): void {
 		this.#queuedMessageDrainBlocked = false;
+		this.agent.releaseWithheldQueuedMessages();
 	}
 
 	#reconcileQueuedMessageDrain(): void {
@@ -8539,10 +8593,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	async #runQueuedUsageAwarePreflight(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<boolean> {
 		const generation = this.#promptGeneration;
 		try {
-			const allowed = await this.#runUsageAwarePreflight(signal);
+			// A denial the check accepts blocks the queued drain when it is accepted, before anything awaits it.
+			const allowed = await this.#runUsageAwarePreflight(signal, error => {
+				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				onRefusal?.(error);
+			});
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
@@ -8565,7 +8623,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return allowed;
 	}
 
-	async #runUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	/**
+	 * The usage check before a model call. A fail-closed denial is accepted only while the check still owns its decision:
+	 * it was not cancelled or superseded, and the model it checks is still the session's. An accepted denial is recorded
+	 * through `onRefusal`, the record of the run whose call it guards, at once, and stays the check's outcome whatever
+	 * cancellation follows. A check outside a run (a prompt's, a scheduled continuation's) has no run to refuse: its
+	 * denial only holds that start.
+	 */
+	async #runUsageAwarePreflight(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<boolean> {
 		if (signal?.aborted) return false;
 		const generation = this.#promptGeneration;
 
@@ -8576,17 +8641,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			while (true) {
 				const model = this.model;
+				const superseded = () => controller.signal.aborted || this.#promptGeneration !== generation;
+				const modelChanged = () => this.model !== model && !modelsAreEqual(this.model, model);
+				const denial = createDispatchRefusalRecord(onRefusal);
 				try {
 					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
 						controller.signal,
 						this.#usageFallbackConfirmer,
+						error => {
+							// Accepted only while this check still owns its decision.
+							if (superseded() || modelChanged()) return;
+							denial.refuse(error);
+						},
 					);
 					if (fallbackCommitted) return true;
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model === model || modelsAreEqual(this.model, model)) return true;
+					if (superseded()) return false;
+					if (!modelChanged()) return true;
 				} catch (error) {
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
+					// A denial accepted first stays the outcome: a later cancellation, supersession or model change does not
+					// replace it.
+					denial.throwIfRefused();
+					if (superseded()) return false;
+					if (modelChanged()) continue;
 					throw error;
 				}
 			}
@@ -9087,9 +9163,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#memory.settle();
 	}
 
-	/** Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. */
-	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
-		return this.#tools.refreshBaseSystemPrompt(commitIf);
+	/**
+	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild; `onPublished` runs in the
+	 * turn the rebuild's render becomes the base prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
+	 */
+	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: { onPublished?: () => void }): Promise<void> {
+		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
+	}
+
+	/** Backend clear entry: withdraw retained memory immediately without waiting for a lifecycle queue. */
+	invalidatePublishedMemory(): void {
+		this.#memory.clearPromotionSnapshot();
+		this.#advisors.setMemoryPrompt(undefined);
+		// A warm refresh replays the last request with its armed options, so its admission would refuse it now;
+		// cancelling avoids that refused replay.
+		this.#cacheWarmer?.cancel();
+	}
+
+	/**
+	 * Runs the memory check the current primary model call retained, and returns it for the request's synchronous
+	 * send-time admission. Refuses through {@link refuseMemoryRequest} when no primary call retained one, recorded first
+	 * through `onRefusal` (the call's refusal record); the retained check records its own refusals in its run's record.
+	 */
+	capturePublishedMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): () => void {
+		signal?.throwIfAborted();
+		const ready = this.#primaryMemoryRequestReady;
+		if (!ready) throw refuseMemoryRequest(onRefusal);
+		ready();
+		return ready;
+	}
+
+	/**
+	 * Whether nothing binds the system prompt yet, on any model: the transcript holds no reply, and no primary model
+	 * call has captured the prompt (see {@link SessionTools.promptUnanswered}).
+	 */
+	promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered();
 	}
 
 	/** Replaces connected MCP tools, enabling new names without changing existing selections. */
@@ -10198,6 +10307,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#noteUserTurn();
 		this.#todo.resetCycle();
 		this.#resetPromptMaintenanceState();
+		// The operator's continue is a later explicit request: it takes input a refused request left withheld.
+		this.agent.releaseWithheldQueuedMessages();
 		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
 	}
 
@@ -10607,6 +10718,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
+				explicitRequest: true,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -10840,6 +10952,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
+			explicitRequest: true,
 			followUpBatch: followUps,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
@@ -10857,6 +10970,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		messages: readonly AgentMessage[],
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
+		onRefusal?: (error: unknown) => void,
 	): Promise<QueuedMessagePreparation> | undefined => {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
@@ -10881,8 +10995,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
-				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
-				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
+				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal, onRefusal)
+				: this.#prepareAgentStart(
+						first,
+						promptText,
+						preparationImages,
+						this.#promptGeneration,
+						signal,
+						"queued",
+						onRefusal,
+					);
 		return this.#commitOnDelivery(preparation, messages, promptText);
 	};
 
@@ -10941,6 +11063,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		prompt: string,
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
+		onRefusal?: (error: unknown) => void,
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
@@ -10959,7 +11082,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					() => !signal.aborted && this.#promptGeneration === generation,
 				);
 		laps.lap("prewalkRouteMs");
-		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
+		const preparation = await this.#prepareAgentStart(
+			message,
+			prompt,
+			images,
+			generation,
+			signal,
+			"queued",
+			onRefusal,
+		);
 		laps.lap("agentStartMs");
 		const decision = await autoPrewalk?.decision;
 		laps.lap("prewalkJudgeMs");
@@ -10998,6 +11129,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
+		/** The record of the request this preparation's memory refusal ends: a queued batch's run, if any. */
+		onRefusal?: (error: unknown) => void,
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
@@ -11023,8 +11156,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		}
 		laps.lap("mcpMs");
+		// The preparation's own memory record. A refusal is accepted only while this preparation is still current (not
+		// aborted, superseded or disposed); accepted, it reaches the request's record and, for a queued delivery, blocks the
+		// settle drain at once, never later in a catch. An aborted or superseded preparation records nothing.
+		const memoryRefusal = createDispatchRefusalRecord(error => {
+			// A refused queued delivery is restored to its queue; the settle drain must not reclaim it.
+			if (origin === "queued") this.#queuedMessageDrainBlocked = true;
+			onRefusal?.(error);
+		});
+		const refuseMemory = (error: unknown): void => {
+			if (isCurrent()) memoryRefusal.refuse(error);
+		};
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
-			await this.#memory.transition;
+			try {
+				await this.#memory.ensurePublishedMemory(signal, "installed", refuseMemory);
+			} catch (error) {
+				// A refusal accepted first is the preparation's outcome, whatever cancellation came after it; otherwise an
+				// aborted or superseded preparation is cancelled, not refused.
+				memoryRefusal.throwIfRefused();
+				if (!isCurrent()) return cancelled;
+				throw error;
+			}
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
@@ -11121,6 +11273,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/**
+			 * An operator's request (a prompt), not an automatic continuation: it is the later explicit request that takes
+			 * queued input a refused request left withheld.
+			 */
+			explicitRequest?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -11409,6 +11566,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#planReferenceSent = true;
 			}
 			try {
+				if (options?.explicitRequest) this.agent.releaseWithheldQueuedMessages();
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when THIS
@@ -12291,13 +12449,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleQueuedMessageDrain();
 	}
 
+	/**
+	 * Whether an automatic queue drain may deliver queued input now: some is queued that no refused request withheld
+	 * (`Agent.hasDeliverableQueuedMessages`), and no denial blocked draining ({@link #queuedMessageDrainBlocked}) since new
+	 * input last allowed it. A drain reads it when it is scheduled, when it runs and after it waits.
+	 */
+	#queuedInputDrainable(): boolean {
+		return !this.#queuedMessageDrainBlocked && this.agent.hasDeliverableQueuedMessages();
+	}
+
 	#scheduleQueuedMessageDrain(): void {
 		if (
 			this.#queuedMessageDrainScheduled ||
 			this.#queueDrainPauseDepth > 0 ||
-			this.#queuedMessageDrainBlocked ||
 			!this.#canAutoContinueForFollowUp() ||
-			!this.agent.hasQueuedMessages()
+			!this.#queuedInputDrainable()
 		) {
 			return;
 		}
@@ -12308,7 +12474,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			shouldContinue: () => {
 				this.#queuedMessageDrainScheduled = false;
 				return (
-					this.#queueDrainPauseDepth === 0 && this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()
+					this.#queueDrainPauseDepth === 0 && this.#canAutoContinueForFollowUp() && this.#queuedInputDrainable()
 				);
 			},
 			onSkip: () => {
@@ -15930,6 +16096,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} does not support tools: false for ephemeral turns because its transport requires native tools.`,
 			);
 		}
+		const memoryReady = await this.#memory.prepareMemoryRequest(args.signal);
 		// Images, those of earlier side turns too, get a prompt's handling: normalized for the model. The
 		// provider-context transform describes them for a text-only one.
 		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
@@ -16000,6 +16167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				serviceTier: this.#models.effectiveServiceTier(model),
 				maxTokens: args.maxTokens,
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
+				beforeDispatch: memoryReady,
 			},
 			model.provider,
 		);
@@ -16020,6 +16188,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		};
 		assertEphemeralTurnReady();
+		memoryReady();
 		try {
 			const source = await this.#sideStreamFn(model, context, options);
 			const stream = obfuscateProviderStream(this.#obfuscator, source);
@@ -16283,8 +16452,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
+		const previousMemoryPublication = this.#tools.memoryPublication;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
-		const previousBaseSystemPromptBeforeMemoryPromotion = this.#memory.promotionSnapshot;
+		const previousMemoryTracking = this.#memory.conversationTracking();
+		// The memory block the advisors read: what this transcript's prompt published (a commit that makes a build the base
+		// prompt sets it, never a staged startup candidate).
+		const previousAdvisorMemoryPrompt = this.#advisors.memoryPrompt;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const previousTaskSiblingCandidate = this.sessionManager.getTaskSiblingCandidate();
@@ -16575,8 +16748,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
 			this.#memory.rekeyForCurrentSessionId();
 			this.agent.setTools(previousTools);
-			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
-			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
+			this.#tools.restoreBaseSystemPrompt(
+				previousBaseSystemPrompt,
+				previousSystemPromptSources,
+				previousMemoryPublication,
+			);
+			const memoryKept = this.#memory.restoreConversationTracking(previousMemoryTracking);
+			if (memoryKept) {
+				this.#advisors.setMemoryPrompt(previousAdvisorMemoryPrompt);
+			} else {
+				// A clear won: its empty snapshot was appended on B. Withdraw again, appending it on A once
+				// restoreState selected A.
+				withdrawPublishedMemory(this);
+			}
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(
@@ -18659,7 +18843,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * build (compaction, reset, toggle) — see `SessionAdvisors#setMemoryPrompt`.
 	 */
 	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void {
-		this.#advisors.setMemoryPrompt(memoryPrompt);
+		this.#advisors.setMemoryPrompt(this.#currentAdvisorMemory(memoryPrompt));
+	}
+
+	/** `memoryPrompt` while the published memory is current; advisors get no memory from a stale render. */
+	#currentAdvisorMemory(memoryPrompt: string | undefined): string | undefined {
+		return isPublishedMemoryCurrent(this, this.#tools.memoryPublication) ? memoryPrompt : undefined;
 	}
 
 	/**

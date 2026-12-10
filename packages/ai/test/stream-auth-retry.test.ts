@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
@@ -14,7 +14,10 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { refusingAdmission } from "./helpers/refusing-admission";
+import { chatSse } from "./helpers/tai12";
 import { assistantMessage } from "./helpers/uai2";
+import { modelFixture } from "./helpers/uai9";
 
 const SOURCE_ID = "stream-auth-retry-test";
 const API = "stream-auth-retry-test" as Api;
@@ -87,9 +90,10 @@ function provider(outcome: (key: unknown, attempt: number) => Outcome): SimpleSt
 const keysOf = (attempts: SimpleStreamOptions[]) => attempts.map(options => options.apiKey);
 
 /** Streams with `apiKey`, recording resolver contexts; a thrown stream error lands in `thrown`. */
-async function run(apiKey: SimpleStreamOptions["apiKey"], target: Model<Api> = model) {
+async function run(apiKey: SimpleStreamOptions["apiKey"], target: Model<Api> = model, extra: SimpleStreamOptions = {}) {
 	const contexts: ApiKeyResolveContext[] = [];
 	const stream = streamSimple(target, context, {
+		...extra,
 		apiKey:
 			typeof apiKey === "function"
 				? ctx => {
@@ -400,5 +404,132 @@ describe("streamSimple resolver auth retry", () => {
 		const { thrown } = await run(async () => undefined);
 		expect(thrown).toMatchObject({ message: expect.stringMatching(/No API key for provider/) });
 		expect(attempts).toHaveLength(0);
+	});
+});
+
+describe("streamSimple credential retry after the request's admission refuses", () => {
+	afterEach(() => {
+		unregisterCustomApis(SOURCE_ID);
+	});
+
+	/** Refusals worded as credential failures, which the credential driver would answer with another key. */
+	const AUTH_REFUSALS = [
+		["an auth-looking Error", httpError("401 Unauthorized: invalid x-api-key", 401)],
+		["a usage-limit-looking string", "You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min."],
+	] as const;
+
+	// Failure mode: a refusal at the provider-entry admission reads as a 401, so the credential driver resolves
+	// another key and sends the refused request with it once the admission passes.
+	it.each(AUTH_REFUSALS)(
+		"ends an entry-admitted request refused with %s, resolving no other key",
+		async (_, refusal) => {
+			const attempts = provider(() => "ok");
+			const hold = refusingAdmission(refusal);
+			const told: unknown[] = [];
+			const refused = await run(resolver("old-key", "new-key"), model, {
+				beforeDispatch: hold.beforeDispatch,
+				onDispatchRefusal: error => told.push(error),
+			});
+			expect(keysOf(attempts)).toEqual([]);
+			expect(refused.contexts).toHaveLength(1);
+			expect(refused.thrown).toBe(refusal);
+			expect(told).toEqual([refusal]);
+			// A later explicit request is a new request.
+			const later = await run(resolver("old-key", "new-key"), model, { beforeDispatch: hold.beforeDispatch });
+			expect(later.result?.content).toEqual([{ type: "text", text: "ok" }]);
+			expect(keysOf(attempts)).toEqual(["old-key"]);
+		},
+	);
+
+	// Failure mode: a provider reports its refused send as an auth-looking error event, which the credential driver
+	// answers with another key, so the request is sent again with it.
+	it.each(AUTH_REFUSALS)(
+		"ends a request whose provider reports its send refused with %s as an error event, resolving no other key",
+		async (_, refusal) => {
+			const attempts: SimpleStreamOptions[] = provider(() => stream => {
+				const message = assistant(["ok"]);
+				stream.push({ type: "start", partial: assistant() });
+				try {
+					// The provider admits its own send and, like a provider's catch block, reports a failure as an event.
+					attempts.at(-1)?.beforeDispatch?.();
+				} catch (error) {
+					const text = error instanceof Error ? error.message : String(error);
+					stream.push({ type: "error", reason: "error", error: errorMessage(text, 401) });
+					return;
+				}
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			// The entry admission passes; the provider's own send is refused.
+			const hold = refusingAdmission(refusal, 2);
+			const refused = await run(resolver("old-key", "new-key"), model, { beforeDispatch: hold.beforeDispatch });
+			expect(keysOf(attempts)).toEqual(["old-key"]);
+			expect(refused.contexts).toHaveLength(1);
+			expect(refused.thrown).toBe(refusal);
+			const later = await run(resolver("old-key", "new-key"), model, { beforeDispatch: hold.beforeDispatch });
+			expect(later.result?.content).toEqual([{ type: "text", text: "ok" }]);
+		},
+	);
+
+	// Failure mode: a refusal at a send-admitted POST aborts that attempt's fence, but the credential driver above it
+	// reads the restored refusal as a 401 and sends the request again under a fresh fence and another key.
+	it.each(AUTH_REFUSALS)(
+		"ends a send-admitted request refused with %s, resolving no other key",
+		async (_, refusal) => {
+			const target = modelFixture({
+				id: "held-send",
+				api: "openai-completions",
+				provider: "test-held-send",
+				baseUrl: "https://held-send.invalid/v1",
+			});
+			const send = mock(async () => chatSse());
+			const hold = refusingAdmission(refusal);
+			const refused = await run(resolver("old-key", "new-key"), target, {
+				fetch: send,
+				beforeDispatch: hold.beforeDispatch,
+			});
+			expect(send).not.toHaveBeenCalled();
+			expect(refused.contexts).toHaveLength(1);
+			expect(refused.thrown).toBe(refusal);
+			const later = await run(resolver("old-key", "new-key"), target, {
+				fetch: send,
+				beforeDispatch: hold.beforeDispatch,
+			});
+			expect(later.result?.stopReason).toBe("stop");
+			expect(send).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	// Failure mode: an admission that throws once the caller cancelled is read as a refusal, or as a 401 whose error
+	// replaces the cancellation the caller asked for.
+	it("ends a request cancelled before its admission throws as cancelled, telling no refusal", async () => {
+		const attempts = provider(() => "ok");
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled");
+		const told: unknown[] = [];
+		const { thrown, contexts } = await run(resolver("old-key", "new-key"), model, {
+			signal: controller.signal,
+			beforeDispatch: () => {
+				controller.abort(reason);
+				throw authError();
+			},
+			onDispatchRefusal: error => told.push(error),
+		});
+		expect(thrown).toBe(reason);
+		expect(told).toEqual([]);
+		expect(contexts).toHaveLength(1);
+		expect(keysOf(attempts)).toEqual([]);
+	});
+
+	it("still rotates to the next key on a real provider 401 while the admission admits", async () => {
+		const attempts = provider((_, attempt) => (attempt === 1 ? authError() : "ok"));
+		let admissions = 0;
+		const { result } = await run(resolver("old-key", "new-key"), model, {
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(result?.content).toEqual([{ type: "text", text: "ok" }]);
+		expect(keysOf(attempts)).toEqual(["old-key", "new-key"]);
+		expect(admissions).toBe(2);
 	});
 });

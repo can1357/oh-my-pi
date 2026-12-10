@@ -24,6 +24,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import type { DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
@@ -44,11 +45,17 @@ export interface QueuedMessagePreparation {
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
 export type QueuedMessageQueue = "steering" | "followUp";
 
-/** Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled. */
+/**
+ * Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled.
+ * A preparation that refuses the batch's request records its refusal through `onRefusal` before it throws it. A refusal
+ * recorded while the claim still owns the batch and before any cancellation is accepted at once: the batch loses
+ * automatic delivery, and the run that dequeued it ends as refused (`errorDispatchRefused`), whatever cancellation follows.
+ */
 export type PrepareQueuedMessages = (
 	messages: readonly AgentMessage[],
 	signal: AbortSignal,
 	queue: QueuedMessageQueue,
+	onRefusal?: (error: unknown) => void,
 ) => QueuedMessagePreparation | undefined | Promise<QueuedMessagePreparation | undefined>;
 
 /**
@@ -270,9 +277,27 @@ export interface AgentToolCallingOptions {
 }
 
 /**
+ * A run's refusal record ({@link DispatchRefusalRecord}) and the signal its active model call stops on. `refuse` accepts
+ * a refusal only while the run still owns its work and no cancellation came first; the first refusal it accepts stays
+ * the run's outcome, whatever cancellation follows.
+ */
+export interface AgentRunRefusal extends DispatchRefusalRecord {
+	/** Aborted once the record holds a refusal, never by cancellation: it stops the active call's private work. */
+	readonly refusalSignal: AbortSignal;
+}
+
+/**
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
+	/**
+	 * The run's refusal authority, when an owner above the loop keeps one ({@link Agent} does). Each model call of the
+	 * run shares it as its own refusal record: a refusal the run accepts from any channel (a live claim's dequeue or
+	 * preparation, a queue or model-call hook, a send's admission) ends the active call before any later result of that
+	 * call is projected, and the loop reads it before each later dequeue, preparation and abort-before-model ending.
+	 * Without it, each call keeps a record of its own that reports to `onDispatchRefusal`.
+	 */
+	runRefusal?: AgentRunRefusal;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
@@ -435,6 +460,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+
+	/**
+	 * Called when the provider accepts taken live steering into the response being streamed: it reached the model. A
+	 * call that then ends refused ends without projecting anything else of its response, but the steering it accepted
+	 * before the refusal was delivered, and its owner records it.
+	 */
+	onLiveSteeringAccepted?: (messages: AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.

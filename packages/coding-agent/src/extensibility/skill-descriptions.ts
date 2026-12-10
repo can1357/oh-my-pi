@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { createDispatchRefusalFence, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	getAgentDir,
 	getSkillDescriptionsDbPath,
@@ -122,16 +122,16 @@ export function createSkillDescriptionCompressor(
 			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
 			const gate = options.getCostGate?.();
 			gate?.admit();
-			// A refusal inside a provider's retry loop aborts the request, so no retry
-			// layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
-			const refused = new AbortController();
-			const refuseAttempt = (): void => {
-				const refusal = gate?.check();
-				if (!refusal) return;
-				const error = new CostCapError(refusal);
-				refused.abort(error);
-				throw error;
-			};
+			// The gate checks the request at every transport POST, and once more at dispatch on routes without an
+			// instrumented send; a send-admitted route checks once per attempt. A refusal aborts the request, so no
+			// retry layer (`fetchWithRetry`, SDK clients) treats it as a transient network error.
+			const timeout = AbortSignal.timeout(30_000);
+			const fence = gate
+				? createDispatchRefusalFence(() => {
+						const refusal = gate.check();
+						if (refusal) throw new CostCapError(refusal);
+					}, timeout)
+				: undefined;
 			const journal = journalCompletion(options.usageLedger, { purpose: options.purpose ?? "skill-description" });
 			let response: AssistantMessage;
 			try {
@@ -146,9 +146,9 @@ export function createSkillDescriptionCompressor(
 						maxTokens: 1024,
 						disableReasoning: true,
 						temperature: 0,
-						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
-						beforeDispatch: gate ? refuseAttempt : undefined,
-						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
+						signal: fence?.signal ?? timeout,
+						beforeDispatch: fence?.beforeDispatch,
+						fetch: fence ? transportFetch(model, undefined, fence.beforeDispatch) : undefined,
 						onAttempt: message => {
 							gate?.record(message.usage.cost.total);
 							journal?.(message, request);
@@ -157,10 +157,9 @@ export function createSkillDescriptionCompressor(
 					{ telemetry: options.getTelemetry?.(), oneshotKind: options.oneshotKind ?? "skill_description" },
 				);
 			} catch (error) {
-				if (refused.signal.aborted) throw refused.signal.reason;
-				throw error;
+				throw fence ? fence.outcome(error) : error;
 			}
-			if (refused.signal.aborted) throw refused.signal.reason;
+			if (fence?.refusal) throw fence.refusal.error;
 			if (response.stopReason === "length") {
 				throw new SkillDescriptionLengthError("Model stopped: length");
 			}

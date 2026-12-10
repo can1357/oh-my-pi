@@ -883,6 +883,35 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(resume).toHaveBeenCalledTimes(1);
 			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 		});
+
+		// Failure mode: a turn its own admission refused, worded as a context overflow, waits for the running handoff as
+		// a real overflow does, so it does not end until the handoff does, and a newer prompt during that wait skips the
+		// refused turn's own cleanup and `session_stop`.
+		it("ends a refused overflow-worded turn while the speculative handoff still runs", async () => {
+			const handoffResult = Promise.withResolvers<string>();
+			const { resume, trigger } = await startSpeculativeHandoff(() => handoffResult.promise);
+			const refused: AssistantMessage = {
+				...overflow(),
+				content: [],
+				errorDispatchRefused: true,
+				timestamp: trigger.timestamp + 1,
+			};
+			let endedWhileHandoffRan = false;
+			session.subscribe(event => {
+				if (event.type === "agent_end") endedWhileHandoffRan = session.compactionSpeculation === "running";
+			});
+			try {
+				session.agent.emitExternalEvent({ type: "message_end", message: refused });
+				await scheduler.yield();
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
+				for (let turn = 0; turn < 50 && !endedWhileHandoffRan; turn++) await scheduler.yield();
+				expect(endedWhileHandoffRan).toBe(true);
+			} finally {
+				handoffResult.resolve(HANDOFF_DOC);
+			}
+			await session.waitForIdle();
+			expect(resume).not.toHaveBeenCalled();
+		});
 	});
 
 	it("auto-continues when residual sits at the recovery band but the trigger was already sub-band", async () => {

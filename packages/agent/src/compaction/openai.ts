@@ -37,6 +37,7 @@ import {
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { admittedFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -932,6 +933,8 @@ export async function requestOpenAiRemoteCompaction(
 	opts?: {
 		fetch?: FetchImpl;
 		timeoutMs?: number;
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 		sessionId?: string;
 		/**
 		 * Explicit prompt-cache identity. Feeds the Go family affinity header
@@ -948,8 +951,18 @@ export async function requestOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
+	let beforeDispatch = opts?.beforeDispatch;
+	let onDispatchRefusal = opts?.onDispatchRefusal;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
+		// Bedrock signs each request asynchronously: the admission goes into the transport beneath the signer, so it
+		// runs at the signed send and not again above it.
+		({
+			model,
+			apiKey,
+			fetch: fetchImpl,
+		} = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal, beforeDispatch, onDispatchRefusal));
+		beforeDispatch = undefined;
+		onDispatchRefusal = undefined;
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1065,7 +1078,8 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const response = await fetchImpl(endpoint, {
+	const send = admittedFetch(model, fetchImpl, beforeDispatch, onDispatchRefusal);
+	const response = await send(endpoint, {
 		method: "POST",
 		headers,
 		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
@@ -1146,6 +1160,8 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1180,7 +1196,8 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
+	const send = admittedFetch(opts?.model, opts?.fetch ?? fetch, opts?.beforeDispatch, opts?.onDispatchRefusal);
+	const response = await send(endpoint, {
 		method: "POST",
 		headers,
 		body: stringifyJson(body),

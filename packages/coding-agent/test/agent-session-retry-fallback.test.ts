@@ -22,6 +22,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -79,6 +80,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { hold, recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
 const USAGE_AWARE = { "retry.usageAwareFallback": true };
@@ -1256,23 +1258,15 @@ describe("AgentSession retry fallback", () => {
 		const health = vi
 			.spyOn(h.authStorage.health, "model")
 			.mockImplementation(async () => usageHealthReport(useReserve));
-		const toolSchema = type({ value: type("string") });
-		const consume: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "consume",
-			label: "Consume",
-			description: "Consume plan quota",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				useReserve = true;
-				return { content: [{ type: "text", text: params.value }], details: params };
-			},
-		};
+		const consume = quotaTool(() => {
+			useReserve = true;
+		});
 		const { session, requested } = h.fallback({
 			settings: FAIL_CLOSED,
 			agent: { state: { tools: [consume] } },
 			respond: () => {
 				if (viaTool) {
-					return { content: [{ type: "toolCall", id: "tool-1", name: "consume", arguments: { value: "done" } }] };
+					return CONSUME_CALL;
 				}
 				// An empty response schedules a continuation once it lands.
 				useReserve = true;
@@ -1284,6 +1278,260 @@ describe("AgentSession retry fallback", () => {
 
 		expect(health).toHaveBeenCalledTimes(2);
 		expect(requested).toEqual([SONNET]);
+	});
+
+	// Failure mode: the usage preflight's fail-closed denial that ends a run is recognised from its error text, so the
+	// run's turn records no refusal; or the check before a scheduled continuation, which only holds that continuation
+	// and starts no run, is turned into a refused turn.
+	it.each([
+		{ continuation: "a same-turn tool continuation", viaTool: true, refusedTurns: 1 },
+		{ continuation: "an internally scheduled continuation", viaTool: false, refusedTurns: 0 },
+	])(
+		"records a fail-closed usage denial before $continuation only as the refusal of a run it ends",
+		async ({ viaTool, refusedTurns }) => {
+			let useReserve = false;
+			// The quota reads spent once: any check after the denial admits, so a second attempt would send.
+			const health = vi.spyOn(h.authStorage.health, "model").mockImplementation(async () => {
+				const report = usageHealthReport(useReserve);
+				useReserve = false;
+				return report;
+			});
+			const consume = quotaTool(() => {
+				useReserve = true;
+			});
+			const { session, agent, requested } = h.fallback({
+				settings: FAIL_CLOSED,
+				agent: { state: { tools: [consume] } },
+				respond: () => {
+					if (viaTool) {
+						return CONSUME_CALL;
+					}
+					// An empty response schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+			});
+
+			await turn(session, "Use the tool or retry the empty response");
+
+			expect(health).toHaveBeenCalledTimes(2);
+			expect(requested).toEqual([SONNET]);
+			const refused = agent.state.messages.filter(
+				message => message.role === "assistant" && message.errorDispatchRefused === true,
+			);
+			expect(refused).toHaveLength(refusedTurns);
+			for (const message of refused) {
+				expect(message).toMatchObject({
+					stopReason: "error",
+					errorMessage: expect.stringContaining("reserve policy is fail-closed"),
+				});
+			}
+		},
+	);
+
+	const quotaSchema = type({ value: type("string") });
+	/** A tool whose run calls `onRun`, as spending plan quota between two model calls of one turn would. */
+	function quotaTool(onRun: () => void): AgentTool<typeof quotaSchema, { value: string }> {
+		return {
+			name: "consume",
+			label: "Consume",
+			description: "Consume plan quota",
+			parameters: quotaSchema,
+			async execute(_toolCallId, params) {
+				onRun();
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+	}
+	const CONSUME_CALL: MockResponse = {
+		content: [{ type: "toolCall", id: "tool-1", name: "consume", arguments: { value: "done" } }],
+	};
+
+	// Failure mode: the user interrupts the turn after its usage preflight recorded a fail-closed denial, before the
+	// session's check reads it; the check reads the cancellation first, so the run ends as cancelled, not as refused.
+	it.each([
+		[
+			"an Error",
+			new Error("Usage preflight blocked: reserve reached; reserve policy is fail-closed."),
+			"Usage preflight blocked: reserve reached; reserve policy is fail-closed.",
+		],
+		["a string", "usage denied", "usage denied"],
+		["undefined", undefined, "undefined"],
+	])(
+		"keeps a usage denial with %s that was recorded before the turn was interrupted",
+		async (_, denial, errorMessage) => {
+			const live: { session?: AgentSession; deny: boolean } = { deny: false };
+			const apply = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+			vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(function (
+				this: TurnRecovery,
+				signal,
+				confirmer,
+				onDenial,
+			) {
+				if (!live.deny) return apply.call(this, signal, confirmer, onDenial);
+				live.deny = false;
+				onDenial?.(denial);
+				void live.session?.abort({ reason: USER_INTERRUPT_LABEL });
+				return Promise.reject(denial);
+			});
+			vi.spyOn(h.authStorage.health, "model").mockResolvedValue(usageHealthReport(false));
+			const { session, agent, requested } = h.fallback({
+				settings: FAIL_CLOSED,
+				agent: {
+					state: {
+						tools: [
+							quotaTool(() => {
+								live.deny = true;
+							}),
+						],
+					},
+				},
+				respond: () => CONSUME_CALL,
+			});
+			live.session = session;
+
+			await turn(session, "Use the tool");
+
+			expect(requested).toEqual([SONNET]);
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage,
+			});
+		},
+	);
+
+	it("ends a turn interrupted before its usage preflight could deny it as cancelled", async () => {
+		let useReserve = false;
+		const held = hold();
+		vi.spyOn(h.authStorage.health, "model").mockImplementation(async () => {
+			if (!useReserve) return usageHealthReport(false);
+			await held.wait();
+			return usageHealthReport(true);
+		});
+		const { session, agent, requested } = h.fallback({
+			settings: FAIL_CLOSED,
+			agent: {
+				state: {
+					tools: [
+						quotaTool(() => {
+							useReserve = true;
+						}),
+					],
+				},
+			},
+			respond: () => CONSUME_CALL,
+		});
+
+		const turning = turn(session, "Use the tool");
+		await held.reached;
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+		held.release();
+		await aborting;
+		await turning;
+
+		expect(requested).toEqual([SONNET]);
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agent.state.messages.at(-1)).not.toHaveProperty("errorDispatchRefused");
+	});
+
+	describe("a follow-up whose dequeue usage check denied it", () => {
+		const FOLLOW_UP = "Queued behind the denied check.";
+		const BACKGROUND = "denied-follow-up-background-result";
+
+		/**
+		 * A session whose first turn queues `FOLLOW_UP` while it streams; the turn's dequeue of it meets a fail-closed
+		 * usage denial before the batch is claimed. The quota reads reserve at that check only, so every later check
+		 * admits and a second attempt would send. Returns once the refused turn has settled.
+		 */
+		async function denyQueuedFollowUp() {
+			let checks = 0;
+			// The prompt's own check is the first; the follow-up's dequeue check is the second.
+			vi.spyOn(h.authStorage.health, "model").mockImplementation(async () => usageHealthReport(++checks === 2));
+			const streamStarted = Promise.withResolvers<void>();
+			const finishFirst = Promise.withResolvers<void>();
+			const run = h.fallback({
+				settings: FAIL_CLOSED,
+				respond: (model, { attempt }) => {
+					if (attempt > 0) return { content: ["answered"] };
+					streamStarted.resolve();
+					return gatedTextStream(model, finishFirst.promise, "first answer");
+				},
+			});
+			const prompting = turn(run.session, "Start.");
+			await streamStarted.promise;
+			await run.session.followUp(FOLLOW_UP);
+			finishFirst.resolve();
+			await prompting;
+			return run;
+		}
+
+		/** How many requests carried `text`. */
+		const carrying = requestsCarrying;
+		/** How many times the transcript recorded a user message carrying `text`: once per delivery. */
+		const deliveries = (agent: Agent, text: string) => recordedUserMessages(agent.state.messages, text);
+
+		// Failure mode: the denial ends the run, but the follow-up it touched stays deliverable, so frame rescue, or any
+		// wake that reads the queue's deliverability, starts a run that sends it.
+		it("withholds the unclaimed follow-up, keeping it visible and withdrawable", async () => {
+			const { session, agent, contexts } = await denyQueuedFollowUp();
+
+			const refused = agent.state.messages.filter(
+				message => message.role === "assistant" && message.errorDispatchRefused === true,
+			);
+			expect(refused).toHaveLength(1);
+			expect(refused[0]).toMatchObject({ errorMessage: expect.stringContaining("reserve policy is fail-closed") });
+			expect(carrying(contexts, FOLLOW_UP)).toBe(0);
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			expect(session.getQueuedMessages().followUp).toEqual([FOLLOW_UP]);
+			expect(session.takeQueuedMessage(FOLLOW_UP, "followUp")).toBeDefined();
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+		});
+
+		// Failure mode: a run no new explicit input asked for takes the follow-up the denial left queued, at its yield.
+		it.each<{ route: string; wake: (session: AgentSession) => Promise<unknown> }>([
+			{
+				route: "an IRC wake",
+				wake: session =>
+					session.deliverIrcMessage({
+						id: "denied-follow-up-wake",
+						from: "peer",
+						to: "main",
+						body: "Peer message.",
+						ts: Date.now(),
+					}),
+			},
+			{
+				route: "an idle background delivery",
+				wake: session => {
+					session.yieldQueue.register<string>(BACKGROUND, {
+						build: entries => ({
+							role: "custom",
+							customType: BACKGROUND,
+							content: entries.join("\n"),
+							display: true,
+							attribution: "agent",
+							timestamp: Date.now(),
+						}),
+					});
+					return session.yieldQueue.enqueueWithReceipt(BACKGROUND, "Background result.");
+				},
+			},
+		])("keeps the follow-up out of $route, for a later explicit request to send once", async ({ wake }) => {
+			const { session, agent, contexts } = await denyQueuedFollowUp();
+			const before = contexts.length;
+			await wake(session);
+			await session.waitForIdle();
+
+			// The route ran a turn of its own.
+			expect(contexts.length).toBeGreaterThan(before);
+			expect(carrying(contexts, FOLLOW_UP)).toBe(0);
+			expect(session.getQueuedMessages().followUp).toEqual([FOLLOW_UP]);
+			await turn(session, "Next.");
+			expect(deliveries(agent, FOLLOW_UP)).toBe(1);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+		});
 	});
 
 	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {

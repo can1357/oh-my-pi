@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -9,11 +10,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { getManagedSkillsDir, readManagedSkillProvenance } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { memoryStartupSession } from "./helpers/memory-startup-session";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -23,6 +26,7 @@ let cwd: string;
 let learnedFile: string;
 let summaryFile: string;
 let settings: Settings;
+const memorySessions: SessionManager[] = [];
 
 beforeEach(() => {
 	temp = TempDir.createSync("omp-learned-");
@@ -33,7 +37,8 @@ beforeEach(() => {
 	summaryFile = path.join(root, "memory_summary.md");
 	settings = Settings.isolated({ "memory.backend": "local" });
 });
-afterEach(() => {
+afterEach(async () => {
+	for (const manager of memorySessions.splice(0)) await manager.close();
 	temp.removeSync();
 });
 
@@ -42,7 +47,26 @@ function save(content: string, context?: string) {
 }
 
 function sessionWithFile(sessionFile: string) {
-	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
+	const sessionManager = SessionManager.create(cwd, temp.join(sessionFile));
+	memorySessions.push(sessionManager);
+	return { sessionManager };
+}
+
+/**
+ * A session whose startup adoption publishes its prompt rebuild while nothing binds the prompt, as an `AgentSession`'s
+ * does; with `capturedBeforeCommit`, a request captures the prompt while the rebuild renders.
+ */
+function startupSession(sessionFile: string, capturedBeforeCommit = false) {
+	let captured = false;
+	return {
+		...sessionWithFile(sessionFile),
+		...memoryStartupSession({
+			unanswered: () => !captured,
+			onRebuild: () => {
+				if (capturedBeforeCommit) captured = true;
+			},
+		}),
+	};
 }
 
 function prompt(session?: Parameters<typeof buildMemoryToolDeveloperInstructions>[3]) {
@@ -145,6 +169,34 @@ describe("learned-lesson read-back", () => {
 		expect(out).toContain("- Later session only");
 	});
 
+	it("reads fresh memory for a new in-memory session on the same manager", async () => {
+		const sessionManager = SessionManager.inMemory(cwd);
+		const context = { sessionManager };
+		await save("Lesson of the first session");
+		expect(await prompt(context)).toContain("Lesson of the first session");
+		await save("Lesson for the next session");
+		expect(await prompt(context)).not.toContain("Lesson for the next session");
+
+		await sessionManager.newSession();
+
+		expect(await prompt(context)).toContain("Lesson for the next session");
+	});
+
+	it("does not reuse the previous project's memory when the same manager changes cwd", async () => {
+		const nextCwd = temp.join("next-project");
+		const sessionManager = SessionManager.inMemory(cwd);
+		const context = { sessionManager };
+		await save("Lesson of the first project");
+		await saveLearnedLesson(agentDir, nextCwd, { content: "Lesson of the next project" });
+		expect(await prompt(context)).toContain("Lesson of the first project");
+
+		sessionManager.setCwdWithoutRelocation(nextCwd);
+		const moved = await buildMemoryToolDeveloperInstructions(agentDir, nextCwd, settings, context);
+
+		expect(moved).toContain("Lesson of the next project");
+		expect(moved).not.toContain("Lesson of the first project");
+	});
+
 	it("refreshes the frozen memory prompt after explicit memory clear", async () => {
 		const session = sessionWithFile("session-clear.jsonl");
 		await save("Clearable lesson");
@@ -154,19 +206,19 @@ describe("learned-lesson read-back", () => {
 		expect(await prompt(session)).toBeUndefined();
 	});
 
-	it("uses the pre-session learned snapshot when startup refresh has no session cache yet", async () => {
+	it("uses the pre-session learned snapshot when startup adopts a new summary", async () => {
 		await save("Prior-session lesson");
-		const initial = await prompt();
+		const session = startupSession("session-consolidate.jsonl");
+		// The SDK's first build runs before the session exists, for the session's manager.
+		const initial = await prompt({ sessionManager: session.sessionManager });
 		expect(initial).toContain("Prior-session lesson");
 
-		const session = sessionWithFile("session-consolidate.jsonl");
-		// The active session learns while the background pipeline is still running,
-		// before any session-scoped prompt rebuild has populated the WeakMap.
+		// The active session learns while the background pipeline is still running.
 		await save("Active-session lesson");
 		// Background pipeline writes the consolidated summary later.
 		await Bun.write(summaryFile, "Consolidated guidance here.\n");
 
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
 		const out = await prompt(session);
 		expect(out).toContain("Consolidated guidance here.");
 		expect(out).toContain("Prior-session lesson");
@@ -178,13 +230,76 @@ describe("learned-lesson read-back", () => {
 		expect(nextOut).toContain("Active-session lesson");
 	});
 
+	// Failure mode: a request captured the prompt before the startup rebuild published it, and later builds of the
+	// session render the new summary behind the prompt the request carried.
+	it("keeps the first build's snapshot when a request captures the prompt before the rebuild publishes", async () => {
+		await save("First-build lesson");
+		const session = startupSession("session-captured.jsonl", true);
+		await prompt({ sessionManager: session.sessionManager });
+		await Bun.write(summaryFile, "Unpublished guidance");
+
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+
+		const active = await prompt(session);
+		expect(active ?? "").toContain("First-build lesson");
+		expect(active ?? "").not.toContain("Unpublished guidance");
+	});
+
+	// Failure mode: a session's adopted summary carries lessons that another session of the same project read.
+	it("adopts the summary with the session's own first-build lessons when sessions share a memory root", async () => {
+		await save("Lesson before both sessions");
+		const first = startupSession("session-first.jsonl");
+		await prompt({ sessionManager: first.sessionManager });
+		await save("Lesson before the second session");
+		await prompt({ sessionManager: startupSession("session-second.jsonl").sessionManager });
+		await Bun.write(summaryFile, "Shared guidance");
+
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(first, agentDir, cwd, settings, () => true);
+
+		const out = await prompt(first);
+		expect(out).toContain("Shared guidance");
+		expect(out).toContain("Lesson before both sessions");
+		expect(out).not.toContain("Lesson before the second session");
+	});
+
+	// Failure mode: a build that overlaps `/memory clear` reads the files it is removing and caches them, so the
+	// session's later builds keep the cleared memory.
+	it("keeps nothing of a cleared memory when the clear overlaps the startup rebuild", async () => {
+		await save("Lesson to clear");
+		const session = startupSession("session-cleared.jsonl");
+		await prompt({ sessionManager: session.sessionManager });
+		await Bun.write(summaryFile, "Guidance to clear");
+
+		// The clear's removal of the files waits until the rebuild has read them.
+		const removal = Promise.withResolvers<void>();
+		const rm = fs.rm;
+		const rmSpy = spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			await removal.promise;
+			return rm(target, options);
+		});
+		let clearing: Promise<void> | undefined;
+		let render: string | undefined;
+		session.refreshBaseSystemPrompt = async (commitIf, options) => {
+			clearing = localBackend.clear(agentDir, cwd, session as unknown as AgentSession);
+			render = await prompt(session);
+			if (commitIf?.() !== false) options?.onPublished?.();
+		};
+		try {
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+		} finally {
+			removal.resolve();
+			await clearing;
+			rmSpy.mockRestore();
+		}
+
+		// The rebuild rendered the files the clear was removing.
+		expect(render).toContain("Guidance to clear");
+		expect(await prompt(session)).toBeUndefined();
+	});
+
 	it("keeps the active session snapshot when startup writes a new summary after the first prompt went out", async () => {
 		const session = {
-			sessionManager: {
-				getSessionFile: () => "session-active-startup.jsonl",
-				getBranch: () => [],
-				appendCustomEntry: () => "",
-			},
+			...startupSession("session-active-startup.jsonl"),
 			agent: { state: { messages: [{ role: "user" }] } },
 		};
 		await Bun.write(summaryFile, "Original guidance");
@@ -192,7 +307,7 @@ describe("learned-lesson read-back", () => {
 		expect(initial ?? "").toContain("Original guidance");
 
 		await Bun.write(summaryFile, "Updated guidance");
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
 
 		const active = await prompt(session);
 		expect(active ?? "").toContain("Original guidance");

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
-import { RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
+import { Agent, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -453,6 +453,37 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(snapcompact.getPreservedArchive(active?.preserveData)?.frames.length).toBe(4);
 		expect(active?.warning).toContain(NO_PROGRESS);
 		expect(active?.warning).toContain(IMAGE_REMEDY);
+	});
+
+	// Failure mode: a follow-up whose dequeue check refused it stays deliverable, so a frame rescue that frees too little
+	// schedules its queued-message continuation, which sends the follow-up although no new input asked for it.
+	it("schedules no queued-message continuation for a follow-up whose dequeue check refused it", async () => {
+		const { session, userId, resume, compact } = await setup({ stuck: true });
+		compact.mockResolvedValue(archiveResult(userId, 4));
+		// A continuation the rescue schedules takes the queued input, as the real one would deliver it.
+		resume.mockImplementation(async () => {
+			session.agent.clearFollowUpQueue();
+		});
+		let refused = false;
+		session.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
+			if (refused) return;
+			refused = true;
+			const refusal = new RangeError("usage denied");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		const followUp = "Queued behind the refused check.";
+		session.agent.followUp({ role: "user", content: followUp, timestamp: Date.now() });
+		// The check refuses the follow-up's dequeue before any run (the session's `continue` is stubbed, so the agent's
+		// own runs here): the follow-up stays queued.
+		await Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true }).catch(() => undefined);
+		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
+		await maintain(session);
+
+		expect(resume).not.toHaveBeenCalled();
+		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
+		expect(session.takeQueuedMessage(followUp, "followUp")).toBeDefined();
+		expect(session.getQueuedMessages().followUp).toEqual([]);
 	});
 
 	it("identifies irreducible fixed context instead of blaming tool output", async () => {

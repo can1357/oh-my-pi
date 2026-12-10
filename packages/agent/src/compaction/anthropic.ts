@@ -24,6 +24,7 @@ import {
 	supportsAnthropicCompaction,
 	supportsBedrockConverseCompaction,
 } from "@oh-my-pi/pi-ai/providers/anthropic-compaction";
+import { rootDispatchOptions } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type InstrumentedChatSpanOptions, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
@@ -243,6 +244,8 @@ export interface AnthropicNativeCompactionOptions
 			| "initiatorOverride"
 			| "metadata"
 			| "fetch"
+			| "beforeDispatch"
+			| "onDispatchRefusal"
 			| "sessionId"
 			| "promptCacheKey"
 			| "providerSessionState"
@@ -266,6 +269,10 @@ export async function requestAnthropicNativeCompaction(
 	signal: AbortSignal | undefined,
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
+	// A refusal, by the caller's admission or one its fetch retained, aborts the request, so no retry layer replays it,
+	// and surfaces as itself.
+	const { root: fence, options: admitted } = rootDispatchOptions(options, signal);
+	if (fence) signal = fence.signal;
 	// Pure compaction policy checks must not load the provider; only an actual request needs it.
 	const reasoning = isAnthropicMessagesModel(model)
 		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
@@ -284,7 +291,8 @@ export async function requestAnthropicNativeCompaction(
 			reasoning,
 			initiatorOverride: options.initiatorOverride,
 			metadata: options.metadata,
-			fetch: options.fetch,
+			fetch: admitted.fetch,
+			beforeDispatch: admitted.beforeDispatch,
 			sessionId: options.sessionId,
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
@@ -297,7 +305,10 @@ export async function requestAnthropicNativeCompaction(
 			completeImpl: options.completeImpl,
 			retry: options.retry,
 		},
-	);
+	).catch(error => {
+		throw fence ? fence.outcome(error) : error;
+	});
+	fence?.throwIfRefused();
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}
