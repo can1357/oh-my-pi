@@ -787,8 +787,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],
