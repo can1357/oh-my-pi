@@ -25,7 +25,7 @@
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters ([#22474](https://github.com/can1357/oh-my-pi/pull/22474) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters.
-- Added `VcsGitRepo.logCommits`, `treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree and history inspection.
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection.
 
 ### Changed
 
