@@ -13,7 +13,7 @@ import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocom
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
 
-import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -53,6 +53,7 @@ import {
 	resolveExactModelIdentity,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
+import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
@@ -325,6 +326,7 @@ import {
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayStepSummaries,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
 	cfgGitChildRepoDiscovery,
@@ -459,7 +461,15 @@ import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
-import { deferredMaxRows, subagentEntries, Tape, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
+import {
+	deferredMaxRows,
+	jobLines,
+	sameJobLines,
+	subagentEntries,
+	Tape,
+	TODO_COMPACT_ROWS,
+	type WorkingSpec,
+} from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
@@ -542,6 +552,7 @@ const cfgLiveUiSettings = combine({
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
 	"display.showTokenUsage": cfgDisplayShowTokenUsage,
 	"display.showTurnTime": cfgDisplayShowTurnTime,
+	"display.stepSummaries": cfgDisplayStepSummaries,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -988,10 +999,36 @@ export class InteractiveMode implements InteractiveModeContext {
 		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
+		this.#syncJobLines();
+	}
+	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	#syncJobLines(): void {
+		const manager = this.session.asyncJobManager;
+		const jobs: AsyncJob[] = [];
+		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
+			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
+			if (job && !job.foreground) jobs.push(job);
+		}
+		const lines = jobLines(jobs, job => manager?.widgets?.view(job));
+		if (!sameJobLines(this.hud.jobs.lines.peek(), lines)) this.hud.jobs.lines.set(lines);
+	}
+	#jobLinesSyncTimer?: NodeJS.Timeout;
+	/** A job printed, started or ended: redraw the job lines once the burst is over. */
+	#scheduleJobLinesSync(): void {
+		if (this.#jobLinesSyncTimer) return;
+		this.#jobLinesSyncTimer = setTimeout(() => {
+			this.#jobLinesSyncTimer = undefined;
+			this.#syncJobLines();
+		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
+		this.#jobLinesSyncTimer.unref?.();
 	}
 	#jobWidgetsListener: { registry: JobWidgetRegistry; unsubscribe: () => void } | undefined;
 	#jobSettleListener: { manager: AsyncJobManagerApi; unsubscribe: () => void } | undefined;
-	/** Follow the root job manager's widget registry and settled jobs (the pills, the status line's job count). */
+	#jobLinesListener: { manager: AsyncJobManagerApi; unsubscribe: () => void } | undefined;
+	/**
+	 * Follow the root job manager's widget registry and settled jobs (the pills, the status line's job
+	 * count) and every change to its jobs (the job lines' newest output).
+	 */
 	#syncJobWidgetsListener(): void {
 		const manager = this.session.asyncJobManager;
 		const registry = manager?.widgets;
@@ -1005,6 +1042,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#jobSettleListener?.unsubscribe();
 			this.#jobSettleListener = manager
 				? { manager, unsubscribe: manager.onJobSettled(() => this.#queueHudPillsSync()) }
+				: undefined;
+		}
+		if (this.#jobLinesListener?.manager !== manager) {
+			this.#jobLinesListener?.unsubscribe();
+			this.#jobLinesListener = manager
+				? { manager, unsubscribe: manager.onJobsChanged(() => this.#scheduleJobLinesSync()) }
 				: undefined;
 		}
 	}
@@ -1264,13 +1307,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncTray();
 		this.#tray.act("fleet.tape", "on");
 		return true;
-	}
-
-	/** `/jobs` on a tray host: move the keys into the glance; false elsewhere or with nothing on it. */
-	focusFleet(): boolean {
-		if (!this.#trayShown()) return false;
-		this.#syncTray();
-		return this.hud.tray.focusTray();
 	}
 
 	/** Kill agent `id` from the tray (`tray.kill`), as cancelling its task job from the jobs sheet does. */
@@ -1849,6 +1885,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.hud.pills.onOpenAgents = () => this.showAgentHub();
 		this.hud.pills.onOpenJobs = () => this.showJobsSheet();
+		this.hud.jobs.onOpen = id => this.showJobsSheet(id);
 		this.hud.subagents.onFocus = id => this.#focusSubagentFromHud(id);
 		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
 		this.hud.queue.onEdit = () => this.handleDequeue();
@@ -1926,6 +1963,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const observers = this.#observerRegistry;
 		this.#fleet = new FleetThreads({
 			items: this.hud.tray.items,
+			fleetJobs: this.hud.tray.jobs,
 			observers: {
 				getSession: id => observers.getSession(id),
 				onChange: listener => observers.onChange(() => listener()),
@@ -2110,7 +2148,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		host.driver.images.setBudget(cfgTuiMaxInlineImages.get(this.settings));
 		const updateFigureCell = (): void => {
 			const caps = host.driver.capabilities;
-			const next = caps.images ? (caps.cell ?? DEFAULT_FIGURE_CELL) : undefined;
+			const next = caps.images ? layoutCell(caps.cell ?? DEFAULT_FIGURE_CELL, caps.cellAspect) : undefined;
 			const current = this.#display.figureCell.peek();
 			if (current?.w !== next?.w || current?.h !== next?.h) this.#display.figureCell.set(next);
 		};
@@ -2152,6 +2190,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#effect(() => {
 			this.#trayShown();
 			untrack(() => this.#syncTrayHost());
+		});
+		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
+		this.#effect(() => {
+			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
 		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
@@ -2521,8 +2563,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#quiesceVibeForSessionSwitch();
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
-		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
-		this.#modesRestored = true;
+		{
+			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
+			using _hold = this.#holdModeChanges();
+			await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
+			this.#modesRestored = true;
+		}
 
 		// Brand-new sessions (no context, no explicit mode) may start in plan mode. Not part of the switch
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
@@ -2553,6 +2599,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#jobWidgetsListener = undefined;
 			this.#jobSettleListener?.unsubscribe();
 			this.#jobSettleListener = undefined;
+			this.#jobLinesListener?.unsubscribe();
+			this.#jobLinesListener = undefined;
+			clearTimeout(this.#jobLinesSyncTimer);
+			this.#jobLinesSyncTimer = undefined;
 		});
 
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
@@ -3662,6 +3712,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.collapseCompacted",
 				"display.showTokenUsage",
 				"display.showTurnTime",
+				"display.stepSummaries",
 			)
 		) {
 			rebuildChat = true;
@@ -5974,6 +6025,7 @@ export class InteractiveMode implements InteractiveModeContext {
 							const next = choicesAt(index);
 							request.options = next.options;
 							this.#planReview?.setChoices(next.choices);
+							refreshGuestReview();
 						},
 					}
 				: undefined;
@@ -6005,6 +6057,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
 		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
 		let editedContent: string | undefined;
+		let editWrite: Promise<number> | undefined;
 		let feedback = "";
 		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
 
@@ -6055,6 +6108,76 @@ export class InteractiveMode implements InteractiveModeContext {
 				: undefined,
 		};
 		const pending = this.#pendingPlanReview;
+		// Bind the mirror to this room and review, not a successor. Replacing its request ID on an
+		// edit or tier change prevents a guest approving a plan or set of choices it hasn't seen.
+		const host = this.collabHost;
+		let guestReview: AbortController | undefined;
+		let guestApprovedContent: string | undefined;
+		const refreshGuestReview = (): void => {
+			guestReview?.abort();
+			const model = this.#planReview;
+			if (!host || !model || this.#pendingPlanReview !== pending || this.#planReviewOwner !== pending) return;
+			guestReview = new AbortController();
+			const { signal } = guestReview;
+			const entries = model
+				.entries()
+				.filter(entry => entry.kind !== "approve" || entry.choice.disabled === undefined);
+			const choices = entries.map(entry => {
+				const { label, meta } = model.entryLabel(entry);
+				return { label, description: entry.kind === "approve" ? (entry.choice.detail ?? meta) : undefined };
+			});
+			const tier = slider?.segments[selectedTierIndex];
+			const heading = tier ? `${details.title} (${tier.label}: ${tier.detail})` : details.title;
+			const body = editedContent === undefined ? model.source() : model.content();
+			const result = host.requestGuestUi(
+				{
+					kind: "select",
+					title: `Review plan: ${heading}\n\n${body}${feedback ? `\n\n${feedback}` : ""}`,
+					options: choices,
+					approval: true,
+				},
+				signal,
+				{ retainOnReconnect: true },
+			);
+			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
+			void result?.then(async answer => {
+				if (!current() || answer.kind === "unavailable") return;
+				if (answer.value === undefined) {
+					this.#hidePlanReview(pending);
+					return;
+				}
+				const entry = entries[choices.findIndex(choice => choice.label === answer.value)];
+				if (entry?.kind === "save") pending.save();
+				else if (entry?.kind === "approve") {
+					// Read after the overlay's write, and pin these bytes: finalization must
+					// not re-read a different revision after the guest's pick settles.
+					let latest: string | null;
+					try {
+						if (editWrite) await editWrite;
+						latest = await this.#readPlanFile(planFilePath);
+						if (!latest) throw new Error(`Plan file empty or missing at ${planFilePath}`);
+					} catch (error) {
+						if (current()) {
+							this.showError(`Failed to read plan: ${errorMessage(error)}`);
+							this.#hidePlanReview(pending);
+						}
+						return;
+					}
+					if (!current()) return;
+					if (latest !== body) {
+						editedContent = undefined;
+						model.setPlanContent(latest);
+						return; // setPlanContent refreshes the mirror along with the annotations.
+					}
+					if (model.selectOption(entry.choice.id)) {
+						guestApprovedContent = body;
+						return;
+					}
+				} else if (entry && model.selectOption(entry.id)) return;
+				// Save doesn't settle a review. An unknown answer doesn't select a default, either.
+				refreshGuestReview();
+			});
+		};
 		const extensionRunner = this.session.extensionRunner;
 		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
 		const requestDelivered = Promise.withResolvers<void>();
@@ -6069,9 +6192,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					void Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
 				},
-				onFeedbackChange: value => (feedback = value),
+				onFeedbackChange: value => {
+					feedback = value;
+					refreshGuestReview();
+				},
 				annotationState: this.#planReviewAnnotationState.get(annotationStateKey),
 				onAnnotationStateChange: state => {
 					if (state.annotations.length > 0) this.#planReviewAnnotationState.set(annotationStateKey, state);
@@ -6091,6 +6217,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			{ slider },
 		);
+		refreshGuestReview();
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
 		const requestedDelivery = extensionRunner?.emit(structuredClone(request));
@@ -6099,7 +6226,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => requestDelivered.resolve(),
 		);
 		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
-		const choice = await choicePromise.finally(release);
+		const choice = await choicePromise.finally(() => {
+			guestReview?.abort();
+			release();
+		});
 		if (this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
 		const remote = pending.remote;
 		const closePlanReview = (): void => this.#hidePlanReview(pending);
@@ -6107,8 +6237,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (choice === "execute" || choice === "compact" || choice === "keep") {
 			try {
 				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
-				const latestPlanContent = editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (editedContent !== undefined) {
+				const latestPlanContent = guestApprovedContent ?? editedContent ?? (await this.#readPlanFile(planFilePath));
+				if (guestApprovedContent === undefined && editedContent !== undefined) {
 					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
 				}
 				if (!latestPlanContent) {
@@ -6694,8 +6824,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		) {
 			this.ensureWorkingRow();
 		}
-		// A yielded run still waiting on outside work gets its row back naming the wait.
-		if (cleared) this.#eventController.restoreAsyncWait();
+		// A run still waiting on outside work or its advisors gets its row back naming the wait.
+		if (cleared) this.#eventController.restoreWaitLabel();
 		// Synced regardless: Stop also follows `session.isStreaming`, which clears after the submission returns.
 		this.#syncComposerState();
 		return cleared;

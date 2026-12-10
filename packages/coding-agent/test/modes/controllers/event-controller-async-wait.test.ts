@@ -15,6 +15,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -48,6 +49,7 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 		sessionManager: { getSessionName: () => "test-session" },
 		session: {
 			subscribe: events.subscribe,
+			requests: new RequestMonitor(),
 			get isRunActive() {
 				return runActive;
 			},

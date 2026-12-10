@@ -152,6 +152,14 @@ describe("parseJsonlLenient", () => {
 		expect(parseJsonlLenient(input)).toEqual(expected);
 	});
 
+	it("retains a large batch of records following a malformed line", () => {
+		const count = 200_000;
+		const records = parseJsonlLenient<number>(`1\n{bad}\n${"2\n".repeat(count)}3\n`);
+		expect(records.length).toBe(count + 2);
+		expect(records[0]).toBe(1);
+		expect(records.at(-1)).toBe(3);
+	});
+
 	it("notifies onMalformedRecord once per malformed line and ignores ASCII or Unicode whitespace-only lines", () => {
 		let malformed = 0;
 		const onMalformedRecord = () => {

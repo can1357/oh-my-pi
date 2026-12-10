@@ -463,6 +463,20 @@ describe("cache warmer lifecycle", () => {
 		});
 	});
 
+	test("reschedules from the entry write time after a tier change, not from the reschedule", async () => {
+		const h = harness();
+		start(h, { apiKey: () => "resolved-at-request-time" });
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500, cttl: { ephemeral1h: 500 } })));
+		await advance(60_000);
+		// A tier correction must anchor the next refresh to when the entry was
+		// written, not to when it reschedules: the 5m expiry counts from the
+		// send, so scheduling 270s out from `now` would miss the safety margin.
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500, cttl: { ephemeral5m: 500 } })));
+		nextWarmIn(h, SHORT_DELAY_MS - 60_000);
+		await advance(SHORT_DELAY_MS - 60_000);
+		expect(h.replays).toHaveLength(1);
+	});
+
 	test("adopts the 1h tier the provider reports writing for a resolver-keyed request", async () => {
 		const h = harness();
 		// A rotating credential arrives as a resolver, so the schedule starts on the short tier.

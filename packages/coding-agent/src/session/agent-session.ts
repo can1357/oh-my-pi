@@ -149,6 +149,7 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
+	holdsOwnerRun,
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
@@ -280,7 +281,12 @@ import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+} from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -587,13 +593,13 @@ import {
 } from "./session-entries";
 import {
 	type CompactionMethod,
-	isSpotlightCompactionAvailable,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
 	type ShakeResult,
 	type SpotlightRanker,
 } from "./compaction";
+import { spotlightSessionAccess } from "../spotlight/access";
 import type { IdleCompactionTrigger } from "./transcript/idle-compaction-marker";
 import {
 	COMPACTION_CHECK_NONE,
@@ -610,6 +616,7 @@ import {
 	type SessionClaimHandle,
 	SessionManager,
 } from "./session-manager";
+import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
@@ -3380,14 +3387,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session and for subagents inheriting the process manager alike.
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
-			// A delivery that resolves without starting a turn (stale, suppressed, folded) may leave
-			// the paused run with nothing to wait on.
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
 				this.#agentId,
-				(jobId, text, job) =>
-					this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
-						this.#scheduleRunCheck(),
-					),
+				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
 				batch => this.#receiveJobNotify(batch),
 			);
 			const dispatch = {
@@ -3405,11 +3407,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
-		// deliver nothing), a child agent's run ending, a child starting or ending a block on this
-		// agent. Each may end a paused run that no longer has anything to wait on, change
-		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard).
+		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)
+		// or being acknowledged, a child agent's run ending, a child starting or ending a block on
+		// this agent. Each may end a paused run that no longer has anything to wait on, change
+		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard). The
+		// manager counts a delivery as pending until its attempt has ended, so only its own
+		// notice, never the sink's return, shows the run what is left.
 		if (this.#asyncJobManager) {
-			this.#disposers.push(this.#asyncJobManager.onJobSettled(() => this.#notifyWakeState()));
+			const manager = this.#asyncJobManager;
+			this.#disposers.push(
+				manager.onJobSettled(() => this.#notifyWakeState()),
+				manager.onDeliverySettled(() => this.#notifyWakeState()),
+			);
 		}
 		const registry = this.#agentRegistry;
 		if (registry && this.#agentId) {
@@ -4391,10 +4400,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * stops, whether or not a loop is live now:
 	 * - owned background jobs still running with an unsuppressed delivery, or whose
 	 *   result is queued or in flight to this session (acknowledged and `wait`-watched
-	 *   jobs never wake it);
+	 *   jobs never wake it, nor does an observed job or a `/tan`: see `holdsOwnerRun`);
 	 * - child agents whose own run is open, unless blocked until this agent acts
-	 *   (waiting on them would deadlock); their message wakes this run, so they do
-	 *   not count in plan mode or while a driver holds this session's IRC wakes;
+	 *   (waiting on them would deadlock) or running a `/tan` (the user's work, not this
+	 *   agent's); their message wakes this run, so they do not count in plan mode or
+	 *   while a driver holds this session's IRC wakes;
 	 * - results or peer messages already queued for a wake turn (wakes parked for a
 	 *   later run of their own do not count).
 	 *
@@ -4408,14 +4418,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#wakeSources();
 	}
 
+	/** Named advisors the run is parked on at a turn boundary (see `advisor_catchup_start`); else undefined. */
+	get advisorCatchup(): readonly string[] | undefined {
+		return this.#advisors.catchupAdvisors;
+	}
+
 	#wakeSources(): WakeSources | undefined {
 		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
 		const jobs = new Set<string>();
+		// Clones running a `/tan`: neither the job nor its agent resumes this run.
+		let tangents: Set<string> | undefined;
 		const manager = this.#asyncJobManager;
 		if (manager) {
 			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (job.holdsRun !== false && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
+				if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
+				if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
 			for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
 		}
@@ -4427,7 +4445,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (registry && agentId && !this.#planModeState?.enabled && this.#ircWakeHolds === 0) {
 			for (const ref of registry.list()) {
 				if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
-				if (registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
+				if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
 				agents.push(ref.id);
 			}
 		}
@@ -7084,11 +7102,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link wakeSources} can resume it, otherwise end it.
 	 *
 	 * Runs after every change that can leave the session quiet: a loop end, the
-	 * in-flight bracket or post-prompt work draining, an abort, a job settling or
-	 * its delivery resolving, a child agent's status or any block changing, an IRC
-	 * wake hold or compaction wait ending, the agent reconnecting. A source that
-	 * goes away without waking the run (a cancelled job, a child that finished
-	 * without writing) therefore ends it here.
+	 * in-flight bracket or post-prompt work draining, an abort, a job settling, its
+	 * delivery ending or being acknowledged, a child agent's status or any block
+	 * changing, an IRC wake hold or compaction wait ending, the agent reconnecting.
+	 * A source that goes away without waking the run (a cancelled job, a delivery
+	 * that started no turn, a child that finished without writing) therefore ends
+	 * it here.
 	 */
 	#checkRun(): void {
 		if (!this.#runActive || this.#isDisposed) return;
@@ -9267,11 +9286,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether Spotlight compaction is available for this session (policy allows
+	 * Whether Spotlight compaction may run for this session (policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
 	 */
 	isSpotlightCompactionAvailable(): boolean {
-		return isSpotlightCompactionAvailable(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		return (
+			spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider) !== "unavailable"
+		);
+	}
+
+	/**
+	 * Whether `/compact` offers its `spotlight` mode: only once Spotlight is known to serve this session's Stencil
+	 * account. An account not known yet gets one background probe whose answer settles it for the next ask.
+	 */
+	offersSpotlightCompaction(): boolean {
+		const access = spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
+		if (access === "unknown") this.#maintenance.probeSpotlightAccess();
+		return access === "granted";
 	}
 
 	/** Trigger idle compaction through the automatic maintenance flow. */
@@ -9504,6 +9535,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current session file path, or undefined if sessions are disabled */
 	get sessionFile(): string | undefined {
 		return this.sessionManager.getSessionFile();
+	}
+
+	get activeRepoRoot(): string | undefined {
+		return this.#evalToolSession?.getActiveRepoRoot?.();
 	}
 
 	/** Current session ID */
@@ -15801,9 +15836,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
 	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
-	 * settling, an owned job settling, a child agent's status or any block changing. A
-	 * worker-homed session's publisher republishes on them, so main's lifecycle parks it once
-	 * it may and agents waiting on it read a current {@link hasPendingWake}.
+	 * settling, an owned job settling, its delivery ending or being acknowledged, a child
+	 * agent's status or any block changing. A worker-homed session's publisher republishes
+	 * on them, so main's lifecycle parks it once it may and agents waiting on it read a
+	 * current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
 		this.#wakeStateListeners.add(listener);
@@ -16824,7 +16860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch());
+				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -16953,7 +16989,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch());
+				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -17577,6 +17613,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!root || !this.sessionManager.isSessionOnDisk()) return Promise.resolve();
 		if (this.#subagentHydration?.root === root) return this.#subagentHydration.promise;
 		const promise: Promise<void> = registerPersistedSubagents(AgentRegistry.global(), root, {
+			storage: this.sessionManager.getStorage(),
 			shouldContinue: () => this.sessionFile === root,
 		})
 			.catch(error => {
@@ -18396,17 +18433,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
 		}
 		const sessionFile = this.sessionManager.getSessionFile();
+		const storage = customSessionStorage(this.sessionManager.getStorage());
 		let subSessions: Record<string, SubSession> = {};
 		let subagentError: string | undefined;
 		try {
-			if (sessionFile) subSessions = await collectSubSessions(sessionFile);
+			if (sessionFile) subSessions = await collectSubSessions(sessionFile, { storage });
 		} catch (error) {
 			subagentError = error instanceof Error ? error.message : String(error);
 			logger.warn("Failed to collect subagent transcripts for dump", { sessionFile, error: subagentError });
 		}
 		const liveByFile = new Map<string, AgentRef>();
 		for (const ref of AgentRegistry.global().list()) {
-			if (ref.session && ref.sessionFile) liveByFile.set(path.resolve(ref.sessionFile), ref);
+			if (ref.session && ref.sessionFile && agentTranscriptStorage(ref) === storage) {
+				liveByFile.set(path.resolve(ref.sessionFile), ref);
+			}
 		}
 		const subagentRoot = sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -6) : undefined;
 		let subagentCount = 0;

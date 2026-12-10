@@ -283,6 +283,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
+import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -2749,6 +2750,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigsPromise,
 		]);
 	let contextFiles = initialContextFiles;
+	let toolRepoContext = initialActiveRepoContext;
 
 	let agent: Agent;
 	const effectiveGetApiKey =
@@ -2884,6 +2886,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get cwd() {
 				return sessionManager.getCwd();
 			},
+			getActiveRepoRoot: () =>
+				toolRepoContext && toolRepoContext.cwd === path.resolve(sessionManager.getCwd())
+					? toolRepoContext.repoRoot
+					: undefined,
 			effectiveExtensionRoots: buildSessionExtensionRoots,
 			get costGate() {
 				return currentCostGate();
@@ -3195,6 +3201,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			settings,
 			parentPrefix: options.parentTaskPrefix,
+			sessionStorage: sessionManager.getStorage(),
 			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
 			getSessionFile: () => sessionManager.getSessionFile(),
 		});
@@ -4256,7 +4263,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolName: string,
 		): Record<string, unknown> {
 			if (
-				!obfuscator?.obfuscates() ||
+				!obfuscator?.hasSecrets() ||
 				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
 				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
 			)
@@ -4272,12 +4279,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.obfuscates()) return undefined;
+			if (!obfuscator?.hasSecrets()) return undefined;
+			let redactOutput = obfuscator.obfuscates();
 			return {
-				prepareArguments: (args, toolName) => prepareSecretArguments(obfuscator, args, toolName),
+				prepareArguments: (args, toolName) => {
+					const prepared = prepareSecretArguments(obfuscator, args, toolName);
+					if (prepared !== args) redactOutput = true;
+					return prepared;
+				},
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
-				transformResult: result => obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
-				sanitizeText: text => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
+				transformResult: result =>
+					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
+				sanitizeText: text =>
+					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
 			};
 		};
 		const getSessionContext = () => ({
@@ -4767,6 +4781,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							.then(result => result.items),
 				]);
 				activeRepoContext = repoContext;
+				toolRepoContext = repoContext;
 				if (refreshedContextFiles !== undefined) {
 					contextFiles = contextFileFilter(refreshedContextFiles);
 					toolSession.contextFiles = contextFiles;
@@ -5102,6 +5117,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
+			// Storage cannot cross threads: only a custom backend's session is pinned to the registry's thread.
+			sessionStorage: sessionManager.getSessionFile()
+				? customSessionStorage(sessionManager.getStorage())
+				: undefined,
 			status: "running" as const,
 		};
 		registeredAgentRef =
@@ -6268,7 +6287,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `disabledProviders` gates provider sources.
 			cfgSkillsAndCommandsDiscovery.listen(session, () => session.refreshSkillsAndCommands());
 			// Project scope: extensions and file custom tools follow the session cwd (`/move`,
-			// cross-project resume) and the live `extensions` / `disabledExtensions` settings.
+			// cross-project resume) and the live `extensions` / `disabledExtensions` / `enabledExtensions` settings.
 			// A governed extension whose source leaves the rediscovered set is suspended
 			// (handlers, commands, tools, renderers, shortcuts, file fallbacks), a returning
 			// source resumes, and a newly enabled source is imported and joins the live runner.

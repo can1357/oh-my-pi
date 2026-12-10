@@ -676,6 +676,8 @@ export interface OpenAICompat {
 	nativeKimiK3Reasoning?: boolean;
 	/** GLM-5.2 accepts Z.ai's `reasoning_effort` dialect alongside binary thinking. */
 	zaiReasoningEffortDialect?: boolean;
+	/** Send `thinking.clear_thinking: false` so Z.ai keeps earlier assistant reasoning in context. */
+	zaiPreservedThinking?: boolean;
 	/** Clamp the requested max output tokens to the model's advertised ceiling. */
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */

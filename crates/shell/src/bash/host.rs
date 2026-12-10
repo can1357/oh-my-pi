@@ -273,8 +273,16 @@ pub trait Host {
 	fn unit_started(&mut self, _unit: &UnitStart<'_>) -> UnitAdmission {
 		UnitAdmission::Untracked
 	}
-	/// Metadata resolved after admission: job-table number, external `$!`, or detach.
-	fn unit_identified(&mut self, _token: JobToken, _number: Option<u32>, _pid: Option<u32>, _detached: bool) {}
+	/// Metadata resolved after admission: job-table number, external `$!`, or
+	/// detach.
+	fn unit_identified(
+		&mut self,
+		_token: JobToken,
+		_number: Option<u32>,
+		_pid: Option<u32>,
+		_detached: bool,
+	) {
+	}
 	/// The command vproc ended (including compound commands and disowned jobs).
 	fn unit_ended(&mut self, _token: JobToken, _status: i32) {}
 	/// Observe an event, synchronously at a safepoint.
@@ -515,21 +523,22 @@ pub struct Lineage {
 	/// (shell teardown); it still delivers [`ExtProc::signal`], which the
 	/// engine sends only for signals aimed at the tree (`kill`).
 	pub detached: bool,
-	/// Nearest observed background command. Never part of a restored shell image.
+	/// Nearest observed background command. Never part of a restored shell
+	/// image.
 	#[serde(skip)]
-	pub unit: Option<JobToken>,
+	pub unit:     Option<JobToken>,
 }
 
 /// A background command about to start.
 pub struct UnitStart<'a> {
-	pub parent: Option<JobToken>,
-	pub run: RunId,
-	pub vpid: Vpid,
-	pub job: JobId,
-	pub text: &'a BStr,
+	pub parent:   Option<JobToken>,
+	pub run:      RunId,
+	pub vpid:     Vpid,
+	pub job:      JobId,
+	pub text:     &'a BStr,
 	pub detached: bool,
-	pub std_out: bool,
-	pub std_err: bool,
+	pub std_out:  bool,
+	pub std_err:  bool,
 }
 
 /// Replacements for inherited output descriptors.
@@ -538,7 +547,8 @@ pub struct UnitIo {
 	pub stderr: Option<Box<dyn File>>,
 }
 
-/// Admission happens before job-table insertion, `$!` changes or external spawn.
+/// Admission happens before job-table insertion, `$!` changes or external
+/// spawn.
 pub enum UnitAdmission {
 	Untracked,
 	Tracked { token: JobToken, io: UnitIo },

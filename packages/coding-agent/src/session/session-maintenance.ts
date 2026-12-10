@@ -52,6 +52,7 @@ import {
 	type SummaryOptions,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
+	stripThinking,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
@@ -81,14 +82,14 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
-import { SpotlightClient } from "../spotlight/client";
-import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
+import { createSpotlightClient } from "../spotlight/access";
+import type { SpotlightClient } from "../spotlight/client";
+import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
-import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
@@ -119,7 +120,6 @@ import {
 	formatShakeSummary,
 	type HandoffGenerationOptions,
 	isCompactionMethodUsable,
-	isSpotlightUnavailableCause,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
@@ -341,6 +341,15 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 		return index;
 	}
 	return -1;
+}
+
+/** Provider replay state a thinking drop is measured against; read once per shake pass. */
+interface ThinkingWire {
+	model: Model | undefined;
+	/** Whether the active Responses session replays native history items. */
+	nativeHistoryReplay: boolean;
+	/** Digests of the messages the active Antigravity CLI conversation already holds. */
+	agyDigests: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -839,6 +848,8 @@ export class SessionMaintenance {
 	#providerCompactRecoveryAttempts = 0;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
+	/** The {@link probeSpotlightAccess} request in flight. */
+	#spotlightProbe: Promise<void> | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1200,7 +1211,9 @@ export class SessionMaintenance {
 	 *   replays natively is left untouched: removing it would save nothing at
 	 *   the provider. Kept blocks are reported through {@link ShakeResult.thinkingBlocksKept}.
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
-	 *   with short placeholders that embed a `local://N.log` recovery link.
+	 *   with short placeholders that embed a `local://N.log` recovery link, and
+	 *   drops older turns' thinking (saved to the same artifact) under the same
+	 *   replay rule as `thinking`.
 	 *
 	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
 	 * rebuilt context through the agent, and tears down provider sessions that
@@ -1224,13 +1237,7 @@ export class SessionMaintenance {
 			let tokensFreed = 0;
 			let anchoredTokensRemoved = 0;
 			const countOptions = { excludeEncryptedReasoning: true } as const;
-			const model = this.#host.model();
-			const nativeHistoryReplay = openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState);
-			const agyDigests = antigravityCliReplayedDigests(
-				model,
-				this.#host.providerSessionState,
-				this.#host.sessionId(),
-			);
+			const wire = this.#thinkingWire();
 			for (const [index, entry] of branchEntries.entries()) {
 				let saved: number;
 				if (entry.type === "message" && entry.message.role === "assistant") {
@@ -1240,25 +1247,14 @@ export class SessionMaintenance {
 						if (block.type === "thinking" || block.type === "redactedThinking") dropped++;
 					}
 					if (dropped === 0) continue;
-					const payload = message.providerPayload;
-					if (
-						agyDigests?.has(payload?.type === "antigravityCli" ? payload.digest : transcriptDigest([message])) ||
-						replaysNativeResponsesHistory(message, model, { nativeHistoryReplay })
-					) {
+					const savings = this.#thinkingSavings(message, wire);
+					if (savings === undefined) {
 						replayedBlocks += dropped;
 						continue;
 					}
-					// Conversion already strips the unsigned run from an interrupted
-					// assistant. Only the continuity note can reclaim those tokens.
-					const before =
-						message.stopReason === "aborted"
-							? this.#tokenizer.countMessages(convertToLlm([message], model), countOptions)
-							: this.#tokenizer.countMessage(message, countOptions);
-					message.content = message.content.filter(
-						block => block.type !== "thinking" && block.type !== "redactedThinking",
-					);
+					message.content = stripThinking(message.content);
 					invalidateMessageCache(message);
-					saved = Math.max(0, before - this.#tokenizer.countMessage(message, countOptions));
+					saved = savings;
 					removed += dropped;
 				} else {
 					const note =
@@ -1270,7 +1266,8 @@ export class SessionMaintenance {
 					if (note?.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 					if (note.content === "" && note.excludeFromContext) continue;
 					const projected = "role" in note ? note : customMessageEntryMessage(note);
-					const messages = projected ? convertToLlm([projected], model) : [];
+					const messages = projected ? convertToLlm([projected], wire.model) : [];
+					const { agyDigests } = wire;
 					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
 					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
@@ -1310,13 +1307,16 @@ export class SessionMaintenance {
 		assertCurrent();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const config = this.#withPlanProtection({
+		const wire = this.#thinkingWire();
+		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			// Skip entries summarized away by the latest compaction — shaking them
 			// only churns persisted history with no prompt/cache effect. The cut is
 			// unconditional on the wire (see `buildSessionContext`), so a compaction
 			// the active model cannot replay still hides its prefix from the prompt.
 			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
+			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
 		});
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
@@ -1338,26 +1338,14 @@ export class SessionMaintenance {
 						);
 			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
 			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
-			const settings = this.#host.settings;
-			const url = cfgSpotlightUrl.get(settings);
 			let ownedClient: SpotlightClient | undefined;
-			const client =
-				opts.spotlightClient ??
-				(ownedClient = new SpotlightClient({
-					url,
-					model: cfgSpotlightModel.get(settings),
-					timeoutMs: 30_000,
-					credential: new StencilCredential(this.#host.modelRegistry.authStorage),
-					allowRequest: () =>
-						(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-						(url === DEFAULT_SPOTLIGHT_URL && this.#model?.provider === "stencil"),
-				}));
+			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
 			try {
 				ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
 					client,
 					query: opts.query,
 					boundaryIndex,
-					thinking: cfgSpotlightThinking.get(settings),
+					thinking: cfgSpotlightThinking.get(this.#host.settings),
 					signal: opts.signal,
 				});
 			} finally {
@@ -1474,6 +1462,7 @@ export class SessionMaintenance {
 			blocksCompacted: plan.blocksCompacted,
 			proseDropped: plan.proseDropped,
 			proseCompacted: plan.proseCompacted,
+			thinkingBlocksDropped: plan.thinkingBlocksDropped,
 			tokensFreed: plan.tokensFreed,
 			artifactId,
 			...(ranking
@@ -1485,6 +1474,67 @@ export class SessionMaintenance {
 					}
 				: {}),
 		};
+	}
+
+	/**
+	 * A Spotlight client on the session's Stencil credential and model provider; the caller closes it. Ranks contextual
+	 * compaction and backs {@link probeSpotlightAccess}.
+	 */
+	#spotlightClient(): SpotlightClient {
+		return createSpotlightClient(this.#host.settings, {
+			sessionProvider: () => this.#model?.provider,
+			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
+			timeoutMs: 30_000,
+		});
+	}
+
+	/**
+	 * Settles, in the background and at most once at a time, whether Spotlight serves the session's Stencil account
+	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` while that is unknown.
+	 */
+	probeSpotlightAccess(): void {
+		if (this.#spotlightProbe) return;
+		const client = this.#spotlightClient();
+		this.#spotlightProbe = client.probeAccess().finally(() => {
+			client.close();
+			this.#spotlightProbe = undefined;
+		});
+	}
+
+	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
+	#thinkingWire(): ThinkingWire {
+		const model = this.#host.model();
+		const sessions = this.#host.providerSessionState;
+		return {
+			model,
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, sessions),
+			agyDigests: antigravityCliReplayedDigests(model, sessions, this.#host.sessionId()),
+		};
+	}
+
+	/**
+	 * Context tokens the next request stops carrying once `message` drops its
+	 * thinking blocks, or `undefined` when the provider replays the turn natively
+	 * (Antigravity CLI history, a native Responses payload), so dropping them would
+	 * change nothing it receives. Shared by `/shake thinking` and elide.
+	 */
+	#thinkingSavings(message: AssistantMessage, wire: ThinkingWire): number | undefined {
+		const payload = message.providerPayload;
+		if (
+			wire.agyDigests?.has(payload?.type === "antigravityCli" ? payload.digest : transcriptDigest([message])) ||
+			replaysNativeResponsesHistory(message, wire.model, { nativeHistoryReplay: wire.nativeHistoryReplay })
+		) {
+			return undefined;
+		}
+		const countOptions = { excludeEncryptedReasoning: true } as const;
+		// Conversion already strips the unsigned run from an interrupted
+		// assistant. Only the continuity note can reclaim those tokens.
+		const before =
+			message.stopReason === "aborted"
+				? this.#tokenizer.countMessages(convertToLlm([message], wire.model), countOptions)
+				: this.#tokenizer.countMessage(message, countOptions);
+		const after = this.#tokenizer.countMessage({ ...message, content: stripThinking(message.content) }, countOptions);
+		return Math.max(0, before - after);
 	}
 
 	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
@@ -1771,7 +1821,17 @@ export class SessionMaintenance {
 					case "spotlight":
 						return explicitSpotlight || spotlightAvailable;
 					case "smolscan":
-						return true;
+						// The `smol` role has no default: without one, `/compact` falls through to a soft
+						// summary, while `/compact smolscan` still reports the missing role.
+						return (
+							compactMode?.name === "smolscan" ||
+							resolveRoleModelFull(
+								this.#host.settings,
+								"smol",
+								this.#host.modelRegistry.getAvailable(),
+								activeModel,
+							).model !== undefined
+						);
 				}
 			};
 			// Every chain starts runnable (soft, or a mode's pinned method) and nested passes start at a
@@ -1846,6 +1906,7 @@ export class SessionMaintenance {
 						blocksCompacted: result.blocksCompacted ?? 0,
 						proseDropped: result.proseDropped ?? 0,
 						proseCompacted: result.proseCompacted ?? 0,
+						thinkingBlocksDropped: result.thinkingBlocksDropped ?? 0,
 					},
 				};
 				markCommitted();
@@ -5670,7 +5731,7 @@ export class SessionMaintenance {
 		if (!options.skipElide) {
 			try {
 				const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
-				elided = result.toolResultsDropped + result.blocksDropped;
+				elided = countShakenItems(result);
 				elidedTokens = result.tokensFreed;
 				if (result.artifactId) elideSink = "an artifact";
 				if (elided > 0) {
@@ -8081,14 +8142,7 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const reclaimed =
-				result.toolResultsDropped +
-					(result.toolResultsCompacted ?? 0) +
-					result.blocksDropped +
-					(result.blocksCompacted ?? 0) +
-					(result.proseDropped ?? 0) +
-					(result.proseCompacted ?? 0) >
-				0;
+			const reclaimed = countShakenItems(result) > 0;
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
 			// fires, shake runs, but residual context is still above the configured
 			// threshold. The next agent_end would re-trigger shake, which has nothing
@@ -8123,11 +8177,8 @@ export class SessionMaintenance {
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
-			const spotlightUnavailable =
-				action === "spotlight" &&
-				result.usedSpotlight === false &&
-				isSpotlightUnavailableCause(result.spotlightFallbackCause);
 			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
+			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
 			const shouldFallBack =
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
