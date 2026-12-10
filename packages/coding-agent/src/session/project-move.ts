@@ -1,8 +1,9 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
+	errorMessage,
 	type FileLockHandle,
 	getComposerCacheDbPath,
 	getCustomSessionFilesDir,
@@ -56,6 +57,15 @@ async function list(dir: string): Promise<fs.Dirent[]> {
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
 		return [];
+	}
+}
+
+/** Whether `file` itself is a symlink; a path that cannot be read is not. */
+function isSymlink(file: string): boolean {
+	try {
+		return fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+	} catch {
+		return false;
 	}
 }
 
@@ -179,6 +189,21 @@ async function readPointer(file: string): Promise<{ text: string; stat: fs.Stats
 	}
 }
 
+interface Pointer {
+	file: string;
+	text: string;
+	stat: fs.Stats;
+}
+
+/** Read every pointer in `dir` and hand it to `visit`, many at a time: a registry holds one small file per session. */
+async function forEachPointer(dir: string, visit: (pointer: Pointer) => Promise<void> | void): Promise<void> {
+	const entries = (await list(dir)).filter(entry => entry.isFile() && !entry.name.startsWith("."));
+	await mapWithConcurrencyLimit(entries, 16, async entry => {
+		const file = path.join(dir, entry.name);
+		await visit({ file, ...(await readPointer(file)) });
+	});
+}
+
 async function collectPointers(
 	journals: Map<string, Journal>,
 	rebase: MapPath,
@@ -186,13 +211,10 @@ async function collectPointers(
 ): Promise<TextEdit[]> {
 	const edits: TextEdit[] = [];
 	const custom = getCustomSessionFilesDir();
-	for (const marker of await list(custom)) {
-		if (!marker.isFile() || marker.name.startsWith(".")) continue;
-		const file = path.join(custom, marker.name);
-		const { text: stored, stat } = await readPointer(file);
-		const session = stored.trim();
+	await forEachPointer(custom, async ({ file, text, stat }) => {
+		const session = text.trim();
 		// Marker text is untrusted: a NUL byte cannot name any file.
-		if (!path.isAbsolute(session) || session.includes("\0")) continue;
+		if (!path.isAbsolute(session) || session.includes("\0")) return;
 		const target = moveFile(session);
 		if (target !== session) edits.push({ file, target: path.join(custom, hashPath(target)), text: target, stat });
 		if (!journals.has(session) && (await lstat(session))?.isFile()) {
@@ -201,22 +223,18 @@ async function collectPointers(
 			if (journal && typeof cwd === "string" && (rebase(cwd) !== cwd || target !== session))
 				journals.set(session, journal);
 		}
-	}
-	const terminal = getTerminalSessionsDir();
-	for (const pointer of await list(terminal)) {
-		if (!pointer.isFile() || pointer.name.startsWith(".")) continue;
-		const file = path.join(terminal, pointer.name);
-		const { text: raw, stat } = await readPointer(file);
+	});
+	await forEachPointer(getTerminalSessionsDir(), ({ file, text: raw, stat }) => {
 		const crumb = parseTerminalBreadcrumb(raw);
-		if (!crumb) continue;
+		if (!crumb) return;
 		const cwd = rebase(crumb.cwd);
 		const resolved = path.resolve(crumb.cwd, crumb.sessionFile);
 		const moved = moveFile(resolved);
-		if (cwd === crumb.cwd && moved === resolved) continue;
+		if (cwd === crumb.cwd && moved === resolved) return;
 		const session = path.isAbsolute(crumb.sessionFile) ? moved : path.relative(cwd, moved);
 		const [, , ...extra] = raw.split("\n");
 		edits.push({ file, target: file, text: [cwd, session, ...extra].join("\n"), stat });
-	}
+	});
 	return edits;
 }
 
@@ -356,55 +374,70 @@ interface IndexFile {
 	cwd: string;
 }
 
-/** Open existing stores as one transaction; absent stores/tables contain nothing to relocate. */
-function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: ReadonlyMap<string, IndexShift>): void {
+/** One statement of an index move. */
+interface IndexWrite {
+	sql: string;
+	args: SQLQueryBindings[];
+}
+
+/**
+ * The writes that relocate the stores' rows; absent stores/tables contain nothing to relocate.
+ * Only reads, so it may run outside the write transaction.
+ */
+function planIndexMoves(
+	db: Database,
+	rebase: MapPath,
+	moveFile: MapPath,
+	shifts: ReadonlyMap<string, IndexShift>,
+): IndexWrite[] {
+	const writes: IndexWrite[] = [];
 	const tableExists = (schema: string, table: string) =>
 		db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== null;
 	for (const table of ["history", "session_recaps"]) {
 		if (!tableExists("history", table)) continue;
-		const paths = db
+		const sql = `UPDATE history.${table} SET cwd = ? WHERE cwd = ?`;
+		for (const { cwd } of db
 			.query<{ cwd: string }, []>(`SELECT DISTINCT cwd FROM history.${table} WHERE cwd IS NOT NULL`)
-			.all();
-		const update = db.query(`UPDATE history.${table} SET cwd = ? WHERE cwd = ?`);
-		for (const { cwd } of paths) {
+			.all()) {
 			const mapped = rebase(cwd);
-			if (mapped !== cwd) update.run(mapped, cwd);
+			if (mapped !== cwd) writes.push({ sql, args: [mapped, cwd] });
 		}
 	}
 	if (tableExists("history", "composer_prediction_offers")) {
-		const update = db.query("UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?");
+		const sql = "UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?";
 		for (const { session_path } of db
 			.query<{ session_path: string }, []>("SELECT DISTINCT session_path FROM history.composer_prediction_offers")
 			.all()) {
 			const mapped = moveFile(session_path);
-			if (mapped !== session_path) update.run(mapped, session_path);
+			if (mapped !== session_path) writes.push({ sql, args: [mapped, session_path] });
 		}
 	}
 	if (tableExists("transcripts", "files")) {
-		const update = db.query(
-			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?",
-		);
+		const sql =
+			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?";
 		for (const row of db.query<IndexFile, []>("SELECT id, path, cwd FROM transcripts.files").all()) {
 			const file = moveFile(row.path);
 			const cwd = rebase(row.cwd);
 			const shift = shifts.get(row.path);
 			if (file !== row.path || cwd !== row.cwd || shift?.delta)
-				update.run(file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id);
+				writes.push({ sql, args: [file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id] });
 		}
 	}
 	if (tableExists("composer", "entries")) {
 		// Speculation only: a row the destination already has came from its own last launch and wins.
-		const update = db.query("UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?");
-		const drop = db.query("DELETE FROM composer.entries WHERE project = ?");
 		for (const { project } of db
 			.query<{ project: string }, []>("SELECT DISTINCT project FROM composer.entries")
 			.all()) {
 			const mapped = rebase(project);
 			if (mapped === project) continue;
-			update.run(mapped, project);
-			drop.run(project);
+			writes.push({
+				sql: "UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?",
+				args: [mapped, project],
+			});
+			writes.push({ sql: "DELETE FROM composer.entries WHERE project = ?", args: [project] });
 		}
 	}
+	return writes;
 }
 
 /** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
@@ -435,16 +468,35 @@ export async function moveProject(
 	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
-	if (!virtual && info && (await fs.promises.stat(parent)).dev !== info.dev)
-		throw new CliUsageError("Source and destination must be on the same filesystem");
+	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
+	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
+	// Stores share few directories across many paths (and dead ones across many dangling pointers):
+	// resolve each directory once.
+	const physicalPaths = new Map<string, string>();
+	const physicalPath = (value: string) => resolveEquivalentPath(value, { throughMissing: true, cache: physicalPaths });
+	const rebasePhysical: MapPath = value => {
+		// A path resolves into a root only from a directory at or inside the root's parent, or through
+		// its own symlink: any other path keeps its spelling without a realpath of its leaf.
+		const resolved = path.resolve(value);
+		const dir = physicalPath(path.dirname(resolved));
+		const near = roots.some(
+			root => dir === path.dirname(root.from) || relativePathWithinNormalizedRoot(root.from, dir) !== null,
+		);
+		if (!near && !isSymlink(resolved)) return value;
+		const physical = physicalPath(value);
+		const mapped = mapPath(physical, ...roots);
+		return mapped === physical ? value : mapped;
+	};
+	// Stores repeat the same cwd across many sessions and rows.
+	const rebased = new Map<string, string>();
 	const rebase: MapPath = value => {
 		const lexical = mapPath(value, ...roots);
 		if (lexical !== value || !path.isAbsolute(value)) return lexical;
-		const physical = resolveEquivalentPath(value, { throughMissing: true });
-		const mapped = mapPath(physical, ...roots);
-		return mapped === physical ? value : mapped;
+		let result = rebased.get(value);
+		if (result === undefined) rebased.set(value, (result = rebasePhysical(value)));
+		return result;
 	};
 	const sessions = getSessionsDir();
 	const stores = [
@@ -458,7 +510,7 @@ export async function moveProject(
 		getCustomSessionFilesDir(),
 		...stores.map(([, file]) => file),
 	]) {
-		const canonical = resolveEquivalentPath(internal, { throughMissing: true });
+		const canonical = physicalPath(internal);
 		if (rebase(canonical) !== canonical) throw new CliUsageError("Cannot move the active OMP profile directory");
 	}
 
@@ -575,18 +627,36 @@ export async function moveProject(
 			if (!indexLock) throw new CliUsageError("OMP transcript indexing is in progress; retry shortly");
 			locks.push(indexLock);
 		}
+		// The copy lands beside the destination so publishing it stays an atomic rename.
+		let tree = from;
+		if (crossDevice) {
+			const dir = await fs.promises.mkdtemp(path.join(parent, ".omp-mv-"));
+			scratch.push(dir);
+			tree = path.join(dir, "tree");
+			await fs.promises.cp(from, tree, {
+				recursive: true,
+				preserveTimestamps: true,
+				verbatimSymlinks: true,
+				errorOnExist: true,
+				force: false,
+			});
+		}
 		using db = new Database(":memory:");
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		for (const [schema, file] of stores) {
 			db.run(`ATTACH DATABASE ? AS ${schema}`, [(await lstat(file)) ? file : ":memory:"]);
 		}
+		// Resolve every stored path before taking the write lock. Under it the plan re-reads the rows,
+		// since other processes may have written since, but rebase answers them from its memo.
+		planIndexMoves(db, rebase, moveFile, shifts);
 		db.run("BEGIN IMMEDIATE");
-		moveIndexes(db, rebase, moveFile, shifts);
+		for (const { sql, args } of planIndexMoves(db, rebase, moveFile, shifts)) db.query(sql).run(...args);
 		markerWritten = true;
 		await fs.promises.writeFile(
 			marker,
 			JSON.stringify({
 				roots,
+				...(tree !== from && { copy: tree }),
 				buckets: renames,
 				merges,
 				edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
@@ -594,11 +664,28 @@ export async function moveProject(
 			{ flag: "wx", mode: 0o600 },
 		);
 		for (const edit of edits) await publishEdit(edit, undo);
+		if (tree !== from) {
+			// The copy predates the edits just published inside the source tree; carry them over.
+			for (const { target } of edits) {
+				const moved = rebase(target);
+				if (moved !== target)
+					await fs.promises.cp(target, path.join(tree, path.relative(to, moved)), { preserveTimestamps: true });
+			}
+		}
 		for (const move of renames) await publishRename(move, undo);
 		for (const move of merges) await publishMerge(move, undo);
-		if (!virtual) await publishRename(roots[0], undo);
+		if (!virtual) await publishRename({ from: tree, to }, undo);
 		db.run("COMMIT");
+		// Committed: nothing past this point may roll back.
+		undo.length = 0;
 		movedPath = moveFile;
+		if (tree !== from) {
+			try {
+				await fs.promises.rm(from, { recursive: true });
+			} catch (err) {
+				throw new CliUsageError(`Moved to ${to}, but could not remove ${from}: ${errorMessage(err)}`);
+			}
+		}
 		return to;
 	} catch (err) {
 		const errors: unknown[] = [];
@@ -616,7 +703,10 @@ export async function moveProject(
 				`Move could not be rolled back; originals remain in ${scratch.join(", ")}`,
 			);
 		}
-		if (hasFsCode(err, "EXDEV")) throw new CliUsageError("Source and destination must be on the same filesystem");
+		if (hasFsCode(err, "EXDEV"))
+			throw new CliUsageError(
+				"Source and destination are on different mounts; move the directory yourself, then run `omp mv --virtual`",
+			);
 		throw err;
 	} finally {
 		try {

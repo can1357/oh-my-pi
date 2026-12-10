@@ -5,9 +5,14 @@
 ### Breaking Changes
 
 - Custom memory hosts must provide memory admission: `SessionMemoryHost` needs `requestMemoryPublication`, `baseMemoryPublication` and `repairMemoryPublication`, and `SessionMaintenanceHost` and `SessionHandoffHost` need `prepareMemoryRequest`, which must record each memory refusal through its `onRefusal` callback before throwing it. Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+### Added
+
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
 ### Changed
 
+- `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
+- `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
 
 ### Fixed
@@ -15,6 +20,8 @@
 - Memory startup keeps each session's learned lessons and adopted summary consistent with the prompt it sent, across restarts, and advisors receive only adopted memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - `/memory clear` now takes effect for every memory backend: a clear during a failed session switch is no longer undone, and requests wait for memory to be republished and are refused if that fails. A turn whose request is refused, by memory or any other admission, ends there: it is not retried, moved to a fallback model or compacted for, and a `session_stop` hook's `continue` or `block` no longer starts a hidden turn after it; the next turn waits for new input. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A steer or follow-up whose request was refused stays queued for your next message instead of being sent by an automatic turn, and a provider error that only reads like a usage-preflight denial keeps its normal retry and recovery ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- `omp mv` on a large session store finishes in seconds instead of minutes
 
 ## [19.4.11] - 2026-12-10
 

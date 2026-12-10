@@ -10,6 +10,7 @@
 
 - A request's `beforeDispatch` admission is now checked at the actual send for the nine APIs whose payload leaves through the request's fetch or an OpenAI Responses/Codex WebSocket (Codex live-steering frames included), and once at dispatch on other routes. A refusal, of any value, ends the whole request: no credential rotation, thinking-capability probe, retry or `retryTransientCompletion` attempt sends it again, the request fails with the refused value, and the new `onDispatchRefusal` option reports it. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A refusal by an admission kept on a `transportFetch` transport now ends the request as a `beforeDispatch` refusal does, and a thinking-capability probe shared with a cancelled request is negotiated again under the waiting request's own admission ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.4.10] - 2026-12-09
 
