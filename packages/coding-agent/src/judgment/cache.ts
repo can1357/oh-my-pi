@@ -31,14 +31,17 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import {
 	checkpointWal,
+	getDbBusyTimeoutMs,
 	getJudgmentCacheDbPath,
 	isBunTestRuntime,
+	isSqliteBusyError,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
 	stableStringifyJson,
 } from "@oh-my-pi/pi-utils";
 
+const NO_LOCK_WAIT = "PRAGMA busy_timeout = 0";
 const SCHEMA = `
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -166,6 +169,7 @@ export function sharedJudgmentCache(): JudgmentCache | undefined {
 /** SQLite store of native judgment answers and the billed requests that produced them. */
 export class JudgmentCache {
 	readonly #db: Database;
+	readonly #writeBusyTimeout = `PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`;
 	readonly #answer: Statement<{ answer: string }, [string, string, string, string, string, string]>;
 	readonly #insertState: Statement<unknown, [string, string, number]>;
 	readonly #upsertOracle: Statement<{ id: number }, [string, string, string, string, string, string, string, number]>;
@@ -187,6 +191,9 @@ RETURNING id`);
 		this.#insertUsage = db.prepare(`
 INSERT INTO usage (state, results, provider, model, input_tokens, output_tokens, price, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+		// SQLite's busy handler sleeps on the calling thread. An optional cache hit isn't worth
+		// freezing the UI; retain the normal contention timeout only while recording billed answers.
+		db.run(NO_LOCK_WAIT);
 	}
 
 	/**
@@ -213,7 +220,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 				if (row) answers[name] = JSON.parse(row.answer);
 			}
 		} catch (error) {
-			logger.warn("judgment cache lookup failed", { error: String(error) });
+			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
+			else logger.warn("judgment cache lookup failed", { error: String(error) });
 			return { stateId, state, answers: idMap() };
 		}
 		return { stateId, state, answers };
@@ -227,6 +235,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
 		const now = unixSeconds();
 		try {
+			this.#db.run(this.#writeBusyTimeout);
 			this.#db.transaction(() => {
 				this.#insertState.run(cached.stateId, cached.state, now);
 				const results: number[] = [];
@@ -257,6 +266,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 			})();
 		} catch (error) {
 			logger.warn("judgment cache write failed", { error: String(error) });
+		} finally {
+			this.#db.run(NO_LOCK_WAIT);
 		}
 	}
 
