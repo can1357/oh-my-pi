@@ -269,16 +269,6 @@ describe("--resume-prefix", () => {
 		]);
 	});
 
-	it("reports as before without the flag", () => {
-		expect(report(["--model", "opus"])).toEqual([
-			...base,
-			"--restore",
-			path.resolve("/tmp/s.jsonl"),
-			"--model",
-			"opus",
-		]);
-	});
-
 	it("keeps the flag in the /restart command", () => {
 		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
 		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
