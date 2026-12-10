@@ -25,7 +25,7 @@
 
 - Fixed a Cowork HTTPS request that is rejected before it is sent throwing an uncaught ReferenceError when its caller later aborts ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar))
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
-- An Antigravity CLI turn compacted while it was still running now keeps working on the latest request instead of treating the whole conversation as finished history and asking what to work on
+- An Antigravity CLI turn compacted while it was still running now keeps working on the latest request instead of treating the whole conversation as finished history and asking what to work on ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash))
 
 ## [19.4.10] - 2026-12-09
 
