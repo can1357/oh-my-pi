@@ -260,4 +260,61 @@ describe("streamSink", () => {
 		expect(term.line(3).trimEnd()).toBe("     X");
 		expect(term.cell(5, 3)?.hyperlinkId).toBe(0);
 	});
+
+	it("discards even small queued tails when dropQueued({ keepSmallTail: false }) is requested for resize", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-resize-drop-"));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const origWrite = fs.write;
+		const holdFirstWrite = Object.assign(
+			(...args: unknown[]) => {
+				const [, buf, offset, length, , callback] = args;
+				started.resolve();
+				void release.promise.then(() => {
+					if (Buffer.isBuffer(buf) && typeof offset === "number" && typeof length === "number") {
+						origWrite(
+							args[0] as number,
+							buf,
+							offset,
+							length,
+							null,
+							callback as (err: NodeJS.ErrnoException | null, written: number, buffer: Buffer) => void,
+						);
+					}
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		);
+		const write = spyOn(fs, "write").mockImplementationOnce(holdFirstWrite);
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => true });
+				// Idle sink reports "flushed" without arming STREAM_RESET.
+				expect(sink.dropQueued?.({ keepSmallTail: false })).toBe("flushed");
+
+				// First write is held in flight; second (small, < 8 KiB) write sits queued behind it.
+				sink.write("INFLIGHT-144");
+				await started.promise;
+				sink.write("QUEUED-102");
+				expect(sink.dropQueued?.({ keepSmallTail: false })).toBe("dropped");
+				expect(sink.pending()).toBe(0);
+
+				// Next write after the drop is prefixed with STREAM_RESET and runs after the in-flight chunk.
+				sink.write("SETTLED-144");
+				release.resolve();
+				await sink.flush();
+
+				const content = fs.readFileSync(outPath, "utf8");
+				expect(content).toBe(`INFLIGHT-144${STREAM_RESET}SETTLED-144`);
+				expect(content).not.toContain("QUEUED-102");
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

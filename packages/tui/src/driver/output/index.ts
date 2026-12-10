@@ -3,9 +3,11 @@ export { planRegionScroll, planShift, type ShiftStep } from "./shift";
 export {
 	CONPTY_CHUNK_BYTES,
 	chunkForConPTY,
+	type DropQueuedOptions,
 	StallWatchdog,
 	type StreamSink,
 	type StreamSinkOptions,
+	type SyncWritesResult,
 	streamSink,
 	type TtyStream,
 } from "./sink";

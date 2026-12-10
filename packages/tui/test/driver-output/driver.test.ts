@@ -8,6 +8,7 @@ import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { KittyTerminal } from "kitty-vt-wasm";
 
 import { terminalCapabilities } from "../helpers/Utui1";
 
@@ -504,4 +505,180 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(delivered.split("<restore>").length - 1).toBe(1);
 		expect(delivered).not.toContain("<input-restore>");
 	});
+
+	it.each([
+		["ConPTY Herdr default", false],
+		["PI_TUI_RESIZE_IN_PLACE=1", true],
+	])(
+		"discards stale queued output and repaints full 144 columns across 144 -> 102 -> 144 (%s)",
+		async (_, inPlace) => {
+			const term = KittyTerminal.createSync({ columns: 144, rows: 10, scrollback: 100 });
+			let inFlight: string | null = null;
+			const queue: string[] = [];
+			const deliveredChunks: string[] = [];
+			let needsReset = false;
+			const flushWaiters: (() => void)[] = [];
+			const drainWaiters: (() => void)[] = [];
+			let holdDelivery = false;
+
+			const deliverNow = (data: string): void => {
+				deliveredChunks.push(data);
+				term.write(data);
+			};
+			const drainQueue = (): void => {
+				if (inFlight !== null) {
+					const chunk = inFlight;
+					inFlight = null;
+					deliverNow(chunk);
+				}
+				while (!holdDelivery && queue.length > 0) {
+					deliverNow(queue.shift()!);
+				}
+				if (queue.length === 0) {
+					for (const cb of drainWaiters.splice(0)) cb();
+					if (inFlight === null) {
+						for (const cb of flushWaiters.splice(0)) cb();
+					}
+				}
+			};
+
+			const delayedSink: StreamSink = {
+				write: data => {
+					if (!data) return;
+					const payload = needsReset ? `${STREAM_RESET}${data}` : data;
+					needsReset = false;
+					if (!holdDelivery && inFlight === null && queue.length === 0) {
+						deliverNow(payload);
+						return;
+					}
+					if (inFlight === null) {
+						inFlight = payload;
+					} else {
+						queue.push(payload);
+					}
+				},
+				flush: () => {
+					if (inFlight === null && queue.length === 0) return Promise.resolve();
+					const { promise, resolve } = Promise.withResolvers<void>();
+					flushWaiters.push(resolve);
+					return promise;
+				},
+				pending: () => (inFlight?.length ?? 0) + queue.reduce((sum, item) => sum + item.length, 0),
+				onDrain: cb => {
+					if (inFlight === null && queue.length === 0) cb();
+					else drainWaiters.push(cb);
+				},
+				dropQueued: options => {
+					const keepSmall = options?.keepSmallTail ?? true;
+					const unsentBytes = queue.reduce((sum, item) => sum + item.length, 0);
+					if (inFlight === null && (keepSmall ? unsentBytes <= 8 * 1024 : unsentBytes === 0)) {
+						return "flushed";
+					}
+					const result = unsentBytes > 0 ? "dropped" : "in-flight";
+					queue.length = 0;
+					needsReset = true;
+					for (const cb of drainWaiters.splice(0)) cb();
+					if (inFlight === null) {
+						for (const cb of flushWaiters.splice(0)) cb();
+					}
+					return result;
+				},
+			};
+
+			let input!: FakeInput;
+			const driver = createTerminalDriver({
+				env: { HC_TERMINAL_ID: "t1", ...(inPlace ? { PI_TUI_RESIZE_IN_PLACE: "1" } : {}) },
+				resizeSettleMs: 15,
+				sink: delayedSink,
+				input: port => {
+					input = new FakeInput(port);
+					input.columns = 144;
+					input.rows = 10;
+					input.identity = { ...input.identity, conpty: true, multiplexer: null };
+					input.queryCursor = async () => ({ row: term.cursor.y, col: term.cursor.x });
+					return input;
+				},
+			});
+
+			const frameFor = (width: number, ch: string) => ({
+				viewport: [ch.repeat(width), `w=${width} ${ch.repeat(width - 8)}`],
+				cursor: { row: 1, col: 0 },
+			});
+
+			let settledCount = 0;
+			driver.onResize(cols => {
+				if (cols === 144 && !holdDelivery) {
+					settledCount++;
+					driver.present(frameFor(144, "="));
+				}
+			});
+
+			await driver.start();
+			// 1. Submit a 144-column frame and hold its delivery (in-flight).
+			holdDelivery = true;
+			driver.present(frameFor(144, "="));
+
+			// 2. Resize to 102 columns, submit a 102-column frame (queued behind the held 144-col write),
+			//    then resize back to 144 columns before delivery completes.
+			term.resize(102, 10);
+			input.resize(102, 10);
+			driver.present(frameFor(102, "-"));
+
+			term.resize(144, 10);
+			input.resize(144, 10);
+
+			// 3. Release the delayed writes and allow the settle window to complete.
+			const markBeforeRelease = deliveredChunks.length;
+			holdDelivery = false;
+			drainQueue();
+			await Bun.sleep(40);
+			drainQueue();
+			driver.present(frameFor(144, "="));
+			await delayedSink.flush();
+
+			// 4. Stale 102-column queued rows must never reach the terminal after the 144-column resize,
+			//    and the final visible grid must be on the main screen painted to all 144 columns.
+			const deliveredAfterResize = deliveredChunks.slice(markBeforeRelease).join("");
+			expect(deliveredAfterResize).not.toContain("-".repeat(102));
+			expect(settledCount).toBeGreaterThanOrEqual(1);
+			expect(term.isMainScreen).toBe(true);
+			const visible = Array.from({ length: term.rows }, (_, y) => term.line(y).trimEnd()).filter(
+				line => line.length > 0,
+			);
+			expect(visible).toEqual(
+				inPlace
+					? ["<modes>", "=".repeat(144), `w=144 ${"=".repeat(136)}`]
+					: ["=".repeat(144), `w=144 ${"=".repeat(136)}`],
+			);
+
+			// 5. Now settle at 102 columns, hold a 102-column frame in-flight while resizing back to 144,
+			//    then release the in-flight 102-column write after RESIZE 144 and verify full 144-col recovery.
+			term.resize(102, 10);
+			input.resize(102, 10);
+			await Bun.sleep(40);
+			holdDelivery = true;
+			driver.present(frameFor(102, "-"));
+			term.resize(144, 10);
+			input.resize(144, 10);
+			// Release the in-flight 102-col write after the 144-col resize, then let settle finish.
+			holdDelivery = false;
+			drainQueue();
+			await Bun.sleep(40);
+			drainQueue();
+			driver.present(frameFor(144, "="));
+			await delayedSink.flush();
+
+			expect(term.isMainScreen).toBe(true);
+			const recovered = Array.from({ length: term.rows }, (_, y) => term.line(y).trimEnd()).filter(
+				line => line.length > 0,
+			);
+			expect(recovered).toEqual(
+				inPlace
+					? ["<modes>", "=".repeat(144), `w=144 ${"=".repeat(136)}`]
+					: ["=".repeat(144), `w=144 ${"=".repeat(136)}`],
+			);
+
+			await driver.stop();
+		},
+	);
 });

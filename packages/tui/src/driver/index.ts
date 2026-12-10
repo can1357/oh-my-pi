@@ -250,6 +250,8 @@ export function createTerminalDriver(
 	};
 	// Frames skipped while the terminal is not draining wait for its drain, then repaint.
 	let deferred = false;
+	let droppingForResize = false;
+	let flushBeforeProbe = false;
 	let restoredNow = false;
 	let pendingNativeClose = "";
 	const backlogged = (): boolean => {
@@ -261,7 +263,7 @@ export function createTerminalDriver(
 			deferred = true;
 			stream.onDrain(() => {
 				deferred = false;
-				emitResize();
+				if (!droppingForResize) emitResize();
 			});
 		}
 		return true;
@@ -303,9 +305,12 @@ export function createTerminalDriver(
 		resizeScrollback,
 		settleMs: options.resizeSettleMs,
 		queryCursor: () => {
-			if (stream && stream.pending() > 0) {
+			if (stream && (stream.pending() > 0 || flushBeforeProbe)) {
 				const epoch = sessionEpoch;
-				return stream.flush().then(() => (running && epoch === sessionEpoch ? terminal.queryCursor() : null));
+				return stream.flush().then(() => {
+					flushBeforeProbe = false;
+					return running && epoch === sessionEpoch ? terminal.queryCursor() : null;
+				});
 			}
 			return terminal.queryCursor();
 		},
@@ -320,7 +325,26 @@ export function createTerminalDriver(
 
 	terminal.onResize((columns, rows) => {
 		screenRows.set(rows);
-		writer.resize(columns, rows);
+		let outputInterrupted: "dropped" | "in-flight" | undefined;
+		if (running && stream?.dropQueued && (columns !== writer.columns || rows !== writer.rows)) {
+			const nativeClose = pendingNativeClose;
+			droppingForResize = true;
+			let outcome: ReturnType<NonNullable<StreamSink["dropQueued"]>>;
+			try {
+				outcome = stream.dropQueued({ keepSmallTail: false });
+			} finally {
+				droppingForResize = false;
+			}
+			if (outcome === "dropped" || outcome === "in-flight") {
+				outputInterrupted = outcome;
+				flushBeforeProbe = true;
+				if (outcome === "dropped" && nativeClose) {
+					pendingNativeClose = "";
+					sink.write(nativeClose);
+				}
+			}
+		}
+		writer.resize(columns, rows, outputInterrupted ? { outputInterrupted } : undefined);
 		for (const listener of resizeListeners) listener(columns, rows);
 	});
 	terminal.onCapabilities(next => capabilities.set(next));
@@ -334,6 +358,7 @@ export function createTerminalDriver(
 	const stopWriter = (emergency = false): void => {
 		cancelKittyHold?.();
 		stopStallPoll();
+		flushBeforeProbe = false;
 		writer.stop(emergency);
 	};
 	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
@@ -474,6 +499,7 @@ export function createTerminalDriver(
 			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
 			dead = false;
 			restoredNow = false;
+			flushBeforeProbe = false;
 			pendingNativeClose = "";
 			sessionEpoch++;
 			stream?.asyncWrites?.();

@@ -185,11 +185,25 @@ class Pen {
 	}
 }
 
+/** Context passed to {@link FrameWriter.resize} when async output crossed the resize. */
+export interface ResizeOptions {
+	/**
+	 * Pre-resize output was still queued or in flight when the geometry changed:
+	 * `"dropped"` means queued bytes were discarded before reaching the terminal;
+	 * `"in-flight"` means a write handed to the OS may still finish after the resize.
+	 */
+	readonly outputInterrupted?: "dropped" | "in-flight";
+}
+
 interface Transaction {
 	readonly columns: number;
 	readonly rows: number;
+	/** Any step in this resize burst changed width (including round-trips such as 144 -> 102 -> 144). */
+	widthChanged: boolean;
 	shrank: boolean;
 	grew: boolean;
+	/** Queued or in-flight output crossed this resize burst, so screen state must be repainted whole. */
+	outputInterrupted: boolean;
 	readonly inPlace: boolean;
 	/** Frames wait for the settle (in place, or no borrow). */
 	readonly quiet: boolean;
@@ -326,6 +340,22 @@ export class FrameWriter {
 	#leaveAltSeq = 0;
 	/** The latest leave still needs a delivery watch once it is written. */
 	#watchLeaveAlt = false;
+	/** Whether an alternate-screen entry has not yet flushed to the sink; a dropped queue re-arms `ALT_ENTER`. */
+	#unflushedEnterAlt = false;
+	#enterAltSeq = 0;
+	#watchEnterAlt = false;
+	#pendingEnterAlt = false;
+	/** Viewport state cleared by `#preErase()` before the erase write has flushed; restored if a resize drops it. */
+	#unflushedPreErase: {
+		readonly shown: string[];
+		readonly cursorRow: number;
+		readonly cursorCol: number;
+		readonly extent: number;
+		readonly topLo: number;
+		readonly topHi: number;
+	} | null = null;
+	#preEraseSeq = 0;
+	#watchPreErase = false;
 	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
 
 	/**
@@ -337,6 +367,12 @@ export class FrameWriter {
 		this.#epoch++;
 		this.#started = true;
 		this.#unflushedLeaveAlt = "";
+		this.#watchLeaveAlt = false;
+		this.#unflushedEnterAlt = false;
+		this.#watchEnterAlt = false;
+		this.#pendingEnterAlt = false;
+		this.#unflushedPreErase = null;
+		this.#watchPreErase = false;
 		this.#stoppedRestore = null;
 		this.#shown = [];
 		this.#cursorRow = 0;
@@ -448,7 +484,7 @@ export class FrameWriter {
 	}
 
 	/** The terminal's size changed (raw, unsettled; called once per change). */
-	resize(columns: number, rows: number): void {
+	resize(columns: number, rows: number, options?: ResizeOptions): void {
 		columns = Math.max(1, columns);
 		rows = Math.max(1, rows);
 		if (columns === this.#columns && rows === this.#rows) return;
@@ -456,8 +492,41 @@ export class FrameWriter {
 		this.#columns = columns;
 		this.#rows = rows;
 		if (!this.#started) return;
+		const outputInterrupted = options?.outputInterrupted;
+		if (outputInterrupted) {
+			this.#visible = undefined;
+			if (outputInterrupted === "dropped") {
+				if (this.#unflushedLeaveAlt) {
+					const leaveAlt = this.#unflushedLeaveAlt;
+					this.#leaveAltSeq++;
+					this.#watchLeaveAlt = true;
+					this.#send(leaveAlt);
+				}
+				if (this.#alt && this.#unflushedEnterAlt) {
+					this.#pendingEnterAlt = true;
+					this.#enterAltSeq++;
+				}
+				if (this.#unflushedPreErase) {
+					const saved = this.#unflushedPreErase;
+					this.#unflushedPreErase = null;
+					this.#preEraseSeq++;
+					this.#shown = saved.shown;
+					this.#cursorRow = saved.cursorRow;
+					this.#cursorCol = saved.cursorCol;
+					this.#extent = saved.extent;
+					this.#topLo = saved.topLo;
+					this.#topHi = saved.topHi;
+				}
+			}
+		}
 		if (this.#alt) this.#altShown = null;
-		if (this.#expectEcho && !this.#resize && columns === before.columns && Math.abs(rows - before.rows) === 1) {
+		if (
+			!outputInterrupted &&
+			this.#expectEcho &&
+			!this.#resize &&
+			columns === before.columns &&
+			Math.abs(rows - before.rows) === 1
+		) {
 			// Warp's echo of our own alternate-screen toggle: nothing reflowed.
 			this.#expectEcho = false;
 			if (this.#anchoring && !this.#alt) {
@@ -471,6 +540,11 @@ export class FrameWriter {
 			return;
 		}
 		this.#expectEcho = false;
+		if (this.#anchoring) {
+			// A new resize invalidates any cursor position probe already in flight.
+			this.#epoch++;
+			this.#anchoring = false;
+		}
 		if (!this.#resize) {
 			const inPlace = this.#options.inPlaceResize?.() ?? false;
 			const known = this.#topKnown();
@@ -478,8 +552,10 @@ export class FrameWriter {
 			this.#resize = {
 				columns: before.columns,
 				rows: before.rows,
+				widthChanged: false,
 				shrank: false,
 				grew: false,
+				outputInterrupted: false,
 				inPlace,
 				quiet: inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
 				full,
@@ -491,8 +567,10 @@ export class FrameWriter {
 		// Rows pushed by an earlier step of this burst are not checked yet: another step makes them a guess.
 		if (this.#pushedCursor !== undefined) this.#dropPushed();
 		else if (rows < before.rows && columns === before.columns && !this.#alt) this.#pushedBy(before.rows - rows);
+		if (columns !== before.columns) tx.widthChanged = true;
 		if (rows < before.rows) tx.shrank = true;
 		if (rows > before.rows) tx.grew = true;
+		if (outputInterrupted) tx.outputInterrupted = true;
 		if (!this.#pendingClear) this.#stale = true;
 		if (tx.inPlace && !this.#alt && !this.#options.multiplexer()) {
 			const erase = this.#preErase();
@@ -589,6 +667,12 @@ export class FrameWriter {
 	/** Clear any pending restore state once the async drain has flushed. */
 	clearPendingRestore(): void {
 		this.#unflushedLeaveAlt = "";
+		this.#watchLeaveAlt = false;
+		this.#unflushedEnterAlt = false;
+		this.#watchEnterAlt = false;
+		this.#pendingEnterAlt = false;
+		this.#unflushedPreErase = null;
+		this.#watchPreErase = false;
 		this.#stoppedRestore = null;
 	}
 
@@ -616,13 +700,22 @@ export class FrameWriter {
 	#send(data: string): void {
 		try {
 			this.#sink.write(data);
-			if (this.#watchLeaveAlt) {
-				// A delivered leave must not be replayed later (it would pop the Kitty keyboard stack twice).
+			const watchLeave = this.#watchLeaveAlt;
+			const watchEnter = this.#watchEnterAlt;
+			const watchPreErase = this.#watchPreErase;
+			if (watchLeave || watchEnter || watchPreErase) {
+				// Track delivery of screen switches and pre-erase so a dropped queue can recover them without double-popping.
 				this.#watchLeaveAlt = false;
-				const seq = this.#leaveAltSeq;
+				this.#watchEnterAlt = false;
+				this.#watchPreErase = false;
+				const leaveSeq = this.#leaveAltSeq;
+				const enterSeq = this.#enterAltSeq;
+				const preEraseSeq = this.#preEraseSeq;
 				void this.#sink.flush().then(
 					() => {
-						if (seq === this.#leaveAltSeq) this.#unflushedLeaveAlt = "";
+						if (watchLeave && leaveSeq === this.#leaveAltSeq) this.#unflushedLeaveAlt = "";
+						if (watchEnter && enterSeq === this.#enterAltSeq) this.#unflushedEnterAlt = false;
+						if (watchPreErase && preEraseSeq === this.#preEraseSeq) this.#unflushedPreErase = null;
 					},
 					() => {},
 				);
@@ -682,6 +775,8 @@ export class FrameWriter {
 	}
 
 	#paintInline(frame: FramePlan, prefix: string): number | undefined {
+		this.#unflushedPreErase = null;
+		this.#watchPreErase = false;
 		const width = this.#columns;
 		const height = this.#rows;
 		let body = "";
@@ -915,6 +1010,10 @@ export class FrameWriter {
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#visible = undefined;
 		this.#expectEcho = this.#echoes();
+		this.#unflushedEnterAlt = true;
+		this.#enterAltSeq++;
+		this.#watchEnterAlt = true;
+		this.#pendingEnterAlt = false;
 		const modes = this.#options.switchScreen?.(true);
 		return `${modes?.before ?? ""}${ALT_ENTER}${modes?.after ?? ""}`;
 	}
@@ -931,6 +1030,9 @@ export class FrameWriter {
 		this.#visible = undefined;
 		this.#altPlacements = undefined;
 		this.#expectEcho = this.#echoes();
+		this.#unflushedEnterAlt = false;
+		this.#watchEnterAlt = false;
+		this.#pendingEnterAlt = false;
 		const out = `${modes?.before ?? ""}${ALT_LEAVE}${modes?.after ?? ""}`;
 		this.#unflushedLeaveAlt = out;
 		this.#leaveAltSeq++;
@@ -944,7 +1046,13 @@ export class FrameWriter {
 	}
 
 	#paintAlternate(rows: readonly string[], cursor: FramePlan["cursor"], prefix: string, fullscreen: boolean): void {
-		let lead = this.#alt ? prefix : prefix + this.#enterAlt();
+		let lead = this.#alt ? prefix + (this.#pendingEnterAlt ? ALT_ENTER : "") : prefix + this.#enterAlt();
+		if (this.#pendingEnterAlt) {
+			this.#pendingEnterAlt = false;
+			this.#unflushedEnterAlt = true;
+			this.#enterAltSeq++;
+			this.#watchEnterAlt = true;
+		}
 		let body = "";
 		this.#fullscreen = fullscreen;
 		const height = this.#rows;
@@ -1070,6 +1178,16 @@ export class FrameWriter {
 			this.#pushedCursor -= above;
 			if (this.#pushedCursor < 0) this.#dropPushed();
 		}
+		this.#unflushedPreErase = {
+			shown: this.#shown,
+			cursorRow: this.#cursorRow,
+			cursorCol: this.#cursorCol,
+			extent: this.#extent,
+			topLo: this.#topLo,
+			topHi: this.#topHi,
+		};
+		this.#preEraseSeq++;
+		this.#watchPreErase = true;
 		this.#shown = [];
 		this.#cursorRow = 0;
 		this.#cursorCol = 0;
@@ -1084,7 +1202,7 @@ export class FrameWriter {
 		if (!tx || !this.#started) return;
 		this.#resize = undefined;
 		this.#lastResize = tx;
-		const widthChanged = tx.columns !== this.#columns;
+		const widthChanged = tx.widthChanged || tx.columns !== this.#columns;
 		const ownsGrid = this.#options.hostOwnsGrid?.() ?? false;
 		const canReplay = this.#options.canReplay?.() ?? false;
 		const mode = this.#resizeScrollback;
@@ -1170,9 +1288,11 @@ export class FrameWriter {
 		this.#cursorCol = -1;
 		// What remains of the old viewport is unknown text: the next frame rewrites or erases it.
 		const stale = Math.min(total, this.#topKnown() ? height - this.#topLo : total);
-		this.#shown = Array.from({ length: stale }, () => UNKNOWN_ROW);
+		// When async output was dropped or in flight across the resize, repaint and clear through the screen bottom.
+		const unknown = tx?.outputInterrupted ? (this.#topKnown() ? height - this.#topLo : height) : stale;
+		this.#shown = Array.from({ length: unknown }, () => UNKNOWN_ROW);
 		this.#shownGraphics = false;
-		this.#extent = Math.max(stale, this.#cursorRow + 1);
+		this.#extent = Math.max(unknown, this.#cursorRow + 1);
 		this.#stale = false;
 		if (
 			reply &&

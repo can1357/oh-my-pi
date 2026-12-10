@@ -47,9 +47,19 @@ export interface StreamSink extends OutputSink {
 	asyncWrites?(): void;
 	/**
 	 * Drop queued bytes without entering synchronous write mode or calling `fs.writeSync`.
-	 * Returns `"flushed"` when nothing is in flight and the unsent tail is small enough to keep.
+	 * Returns `"flushed"` when nothing is in flight and the unsent tail is kept (at most 8 KiB by
+	 * default; pass `{ keepSmallTail: false }` to discard any queued bytes regardless of size).
 	 */
-	dropQueued?(): SyncWritesResult;
+	dropQueued?(options?: DropQueuedOptions): SyncWritesResult;
+}
+
+/** Options for {@link StreamSink.dropQueued}. */
+export interface DropQueuedOptions {
+	/**
+	 * Keep an idle tail of at most 8 KiB queued (default `true`, for teardown restores).
+	 * Pass `false` on geometry changes so stale-width output cannot drain after a resize.
+	 */
+	readonly keepSmallTail?: boolean;
 }
 
 /** What {@link StreamSink.syncWrites} does with bytes queued but not yet handed to the OS. */
@@ -408,12 +418,13 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		}
 	};
 
-	const finishPendingWrites = (sync: boolean, queued: QueuedBytes): SyncWritesResult => {
+	const finishPendingWrites = (sync: boolean, queued: QueuedBytes, keepSmallTail = true): SyncWritesResult => {
 		const parts = writeError === undefined ? unsent() : [];
 		let unsentBytes = 0;
 		for (const part of parts) unsentBytes += part.byteLength;
-		// An async drop keeps a small idle tail queued; its EAGAIN retry must stay armed to write it.
-		if (!sync && inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
+		const keepIdleTail = keepSmallTail ? unsentBytes <= SMALL_SYNC_TAIL_BYTES : unsentBytes === 0;
+		// An async drop keeps a small idle tail queued (unless asked to drop everything); its EAGAIN retry must stay armed.
+		if (!sync && inFlightBytes === 0 && keepIdleTail) return "flushed";
 		if (retryTimer !== undefined) {
 			clearTimeout(retryTimer);
 			retryTimer = undefined;
@@ -533,9 +544,9 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			syncMode = true;
 			return finishPendingWrites(true, queued);
 		},
-		dropQueued() {
+		dropQueued(options) {
 			if (!useAsyncFd) return "flushed";
-			return finishPendingWrites(false, "drop");
+			return finishPendingWrites(false, "drop", options?.keepSmallTail ?? true);
 		},
 		asyncWrites() {
 			syncMode = false;

@@ -167,6 +167,54 @@ describe("resize", () => {
 		expect(vt.term.cursor.visible).toBe(true);
 		expect(vt.term.cursor.x).toBe(0);
 	});
+
+	it("rebuild: replays after a round-trip width change (144 -> 102 -> 144) within one settle window", async () => {
+		const source = open({ columns: 144, rows: 10, resizeScrollback: "rebuild" });
+		const mark = source.vt.writes.length;
+		source.vt.resize(102, 10);
+		source.render();
+		source.vt.resize(144, 10);
+		source.render();
+		await source.vt.settle();
+		source.render();
+		expect(source.vt.since(mark)).toContain(ED3);
+		expect(source.acks).toEqual([1, 2]);
+		expect(source.vt.transcript().slice(-2)).toEqual(["live", "> prompt"]);
+	});
+
+	it("retires an in-flight anchor probe when a new resize arrives before it answers", async () => {
+		let probes = 0;
+		const resolvers: Array<(pos: { row: number; col: number }) => void> = [];
+		const vt = new Vt({
+			columns: 144,
+			rows: 10,
+			inPlaceResize: () => true,
+			queryCursor: () => {
+				probes++;
+				const { promise, resolve } = Promise.withResolvers<{ row: number; col: number }>();
+				resolvers.push(resolve);
+				return promise;
+			},
+		});
+		vt.present({ viewport: ["=".repeat(144)], cursor: null });
+		vt.resize(102, 10);
+		// Settle the 102 resize so the first anchor probe is in flight.
+		const settleFirst = vt.settle();
+		expect(probes).toBe(1);
+		// A second resize back to 144 arrives before the first probe replies.
+		vt.resize(144, 10);
+		resolvers.shift()!({ row: 0, col: 0 });
+		await settleFirst;
+		// The retired probe must not have invalidated or un-staled the mid-resize writer.
+		expect(vt.invalidations).toEqual([]);
+		const settleSecond = vt.settle();
+		expect(probes).toBe(2);
+		resolvers.shift()!({ row: vt.term.cursor.y, col: vt.term.cursor.x });
+		await settleSecond;
+		expect(vt.invalidations).toEqual(["repaint"]);
+		vt.present({ viewport: ["=".repeat(144)], cursor: null });
+		expect(vt.screen()[0]).toBe("=".repeat(144));
+	});
 });
 
 describe("a session drawing only fullscreen frames", () => {
