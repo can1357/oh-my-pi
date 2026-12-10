@@ -59,6 +59,15 @@ export type Question = ChoiceQuestion | NoulQuestion | ScoreQuestion | BoxQuesti
 /** Questions keyed by caller-chosen ids; answers come back under the same ids. */
 export type Questions = Record<string, Question>;
 
+/**
+ * An empty map keyed by question id. Its prototype is null, so an id such as `__proto__` becomes an own
+ * property; a plain `{}` would take the assignment as a prototype change and drop the answer. Every
+ * id-keyed map in the judgment module is built here.
+ */
+export function idMap<T>(): Record<string, T> {
+	return Object.create(null) as Record<string, T>;
+}
+
 export interface ChoiceAnswer<L extends string = string> {
 	type: "choice";
 	/** Highest-probability option. */
@@ -129,6 +138,18 @@ export interface JudgmentResult<Q extends Questions = Questions> {
 	usage: Usage;
 	/** Every answer came from an answer cache: no provider request was made. */
 	cached?: boolean;
+	/**
+	 * Provider and model a Bifrost gateway reports serving the judgment with in place of the one
+	 * requested (a routing rule rewrote it, or a fallback to another model answered). For a split
+	 * judgment, the first route any of its requests reported.
+	 */
+	gatewayRoute?: JudgmentGatewayRoute;
+}
+
+/** Provider and model a gateway reports serving a judgment with, from its response headers. */
+export interface JudgmentGatewayRoute {
+	provider: string;
+	model: string;
 }
 
 export interface JudgeOptions {

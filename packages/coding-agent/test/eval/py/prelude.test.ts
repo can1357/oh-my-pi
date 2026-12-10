@@ -123,7 +123,7 @@ describe("python prelude", () => {
 			...Array.from({ length: 3000 }, (_, i) => `row ${i}`),
 			"",
 		].join("\n");
-		using tmp = TempDir.createSync("@omp-py-prelude-spill-");
+		using tmp = TempDir.createSync("omp-py-prelude-spill-");
 		await Bun.write(tmp.join("local", "7.log"), largeArtifact);
 		const out = tmp.join("out.txt");
 		const { output, requests } = await withBridge(
@@ -197,6 +197,15 @@ describe("python prelude", () => {
 				"",
 			].join("\n"),
 		);
+	});
+
+	it("runs functions.<name> as the same host tool call as tool.<name>", async () => {
+		const { output, requests } = await withBridge(
+			"print(await functions.read({'path': 'a.ts'}))",
+			request => `read ${request.args.path}`,
+		);
+		expect(output).toBe("read a.ts\n");
+		expect(requests).toEqual([{ session: "test-session", run: "run", name: "read", args: { path: "a.ts" } }]);
 	});
 
 	it("forwards an exact workpool model selector and preserves omission through the real Python bridge", async () => {
