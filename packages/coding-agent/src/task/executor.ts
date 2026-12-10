@@ -153,7 +153,13 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import { endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
+import {
+	endsRunOnYield,
+	MAX_YIELD_TOOL_ERRORS,
+	remindUntilYield,
+	supersedesYield,
+	toolResultText,
+} from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -1562,8 +1568,6 @@ export interface SubagentToolResult {
 	isError: boolean;
 }
 
-const MAX_YIELD_TOOL_ERRORS = 6;
-
 /** Inputs for the run monitor driving one subagent assignment. */
 interface RunMonitorArgs {
 	index: number;
@@ -2551,24 +2555,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				if (event.toolName === "yield") {
 					if (event.isError && !abortSent) {
 						consecutiveYieldToolErrors++;
-						let yieldErrorText = "";
-						const resultContent = event.result?.content;
-						if (Array.isArray(resultContent)) {
-							const textParts: string[] = [];
-							for (const block of resultContent) {
-								if (
-									block &&
-									typeof block === "object" &&
-									"type" in block &&
-									block.type === "text" &&
-									"text" in block &&
-									typeof block.text === "string"
-								) {
-									textParts.push(block.text);
-								}
-							}
-							yieldErrorText = textParts.join("\n").trim();
-						}
+						const yieldErrorText = toolResultText(event.result);
 						if (consecutiveYieldToolErrors >= MAX_YIELD_TOOL_ERRORS) {
 							const suffix = yieldErrorText ? ` Last yield error: ${yieldErrorText}` : "";
 							failWithError(

@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { MAX_YIELD_TOOL_ERRORS } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -42,6 +43,9 @@ const prose = (text: string): MockResponse => ({ content: [text], stopReason: "s
 const yieldSection = (label: string, data: unknown): MockResponse => ({
 	content: [{ type: "toolCall", name: "yield", arguments: { type: [label], data } }],
 });
+const conflictingYield: MockResponse = {
+	content: [{ type: "toolCall", name: "yield", arguments: { data: { answer: "1" }, error: "both" } }],
+};
 const yieldRaw = (args: Record<string, unknown>): MockResponse => ({
 	content: [{ type: "toolCall", name: "yield", arguments: args }],
 });
@@ -286,6 +290,44 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("").match(/Cost cap reached/g)).toHaveLength(1);
+	});
+
+	it("stops a model whose yield calls keep being rejected, and exits 4 naming the last error", async () => {
+		// A call carrying both data and an error is rejected without spending a schema or empty-result retry.
+		const mock = createMockModel({ handler: () => conflictingYield });
+		expect(await run(mock)).toBe(4);
+		expect(mock.calls).toHaveLength(MAX_YIELD_TOOL_ERRORS);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toMatch(/invalid yield results 6 times.*Last yield error: .*error/s);
+	});
+
+	it("counts only consecutive rejected yields", async () => {
+		const replies = [conflictingYield, conflictingYield, yieldSection("a", "1")];
+		const mock = createMockModel({ handler: () => replies.shift() ?? conflictingYield });
+		// Two rejections, a valid section, then rejections again: the count restarts at the section.
+		expect(await run(mock, { schema: SECTIONS_SCHEMA })).toBe(4);
+		expect(mock.calls).toHaveLength(3 + MAX_YIELD_TOOL_ERRORS);
+	});
+
+	it("forgets a yield when a steer queued behind it is delivered, and asks for a fresh one", async () => {
+		let session: AgentSession | undefined;
+		const replies: Array<() => MockResponse> = [
+			() => {
+				void session!.steer("actually, answer something else");
+				return yieldCall({ answer: "stale" });
+			},
+			() => prose("on it, in prose"),
+			() => yieldCall({ answer: "fresh" }),
+		];
+		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
+		const code = await run(mock, {
+			onSession: opened => {
+				session = opened;
+			},
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
+		expect(mock.calls).toHaveLength(3);
 	});
 
 	it("fails a later prompt that never yields instead of printing the earlier prompt's yield", async () => {

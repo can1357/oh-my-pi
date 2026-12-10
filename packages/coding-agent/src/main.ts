@@ -256,8 +256,9 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 	};
 }
 
-export function writeStartupNotice(parsedArgs: Pick<Args, "mode">, text: string): void {
-	(parsedArgs.mode === "json" ? process.stderr : process.stdout).write(text);
+/** A startup notice goes to stdout, except where stdout carries structured output: `--mode json` and `--output-schema`. */
+export function writeStartupNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): void {
+	(parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout).write(text);
 }
 
 /** An RPC startup failing closed on a saved model exits before `ready`: deliver the reason as a stdout `notice`. */
@@ -280,7 +281,7 @@ function exitWithError(message: string, code = 1): never {
 }
 
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
-function exitWithNotice(parsedArgs: Pick<Args, "mode">, text: string): never {
+function exitWithNotice(parsedArgs: Pick<Args, "mode" | "outputSchema">, text: string): never {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
 	stopStartupWatchdog();
 	process.exit(0);
