@@ -43,6 +43,7 @@
 - Fixed UI hitches before every model request and context estimate while browser tools are enabled: the judge gate no longer re-resolves the judge role each time
 - Fixed UI hitches when resolving models for judges, job widgets and side requests
 - Fixed UI hitches during repeated model selection, and freezes while syncing extension providers to worker sessions
+- Clicking a step of a background job's command that redirects into a file (`cmd > build.log 2>&1`) shows that file's output live in the jobs sheet instead of "No output yet"
 - Fixed UI hitches when checking long conversations and tool output for secrets
 - Fixed UI hitches when Spotlight shapes tool output in long sessions
 - Fixed multi-second UI freezes when resuming long sessions with background agents
