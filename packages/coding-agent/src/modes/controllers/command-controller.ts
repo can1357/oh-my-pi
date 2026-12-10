@@ -51,7 +51,7 @@ import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { announceSessionMove } from "../../session/session-move-notice";
+import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
@@ -1769,7 +1769,8 @@ export class CommandController {
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
 	 * A running turn is interrupted first (see `#relocateSession`), and the move
-	 * leaves a notice in the transcript for the model.
+	 * leaves a notice in the transcript for the model, except in an empty
+	 * session, which moves without a word, as if it had started there.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
 		let input: string | undefined = targetPath?.trim() || undefined;
@@ -1815,6 +1816,8 @@ export class CommandController {
 				return;
 			}
 		}
+		// Read before a running turn is interrupted: an empty session moves without a word.
+		const quiet = isEmptySession(this.ctx.session);
 		const moved = await this.#withSessionMove(async () => {
 			if (!isDirectory) {
 				const confirmed = await this.ctx.showHookConfirm(
@@ -1837,7 +1840,7 @@ export class CommandController {
 			}
 			return this.#relocateSession(resolvedPath);
 		});
-		if (moved) {
+		if (moved && !quiet) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
 			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
