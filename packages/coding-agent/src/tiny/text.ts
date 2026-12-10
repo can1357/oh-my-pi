@@ -233,6 +233,9 @@ export function normalizeGeneratedTitle(value: string | null | undefined, source
 		.replace(/[.!?]$/, "")
 		.trim();
 	if (!title || isNoTitleSentinel(title)) return null;
+	// A chat-template control token (`<|open|>response`, `<|channel|>final`) means
+	// the title model leaked its own message framing instead of answering; defer.
+	if (/<\|[^|<>]*\|>/.test(title)) return null;
 	// Zero word characters means pure punctuation/symbol junk (e.g. ".."), which
 	// a sampling model occasionally emits instead of a title; reject so the
 	// caller defers titling rather than naming the session "..".
