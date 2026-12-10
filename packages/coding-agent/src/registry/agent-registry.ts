@@ -11,8 +11,9 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
-import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
 import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
@@ -77,6 +78,9 @@ export interface AgentHistorySummary {
 /** The grants of every record whose MCP view had none: one frozen array, not one per record. */
 const NO_MCP_TOOL_GRANTS: readonly MCPToolGrant[] = Object.freeze([]);
 
+// Keep backend instances off the wire: thread bridges serialize refs.
+const kTranscriptStorage = Symbol("agent-registry.transcript-storage");
+
 export interface AgentRef {
 	id: string;
 	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
@@ -103,6 +107,28 @@ export interface AgentRef {
 	 * the truth about whether it runs, its transcript is `sessionFile`, and messages reach it through its bus receiver.
 	 */
 	runsElsewhere?: true;
+	[kTranscriptStorage]?: SessionStorage;
+}
+
+/**
+ * The custom backend owning this ref's transcript, retained after its session detaches. A ref without a
+ * transcript file has none: an unsaved session's in-memory store holds nothing another reader could open.
+ */
+export function agentTranscriptStorage(ref: AgentRef): SessionStorage | undefined {
+	return ref.sessionFile ? ref[kTranscriptStorage] : undefined;
+}
+
+function localTranscriptStorage(session: AgentSessionHandle | null): SessionStorage | undefined {
+	return session && isLocalAgentSession(session) ? session.sessionManager?.getStorage?.() : undefined;
+}
+
+function setTranscriptStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
+	storage = customSessionStorage(storage);
+	if (storage) {
+		Object.defineProperty(ref, kTranscriptStorage, { value: storage, configurable: true });
+	} else if (ref[kTranscriptStorage]) {
+		delete ref[kTranscriptStorage];
+	}
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -142,6 +168,8 @@ export interface RegisterInput {
 	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
+	/** Backend of a restored transcript without an attached session. */
+	sessionStorage?: SessionStorage;
 	status?: AgentStatus;
 	/** Last persisted task summary, when restoring a historical agent. */
 	activity?: string;
@@ -272,6 +300,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			lifecycle: input.lifecycle,
 			...(input.runsElsewhere ? { runsElsewhere: true as const } : {}),
 		};
+		setTranscriptStorage(ref, input.sessionStorage ?? localTranscriptStorage(input.session));
 		Object.defineProperty(ref, kMintedRef, { value: true });
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
@@ -326,6 +355,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			parentSessionKey: current.parentSessionKey,
 			session: null,
 			sessionFile: current.sessionFile,
+			sessionStorage: agentTranscriptStorage(current),
 			status: "parked",
 			createdAt: current.createdAt,
 			history: current.history,
@@ -482,6 +512,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
 			if (

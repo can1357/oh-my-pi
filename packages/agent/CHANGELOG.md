@@ -6,6 +6,16 @@
 
 - Added optional run-owner tokens to `prompt()` and `continue()` and exposed the active run's token as `AgentState.runOwner`, so hosts can attribute continuations to their originating dispatch ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
 
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- Set `ShakeConfig.thinkingSavings` to let context reduction drop whole assistant thinking blocks rather than compact them. `ProgressiveShakePlan.thinkingBlocksDropped` reports how many blocks were dropped.
+
+### Fixed
+
+- Agent turns now report `errorInternal` when an exception has neither an HTTP status nor an error kind.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

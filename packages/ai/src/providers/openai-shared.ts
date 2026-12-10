@@ -98,6 +98,7 @@ import {
 	appendStreamingArguments,
 } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	escapeHarmonyControlTokens,
@@ -982,7 +983,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
-	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all" };
+	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
 	chat_template_kwargs?: {
@@ -1333,6 +1334,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				}
 				params.thinking = { type: "enabled" };
 				if (policy.compat.thinkingKeep) params.thinking.keep = policy.compat.thinkingKeep;
+				if (policy.compat.thinkingFormat === "zai" && policy.compat.zaiPreservedThinking) {
+					params.thinking.clear_thinking = false;
+				}
 				if (policy.compat.supportsReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}
@@ -4427,7 +4431,7 @@ export function openAIRawSseObserver(
 				}
 			} catch {}
 		}
-		onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
+		onSseEvent(rawSseEvent(event), model);
 	};
 }
 

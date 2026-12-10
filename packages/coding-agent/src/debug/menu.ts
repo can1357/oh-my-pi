@@ -20,8 +20,8 @@ export const DEBUG_TOOLS = [
 	{ id: "protocols", label: "Test: terminal protocols", detail: "Styling, links, text sizing, graphics, notify" },
 	{
 		id: "request",
-		label: "View: live provider request",
-		detail: "Follow the current request's phase, timing, retries and headers",
+		label: "View: live provider requests",
+		detail: "Every agent's current request: phase, timing, retries and headers",
 	},
 	{ id: "raw-sse", label: "View: raw SSE stream", detail: "Show live provider SSE frames" },
 	{

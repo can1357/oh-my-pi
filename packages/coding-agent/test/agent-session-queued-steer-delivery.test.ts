@@ -381,7 +381,8 @@ describe("AgentSession queued steer delivery", () => {
 				await session.steer("change direction");
 				releaseTool();
 				await withTimeout(preparing.promise, 2_000, "steered call was not prepared");
-				expect(session.hasInterruptibleInput).toBe(true);
+				// On its way into the prepared request: an empty Enter leaves it, a plain abort still answers it.
+				expect(session.hasInterruptibleInput).toBe(false);
 				const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL });
 				releasePreparation.resolve();
 				await withTimeout(interrupt, 2_000, "interrupt did not finish");
@@ -403,6 +404,55 @@ describe("AgentSession queued steer delivery", () => {
 			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 		});
 	}
+
+	it("a second empty Enter while the interrupt's continuation prepares its request does not interrupt it again", async () => {
+		const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
+		const tool = pauseTool(session);
+		const ctx = createInteractiveModeContext({
+			session,
+			sessionManager: session.sessionManager,
+			withLocalSubmission: async (_text, submit) => submit(),
+			hasActiveBtw: () => false,
+			hasActiveOmfg: () => false,
+			isGuidedGoalInterviewActive: () => false,
+		});
+		new InputController(ctx).setupEditorSubmitHandler();
+		const preparing = Promise.withResolvers<void>();
+		const releasePreparation = Promise.withResolvers<void>();
+		let held = false;
+		const run = session.prompt("start");
+		await tool.started();
+		// A gate runs once the continuation has taken the steer off the queue, before its request opens.
+		session.agent.addBeforeModelCall(async () => {
+			if (held) return undefined;
+			held = true;
+			preparing.resolve();
+			await releasePreparation.promise;
+			return undefined;
+		});
+		try {
+			await ctx.composer.onSubmit?.("change direction", ["change direction"]);
+			const first = ctx.composer.onSubmit?.("", []);
+			await withTimeout(preparing.promise, 2_000, "the continuation was not prepared");
+			// The steer is already on its way into this request: interrupting would only restart it.
+			const second = ctx.composer.onSubmit?.("", []);
+			releasePreparation.resolve();
+			await withTimeout(Promise.all([first, second]), 2_000, "the Enters did not settle");
+			await withTimeout(session.waitForIdle(), 2_000, "queued input did not finish");
+			await run;
+		} finally {
+			releasePreparation.resolve();
+		}
+
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 1)).toContain("change direction");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		// The first Enter's interrupt marker only: a second interrupt would add another and restart the request.
+		const interrupted = session.agent.state.messages.filter(
+			message => message.role === "assistant" && message.stopReason === "aborted" && message.content.length === 0,
+		);
+		expect(interrupted).toHaveLength(1);
+	});
 
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {
 		const { session } = createSession(["host answer"]);

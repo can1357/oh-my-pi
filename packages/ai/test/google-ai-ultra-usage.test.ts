@@ -43,6 +43,7 @@ describe("Google AI Ultra plan usage", () => {
 		);
 		const byModel = new Map(report?.limits.map(limit => [limit.scope.modelId, limit]));
 		expect([...byModel.keys()].sort()).toEqual(["gemini-4-hydrogen", "gemini-4-neon"]);
+		expect(byModel.get("gemini-4-neon")?.label).toBe("Neon");
 		expect(byModel.get("gemini-4-neon")?.amount.usedFraction).toBeCloseTo(0.001, 6);
 		expect(byModel.get("gemini-4-neon")?.status).toBe("ok");
 		expect(byModel.get("gemini-4-neon")?.window?.resetsAt).toBe(Date.parse(RESET));
