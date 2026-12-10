@@ -1166,6 +1166,18 @@ export declare class VcsGitRepo {
   submodulePaths(signal?: unknown | undefined | null): Promise<Array<string>>
   /** Read blob bytes. */
   showBlob(spec: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
+  /** Inspect a single entry in the tree at `rev` without reading blob bytes. */
+  treeEntryInfo(rev: string, path: string, signal?: unknown | undefined | null): Promise<VcsTreeEntryInfo | undefined | null>
+  /**
+   * List immediate children of a directory inside the tree at `rev`, sorted
+   * by name.
+   */
+  readTreeDir(rev: string, dirPath: string, signal?: unknown | undefined | null): Promise<Array<VcsTreeDirEntry>>
+  /**
+   * Read a blob or symlink target inside the tree at `rev`, optionally capped
+   * at `maxBytes`.
+   */
+  readTreeBlob(rev: string, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
   /** Write bytes as a blob and return its full object id. */
   writeBlob(data: Uint8Array, signal?: unknown | undefined | null): Promise<string>
   /**
@@ -5997,6 +6009,13 @@ export interface VcsStatusSummary {
   untracked: number
 }
 
+/** Immediate child entry of a git tree directory. */
+export interface VcsTreeDirEntry {
+  name: string
+  kind: VcsTreeNodeKind
+  mode: number
+}
+
 /** One blob or symlink of a tree listing. */
 export interface VcsTreeEntry {
   path: string
@@ -6005,6 +6024,20 @@ export interface VcsTreeEntry {
    * `120000`.
    */
   mode: string
+}
+
+/** Metadata for a single entry inside a git tree. */
+export interface VcsTreeEntryInfo {
+  kind: VcsTreeNodeKind
+  size: number
+}
+
+/** Entry kind inside a git tree. */
+export declare enum VcsTreeNodeKind {
+  Blob = 'blob',
+  Tree = 'tree',
+  Symlink = 'symlink',
+  Submodule = 'submodule',
 }
 
 /** Validate hunk selections. */
