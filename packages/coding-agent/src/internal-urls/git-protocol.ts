@@ -215,14 +215,6 @@ function formatNumstat(entries: readonly VcsNumstatEntry[]): string[] {
 	return lines;
 }
 
-function extractPatchSection(showText: string): string {
-	if (showText.startsWith("diff --git ")) return showText;
-	const marker = "\ndiff --git ";
-	const idx = showText.indexOf(marker);
-	if (idx === -1) return "";
-	return showText.slice(idx + 1);
-}
-
 function formatCommitMetadata(details: VcsCommitDetails): string[] {
 	const lines: string[] = [
 		`- Commit: \`${details.sha}\``,
@@ -347,25 +339,14 @@ async function renderPatchSection(
 						"",
 						"## Patch",
 						`Full patch (${formatBytes(patchBytes)}, ${lineCount} lines) saved to \`${artifactUrl}\`.`,
-						`- Search patch: \`grep(pattern="...", path="${artifactUrl}")\``,
-						`- Read patch: \`read(path="${artifactUrl}")\``,
 					],
 					notes: [`Full patch saved to ${artifactUrl}`],
 				};
 			}
 		}
-		const truncated = Buffer.from(patch, "utf8").subarray(0, INLINE_PATCH_BYTES).toString("utf8").trimEnd();
 		return {
-			lines: [
-				"",
-				"## Patch",
-				"```diff",
-				truncated,
-				"```",
-				"",
-				"[Patch truncated at 64 KiB; no artifact store available.]",
-			],
-			notes: ["Patch truncated at 64 KiB"],
+			lines: ["", "[Patch exceeds 64 KiB; stats only.]"],
+			notes: ["Patch omitted: larger than 64 KiB"],
 		};
 	} catch (err) {
 		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
