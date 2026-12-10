@@ -447,6 +447,56 @@ describe("TTSR stream buffers", () => {
 			"Test reminder",
 		);
 	});
+
+	for (const order of ["tool-then-text", "text-then-tool"] as const) {
+		it(`delivers a rule matched by a tool call and by prose of one message once (${order})`, async () => {
+			const { host, followUp } = makeHost();
+			const manager = new TtsrManager({
+				enabled: true,
+				contextMode: "discard",
+				interruptMode: "never",
+				repeatMode: "once",
+			});
+			expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+			const coordinator = new TtsrCoordinator(host, manager);
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: { command: `echo ${CONDITION}` },
+			};
+			const text = { type: "text", text: CONDITION };
+			const toolFirst = order === "tool-then-text";
+			const message = assistantMessage(toolFirst ? [toolCall, text] : [text, toolCall]);
+			const toolIndex = toolFirst ? 0 : 1;
+			const matchTool = () =>
+				coordinator.checkMessageUpdate(
+					update(message, { type: "toolcall_end", contentIndex: toolIndex, partial: message as never, toolCall }),
+				);
+			const matchText = () =>
+				coordinator.checkMessageUpdate(
+					update(message, {
+						type: "text_delta",
+						contentIndex: 1 - toolIndex,
+						delta: CONDITION,
+						partial: message as AssistantMessage,
+					}),
+				);
+
+			coordinator.onAssistantMessageStart();
+			if (toolFirst) {
+				await matchTool();
+				await matchText();
+			} else {
+				await matchText();
+				await matchTool();
+			}
+			coordinator.onAssistantMessageEnd({ ...message, stopReason: "toolUse" } as AssistantMessage);
+			const reminder = coordinator.afterToolCall({ toolCall } as AfterToolCallContext)?.additionalContext;
+
+			expect(followUp.mock.calls.length + (reminder === undefined ? 0 : 1)).toBe(1);
+		});
+	}
 });
 
 /**
