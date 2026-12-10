@@ -82,15 +82,12 @@ function validateBaseUrl(raw: string): string | null {
 export function loadSupermemoryConfig(settings: Settings): SupermemoryConfig {
 	// Without values the startup environment took from project dotenv files (see the module comment);
 	// no project's dotenv files enter the environment after startup.
-	const env = {
-		SUPERMEMORY_BASE_URL: launchTrustedEnv("SUPERMEMORY_BASE_URL"),
-		SUPERMEMORY_API_KEY: launchTrustedEnv("SUPERMEMORY_API_KEY"),
-		SUPERMEMORY_NAMESPACE: launchTrustedEnv("SUPERMEMORY_NAMESPACE"),
-	};
+	const baseUrl = launchTrustedEnv("SUPERMEMORY_BASE_URL");
 	return {
-		baseUrl: validateBaseUrl(env.SUPERMEMORY_BASE_URL?.trim() || DEFAULT_BASE_URL),
-		apiKey: env.SUPERMEMORY_API_KEY?.trim() || null,
-		namespace: validateNamespace(env.SUPERMEMORY_NAMESPACE),
+		// `null`: refused, and the launcher may have held a self-hosted origin; the public one is no substitute.
+		baseUrl: baseUrl === null ? null : validateBaseUrl(baseUrl?.trim() || DEFAULT_BASE_URL),
+		apiKey: launchTrustedEnv("SUPERMEMORY_API_KEY")?.trim() || null,
+		namespace: validateNamespace(launchTrustedEnv("SUPERMEMORY_NAMESPACE") ?? undefined),
 		scoping: cfgSupermemoryScoping.get(settings),
 		autoRecall: cfgSupermemoryAutoRecall.get(settings),
 		autoRetain: cfgSupermemoryAutoRetain.get(settings),

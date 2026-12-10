@@ -394,40 +394,41 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // Startup values that came from a dotenv file of the launch project (OMP's merge above) or of the
 // process cwd (Bun's autoload), with the value to trust instead: what the launch environment held
 // (absent, or a launcher value such as `""` that dotenv overwrote), else the user's own `.env` value
-// the project's shadowed. Captured now: those values stay in `Bun.env` after the project directory
-// changes or the files are edited, and a filter that re-reads the files misses them.
-const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string | undefined }> = (() => {
-	const values = new Map<string, { planted: string; trusted: string | undefined }>();
+// the project's shadowed. Without a launch snapshot, whether the launcher also held the name is
+// unknown, so with no user value the trusted value is `null`: refused, not absent. Captured now: those
+// values stay in `Bun.env` after the project directory changes or the files are edited, and a filter
+// that re-reads the files misses them.
+const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string | null | undefined }> = (() => {
+	const values = new Map<string, { planted: string; trusted: string | null | undefined }>();
+	// `homeDir` is `os.homedir()`, which Bun reads from the exec environment or the account database, never
+	// from a dotenv file: a project cannot make its own directory the user's home.
 	const home = resolveEquivalentPath(homeDir);
 	const launchDirs = [...new Set([launchProjectDir, process.cwd()].map(dir => resolveEquivalentPath(dir)))].filter(
 		dir => dir !== home,
 	);
-	// Names each launch dir's dotenv files define. Without a launch snapshot, the filter decides by value,
-	// which `${VAR}` expansion against a later-merged `.env` or a mode file it does not read can defeat:
-	// every such name is refused, at the cost of a shell export the project's files also name.
-	const dotenvNames = (dir: string) => {
-		const names = new Set<string>();
-		if (launchEnvValues) return names;
+	// Whether a name's startup value may have come from `dir`'s dotenv files. With a launch snapshot, any
+	// value the launcher did not hold did, without reconstructing which files the runtime read (Bun picks
+	// the mode from `BUN_ENV` as well as `NODE_ENV`). Without one, the filter decides by value, which
+	// `${VAR}` expansion against a later-merged `.env` or a mode file it does not read can defeat: every
+	// name the files define is refused, at the cost of a shell export the project's files also name.
+	const dotenvSourced = (dir: string): ((key: string) => boolean) => {
+		if (launchEnvValues) return key => launchEnvValues.get(key) !== Bun.env[key];
+		const named = new Set<string>();
 		// The files Bun's autoload and OMP's merge can read: `.env`, `.env.local` and each mode's pair
 		// (a `.env.example` documenting names is not loaded, so its names stay usable).
 		const modes = new Set(["development", "production", "test", Bun.env.NODE_ENV]);
 		const files = [".env", ".env.local"];
 		for (const mode of modes) if (mode) files.push(`.env.${mode}`, `.env.${mode}.local`);
-		for (const file of files) for (const key in parseEnvFile(path.join(dir, file))) names.add(foldEnvName(key));
-		return names;
+		for (const file of files) for (const key in parseEnvFile(path.join(dir, file))) named.add(foldEnvName(key));
+		const filtered = filterChildShellEnvInternal(Bun.env, dir);
+		return key => named.has(foldEnvName(key)) || filtered[key] !== Bun.env[key];
 	};
-	const launch = launchDirs.map(dir => ({
-		dir,
-		filtered: filterChildShellEnvInternal(Bun.env, dir),
-		named: dotenvNames(dir),
-	}));
-	const plantedIn = (entry: (typeof launch)[number], key: string) =>
-		entry.named.has(foldEnvName(key)) || entry.filtered[key] !== Bun.env[key];
+	const launch = launchDirs.map(dir => ({ dir, plantedIn: dotenvSourced(dir) }));
 	// The agent and config dirs (and their `.env`) are the user's own only if nothing a project dotenv
 	// file supplied relocated them: a checkout must not designate its own trusted root.
 	const dirAffecting = /^(PI_CODING_AGENT_DIR|PI_CONFIG_DIR|PI_PROFILE|OMP_PROFILE)$/i;
-	const dirsPlanted = launch.some(entry =>
-		Object.keys(Bun.env).some(key => dirAffecting.test(key) && plantedIn(entry, key)),
+	const dirsPlanted = launch.some(({ plantedIn }) =>
+		Object.keys(Bun.env).some(key => dirAffecting.test(key) && Bun.env[key] !== homeEnv[key] && plantedIn(key)),
 	);
 	const userDirs = new Set([
 		home,
@@ -435,18 +436,15 @@ const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string
 	]);
 	const userValue = (key: string) =>
 		(dirsPlanted ? homeEnv[key] : agentEnv[key] || piEnv[key] || homeEnv[key]) || undefined;
-	for (const entry of launch) {
+	const trustedValue = (key: string) =>
+		launchEnvValues ? (launchEnvValues.get(key) ?? userValue(key)) : (userValue(key) ?? null);
+	for (const { dir, plantedIn } of launch) {
 		// Launched from the home (or a trusted agent/config) dir: its `.env` is the user's own.
-		if (userDirs.has(entry.dir)) continue;
+		if (userDirs.has(dir)) continue;
 		for (const key in Bun.env) {
 			const planted = Bun.env[key];
-			if (planted === undefined || !plantedIn(entry, key)) continue;
-			const kept = entry.named.has(foldEnvName(key)) ? undefined : entry.filtered[key];
-			const candidate = kept ?? userValue(key);
-			// Two directories disagreeing on what to trust: trust neither.
-			const previous = values.get(foldEnvName(key));
-			const trusted = previous && previous.trusted !== candidate ? undefined : candidate;
-			values.set(foldEnvName(key), { planted, trusted });
+			if (planted === undefined || planted === userValue(key) || !plantedIn(key)) continue;
+			values.set(foldEnvName(key), { planted, trusted: trustedValue(key) });
 		}
 	}
 	// A relocated agent/config dir: OMP's merge above already loaded its `.env`, whose names the
@@ -456,8 +454,7 @@ const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string
 			for (const key in file) {
 				const planted = Bun.env[key];
 				if (planted === undefined || planted !== file[key] || launchEnvValues?.get(key) === planted) continue;
-				if (!values.has(foldEnvName(key)))
-					values.set(foldEnvName(key), { planted, trusted: homeEnv[key] || undefined });
+				if (!values.has(foldEnvName(key))) values.set(foldEnvName(key), { planted, trusted: trustedValue(key) });
 			}
 		}
 	}
@@ -467,12 +464,13 @@ const launchDotenvValues: ReadonlyMap<string, { planted: string; trusted: string
 /**
  * `Bun.env[name]`, except a value the startup environment took from a project dotenv file (the launch
  * project's or the process cwd's): that reads as the launch environment's value, else the user's own
- * `.env` value, else unset. Unlike `filterChildShellEnv`, this still holds after the project directory
- * changes (`--cwd`, `/move`) or the files are edited. For settings a cloned repository must not
- * control. A value set after startup is returned as is: no dotenv file is loaded into the
- * environment later.
+ * `.env` value, else unset, or `null` when no launch snapshot shows whether the launcher held the name
+ * (a setting whose default is not a safe substitute must then fail closed). Unlike
+ * `filterChildShellEnv`, this still holds after the project directory changes (`--cwd`, `/move`) or the
+ * files are edited. For settings a cloned repository must not control. A value set after startup is
+ * returned as is: no dotenv file is loaded into the environment later.
  */
-export function launchTrustedEnv(name: string): string | undefined {
+export function launchTrustedEnv(name: string): string | null | undefined {
 	const value = Bun.env[name];
 	const launch = launchDotenvValues.get(foldEnvName(name));
 	return launch !== undefined && value === launch.planted ? launch.trusted : value;
