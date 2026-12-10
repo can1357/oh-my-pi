@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import { __saveDirsForTests, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import {
 	buildResumeArgv,
 	clearProgramResume,
@@ -296,6 +297,9 @@ describe("--resume-prefix", () => {
 		["a control character", '["tern-kata", "a\nb"]'],
 		["a first word that is not a program", '["-x", "agent"]'],
 		["a first word with a directory separator", '["bin/tern-kata"]'],
+		["a C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
+		["an empty first word", '[""]'],
+		["a first word of '.'", '["."]'],
 		["missing", undefined],
 	])("ignores a prefix that is %s", (_label, raw) => {
 		expect(parseResumePrefix(raw)).toEqual([]);
@@ -308,10 +312,64 @@ describe("--resume-prefix", () => {
 		]);
 	});
 
-	it("limits the whole prefixed command, not only omp's part", () => {
-		const argv = report(["--resume-prefix", JSON.stringify(["wrapper", ...Array.from({ length: 70 }, () => "x")])]);
-		expect(formatResumeReport(argv, "/tmp", SPEC_TOKEN, { pid: 1, time: SPEC_TIME })).toBeUndefined();
-		const wide = report(["--resume-prefix", JSON.stringify(["wrapper", "y".repeat(2100)])]);
-		expect(formatResumeReport(wide, "/tmp", SPEC_TOKEN, { pid: 1, time: SPEC_TIME })).toBeUndefined();
+	it("puts --profile after the kept flags and leaves the prefix flag out", () => {
+		const restoreDirs = __saveDirsForTests();
+		try {
+			setProfile("work");
+			expect(report(["--resume-prefix", json, "--profile", "other", "--model", "opus"])).toEqual([
+				...prefix,
+				...base,
+				"--restore",
+				path.resolve("/tmp/s.jsonl"),
+				"--model",
+				"opus",
+				"--profile",
+				"work",
+			]);
+		} finally {
+			restoreDirs();
+		}
+	});
+});
+
+describe("--resume-prefix report limits", () => {
+	let writes: string[];
+	let restoreTerminal: () => void;
+	let prevToken: string | undefined;
+
+	beforeEach(() => {
+		resetProgramResumeForTests();
+		prevToken = process.env[OSC_7577_TOKEN_ENV];
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		({ writes, restore: restoreTerminal } = captureTerminalWrites());
+	});
+
+	afterEach(() => {
+		resetProgramResumeForTests();
+		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
+		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
+		restoreTerminal();
+	});
+
+	// The prefix alone fits the limit; only prefix + omp + `--restore <file>` + flags is over it.
+	it.each([
+		["entry count", ["wrapper", ...Array.from({ length: 61 }, () => "x")], "/tmp/s.jsonl"],
+		["bytes", ["wrapper", "y".repeat(900)], `/tmp/${"a".repeat(700)}.jsonl`],
+	])("clears the record when the prefixed command is over the %s limit", (_label, prefixWords, longSession) => {
+		const state = { sessionFile: undefined as string | undefined };
+		initProgramResume({
+			sessionFile: () => state.sessionFile,
+			cwd: () => "/tmp/work-a",
+			baseCmd: () => ["/usr/local/bin/omp"],
+			launchArgs: () => ["--resume-prefix", JSON.stringify(prefixWords)],
+			nowSeconds: () => SPEC_TIME,
+		});
+		expect(writes).toHaveLength(1);
+		expect(parseOsc7577(writes[0], SPEC_TOKEN).clear).toBeUndefined();
+
+		state.sessionFile = longSession;
+		reportProgramResume();
+		expect(writes).toHaveLength(2);
+		expect(parseOsc7577(writes[1], SPEC_TOKEN).clear).toBe("1");
 	});
 });

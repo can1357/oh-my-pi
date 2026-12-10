@@ -42,7 +42,8 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
  * Value flags that keep the frame valid; the value follows as the next token or
  * after `=`. `-e`/`--extension` only registers a path and the extension loads
  * later (issue #20158); `--config` overlays are checked once read
- * (`overlaysKeepPrepaint`); `--prepaint` picks the mode.
+ * (`overlaysKeepPrepaint`); `--prepaint` picks the mode; `--resume-prefix` carries a launcher's
+ * argv words for the resume report and cannot change the first frame.
  */
 const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"-e": true,
