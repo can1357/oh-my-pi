@@ -6,7 +6,7 @@ import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-mo
 const DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash";
 
 describe("provider endpoint type (models.yml `type`)", () => {
-	const fx = useRegistryFixture("@pi-test-endpoint-type-");
+	const fx = useRegistryFixture("pi-test-endpoint-type-");
 	const open = async (providers: Record<string, unknown>, fetch: FetchImpl = offlineFetch) =>
 		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
 			fetch,
@@ -192,7 +192,7 @@ describe("provider endpoint type (models.yml `type`)", () => {
 });
 
 describe("provider endpoint type detection", () => {
-	const fx = useRegistryFixture("@pi-test-endpoint-detection-");
+	const fx = useRegistryFixture("pi-test-endpoint-detection-");
 	const HOST = "http://gpu.example.invalid:8000";
 	const vllmListing = {
 		object: "list",

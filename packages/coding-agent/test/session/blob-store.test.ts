@@ -10,7 +10,7 @@ describe("BlobStore", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("creates the store on demand, never republishes same content, refreshes stale mtimes, repairs torn blobs", async () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-dedupe-");
+		using tempDir = TempDir.createSync("omp-blob-store-dedupe-");
 		const store = new blobs.BlobStore(path.join(tempDir.path(), "blobs"));
 		const { path: blobPath } = store.putSync(data);
 		expect(fs.readFileSync(blobPath)).toEqual(data);
@@ -37,7 +37,7 @@ describe("BlobStore", () => {
 	});
 
 	it("never leaves a partial blob at its hash path when a write is interrupted", () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-interrupted-");
+		using tempDir = TempDir.createSync("omp-blob-store-interrupted-");
 		const realWriteFileSync = fs.writeFileSync;
 		vi.spyOn(fs, "writeFileSync").mockImplementationOnce(
 			(file: fs.PathOrFileDescriptor, written: string | NodeJS.ArrayBufferView) => {
@@ -51,7 +51,7 @@ describe("BlobStore", () => {
 	});
 
 	it("writes a copied display sidecar once without hardlinks and repairs it when torn", () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-sidecar-copy-");
+		using tempDir = TempDir.createSync("omp-blob-store-sidecar-copy-");
 		const store = new blobs.BlobStore(tempDir.path());
 		vi.spyOn(fs, "linkSync").mockImplementation(() => {
 			throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });

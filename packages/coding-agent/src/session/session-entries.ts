@@ -11,10 +11,11 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { CompactionMethod } from "./compaction-methods";
+import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
@@ -461,6 +462,11 @@ export interface PersistedSessionInit {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
+	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
+	 */
+	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -471,6 +477,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
+	mcpServers?: string[];
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
@@ -488,6 +496,8 @@ export interface PersistedSessionInit {
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
+	/** Effective `providers.cacheRetention` for a child with an explicit `task.agentCacheRetentionOverrides` entry. */
+	cacheRetention?: CacheRetentionSettingValue;
 	/** True when the subagent ran inside an isolation worktree: never revivable, transcript-only after park. Absent on older files. */
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */

@@ -9,6 +9,9 @@ import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tu
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { richTextToSpans } from "../../../atoms";
+import { nativeAtomDecoration } from "../../composer/atom-decor";
+import type { AtomDocument } from "../../composer/atom-doc";
 import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { keyLabel } from "../../setup/scenes/choice";
@@ -56,6 +59,26 @@ const STYLE: Record<FormSpanStyle, string> = { code: "code", strong: "strong", e
 /** Form spans as TSP spans. */
 export function tspSpans(spans: readonly FormSpan[]): TspSpan[] {
 	return spans.map(span => (span.style ? { s: STYLE[span.style], t: span.text } : { t: span.text }));
+}
+
+function editorDecor(document: AtomDocument | undefined) {
+	return document?.atoms.length ? document.atoms.map(atom => nativeAtomDecoration(atom)) : undefined;
+}
+
+/** Project only owned chips; a matching glyph/number typed by the user stays in a plain run. */
+function chipSpans(document: AtomDocument | undefined, plainStyle?: string, flatten = false): TspSpan[] | undefined {
+	if (!document?.atoms.length) return undefined;
+	const spans = richTextToSpans(document.toRichText());
+	for (const [i, span] of spans.entries()) {
+		if (span.s) continue;
+		if (plainStyle) span.s = plainStyle;
+		if (flatten) {
+			span.t = span.t.replace(/\s+/g, " ");
+			if (i === 0) span.t = span.t.trimStart();
+			if (i === spans.length - 1) span.t = span.t.trimEnd();
+		}
+	}
+	return spans;
 }
 
 function mask(text: string): string {
@@ -181,6 +204,7 @@ function OpenField(props: {
 					maxLines={4}
 					text={answer.text.text}
 					cursor={answer.text.cursor}
+					decor={editorDecor(answer.document)}
 					onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 					placeholder={answer.text.text === "" && field.placeholder ? field.placeholder : undefined}
 					{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -194,6 +218,7 @@ function OpenField(props: {
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
 				cursor={secret ? 0 : answer.text.cursor}
+				decor={secret ? undefined : editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}
 				{...vimProps(model, { kind: "text", field: index }, answer.text.cursor)}
@@ -224,7 +249,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				? undefined
 				: [
 						{ s: "dim", t: checked ? "  ✎ " : "  ✎ draft · " },
-						{ s: "em", t: note },
+						...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: note }]),
 					];
 		return (
 			<item
@@ -247,7 +272,11 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			<item
 				key="other"
 				role={role}
-				label={typed ? [{ s: "muted", t: "Other: " }, { t: typed }] : [{ t: "Other…" }]}
+				label={
+					typed
+						? [{ s: "muted", t: "Other: " }, ...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }])]
+						: [{ t: "Other…" }]
+				}
 				{...(counts && field.multi ? { icon: "check" } : {})}
 				{...(counts ? { tone: "accent" } : {})}
 			/>,
@@ -271,6 +300,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				placeholder="type your own"
 				text={answer.other.text}
 				cursor={answer.other.cursor}
+				decor={editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "other", field: index }, edit)}
 				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
 			/>,
@@ -290,6 +320,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 					maxLines={dropdown ? 3 : 1}
 					text={note.line.text}
 					cursor={note.line.cursor}
+					decor={editorDecor(note.document)}
 					onEdit={edit => model.edit({ kind: "note" }, edit)}
 					{...vimProps(model, { kind: "note" }, note.line.cursor)}
 				/>
@@ -343,14 +374,27 @@ function foldSummary(model: HtmlFormModel, index: number, field: FormField, key:
 					spans={[{ s: "dim", t: field.placeholder || "type your answer" }]}
 				/>
 			);
-		const text = field.type === "password" ? mask(value) : flattenLine(value);
-		return FoldSummaryNode({ summary: { kind: "answer", text }, nodeKey: key, more: `open:${index}` });
+		const secret = field.type === "password";
+		const text = secret ? mask(value) : flattenLine(value);
+		const spans = secret ? undefined : chipSpans(answer.document, "muted", true);
+		return FoldSummaryNode({ summary: { kind: "answer", text, spans }, nodeKey: key, more: `open:${index}` });
 	}
-	const { pills, note } = model.foldChoice(index);
+	const { pills, note, noteDocument } = model.foldChoice(index);
+	const open = `open:${index}`;
+	const other = answer.otherChosen ? chipSpans(answer.document, undefined, true) : undefined;
 	return FoldSummaryNode({
-		summary: { kind: "pills", pills, ...(note ? { note } : {}) },
+		summary: {
+			kind: "pills",
+			pills: other
+				? pills.map(pill =>
+						pill.act === open ? { ...pill, spans: [{ s: "accent", t: "✓ Other: " }, ...other] } : pill,
+					)
+				: pills,
+			note,
+			noteSpans: chipSpans(noteDocument, "em", true),
+		},
 		nodeKey: key,
-		more: `open:${index}`,
+		more: open,
 	});
 }
 

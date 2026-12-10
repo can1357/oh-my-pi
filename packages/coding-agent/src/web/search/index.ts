@@ -25,6 +25,7 @@ import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
+import { truncateForPrompt } from "../../tools/approval";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -587,6 +588,12 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
+/** Approval prompt rows for a search: the query it would send to a provider. */
+function formatSearchApprovalDetails(args: unknown): string[] {
+	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
+	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+}
+
 /**
  * Web search tool implementation.
  *
@@ -595,6 +602,7 @@ let registryDescription: string | undefined;
 export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
 	readonly approval = "read" as const;
+	readonly formatApprovalDetails = formatSearchApprovalDetails;
 	/** Touches no file: later edits need not wait for the search. */
 	touchedFiles(): readonly string[] {
 		return [];
@@ -648,6 +656,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 	parameters: webSearchSchema,
 
 	approval: "read",
+	formatApprovalDetails: formatSearchApprovalDetails,
 	async execute(
 		toolCallId: string,
 		params: SearchToolParams,

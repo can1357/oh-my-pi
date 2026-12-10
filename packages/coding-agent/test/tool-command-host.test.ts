@@ -296,4 +296,48 @@ describe("createToolCommandHandler after the shell changed directory (#20271)", 
 		expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
 		if (exitCode !== 0) expect(reply.stderr).toContain("--path");
 	});
+
+	it.each([
+		["forwards the shell directory into a cwd marked x-omp-path: cwd", { "x-omp-path": "cwd" }, 0],
+		["keeps refusing a relative path when cwd is unmarked", {}, 2],
+	] as const)("%s", async (_name, marker, exitCode) => {
+		const received: unknown[] = [];
+		const tool: Tool = {
+			name: "runner",
+			label: "Runner",
+			description: "Runs files relative to its cwd.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", ...marker }, paths: { type: "string" } },
+			},
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ran" }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([tool]), toolCallId: "call" });
+		const reply = await handler({ ...request("runner", ["--paths", "a.test.ts"]), cwd: elsewhere });
+		expect(reply.exitCode).toBe(exitCode);
+		expect(received).toEqual(exitCode === 0 ? [{ cwd: elsewhere, paths: "a.test.ts" }] : []);
+	});
+
+	it.each<[string[], string]>([
+		[[], "repository root"],
+		[["--path", "src/index.ts"], "src/index.ts"],
+	])("runs a remote repository tool after cd with argv %j", async (argv, remotePath) => {
+		const remote: Tool = {
+			name: "remote",
+			label: "Remote",
+			description: "Looks up a path in a remote repository.",
+			parameters: { type: "object", properties: { path: { type: "string", "x-omp-path": false } } },
+			async execute(_id, args) {
+				const selected = typeof args === "object" && args !== null && "path" in args ? args.path : undefined;
+				return { content: [{ type: "text", text: `remote:${selected ?? "repository root"}` }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([remote]), toolCallId: "call" });
+		const reply = await handler({ ...request("remote", argv), cwd: elsewhere });
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout).toBe(`remote:${remotePath}\n`);
+	});
 });

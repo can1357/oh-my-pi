@@ -37,7 +37,7 @@ function warpEventSessionIds(writes: readonly unknown[][]): unknown[] {
 
 describe("prepared extension rebinding", () => {
 	it("binds a fresh session extension without evaluating the module again", async () => {
-		await using dir = await TempDir.create("@omp-prepared-extension-");
+		await using dir = await TempDir.create("omp-prepared-extension-");
 		const directory = dir.path();
 		const parentDirectory = path.join(directory, "parent");
 		const childDirectory = path.join(directory, "child");
@@ -85,7 +85,7 @@ describe("prepared extension rebinding", () => {
 	});
 
 	it("rebinds SDK inline factories in in-process children but keeps the Warp bridge on the top-level session", async () => {
-		await using dir = await TempDir.create("@omp-prepared-inline-");
+		await using dir = await TempDir.create("omp-prepared-inline-");
 		const directory = dir.path();
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);

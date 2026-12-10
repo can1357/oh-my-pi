@@ -2,9 +2,62 @@
 
 ## [Unreleased]
 
+## [19.4.11] - 2026-12-10
+
+### Breaking Changes
+
+- `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+
 ### Fixed
 
-- Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text
+- Canary builds now clean up native addon caches left by older releases, as release builds do
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces the `file` field. It identifies the stream as the job’s own output (`output`), a pipeline (`pipe`), or a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can now track and cancel background jobs individually, read their output by absolute line number, and subscribe to output and exit events without keeping the host process alive.
+- The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
+
+### Changed
+
+- The first Gemma 4 token count (`Encoding.Gemma4`) in each process now takes about half as long and increases peak memory usage by less than half as much ([#22322](https://github.com/can1357/oh-my-pi/pull/22322) by [@yaacovcorcos](https://github.com/yaacovcorcos)).
+
+### Fixed
+
+- `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
+- The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal text measurement, slicing, and wrapping to treat `ESC 7`, `ESC 8`, `ESC =`, and `ESC >` as zero-width control sequences.
+- Fixed built-in `touch`, `mkdir`, and `rm` to report the operating system’s actual error message ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `grep`, `sed`, and `nl` to reject backreferences to capture groups in a different branch of a regular expression, matching GNU behavior ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed background scrolling in iPhone Mirroring so it works after a takeover tap and honors requested distances up to 6,000 pixels instead of stopping after one wheel event ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz), [#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed a crash that could affect Cinnamon or GTK 3 apps on the first X11 background click or keypress of a session ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `Process.children`, `Process.killTree`, and `Process.terminate` missing child processes on gVisor (GKE Sandbox) when a thread exited during lookup or the main thread had already exited ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed sloppy-mode edit matching so rules see only the edit text when `*** Find` headers are used.
+- Fixed `highlightCode` freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell occasionally dropping the end of a command’s output on busy systems ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed process substitution and large here-documents failing with “File exists” after an earlier shell process left temporary files behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed an embedded shell issue that could drop output written to a named pipe and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` removing registrations for worktrees that were locked or still pointed to an existing checkout through a relative path ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Shell reads now fail with a clear error if input exceeds 256 MiB, rather than consuming memory indefinitely on an endless stream ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+- Fixed shell commands such as `cp -R` failing on paths with doubled slashes inside a Git worktree ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+- Fixed built-in `lsof` on OverlayFS, including Docker filesystems, to list only processes holding the specified file open or, for a mount root, open files beneath that mount ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `rsync` error reporting to match rsync 3.5.1 when `--keep-dirlinks` encounters a destination directory symlink with mismatched permissions or when a local receiver is stopped with `SIGUSR1` before transfer begins ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar), [#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -2500,104 +2553,4 @@
 - Changed default glob pattern behavior to always use recursive matching for simple patterns instead of requiring explicit `**/` prefix
 - Updated `fileType` filter documentation to clarify that symlinks match file/dir filters based on their target type
 
-## [12.4.0] - 2026-02-14
-
-### Added
-
-- Exported `sanitizeText` function to strip ANSI codes, remove binary garbage, and normalize line endings in text output
-
-## [12.1.0] - 2026-02-13
-
-### Added
-
-- Added `cache` option to `glob()`, `grep()`, and `fuzzyFind()` to enable shared filesystem scan caching
-- Added `invalidateFsScanCache()` function to manually invalidate filesystem scan cache entries
-
-## [11.14.0] - 2026-02-12
-
-### Added
-
-- Added `PtySession` class for PTY-backed interactive command execution with streaming output
-- Added `PtyStartOptions` interface to configure pseudo-terminal sessions with command, working directory, environment variables, and terminal dimensions
-- Added `PtyRunResult` interface to report command exit code, cancellation, and timeout status
-- Added `write()` method to send raw input to PTY stdin
-- Added `resize()` method to dynamically adjust PTY column and row dimensions
-- Added `kill()` method to force-terminate active commands
-
-## [11.3.0] - 2026-02-06
-
-### Added
-
-- OSC 52 fallback for clipboard operations over SSH/mosh connections
-- Termux support with `termux-clipboard-set` integration
-- Headless environment guards to prevent clipboard errors when no display server is available
-- Async clipboard API with improved error handling and fallback strategies
-
-### Changed
-
-- OSC 52 clipboard emission now only occurs in real terminal environments (when stdout is a TTY), preventing unnecessary output in piped or headless contexts
-- Improved error handling for OSC 52 writes to gracefully handle EPIPE errors when stdout is closed or piped to processes that exit early
-- Clipboard functions now return promises for better async handling
-- Native clipboard operations are now best-effort with graceful degradation
-
-## [11.0.0] - 2026-02-05
-
-### Removed
-
-- Removed legacy type aliases `WasmMatch` and `WasmSearchResult`
-
-## [10.6.0] - 2026-02-04
-
-### Changed
-
-- Added separate grep context before/after options in bindings
-
-## [10.2.2] - 2026-02-02
-
-### Added
-
-- Exported `getWorkProfile` function and `WorkProfile` type for work profiling capabilities
-
-## [10.2.0] - 2026-02-02
-
-### Breaking Changes
-
-- Replaced `find()` with `glob()` - update imports and function calls
-- Changed file type filtering from string values to `FileType` enum
-- Removed `abortShellExecution()` function - use `Shell.abort()` method instead
-- Removed `RequestOptions` parameter from `htmlToMarkdown()` - pass options directly
-
-### Added
-
-- Added `glob()` function for file discovery with glob pattern matching and .gitignore support
-- Added `Cancellable` interface for timeout and abort signal support across async operations
-- Added `FileType` enum to filter glob results by file type (File, Dir, Symlink)
-- Added `signal` parameter to shell operations for cancellation via AbortSignal
-
-### Changed
-
-- Renamed `find()` to `glob()` for file discovery operations
-- Renamed `FindMatch` to `GlobMatch` and `FindOptions` to `GlobOptions`
-- Moved timeout and abort signal handling into unified `Cancellable` interface across grep, glob, and shell modules
-- Updated `Shell.abort()` to accept optional abort reason parameter
-- Simplified `htmlToMarkdown()` signature by removing `RequestOptions` parameter
-
-### Removed
-
-- Removed `RequestOptions` type and `wrapRequestOptions()` utility function
-- Removed `abortShellExecution()` function; use `Shell.abort()` instead
-- Removed `executionId` parameter from `ShellExecuteOptions`
-
-## [10.1.0] - 2026-02-01
-
-### Breaking Changes
-
-- Changed `executionId` parameter type from `string` to `number` in `abortShellExecution()` and `ShellExecuteOptions`
-- Removed `sessionKey` field from `ShellExecuteOptions`
-
-### Added
-
-- Added `getWorkProfile()` function to retrieve work scheduling profiling data from a circular buffer of recent activity
-- Added `WorkProfile` type with folded stack format, markdown summary, SVG flamegraph, and sample metrics for profiling results
-
-Older entries are archived in [packages/natives/CHANGELOG.md@ca0e0fc19bdb](https://github.com/can1357/oh-my-pi/blob/ca0e0fc19bdb3e44c59609fae85c589b264229dc/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@9aaa2a220882](https://github.com/can1357/oh-my-pi/blob/9aaa2a220882a7d1f7edfb7f4ab3f4ffc90e7028/packages/natives/CHANGELOG.md).
