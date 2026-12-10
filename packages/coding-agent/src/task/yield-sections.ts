@@ -76,7 +76,6 @@ export function assembleYieldResult(
 		item => !isIncrementalYieldType(item.type) && item.data !== undefined,
 	);
 	const complete = completeIndex >= 0 ? yieldItems[completeIndex] : undefined;
-	const later = yieldItems.slice(completeIndex + 1);
 
 	// Sections come ONLY from incremental (array-typed) yields. A string `type`
 	// is a terminal marker, never a section label: folding its data under the
@@ -88,7 +87,8 @@ export function assembleYieldResult(
 	let schemaOverridden = false;
 	let missingData = false;
 	let hasSections = false;
-	for (const item of later) {
+	for (let index = completeIndex + 1; index < yieldItems.length; index++) {
+		const item = yieldItems[index];
 		if (item.status === "aborted") continue;
 		if (!isIncrementalYieldType(item.type)) continue;
 		const overridden = item.schemaOverridden === true;
@@ -117,7 +117,7 @@ export function assembleYieldResult(
 		};
 	}
 
-	// A data-less terminal finalize keeps the accumulated sections.
+	// The sections sent since the last complete result, closed by a data-less finalize or not.
 	if (hasSections) {
 		return {
 			data: sections,
@@ -126,7 +126,7 @@ export function assembleYieldResult(
 		};
 	}
 
-	const terminal = later.findLast(item => !isIncrementalYieldType(item.type));
+	const terminal = yieldItems.findLast((item, index) => index > completeIndex && !isIncrementalYieldType(item.type));
 	if (!terminal) return undefined;
 	return {
 		data: terminal.data,
