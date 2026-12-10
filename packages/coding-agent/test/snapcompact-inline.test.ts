@@ -9,6 +9,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -282,6 +283,18 @@ describe("SnapcompactInlineTransformer", () => {
 		expect(piNative.messages[1]).toBe(context.messages[1]);
 		const prefixedCarbon = await transformer().transform(context, { ...carbonModel, id: "acme/gemini-4-carbon" });
 		expect(prefixedCarbon.messages[1]).toBe(context.messages[1]);
+		const previousHooks = getProviderHooks(carbonModel.provider);
+		setProviderHooks(carbonModel.provider, {
+			stream: () => {
+				throw new Error("unused");
+			},
+		});
+		try {
+			const hooked = await transformer().transform(context, carbonModel);
+			expect(hooked.messages[1]).toBe(context.messages[1]);
+		} finally {
+			setProviderHooks(carbonModel.provider, previousHooks);
+		}
 		const neonModel = getBundledModel("google-ai-ultra", "gemini-4-neon")!;
 		const neon = await transformer().transform(context, neonModel);
 		expect(neon.messages[1]).toBe(context.messages[1]);
