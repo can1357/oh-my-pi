@@ -68,7 +68,7 @@ BLOCKING agents return inline.
   - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
 {% endif %}
 {% if structured %}
-- `schemaMode`: default permissive warns after retries; strict fails.
+- `schemaMode`: default {% if strictSchemaDefault %}strict fails after retries; permissive warns{% else %}permissive warns after retries; strict fails{% endif %}.
 {% endif %}
 {% if isolationEnabled %}
 {% if applyIsolatedChanges %}
