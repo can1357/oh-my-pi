@@ -700,16 +700,15 @@ function scanBranchRegions(
 		};
 	}
 
-	// Tokens of all entries strictly more recent than index i.
+	// Tokens of all entries strictly more recent than index i, from the boundary on. Entries
+	// before it are neither sent nor shaken, so they are never counted: on a long session they
+	// outweigh the live context many times over, and counting them reloads stowed history.
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const accumulatedAfter = new Array<number>(n);
-	let acc = 0;
 	let totalTokens = 0;
-	for (let i = n - 1; i >= 0; i--) {
-		accumulatedAfter[i] = acc;
-		const tokens = estimateShakeEntryTokens(entries[i], tokenizer);
-		acc += tokens;
-		if (i >= boundaryIndex) totalTokens += tokens;
+	for (let i = n - 1; i >= boundaryIndex; i--) {
+		accumulatedAfter[i] = totalTokens;
+		totalTokens += estimateShakeEntryTokens(entries[i], tokenizer);
 	}
 
 	// Precompute 1-based user turn index, tail anchors, and assistant call owners.
