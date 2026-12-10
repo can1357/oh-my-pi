@@ -20,7 +20,7 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
-	const db = openStore(store);
+	const db = openStore(store, true);
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
 	try {
@@ -57,7 +57,8 @@ export function forkConversation(
 	const forkId = crypto.randomUUID();
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
-		const source = openStore(store);
+		// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
+		const source = openStore(store, false);
 		try {
 			assertIdentity(source, sourceId);
 			source.run("VACUUM INTO ?", [target]);
@@ -110,13 +111,24 @@ export async function deleteConversation(geminiDir: string, id: string): Promise
 }
 
 /**
- * Open an existing agy store for reading. Not `readonly`: when agy exits, SQLite unlinks `-wal`/`-shm`,
- * and Apple's system SQLite cannot rebuild the WAL index on a read-only handle (`SQLITE_CANTOPEN`).
- * Callers only SELECT or `VACUUM INTO` another file, so the source rows are never modified; SQLite may
- * recreate the empty `-wal`/`-shm` sidecars, which `deleteConversation` already removes.
+ * Open an existing agy store for reading: read-only while agy's WAL sidecars exist, as for a live
+ * conversation. Once agy exits, SQLite has unlinked `-wal`/`-shm`, and Apple's system SQLite cannot
+ * rebuild the WAL index on a read-only handle (`SQLITE_CANTOPEN`); only then is the store reopened
+ * read-write so SQLite can recreate it. Callers never modify source rows; on macOS the recreated empty
+ * sidecars stay after close, and agy opens them normally.
  */
-function openStore(store: string): Database {
-	return new Database(store, { create: false });
+function openStore(store: string, queryOnly: boolean): Database {
+	const readonly = new Database(store, { readonly: true, create: false });
+	try {
+		readonly.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+		return readonly;
+	} catch (error) {
+		readonly.close();
+		if (!(error instanceof Error && "code" in error && error.code === "SQLITE_CANTOPEN")) throw error;
+	}
+	const db = new Database(store, { create: false });
+	if (queryOnly) db.run("PRAGMA query_only = ON");
+	return db;
 }
 
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
