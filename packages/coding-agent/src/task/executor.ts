@@ -153,7 +153,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import { endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
+import { endedByDeliberateStop, endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -3347,7 +3347,9 @@ async function driveSessionToResult(
 					await runYieldLadder();
 					if (
 						!monitor.yieldCalled() &&
-						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
+						(monitor.budgetStopRequested() ||
+							session.getLastAssistantMessage()?.stopReason === "error" ||
+							endedByDeliberateStop(session))
 					)
 						break;
 				}
@@ -3355,8 +3357,13 @@ async function driveSessionToResult(
 				// prompting again (mirrors waitForBudgetStop).
 				await awaitAbortable(monitor.waitForYieldTurnStop());
 				const yielded = monitor.yieldCalled();
-				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
-				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
+				// A turn that failed would fail the reminder too, and a deliberate stop must not be restarted:
+				// leave the jobs to settle passively.
+				if (
+					pendingJobs?.mode === "block" &&
+					session.getLastAssistantMessage()?.stopReason !== "error" &&
+					!endedByDeliberateStop(session)
+				) {
 					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
 						const reminder = prompt.render(subagentJobsBlockTemplate, {

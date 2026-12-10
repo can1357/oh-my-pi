@@ -245,7 +245,11 @@ describe("print mode with an output schema", () => {
 		const code = await run(mock, {
 			onSession: session => {
 				// What an extension's `ctx.abort()` does (modes/runtime-init.ts).
-				setTimeout(() => void session.abort({ reason: USER_INTERRUPT_LABEL }), 50);
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "message_start" || event.message.role !== "assistant") return;
+					unsubscribe();
+					void session.abort({ reason: USER_INTERRUPT_LABEL });
+				});
 			},
 		});
 		expect(code).toBe(1);
@@ -257,6 +261,13 @@ describe("print mode with an output schema", () => {
 		const mock = createMockModel({ handler: () => yieldCall("[]") });
 		expect(await run(mock, { schema: { type: "string" } })).toBe(0);
 		expect(stdout.join("")).toBe('"[]"\n');
+	});
+
+	it("decodes a JSON-encoded string when the raw string fails the schema", async () => {
+		const mock = createMockModel({ handler: () => yieldCall('{"a":1}') });
+		const schema = { type: "object", properties: { a: { type: "number" } }, required: ["a"] };
+		expect(await run(mock, { schema })).toBe(0);
+		expect(stdout.join("")).toBe('{"a":1}\n');
 	});
 
 	it("sends no reminder once --max-time has passed between turns", async () => {
