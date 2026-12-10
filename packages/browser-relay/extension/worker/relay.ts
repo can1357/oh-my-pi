@@ -25,7 +25,7 @@ import {
 	type TabSnapshot,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { ownedDebuggerTabs } from "../debugger-ownership";
-import { adoptOrphans, releaseLink } from "./attachments";
+import { adoptOrphans, attachmentEnds, releaseLink } from "./attachments";
 import {
 	type FromNativeHost,
 	NATIVE_HOST,
@@ -205,6 +205,9 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 		const snap = snapshot(tab);
 		if (snap) snapshots.push(snap);
 	}
+	// Chrome can end an attachment while its probe runs; the end count read first shows that it did.
+	const endsBefore = new Map<number, number>();
+	for (const { tabId } of targets) if (tabId !== undefined) endsBefore.set(tabId, attachmentEnds(tabId));
 	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
 	const owned = await ownedDebuggerTabs(targets, (tabId) =>
 		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
@@ -232,8 +235,12 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 		// earlier link posted, and an uncounted hello has the relay apply them all.
 		...(origin.number === undefined ? {} : { tabEventsBeforeSnapshot }),
 		tabs: snapshots,
-		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
-		attachedTabIds: adoptOrphans(owned, origin),
+		// Last, right before the hello goes out: another link may have taken a tab meanwhile. A tab whose attachment
+		// Chrome ended since its probe has nothing left to adopt.
+		attachedTabIds: adoptOrphans(
+			owned.filter(tabId => attachmentEnds(tabId) === endsBefore.get(tabId)),
+			origin,
+		),
 	};
 }
 
