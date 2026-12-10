@@ -59,6 +59,7 @@ import {
 	tableLadders,
 	tableTakeaways,
 } from "./chart-plan";
+import judgeTask from "./judge-task.md" with { type: "text" };
 import { isMonotonic, isNumber, type TableAnalysis, type TableColumn, withMeasures } from "./table-data";
 import type { TableChartRequest } from "../session/transcript/table-chart";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -106,6 +107,7 @@ export async function pickTableChart(request: TableChartRequest, judge: ChainJud
 	const options = { signal: AbortSignal.timeout(PICK_TIMEOUT_MS) };
 	// Every question reads the table and its column types.
 	const state: JudgmentState = {
+		task: judgeTask.trimEnd(),
 		table: request.markdown.slice(0, MAX_TABLE_CHARS),
 		columns: request.table.columns.map(column => ({ name: column.header, type: columnType(column) })),
 	};
