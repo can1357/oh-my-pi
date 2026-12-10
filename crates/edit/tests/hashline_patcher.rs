@@ -199,6 +199,31 @@ async fn unseen_reply_shows_the_rows_around_the_anchor_and_counts_them_as_read()
 }
 
 #[tokio::test]
+async fn unseen_range_ending_at_trailing_newline_can_be_retried() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = "one\ntwo\nthree\n";
+	workspace.write("a.txt", text);
+	let tag = workspace.snapshot("a.txt", text, Some(&[1]));
+	let args = json!({ "input": format!("[a.txt#{tag}]\nPUT 2.=4:\n+changed\n") });
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&args, &writer)
+		.await
+		.expect_err("the range was never displayed")
+		.to_string();
+	assert!(error.contains("resend the edit unchanged"), "{error}");
+	assert!(error.contains("\n*4:\n"), "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(text));
+
+	workspace
+		.apply_json(&args, &writer)
+		.await
+		.expect("one reveal should cover the range, including its trailing newline anchor");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("one\nchanged\n"));
+}
+
+#[tokio::test]
 async fn tag_from_a_mismatch_reply_covers_only_the_rows_it_displayed() {
 	let mut workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.config.enforce_seen_lines = true;
