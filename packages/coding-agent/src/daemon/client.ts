@@ -11,8 +11,20 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
-import { hasFsCode, isEacces, isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import {
+	filterChildShellEnv,
+	hasFsCode,
+	isEacces,
+	isEexist,
+	isEnoent,
+	isPidAlive,
+	logger,
+	postmortem,
+	toError,
+	withTimeout,
+} from "@oh-my-pi/pi-utils";
+import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
+import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -190,7 +202,9 @@ function dial(): Promise<IpcConnection> {
  * {@link readOrCreateToken} before any spawn). It outlives this process and
  * serves every project, so it never inherits this process's cwd: on Windows a
  * running process's cwd cannot be removed or renamed. Only the no-host
- * fallback pins a cwd, because its entry path is relative to it.
+ * fallback pins a cwd, because its entry path is relative to it. For the same
+ * reason it starts without the launch project's dotenv values, which every unit
+ * it spawns would otherwise inherit for the daemon's whole life (issue #22264).
  *
  * On Windows a detached `Bun.spawn` still leaves the child in every job object
  * this process is in, and a terminal host that terminates its job on close
@@ -201,7 +215,7 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });
@@ -474,7 +488,14 @@ class DaemonConnection implements DaemonClient {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
-		const conn = this.#link?.conn;
+		return this.#sendRequest(this.#link?.conn, operation, signal);
+	}
+
+	async #sendRequest<O extends DaemonOp>(
+		conn: IpcConnection | undefined,
+		operation: O,
+		signal?: AbortSignal,
+	): Promise<DaemonResult<O["op"]>> {
 		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
 		const id = crypto.randomUUID();
@@ -771,7 +792,8 @@ class DaemonConnection implements DaemonClient {
 	async #upgrade(link: Link, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
 		try {
-			const result = await this.#request({ op: "upgrade" });
+			// This upgrade is part of connecting; waiting for a connection here would await itself.
+			const result = await this.#sendRequest(link.conn, { op: "upgrade" });
 			// The daemon stays, nothing closes: it does not consider this build newer, or it is busy.
 			if (!result.reexec) {
 				if (upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
@@ -781,11 +803,14 @@ class DaemonConnection implements DaemonClient {
 			// Another client's upgrade is under way, or the daemon dropped the connection before answering.
 			logger.debug("Daemon upgrade request ended without an answer", { error: toError(error).message });
 		}
-		const closed = await Promise.race([link.closed.then(() => true), Bun.sleep(START_TIMEOUT_MS).then(() => false)]);
-		if (!closed) {
-			logger.warn("The omp daemon did not restart after an upgrade request; keeping the older build", {
-				build: link.welcome.daemon.build,
-			});
+		try {
+			await withTimeout(
+				link.closed,
+				START_TIMEOUT_MS,
+				"The omp daemon did not restart after an upgrade request; keeping the older build",
+			);
+		} catch (error) {
+			logger.warn(toError(error).message, { build: link.welcome.daemon.build });
 			return link;
 		}
 		// A re-exec keeps the PID and comes back on the same endpoint; spawning now could
@@ -832,7 +857,7 @@ class DaemonConnection implements DaemonClient {
 		this.#upgradeRetryTimer = setTimeout(() => {
 			this.#upgradeRetryTimer = undefined;
 			if (this.#closed || this.#link !== link || link.conn.closed) return;
-			this.#request({ op: "upgrade" }).then(
+			this.#sendRequest(link.conn, { op: "upgrade" }).then(
 				result => {
 					if (result.reexec) {
 						// The daemon closes this link; the next connection meets the successor.

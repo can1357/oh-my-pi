@@ -151,10 +151,10 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - `num_search_results` controls upstream API breadth only in API-key mode. `limit` is preserved separately as `num_results` and slices returned `sources` after parsing in both auth modes.
       - Output may include `answer`, `sources`, `citations`, `usage`, `model`, `requestId`, `authMode`.
    - **Gemini** — `packages/coding-agent/src/web/search/providers/gemini.ts`
-      - Availability: a Google Developer API key.
-      - Querying: SSE `streamGenerateContent` with Google Search grounding at the selected model's endpoint. Auth uses the model-registry resolver. HTTP retries use up to four attempts with exponential/server-provided delays capped at five minutes, bounded by the transport signal.
-      - Model: the selected `web` candidate (`google/…` chat model).
-      - `max_tokens` and `temperature` pass through as `generationConfig.maxOutputTokens` / `generationConfig.temperature`.
+      - Availability: a Google Developer API key, or a Google AI Ultra plan login (`google-ai-ultra`).
+      - Querying: SSE `streamGenerateContent` with Google Search grounding at the selected model's endpoint. Google AI Ultra models instead stream `interactions:createPerUserQuota` with the `google_search` tool, billed to the plan's monthly allowance; their `url_citation` annotations become sources and citations (offsets are UTF-8 bytes), and refusals carry the plan's own error copy. Auth uses the model-registry resolver. HTTP retries use up to four attempts with exponential/server-provided delays capped at five minutes, bounded by the transport signal; on the plan, a 429 for a spent allowance is not retried.
+      - Model: the selected `web` candidate (`google/…` chat model). A `google-ai-ultra` session searches on its `webSearchModel`, Gemini 3.5 Flash-Lite.
+      - `max_tokens` and `temperature` pass through as `generationConfig.maxOutputTokens` / `generationConfig.temperature`. On the plan, `max_tokens` becomes `generation_config.max_output_tokens`; `temperature` is not sent because the Interactions API has no such field.
       - `limit` and `num_search_results` are collapsed together before dispatch.
       - Output may include `answer`, `sources`, `citations`, `searchQueries`, `usage`, `model`.
    - **Anthropic** — `packages/coding-agent/src/web/search/providers/anthropic.ts`

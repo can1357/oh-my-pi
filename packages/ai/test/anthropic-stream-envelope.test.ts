@@ -905,12 +905,16 @@ describe("anthropic stream envelope handling", () => {
 
 	describe("demoted cross-model reasoning", () => {
 		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
-		// so both replay as text. Opus signed its own turn here: its unsigned block is the turn's own.
+		// so both are demoted. Opus signed its own turn here: its unsigned block is the turn's own.
+		const GEMINI_SPEC = "- `src/migrate.ts:12`: `schemaVersion = 3`";
+		const KIMI_SPEC = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
+		const CODEX_SPEC = "- `src/codex.ts:8`: `batchSize = 64`";
 		const assistant = (
 			api: AssistantMessage["api"],
 			provider: string,
 			id: string,
 			content: AssistantMessage["content"],
+			stopReason: AssistantMessage["stopReason"] = "stop",
 		): AssistantMessage => ({
 			role: "assistant",
 			content,
@@ -925,21 +929,45 @@ describe("anthropic stream envelope handling", () => {
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: "stop",
+			stopReason,
+			timestamp: 0,
+		});
+		const resultOf = (toolCallId: string, text: string) => ({
+			role: "toolResult" as const,
+			toolCallId,
+			toolName: "read",
+			content: [{ type: "text" as const, text }],
+			isError: false,
 			timestamp: 0,
 		});
 		const reasoningContext: Context = {
 			messages: [
 				{ role: "user", content: "Plan the migration", timestamp: 0 },
-				assistant("google-generative-ai", "google", "gemini-3-pro-preview", [
-					{ type: "thinking", thinking: "gemini private plan" },
-					{ type: "text", text: "Gemini answer" },
-				]),
+				assistant(
+					"google-generative-ai",
+					"google",
+					"gemini-3-pro-preview",
+					[
+						{ type: "thinking", thinking: `WHOA!\n${GEMINI_SPEC}` },
+						{ type: "text", text: "Gemini answer" },
+						{ type: "toolCall", id: "toolu_gem", name: "read", arguments: {} },
+					],
+					"toolUse",
+				),
+				resultOf("toolu_gem", "migrate.ts contents"),
 				{ role: "user", content: "Refine it", timestamp: 0 },
-				assistant("anthropic-messages", "kimi-code", "k3", [
-					{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "kimi-signature" },
-					{ type: "text", text: "Kimi answer" },
-				]),
+				assistant(
+					"anthropic-messages",
+					"kimi-code",
+					"k3",
+					[
+						{ type: "thinking", thinking: KIMI_SPEC, thinkingSignature: "kimi-signature" },
+						{ type: "text", text: "Kimi answer" },
+						{ type: "toolCall", id: "toolu_kimi", name: "read", arguments: {} },
+					],
+					"toolUse",
+				),
+				resultOf("toolu_kimi", "index.ts contents"),
 				{ role: "user", content: "Check it", timestamp: 0 },
 				assistant("anthropic-messages", "anthropic", "claude-opus-4-5", [
 					{ type: "thinking", thinking: "opus signed plan", thinkingSignature: "sig_opus" },
@@ -963,59 +991,85 @@ describe("anthropic stream envelope handling", () => {
 			return JSON.stringify(calls[0]?.params);
 		};
 
-		it("reports the other models' reasoning a refused request replayed as text", async () => {
+		it("reports relocated foreign reasoning blocks on a refused request", async () => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client }).result();
+			const result = await streamAnthropic(model, reasoningContext, {
+				client,
+				relocateDemotedReasoning: true,
+			}).result();
 
 			const sent = sentBody(calls);
-			for (const reasoning of ["gemini private plan", "kimi private plan", "opus unsigned note"]) {
+			for (const reasoning of [GEMINI_SPEC, KIMI_SPEC, "opus unsigned note"]) {
 				expect(sent).toContain(reasoning);
 			}
+			expect(sent).not.toContain("WHOA");
 			expect(result.errorMessage).toBe("Refusal (reasoning_extraction)");
 			expect(result.demotedReasoningBlocks).toBe(2);
 		});
 
-		it("leaves other models' reasoning out under omitDemotedReasoning and keeps a turn's own", async () => {
+		it.each([
+			["by default", {}],
+			[
+				"under omitDemotedReasoning despite relocation",
+				{ relocateDemotedReasoning: true, omitDemotedReasoning: true },
+			],
+		])("leaves foreign reasoning out %s and keeps a turn's own", async (_, options) => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client, omitDemotedReasoning: true }).result();
+			const result = await streamAnthropic(model, reasoningContext, { client, ...options }).result();
 
 			const sent = sentBody(calls);
-			expect(sent).not.toContain("gemini private plan");
-			expect(sent).not.toContain("kimi private plan");
-			for (const kept of ["Gemini answer", "Kimi answer", "opus signed plan", "opus unsigned note"]) {
+			expect(sent).not.toContain(GEMINI_SPEC);
+			expect(sent).not.toContain(KIMI_SPEC);
+			for (const kept of [
+				"Gemini answer",
+				"Kimi answer",
+				"migrate.ts contents",
+				"index.ts contents",
+				"opus signed plan",
+				"opus unsigned note",
+			]) {
 				expect(sent).toContain(kept);
 			}
 			expect(result.stopReason).toBe("error");
 			expect(result.demotedReasoningBlocks).toBeUndefined();
 		});
 
-		it("counts and omits reasoning a Codex model wrote as <think> text", async () => {
+		it("counts and omits structured reasoning a Codex model wrote as <think> text", async () => {
 			// Official Codex streams are not healed, so a GPT turn that wrote its reasoning
 			// inline is stored as one text block.
 			const thinkTextContext: Context = {
 				messages: [
 					{ role: "user", content: "Plan the migration", timestamp: 0 },
-					assistant("openai-codex-responses", "openai-codex", "gpt-5.5", [
-						{ type: "text", text: "<think>\ncodex inline plan\n</think>\n\nCodex answer" },
-					]),
+					assistant(
+						"openai-codex-responses",
+						"openai-codex",
+						"gpt-5.5",
+						[
+							{ type: "text", text: `<think>\n${CODEX_SPEC}\n</think>\n\nCodex answer` },
+							{ type: "toolCall", id: "toolu_codex", name: "read", arguments: {} },
+						],
+						"toolUse",
+					),
+					resultOf("toolu_codex", "codex.ts contents"),
 					{ role: "user", content: "Ship it", timestamp: 0 },
 				],
 			};
 
 			const sent = refusingClient();
-			const refused = await streamAnthropic(model, thinkTextContext, { client: sent.client }).result();
-			expect(sentBody(sent.calls)).toContain("codex inline plan");
+			const refused = await streamAnthropic(model, thinkTextContext, {
+				client: sent.client,
+				relocateDemotedReasoning: true,
+			}).result();
+			expect(sentBody(sent.calls)).toContain(CODEX_SPEC);
 			expect(refused.demotedReasoningBlocks).toBe(1);
 
 			const omitted = refusingClient();
-			await streamAnthropic(model, thinkTextContext, {
-				client: omitted.client,
-				omitDemotedReasoning: true,
-			}).result();
+			await streamAnthropic(model, thinkTextContext, { client: omitted.client }).result();
 			const body = sentBody(omitted.calls);
-			expect(body).not.toContain("codex inline plan");
+			expect(body).not.toContain(CODEX_SPEC);
 			expect(body).not.toContain("<think>");
 			expect(body).toContain("Codex answer");
+			expect(body).toContain("codex.ts contents");
 		});
 
 		const thinkTextTurn = (text: string): Context => ({
@@ -1057,7 +1111,10 @@ describe("anthropic stream envelope handling", () => {
 				explanation: null,
 				fallback_credit_token: "fct_carried",
 			});
-			const refused = await streamAnthropic(model, reasoningContext, { client: refusing.client }).result();
+			const refused = await streamAnthropic(model, reasoningContext, {
+				client: refusing.client,
+				relocateDemotedReasoning: true,
+			}).result();
 			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(2);
 
 			// The fallback model replays the frozen body, which carries the same reasoning.

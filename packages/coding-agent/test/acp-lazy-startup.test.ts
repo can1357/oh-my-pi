@@ -9,10 +9,6 @@ import { cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-setting
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
-import {
-	cfgBashAutoBackgroundEnabled,
-	cfgBashAutoBackgroundThresholdMs,
-} from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { type RunRootCommandDependencies, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import {
@@ -23,7 +19,7 @@ import {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgAsyncEnabled, cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -58,7 +54,7 @@ let startupDir: TempDir;
 let startupAuthStorage: AuthStorage;
 
 beforeAll(() => {
-	startupDir = TempDir.createSync("@omp-acp-startup-shared-");
+	startupDir = TempDir.createSync("omp-acp-startup-shared-");
 	startupAuthStorage = createInMemoryAuthStorage();
 });
 
@@ -201,7 +197,7 @@ const writeScope = (dir: string, selector: string) =>
 
 /** An ACP launch from a temp cwd whose `.omp` scope enables `launchSelector`, with runtime credentials `keys`. */
 async function acpLaunch(launchSelector: string | undefined, keys: Record<string, string>) {
-	const dirs = [TempDir.createSync("@omp-acp-launch-")];
+	const dirs = [TempDir.createSync("omp-acp-launch-")];
 	const launch = dirs[0];
 	if (launchSelector) await writeScope(launch.path(), launchSelector);
 	const settings = await Settings.loadIsolated({ cwd: launch.path(), agentDir: launch.join("agent") });
@@ -214,7 +210,7 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 		sessions,
 		/** A workspace dir, scoped to `selector` when given. */
 		async workspace(selector?: string): Promise<string> {
-			const dir = TempDir.createSync("@omp-acp-workspace-");
+			const dir = TempDir.createSync("omp-acp-workspace-");
 			dirs.push(dir);
 			if (selector) await writeScope(dir.path(), selector);
 			return dir.path();
@@ -249,16 +245,10 @@ describe("ACP lazy startup", () => {
 	it("applies schema defaults for ACP background jobs", async () => {
 		const settings = Settings.isolated();
 		const observed = await observeProtocolStartup("acp", settings, () => ({
-			asyncEnabled: cfgAsyncEnabled.get(settings),
 			asyncMaxJobs: cfgAsyncMaxJobs.get(settings),
-			bashAutoBackground: cfgBashAutoBackgroundEnabled.get(settings),
-			bashAutoBackgroundThresholdMs: cfgBashAutoBackgroundThresholdMs.get(settings),
 		}));
 		expect(observed).toEqual({
-			asyncEnabled: true,
 			asyncMaxJobs: 100,
-			bashAutoBackground: true,
-			bashAutoBackgroundThresholdMs: 60000,
 		});
 	});
 
@@ -285,10 +275,7 @@ describe("ACP lazy startup", () => {
 			"todo.enabled": false,
 			"todo.reminders": false,
 			"todo.eager": "always",
-			"async.enabled": false,
 			"async.maxJobs": 7,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 5_000,
 		};
 		for (const mode of ["rpc", "rpc-ui", "acp"] as const) {
 			const settings = Settings.isolated(explicit);
@@ -474,7 +461,7 @@ describe("ACP lazy startup", () => {
 	});
 
 	it("applies CLI runtime API keys after ACP lazy session creation resolves extension models", async () => {
-		using tempDir = TempDir.createSync("@omp-acp-lazy-api-key-");
+		using tempDir = TempDir.createSync("omp-acp-lazy-api-key-");
 		const cwd = tempDir.path();
 		await Bun.write(
 			path.join(cwd, "runtime-provider.ts"),

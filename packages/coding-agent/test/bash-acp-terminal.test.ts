@@ -12,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 // `getShellConfig()` validates that `shellPath` exists (`/bin/bash` does not on Windows);
 // the ACP route only forwards the path to the stubbed client terminal.
-const stubShellDir = TempDir.createSync("@omp-acp-shell-");
+const stubShellDir = TempDir.createSync("omp-acp-shell-");
 const STUB_BASH = stubShellDir.join(process.platform === "win32" ? "bash.exe" : "bash");
 fs.writeFileSync(STUB_BASH, "");
 afterAll(() => stubShellDir.removeSync());
@@ -28,9 +28,6 @@ function makeSession(bridge: ClientBridge): ToolSession {
 		// A fixed bash shell keeps the wrap assertions cross-platform: ACP must reuse the
 		// resolved shell instead of collapsing to `cmd.exe`.
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,
