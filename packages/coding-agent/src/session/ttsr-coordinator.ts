@@ -473,8 +473,16 @@ export class TtsrCoordinator {
 	#addPendingInjections(rules: Rule[], context: TtsrMatchContext, interrupting: boolean): void {
 		const seen = new Set(this.#pendingInjections.map(rule => rule.name));
 		// A deferred notice leaves a rule bucketed on a tool call of this message to that call's
-		// result; an interrupt drops the buckets, so its reminder must carry every match.
-		if (!interrupting) {
+		// result. An interrupt's reminder carries every match instead, so the buckets give theirs up:
+		// a tool that still completes must not deliver the rule ahead of the retry.
+		if (interrupting) {
+			const names = new Set(rules.map(rule => rule.name));
+			for (const [toolCallId, bucket] of this.#perToolInjections) {
+				const kept = bucket.filter(rule => !names.has(rule.name));
+				if (kept.length === 0) this.#perToolInjections.delete(toolCallId);
+				else if (kept.length !== bucket.length) this.#perToolInjections.set(toolCallId, kept);
+			}
+		} else {
 			for (const bucket of this.#perToolInjections.values()) for (const rule of bucket) seen.add(rule.name);
 		}
 		for (const rule of rules) {
