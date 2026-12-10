@@ -10,11 +10,11 @@ Path suffixes:
 - A single non-raw range also shows 1 line before and 3 after (:50-80 shows 49-83).
 - Non-raw reads (comma lists too) may add the open/close line of a cut block; only :raw stays exact.
 {% if IS_HL_MODE %}
-- :raw verbatim without anchors/prefixes (skips folding and the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
+- :raw verbatim without anchors/prefixes (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
 {% elif HAS_LINE_NUMBERS %}
-- :raw verbatim without line prefixes (skips folding and the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
+- :raw verbatim without line prefixes (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
 {% else %}
-- :raw verbatim (skips folding and the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
+- :raw verbatim (skips the display-width limit); combine :2-4:raw or :raw:2-4 for exactly those lines.
 {% endif %}
 
 Sources:

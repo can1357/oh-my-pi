@@ -8,8 +8,10 @@ import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
+import type { EvalDisplayOutput } from "../eval/types";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
 import { evalPreludeSummary, getEnabledEvalPreludes, noteEvalPreludesNamed } from "../eval/preludes";
@@ -26,8 +28,16 @@ import {
 	type StatusEventLog,
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
-import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	findColumnCapped,
+	OutputSink,
+	type OutputSummary,
+	TailBuffer,
+	truncateTail,
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -44,12 +54,7 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
 
-import {
-	cfgEvalAutoBackgroundEnabled,
-	cfgEvalAutoBackgroundThresholdMs,
-	cfgEvalAutoProvision,
-	cfgEvalToolsEnabled,
-} from "../eval/settings";
+import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
@@ -113,8 +118,8 @@ type EvalProxyExecutor = (
 
 /** Largest pretty view (by `JSON.stringify` length) kept in a cell's details; bigger ones show as text only. */
 const MAX_VIEW_JSON_CHARS = 32 * 1024;
-/** Most pretty views kept per cell; the excess shows as text only. */
-const MAX_VIEWS_PER_CELL = 16;
+/** Pretty views' total `JSON.stringify` length kept per cell; the views past it show as text only. */
+const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
 
@@ -273,7 +278,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			py: backends.python,
 			js: backends.js,
 			spawns: depthAllowsSpawning ? (session.getSessionSpawns?.() ?? "*") : false,
-			autoBackgroundEnabled: cfgEvalAutoBackgroundEnabled.get(session.settings),
+			timedPromotion: session.timedPromotion !== false,
 			evalTools: cfgEvalToolsEnabled.get(session.settings),
 			eagerDelegation: sessionDelegationBias(session) === "eager",
 			waitTool: hasWaitTool(session),
@@ -429,33 +434,33 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			runSignal: AbortSignal | undefined,
 			emitUpdate: EmitUpdate | undefined,
 			foreground: () => boolean,
+			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
 		const autoBgManager = session.asyncJobManager;
 		// At the running-job cap, run in the foreground instead of failing until a slot frees up.
-		if (!cfgEvalAutoBackgroundEnabled.get(session.settings) || !autoBgManager || autoBgManager.atCapacity) {
+		if (!autoBgManager || autoBgManager.atCapacity) {
 			return await run(signal, emitToolUpdate, () => true);
 		}
 
-		const thresholdMs = Math.max(0, Math.floor(cfgEvalAutoBackgroundThresholdMs.get(session.settings)));
 		// The cell budget pauses across bridge calls, so a cell may outlive it in wall time.
 		const deadlineSec = timeoutSec === 0 ? undefined : timeoutSec;
-		const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
-			thresholdMs,
-			deadlineSec === undefined ? undefined : deadlineSec * 1000,
-		);
-		const startBackgrounded = autoBackgroundWaitMs === 0;
+		const foregroundWaitMs =
+			session.timedPromotion !== false
+				? resolveAutoBackgroundWaitMs(deadlineSec === undefined ? undefined : deadlineSec * 1000)
+				: undefined;
 
 		const rawLabel = params.title?.trim() || params.code.trim().split("\n", 1)[0] || "eval cell";
 		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
 
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
-		let backgrounded = startBackgrounded;
+		let backgrounded = false;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
+		const journal = new LineJournal();
 
 		const jobId = autoBgManager.register(
 			"eval",
@@ -477,6 +482,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							else emitToolUpdate?.(text, details);
 						},
 						() => !backgrounded,
+						journal,
 					);
 					const finalText =
 						(result.content.find(block => block.type === "text")?.text ?? "") +
@@ -493,30 +499,47 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
+					const settledCellStatus = runSignal.aborted ? ("pending" as const) : ("error" as const);
+					const failedDetails = latestDetails?.cells?.some(cell => cell.status === "running")
+						? {
+								...latestDetails,
+								cells: latestDetails.cells.map(cell =>
+									cell.status === "running" ? { ...cell, status: settledCellStatus } : cell,
+								),
+							}
+						: latestDetails;
+					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
-					showJobFrame(message, latestDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...latestDetails, async: asyncState("failed") });
+					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
+					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
 					throw error;
+				} finally {
+					journal.end();
 				}
 			},
 			{
 				slug: deriveEvalJobSlug(params.title, language),
+				origin: "eval",
+				outputs: runJobOutputs(journal, undefined, ctx?.toolSecrets?.sanitizeText),
 				ownerId: session.getAgentId?.() ?? undefined,
-				foreground: !startBackgrounded,
+				foreground: true,
 				intent: session.getToolCallIntent?.(toolCallId),
 			},
 		);
 
 		const backgroundStartResult = (reason?: string) =>
 			buildBackgroundStartResult(jobId, cell, latestText, latestDetails, deadlineSec, reason);
-		if (startBackgrounded) return backgroundStartResult();
 		// Foreground-backed jobs stay hidden and undelivered until backgroundJob() promotes them.
 		const waitResult = await raceJobSettlement(
 			completion.promise,
-			autoBackgroundWaitMs,
+			foregroundWaitMs,
 			signal,
 			ctx?.toolCall?.steeringSignal,
 		);
+		// A detaching interrupt (`detachTools`) asks a backgroundable cell to keep
+		// running: the detach and the hard abort land in the same tick, so the wait can
+		// still report the abort. The request decides, not which signal won the race.
+		const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
 		switch (waitResult.kind) {
 			case "completed":
 				autoBgManager.releaseForegroundJob(jobId);
@@ -525,14 +548,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
 			case "aborted":
-				autoBgManager.cancel(jobId);
-				autoBgManager.releaseForegroundJob(jobId);
-				throw new ToolAbortError(latestText || "Eval cell aborted");
+				if (!detachRequested) {
+					autoBgManager.cancel(jobId);
+					autoBgManager.releaseForegroundJob(jobId);
+					throw new ToolAbortError(latestText || "Eval cell aborted");
+				}
 		}
 		backgrounded = true;
-		autoBgManager.backgroundJob(jobId);
+		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
-		return backgroundStartResult(waitResult.kind === "steer" ? "incoming message" : undefined);
+		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
 
 	/**
@@ -547,6 +572,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		emitUpdate: EmitUpdate | undefined,
 		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
 		foreground: () => boolean,
+		journal?: LineJournal,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
@@ -554,6 +580,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		const languages = [backend.id];
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
+		const shellNotices: string[] = [];
 		const images: ImageContent[] = [];
 		const replies: string[] = [];
 		const cellResult: EvalCellResult = {
@@ -583,9 +610,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
-			// Diffed once, for the settled card: transcripts draw the changed files after it.
-			const changed = live ? undefined : changes.dispatches();
-			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -612,6 +636,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			maxColumns: resolveOutputMaxColumns(session.settings),
 			onChunk: chunk => {
 				tailBuffer.append(chunk);
+				journal?.push(chunk);
 				if (liveChars !== undefined) liveChars += chunk.length;
 				pushUpdate();
 			},
@@ -660,6 +685,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
+						if (event.op === "run" && typeof event.shellJobNotice === "string")
+							shellNotices.push(event.shellJobNotice);
+						if (event.op === "log" && journal) journal.push(`${String(event.message ?? "")}\n`);
 						recordStatusEvent(cellResult, resolveStatusEvent(event));
 						pushUpdate();
 					},
@@ -673,16 +701,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const durationMs = Date.now() - startTime;
 
 			const cellStatus: StatusEventLog = {};
-			const cellViews: EvalViewEntry[] = [];
+			const cellViews = keptViews(result.displayOutputs);
 			const imageNotes: string[] = [];
+			let loggedLines = 0;
 			for (const output of result.displayOutputs) {
-				if (output.type === "view") {
-					// Views only restyle text already in stdout; dropped ones still show as that text.
-					if (cellViews.length >= MAX_VIEWS_PER_CELL) continue;
-					if (JSON.stringify(output.view).length > MAX_VIEW_JSON_CHARS) continue;
-					const text = sanitizeText(output.text).trim();
-					if (text) cellViews.push({ text, view: output.view });
-				} else if (output.type === "image") {
+				if (output.type === "image") {
 					// Computer frames keep their native input coordinate space: no display resizing.
 					if (output.detail === "original") {
 						images.push(output);
@@ -702,6 +725,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const dimensionNote = formatDimensionNote(resized);
 					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
 				} else if (output.type === "status") {
+					if (output.event.op === "log") loggedLines++;
 					// Kept on the cell only: a call-level copy doubled every persisted event.
 					recordStatusEvent(cellStatus, resolveStatusEvent(output.event));
 				}
@@ -725,26 +749,47 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			const aborted = failed && (result.cancelled || exitCode === undefined);
+			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
+			// open the result, a nonzero exit's notice closes it.
+			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
+			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
+			const logText =
+				loggedLines > 0
+					? formatLogLines(
+							cellStatus.statusEvents ?? [],
+							loggedLines,
+							DEFAULT_MAX_BYTES -
+								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
+								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
+								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
+						)
+					: "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
-				outputText =
-					result.cancelled || exitCode === undefined
-						? cellOutput || result.output || "[aborted]"
-						: [cellOutput, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
+				outputText = [leading, logText, trailing].filter(Boolean).join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
 				outputText =
-					cellOutput ||
+					[cellOutput, logText].filter(Boolean).join("\n\n") ||
 					(images.length > 0
 						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
 			}
 			pushUpdate();
 
+			// A cell need not print sh()'s return value. Its new jobs must still be addressable
+			// from the cell result, without repeating a notice the caller did print.
+			for (const promoted of shellNotices) {
+				if (!outputText.includes(promoted)) outputText += `\n\n${promoted}`;
+			}
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
+			// Transcripts draw changed files only after the settled cell.
+			Object.assign(details, await changes.details());
 			if (failed) details.isError = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
@@ -787,6 +832,36 @@ function buildBackgroundStartResult(
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
 
+/**
+ * The pretty views a cell keeps, in print order. Views only restyle text already in stdout, so a
+ * dropped one still shows as that text: one over {@link MAX_VIEW_JSON_CHARS}, every one past
+ * {@link MAX_CELL_VIEW_JSON_CHARS}, and a `small` one unless a full-size view of its print site is
+ * kept too, so a loop's values render alike.
+ */
+function keptViews(outputs: readonly EvalDisplayOutput[]): EvalViewEntry[] {
+	const sized: { entry: EvalViewEntry; small: boolean; site?: string; chars: number }[] = [];
+	const sites = new Set<string>();
+	for (const output of outputs) {
+		if (output.type !== "view") continue;
+		const chars = JSON.stringify(output.view).length;
+		if (chars > MAX_VIEW_JSON_CHARS) continue;
+		const text = sanitizeText(output.text).trim();
+		if (!text) continue;
+		const small = output.small === true;
+		sized.push({ entry: { text, view: output.view }, small, site: output.site, chars });
+		if (!small && output.site !== undefined) sites.add(output.site);
+	}
+	const kept: EvalViewEntry[] = [];
+	let budget = MAX_CELL_VIEW_JSON_CHARS;
+	for (const { entry, small, site, chars } of sized) {
+		if (small && (site === undefined || !sites.has(site))) continue;
+		budget -= chars;
+		if (budget < 0) break;
+		kept.push(entry);
+	}
+	return kept;
+}
+
 /** `views` with each `text` replaced by the span of `output` showing it (the column cap may have cut it). */
 function placeViews(output: string, views: readonly EvalViewEntry[]): EvalViewEntry[] {
 	let cursor = 0;
@@ -817,4 +892,26 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 		columnTruncatedRange: raw.columnTruncatedRange,
 		columnMax: raw.columnMax,
 	};
+}
+
+const LOG_BLOCK_HEADER = "log():";
+const LOG_BLOCK_OMITTED = prompt.render(evalLogOmittedNotice);
+
+/**
+ * The cell's `log()` lines, so the model reads what the user's status display shows, held to `budgetBytes`. When the
+ * budget or the bounded status log ({@link recordStatusEvent}) left lines out, the block keeps the newest that fit
+ * and says so. Printed text that leaves no room for that line leaves the lines on the user's display only, as on
+ * `main`.
+ */
+function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
+	const messages = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+	const body = messages.join("\n");
+	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
+	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;
+	const marked = `${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}`;
+	// Room for kept lines after the newline that would precede them.
+	const room = budgetBytes - Buffer.byteLength(marked, "utf-8") - 1;
+	if (room < -1) return "";
+	const content = room > 0 ? truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER }).content : "";
+	return content ? `${marked}\n${content}` : marked;
 }

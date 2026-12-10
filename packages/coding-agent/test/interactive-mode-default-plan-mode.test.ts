@@ -316,7 +316,6 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		async function expectRetryableExit(error: string): Promise<void> {
 			await expect(mode.handlePlanModeCommand()).rejects.toThrow(error);
 			expect(mode.planModeEnabled).toBe(true);
-			expect(mode.planModePaused).toBe(false);
 			expect(session.getPlanModeState()?.enabled).toBe(true);
 			expect(session.peekPlanProposalHandler()).toBeDefined();
 			expect(planState()).toEqual(before);
@@ -358,7 +357,6 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.sessionFile).toBe(targetFile);
 		expect(rebuild.calls).toBeGreaterThan(callsBeforeSwitch);
 		expect(mode.planModeEnabled).toBe(false);
-		expect(mode.planModePaused).toBe(false);
 		expect(session.getPlanModeState()).toBeUndefined();
 		expect(session.peekPlanProposalHandler()).toBeUndefined();
 	});
@@ -382,7 +380,6 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.sessionFile).not.toBe(previousFile);
 		expect(session.sessionManager.buildSessionContext().mode).toBe(sessionMode);
 		expect(mode.planModeEnabled).toBe(planning);
-		expect(mode.planModePaused).toBe(false);
 		expect(session.getPlanModeState()?.enabled === true).toBe(planning);
 		expect(session.peekPlanProposalHandler() !== undefined).toBe(planning);
 		expect(session.getActiveToolNames()).toEqual([...tools]);
@@ -398,6 +395,19 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		await init();
 		expect(mode.planModeEnabled).toBe(true);
 		expect(session.model?.id).toBe("claude-sonnet-4-5");
+	});
+
+	it("treats a saved plan pause as off, even with plan enabled by default", async () => {
+		await createHarness({ settings: STARTUP });
+		mode.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+		mode.sessionManager.appendModeChange("plan_paused");
+
+		await init();
+
+		expect(mode.sessionManager.buildSessionContext().mode).toBe("none");
+		expect(session.getPlanModeState()).toBeUndefined();
+		await mode.handlePlanModeCommand();
+		expect(session.getPlanModeState()?.enabled).toBe(true);
 	});
 
 	it("decides startup entry from settings and persisted entries alone, without a TUI", () => {

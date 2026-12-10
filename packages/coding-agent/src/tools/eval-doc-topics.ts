@@ -14,7 +14,7 @@ export interface EvalToolDescriptionOptions {
 	/** Parent spawn policy: `true`/omitted unrestricted, `false`/`""` hides `agent()`, a comma list sets the default. */
 	spawns?: boolean | string | null;
 	/** Advertise auto-backgrounding of long-running cells in the tool prompt. */
-	autoBackgroundEnabled?: boolean;
+	timedPromotion?: boolean;
 	/** Advertise `@tool` / `tool(fn)` and the `tools` spawn option (`eval.tools.enabled`). */
 	evalTools?: boolean;
 	/** Push `workpool()` as the default for independent items (model delegation bias `eager`). Default: false. */
@@ -51,7 +51,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		evalTools: options.evalTools ?? true,
 		eagerDelegation: options.eagerDelegation ?? false,
 		waitTool: options.waitTool ?? true,
-		autoBackgroundEnabled: options.autoBackgroundEnabled ?? false,
+		timedPromotion: options.timedPromotion ?? true,
 		spawns: spawnPolicy.enabled,
 		spawnDefaultAgent: spawnPolicy.defaultAgent,
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,

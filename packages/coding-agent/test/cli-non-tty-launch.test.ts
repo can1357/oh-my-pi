@@ -192,7 +192,7 @@ for (const fixture of cases) {
 	it(
 		fixture.name,
 		async () => {
-			using tmp = TempDir.createSync("@omp-non-tty-");
+			using tmp = TempDir.createSync("omp-non-tty-");
 			const extension = fixture.extension ? ["-e", await writeFlagExtension(tmp, ...fixture.extension)] : [];
 			const { exitCode, stdout, stderr } = await launchWithoutTerminal(tmp, [...extension, ...fixture.args], {
 				extensionDiscovery: fixture.discovery,

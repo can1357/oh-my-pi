@@ -3,13 +3,13 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
-import { assistantMsg } from "./utilities";
+import { assistantMsg, userMsg } from "./utilities";
 
 const UNRENDERABLE = "\u{378}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
@@ -216,6 +216,34 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 			expect(result.errorMessage).toBeUndefined();
 			expect(wait).toHaveBeenCalledWith(waited, expect.anything());
 		}
+	});
+
+	const TRANSPORT_LOST =
+		"Anthropic compaction failed: Connection error: connection lost after 12.5s, after the 5.7MB request body was written to the socket, before any response (ETIMEDOUT).";
+	it.each([
+		// The transport already retried; replaying multiplies its budget while `soft` waits.
+		{ transportRetried: true, remote: [true, false] },
+		// A single-shot transport (V1 `/responses/compact`) did not, so the configured retry still runs.
+		{ transportRetried: false, remote: [true, true] },
+	])("native transport failure with a later method ($transportRetried)", async ({ transportRetried, remote }) => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["remote", "soft"],
+			seed: [userMsg("first question"), assistantMsg("first answer"), userMsg("second question")],
+			settings: { "contextPromotion.enabled": false },
+		});
+		const wait = mockSchedulerWaitWithClock();
+		vi.spyOn(harness.session.agent, "continue").mockResolvedValue();
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(new Error(TRANSPORT_LOST), transportRetried),
+		);
+		harness.triggerThreshold();
+
+		await harness.ended();
+		await harness.session.waitForIdle();
+		expect(harness.compact.mock.calls.map(call => call[0].settings.remoteEnabled)).toEqual([...remote]);
+		expect(wait).toHaveBeenCalledTimes(transportRetried ? 0 : 1);
 	});
 
 	it("surfaces the Anthropic error when no preferred method remains", async () => {

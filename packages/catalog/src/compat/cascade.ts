@@ -584,6 +584,11 @@ export function resolveCascadeCatalogAxis(target: ResolveTarget, axis: string): 
 	return cloneAxisValue(canonicalAxes(target).catalog[axis]);
 }
 
+/** One caller-owned wire assignment, without cloning unrelated policy. */
+export function resolveCascadeWireAxis(target: ResolveTarget, axis: string): unknown {
+	return cloneAxisValue(canonicalAxes(target).wire[axis]);
+}
+
 /** The cached canonical graph is private; every public lookup copies the part it exposes. */
 function canonicalAxes(target: ResolveTarget): ResolvedAxes {
 	if (cascadeMemoBypassDepth > 0)

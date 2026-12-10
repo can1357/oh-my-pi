@@ -15,6 +15,14 @@ const server = Bun.serve({
 				return Response.json({ source: "fixture" }, { headers: cors });
 			case "/text":
 				return new Response("response body", { headers: { "content-type": "text/plain", ...cors } });
+			case "/graphql":
+				return new Response(JSON.stringify({ data: { viewer: "fixture" } }), {
+					headers: { "content-type": "application/graphql; charset=UTF-8", ...cors },
+				});
+			case "/ndjson":
+				return new Response('{"n":1}\n{"n":"é"}\n', {
+					headers: { "content-type": "application/x-ndjson", ...cors },
+				});
 			case "/image":
 				return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), {
 					headers: { "content-type": "image/png", ...cors },
@@ -102,6 +110,23 @@ return { body, seen };`;
 		expect(await call("log", "harStop", { path: harPath })).toBe(harPath);
 		const har = JSON.parse(await Bun.file(harPath).text()) as { log: { entries: unknown[] } };
 		expect(har.log.entries).toHaveLength(2);
+	});
+
+	test("reads GraphQL and NDJSON response bodies as text", async () => {
+		const { run, call } = await openTab("bodies");
+		await call("bodies", "clearRequests");
+		const paths = ["/graphql", "/ndjson"];
+		await run("bodies", fetchAll(paths.map(pathname => `${baseUrl}${pathname}`)));
+		const logged = await call<{ id: string; url: string }[]>("bodies", "requests");
+		const bodies: Record<string, unknown> = {};
+		for (const pathname of paths) {
+			const record = logged.find(request => request.url.endsWith(pathname));
+			bodies[pathname] = (await call<{ body?: unknown }>("bodies", "request", record!.id)).body;
+		}
+		expect(bodies).toEqual({
+			"/graphql": '{"data":{"viewer":"fixture"}}',
+			"/ndjson": '{"n":1}\n{"n":"é"}\n',
+		});
 	});
 
 	test("enforces allowed_domains and logs blocked cross-host fetches", async () => {

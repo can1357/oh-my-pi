@@ -15,7 +15,7 @@ import { createTestImageDescriptions } from "./helpers/image-description";
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 it("describes an @-mentioned image for a text-only model (#16853)", async () => {
-	using dir = TempDir.createSync("@omp-file-mention-vision-");
+	using dir = TempDir.createSync("omp-file-mention-vision-");
 	const imagePath = dir.join("shot.png");
 	await Bun.write(imagePath, Buffer.from(PNG_BASE64, "base64"));
 
