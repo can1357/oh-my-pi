@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -374,55 +374,70 @@ interface IndexFile {
 	cwd: string;
 }
 
-/** Open existing stores as one transaction; absent stores/tables contain nothing to relocate. */
-function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: ReadonlyMap<string, IndexShift>): void {
+/** One statement of an index move. */
+interface IndexWrite {
+	sql: string;
+	args: SQLQueryBindings[];
+}
+
+/**
+ * The writes that relocate the stores' rows; absent stores/tables contain nothing to relocate.
+ * Only reads, so it may run outside the write transaction.
+ */
+function planIndexMoves(
+	db: Database,
+	rebase: MapPath,
+	moveFile: MapPath,
+	shifts: ReadonlyMap<string, IndexShift>,
+): IndexWrite[] {
+	const writes: IndexWrite[] = [];
 	const tableExists = (schema: string, table: string) =>
 		db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== null;
 	for (const table of ["history", "session_recaps"]) {
 		if (!tableExists("history", table)) continue;
-		const paths = db
+		const sql = `UPDATE history.${table} SET cwd = ? WHERE cwd = ?`;
+		for (const { cwd } of db
 			.query<{ cwd: string }, []>(`SELECT DISTINCT cwd FROM history.${table} WHERE cwd IS NOT NULL`)
-			.all();
-		const update = db.query(`UPDATE history.${table} SET cwd = ? WHERE cwd = ?`);
-		for (const { cwd } of paths) {
+			.all()) {
 			const mapped = rebase(cwd);
-			if (mapped !== cwd) update.run(mapped, cwd);
+			if (mapped !== cwd) writes.push({ sql, args: [mapped, cwd] });
 		}
 	}
 	if (tableExists("history", "composer_prediction_offers")) {
-		const update = db.query("UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?");
+		const sql = "UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?";
 		for (const { session_path } of db
 			.query<{ session_path: string }, []>("SELECT DISTINCT session_path FROM history.composer_prediction_offers")
 			.all()) {
 			const mapped = moveFile(session_path);
-			if (mapped !== session_path) update.run(mapped, session_path);
+			if (mapped !== session_path) writes.push({ sql, args: [mapped, session_path] });
 		}
 	}
 	if (tableExists("transcripts", "files")) {
-		const update = db.query(
-			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?",
-		);
+		const sql =
+			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?";
 		for (const row of db.query<IndexFile, []>("SELECT id, path, cwd FROM transcripts.files").all()) {
 			const file = moveFile(row.path);
 			const cwd = rebase(row.cwd);
 			const shift = shifts.get(row.path);
 			if (file !== row.path || cwd !== row.cwd || shift?.delta)
-				update.run(file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id);
+				writes.push({ sql, args: [file, cwd, shift?.end ?? 0, shift?.delta ?? 0, row.id] });
 		}
 	}
 	if (tableExists("composer", "entries")) {
 		// Speculation only: a row the destination already has came from its own last launch and wins.
-		const update = db.query("UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?");
-		const drop = db.query("DELETE FROM composer.entries WHERE project = ?");
 		for (const { project } of db
 			.query<{ project: string }, []>("SELECT DISTINCT project FROM composer.entries")
 			.all()) {
 			const mapped = rebase(project);
 			if (mapped === project) continue;
-			update.run(mapped, project);
-			drop.run(project);
+			writes.push({
+				sql: "UPDATE OR IGNORE composer.entries SET project = ? WHERE project = ?",
+				args: [mapped, project],
+			});
+			writes.push({ sql: "DELETE FROM composer.entries WHERE project = ?", args: [project] });
 		}
 	}
+	return writes;
 }
 
 /** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
@@ -631,8 +646,11 @@ export async function moveProject(
 		for (const [schema, file] of stores) {
 			db.run(`ATTACH DATABASE ? AS ${schema}`, [(await lstat(file)) ? file : ":memory:"]);
 		}
+		// Resolve every stored path before taking the write lock. Under it the plan re-reads the rows,
+		// since other processes may have written since, but rebase answers them from its memo.
+		planIndexMoves(db, rebase, moveFile, shifts);
 		db.run("BEGIN IMMEDIATE");
-		moveIndexes(db, rebase, moveFile, shifts);
+		for (const { sql, args } of planIndexMoves(db, rebase, moveFile, shifts)) db.query(sql).run(...args);
 		markerWritten = true;
 		await fs.promises.writeFile(
 			marker,
