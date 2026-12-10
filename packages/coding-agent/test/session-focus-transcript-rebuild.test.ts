@@ -22,6 +22,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
@@ -851,5 +852,37 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const needle of ["FIRST_NOTE", "SECOND_NOTE", "FIRST_PROMPT", "SECOND_PROMPT"]) {
 			expect(count(ctx, needle)).toBe(1);
 		}
+	});
+});
+
+describe("a focused subagent's shared context", () => {
+	it("opens the subagent's view, above its assignment, and stays out of the main view", async () => {
+		const worker = makeSession([user("AUDIT_THE_PARSER", 2)], false);
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "init",
+			parentId: null,
+			timestamp: new Date(1).toISOString(),
+			systemPrompt: ["rules"],
+			task: "AUDIT_THE_PARSER",
+			tools: ["read"],
+			context: "HARDEN_THE_TOKENIZER before the release.",
+		};
+		worker.session.sessionManager.getEntries = () => [init];
+		const { ctx, focus } = createFixture(undefined, worker);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("shared context");
+
+		await focus.focusAgent("Worker");
+		const view = rendered(ctx);
+		expect(view.indexOf("shared context")).toBeGreaterThan(-1);
+		expect(view.indexOf("shared context")).toBeLessThan(view.indexOf("AUDIT_THE_PARSER"));
+		// Collapsed like the other summaries until the transcript is expanded.
+		expect(view).not.toContain("HARDEN_THE_TOKENIZER");
+		ctx.toolOutputExpanded = true;
+		expect(rendered(ctx)).toContain("HARDEN_THE_TOKENIZER");
+
+		await focus.unfocus();
+		expect(rendered(ctx)).not.toContain("shared context");
 	});
 });
