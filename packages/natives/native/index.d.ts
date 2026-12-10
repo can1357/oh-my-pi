@@ -5834,6 +5834,20 @@ export interface VcsDiffOptions {
    * (a `u32` field would wrap it); values beyond `usize` saturate.
    */
   maxBytes?: number
+  /**
+   * Pre-render input blob memory guard in bytes on the in-process `gix`
+   * renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+   * is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
+   * Ignored on reftable repos, where `git diff` runs in a subprocess and
+   * `maxBytes` caps captured stdout.
+   */
+  maxInputBytes?: number
+  /**
+   * When `true`, individual files whose input blobs exceed `maxInputBytes`
+   * emit a skip notice instead of failing the diff (in-process `gix`
+   * renderer only).
+   */
+  skipLargeFiles?: boolean
 }
 
 /** Discover the repository owning a directory. */

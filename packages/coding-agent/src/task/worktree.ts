@@ -263,11 +263,21 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 	let staged: string;
 	let unstaged: string;
 	try {
-		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes });
+		staged = await repo.diffText({
+			binary: true,
+			cached: true,
+			maxBytes: budgetBytes,
+			maxInputBytes: budgetBytes,
+		});
 		// The renderer's cap and the budget are UTF-8 bytes; a render that
 		// succeeded is at most `budgetBytes` of them, so the remainder is never
 		// negative.
-		unstaged = await repo.diffText({ binary: true, maxBytes: budgetBytes - Buffer.byteLength(staged) });
+		const remainingBudget = budgetBytes - Buffer.byteLength(staged);
+		unstaged = await repo.diffText({
+			binary: true,
+			maxBytes: remainingBudget,
+			maxInputBytes: remainingBudget,
+		});
 	} catch (error) {
 		if (vcs.isVcsError(error) && error.code === "OutputTooLarge") {
 			throw new IsolationBaselineTooLargeError(repoRoot, undefined, budgetBytes);

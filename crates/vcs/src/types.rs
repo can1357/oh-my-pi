@@ -200,29 +200,41 @@ pub struct BlobChange {
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
 	/// Diff the index against HEAD instead of the worktree against the index.
-	pub cached:    bool,
+	pub cached:           bool,
 	/// Base revision; with `head` produces a two-rev diff.
-	pub base:      Option<String>,
+	pub base:             Option<String>,
 	/// Head revision (requires `base`).
-	pub head:      Option<String>,
+	pub head:             Option<String>,
 	/// Restrict to these worktree-relative paths.
-	pub files:     Vec<String>,
+	pub files:            Vec<String>,
 	/// Unified context lines (default 3).
-	pub context:   Option<u32>,
+	pub context:          Option<u32>,
 	/// Include binary patch blocks (`GIT binary patch`) instead of the
 	/// "Binary files differ" placeholder, and carry text that is not UTF-8 in
 	/// such a block too: a text hunk of it would not survive the `String`
 	/// patch, so only the block applies byte-exact.
-	pub binary:    bool,
+	pub binary:           bool,
 	/// Refuse with [`crate::Error::OutputTooLarge`] once the rendered patch
-	/// exceeds this many bytes. Rendering stops at the first change that
-	/// crosses the cap, and a change whose input blobs alone would push the
-	/// buffered total past it is refused from its object headers before any
-	/// content is read. This bounds the patch and the blobs held to render it;
-	/// the change list itself is still proportional to the number of changed
-	/// paths, and a binary change transiently holds a few multiples of its
-	/// input (both blobs, delta, compressed and base85 bodies) while rendering.
-	pub max_bytes: Option<usize>,
+	/// output exceeds this many bytes. Rendering stops at the first change
+	/// that crosses the cap. For pre-render input blob memory guarding, see
+	/// [`Self::max_input_bytes`].
+	pub max_bytes:        Option<usize>,
+	/// Pre-render input blob memory guard in bytes on the in-process `gix`
+	/// renderer before reading blob content.
+	///
+	/// When [`Self::skip_large_files`] is `false` (strict memory budget, e.g.
+	/// isolation baseline capture), refuses with
+	/// [`crate::Error::OutputTooLarge`] if `rendered_so_far + old_blob +
+	/// new_blob > max_input_bytes`. When `true`, skips any individual file
+	/// whose `old_blob + new_blob > max_input_bytes` and continues rendering.
+	/// Ignored on reftable repos (where `git diff` runs in a subprocess and
+	/// [`Self::max_bytes`] caps captured stdout).
+	pub max_input_bytes:  Option<usize>,
+	/// When `false`, exceeding [`Self::max_input_bytes`] returns
+	/// [`crate::Error::OutputTooLarge`]; when `true`, individual files whose
+	/// input blobs exceed [`Self::max_input_bytes`] emit a skip notice and
+	/// rendering continues.
+	pub skip_large_files: bool,
 }
 
 /// Untracked-file reporting mode for status queries.
