@@ -2324,7 +2324,7 @@ function toAdvertisedEffortThinking(
 // keeps the reference/policy ladder plus `requiresEffort`, so thinking-off clamps.
 function mapOpenRouterThinking(
 	entry: OpenAICompatibleModelRecord,
-	spec: ModelSpec<"openrouter">,
+	spec: ModelSpec<"openrouter" | "openai-completions">,
 ): ThinkingConfig | undefined {
 	const reasoning = entry.reasoning;
 	if (!isRecord(reasoning)) return undefined;
@@ -2358,21 +2358,59 @@ export type OpenRouterChatModelsOptions = Partial<
 export function fetchOpenRouterChatModels(
 	options: OpenRouterChatModelsOptions = {},
 ): Promise<ModelSpec<"openrouter">[] | null> {
-	const references = createBundledReferenceMap<"openrouter">("openrouter");
-	return fetchOpenAICompatibleModels({
+	return fetchOpenRouterCompatibleChatModels({
+		...options,
 		api: "openrouter",
 		provider: "openrouter",
 		baseUrl: options.baseUrl ?? OPENROUTER_BASE_URL,
-		apiKey: options.apiKey,
-		timeoutMs: options.timeoutMs,
 		filterModel: entry => Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("tools"),
-		mapModel: (entry, defaults): ModelSpec<"openrouter"> => {
+	});
+}
+
+export function jarbirdModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("jarbird")!;
+	return {
+		providerId: "jarbird",
+		cacheProviderId: resolveModelCacheProviderId("jarbird", { apiKey, baseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		...(apiKey && {
+			fetchDynamicModels: () =>
+				fetchOpenRouterCompatibleChatModels({
+					api: "openai-completions",
+					provider: "jarbird",
+					apiKey,
+					baseUrl,
+					// Jarbird defaults to 100 rows and accepts a positive Int32 limit.
+					query: { output_modalities: "text", limit: "2147483647" },
+					retryWithoutApiKeyOnUnauthorized: false,
+					fetch: config?.fetch,
+				}),
+		}),
+	};
+}
+
+function fetchOpenRouterCompatibleChatModels<TApi extends "openrouter" | "openai-completions">(
+	options: Omit<FetchOpenAICompatibleModelsOptions<TApi>, "mapModel">,
+): Promise<ModelSpec<TApi>[] | null> {
+	const references = createBundledReferenceMap<TApi>(options.provider);
+	return fetchOpenAICompatibleModels({
+		...options,
+		mapModel: (entry, defaults): ModelSpec<TApi> => {
 			const baseModel = mapWithBundledReference(entry, defaults, references.get(defaults.id));
 			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
 			const params = Array.isArray(entry.supported_parameters)
 				? entry.supported_parameters.filter((value): value is string => typeof value === "string")
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
+			const compat: OpenAICompat = {
+				...baseModel.compat,
+				...(!params.includes("tool_choice") && { supportsToolChoice: false }),
+				samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
+			};
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
@@ -2382,6 +2420,7 @@ export function fetchOpenRouterChatModels(
 			return {
 				...baseModel,
 				reasoning: params.includes("reasoning"),
+				...(!params.includes("tools") && { supportsTools: false }),
 				...(thinking !== undefined ? { thinking } : {}),
 				input,
 				cost: {
@@ -2392,14 +2431,10 @@ export function fetchOpenRouterChatModels(
 				},
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
-				compat: {
-					...baseModel.compat,
-					...(!params.includes("tool_choice") && { supportsToolChoice: false }),
-					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
-				},
+				// Both supported APIs author the same OpenAICompat overrides.
+				compat: compat as ModelSpec<TApi>["compat"],
 			};
 		},
-		fetch: options.fetch,
 	});
 }
 
