@@ -1,0 +1,10 @@
+auth "kimchi" {
+	name "Kimchi"
+	login "api-key" {
+		auth-url "https://app.kimchi.dev/settings"
+		instructions "Create or copy your API key from the Kimchi dashboard"
+		prompt "Paste your Kimchi API key" placeholder="castai_v1_..."
+		// The models endpoint requires a key, so it can validate one.
+		validate "models-endpoint" url="https://llm.kimchi.dev/openai/v1/models" label="Kimchi"
+	}
+}

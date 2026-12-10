@@ -1,0 +1,19 @@
+provider "kimchi" {
+	default-model "auto"
+	env "KIMCHI_API_KEY"
+	dynamic-models-authoritative #true
+	// Same-id rows on other hosts may carry different limits or prices.
+	skip-cross-provider-reference-fills #true
+	discovery label="Kimchi"
+
+	// Credential-scoped: one org's model feed must not bake into the shared
+	// bundle, so only the gateway-level router model ships as the fallback.
+	seed api="openai-completions" base-url="https://llm.kimchi.dev/openai/v1" {
+		model "auto" name="Auto" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+	}
+}

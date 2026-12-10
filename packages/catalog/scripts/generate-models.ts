@@ -93,6 +93,7 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
 	"devin",
+	"kimchi",
 	"sambanova",
 	"otari",
 	"modal",
