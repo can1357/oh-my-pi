@@ -882,6 +882,7 @@ describe("compact", () => {
 			frames: base.frames.map((f, i) => (i === 3 ? { ...f, rows: 128 } : f)),
 		});
 		expect(archiveInShape(legacy(archive), resolveShape(model), model)).toBe(false);
+		expect(archiveInShape(archive, resolveShape(devinCarbon), devinCarbon)).toBe(true);
 		expect(archiveInShape(legacy(archive), resolveShape(devinCarbon), devinCarbon)).toBe(false);
 		expect(archiveInShape(legacy(openrouterArchive), resolveShape(openrouterNeon), openrouterNeon)).toBe(false);
 	});
