@@ -15,6 +15,7 @@ import {
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
 	type ExtToRelayMessage,
+	isTabEvent,
 	OVERLAY_PROTOCOL_VERSION,
 	type OverlayInput,
 	PANEL_PROTOCOL_VERSION,
@@ -67,13 +68,45 @@ export interface RelayHandlers {
 	disconnected(): void;
 }
 
+/**
+ * Orders moments that run in different tasks: a tab event or activation firing, and a link's tab read answering. Each
+ * takes the next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came
+ * first.
+ */
+let moment = 0;
+
 /** A link epoch and the extension → relay calls in flight on it. */
 class Link implements RelayLink {
 	readonly calls = new RelayCalls();
+	/** The {@link moment} Chrome answered this link's tab read for its hello; unset until then. */
+	tabsReadAt: number | undefined;
 	#open = true;
+	/** The tab events posted on this link. */
+	#tabEvents = 0;
+
+	/**
+	 * @param number The number this link's `linked` carried, which tags its frames; undefined from an older host, and
+	 * then the link posts untagged frames and an uncounted hello.
+	 */
+	constructor(readonly number: number | undefined) {}
 
 	get open(): boolean {
 		return this.#open;
+	}
+
+	/** Post `message` on `port` under this link; a tab event counts toward its hello. Throws when the port is gone. */
+	postOn(port: chrome.runtime.Port, message: ExtToRelayMessage): void {
+		const line = JSON.stringify(message);
+		const frame: ToNativeHost =
+			this.number === undefined ? { t: "relay", line } : { t: "relay", line, link: this.number };
+		port.postMessage(frame);
+		if (isTabEvent(message)) this.#tabEvents++;
+	}
+
+	/** Chrome answered this link's tab read: mark the moment, and give the tab events the link posted before it. */
+	tabsRead(): number {
+		this.tabsReadAt = ++moment;
+		return this.#tabEvents;
 	}
 
 	/** End the epoch; its pending calls fail with `reason`, and it leaves the tabs it attached. */
@@ -100,9 +133,8 @@ const busyReasons = new Set<string>();
 /** Send `message` to the relay; false while unlinked. */
 export function post(message: ExtToRelayMessage): boolean {
 	if (!link || !hostPort) return false;
-	const frame: ToNativeHost = { t: "relay", line: JSON.stringify(message) };
 	try {
-		hostPort.postMessage(frame);
+		link.postOn(hostPort, message);
 		return true;
 	} catch {
 		// The host is gone; its onDisconnect ends the link.
@@ -152,8 +184,15 @@ async function setBadge(connected: boolean): Promise<void> {
 
 /** The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`). */
 async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
+	// The tab events the link posted before Chrome answered the query are older than its answer. Count them, and mark
+	// the moment, in the answer's own reaction, a microtask: no tab listener can post first, since each runs in a task
+	// of its own.
+	let tabEventsBeforeSnapshot = 0;
 	const [tabs, targets] = await Promise.all([
-		chrome.tabs.query({}),
+		chrome.tabs.query({}).then(tabs => {
+			tabEventsBeforeSnapshot = origin.tabsRead();
+			return tabs;
+		}),
 		chrome.debugger.getTargets(),
 	]);
 	const snapshots: TabSnapshot[] = [];
@@ -184,6 +223,9 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 			chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
 		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
 		panelProtocol: PANEL_PROTOCOL_VERSION,
+		// Only a numbered link counts: an unnumbered one's frames are untagged, so its relay may also get frames an
+		// earlier link posted, and an uncounted hello has the relay apply them all.
+		...(origin.number === undefined ? {} : { tabEventsBeforeSnapshot }),
 		tabs: snapshots,
 		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
 		attachedTabIds: adoptOrphans(owned, origin),
@@ -241,13 +283,19 @@ export function broadcastRelayEvent(message: ExtToRelayMessage): void {
 	for (const send of chatLinks) send(message);
 }
 
-/** Bind browser traffic to an already-open chat port, independently of the discovery relay. */
-export function connectChatRelay(port: chrome.runtime.Port): { receive(line: string): void; close(): void } {
-	const origin = new Link();
+/**
+ * Bind browser traffic to an already-open chat port, independently of the discovery relay. `number` is the one the
+ * port's `linked` carried.
+ */
+export function connectChatRelay(
+	port: chrome.runtime.Port,
+	number: number | undefined,
+): { receive(line: string): void; close(): void } {
+	const origin = new Link(number);
 	const send = (message: ExtToRelayMessage): void => {
 		if (!origin.open) return;
 		try {
-			port.postMessage({ t: "relay", line: JSON.stringify(message) } satisfies ToNativeHost);
+			origin.postOn(port, message);
 		} catch {
 			close();
 		}
@@ -256,21 +304,28 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 		origin.close("chat relay disconnected");
 		chatLinks.delete(send);
 	};
-	void buildHello(origin).then(hello => {
-		if (!origin.open) return;
-		chatLinks.add(send);
-		send(hello);
-	}).catch(() => port.disconnect());
+	// The link hears the browser's events from its start, as the discovery link does: its hello counts the ones posted
+	// before its tab read, and its relay applies the rest after the hello.
+	chatLinks.add(send);
+	void buildHello(origin)
+		.then(hello => {
+			if (!origin.open) return;
+			send(hello);
+		})
+		.catch(() => {
+			close();
+			port.disconnect();
+		});
 	return { receive: line => handleRelayLine(line, origin, send), close };
 }
 
-/** A relay listens for this browser: start a new epoch and say hello. */
-function linked(): void {
+/** A relay listens for this browser: start a new epoch, numbered `number` when the host gave one, and say hello. */
+function linked(number: number | undefined): void {
 	if (link) unlinked("omp relay changed");
 	clearLinkDeadline();
 	reconnectDelay = RECONNECT_MIN_MS;
 	hostError = undefined;
-	const epoch = new Link();
+	const epoch = new Link(number);
 	link = epoch;
 	void setBadge(true);
 	void buildHello(epoch).then((hello) => {
@@ -331,7 +386,7 @@ export function connectRelay(): void {
 		if (hostPort !== port) return;
 		switch (message.t) {
 			case "linked":
-				linked();
+				linked(message.link);
 				return;
 			case "unlinked":
 				unlinked(message.reason);

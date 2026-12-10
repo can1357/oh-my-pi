@@ -132,7 +132,7 @@ export class RpcSessions {
 		port.onMessage.addListener((message: FromNativeHost) => {
 			switch (message.t) {
 				case "linked":
-					relay = connectChatRelay(port);
+					relay = connectChatRelay(port, message.link);
 					return;
 				case "relay":
 					relay?.receive(message.line);

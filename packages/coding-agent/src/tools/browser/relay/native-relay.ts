@@ -1,7 +1,8 @@
 /**
  * The relay half of the native host (`link` ports). Every browser with the extension runs one: the first to bind the
  * relay port leads (serves `server.ts`, links its browser in-process), the rest forward to the leader's `/ext`, and
- * they elect again when the leader goes. The extension hears `linked` per relay (then says hello) and `unlinked`.
+ * they elect again when the leader goes. The extension hears `linked` per relay, with the link's number (then says
+ * hello and tags its frames with that number), and `unlinked`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
@@ -44,6 +45,8 @@ export async function serveRelayLink(port: RelayLinkPort): Promise<void> {
 	const left = Promise.withResolvers<void>();
 	let server: RelayServer | undefined;
 	let upstream: Upstream | undefined;
+	/** The newest link's number on this port, from 1: `linked` carries it, and the extension tags its frames with it. */
+	let linkNumber = 0;
 	let gone = false;
 	let restarting = false;
 
@@ -112,11 +115,13 @@ export async function serveRelayLink(port: RelayLinkPort): Promise<void> {
 	};
 
 	// Extension → relay until the port closes. Messages between links are dropped: the extension says hello again on
-	// the next `linked`.
+	// the next `linked`. So is a frame numbered for an earlier link: the extension posted it before it read
+	// `unlinked`, and the current link's relay would take it, a hello among them, for one of its own. An unnumbered
+	// frame comes from an older extension and goes to the current link, as before.
 	void (async () => {
 		for (let message = await port.next(); message !== null; message = await port.next()) {
-			if (message.t === "relay") upstream?.send(message.line);
-			else port.log(`ignoring ${message.t} on a relay link`);
+			if (message.t !== "relay") port.log(`ignoring ${message.t} on a relay link`);
+			else if (message.link === undefined || message.link === linkNumber) upstream?.send(message.line);
 		}
 		gone = true;
 		upstream?.close();
@@ -138,6 +143,7 @@ export async function serveRelayLink(port: RelayLinkPort): Promise<void> {
 		}
 		pause = RELINK_MIN_MS;
 		upstream = link;
+		linkNumber++;
 		const unpublish =
 			port.port === 0 && server
 				? await publishRelayEndpoint(server.port).catch(error => {
@@ -145,7 +151,7 @@ export async function serveRelayLink(port: RelayLinkPort): Promise<void> {
 						return undefined;
 					})
 				: undefined;
-		port.send({ t: "linked" });
+		port.send({ t: "linked", link: linkNumber });
 		const reason = await link.ended;
 		await unpublish?.();
 		upstream = undefined;

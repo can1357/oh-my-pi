@@ -364,7 +364,11 @@ export type ToNativeHost =
 	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string }
+	/**
+	 * `link`: the number of the link the extension posted it under, from that link's `linked`; the host forwards a
+	 * numbered frame only while its link is current. Absent from older extensions and after an unnumbered `linked`.
+	 */
+	| { t: "relay"; line: string; link?: number }
 	/** Extension → host heartbeat; the host consumes it and never forwards it. */
 	| { t: "ping" };
 
@@ -375,7 +379,8 @@ export type ToNativeHost =
 export type FromNativeHost =
 	| { t: "ready"; pid: number }
 	| { t: "rpc"; line: string }
-	| { t: "linked" }
+	/** `link`: the link's number on this port, from 1, for the extension's `relay` frames; older hosts omit it. */
+	| { t: "linked"; link?: number }
 	| { t: "unlinked"; reason: string }
 	| { t: "relay"; line: string }
 	| { t: "chunk"; relay?: true; id: number; index: number; last: boolean; data: string }
