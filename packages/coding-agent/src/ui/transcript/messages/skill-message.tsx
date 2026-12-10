@@ -13,11 +13,13 @@
  * Terminal look: `omp.skill` (`src/ui/styles/messages/skill.ts`).
  */
 import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { SkillPromptDetails } from "../../../session/transcript/messages";
+import type { RichTextAtom } from "@oh-my-pi/pi-wire";
+import { expandUnwrappedPastes, legacyTextToRichText, richTextToMarkdownView, richTextToSpans } from "../../../atoms";
+import { buildAtomHovercard } from "../atom-hovercard";
+import { skillPromptModelRichText, type SkillPromptDetails } from "../../../session/messages";
 import { cardExpansion } from "../expansion";
-import { chipText, skillChipLabel, termChips } from "./chips";
-import { openableImage } from "./image";
+import { attachmentLinks } from "../image-links";
+import { providerTextView } from "../provider-text";
 
 /** What a skill row shows. */
 export interface SkillMessageProps {
@@ -40,24 +42,41 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 	const name = details?.name?.trim() || "unknown";
 	const token = `/skill:${name}`;
 	const prompt = details?.prompt ?? (details?.args ? `${token} ${details.args}` : token);
-	const label = skillChipLabel(name);
-	// Only the invoked skill becomes a chip: another `/skill:` token the dispatcher ignored stays literal.
-	const display = prompt.replace(new RegExp(`${RegExp.escape(token)}(?![\\w./-])`, "g"), label);
-	const leading = display.startsWith(label) && /^\s*$/.test(display.charAt(label.length));
-	const draft = leading ? display.slice(label.length).trim() : display;
-	const href = details?.path ? openableImage(details.path).href : undefined;
-	const head: TspSpan[] = [
-		href ? { t: label, s: "customMessageLabel strong", href } : { t: label, s: "customMessageLabel strong" },
-	];
+	const skill: RichTextAtom = { type: "skill", name, path: details?.path };
+	// Legacy drafts stored the selector as text. Resolve only the skill the dispatcher actually invoked.
+	const richText =
+		details?.richText ??
+		legacyTextToRichText(prompt, { skillPath: candidate => (candidate === name ? details?.path : undefined) });
+	const prefix = richText[0];
+	const startIndex = typeof prefix === "string" && /^\s*$/.test(prefix) ? 1 : 0;
+	const first = richText[startIndex];
+	const leading = typeof first === "object" && first.type === "skill" && first.name === name;
+	const rest = leading ? richText.slice(startIndex + 1) : undefined;
+	if (rest) {
+		const start = rest[0];
+		const end = rest[rest.length - 1];
+		if (typeof start === "string") rest[0] = rest.length === 1 ? start.trim() : start.trimStart();
+		if (rest.length > 1 && typeof end === "string") rest[rest.length - 1] = end.trimEnd();
+	}
+	const head = richTextToSpans(skill);
+	const label = head[0]?.t;
 	const lines =
 		typeof details?.lineCount === "number"
 			? `${details.lineCount} ${details.lineCount === 1 ? "line" : "lines"}`
 			: undefined;
 	if (lines) head.push({ t: `  ${lines}`, s: "muted" });
-	const text = promptText(props.content);
-	const chips = chipText(draft, {
-		imageLinks: props.imageLinks,
-		skillPath: candidate => (candidate === name ? details?.path : undefined),
+	const promptSource = promptText(props.content);
+	const modelBody = skillPromptModelRichText(promptSource, details);
+	const promptView = modelBody === undefined ? providerTextView(promptSource) : richTextToMarkdownView(modelBody);
+	const text = promptView?.text ?? promptSource;
+	const display = richTextToMarkdownView(expandUnwrappedPastes(attachmentLinks(rest ?? richText, props.imageLinks)), {
+		hovercard: atom =>
+			buildAtomHovercard(atom, {
+				sourcePath:
+					atom.type === "image" || atom.type === "video"
+						? (atom.link ?? props.imageLinks?.[atom.n - 1])
+						: undefined,
+			}),
 	});
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	return (
@@ -70,13 +89,14 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 				...(details?.path ? { path: details.path } : {}),
 				lines,
 				leading,
-				draft: chips.text,
-				chips: termChips(chips.chips),
+				draft: display.text,
+				chips: display.termChips,
 				prompt: text,
+				promptChips: promptView?.termChips,
 				expanded: expanded(),
 			})}
 		>
-			{draft && <md text={draft} />}
+			{display.text && <md text={display.text} marks={display.marks.length ? display.marks : undefined} />}
 			<section
 				key="prompt"
 				head={[{ t: "prompt", s: "muted" }]}
@@ -85,7 +105,7 @@ export function SkillMessage(props: SkillMessageProps): JSXNode {
 				collapsed={() => !expanded()}
 				onToggle={toggle}
 			>
-				{() => expanded() && text && <md text={text} />}
+				{() => expanded() && text && <md text={text} marks={promptView?.marks} />}
 			</section>
 		</card>
 	);

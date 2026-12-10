@@ -24,7 +24,6 @@ function median(values: number[]): number {
 function entries(count: number, revision: number): SubagentEntry[] {
 	return Array.from({ length: count }, (_, index) => ({
 		id: `Agent${index}`,
-		displayId: `Agent${index}`,
 		agent: index % 2 ? "scout" : "task",
 		description: "inspect the current repository state and summarize active tool progress",
 		call: {
