@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionUIDialogOptions,
+	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import {
@@ -15,6 +16,7 @@ import {
 	requestRpcInput,
 	requestRpcSelect,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { presentApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
 type Frame = Record<string, unknown>;
@@ -585,8 +587,54 @@ describe("RPC select, input, and dialog requests", () => {
 			options: options.map(option => (typeof option === "string" ? option : option.label)),
 			...extra,
 		});
+		// A plain select is not a permission prompt: hosts must not see an approval key at all.
+		expect(Object.hasOwn(dialog.frame(), "approval")).toBe(false);
 		dialog.respond({ value: "Deploy" });
 		expect(await result).toBe("Deploy");
+	});
+
+	it.each([undefined, true, false])("select carries approval=true only when set (approval=%p)", async approval => {
+		const dialog = dialogHarness();
+		const result = requestRpcSelect(
+			dialog.pendingRequests,
+			dialog.output,
+			"Action",
+			["Approve", "Deny"],
+			approval === undefined ? undefined : { approval },
+		);
+		const frame = dialog.frame();
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id: frame.id,
+			method: "select",
+			title: "Action",
+			options: ["Approve", "Deny"],
+			...(approval === true ? { approval: true } : {}),
+		});
+		expect(Object.hasOwn(frame, "approval")).toBe(approval === true);
+		dialog.respond({ value: "Approve" });
+		expect(await result).toBe("Approve");
+	});
+
+	it("marks the tool-approval fallback select as an approval on the wire", async () => {
+		const dialog = dialogHarness();
+		const result = presentApproval(
+			{
+				select: (title: string, options: ExtensionUISelectItem[], dialogOptions?: ExtensionUIDialogOptions) =>
+					requestRpcSelect(dialog.pendingRequests, dialog.output, title, options, dialogOptions),
+			},
+			{ full: "Allow tool: bash", compact: "Allow bash" },
+		);
+		expect(dialog.wire()).toEqual({
+			type: "extension_ui_request",
+			id: dialog.frame().id,
+			method: "select",
+			title: "Allow tool: bash",
+			options: ["Approve", "Deny"],
+			approval: true,
+		});
+		dialog.respond({ value: "Approve" });
+		expect(await result).toBe("once");
 	});
 
 	it.each([undefined, true, false])("input carries secret=%p on the wire only when given", async secret => {
