@@ -466,17 +466,20 @@ describe("history:// protocol", () => {
 
 	it("renders the caller-bound branch's full pre-compaction transcript without a disk source", async () => {
 		const branch = currentBranchFixture();
-		const resource = await InternalUrlRouter.instance().resolve("history://current/full", {
-			experimentalContextManagement: true,
-			getSessionBranch: () => branch,
-		});
+		// A query option `history://<id>` does not take is ignored, not read as a transcript view.
+		for (const route of ["history://current/full", "history://current/full?unexpected=true"]) {
+			const resource = await InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => branch,
+			});
 
-		expect(resource.content).toContain("oldest raw request survives");
-		expect(resource.content).toContain("middle raw request survives");
-		expect(resource.content).toContain("latest raw request survives");
-		expect(resource.content).toContain("Entry first-compaction · compaction");
-		expect(resource.content).toContain("Entry window-reset · reset_boundary");
-		expect(resource.sourcePath).toBeUndefined();
+			expect(resource.content).toContain("oldest raw request survives");
+			expect(resource.content).toContain("middle raw request survives");
+			expect(resource.content).toContain("latest raw request survives");
+			expect(resource.content).toContain("Entry first-compaction · compaction");
+			expect(resource.content).toContain("Entry window-reset · reset_boundary");
+			expect(resource.sourcePath).toBeUndefined();
+		}
 	});
 
 	it("reads bare history://current as the caller's own branch when no agent is named current", async () => {
