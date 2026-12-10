@@ -7,6 +7,7 @@ provider "coreweave" {
 	discovery label="CoreWeave Serverless Inference"
 
 	thinking-mode "effort"
+	// Only 1017 rejected property-level anyOf on automatic tool turns; unversioned Flash accepted it.
 	models "deepseek-ai/DeepSeek-V4.1-Flash-1017" {
 		tool-schema-flavor "type-array"
 	}

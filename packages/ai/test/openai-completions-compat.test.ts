@@ -9,7 +9,16 @@ import {
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	ModelSpec,
+	OpenAICompat,
+	Tool,
+	ToolChoice,
+} from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -1093,25 +1102,49 @@ describe("CoreWeave DeepSeek automatic tool schemas", () => {
 		},
 	];
 	const context = userContext("go", { tools });
+	const automatic = { type: ["string", "array"], items: { type: "string" }, description: "tasks" };
 
 	it.each([undefined, "auto"] as const)("preserves item types for tool_choice %s", async toolChoice => {
 		const payload = await capturePayload(model, context, { toolChoice });
 		const props = toolProps(payload, "todo").properties;
-		const expected = { type: ["string", "array"], items: { type: "string" }, description: "tasks" };
-		expect(props.task).toEqual(expected);
-		expect(props.nested).toMatchObject({ items: expected });
+		expect(props.task).toEqual(automatic);
+		expect(props.nested).toMatchObject({ items: automatic });
 		expect(props.constrained).toEqual(constrained);
 		expect(payload.tools?.[0]?.function.strict).toBeUndefined();
 		expect(payload.tool_choice).toBe(toolChoice);
 	});
 
-	it.each(["required", { type: "tool", name: "todo" }] as const)(
-		"leaves forced tool schemas alone: %p",
-		async toolChoice => {
-			const payload = await capturePayload(model, context, { toolChoice });
-			expect(toolProps(payload, "todo").properties.task).toEqual(union);
-		},
-	);
+	it.each<[ToolChoice, unknown]>([
+		["required", "required"],
+		[
+			{ type: "tool", name: "todo" },
+			{ type: "function", function: { name: "todo" } },
+		],
+	])("leaves genuine forced tool schemas alone: %p", async (toolChoice, wireChoice) => {
+		const payload = await capturePayload(model, context, { toolChoice });
+		expect(payload.tool_choice).toEqual(wireChoice);
+		expect(toolProps(payload, "todo").properties.task).toEqual(union);
+	});
+
+	it("uses the automatic dialect when a named force points at a missing tool", async () => {
+		const payload = await capturePayload(model, context, { toolChoice: { type: "tool", name: "missing" } });
+		const props = toolProps(payload, "todo").properties;
+		expect(payload.tool_choice).toBeUndefined();
+		expect(props.task).toEqual(automatic);
+		expect(props.nested).toMatchObject({ items: automatic });
+		expect(props.constrained).toEqual(constrained);
+	});
+
+	it("uses the automatic dialect when an unsupported force downgrades to auto", async () => {
+		const autoOnly = completionsModel({ ...spec, compat: { supportsForcedToolChoice: false } });
+		expect(autoOnly.compat).toMatchObject({
+			toolSchemaFlavor: "type-array",
+			supportsForcedToolChoice: false,
+		});
+		const payload = await capturePayload(autoOnly, context, { toolChoice: { type: "tool", name: "todo" } });
+		expect(payload.tool_choice).toBe("auto");
+		expect(toolProps(payload, "todo").properties.task).toEqual(automatic);
+	});
 
 	it("leaves strict tool schemas alone", async () => {
 		const strict = completionsModel({ ...spec, compat: { supportsStrictMode: true } });

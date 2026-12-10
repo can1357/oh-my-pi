@@ -1,7 +1,7 @@
 import { formatLocalRefPointer, parseLocalRefPointer } from "@oh-my-pi/omptype";
 import { areJsonValuesEqual } from "./equality";
 import { epochNext, once } from "./stamps";
-import { isJsonObject, type JsonObject } from "./types";
+import { isJsonObject, setJsonObjectKey, type JsonObject } from "./types";
 
 export const JSON_SCHEMA_DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema";
 
@@ -60,7 +60,8 @@ function getObjectMap(target: JsonObject, key: string): JsonObject {
 function mergeSchemaMap(target: JsonObject, key: string, value: JsonObject, cache: WeakMap<object, unknown>): void {
 	const map = getObjectMap(target, key);
 	for (const name in value) {
-		map[name] = upgradeJsonSchemaTo202012Impl(value[name], cache);
+		if (!Object.hasOwn(value, name)) continue;
+		setJsonObjectKey(map, name, upgradeJsonSchemaTo202012Impl(value[name], cache));
 	}
 }
 /** Copy a schema-map field with upgrade; non-object values are passed through verbatim. */

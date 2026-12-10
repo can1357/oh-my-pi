@@ -2469,8 +2469,7 @@ function buildParams(
 		params.tool_choice = mapToOpenAICompletionsToolChoice(options.toolChoice);
 	}
 	if (context.tools?.length) {
-		const autoChoice = params.tool_choice === undefined || params.tool_choice === "auto";
-		const builtTools = convertTools(context.tools, initialCompat, autoChoice, toolStrictModeOverride);
+		const builtTools = convertTools(context.tools, initialCompat, toolStrictModeOverride);
 		params.tools = builtTools.tools;
 		toolStrictMode = builtTools.toolStrictMode;
 		strictToolsApplied = builtTools.strictToolsApplied;
@@ -2560,6 +2559,11 @@ function buildParams(
 	if (shouldDropAutoToolChoiceForReasoning(model, initialCompat, params.tool_choice, options)) {
 		delete params.tool_choice;
 	}
+
+	// The schema dialect has to follow the *effective* tool_choice: the guards above
+	// can drop a pin to a missing function or downgrade an unsupported force to
+	// "auto", and the auto-only flavors are rejected on those fallback turns.
+	applyTypeArrayToolSchemaFlavor(params.tools, initialCompat.toolSchemaFlavor, params.tool_choice);
 
 	const finalPolicy = resolveOpenAICompatPolicy(model, {
 		endpoint: "chat-completions",
@@ -3349,12 +3353,13 @@ export function convertMessages(
 /**
  * Rewrites tool parameters into the schema dialect `flavor` names; see
  * {@link ResolvedOpenAICompat.toolSchemaFlavor}. Called once per tool by
- * {@link convertTools} after strict adaptation.
+ * {@link convertTools} after strict adaptation. The choice-dependent
+ * `"type-array"` flavor is applied by {@link applyTypeArrayToolSchemaFlavor}
+ * once the request's tool_choice is final.
  */
 function applyToolSchemaFlavor(
 	flavor: ResolvedOpenAICompat["toolSchemaFlavor"],
 	parameters: Record<string, unknown>,
-	autoNonStrict: boolean,
 ): Record<string, unknown> {
 	switch (flavor) {
 		// Moonshot/Kimi native hosts validate against the stricter MFJS subset
@@ -3375,17 +3380,32 @@ function applyToolSchemaFlavor(
 		// `toolWireSchema` emits for open fields (issue #5914).
 		case "grammar":
 			return sanitizeSchemaForGrammar(parameters);
-		case "type-array":
-			return autoNonStrict ? normalizeSchemaForTypeArray(parameters) : parameters;
 		default:
 			return parameters;
+	}
+}
+
+/**
+ * Applies the `"type-array"` dialect once the request's tool_choice is final.
+ * The fallbacks in {@link buildParams} can drop a named pin or downgrade an
+ * unsupported force to `"auto"`; the dialect is only safe on automatic,
+ * non-strict turns, so it is applied after conversion rather than before.
+ */
+function applyTypeArrayToolSchemaFlavor(
+	tools: ChatCompletionTool[] | undefined,
+	flavor: ResolvedOpenAICompat["toolSchemaFlavor"],
+	toolChoice: unknown,
+): void {
+	if (flavor !== "type-array" || (toolChoice !== undefined && toolChoice !== "auto") || !Array.isArray(tools)) return;
+	for (const tool of tools) {
+		if (tool.type !== "function" || tool.function.strict === true || !tool.function.parameters) continue;
+		tool.function.parameters = normalizeSchemaForTypeArray(tool.function.parameters);
 	}
 }
 
 function convertTools(
 	tools: Tool[],
 	compat: ResolvedOpenAICompat,
-	autoChoice: boolean,
 	toolStrictModeOverride?: ToolStrictModeOverride,
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
@@ -3426,11 +3446,7 @@ function convertTools(
 		const includeExplicitFalse =
 			!includeStrict && tool.strict === false && toolStrictMode === "mixed" && compat.supportsStrictMode !== false;
 		const wireParameters = includeStrict ? parameters : baseParameters;
-		const emittedParameters = applyToolSchemaFlavor(
-			compat.toolSchemaFlavor,
-			wireParameters,
-			autoChoice && !includeStrict,
-		);
+		const emittedParameters = applyToolSchemaFlavor(compat.toolSchemaFlavor, wireParameters);
 		const violation = findStrictToolSchemaViolation(emittedParameters, "#", { rejectRootObjectUnion });
 		if (violation) {
 			logger.warn(

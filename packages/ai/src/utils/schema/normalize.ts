@@ -21,7 +21,7 @@ import {
 } from "./fields";
 import { type DescriptionSpillFormat, spillToDescription } from "./spill";
 import { enter, epochNext, exit, once, stamp } from "./stamps";
-import { isJsonObject, isJsonObjectEmpty, type JsonObject } from "./types";
+import { isJsonObject, isJsonObjectEmpty, setJsonObjectKey, type JsonObject } from "./types";
 
 export interface NormalizeSchemaOptions {
 	/**
@@ -1000,7 +1000,8 @@ function mapValuesIfChanged(map: JsonObject, normalize: (value: unknown) => unkn
 		const value = map[key];
 		const next = normalize(value);
 		if (next !== value) changed = true;
-		output[key] = next;
+		// Own properties named `__proto__` must stay data, not become the prototype.
+		setJsonObjectKey(output, key, next);
 	}
 	return changed ? output : map;
 }
@@ -1030,28 +1031,81 @@ function collapseTypedBranches(node: JsonObject): JsonObject {
 	return arrayBranch ? { ...rest, type: types, items: arrayBranch.items } : { ...rest, type: types };
 }
 
+/**
+ * Resolve every root-relative `$ref` and mark each object whose `anyOf` array
+ * the pointer traverses. Folding such a node deletes the referenced location
+ * (e.g. `#/properties/task/anyOf/1/items`), leaving a dangling pointer.
+ */
+function markReferencedAnyOfNodes(root: JsonObject): WeakSet<JsonObject> {
+	const referenced = new WeakSet<JsonObject>();
+	const visited = new WeakSet<object>();
+	const visit = (value: unknown): void => {
+		if (value === null || typeof value !== "object" || visited.has(value)) return;
+		visited.add(value);
+		if (Array.isArray(value)) {
+			for (const entry of value) visit(entry);
+			return;
+		}
+		if (!isJsonObject(value)) return;
+		if (Object.hasOwn(value, "$ref") && typeof value.$ref === "string") {
+			markAnyOfPointerTargets(root, value.$ref, referenced);
+		}
+		for (const key in value) {
+			if (Object.hasOwn(value, key)) visit(value[key]);
+		}
+	};
+	visit(root);
+	return referenced;
+}
+
+function markAnyOfPointerTargets(root: JsonObject, ref: string, referenced: WeakSet<JsonObject>): void {
+	const pointer = parseLocalRefPointer(ref);
+	if (pointer === undefined || pointer.length === 0) return;
+	let current: unknown = root;
+	for (const token of pointer) {
+		if (Array.isArray(current)) {
+			const index = Number(token);
+			if (!Number.isInteger(index) || index < 0 || index >= current.length) return;
+			current = current[index];
+			continue;
+		}
+		if (!isJsonObject(current)) return;
+		if (token === "anyOf" && Object.hasOwn(current, "anyOf") && Array.isArray(current.anyOf)) {
+			referenced.add(current);
+		}
+		if (!Object.hasOwn(current, token)) return;
+		current = current[token];
+	}
+}
+
 /** Rewrite schema positions only; never edit cached wire schemas or descend into instance data. */
 export function normalizeSchemaForTypeArray(schema: JsonObject): JsonObject {
-	function normalize(node: unknown): unknown {
-		if (Array.isArray(node)) return mapArrayIfChanged(node, normalize);
-		if (!isJsonObject(node)) return node;
-		let result = collapseTypedBranches(node);
+	const referencedAnyOfNodes = markReferencedAnyOfNodes(schema);
+
+	function normalizeValue(node: unknown): unknown {
+		if (Array.isArray(node)) return mapArrayIfChanged(node, normalizeValue);
+		return isJsonObject(node) ? normalizeObject(node) : node;
+	}
+
+	function normalizeObject(node: JsonObject): JsonObject {
+		let result = referencedAnyOfNodes.has(node) ? node : collapseTypedBranches(node);
 		for (const key in result) {
 			const child = result[key];
 			const kind = classifySchemaChild(key, child, false);
 			const next =
 				kind === "map" && isJsonObject(child)
-					? mapValuesIfChanged(child, normalize)
+					? mapValuesIfChanged(child, normalizeValue)
 					: kind === "schema"
-						? normalize(child)
+						? normalizeValue(child)
 						: child;
 			if (next === child) continue;
 			if (result === node) result = { ...node };
-			result[key] = next;
+			setJsonObjectKey(result, key, next);
 		}
 		return result;
 	}
-	return normalize(schema) as JsonObject;
+
+	return normalizeObject(schema);
 }
 
 /**
@@ -1360,13 +1414,7 @@ function normalizeOpenAIResponsesSchemaNode(
 		}
 
 		if (next !== child) changed = true;
-		// Match cloneJsonTree's hardened copy: JSON keys must not invoke the
-		// legacy __proto__ setter on the accumulator.
-		if (key === "__proto__") {
-			Object.defineProperty(output, key, { value: next, enumerable: true, writable: true, configurable: true });
-		} else {
-			output[key] = next;
-		}
+		setJsonObjectKey(output, key, next);
 	}
 
 	if (Array.isArray(value.oneOf)) {
@@ -1455,11 +1503,7 @@ function normalizeOpenAIResponsesSchemaMap(
 			appendOpenAIResponsesFallbackPatternProperty(output, next);
 			continue;
 		}
-		if (key === "__proto__") {
-			Object.defineProperty(output, key, { value: next, enumerable: true, writable: true, configurable: true });
-		} else {
-			output[key] = next;
-		}
+		setJsonObjectKey(output, key, next);
 	}
 	return changed ? output : schemaMap;
 }

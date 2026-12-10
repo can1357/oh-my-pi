@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Automatic tool calls on CoreWeave's DeepSeek V4.1 Flash 1017 no longer send a property-level `anyOf` for a string or list of strings, which caused HTTP 400 before the model could respond.
+- Automatic tool calls on CoreWeave's DeepSeek V4.1 Flash 1017 no longer send a property-level `anyOf` for a string or list of strings, which caused HTTP 400 before the model could respond ([#22398](https://github.com/can1357/oh-my-pi/pull/22398) by [@lance0](https://github.com/lance0)).
 
 ## [19.4.10] - 2026-12-09
 

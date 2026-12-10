@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- CoreWeave's DeepSeek V4.1 Flash 1017 now selects the type-array tool schema dialect for automatic tool calls ([#22398](https://github.com/can1357/oh-my-pi/pull/22398) by [@lance0](https://github.com/lance0)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
