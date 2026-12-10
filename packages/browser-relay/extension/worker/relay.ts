@@ -32,7 +32,7 @@ import {
 	type RelayStatus,
 	type ToNativeHost,
 } from "../messages";
-import { RelayCalls } from "./calls";
+import { type CallFrame, RelayCalls } from "./calls";
 import { ensureBrowserSession, ensureInstanceId } from "./identity";
 import { snapshot } from "./tabs";
 
@@ -88,6 +88,8 @@ class Link implements RelayLink {
 	#open = true;
 	/** The tab events posted on this link. */
 	#tabEvents = 0;
+	/** The `call` frames made before this link's hello, which go out right after it; null once it is posted. */
+	#heldCalls: CallFrame[] | null = [];
 
 	/**
 	 * @param number The number this link's `linked` carried, which tags its frames; undefined from an older host, and
@@ -112,6 +114,24 @@ class Link implements RelayLink {
 	tabsRead(): number {
 		this.tabsReadAt = nextMoment();
 		return this.#tabEvents;
+	}
+
+	/**
+	 * Post `call` through `send` once this link's hello is posted, holding it until then: the relay answers no call a
+	 * socket sends before its hello. Whether the link took it.
+	 */
+	sendCall(call: CallFrame, send: (message: ExtToRelayMessage) => boolean): boolean {
+		if (this.#heldCalls === null) return send(call);
+		this.#heldCalls.push(call);
+		return true;
+	}
+
+	/** This link's hello was posted through `send`: post its held calls that still wait for an answer, in order. */
+	helloPosted(send: (message: ExtToRelayMessage) => unknown): void {
+		const held = this.#heldCalls ?? [];
+		this.#heldCalls = null;
+		// A held call that timed out has failed already, and nothing waits for its answer.
+		for (const call of held) if (this.calls.isPending(call.id)) send(call);
 	}
 
 	/** End the epoch; its pending calls fail with `reason`, and it leaves the tabs it attached. */
@@ -159,10 +179,14 @@ export function setBusy(reason: string, busy: boolean): void {
 	if (after !== before) post({ t: "busy", busy: after });
 }
 
-/** Ask the relay for something the side panel needs; rejects when the link ends or the relay takes too long. */
+/**
+ * Ask the relay for something the side panel needs; rejects when the link ends or the relay takes too long. A call
+ * made before the link's hello waits for that hello, within its own deadline.
+ */
 export function callRelay(call: PanelCall): Promise<unknown> {
 	if (!link) return Promise.reject(new Error("omp relay is not connected"));
-	return link.calls.start(call, post);
+	const origin = link;
+	return origin.calls.start(call, frame => origin.sendCall(frame, post));
 }
 
 /** The relay link as the panel shows it. */
@@ -330,6 +354,7 @@ export function connectChatRelay(
 		.then(hello => {
 			if (!origin.open) return;
 			send(hello);
+			origin.helloPosted(send);
 		})
 		.catch(() => {
 			close();
@@ -349,6 +374,7 @@ function linked(number: number | undefined): void {
 	void setBadge(true);
 	void buildHello(epoch).then((hello) => {
 		if (link !== epoch || !post(hello)) return;
+		epoch.helloPosted(post);
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
 	});
