@@ -54,7 +54,7 @@ export interface ModeHarness {
 export async function createModeHarness(options: ModeHarnessOptions = {}): Promise<ModeHarness> {
 	initTheme();
 	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-mode-harness-");
+	const tempDir = TempDir.createSync("pi-mode-harness-");
 	const dir = tempDir.path();
 	await Settings.init({ inMemory: true, cwd: dir });
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
@@ -96,6 +96,8 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		mode,
 		term,
 		async dispose() {
+			// The terminal hand-back waits on a real timer; a test's fake clock would never release it.
+			vi.useRealTimers();
 			mode.stop();
 			await mode.shell.stop();
 			term.dispose();

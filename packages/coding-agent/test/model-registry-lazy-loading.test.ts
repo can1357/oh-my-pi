@@ -47,7 +47,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 	};
 
 	async function fixtureDir(name: string) {
-		const tempDir = TempDir.createSync(`@model-registry-${name}-`);
+		const tempDir = TempDir.createSync(`model-registry-${name}-`);
 		cleanup.push(() => tempDir.remove().catch(() => {}));
 		const dir = tempDir.path();
 		const authDbPath = path.join(dir, "auth.db");
@@ -332,6 +332,8 @@ describe("ModelRegistry lazy bundled composition", () => {
 		const providers = new Set(["refresh-fixture"]);
 		const before = registry.getAvailableForProviders(providers)[0];
 		expect(before.name).toBe("Before");
+		expect(registry.find("refresh-fixture", "FIXTURE")).toBe(before);
+		expect(registry.find("refresh-fixture", "fixture")).toBe(before);
 		await writeConfig("After", 16384);
 		await registry.reapplyModelPolicies();
 		const after = registry.getAvailableForProviders(providers)[0];

@@ -9,17 +9,27 @@ provider "google" {
 	web-search "gemini"
 	image-count-budget 200
 
-	// Decisions API (`POST /v1beta/decisions`, Gemini Developer API only,
-	// aistudio.google.com/docs/decisions-api) answers typed questions with
-	// Gemini Decision 1 over text and image input. Billed $0.10 per 1M input
-	// tokens, no output charge; 262,144-token window across input and questions.
 	seed api="google-decisions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" {
+		// Decisions API (`POST /v1beta/decisions`, Gemini Developer API only,
+		// aistudio.google.com/docs/decisions-api) answers typed questions with
+		// Gemini Decision 1 over text and image input. Billed $0.10 per 1M input
+		// tokens, no output charge; 262,144-token window across input and questions.
 		model "gemini-decision-1" name="Gemini Decision 1" {
 			reasoning #false
 			input "text" "image"
 			cost input=0.1 output=0 cache-read=0 cache-write=0
 			limits context=262144
 			supports-tools #false
+		}
+		// Nano Banana 3 (2026-12-08), ahead of the upstream catalog; a same-id
+		// upstream row wins once it lands. Text/image input is $1.50/M; image
+		// output is $30/M (1,120 tokens per 1K image = $0.0336), the rate image
+		// generation bills. https://aistudio.google.com/docs/models/gemini-nano-banana-3
+		model "gemini-nano-banana-3" name="Nano Banana 3" api="google-generative-ai" {
+			reasoning #false
+			input "text" "image"
+			cost input=1.5 output=30 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=65536
 		}
 	}
 
@@ -36,9 +46,10 @@ provider "google" {
 	models "gemini-2.5-computer-use-preview-10-2025" "gemini-robotics-er-1.6-preview" {
 		thinking-efforts "minimal" "low" "medium" "high"
 	}
-	// The proxy conservatively classifies tool-capable text+image output as chat;
-	// this SKU is a native image generator on the Gemini image transport.
-	models "gemini-3.1-flash-lite-image" {
+	// Native image generators on the Gemini image transport: the proxy
+	// conservatively classifies the lite SKU's tool-capable text+image output
+	// as chat, and the seeded Nano Banana 3 row carries no kind of its own.
+	models "gemini-3.1-flash-lite-image" "gemini-nano-banana-3" {
 		kind "image"
 	}
 	// Gemini 3.1 Flash Image SKUs take `thinkingConfig.thinkingLevel` with only

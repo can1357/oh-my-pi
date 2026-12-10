@@ -14,7 +14,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // `runEphemeralTurn` (the provider stream is covered by AgentSession tests): a question
 // containing "slow" streams one chunk, then waits for its abort signal, where it writes
 // `btw-aborted` and emits a late chunk that must never reach the host; "fail" rejects;
-// anything else streams two chunks naming the number of replayed context messages.
+// a prompt carrying the `<inject>` instruction (checked first: its example mentions a failing
+// build) answers with a steering block; anything else streams two chunks naming the number of
+// replayed context messages.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -65,6 +67,11 @@ session.runEphemeralTurn = async args => {
 			timestamp: Date.now(),
 		},
 	});
+	if (args.promptText.includes("</inject>")) {
+		const text = "Draft below.\n<inject>\tFix the build first.  </inject>";
+		args.onTextDelta?.(text);
+		return reply(text);
+	}
 	if (args.promptText.includes("fail")) throw new Error("provider exploded");
 	if (args.promptText.includes("slow")) {
 		args.onTextDelta?.("Thinking");
