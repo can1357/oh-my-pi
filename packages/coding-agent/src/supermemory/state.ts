@@ -258,6 +258,8 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 	/** This state opened {@link #runId} and has not closed it yet. */
 	#runOpen = false;
 	#unsubscribe?: () => void;
+	/** While `/memory enqueue` runs, the notices of windows refused for good, for its caller. */
+	#refusals: string[] | undefined;
 
 	constructor(options: SupermemorySessionStateOptions | SupermemoryAliasOptions) {
 		this.session = options.session;
@@ -733,7 +735,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		const history = this.#settledHistory();
 		// The queue only logs a failed job; an explicit enqueue reports it to its caller, keeping the cursor.
 		let failure: unknown;
+		const refusals: string[] = [];
 		await this.#enqueueRetention(async () => {
+			this.#refusals = refusals;
 			try {
 				await this.#retainDue(history);
 				const { messages } = history;
@@ -747,9 +751,13 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 			} catch (error) {
 				failure = error;
 				throw error;
+			} finally {
+				this.#refusals = undefined;
 			}
 		});
 		if (failure !== undefined) throw failure;
+		// The windows after a refused one went out and the cursor advanced; the caller still hears of the skip.
+		if (refusals.length > 0) throw new Error(refusals.join(" "));
 	}
 
 	/** The active branch's entries and where retention starts: after a `/tan` fork's copied transcript and the latest `/clear`. */
@@ -927,11 +935,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 				// Refused for good: retrying it forever would block every later window.
 				const status = error instanceof SupermemoryHttpError ? error.status : undefined;
 				logger.warn("Supermemory: auto-retain refused", { error: String(error) });
-				this.session.emitNotice(
-					"warning",
-					`Memory retention skipped turns ${startTurn + 1}-${endTurn}: the server refused them (HTTP ${status}).`,
-					SUPERMEMORY_NOTICE_SOURCE,
-				);
+				const notice = `Memory retention skipped turns ${startTurn + 1}-${endTurn}: the server refused them (HTTP ${status}).`;
+				this.session.emitNotice("warning", notice, SUPERMEMORY_NOTICE_SOURCE);
+				this.#refusals?.push(notice);
 			}
 		}
 		return true;

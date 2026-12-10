@@ -2264,6 +2264,25 @@ describe("supermemoryBackend", () => {
 		expect(cursors(session).map(([, turn]) => turn)).not.toContain(4);
 	});
 
+	it("/memory enqueue reports a window the server refused for good, still storing the windows after it", async () => {
+		const create = vi
+			.spyOn(SupermemoryClient.prototype, "addDocument")
+			.mockRejectedValueOnce(new SupermemoryHttpError(422))
+			.mockResolvedValue({ id: "d", status: "queued" });
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 2 } });
+		await start(session);
+		for (const turn of ["one", "two", "three", "four"]) session.addTurn(turn);
+		// The caller hears of the skipped window instead of reporting an unqualified success.
+		await expect(supermemoryBackend.enqueue!(temp.path(), "/tmp", session as never)).rejects.toThrow(
+			"Memory retention skipped turns 1-2: the server refused them (HTTP 422).",
+		);
+		expect(create.mock.calls.map(call => [call[1]?.metadata?.turnStart, call[1]?.metadata?.turnEnd])).toEqual([
+			[0, 2],
+			[2, 4],
+		]);
+		expect(cursors(session).map(([, turn]) => turn)).toContain(4);
+	});
+
 	it("a disposed state refuses new saves and edits instead of writing to its old namespace", async () => {
 		const create = vi.spyOn(SupermemoryClient.prototype, "addDocument");
 		const forget = vi.spyOn(SupermemoryClient.prototype, "forgetMemories");
