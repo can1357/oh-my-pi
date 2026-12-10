@@ -29,6 +29,11 @@
 - Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score.
 - OpenRouter and Kilo `:tee` models now show the intelligence score of the model they serve.
 - Google Vertex AI `-maas` open models now show the intelligence score of the model they serve.
+- DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- OpenRouter and Kilo `:tee` models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- Google Vertex AI `-maas` open models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 
 ## [19.4.10] - 2026-12-09
 
