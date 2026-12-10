@@ -56,7 +56,7 @@ export interface Args extends TableFlagFields {
 	/** `--motion <full|reduced|none>`: ephemeral `tui.motion` override — one switch over every animation. */
 	motion?: MotionMode;
 	approvalMode?: ApprovalMode;
-	/** `--output-schema-mode`: `strict` fails a result that violates the schema; `permissive` (default) accepts it with a warning. */
+	/** `--output-schema-mode`: `strict` (the default with `--output-schema`) fails a result that violates the schema; `permissive` accepts it with a warning. */
 	outputSchemaMode?: OutputSchemaMode;
 	messages: string[];
 	fileArgs: string[];
