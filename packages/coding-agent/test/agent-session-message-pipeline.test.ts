@@ -73,7 +73,7 @@ function createModelRegistryStub(key = "key") {
 }
 
 function isolated(overrides: Record<string, unknown> = {}): Settings {
-	return Settings.isolated({ "compaction.enabled": false, ...overrides });
+	return Settings.isolated({ "compaction.enabled": false, "compaction.idleEnabled": false, ...overrides });
 }
 
 function testModel(spec: Partial<ModelSpec<Api>> & { api: Api }): Model<Api> {
