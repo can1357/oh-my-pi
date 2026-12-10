@@ -355,6 +355,17 @@ describe("print mode with an output schema", () => {
 		expect(stderr.join("")).toContain("async.printWake is off");
 	});
 
+	it("reports the model's own yield error when a job still holds the run and async.printWake is off", async () => {
+		const { code } = await runWithJob(holdUntilCancelled, {
+			first: yieldRaw({ error: "cannot classify this input" }),
+			printWake: false,
+		});
+		expect(code).toBe(4);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("cannot classify this input");
+		expect(stderr.join("")).not.toContain("async.printWake");
+	});
+
 	it("exits 1 without a result when --max-time ends the wait on a job that holds the run after a yield", async () => {
 		const { code } = await runWithJob(holdUntilCancelled, { deadline: Date.now() + 300 });
 		expect(code).toBe(1);
