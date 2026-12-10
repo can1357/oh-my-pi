@@ -16,7 +16,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
-- A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session
+- A non-interrupting stream rule that matched a tool call in a turn that then failed (a rate limit, for example) is delivered on the retried call instead of staying silently suppressed for the rest of the session ([#22484](https://github.com/can1357/oh-my-pi/pull/22484) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.11] - 2026-12-10
 
