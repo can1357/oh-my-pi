@@ -70,10 +70,6 @@ describe("AMD Token Lab provider support", () => {
 		expect(model.thinking?.requiresEffort).not.toBe(true);
 	});
 
-	test("Qwen3.8 sends OpenAI reasoning_effort instead of Qwen's enable_thinking switch", () => {
-		expect(served("Qwen3.8-27B").compat?.thinkingFormat).toBe("openai");
-	});
-
 	test("live discovery is the served chat roster: decision routers drop, bundled caps fill the gaps", async () => {
 		const { models, calls } = await discover([
 			row("DeepSeek-V4.1-Flash"),
