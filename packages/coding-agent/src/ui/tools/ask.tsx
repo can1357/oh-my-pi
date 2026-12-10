@@ -71,6 +71,13 @@ export interface AskTerm {
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
 const NO_ANSWER = "(no answer)";
 
+/**
+ * The head action of an answered form: the host reopens it and branches the new answer beside the old
+ * one, as `/tree` does on an `ask` answer (issue #5642).
+ */
+export const ASK_REANSWER_ACTION = "reanswer-ask";
+const REANSWER_TOOLS: ToolView["tools"] = [{ id: ASK_REANSWER_ACTION, label: "Change answer", icon: "edit" }];
+
 /** Model-authored text made safe for a row: no controls, tabs expanded. */
 function clean(value: string): string {
 	return replaceTabs(sanitizeText(value));
@@ -334,6 +341,8 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 				deckHead(form) ??
 				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
 			...(timedOut ? { tone: "warning" as const } : {}),
+			// A form with no named control answered nothing: there is nothing to change.
+			...(answers.length > 0 ? { tools: REANSWER_TOOLS } : {}),
 			body: [
 				answers.map((answer, index) => (
 					<AnswerSection

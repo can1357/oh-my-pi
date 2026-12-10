@@ -54,6 +54,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
+import type { NavigateTreeResult } from "../../session/agent-session";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
@@ -2028,6 +2029,140 @@ export class SelectorController {
 				sessionName: this.ctx.sessionManager.getSessionName(),
 			}),
 		);
+	}
+
+	/** A Change answer is under way (its summary choice or form is open): a second click would queue more. */
+	#changingAnswer = false;
+
+	/**
+	 * Change answer on an `ask` card: reopens the form of call `toolCallId` and branches the new answer
+	 * beside the old one, as `/tree` does on that answer (issue #5642), after `/tree`'s "Summarize branch?"
+	 * choice; the agent then continues from it. The old answer and what followed it stay in the tree.
+	 * Refused while the agent works, and nothing moves unless a new answer was given. Providers may reuse
+	 * a call id in a later turn: `calledAt`, the time of the message that made the card's call, tells them
+	 * apart; a card drawn before its message (no time) is the current run's, the newest call.
+	 */
+	async changeAskAnswer(toolCallId: string, calledAt: number | undefined): Promise<void> {
+		if (this.#changingAnswer) return;
+		if (this.ctx.session.isBusyForSnapshot) {
+			this.ctx.showStatus("Stop the turn to change this answer");
+			return;
+		}
+		const branch = this.ctx.sessionManager.getBranch();
+		const calls = branch.flatMap((e, i) =>
+			e.type === "message" &&
+			e.message.role === "assistant" &&
+			e.message.content.some(block => block.type === "toolCall" && block.id === toolCallId && block.name === "ask")
+				? [{ at: i, timestamp: e.message.timestamp }]
+				: [],
+		);
+		const call =
+			calls.length < 2
+				? calls[0]
+				: calledAt === undefined
+					? calls.at(-1)
+					: calls.find(c => c.timestamp === calledAt);
+		// The call's answer: the first `ask` result for its id after it.
+		const answer =
+			call &&
+			branch
+				.slice(call.at + 1)
+				.find(
+					e =>
+						e.type === "message" &&
+						e.message.role === "toolResult" &&
+						e.message.toolName === "ask" &&
+						e.message.toolCallId === toolCallId,
+				);
+		if (!answer) {
+			this.ctx.showStatus("That answer is no longer on this branch");
+			return;
+		}
+		const html = this.ctx.session.askReanswerHtml(answer.id);
+		if (html === undefined) {
+			this.ctx.showStatus("This form can no longer be reopened");
+			return;
+		}
+		this.#changingAnswer = true;
+		try {
+			const summary = await this.#chooseBranchSummary(false);
+			const reanswer = summary && (await this.#reanswerAsk(html));
+			if (!summary || !reanswer) {
+				this.ctx.showStatus("Re-answer cancelled");
+				return;
+			}
+			const stopSummarizing = summary.summarize ? this.#showSummarizing() : undefined;
+			let result: NavigateTreeResult;
+			try {
+				result = await this.ctx.session.navigateTree(answer.id, {
+					...summary,
+					allowAskReopen: true,
+					reanswerAskResult: reanswer,
+					requireIdle: true,
+				});
+			} finally {
+				stopSummarizing?.();
+			}
+			if (result.aborted) {
+				this.ctx.showStatus("Branch summarization cancelled");
+				return;
+			}
+			if (result.cancelled) {
+				this.ctx.showStatus("Navigation cancelled");
+				return;
+			}
+			// navigateTree returns the LLM context, not the transcript: rebuild the display.
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.reloadTodos();
+			this.ctx.showStatus("Answer changed");
+			// A re-answer commits a new sibling answer but, unlike a live `ask`, leaves the agent idle. Resume it
+			// after the rebuild above, so the resumed turn never renders against the stale transcript (issue #6483).
+			if (result.askReanswerCommitted) this.ctx.session.resumeAfterAskReanswer();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#changingAnswer = false;
+		}
+	}
+
+	/**
+	 * `/tree`'s "Summarize branch?" choice for a move that leaves a branch, asked while branch summaries
+	 * are on and `summarize` was not chosen already (Shift+Enter in the tree). Undefined when escaped.
+	 */
+	async #chooseBranchSummary(
+		summarize: boolean,
+	): Promise<{ summarize: boolean; customInstructions?: string } | undefined> {
+		if (summarize || !cfgBranchSummaryEnabled.get(settings)) return { summarize };
+		while (true) {
+			const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
+				"No summary",
+				"Summarize",
+				"Summarize with custom prompt",
+			]);
+			if (summaryChoice === undefined) return undefined;
+			if (summaryChoice !== "Summarize with custom prompt") return { summarize: summaryChoice !== "No summary" };
+			const customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
+			// Cancelled: back to the summary choice.
+			if (customInstructions !== undefined) return { summarize: true, customInstructions };
+		}
+	}
+
+	/** While a move summarizes the branch, the interrupt key aborts the summary and the status row says so; returns the undo. */
+	#showSummarizing(): () => void {
+		const removeEscape = this.ctx.composer.addKeyHandler(key => {
+			if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
+			this.ctx.session.abortBranchSummary();
+			return true;
+		});
+		this.ctx.showWorking("maintenance", {
+			label: "Summarizing branch…",
+			startedAt: Date.now(),
+			interruptKey: this.ctx.maintenanceInterruptKey(),
+		});
+		return () => {
+			this.ctx.clearWorking("maintenance");
+			removeEscape();
+		};
 	}
 
 	/**

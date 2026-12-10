@@ -17401,6 +17401,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The form `html` a re-answer of `ask` toolResult `entryId` reopens, found as `navigateTree`'s
+	 * `reopenAsk` finds it (see {@link #recoverAskReanswerHtml}); undefined for any other entry or an
+	 * unrecoverable form. Reads only: an `ask` card's Change answer checks it before opening anything.
+	 */
+	askReanswerHtml(entryId: string): string | undefined {
+		const entry = this.sessionManager.getEntry(entryId);
+		if (entry?.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "ask") {
+			return undefined;
+		}
+		return this.#recoverAskReanswerHtml(entry.parentId, entry.message.toolCallId);
+	}
+
+	/**
 	 * Look up the `ask` toolCall's persisted `arguments` and validate them
 	 * back into its form `html`, for `/tree` `ask` re-answer (issue #5642). Walks
 	 * up from the toolResult's parent past any interleaved ancestor entries

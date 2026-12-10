@@ -356,6 +356,11 @@ export interface PendingTool {
 	 * see `newId` from now on. Cards only; a group renames its read with `group.renameEntry`.
 	 */
 	rename?(newId: string): void;
+	/**
+	 * The message that made the call ended at `at` (wall-clock ms): a card drawn before that message
+	 * streamed takes it as its call's time. Cards only.
+	 */
+	dateCall?(at: number): void;
 }
 
 /**

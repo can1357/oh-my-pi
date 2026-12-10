@@ -139,6 +139,12 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/**
+	 * A tool card's head action (`reanswer-ask`) on call `toolCallId`, made by the message of time
+	 * `calledAt` (providers may reuse an id in a later turn); undefined when the card was drawn before
+	 * its message, as a call of the current run. Cards offer none without it.
+	 */
+	onToolAction?(act: string, toolCallId: string, calledAt: number | undefined): void;
 	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
@@ -543,6 +549,11 @@ export class TranscriptPresenter {
 			: !builtIn && registered
 				? defaultPresenter
 				: undefined;
+		// A streamed call's id can change once the provider settles it (`rename`): actions name the current one.
+		const presentedId = signal(spec.id);
+		// The time of the message that made the call: a card drawn before its message streamed gets it
+		// once that message ends (`dateCall`), so its actions tell it from a later call reusing its id.
+		let messageAt = spec.timestamp;
 		const call = new ToolCall({
 			id: spec.id,
 			name: spec.name,
@@ -555,11 +566,14 @@ export class TranscriptPresenter {
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
 			mcpMarkdown: display.mcpMarkdown.peek(),
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
+			// The built-in `ask` offers Change answer on an answered form.
+			...(spec.name === "ask" && builtIn && this.#host.onToolAction
+				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek(), messageAt) }
+				: {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
-		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
@@ -646,6 +660,9 @@ export class TranscriptPresenter {
 				this.#settle(block);
 			},
 			rename: newId => presentedId.set(newId),
+			dateCall: at => {
+				messageAt ??= at;
+			},
 		};
 	}
 

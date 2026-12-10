@@ -476,6 +476,7 @@ import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error
 import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
 import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
 import { renderAssistantText } from "../ui/transcript/messages/assistant-message";
+import { ASK_REANSWER_ACTION } from "../ui/tools/ask";
 import { setActiveTodoDescriptions } from "../ui/tools/todo";
 import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
 import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
@@ -1831,6 +1832,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
+			// Change answer acts on this process's main session: the cards of a focused agent or fork, and
+			// a collab guest's (the host owns that session's tree), offer none.
+			get onToolAction() {
+				if (host.#focusController.target !== undefined || host.collabGuest) return undefined;
+				return (act: string, toolCallId: string, calledAt: number | undefined) => {
+					if (act === ASK_REANSWER_ACTION) void host.#selectorController.changeAskAnswer(toolCallId, calledAt);
+				};
+			},
 			messages: this.#messageEnv,
 		});
 		// Transcript images without a file of their own link to a blob copy of their bytes.

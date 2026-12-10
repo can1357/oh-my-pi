@@ -86,4 +86,5 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
 ## Notes
 
 - `/tree` re-answer recovers the original `html` from the persisted `ask` call and reopens the form to create a sibling answer branch; calls without an `html` string (legacy `questions` sessions) fall back to a plain leaf move.
+- In Tern, an answered form's card in the main session's transcript offers **Change answer** (head action `reanswer-ask`), which runs the same re-answer from the card, with `/tree`'s "Summarize branch?" choice when branch summaries are on, and continues the agent from the new answer. It is refused while the agent works, and a form that answered nothing does not offer it.
 - Extensions keep `ui.askDialog` (questions-based) for their own prompts; only the tool uses forms.
