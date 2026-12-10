@@ -227,12 +227,27 @@ test("times out an install while the package download is stalled", async () => {
 	});
 	try {
 		await writeRuntimeManifest(cwd, { dependencies: { fixture: new URL("fixture.tgz", server.url).href } });
-		await expect(runAsBun(["install", "--cwd", cwd, "--production"], { timeoutMs: 150 })).rejects.toThrow(
-			"timed out after 150ms",
-		);
+		const result = await runAsBun(["install", "--cwd", cwd, "--production"], { timeoutMs: 150 });
+		expect(result.timedOut).toBe(true);
 	} finally {
 		await server.stop(true);
 	}
+});
+
+test("terminates descendant processes before returning on timeout", async () => {
+	const cwd = await tempDir();
+	const pidFile = path.join(cwd, "child.pid");
+	const script = [
+		'const fs = require("node:fs");',
+		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		"setInterval(() => {}, 1000);",
+	].join("\n");
+	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 400 });
+	expect(result.timedOut).toBe(true);
+	const childPid = Number(await Bun.file(pidFile).text());
+	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+	expect(() => process.kill(childPid, 0)).toThrow();
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
