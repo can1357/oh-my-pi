@@ -5,9 +5,11 @@
 ### Added
 
 - Added `github.prCheckoutHooks` (default off): `pr_checkout` then keeps the PR worktree owing its `post-checkout` hook until the hook exits 0, running it again on later `pr_checkout` calls and warning when it fails. It is skipped, with a warning, for fork PRs and when the hooks directory lies inside the worktree. `gl_mr_checkout` runs no hook ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi))
+- Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
 
 ### Fixed
 
+- Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 
 ## [19.4.10] - 2026-12-09
