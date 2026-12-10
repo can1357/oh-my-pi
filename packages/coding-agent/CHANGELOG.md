@@ -80,6 +80,8 @@
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- A strict structured subagent whose `yield` still fails the schema after its retries now ends as a `schema_violation` instead of delivering the data; `permissive` mode still accepts it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Fixed
 
@@ -159,6 +161,7 @@
 - The task tool's agent list names the model each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow = <model>`), so an agent no longer assumes a reviewer runs on the model its own role uses ([#22485](https://github.com/can1357/oh-my-pi/pull/22485) by [@Xytronix](https://github.com/Xytronix))
 - The task tool's agent list names the models each agent runs on when it has an override or frontmatter model (`reviewer` shows `@slow` and its candidates in order), so an agent no longer assumes a reviewer runs on the model its own role uses ([#22485](https://github.com/can1357/oh-my-pi/pull/22485) by [@Xytronix](https://github.com/Xytronix))
 - Switching between models with the same primary snapcompact frame shape but different dense-middle rules (for example Gemma and Gemini at 2048px) no longer reuses a cached render with dense middle frames the new model forbids ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
+- A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ## [19.4.11] - 2026-12-10
 
