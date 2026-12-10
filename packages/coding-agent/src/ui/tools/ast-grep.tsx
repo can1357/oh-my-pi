@@ -33,6 +33,7 @@ export interface AstGrepArgs {
 	readonly skip?: number;
 	/** The language the files were parsed as: highlighting follows it. */
 	readonly lang?: string;
+	readonly rev?: string;
 }
 
 /** ast-grep result details. */
@@ -45,6 +46,7 @@ export interface AstGrepDetails {
 	readonly parseErrors?: readonly string[];
 	readonly parseErrorsTotal?: number;
 	readonly scopePath?: string;
+	readonly rev?: string;
 	readonly meta?: OutputMeta;
 	/** The display text (`│` gutters, `*` match marks). */
 	readonly displayContent?: string;
@@ -117,6 +119,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 			label: headSpans(
 				{ s: "code", t: args.pat ?? "?" },
 				scope ? `in ${scope}` : undefined,
+				args.rev ? `rev:${args.rev}` : undefined,
 				skip ? `skip:${skip}` : undefined,
 			),
 			term: {
@@ -141,7 +144,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 		if (result.isError) {
 			const message = resultText(result) || "Unknown error";
 			return {
-				label: headSpans(pattern, scope ? `in ${scope}` : undefined),
+				label: headSpans(pattern, scope ? `in ${scope}` : undefined, args?.rev ? `rev:${args.rev}` : undefined),
 				tone: "error",
 				body: <ErrorText message={message} />,
 				term: { ...base, phase: "error", error: message } satisfies AstGrepTerm,

@@ -23,6 +23,7 @@ export interface GlobArgs {
 	/** Pre-`path` argument name; kept so historical transcripts still show their scope. */
 	readonly paths?: string | string[];
 	readonly limit?: number;
+	readonly rev?: string;
 }
 
 /** Result details glob reports. */
@@ -34,6 +35,7 @@ export interface GlobDetails {
 	readonly resultLimitReached?: number;
 	readonly timedOut?: boolean;
 	readonly missingPaths?: readonly string[];
+	readonly rev?: string;
 	readonly truncation?: {
 		readonly truncatedBy?: string;
 		readonly artifactId?: string;
@@ -72,7 +74,10 @@ export type GlobTerm = {
 
 /** `limit:50` for a call that caps its results. */
 function limitMeta(args: GlobArgs | undefined): TspText[] {
-	return args?.limit !== undefined ? [`limit:${args.limit}`] : [];
+	const meta: TspText[] = [];
+	if (args?.rev) meta.push(`rev:${args.rev}`);
+	if (args?.limit !== undefined) meta.push(`limit:${args.limit}`);
+	return meta;
 }
 
 /** The regex grammar's operator style, so glob syntax reads like grep's. */

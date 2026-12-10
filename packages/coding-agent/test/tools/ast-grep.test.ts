@@ -246,3 +246,60 @@ describe("ast_grep display output", () => {
 		expect(text).toContain("  meta: A={\n  a: 1,\n\n  b: 2,\n}");
 	});
 });
+
+describe("ast_grep with rev", () => {
+	it("matches AST patterns on another branch and rejects invalid rev or URLs", async () => {
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		await Bun.write(path.join(tempDir, "README.md"), "# Main\n");
+		runGit("add", "README.md");
+		runGit("commit", "-m", "initial");
+		runGit("checkout", "-b", "feat/unified-selector");
+		await Bun.write(path.join(tempDir, "feature.ts"), "export const feature = 1;\n");
+		runGit("add", "feature.ts");
+		runGit("commit", "-m", "feature");
+		runGit("checkout", "main");
+
+		const tool = await createGrep();
+		const res = await tool({ pat: "export const $NAME = $VAL", rev: "feat/unified-selector" });
+		expect(resultText(res)).toContain("feature.ts");
+		expect(resultText(res)).toContain("NAME=feature, VAL=1");
+		expect(res.details?.rev).toBe("feat/unified-selector");
+
+		await expect(tool({ pat: "export const $NAME = $VAL", rev: "missing-rev" })).rejects.toThrow(
+			"Git revision not found: missing-rev",
+		);
+		await expect(
+			tool({ pat: "export const $NAME = $VAL", path: "local://*.ts", rev: "feat/unified-selector" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
+	});
+
+	it("rejects delimited internal URLs like src;local://notes.md when rev is set", async () => {
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: tempDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		await fs.mkdir(path.join(tempDir, "src"), { recursive: true });
+		await Bun.write(path.join(tempDir, "src/index.ts"), "export const a = 1;\n");
+		runGit("add", ".");
+		runGit("commit", "-m", "initial");
+		runGit("checkout", "-b", "feat/delimited-url");
+		await Bun.write(path.join(tempDir, "src/feat.ts"), "export const b = 2;\n");
+		runGit("add", ".");
+		runGit("commit", "-m", "feat");
+		runGit("checkout", "main");
+
+		const tool = await createGrep();
+		await expect(
+			tool({ pat: "export const $NAME = $VAL", path: "src;local://notes.md", rev: "feat/delimited-url" }),
+		).rejects.toThrow("Cannot combine `rev` with internal URL");
+	});
+});

@@ -25,6 +25,8 @@ export interface GlobToolDetails {
 	 * skipped these and continued with the surviving entries; surfaced as a
 	 * non-fatal warning in the renderer and in the model-facing text. */
 	missingPaths?: string[];
+	/** Git revision searched via `rev` parameter, when globbing historical tree objects. */
+	rev?: string;
 }
 
 /**

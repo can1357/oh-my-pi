@@ -45,6 +45,7 @@ pub mod dir_watch;
 pub mod edit;
 pub mod fd;
 pub mod file_lock;
+pub mod git_tree_fs;
 pub mod glob;
 pub mod grammars;
 pub mod grep;

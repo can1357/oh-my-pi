@@ -36,6 +36,7 @@ export interface GrepArgs {
 	readonly case?: boolean;
 	readonly gitignore?: boolean;
 	readonly skip?: number;
+	readonly rev?: string;
 }
 
 /** Result details grep reports. */
@@ -54,6 +55,7 @@ export interface GrepDetails {
 	readonly displayTargets?: Readonly<Record<string, string>>;
 	readonly missingPaths?: readonly string[];
 	readonly binaryMatches?: readonly string[];
+	readonly rev?: string;
 	readonly meta?: Pick<OutputMeta, "truncation" | "artifactError" | "source"> & {
 		readonly limits?: { readonly columnTruncated?: unknown };
 	};
@@ -82,6 +84,7 @@ function flagMeta(args: GrepArgs): string[] {
 	if (args.case === false) meta.push("case:insensitive");
 	if (args.gitignore === false) meta.push("gitignore:false");
 	if (args.skip !== undefined && args.skip > 0) meta.push(`skip:${args.skip}`);
+	if (args.rev) meta.push(`rev:${args.rev}`);
 	return meta;
 }
 
