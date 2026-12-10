@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
@@ -184,6 +185,18 @@ export class HindsightOutbox {
 	}
 
 	/**
+	 * Removes the pending transcript snapshot of `(sessionId, documentId)` whatever it holds. A direct
+	 * `full-session` send of the live transcript supersedes any snapshot of that document: a later
+	 * replay would overwrite the newer document with older turns.
+	 */
+	async discardDocument(sessionId: string, documentId: string): Promise<void> {
+		const file = path.join(this.#dir, eventFile(transcriptEventId(sessionId, documentId)));
+		// Every full-session retain calls this and almost none finds a snapshot: one stat, no lock or directory.
+		if (!existsSync(file)) return;
+		await withFileLock(path.join(this.#dir, "queue"), () => fs.rm(file, { force: true }));
+	}
+
+	/**
 	 * Publishes `events` under the queue lock, all or none, and returns the bodies written. A pending
 	 * event with the same id is skipped, or with `replace` (one transcript snapshot at a time)
 	 * overwritten by the rename, which leaves either the old or the new file whole.
@@ -294,10 +307,9 @@ export class HindsightOutbox {
 	 * adding a second copy of the same turns.
 	 */
 	#transcriptEvent(retain: TranscriptRetain): OutboxEvent {
-		const identity = JSON.stringify([retain.sessionId, "transcript", retain.documentId]);
 		return {
 			version: 1,
-			id: `omp-retain-${new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32)}`,
+			id: transcriptEventId(retain.sessionId, retain.documentId),
 			// Never sanitized: it must stay byte-identical to the direct send's document_id, or a
 			// replay would add a second document instead of replacing that one.
 			documentId: retain.documentId,
@@ -476,6 +488,11 @@ export class HindsightOutbox {
 
 function eventFile(id: string): string {
 	return `${id}.json`;
+}
+
+function transcriptEventId(sessionId: string, documentId: string): string {
+	const identity = JSON.stringify([sessionId, "transcript", documentId]);
+	return `omp-retain-${new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32)}`;
 }
 
 async function eventFiles(dir: string): Promise<string[]> {

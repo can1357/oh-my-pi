@@ -272,7 +272,7 @@ describe("Hindsight retain outbox", () => {
 		expect(requests).toHaveLength(sent);
 	});
 
-	it("re-drains a shutdown snapshot persisted while a flush already snapshotted the outbox", async () => {
+	it("leaves a shutdown snapshot persisted mid-flush to its direct send, not a re-drain", async () => {
 		const host = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 });
 		await host.retain("before-flush", "written before the snapshot");
 
@@ -290,9 +290,14 @@ describe("Hindsight retain outbox", () => {
 		gate = undefined;
 		await flushing;
 
+		// The in-flight flush does not send it a second time beside the direct send.
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot"]);
+		expect((await events()).map(event => event.content)).toEqual(["shutdown snapshot"]);
+
+		// A copy the direct send never acknowledged goes out with the next drain.
+		await host.drain();
 		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "shutdown snapshot"]);
-		expect(new Set(accepted.map(item => item.document_id)).size).toBe(2);
-		expect(accepted.map(item => item.document_id)).toContain("session-a");
+		expect(accepted[1].document_id).toBe("session-a");
 		expect(await events()).toEqual([]);
 	});
 
@@ -319,7 +324,7 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
-	it("keeps a newer snapshot that replaced the one a drain was delivering, and sends it", async () => {
+	it("keeps a newer snapshot that replaced the one a drain was delivering, for the next drain", async () => {
 		const host = fixture();
 		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
 
@@ -335,7 +340,11 @@ describe("Hindsight retain outbox", () => {
 		gate = undefined;
 		await flushing;
 
-		// Acknowledging the stale send must not delete its replacement, which the re-drain delivers.
+		// Acknowledging the stale send must not delete its replacement.
+		expect(accepted.map(item => item.content)).toEqual(["stale snapshot"]);
+		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
+
+		await host.drain();
 		expect(accepted.map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
 		expect(await events()).toEqual([]);
 	});
@@ -350,15 +359,15 @@ describe("Hindsight retain outbox", () => {
 		onRequest = () => requested.resolve();
 		const owner = host.state.flushRetainQueue();
 		await requested.promise;
-		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		await host.retain("mid-flush", "written mid-flush");
 		const waiter = host.state.flushRetainQueue();
 		stall.resolve();
 		onRequest = undefined;
 		gate = undefined;
 
-		// The waiter resolves only after the owner's re-drain delivered the late snapshot.
+		// The waiter resolves only after the owner's re-drain delivered the late event.
 		await waiter;
-		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "shutdown snapshot"]);
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "written mid-flush"]);
 		expect(await events()).toEqual([]);
 		await owner;
 	});
@@ -375,7 +384,7 @@ describe("Hindsight retain outbox", () => {
 		const owner = host.state.flushRetainQueue();
 		await requested.promise;
 		// Published mid-drain: an immediate re-drain would retry the outage before its backoff.
-		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		await host.retain("mid-flush", "written mid-flush");
 		const waiter = host.state.flushRetainQueue();
 		stall.resolve();
 		onRequest = undefined;

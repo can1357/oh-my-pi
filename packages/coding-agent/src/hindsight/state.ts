@@ -158,19 +158,23 @@ export class HindsightRetainQueue {
 	/**
 	 * Persists a remaining-turn transcript before its direct send, replacing a pending
 	 * snapshot of the same document. Deliberately not gated on {@link dispose}: the final
-	 * retain runs on a disposed state (see `hindsight-auto-retain.test.ts`). Counted like an
-	 * enqueue so a flush that already snapshotted the outbox re-drains after it and cannot
-	 * strand this entry.
+	 * retain runs on a disposed state (see `hindsight-auto-retain.test.ts`). Not counted in
+	 * {@link #pending}: the direct send owns delivery, and a snapshot it leaves behind (aborted
+	 * at the shutdown deadline) waits for the next start's drain, so a flush already in
+	 * flight must not re-drain it alongside that send.
 	 */
-	async persistTranscript(retain: TranscriptRetain): Promise<TranscriptReceipt> {
-		const receipt = await this.#getOutbox().enqueueTranscript(retain);
-		this.#pending++;
-		return receipt;
+	persistTranscript(retain: TranscriptRetain): Promise<TranscriptReceipt> {
+		return this.#getOutbox().enqueueTranscript(retain);
 	}
 
 	/** Drops the durable copy of a transcript its direct send delivered, unless a newer snapshot replaced it. */
 	discardTranscript(receipt: TranscriptReceipt): Promise<void> {
 		return this.#getOutbox().discard(receipt);
+	}
+
+	/** Drops any pending snapshot of a document a direct send just replaced with the live transcript. */
+	discardDocument(sessionId: string, documentId: string): Promise<void> {
+		return this.#getOutbox().discardDocument(sessionId, documentId);
 	}
 
 	#schedule(delay: number): void {
@@ -466,8 +470,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * been sent yet. `persist` marks the session-end remaining-turn retain: its payload
 	 * is written to the outbox first, replacing a stale pending snapshot of the same
 	 * document, so a shutdown deadline cannot drop it. `full-session` keeps its one
-	 * session document; `last-turn` keys the document by the turns it covers, so a
-	 * replay cannot overwrite a snapshot of a different turn range.
+	 * session document, and every delivered send drops any pending snapshot of it;
+	 * `last-turn` keys the document by the turns it covers, so a replay cannot
+	 * overwrite a snapshot of a different turn range.
 	 */
 	async retainSession(
 		messages: HindsightMessage[],
@@ -560,17 +565,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			updateMode: "replace",
 			signal: options.signal,
 		});
-		if (persisted) {
-			// Delivered directly: the durable copy is no longer needed. One a concurrent drain
-			// already sent is simply gone; one a newer snapshot replaced stays for delivery.
-			try {
+		try {
+			if (retainFullWindow) {
+				// The live transcript holds every turn a pending snapshot of this document does, whoever
+				// wrote it: replaying that snapshot later would replace this send with older content.
+				await this.retainQueue.discardDocument(this.sessionId, documentId);
+			} else if (persisted) {
+				// Delivered directly: the durable copy is no longer needed. One a concurrent drain
+				// already sent is simply gone; one a newer snapshot replaced stays for delivery.
 				await this.retainQueue.discardTranscript(persisted);
-			} catch (err) {
-				logger.warn("Hindsight: could not discard the delivered copy of the last turns", {
-					bankId: this.bankId,
-					error: String(err),
-				});
 			}
+		} catch (err) {
+			logger.warn("Hindsight: could not discard the outbox copy of a delivered transcript", {
+				bankId: this.bankId,
+				error: String(err),
+			});
 		}
 		if (nextCachedTranscript !== undefined) {
 			this.#cachedTranscript = nextCachedTranscript;
