@@ -2111,7 +2111,13 @@ export class SelectorController {
 				this.ctx.showStatus("Navigation cancelled");
 				return;
 			}
-			await this.#showNavigation(result, "Answer changed");
+			// navigateTree returns the LLM context, not the transcript: rebuild the display.
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.reloadTodos();
+			this.ctx.showStatus("Answer changed");
+			// A re-answer commits a new sibling answer but, unlike a live `ask`, leaves the agent idle. Resume it
+			// after the rebuild above, so the resumed turn never renders against the stale transcript (issue #6483).
+			if (result.askReanswerCommitted) this.ctx.session.resumeAfterAskReanswer();
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
@@ -2157,38 +2163,6 @@ export class SelectorController {
 			this.ctx.clearWorking("maintenance");
 			removeEscape();
 		};
-	}
-
-	/**
-	 * Shows a tree move that landed: the transcript rebuilt (a pure rewind `treeRewind` drops its tail in
-	 * place), the todos, the editor's draft, `status`, and, after a new `ask` answer, the agent resumed.
-	 */
-	async #showNavigation(
-		result: NavigateTreeResult,
-		status: string,
-		treeRewind?: { message: AgentMessage; expectedLeafId: string },
-	): Promise<void> {
-		// The context from navigateTree is the LLM context, not the transcript: rebuild the display.
-		const fastRewind =
-			treeRewind !== undefined &&
-			!result.summaryEntry &&
-			!result.askReanswerCommitted &&
-			this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
-			this.ctx.truncateTranscriptFromMessage(treeRewind.message);
-		if (!fastRewind) {
-			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-		}
-		await this.ctx.reloadTodos();
-		if (!this.ctx.composer.text().trim()) {
-			if (result.editorRichText) this.ctx.composer.setRichText(result.editorRichText, result.editorImages ?? []);
-			else if (result.editorText) this.ctx.composer.setDraft(result.editorText, result.editorImages);
-		}
-		this.ctx.showStatus(status);
-		// A re-answer commits a new sibling answer but, unlike a live `ask`, leaves the agent idle. Resume it
-		// after the rebuild above, so the resumed turn never renders against the stale transcript (issue #6483).
-		if (result.askReanswerCommitted) {
-			this.ctx.session.resumeAfterAskReanswer();
-		}
 	}
 
 	/**
