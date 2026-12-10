@@ -7,7 +7,10 @@
  * provider request. Questions are answered independently of their siblings,
  * so a later request that re-asks any question about an identical state under
  * the same model is answered locally for free, and only its unanswered
- * questions reach the provider.
+ * questions reach the provider. The daemon keeps the newest `JUDGMENT_SAMPLES_PER_QUESTION`
+ * answers for each question across all models. Once a journaled state's last answer ages out, its hash may no longer
+ * resolve. Billed requests for retained states keep their original `results`, even when some
+ * referenced answers have been pruned.
  *
  * ```text
  * judgment_state    (id, hash = sha256(canonical state), content = zstd(canonical state), created_at)
@@ -43,10 +46,10 @@ import {
 } from "@oh-my-pi/pi-utils";
 
 import { pingJudgmentDaemon } from "../daemon/modules/judgment";
-import { hasLegacyJudgmentTables, initializeJudgmentCache, interruptedJudgmentMigration } from "./cache-schema";
+import { initializeJudgmentCache } from "./cache-schema";
 
 const NO_LOCK_WAIT = "PRAGMA busy_timeout = 0";
-let migrationPinged = false;
+let maintenancePinged = false;
 
 /** Cached answers for one request, plus the state identity {@link JudgmentCache.record} reuses. */
 export interface CachedAnswers {
@@ -70,9 +73,8 @@ function questionKey(name: string, question: Question): QuestionKey {
 	];
 }
 
-/** Dimension IDs are immutable and append-only. Never cache misses; another connection can intern one. */
+/** Resolve dimension IDs inside the current transaction: maintenance can remove an unused question. */
 class InternedIds<Parts extends string[]> {
-	readonly #ids = new Map<string, number>();
 	readonly #find: Statement<{ id: number }, string[]>;
 	readonly #insert: Statement<{ id: number }, string[]>;
 
@@ -87,37 +89,13 @@ class InternedIds<Parts extends string[]> {
 
 	/** The id of `parts`, or undefined when no row holds them yet. */
 	find(...parts: Parts): number | undefined {
-		const key = internKey(parts);
-		const known = this.#ids.get(key);
-		if (known !== undefined) return known;
-		const row = this.#find.get(...parts);
-		return row ? this.#remember(key, row.id) : undefined;
+		return this.#find.get(...parts)?.id;
 	}
 
 	/** The id of `parts`, inserting their row when none holds them. */
 	intern(...parts: Parts): number {
-		const key = internKey(parts);
-		const known = this.#ids.get(key);
-		if (known !== undefined) return known;
-		// `RETURNING` always yields the inserted row.
-		const row = this.#find.get(...parts) ?? this.#insert.get(...parts)!;
-		return this.#remember(key, row.id);
+		return (this.#find.get(...parts) ?? this.#insert.get(...parts)!).id;
 	}
-
-	#remember(key: string, id: number): number {
-		// Rendered instructions can be unique to a task. Don't retain every one for a long session.
-		if (this.#ids.size >= 1024) this.#ids.clear();
-		this.#ids.set(key, id);
-		return id;
-	}
-
-	rollback(): void {
-		this.#ids.clear();
-	}
-}
-
-function internKey(parts: string[]): string {
-	return parts.length === 1 ? parts[0]! : JSON.stringify(parts);
 }
 
 function cacheStateIdentity(request: JudgmentRequest): string {
@@ -188,7 +166,12 @@ export class JudgmentCache {
 	readonly #models: InternedIds<[string]>;
 	readonly #questions: InternedIds<QuestionKey>;
 	readonly #state: Statement<{ id: number }, [string]>;
-	readonly #answer: Statement<{ answer: string }, [number, number, number]>;
+	readonly #readAnswers: (
+		stateId: string,
+		model: string,
+		questions: Questions,
+		answers: Record<string, Answer>,
+	) => void;
 	readonly #insertState: Statement<{ id: number }, [string, Uint8Array, number]>;
 	readonly #upsertAnswer: Statement<{ id: number }, [number, number, number, string, number]>;
 	readonly #insertUsage: Statement<unknown, [number, string, string, string, number, number, number, number]>;
@@ -199,7 +182,24 @@ export class JudgmentCache {
 		this.#models = new InternedIds(db, "judgment_model", ["name"]);
 		this.#questions = new InternedIds(db, "judgment_question", ["name", "type", "instruction", "criteria"]);
 		this.#state = db.prepare("SELECT id FROM judgment_state WHERE hash=unhex(?)");
-		this.#answer = db.prepare("SELECT answer FROM judgment_answer WHERE state=? AND model=? AND question=?");
+		const answer = db.prepare<
+			{ answer: string },
+			[number, number, ...QuestionKey]
+		>(`SELECT answer FROM judgment_answer
+ WHERE state=? AND model=? AND question=(SELECT id FROM judgment_question WHERE (name,type,instruction,criteria)=(?,?,?,?))`);
+		// A maintenance batch can prune a state or question (and its rowid can be reused).
+		// Resolve every ID and its answers in the same read snapshot.
+		this.#readAnswers = db.transaction(
+			(stateId: string, model: string, questions: Questions, answers: Record<string, Answer>) => {
+				const state = this.#state.get(stateId);
+				const modelId = state && this.#models.find(model);
+				if (!state || modelId == null) return;
+				for (const name in questions) {
+					const row = answer.get(state.id, modelId, ...questionKey(name, questions[name]));
+					if (row) answers[name] = JSON.parse(row.answer);
+				}
+			},
+		);
 		this.#insertState = db.prepare(
 			"INSERT INTO judgment_state (hash,content,created_at) VALUES (unhex(?),?,?) RETURNING id",
 		);
@@ -225,24 +225,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 			dbPath,
 			db => {
 				const cache = new JudgmentCache(db);
-				if (!migrationPinged && !isBunTestRuntime()) {
-					// Pin one read snapshot: the daemon can finish and drop v1 between the two probes.
-					try {
-						if (
-							db.transaction(
-								() =>
-									interruptedJudgmentMigration(db) ||
-									(hasLegacyJudgmentTables(db) && db.query("SELECT 1 FROM states LIMIT 1").get() !== null),
-							)()
-						) {
-							migrationPinged = true;
-							pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
-								logger.debug("judgment cache: migration ping failed", { error: String(error) }),
-							);
-						}
-					} catch (error) {
-						logger.debug("judgment cache: legacy probe failed", { error: String(error) });
-					}
+				if (!maintenancePinged && !isBunTestRuntime()) {
+					maintenancePinged = true;
+					pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
+						logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
+					);
 				}
 				return cache;
 			},
@@ -259,16 +246,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 		const { state, stateId } = stateKey(request);
 		const answers: Record<string, Answer> = idMap();
 		try {
-			const stateRow = this.#state.get(stateId);
-			const modelId = stateRow && this.#models.find(model);
-			if (stateRow && modelId != null) {
-				for (const name in request.questions) {
-					const question = this.#questions.find(...questionKey(name, request.questions[name]));
-					if (question === undefined) continue;
-					const row = this.#answer.get(stateRow.id, modelId, question);
-					if (row) answers[name] = JSON.parse(row.answer);
-				}
-			}
+			this.#readAnswers(stateId, model, request.questions, answers);
 		} catch (error) {
 			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
 			else logger.warn("judgment cache lookup failed", { error: String(error) });
@@ -316,9 +294,6 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 				})
 				.immediate();
 		} catch (error) {
-			// IDs interned by a rolled-back request may be reassigned to different rows.
-			this.#models.rollback();
-			this.#questions.rollback();
 			logger.warn("judgment cache write failed", { error: String(error) });
 		} finally {
 			this.#db.run(NO_LOCK_WAIT);

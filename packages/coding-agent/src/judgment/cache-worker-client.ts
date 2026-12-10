@@ -37,7 +37,7 @@ export async function smokeTestJudgmentCacheWorker(): Promise<void> {
 	{
 		using db = new Database(path);
 		db.run(
-			"CREATE TABLE judgment_vacuum_pending (id INTEGER PRIMARY KEY); CREATE TABLE old_pages(payload); INSERT INTO old_pages VALUES(zeroblob(131072)); DROP TABLE old_pages; PRAGMA user_version=2",
+			"CREATE TABLE judgment_vacuum_pending (id INTEGER PRIMARY KEY); CREATE TABLE old_pages(payload); INSERT INTO old_pages VALUES(zeroblob(131072)); DROP TABLE old_pages",
 		);
 	}
 	await runJudgmentMigrationWorker(path, AbortSignal.timeout(30_000));

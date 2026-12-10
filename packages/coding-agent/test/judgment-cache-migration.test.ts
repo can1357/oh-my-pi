@@ -4,6 +4,94 @@ import type { JudgmentRequest } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { JudgmentCache, judgmentStateId } from "../src/judgment/cache";
 import { migrateJudgmentCache } from "../src/judgment/cache-migration";
+import { JUDGMENT_SAMPLES_PER_QUESTION } from "../src/judgment/cache-prune";
+import { nameBatch, passageBatch } from "../src/tools/jfind/questions";
+
+it("prunes an unindexed v2 cache across models without breaking v2 readers or pruning shared states", async () => {
+	using temp = TempDir.createSync("omp-judgment-cap-");
+	const path = temp.join("cache.db");
+	JudgmentCache.open(path).close();
+	using db = new Database(path);
+	expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+
+	const n = JUDGMENT_SAMPLES_PER_QUESTION;
+	const extra = 650; // Cross a maintenance batch boundary.
+	const sharedAnswer = n + extra + 1;
+	db.run(`DROP INDEX judgment_answer_samples;
+INSERT INTO judgment_model VALUES(1,'one'),(2,'two');
+INSERT INTO judgment_question VALUES(1,'a','noul','A?','null'),(2,'b','noul','B?','null');
+WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<${n + extra})
+INSERT INTO judgment_state SELECT i,randomblob(32),x'00',1 FROM seq;
+INSERT INTO judgment_answer SELECT id,id,1+(id%2),1,'true',1 FROM judgment_state;
+INSERT INTO judgment_answer VALUES(${sharedAnswer},2,1,2,'true',1);
+INSERT INTO judgment_usage VALUES(1,1,'[1]','p','one',1,1,1,1),(2,2,'[2,${sharedAnswer}]','p','two',1,1,1,1)`);
+
+	await migrateJudgmentCache(path);
+	expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+	expect(
+		db
+			.query(
+				"SELECT question,min(id) AS first,max(id) AS last,count(*) AS samples FROM judgment_answer GROUP BY question ORDER BY question",
+			)
+			.all(),
+	).toEqual([
+		{ question: 1, first: extra + 1, last: n + extra, samples: n },
+		{ question: 2, first: sharedAnswer, last: sharedAnswer, samples: 1 },
+	]);
+	expect(db.query(`SELECT id FROM judgment_state WHERE id<=${extra}`).all()).toEqual([{ id: 2 }]);
+	expect(db.query("SELECT state,results FROM judgment_usage").all()).toEqual([
+		{ state: 2, results: `[2,${sharedAnswer}]` },
+	]);
+	const version = db.query("PRAGMA data_version").get();
+	await migrateJudgmentCache(path);
+	expect(db.query("PRAGMA data_version").get()).toEqual(version);
+});
+
+it("rekeys old find answers to current lookups, keeping an already billed current answer on conflict", async () => {
+	using temp = TempDir.createSync("omp-judgment-find-rekey-");
+	const path = temp.join("cache.db");
+	const cache = JudgmentCache.open(path);
+	try {
+		using db = new Database(path);
+		const query = 'how does "foo" work?\nCheck the parser.';
+		const file = nameBatch("project", query, [{ path: "/p/parser.ts", rel: "parser.ts", size: 12 }]);
+		const other = nameBatch("project", query, [{ path: "/p/index.ts", rel: "index.ts", size: 15 }]);
+		const passage = passageBatch(query, "parser.ts", [{ start: 1, end: 1, text: "L1| parse();", score: 1 }]);
+		const oldFile = (name: string) =>
+			`Is the file tagged e000 ("${name}") likely to contain what this search is looking for: "${query}"? Judge by its name, size, and place in \`tree\`; apply \`criteria.file\`.`;
+		const oldPassage = `Does \`passages.p00\` substantively implement, define, or explain part of "${query}"? Apply \`criteria\`.`;
+		for (const [i, request] of [file, other, passage].entries()) {
+			const cached = cache.lookup("model", request);
+			db.query("INSERT INTO judgment_state VALUES(?,unhex(?),?,1)").run(
+				i + 1,
+				cached.stateId,
+				Bun.zstdCompressSync(cached.state),
+			);
+		}
+		db.run("INSERT INTO judgment_model VALUES(1,'model')");
+		const question = db.query("INSERT INTO judgment_question VALUES(?,?,'noul',?,'null')");
+		question.run(1, "e000", oldFile("parser.ts"));
+		question.run(2, "e000", oldFile("index.ts"));
+		question.run(3, "p00", oldPassage);
+		question.run(4, "e000", file.questions.e000!.instructions);
+		const answer = db.query("INSERT INTO judgment_answer VALUES(?,?,1,?,?,1)");
+		answer.run(10, 1, 4, '{"type":"noul","noul":0.9}');
+		answer.run(20, 1, 1, '{"type":"noul","noul":0.1}');
+		answer.run(30, 2, 2, '{"type":"noul","noul":0.2}');
+		answer.run(40, 3, 3, '{"type":"noul","noul":0.3}');
+		db.run("INSERT INTO judgment_usage VALUES(1,1,'[20]','p','model',1,1,1,1)");
+		expect(cache.lookup("model", other).answers).toEqual({});
+
+		await migrateJudgmentCache(path);
+		expect(cache.lookup("model", file).answers).toEqual({ e000: { type: "noul", noul: 0.9 } });
+		expect(cache.lookup("model", other).answers).toEqual({ e000: { type: "noul", noul: 0.2 } });
+		expect(cache.lookup("model", passage).answers).toEqual({ p00: { type: "noul", noul: 0.3 } });
+		expect(db.query("SELECT count(*) AS questions FROM judgment_question").get()).toEqual({ questions: 2 });
+		expect(db.query("SELECT results FROM judgment_usage").get()).toEqual({ results: "[10]" });
+	} finally {
+		cache.close();
+	}
+});
 
 const LEGACY_SCHEMA = `
 CREATE TABLE states (id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at INTEGER NOT NULL);
