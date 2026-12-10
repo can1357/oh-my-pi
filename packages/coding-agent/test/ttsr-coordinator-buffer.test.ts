@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
-import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
@@ -559,6 +559,7 @@ describe("TTSR stream buffers", () => {
 				update(undelivered, { type: "toolcall_end", contentIndex: 0, partial: undelivered as never, toolCall }),
 			);
 			coordinator.onAssistantMessageEnd({ ...undelivered, stopReason } as AssistantMessage);
+			coordinator.onTurnEnd();
 
 			const next = assistantMessage();
 			coordinator.onAssistantMessageStart();
@@ -604,6 +605,21 @@ describe("TTSR stream buffers", () => {
 
 		expect(followUp).toHaveBeenCalledTimes(1);
 		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
+	});
+
+	it("keeps a tool call's bucket made before its response starts until the call delivers it", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const tool = { name: "bash" } as AgentTool;
+
+		// A final-only response is checked before its message_start, as a preflight would be.
+		await coordinator.beforeBridgedToolCall("call-1", tool, { command: `echo ${CONDITION}` });
+		coordinator.onAssistantMessageStart();
+		const result = coordinator.afterBridgedToolCall("call-1", { content: [{ type: "text", text: "ok" }] });
+
+		expect(result?.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Test reminder") });
 	});
 });
 
