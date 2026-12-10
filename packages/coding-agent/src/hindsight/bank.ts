@@ -22,7 +22,7 @@
 
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getSavedInstallId, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import type { HindsightClientApi } from "./client";
 import type { HindsightConfig } from "./config";
 
@@ -53,6 +53,14 @@ export interface BankScope {
 	recallTags?: string[];
 	/** Match mode for `recallTags`. Defaults to `any` so untagged ("global") memories surface too. */
 	recallTagsMatch?: RecallTagsMatch;
+	/**
+	 * The project's identity on this install: a hash of the install id and the real path of the
+	 * folder whose name is the tag. Set only for `per-project-tagged`. Retains record it as
+	 * `project_key` metadata, so `omp mv --memories` can tell this folder's memories from
+	 * those of any other folder with the same name, here or on another machine, without
+	 * sending the path.
+	 */
+	projectKey?: string;
 }
 
 /** Compose the prefixed base bank id (no project segment). */
@@ -63,27 +71,53 @@ function baseBankId(config: HindsightConfig): string {
 }
 
 /**
- * Best-effort project label from a working-directory path.
+ * The folder a working directory's project label names.
  *
  * When `directory` lives inside a repository we resolve the primary
  * checkout root (or the shared common dir for bare-repo worktrees) via
- * the native VCS adapter and basename that, so every linked
- * worktree of one repo shares the same `project:<name>` tag.
- * Outside a repo (or when resolution fails), fall back to the cwd basename.
- *
- * The basename is lowercased. The label becomes a tag, and Hindsight matches
- * tags literally, so a checkout at `.../General` would otherwise retain into a
- * `project:General` scope that never meets the `project:general` scope every
- * other client of the same bank reads and writes.
+ * the native VCS adapter, so every linked worktree of one repo shares the
+ * same `project:<name>` tag. Outside a repo (or when resolution fails), it
+ * is the directory itself.
  *
  * Sync only: this runs on the hot path of `computeBankScope`, which is
  * exposed as a sync API to callers like `backend.ts` and must stay sync.
  * Native repository discovery never launches a subprocess.
  */
-function projectLabel(directory: string): string {
-	if (!directory) return UNKNOWN_PROJECT;
-	const primary = vcs.repo(directory)?.primaryRoot() ?? null;
-	return path.basename(primary ?? directory).toLowerCase() || UNKNOWN_PROJECT;
+function projectRootOf(directory: string): string {
+	return vcs.repo(directory)?.primaryRoot() ?? directory;
+}
+
+/**
+ * Best-effort project label from the project root.
+ *
+ * The basename is lowercased. The label becomes a tag, and Hindsight matches
+ * tags literally, so a checkout at `.../General` would otherwise retain into a
+ * `project:General` scope that never meets the `project:general` scope every
+ * other client of the same bank reads and writes.
+ */
+function projectLabel(root: string): string {
+	return path.basename(root).toLowerCase() || UNKNOWN_PROJECT;
+}
+
+/**
+ * The `per-project-tagged` tag of a directory and the folder it names. Needs no settings:
+ * `omp mv` reads it before the folder moves, while every old path still exists.
+ */
+export function projectTagOf(directory: string): { tag: string; root: string } {
+	const root = projectRootOf(directory);
+	return { tag: `${PROJECT_TAG_PREFIX}${projectLabel(root)}`, root };
+}
+
+/**
+ * `BankScope.projectKey` of a project root; the root must exist so its real path resolves.
+ * Undefined while the install id is not saved: a key of this process alone would never match
+ * again, and a document without one still matches by its session.
+ */
+export function projectKeyOf(root: string): string | undefined {
+	const installId = getSavedInstallId();
+	if (installId === undefined) return undefined;
+	const identity = `${installId}\0${resolveEquivalentPath(root, { throughMissing: true })}`;
+	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32);
 }
 
 /**
@@ -98,9 +132,11 @@ export function computeBankScope(config: HindsightConfig, directory: string): Ba
 		case "global":
 			return { bankId: base };
 		case "per-project":
-			return { bankId: `${base}-${projectLabel(directory)}` };
+			return { bankId: `${base}-${directory ? projectLabel(projectRootOf(directory)) : UNKNOWN_PROJECT}` };
 		case "per-project-tagged": {
-			const tag = `${PROJECT_TAG_PREFIX}${projectLabel(directory)}`;
+			const root = directory ? projectRootOf(directory) : "";
+			const tag = `${PROJECT_TAG_PREFIX}${root ? projectLabel(root) : UNKNOWN_PROJECT}`;
+			const projectKey = root ? projectKeyOf(root) : undefined;
 			return {
 				bankId: base,
 				retainTags: [tag],
@@ -108,6 +144,7 @@ export function computeBankScope(config: HindsightConfig, directory: string): Ba
 				// `any` keeps untagged "global" memories visible alongside the
 				// project-tagged ones; flip to `*_strict` to harden isolation.
 				recallTagsMatch: "any",
+				...(projectKey !== undefined ? { projectKey } : {}),
 			};
 		}
 	}

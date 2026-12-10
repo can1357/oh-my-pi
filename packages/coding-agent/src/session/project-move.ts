@@ -440,6 +440,14 @@ function planIndexMoves(
 	return writes;
 }
 
+/** A session whose working directory the move changes. */
+export interface MovedSession {
+	/** Journal header id. */
+	id: string;
+	cwd: string;
+	movedCwd: string;
+}
+
 /** How a project move treats the filesystem; see {@link ProjectMoveOptions.virtual}. */
 export interface ProjectMoveOptions {
 	/**
@@ -449,14 +457,21 @@ export interface ProjectMoveOptions {
 	 * an entry name present in both refuses the move.
 	 */
 	virtual?: boolean;
+
+	/**
+	 * Runs once the sessions are leased and before anything moves, while every old path still
+	 * exists, with each session whose working directory changes. Throwing aborts the move.
+	 */
+	beforeMove?: (sessions: readonly MovedSession[]) => void;
 }
 
 /** Move a directory and its current profile's local OMP session state without rewriting conversation text. */
 export async function moveProject(
 	source: string,
 	destination: string,
-	{ virtual = false }: ProjectMoveOptions = {},
+	options: ProjectMoveOptions = {},
 ): Promise<string> {
+	const { virtual = false } = options;
 	const given = path.resolve(source);
 	const info = await lstat(given);
 	if (info && !info.isDirectory()) throw new CliUsageError(`Source is not a directory: ${given}`);
@@ -573,6 +588,17 @@ export async function moveProject(
 			locks.push(lease);
 		}
 
+		if (options.beforeMove) {
+			const moved: MovedSession[] = [];
+			for (const {
+				prefix: { header },
+			} of journals.values()) {
+				if (typeof header.cwd !== "string") continue;
+				const movedCwd = rebase(header.cwd);
+				if (movedCwd !== header.cwd) moved.push({ id: header.id, cwd: header.cwd, movedCwd });
+			}
+			options.beforeMove(moved);
+		}
 		const shifts = new Map<string, IndexShift>();
 		const edits: StagedEdit[] = [];
 		for (const journal of journals.values()) {

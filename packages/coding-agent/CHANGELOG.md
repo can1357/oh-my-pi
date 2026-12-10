@@ -5,6 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- `omp mv --memories` moves a folder's Hindsight memories to its new `project:` tag under `per-project-tagged` scoping. It cannot run with `--virtual` because it needs the original folder to identify its memories. ([#21683](https://github.com/can1357/oh-my-pi/pull/21683) by [@enieuwy](https://github.com/enieuwy))
 
 ### Changed
 
