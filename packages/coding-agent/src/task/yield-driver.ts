@@ -8,7 +8,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import type { AgentSession, PromptOptions } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
-import { isSilentAbort, isUserInterruptAbort } from "../session/messages";
+import { isUserInterruptAbort } from "../session/messages";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { YieldItem } from "./task-details";
 
@@ -38,6 +38,16 @@ export function endsRunOnYield(
  */
 export function supersedesYield(message: AgentMessage | undefined): boolean {
 	return message?.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE;
+}
+
+/**
+ * Whether the session's last turn was a deliberate stop (Esc, an extension's `ctx.abort()`, a parent's
+ * kill). A reminder or notice would restart the run it ended and let a later yield hide the stop. The
+ * session's own pauses and a budget stop abort without the user-interrupt flag, so they do not count.
+ */
+export function endedByDeliberateStop(session: Pick<AgentSession, "getLastAssistantMessage">): boolean {
+	const last = session.getLastAssistantMessage();
+	return last?.stopReason === "aborted" && isUserInterruptAbort(last);
 }
 
 export interface YieldReminderLoop {
@@ -77,10 +87,8 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 		// A terminal model error (rate-limit cap, auth failure) would meet the same wall again.
 		const last = session.getLastAssistantMessage();
 		if (last?.stopReason === "error") break;
-		// A deliberate stop (Esc, an extension's `ctx.abort()`, a parent's kill) is the outcome: a reminder would
-		// restart the run it ended and let a later yield hide the stop. The session's own pauses and a budget
-		// stop abort without that flag, and a silent abort is a transition, so both still get reminded.
-		if (last?.stopReason === "aborted" && isUserInterruptAbort(last) && !isSilentAbort(last)) break;
+		// A deliberate stop is the outcome; see endedByDeliberateStop.
+		if (endedByDeliberateStop(session)) break;
 		// A run still open once its loop stopped is a scheduling pause: something can wake it. The
 		// caller waits for the run to end before a reminder counts against it.
 		if (!budgetStop && session.isRunActive) break;

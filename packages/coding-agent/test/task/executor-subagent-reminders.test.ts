@@ -572,7 +572,7 @@ describe("runSubprocess", () => {
 			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
 		});
 		expect(prompts).toBe(1);
-		expect(result.exitCode).toBe(1);
+		expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: USER_INTERRUPT_LABEL });
 	});
 
 	it("surfaces abort reason when yield reports aborted status", async () => {
