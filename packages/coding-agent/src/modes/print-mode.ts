@@ -802,7 +802,9 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
+	// A run without a valid result exits 4, even when a command was refused or persistence failed: the schema
+	// check runs only when no turn failed, no wait expired and strict MCP held, so it outranks only those two.
 	if (schemaFailed) return PRINT_MODE_NO_RESULT_EXIT_CODE;
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }
