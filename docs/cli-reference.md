@@ -293,8 +293,8 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
   exit status is `0`. A result submitted in parts (`type` labels) ends at the
   closing yield, the one whose `type` is not a list: if it carries `data`, that
   `data` is the whole result and replaces the sections; only a closing yield
-  without `data` merges the sections by label. `complete: true`, or a section
-  sent on the forced last reminder, also closes the result. Text mode assembles
+  without `data` merges the sections by label. A section sent on the
+  forced last reminder also closes the result. Text mode assembles
   it for you. Yields of `task` subagents are not emitted as `yield` events.
 - The yield tool asks the model to correct a result that fails the schema up to
   three times. After that `strict` mode aborts the `yield` with the schema error

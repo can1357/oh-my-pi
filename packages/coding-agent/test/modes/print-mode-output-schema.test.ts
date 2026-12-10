@@ -10,6 +10,8 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { PromptDispatchError } from "@oh-my-pi/pi-coding-agent/task/yield-driver";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -232,7 +234,9 @@ describe("print mode with an output schema", () => {
 		await runPrintMode(session, { mode: "text", initialMessage: "go", outputSchema: SCHEMA });
 		expect(reminders).toHaveLength(3);
 		expect(reminders[0]).not.toContain("last reminder");
-		expect(reminders[2]).toContain("last reminder: call `yield` now");
+		expect(reminders[0]).toContain("Resume work");
+		expect(reminders[2]).toContain("This is the last reminder. Call `yield` now");
+		expect(reminders[2]).not.toContain("Resume work");
 	});
 
 	it("names why a reminder failed instead of reporting only the missing yield", async () => {
@@ -251,6 +255,30 @@ describe("print mode with an output schema", () => {
 		expect(code).toBe(4);
 		expect(stderr.join("")).toContain("yield reminder failed: session is busy");
 		expect(stdout.join("")).toBe("");
+	});
+
+	it.each([
+		["PromptDispatchError", () => new PromptDispatchError("yield reminder dropped before provider dispatch"), true],
+		["CostCapError", () => new CostCapError({ spent: 2, cap: 1, message: "cost cap reached" }), false],
+	])("ends the reminder ladder after a %s", async (_name, makeError, reported) => {
+		const mock = createMockModel({ handler: () => prose("no tool") });
+		const session = await open(mock, undefined);
+		const prompt = session.prompt.bind(session);
+		let reminders = 0;
+		vi.spyOn(session, "prompt").mockImplementation((text: string, options?: PromptOptions) => {
+			if (!options?.synthetic) return prompt(text, options);
+			reminders++;
+			throw makeError();
+		});
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SCHEMA,
+		});
+		expect(code).toBe(4);
+		expect(reminders).toBe(1);
+		// A cost-cap refusal is already reported by the cost gate's own notice.
+		expect(stderr.join("").includes("yield reminder failed")).toBe(reported);
 	});
 
 	it("reports no valid result in json mode when strict data never fits, with no successful yield event", async () => {
