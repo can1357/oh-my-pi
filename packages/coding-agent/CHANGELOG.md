@@ -17,11 +17,6 @@
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 
-### Removed
-
-- Removed the deprecated `@oh-my-pi/pi-coding-agent/ui/keys/format` re-export; import from `@oh-my-pi/pi-tui/theme/keys` instead
-- Removed the backward-compatible `execCommand` re-export from the hooks runner; import it from `@oh-my-pi/pi-coding-agent/exec/exec` instead
-
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes
