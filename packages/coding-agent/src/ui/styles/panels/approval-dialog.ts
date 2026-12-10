@@ -1,12 +1,12 @@
 /**
  * The approval prompt in the terminal: a box titled with the call (and its
- * countdown), up to eight detail rows (accented, segments tinted, a
+ * countdown), scrollable detail rows (accented, segments tinted, a
  * scrollbar when they overflow), the choices (`❯` and the choice's tone on
  * the selected one), a rule, and the dim key hints.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
-import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { stack, styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
@@ -25,6 +25,8 @@ interface ApprovalTerm {
 	readonly expandable: boolean;
 	readonly expanded: boolean;
 	readonly offset: number;
+	readonly detailRows?: number;
+	readonly focusLine?: number;
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -39,23 +41,39 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		return { text, wraps: props.truncate === undefined };
 	});
 	// Whole details (no truncation) wrap: they scroll by row.
-	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
-	let lines = layout(inner);
-	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
+	const layout = (width: number): { lines: string[]; focusRow?: number } => {
+		const lines: string[] = [];
+		let focusRow: number | undefined;
+		for (const [index, entry] of entries.entries()) {
+			if (index === term.focusLine) focusRow = lines.length;
+			lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
+		}
+		return { lines, focusRow };
+	};
+	const choices = findNode(node, child => child.key() === "choices");
+	const choiceCount = choices?.children().length ?? 0;
+	const targetDetailRows = term.detailRows ?? DETAIL_ROWS;
+	const detailCap =
+		cx.height === undefined
+			? targetDetailRows
+			: Math.max(1, Math.min(targetDetailRows, cx.height - (4 + choiceCount)));
+	let laid = layout(inner);
+	if (laid.lines.length > detailCap) laid = layout(inner - 1);
+	const { lines, focusRow } = laid;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
-	else if (lines.length <= DETAIL_ROWS)
+	else if (lines.length <= detailCap)
 		for (const line of lines) content.push(truncate(line, inner, theme.symbols.ellipsis));
 	else {
-		const start = Math.max(0, Math.min(term.offset ?? 0, lines.length - DETAIL_ROWS));
-		const thumb = Math.max(1, Math.floor((DETAIL_ROWS * DETAIL_ROWS) / lines.length));
-		const at = Math.round((start / (lines.length - DETAIL_ROWS)) * (DETAIL_ROWS - thumb));
-		lines.slice(start, start + DETAIL_ROWS).forEach((line, i) => {
+		const baseOffset = focusRow !== undefined && focusRow >= detailCap ? Math.max(0, focusRow - 2) : 0;
+		const start = Math.max(0, Math.min(baseOffset + (term.offset ?? 0), lines.length - detailCap));
+		const thumb = Math.max(1, Math.floor((detailCap * detailCap) / lines.length));
+		const at = Math.round((start / (lines.length - detailCap)) * (detailCap - thumb));
+		lines.slice(start, start + detailCap).forEach((line, i) => {
 			const bar = i >= at && i < at + thumb ? theme.fg("accent", "█") : theme.fg("muted", "│");
 			content.push(`${padTo(truncate(line, inner - 1, theme.symbols.ellipsis), inner - 1)}${bar}`);
 		});
 	}
-	const choices = findNode(node, child => child.key() === "choices");
 	const selected = choices ? propsOf<TspListProps>(choices).selected : undefined;
 	for (const choice of choices?.children() ?? []) {
 		const props = propsOf<TspItemProps & { tone?: string }>(choice);
@@ -87,7 +105,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
 	// A draft holds the keys: no scrolling, and typing already steers.
 	if (!term.drafting) {
-		if (lines.length > DETAIL_ROWS)
+		if (lines.length > detailCap)
 			hints.push(
 				`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)} scroll`,
 			);
@@ -102,5 +120,5 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	);
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));
 	rows[ruleAt] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	return { rows };
+	return { rows, fittable: true };
 });
