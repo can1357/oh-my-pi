@@ -3,12 +3,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, AppendOnlyContextManager, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { buildRuleFromMarkdown, createSourceMeta } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -45,6 +48,7 @@ function gate(): Gate {
 /** Session on a fresh on-disk session dir, optionally with one extension registered via `on`. */
 async function createHarness(
 	on?: (pi: ExtensionAPI) => void,
+	config: Partial<AgentSessionConfig> = {},
 ): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
 	const tempDir = TempDir.createSync("pi-new-session-boundary-");
 	const cwd = tempDir.path();
@@ -62,6 +66,7 @@ async function createHarness(
 		settings: Settings.isolated(),
 		modelRegistry,
 		extensionRunner,
+		...config,
 	});
 	cleanup.push(async () => {
 		await session.dispose();
@@ -221,6 +226,46 @@ describe("AgentSession.newSession boundary", () => {
 				expect(sessionManager.getSessionId()).not.toBe(previousId);
 			});
 			expect(texts(session.messages)).toEqual([...expected]);
+		},
+	);
+
+	it.each(["branch", "entry-fork", "whole-fork", "btw"] as const)(
+		"clears stream-rule suspensions when %s replaces the session",
+		async transition => {
+			const manager = new TtsrManager({ repeatMode: "once" });
+			manager.addRule(
+				buildRuleFromMarkdown(
+					"probe-check.md",
+					"---\ncondition: '\\bprobe\\b'\n---\nCheck before continuing.\n",
+					"probe-check.md",
+					createSourceMeta("test", "probe-check.md", "project"),
+				),
+			);
+			const { session, sessionManager, agent } = await createHarness(undefined, { ttsrManager: manager });
+			sessionManager.appendMessage({ role: "user", content: "ancestor", timestamp: 1 });
+			const entryId = sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
+			agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			await sessionManager.flush();
+			session.ttsr.suspendSession([]);
+			session.ttsr.suspendNextRun([]);
+			expect(session.ttsr.isSuspended("probe-check")).toBe(true);
+			const previousId = sessionManager.getSessionId();
+
+			if (transition === "branch") expect((await session.branch(entryId)).cancelled).toBe(false);
+			else if (transition === "entry-fork") expect(await session.fork(entryId)).toBe(true);
+			else if (transition === "whole-fork") expect(await session.fork()).toBe(true);
+			else {
+				const result = await session.branchFromBtw(
+					"side question",
+					assistantMsg("side answer"),
+					entryId,
+					previousId,
+				);
+				expect(result.cancelled).toBe(false);
+			}
+
+			expect(session.ttsr.isSuspended("probe-check")).toBe(false);
+			expect(session.ttsr.resumeRules()).toBe(false);
 		},
 	);
 

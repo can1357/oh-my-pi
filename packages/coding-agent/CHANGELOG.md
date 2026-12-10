@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `/ttsr` to list stream rules (TTSR) and suspend them in a session: `once` for the reply to your next prompt, `suspend` for the rest of the session (every rule, or the named ones), `resume` to end it ([#21690](https://github.com/can1357/oh-my-pi/pull/21690) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

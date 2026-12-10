@@ -227,6 +227,12 @@ A rule's own `repeatMode` frontmatter key (`once`, `after-gap`, or `always`) ove
 
 A turn spawned by a reminder therefore cannot re-fire the same rule: each firing starts at most one extra turn, and a model that repeats the match while answering the reminder is not interrupted or prompted again.
 
+### Suspending rules with `/ttsr`
+
+`/ttsr` (or `/ttsr list`) lists the active rules and which are suspended. `/ttsr once [rule...]` arms a suspension that the next prompt, steer, follow-up or bare `.`/`c` resume claims once a model turn answers it; input a pre-model gate records without opening a turn leaves it armed. It then covers that whole session run, auto-retries, compaction continuations and TTSR rewinds included, and ends when the session closes the run or a transition abandons it; a skipped rewind continuation does not end it while a background job can still wake the run. Agent-started turns (wakes, background deliveries) never claim it. `/ttsr suspend [rule...]` suspends rules until `/ttsr resume`, transcript rewinds and retries included, and `/ttsr resume` ends every suspension. With no rule names every rule is suspended; names that match no active rule are reported and skipped, and when no name matches nothing is suspended. Names are separated by spaces or commas and may be quoted or use `\n`, `\t`, `\uXXXX` escapes; the list prints each name in that form. Separators alone or an unterminated quote print the usage instead of suspending anything.
+
+A suspended rule is held back in `TtsrManager.#canTrigger`, so it neither matches nor is recorded as injected: it fires again once the suspension ends, even under `repeatMode: "once"`. A suspension that ends mid-stream keeps its rules held back until that stream ends (`TtsrManager.holdUntilStreamEnd`), since the text buffered so far was written while they were suspended. A second `/ttsr once` claimed inside an open once-run adds its rules to that run's suspension. Starting a new session, switching to another one, clearing the context (`/clear`), `/branch`, `/fork` and promoting a `/btw` answer end every suspension, so the new transcript starts with every rule active.
+
 ## 6. Event emission and extension/hook surfaces
 
 ### Session event
