@@ -277,13 +277,13 @@ starts default to the same schema and mode.
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
 ```
 
-- Text mode prints only the result as JSON and a newline on stdout.
+- Text mode prints only the result as JSON and a newline on stdout; trust it only
+  at exit status `0`.
 - `--mode json` adds no event. The result is the `data` of the last successful
   `yield` event (`tool_execution_end` with `toolName: "yield"`, `isError: false`
-  and `details.status: "success"`), valid only at exit status `0`. If the model
-  answers in sections (`type` labels), that event is a section or carries no
-  `data`, and the result is the answer's sections merged by label, as text mode
-  prints it.
+  and `details.status: "success"`), valid only at exit status `0`. When that event
+  is a section (`type` is a list) or carries no `data`, the model answered in
+  sections, and the result is their assembly, which text mode prints.
 - A model that stops without calling `yield` gets up to three reminders; the last
   one forces the tool.
 
