@@ -34,6 +34,7 @@ import {
 	shakeCompactFooter,
 	shakePlaceholder,
 } from "@oh-my-pi/pi-utils/shake-text";
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
@@ -370,12 +371,7 @@ function extractModifiedPaths(call: ToolCall | undefined): string[] {
 	if (call.name === "edit") {
 		if (typeof args.path === "string" && args.path.trim()) return [args.path.trim()];
 		if (typeof args.input === "string") {
-			const paths: string[] = [];
-			for (const match of args.input.matchAll(/^\*\*\* (?:Edit|Add|Delete|Update) File:\s*(.+)$/gm)) {
-				const p = match[1]?.trim();
-				if (p) paths.push(p);
-			}
-			return paths;
+			return Array.from(patchInputPaths(args.input));
 		}
 	}
 	return [];

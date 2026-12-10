@@ -14,7 +14,6 @@
  * one framed card (or inline row for a delete or a plain move) per file,
  * with the raw diff text the old renderer drew.
  */
-import { editInspect } from "@oh-my-pi/pi-natives";
 import { parseCompactDiff } from "@oh-my-pi/pi-tui/text/diff";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -26,7 +25,8 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
-	inspectionFileEntries,
+	displayInputFileEntries,
+	getPatchInputMode,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -242,7 +242,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
+			inspected = { mode, input, entries: displayInputFileEntries(mode, input) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -275,6 +275,7 @@ function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefi
 		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
 	}
 	const input = payloadOf(args);
+	if (mode === undefined && input !== undefined) mode = getPatchInputMode(input);
 	const hashline = mode === "hashline" && input !== undefined ? hashlineEntries(input) : undefined;
 	let sloppy: FileEntry[] | undefined;
 	if (mode === "sloppy" && input !== undefined) {
@@ -820,7 +821,7 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
  * The payload grammar a call to `toolName` streams, which the host threads to
  * the call as `editMode`: apply_patch's own, the `edit` tool's `mode` getter
  * (`undefined` for a bridge edit tool without one), none for other tools.
- * Without it a hashline, sloppy or magic payload's target path stays unknown
+ * Without it a hashline or magic payload's target path stays unknown
  * until the result arrives.
  */
 export function toolEditMode(toolName: string, tool: unknown): EditMode | undefined {

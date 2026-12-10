@@ -60,6 +60,15 @@ it("keeps click and drag coordinates even when a custom title overrides the infe
 	});
 });
 
+it.each([
+	['@@:begin\n@@:open "src/two words.ts"\n@@:find\nold\n@@:rep\n*** Edit File: phantom.ts', "Edited `two words.ts`"],
+	["*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew", "Edited `legacy.ts`"],
+	["\\@@:open quoted.ts\n @@:open indented.ts\n@@:OPEN uppercase.ts", "Edited files"],
+	['@@:begin\nexample\u2028@@:open not-a-row.ts\n@@:end\n@@:open after-end.ts', "Edited files"],
+])("names only an edit target in the panel for %s", (input, caption) => {
+	expect(describeStep("edit", { input }, undefined).done).toBe(caption);
+});
+
 it("uses the first shell line and intent summaries for generic step labels", () => {
 	expect(describeStep("bash", { command: "bun test\necho done" }, undefined).done).toBe("Ran `bun test`");
 	expect(describeStep("mystery_tool", {}, "Checking the queue").live).toBe("Checking the queue");
