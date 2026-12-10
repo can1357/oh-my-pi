@@ -561,6 +561,18 @@ let dirs = new DirResolver({
 	agentDirOverride: resolveActiveAgentDirOverride(),
 	profile: activeProfile,
 });
+/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
+const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
+
+/**
+ * True in a `bun test` process still on the developer's real agent dir: no test chose another
+ * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
+ * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
+ * skip their default stores then, so suites never leave rows or markers in the user's own state.
+ */
+export function isTestOnRealAgentDir(): boolean {
+	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
+}
 /**
  * Snapshot of `PI_CODING_AGENT_DIR` from before the first named-profile
  * activation. Reset paths restore this value (or its absence) instead of
