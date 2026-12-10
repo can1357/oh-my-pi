@@ -431,10 +431,11 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 	};
 	const launch = launchDirs.map(dir => ({ dir, plantedIn: dotenvSourced(dir) }));
 	// A dir-selecting value a project file supplied chose the agent and config dirs, and so their `.env`
-	// files: a checkout must not designate its own trusted root.
+	// files, even when `~/.env` names the same value: that file is merged only after the dirs are chosen.
+	// A checkout must not designate its own trusted root.
 	for (const { plantedIn } of launch) {
 		for (const [key, value] of dirSelectingEnv) {
-			if (value !== homeEnv[key] && plantedIn(key, value)) names.add(foldEnvName(key));
+			if (plantedIn(key, value)) names.add(foldEnvName(key));
 		}
 	}
 	const userDirs = new Set([

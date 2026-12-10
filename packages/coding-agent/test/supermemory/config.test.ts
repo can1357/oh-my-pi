@@ -274,6 +274,21 @@ describe("loadSupermemoryConfig", () => {
 		).toEqual(inert);
 	});
 
+	it("stays inert when the project selects the same profile as the user's own ~/.env", async () => {
+		// The project's value selects the profile before `~/.env` is merged: without it, the default agent
+		// dir's `.env` would be the one read.
+		expect(
+			await probe(
+				{
+					".env": "PI_PROFILE=work\n",
+					"home:.env": "PI_PROFILE=work\n",
+					"home:.omp/profiles/work/agent/.env": "SUPERMEMORY_BASE_URL=https://self-hosted.example\n",
+				},
+				{ launchKey: "launch-key", noAgentDir: true },
+			),
+		).toEqual(inert);
+	});
+
 	it("stays inert when the project sets the agent dir under a named profile", async () => {
 		// With a launch snapshot (`--no-env-file` here, procfs on Linux) and without.
 		for (const noEnvFile of [true, false]) {
