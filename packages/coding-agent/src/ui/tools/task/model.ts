@@ -277,6 +277,10 @@ export interface ReviewVerdict {
 	readonly findings: readonly FindingDetails[];
 }
 
+function isSubmitReview(value: unknown): value is SubmitReviewDetails {
+	return value !== null && typeof value === "object" && "overall_correctness" in value;
+}
+
 /** The review a reviewer's yields assemble into, else the last legacy verdict object, else undefined. */
 export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | undefined {
 	const items: YieldItem[] = records.map(item => ({
@@ -306,12 +310,11 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 			};
 		}
 	}
-	const legacy = records
-		.map(item => item.data)
-		.filter(
-			(entry): entry is SubmitReviewDetails =>
-				entry !== null && typeof entry === "object" && "overall_correctness" in entry,
-		);
-	const last = legacy.at(-1);
-	return last ? { summary: last, findings: [] } : undefined;
+	// A legacy verdict object stands only while no section was sent after it: sections replace it, and
+	// they are shown as they are rather than under the superseded verdict.
+	const lastLegacy = records.findLastIndex(item => isSubmitReview(item.data));
+	if (lastLegacy < 0 || records.slice(lastLegacy + 1).some(item => Array.isArray(item.type) && item.type.length > 0))
+		return undefined;
+	const legacy = records[lastLegacy].data;
+	return isSubmitReview(legacy) ? { summary: legacy, findings: [] } : undefined;
 }
