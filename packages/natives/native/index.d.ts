@@ -635,16 +635,16 @@ export declare class PhononTts {
 }
 
 /**
- * The output of one shell run that never reaches its own stdout, during and
- * after the run: the bytes crossing its pipeline pipes, and the files its
- * commands redirect their output into.
+ * Captured streams of a run or tracked background job, during and after
+ * execution.
  *
  * For `cargo build 2>&1 | tail -5`, stream 1 holds what `cargo` has written
  * so far while `tail` still holds it back; for `cargo build > build.log`,
  * stream 1 reads `build.log`. Create one per run and pass it as
- * [`ShellRunOptions::streams`]. Streams are numbered from 1 in the order the
- * run opened them; each keeps (a file: reads) its most recent 1 MiB, and a
- * run keeps its 4 newest finished pipes and its 8 newest files.
+ * [`ShellRunOptions::streams`]. Pipes and files are numbered from 1; stream 0
+ * is a tracked job's own output. Byte reads retain the newest 1 MiB; line
+ * reads of files can page back to the beginning. A run keeps its 4 newest
+ * finished pipes and its 8 newest files.
  */
 export declare class PipeStreams {
   constructor()
@@ -656,6 +656,10 @@ export declare class PipeStreams {
    * keeps.
    */
   read(id: number, from?: number | undefined | null): PipeStreamChunk | null
+  /** `list()` after indexing redirected files' new bytes. */
+  scan(): Promise<Array<PipeStreamInfo>>
+  /** Read complete lines by absolute line number. */
+  readLines(id: number, request: PipeStreamLineRequest): Promise<PipeStreamLines | null>
 }
 
 /**
@@ -915,6 +919,31 @@ export declare class Shell {
    * it. Empty once the session is gone.
    */
   heldProcesses(): Array<HeldProcess>
+  /**
+   * Receives every tracked unit's settle and (when watched) output events,
+   * from any run of this shell and later sessions. The callback never keeps
+   * the process alive. `null` removes it.
+   */
+  onJobEvent(callback?: ((error: Error | null, event: ShellJobEvent) => void) | undefined | null): void
+  /**
+   * The settle of a tracked unit, kept until `releaseJob`; null while live or
+   * unknown. Sync, never waits for a running command.
+   */
+  jobExit(token: number): ShellJobExit | null
+  /**
+   * TERM, then KILL after 1 s, to the unit's whole tree, `nohup` included.
+   * False when unknown or already settled. Works during another run.
+   */
+  cancelJob(token: number): boolean
+  /**
+   * Stop observing the unit (a live one keeps running) and free its tombstone
+   * and streams.
+   */
+  releaseJob(token: number): void
+  /** The unit's streams (0 = its own output); null when unknown or released. */
+  jobStreams(token: number): PipeStreams | null
+  /** Turn throttled `output` events for the unit on or off. */
+  watchJobOutput(token: number, on: boolean): void
   /**
    * Pids of the still-alive processes spawned by this session's in-flight
    * `run`, in spawn order: foreground commands, pipeline stages, and `&`
@@ -1385,9 +1414,10 @@ export interface ApplicationQuery {
  *
  * Accepts HDIFFSF20 patches, zstd-compressed or uncompressed; `outPath` is
  * created or truncated. Resolves to the result's size in bytes. Rejects on I/O
- * failure, a damaged or unsupported patch, or a patch made for other old data.
+ * failure, a damaged or unsupported patch, a patch made for other old data, or
+ * one whose result would not be `expectedSize` bytes (checked before writing).
  */
-export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string): Promise<number>
+export declare function applyBinaryPatch(oldPath: string, patchPath: string, outPath: string, expectedSize: number): Promise<number>
 
 export interface ApprovalAndClause {
   text: string
@@ -3122,6 +3152,8 @@ export interface HeldProcess {
    * does not mask `SIGHUP`, so this is how such a process is told apart.
    */
   detached: boolean
+  /** Token of the tracked unit this process belongs to. */
+  job?: number
 }
 
 /**
@@ -3375,20 +3407,9 @@ export declare enum KeyEventType {
  * signalled.
  *
  * One process-table snapshot, the ppid walk plus every group/session a
- * member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
- * members ignoring SIGHUP and everything descended (ppid chain) from them
- * are left alone. Windows kills each pid's tree.
+ * member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
  */
-export declare function killProcessFamily(pids: Array<number>, options?: KillProcessFamilyOptions | undefined | null): number
-
-/** Options for [`kill_process_family`]. */
-export interface KillProcessFamilyOptions {
-  /**
-   * Leave members ignoring SIGHUP (`nohup`) and everything descended from
-   * them alive.
-   */
-  spareHangupIgnoring?: boolean
-}
+export declare function killProcessFamily(pids: Array<number>): number
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -3907,8 +3928,12 @@ export interface PipeStreamChunk {
 
 /** A tapped pipe or redirected file of a run. */
 export interface PipeStreamInfo {
-  /** Stream number, from 1. */
+  /**
+   * Stream number: 0 = a job's own stdout+stderr, then pipes and redirected
+   * files from 1.
+   */
   id: number
+  kind: 'output' | 'pipe' | 'file'
   /**
    * Source text of the stage writing into the pipe, or of the command whose
    * redirection opened the file.
@@ -3920,14 +3945,12 @@ export interface PipeStreamInfo {
    */
   consumer: string
   /**
-   * Bytes written so far, including those no longer retained; a file's
-   * size now.
+   * Bytes written so far, including those no longer retained. A file opened
+   * for append excludes the bytes that predate the tap.
    */
   total: number
   /** Whether bytes may still arrive; for a file, whether the run goes on. */
   open: boolean
-  /** The stream is a file a command redirected its output into. */
-  file: boolean
   /**
    * Run-trace node key (`unit:0:node`) of the stage writing into the pipe,
    * or of the command whose redirection opened the file. Absent when the
@@ -3940,6 +3963,49 @@ export interface PipeStreamInfo {
    * unreadable).
    */
   modified: number
+  /**
+   * Complete LF-terminated lines so far (absolute; for a file, as of the last
+   * scan).
+   */
+  lines: number
+  /** Bytes after the last LF are pending. */
+  partial: boolean
+  /** Smallest line number still readable (≥ 1). */
+  firstKeptLine: number
+  /** A NUL byte was seen; no lines are read. */
+  binary: boolean
+  /** The file was truncated or replaced; its continuation is this stream. */
+  replacedBy?: number
+}
+
+/** A range of complete lines to read from a stream. */
+export interface PipeStreamLineRequest {
+  /** First wanted absolute line number (≥ 1). */
+  from: number
+  max: number
+  /**
+   * Return the newest `max` complete lines numbered ≥ `from` instead of the
+   * first.
+   */
+  newest?: boolean
+  /** Per-line byte cut; default 4096. */
+  maxLineBytes?: number
+}
+
+/** Complete lines retained in a stream at read time. */
+export interface PipeStreamLines {
+  id: number
+  /** Absolute number of `lines[0]` (meaningful when `lines` is non-empty). */
+  from: number
+  lines: Array<string>
+  /** Absolute numbers of lines cut at `maxLineBytes`. */
+  clipped: Array<number>
+  firstKeptLine: number
+  /** Watermark (`PipeStreamInfo.lines`) at read time. */
+  total: number
+  partial: boolean
+  open: boolean
+  binary: boolean
 }
 
 export interface PointerOptions {
@@ -4907,6 +4973,40 @@ export interface ShellFsStatFs {
   nameMax?: number | bigint
 }
 
+/** A unit settled or the line watermark of a watched stream changed. */
+export interface ShellJobEvent {
+  token: number
+  kind: 'settled' | 'output'
+  /** kind 'settled'. */
+  exit?: ShellJobExit
+  /** kind 'settled': live child units, to publish before settling the parent. */
+  children?: Array<ShellJobInfo>
+  /** kind 'output'. */
+  stream?: number
+  lines?: number
+  modified?: number
+}
+
+/** The terminal state of a tracked unit. */
+export interface ShellJobExit {
+  kind: 'exited' | 'signaled' | 'cancelled' | 'lost'
+  status?: number
+  signal?: string
+  endedAt: number
+}
+
+/** One background unit still live at its parent's boundary. */
+export interface ShellJobInfo {
+  token: number
+  parent?: number
+  command: string
+  pid?: number
+  number?: number
+  detached: boolean
+  /** ms since the UNIX epoch. */
+  startedAt: number
+}
+
 /** Options for configuring a persistent shell session. */
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
@@ -4969,6 +5069,16 @@ export interface ShellRunOptions {
   streams?: PipeStreams
   /** Folds the run's engine events into a live model of the command. */
   trace?: RunTrace
+  /**
+   * Track background units (`cmd &`) this run leaves: capture their output,
+   * report them in `ShellRunResult.jobs`, settle them through `onJobEvent`.
+   */
+  observeJobs?: boolean
+  /**
+   * With `observeJobs`: most simultaneously-live tracked units this run may
+   * create (nested included); one more fails in the shell with status 1.
+   */
+  jobLimit?: number
 }
 
 /** Result of running a shell command. */
@@ -5010,6 +5120,11 @@ export interface ShellRunResult {
    * wedge. The exit status is still the command's own.
    */
   outputIncomplete: boolean
+  /**
+   * With `observeJobs`: tracked units still live at the run's end. Empty
+   * otherwise.
+   */
+  jobs: Array<ShellJobInfo>
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

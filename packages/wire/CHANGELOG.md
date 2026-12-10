@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
+### Added
+
+- The collaboration `SessionState` API now exposes `isCompacting` and `isRetrying` so clients can tell when a session is compacting or retrying ([#22275](https://github.com/can1357/oh-my-pi/pull/22275) by [@asuffield](https://github.com/asuffield)).
+
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Track which programs shell calls and jobs run, in execution order. Command details are available as `omp.tape.cmd` rows within `omp.tape.span` and by program name in `AgentProgress.currentToolCommands` and `AgentProgress.recentTools[].commands`.
+
 ## [19.4.8] - 2026-12-07
 
 ### Added

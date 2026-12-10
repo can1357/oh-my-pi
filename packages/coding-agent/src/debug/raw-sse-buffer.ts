@@ -1,5 +1,5 @@
 import type { Model, ProviderResponseMetadata, RawSseEvent } from "@oh-my-pi/pi-ai";
-import { materializeString } from "@oh-my-pi/pi-utils";
+import { logger, materializeString } from "@oh-my-pi/pi-utils";
 
 const MAX_RAW_SSE_EVENTS = 1_000;
 const MAX_RAW_SSE_CHARS = 512_000;
@@ -46,6 +46,25 @@ export interface RawSseDebugSnapshot {
 	totalEvents: number;
 	lastUpdatedAt?: number;
 }
+
+/** Records appended after a sequence, plus the home buffer's counters, as {@link RawSseDebugBuffer.apply} takes. */
+export interface RawSseDebugDelta {
+	readonly records: readonly RawSseDebugRecord[];
+	readonly droppedRecords: number;
+	readonly droppedChars: number;
+	readonly totalEvents: number;
+	readonly lastUpdatedAt: number | undefined;
+}
+
+/** What a raw-SSE viewer or a report reads: a local capture, or a mirror of a remote session's. */
+export interface RawSseSource {
+	subscribe(listener: () => void): () => void;
+	snapshot(): RawSseDebugSnapshot;
+	toRawText(): string;
+}
+
+/** Starts watching a remote capture: feeds each delta to `sink`; the returned callable stops it. */
+export type RawSseWatch = (sink: (delta: RawSseDebugDelta) => void) => Promise<() => void | Promise<void>>;
 
 // Per-record char counts are stored in a parallel array (`#recordChars`) on
 // the buffer rather than stamped onto each record via a symbol property.
@@ -251,7 +270,7 @@ function metadataTransport(response: ProviderResponseMetadata): string | undefin
 }
 
 /** Bounded, observable capture of raw provider responses and SSE frames. */
-export class RawSseDebugBuffer {
+export class RawSseDebugBuffer implements RawSseSource {
 	#records: (RawSseDebugRecord | undefined)[] = [];
 	// Parallel to `#records`: `#recordChars[i]` is the precomputed char count
 	// for `#records[i]`. Kept in lockstep by `#append` (push both) and
@@ -352,6 +371,39 @@ export class RawSseDebugBuffer {
 		return body.length > 0 ? `${dropped}${body}` : dropped;
 	}
 
+	/** Records appended after `sequence` plus the buffer's counters, for a mirror to {@link apply}. */
+	since(sequence: number): RawSseDebugDelta {
+		const live = (this.#head === 0 ? this.#records : this.#records.slice(this.#head)) as RawSseDebugRecord[];
+		let start = live.length;
+		while (start > 0 && live[start - 1]!.sequence > sequence) start--;
+		return {
+			records: live.slice(start),
+			droppedRecords: this.#droppedRecords,
+			droppedChars: this.#droppedChars,
+			totalEvents: this.#totalEvents,
+			lastUpdatedAt: this.#lastUpdatedAt,
+		};
+	}
+
+	/** Append a delta captured on another thread, keeping each record's sequence and the home's counters. */
+	apply(delta: RawSseDebugDelta): void {
+		for (const record of delta.records) {
+			// The same accounting `#append` uses when the home thread captured the record.
+			const chars =
+				record.kind === "response" ? formatRawSseResponseComment(record).length + 1 : countChars(record.raw) + 1;
+			this.#push(record, chars);
+		}
+		if (delta.records.length > 0) {
+			this.#enforceLimits();
+			this.#revision += 1;
+		}
+		this.#droppedRecords = delta.droppedRecords;
+		this.#droppedChars = delta.droppedChars;
+		this.#totalEvents = delta.totalEvents;
+		this.#lastUpdatedAt = delta.lastUpdatedAt;
+		this.#emit();
+	}
+
 	/**
 	 * Drop every retained record and reset accounting. Called from
 	 * {@link AgentSession} teardown so a disposed (e.g. parked subagent) session
@@ -372,13 +424,17 @@ export class RawSseDebugBuffer {
 	}
 
 	#append(record: RawSseDebugRecord, chars: number): void {
+		this.#push(record, chars);
+		this.#enforceLimits();
+		this.#revision += 1;
+		this.#emit();
+	}
+
+	#push(record: RawSseDebugRecord, chars: number): void {
 		this.#records.push(record);
 		this.#recordChars.push(chars);
 		this.#totalChars += chars;
 		this.#lastUpdatedAt = record.timestamp;
-		this.#enforceLimits();
-		this.#revision += 1;
-		this.#emit();
 	}
 
 	#enforceLimits(): void {
@@ -437,26 +493,79 @@ export class RawSseDebugBuffer {
 	}
 }
 
-const globalFallbackBuffer = new RawSseDebugBuffer();
-const kRawSseDebugBuffer = Symbol("debug.rawSseBuffer");
-type OwnerWithBuffer = object & { rawSseDebugBuffer?: unknown; [kRawSseDebugBuffer]?: RawSseDebugBuffer };
+/**
+ * Main-thread mirror of a capture owned by another thread (a worker-homed
+ * session's). Watches the home only while something subscribes, so a focused
+ * session streams nothing extra until its raw view opens.
+ */
+export class RawSseMirror implements RawSseSource {
+	readonly #watch: RawSseWatch;
+	readonly #buffer = new RawSseDebugBuffer();
+	#subscribers = 0;
+	#stop: (() => void | Promise<void>) | undefined;
+	#starting = false;
+	#disposed = false;
 
-/** Resolve an owner's capture buffer or the process-wide fallback. */
-export function resolveRawSseDebugBuffer(owner?: object): RawSseDebugBuffer {
-	if (!owner) return globalFallbackBuffer;
-
-	const tagged = owner as OwnerWithBuffer;
-	const declared = tagged.rawSseDebugBuffer;
-	if (declared instanceof RawSseDebugBuffer) return declared;
-
-	const existing = tagged[kRawSseDebugBuffer];
-	if (existing) return existing;
-
-	const buffer = new RawSseDebugBuffer();
-	try {
-		tagged[kRawSseDebugBuffer] = buffer;
-	} catch {
-		// Non-extensible owner: caller gets a fresh buffer on each call.
+	constructor(watch: RawSseWatch) {
+		this.#watch = watch;
 	}
-	return buffer;
+
+	subscribe(listener: () => void): () => void {
+		const unsubscribe = this.#buffer.subscribe(listener);
+		this.#subscribers += 1;
+		if (this.#subscribers === 1) void this.#start();
+		let live = true;
+		return () => {
+			if (!live) return;
+			live = false;
+			unsubscribe();
+			this.#subscribers -= 1;
+			if (this.#subscribers === 0) this.#stopWatch();
+		};
+	}
+
+	snapshot(): RawSseDebugSnapshot {
+		return this.#buffer.snapshot();
+	}
+
+	toRawText(): string {
+		return this.#buffer.toRawText();
+	}
+
+	/** Stop watching the home and drop the mirrored capture (the session is gone). */
+	close(): void {
+		this.#disposed = true;
+		this.#stopWatch();
+		this.#buffer.clear();
+	}
+
+	async #start(): Promise<void> {
+		if (this.#disposed || this.#starting) return;
+		this.#starting = true;
+		try {
+			const stop = await this.#watch(delta => this.#buffer.apply(delta));
+			if (this.#disposed || this.#subscribers === 0) this.#callStop(stop);
+			else this.#stop = stop;
+		} catch (error) {
+			logger.warn("Raw SSE mirror failed to start watching", { error: String(error) });
+		} finally {
+			this.#starting = false;
+		}
+	}
+
+	#stopWatch(): void {
+		const stop = this.#stop;
+		this.#stop = undefined;
+		if (stop) this.#callStop(stop);
+	}
+
+	#callStop(stop: () => void | Promise<void>): void {
+		try {
+			void Promise.resolve(stop()).catch(error => {
+				logger.warn("Raw SSE mirror failed to stop watching", { error: String(error) });
+			});
+		} catch (error) {
+			logger.warn("Raw SSE mirror failed to stop watching", { error: String(error) });
+		}
+	}
 }

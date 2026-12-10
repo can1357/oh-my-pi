@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 async function runRestart(scenario: "profile" | "deleted-cwd"): Promise<string> {
-	using tempDir = TempDir.createSync("@omp-restart-profile-");
+	using tempDir = TempDir.createSync("omp-restart-profile-");
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/restart-profile.ts"), scenario], {
 		cwd: tempDir.path(),
 		env: {

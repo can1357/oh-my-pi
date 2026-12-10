@@ -23,7 +23,7 @@ import { defer, guestContext, hostContext, runDeferred, startHost, until } from 
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // The guest writes its replica under getConfigRootDir(): keep it out of the real ~/.omp.
-const homeDir = TempDir.createSync("@pi-collab-guest-home-");
+const homeDir = TempDir.createSync("pi-collab-guest-home-");
 const authStorage = createInMemoryAuthStorage();
 let modelRegistry: ModelRegistry;
 let model: Model;
@@ -51,7 +51,7 @@ afterAll(async () => {
 /** Host `hostManager` and join it from a real guest session; returns that session. */
 async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {
 	const host = await startHost(hostContext({ sessionManager: hostManager }));
-	const dir = TempDir.createSync("@pi-collab-guest-sync-");
+	const dir = TempDir.createSync("pi-collab-guest-sync-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const session = new AgentSession({ agent, sessionManager: manager, settings: Settings.isolated(), modelRegistry });

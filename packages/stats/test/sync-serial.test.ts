@@ -6,7 +6,7 @@ import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-sync-serial-");
+installStatsTestIsolation("pi-stats-sync-serial-");
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -68,6 +68,24 @@ describe("stats sync serial mode", () => {
 		await fs.copyFile(session, path.join(folder, "session", ".runs", "child.jsonl"));
 
 		expect((await syncAllSessions({ workers: 1 })).files).toBe(2);
+	});
+
+	it("skips `local/` artifact checkouts and their symlink loops while keeping the real transcript", async () => {
+		const folder = await writeSessionFile();
+		const session = path.join(folder, "session.jsonl");
+		// A `local://` artifact checkout: a pnpm-style symlinked directory tree whose
+		// links loop back on themselves (#22253). A full scan must neither enter it nor
+		// count the transcript copy staged inside it.
+		const artifact = path.join(folder, "local", "checkout");
+		await fs.mkdir(path.join(artifact, "packages", "pkg"), { recursive: true });
+		await fs.copyFile(session, path.join(artifact, "packages", "pkg", "session.jsonl"));
+		// A loop outside `local/` too, so the walk itself must not follow links.
+		await fs.symlink(folder, path.join(folder, "loop"), "junction");
+		await fs.mkdir(path.join(folder, "node_modules", "dep"), { recursive: true });
+		await fs.copyFile(session, path.join(folder, "node_modules", "dep", "session.jsonl"));
+
+		expect(await syncAllSessions({ workers: 1 })).toEqual({ processed: 1, files: 1 });
+		expect(getOverallStats().totalRequests).toBe(1);
 	});
 
 	it("spawns no worker for unchanged transcripts or a few already-tracked ones", async () => {
