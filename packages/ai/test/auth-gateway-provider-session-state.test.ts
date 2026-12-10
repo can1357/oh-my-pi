@@ -157,7 +157,7 @@ describe("auth-gateway provider session state", () => {
 			retryAfterMs: 1_000,
 		},
 	])("$name", async ({ retryAfterMs }) => {
-		await using temp = await TempDir.create("@gw-anthropic-model-404-");
+		await using temp = await TempDir.create("gw-anthropic-model-404-");
 		const store: AuthCredentialStore = await SqliteAuthCredentialStore.open(path.join(temp.path(), "auth.db"));
 		if (!store.listCredentialBlocks) throw new Error("test setup lacks persisted credential blocks");
 		store.markCredentialSuspect = async () => {

@@ -565,6 +565,7 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);

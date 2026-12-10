@@ -53,7 +53,7 @@ describe("wasm grammar install", () => {
 		["installs the verified grammar at <dir>/<file>", WASM_SHA256, true],
 		["rejects a digest mismatch without leaving files behind", "0".repeat(64), false],
 	])("%s", async (_name, sha256, installed) => {
-		using tempDir = TempDir.createSync("@omp-grammar-install-");
+		using tempDir = TempDir.createSync("omp-grammar-install-");
 		const info = grammarInfo("testlang.wasm", sha256);
 		const dest = path.join(tempDir.path(), info.file);
 

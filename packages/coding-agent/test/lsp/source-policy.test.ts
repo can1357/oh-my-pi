@@ -16,7 +16,7 @@ describe("LSP source policy", () => {
 	});
 
 	async function project(command: string): Promise<string> {
-		tempDir = TempDir.createSync("@omp-lsp-source-policy-");
+		tempDir = TempDir.createSync("omp-lsp-source-policy-");
 		const root = tempDir.path();
 		const server = { command, fileTypes: [".xyz"], rootMarkers: ["package.json"] };
 		await Bun.write(path.join(root, "lsp.json"), JSON.stringify({ servers: { "cwd-ls": server } }));

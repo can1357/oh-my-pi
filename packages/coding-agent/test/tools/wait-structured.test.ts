@@ -187,9 +187,9 @@ describe("running task progress in wait and jobs rows", () => {
 		type: "task" | "bash",
 		label: string,
 		progress?: Array<Record<string, unknown>>,
-		options: { id?: string; agentId?: string } = {},
+		options: { id?: string; agentId?: string; outcome?: PromiseWithResolvers<AsyncJobRunResult> } = {},
 	): Promise<string> {
-		const pending = Promise.withResolvers<AsyncJobRunResult>();
+		const { outcome: pending = Promise.withResolvers<AsyncJobRunResult>(), ...jobOptions } = options;
 		pendingRuns.push(pending);
 		const reported = Promise.withResolvers<void>();
 		const jobId = manager.register(
@@ -202,7 +202,7 @@ describe("running task progress in wait and jobs rows", () => {
 				reported.resolve();
 				return pending.promise;
 			},
-			{ ownerId: SELF_ID, ...options },
+			{ ownerId: SELF_ID, ...jobOptions },
 		);
 		await reported.promise;
 		return jobId;
@@ -230,13 +230,20 @@ describe("running task progress in wait and jobs rows", () => {
 		);
 	});
 
-	test("rows of a bash job and a task job without progress are exactly the id, type and label", async () => {
+	test("a task row without progress is exactly the id, type and label; a bash row adds its liveness", async () => {
 		const bashId = await running("bash", "bun test");
 		const taskId = await running("task", "Quiet");
 		const rows = render([bashId, taskId])
 			.split("\n")
 			.filter(line => line.startsWith("- `"));
-		expect(rows).toEqual([`- \`${bashId}\` [bash] — bun test`, `- \`${taskId}\` [task] — Quiet`]);
+		expect(rows).toEqual([
+			expect.stringMatching(
+				new RegExp(
+					`^- \`${RegExp.escape(bashId)}\` \\[bash\\] — bun test — up \\S+; no deadline; no output since launch$`,
+				),
+			),
+			`- \`${taskId}\` [task] — Quiet`,
+		]);
 	});
 
 	test("a batch job whose job id collided shows its own agent's progress, not the batch's first record", async () => {
@@ -260,7 +267,7 @@ describe("running task progress in wait and jobs rows", () => {
 		expect(rowOf(jobId)).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
 	});
 
-	test("a task waiting on an automatic retry leads with the attempt, the remaining wait and the sanitized error", async () => {
+	test("a task waiting on an automatic retry reports the countdown without the provider error", async () => {
 		const jobId = await running("task", "Limited", [
 			{
 				requests: 7,
@@ -273,23 +280,33 @@ describe("running task progress in wait and jobs rows", () => {
 				},
 			},
 		]);
-		expect(rowOf(jobId)).toMatch(
-			/ — \S+ · retrying 7\/10 in (59m\S*|1h\S*): Codex error event: The usage limit has been reached · 7 req$/,
-		);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · retrying 7\/10 in (59m\S*|1h\S*) · 7 req$/);
 	});
 
-	test("an elapsed retry reads as due and cuts a long error to one short line", async () => {
-		const jobId = await running("task", "Overdue", [
-			{
-				retryState: {
-					attempt: 1,
-					maxAttempts: 10,
-					delayMs: 1_000,
-					startedAtMs: Date.now() - 60_000,
-					errorMessage: "x".repeat(300),
-				},
-			},
-		]);
-		expect(rowOf(jobId)).toMatch(new RegExp(` — \\S+ · retry 1/10 due, last error: x{79}…$`));
-	});
+	for (const recovered of [true, false]) {
+		test(`a due retry reports ${recovered ? "only its successful result" : "the refusal only after failing"}`, async () => {
+			const error = "Refusal (reasoning_extraction): Blocked";
+			const outcome = Promise.withResolvers<AsyncJobRunResult>();
+			const jobId = await running(
+				"task",
+				"OverlayEngine",
+				[{ retryState: { attempt: 1, maxAttempts: 1, delayMs: 0, startedAtMs: Date.now(), errorMessage: error } }],
+				{ outcome },
+			);
+			expect(rowOf(jobId)).toMatch(/ — \S+ · retry 1\/1 due$/);
+			expect(render([jobId])).not.toContain(error);
+
+			if (recovered) outcome.resolve({ text: "Implemented the overlay engine" });
+			else outcome.reject(new Error(error));
+			await manager.getJob(jobId)!.promise;
+			const result = render([jobId]);
+			expect(result).not.toContain("retry 1/1 due");
+			if (recovered) {
+				expect(result).toContain("Implemented the overlay engine");
+				expect(result).not.toContain(error);
+			} else {
+				expect(result).toContain(`Error: ${error}`);
+			}
+		});
+	}
 });
