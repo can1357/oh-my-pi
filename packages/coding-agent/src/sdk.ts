@@ -2436,7 +2436,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.appendSystemPrompt !== undefined ||
 		options.toolNames !== undefined ||
 		options.customTools !== undefined ||
-		options.mcpTools !== undefined;
+		options.mcpTools !== undefined ||
+		options.requireYieldTool === true;
 	const inheritedPromptCacheKey =
 		forkCacheShapeChanged || taskPromptCacheKey !== undefined
 			? undefined

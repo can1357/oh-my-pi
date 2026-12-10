@@ -73,7 +73,7 @@ export interface PrintModeOptions {
 	deadline?: number;
 	/**
 	 * `--output-schema`: the run must end in a `yield` whose data matches this schema. Text mode then prints
-	 * only that JSON on stdout; a run without a valid result exits 1.
+	 * only that JSON on stdout; a run without a valid result exits 4.
 	 */
 	outputSchema?: unknown;
 	/** `--output-schema-mode`: `strict` fails a result that violates the schema; `permissive` accepts it with a warning. */
