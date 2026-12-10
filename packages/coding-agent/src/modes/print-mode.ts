@@ -690,28 +690,34 @@ async function runPrintModeCore(
 	let schemaResult: string | undefined;
 	let schemaFailed = false;
 	if (schemaRun && answered && !signalTeardownActive()) {
-		if (!printWake && session.isRunActive) {
+		const finalized = yielded
+			? finalizeSubprocessOutput({
+					rawOutput: "",
+					exitCode: 0,
+					stderr: "",
+					doneAborted: false,
+					signalAborted: false,
+					yieldItems,
+					outputSchema: options.outputSchema,
+					outputSchemaMode: options.outputSchemaMode,
+				})
+			: undefined;
+		if (finalized?.abortedViaYield) {
+			// The model's own stated blocker is the result; background work cannot supersede an abort it chose.
+			schemaFailed = true;
+			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
+		} else if (!printWake && session.isRunActive) {
 			// A background result may still supersede the recorded yield, and nothing waits for it.
 			schemaFailed = true;
 			writeStderrLine(
-				"Error: the run is still waiting on background jobs and async.printWake is off; pass --wait-async to wait for them.",
+				"Error: the run still has background work (jobs, subagents or pending results) and async.printWake is off; pass --wait-async to wait for it.",
 			);
-		} else if (!yielded) {
+		} else if (!finalized) {
 			schemaFailed = true;
 			writeStderrLine("Error: the run ended without a yield result.");
 		} else {
-			const finalized = finalizeSubprocessOutput({
-				rawOutput: "",
-				exitCode: 0,
-				stderr: "",
-				doneAborted: false,
-				signalAborted: false,
-				yieldItems,
-				outputSchema: options.outputSchema,
-				outputSchemaMode: options.outputSchemaMode,
-			});
 			const structured = finalized.structuredOutput;
-			if (finalized.abortedViaYield || finalized.exitCode !== 0) {
+			if (finalized.exitCode !== 0) {
 				schemaFailed = true;
 				writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
 			} else {
