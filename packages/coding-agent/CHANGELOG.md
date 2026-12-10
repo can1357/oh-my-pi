@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- When a stream goes quiet after showing part of a reply, omp keeps that text so recovery can continue from it and drops unfinished tool calls.
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
 
