@@ -17,6 +17,7 @@
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
 - `omp mv` on a large session store finishes in seconds instead of minutes
+- A generated session title made of a leaked model control token, such as `<|open|>response`, is now discarded and retried on the next turn instead of naming the session
 
 ## [19.4.11] - 2026-12-10
 
