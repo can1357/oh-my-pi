@@ -876,7 +876,7 @@ describe("YieldTool", () => {
 			);
 		});
 
-		it("tells a strict run that data past its schema retries fails the run", async () => {
+		it("tells a strict run that a terminal yield past its schema retries fails the run, with no replacement offered", async () => {
 			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } }),
@@ -885,7 +885,23 @@ describe("YieldTool", () => {
 			const recorded = await tool.execute("call-over", { data: { token: "ab" } });
 			expect(recorded.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
 			expect(recorded.content).toEqual([
-				{ type: "text", text: expect.stringContaining("the run fails with a schema violation") },
+				{
+					type: "text",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: the run fails with a schema violation.",
+				},
+			]);
+		});
+
+		it("offers a strict incremental section a replacement while the run continues", async () => {
+			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
+			const section = () => tool.execute("call-section", { type: ["token"], data: "ab" });
+			for (let attempt = 0; attempt < 3; attempt++) await expect(section()).rejects.toThrow("does not match schema");
+			const recorded = await section();
+			expect(recorded.content).toEqual([
+				{
+					type: "text",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later `yield` with the whole result in `data` replaces it, the run fails with a schema violation.",
+				},
 			]);
 		});
 
