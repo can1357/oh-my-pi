@@ -33,7 +33,7 @@ import type {
 	TerminalDriver,
 } from "../driver/contract";
 import { dropCutImages, holdsImage } from "../driver/images/anchor";
-import { DEFAULT_CELL } from "../driver/images/fit";
+import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
@@ -186,6 +186,11 @@ export interface TermBackendOptions {
 	readonly exitTranscript?: Accessor<boolean>;
 	/** Whether a transcript node starts a semantic prompt. */
 	readonly isPrompt?: (node: UiNode) => boolean;
+	/**
+	 * Mark replayed history rows again (OSC 133 prompt zones). Off where the terminal keeps the marks a
+	 * scrollback clear erased, so each replay would add another set. Default true.
+	 */
+	readonly replayHistoryMarks?: Accessor<boolean>;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -193,6 +198,8 @@ interface PendingBatch {
 	readonly history: NonNullable<FramePlan["history"]>;
 	/** Marks offered with this batch; they are spent only when the driver acknowledges it. */
 	readonly marked?: ReadonlyMap<object, HistoryRowMark>;
+	/** A replay that marks its rows again: once written, only its own marks are spent. */
+	readonly remarked?: boolean;
 	/** Live main nodes the batch writes whole (committed on acknowledgement). */
 	readonly nodes: readonly UiNode[];
 	/** The `main` list the batch was prepared from: a block added or removed prepares it again. */
@@ -202,6 +209,11 @@ interface PendingBatch {
 	 * repaint prepares it again, since a block that shrank or grew changes the pressure.
 	 */
 	readonly blocks: readonly (Block | undefined)[];
+	/**
+	 * For a replay, the blocks of `main` before the frontier that it writes again. A repaint of any
+	 * of them prepares it again, so a prompt mark turned off meanwhile is not written.
+	 */
+	readonly replayed?: readonly Block[];
 	/** Nodes whose own rows the batch writes (not only a separator): see {@link TermBackend.contentInHistory}. */
 	readonly content: readonly UiNode[];
 	/** A streaming node's stable head moved into history: its emitted rows after this batch. */
@@ -265,9 +277,10 @@ interface Placed {
 }
 
 /**
- * The paint seam over a driver's image store: its rows, measured in the
- * terminal's reported cell size (a default until the terminal reports one),
- * and whether an image is still being prepared.
+ * The paint seam over a driver's image store: its rows, the layout cell (the
+ * reported cell reshaped to the displayed cell's aspect), the raster cell
+ * (the reported cell; a default until the terminal reports one), and whether
+ * an image is still being prepared.
  */
 export function driverImages(
 	images: Pick<TerminalImages, "rows" | "pending">,
@@ -275,7 +288,11 @@ export function driverImages(
 ): PaintImages {
 	return {
 		rows: (source, request) => images.rows(source, request),
-		cell: () => capabilities().cell ?? DEFAULT_CELL,
+		cell: () => {
+			const caps = capabilities();
+			return layoutCell(caps.cell ?? DEFAULT_CELL, caps.cellAspect);
+		},
+		rasterCell: () => capabilities().cell ?? DEFAULT_CELL,
 		pending: () => images.pending(),
 	};
 }
@@ -505,8 +522,12 @@ export class TermBackend {
 	/** The `main` list the frontier was last checked against. */
 	#frontierChecked: readonly UiNode[] | undefined;
 	#pending: PendingBatch | undefined;
-	/** Written marks stay spent even if a resize or transcript edit replays their rows. */
-	readonly #marked = new WeakSet<object>();
+	/**
+	 * Keys of marks written to terminal history, so a repaint never writes them twice. A replay
+	 * clears that history or appends a new copy of it, so it marks the replayed rows again unless
+	 * {@link TermBackendOptions.replayHistoryMarks} is off.
+	 */
+	#marked = new WeakSet<object>();
 	/** The last non-empty main block with rows in history (what the first live block is separated from). */
 	#historyTail: UiNode | undefined;
 	/** Rows of live main nodes already moved into history (streaming heads), not repainted in the viewport. */
@@ -836,6 +857,7 @@ export class TermBackend {
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
+			if (pending.remarked) this.#marked = new WeakSet();
 			if (pending.marked) for (const key of pending.marked.keys()) this.#marked.add(key);
 			if (replay) this.#withContent.clear();
 			for (const node of pending.content) this.#withContent.add(node);
@@ -1106,7 +1128,7 @@ export class TermBackend {
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
-					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.cell().w)
+					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
@@ -1179,7 +1201,10 @@ export class TermBackend {
 				offered.main !== main ||
 				offered.blocks.some(
 					(block, i) => block !== undefined && this.#paint(main[start + i]!, width).rows !== block.rows,
-				))
+				) ||
+				offered.replayed?.some((block, i) => this.#paint(main[i]!, width) !== block) ||
+				(offered.replayed !== undefined &&
+					(offered.remarked ?? false) !== (this.#options.replayHistoryMarks?.() ?? true)))
 		) {
 			this.#pending = undefined;
 		}
@@ -1188,15 +1213,28 @@ export class TermBackend {
 		let ledger: string[] | undefined;
 		let ledgerLast: UiNode | undefined;
 		const ledgerContent: UiNode[] = [];
+		const ledgerBlocks: Block[] = [];
+		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
+		let remark = false;
 		if (this.#replay && !this.#pending) {
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
+			remark = this.#options.replayHistoryMarks?.() ?? true;
 			for (let i = 0; i < start; i++) {
 				const node = main[i]!;
 				const block = this.#paint(node, width);
+				ledgerBlocks.push(block);
 				if (block.rows.length === 0) continue;
 				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
+				const mark = block.historyMark;
+				if (remark && mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
+					(ledgerMarks ??= new Map()).set(mark.key, {
+						row: ledger.length + mark.row,
+						before: mark.before,
+						after: mark.after,
+					});
+				}
 				for (const row of block.rows) ledger.push(row);
 				ledgerContent.push(node);
 				ledgerLast = node;
@@ -1299,7 +1337,7 @@ export class TermBackend {
 			const content = ledgerContent;
 			const rows: string[] = ledger ?? [];
 			let last = ledgerLast;
-			let marked: Map<object, HistoryRowMark> | undefined;
+			let marked = ledgerMarks;
 			// Where the rows of a block this batch continues end in it (0: it continues none): its
 			// earlier rows went out with an earlier batch, so an anchored image spanning that seam
 			// has its first rows only where the screen still holds them (dropped below).
@@ -1307,7 +1345,13 @@ export class TermBackend {
 			let originalRows: (string | undefined)[] | undefined;
 			const appendRows = (block: Block, from: number, to: number): void => {
 				const mark = block.historyMark;
-				if (mark && mark.row >= from && mark.row < to && !this.#marked.has(mark.key) && !marked?.has(mark.key)) {
+				if (
+					mark &&
+					mark.row >= from &&
+					mark.row < to &&
+					(remark || !this.#marked.has(mark.key)) &&
+					!marked?.has(mark.key)
+				) {
 					(marked ??= new Map()).set(mark.key, {
 						row: rows.length + mark.row - from,
 						before: mark.before,
@@ -1390,6 +1434,8 @@ export class TermBackend {
 				};
 				this.#pending = {
 					history,
+					...(remark ? { remarked: true } : {}),
+					...(ledger ? { replayed: ledgerBlocks } : {}),
 					nodes: retired,
 					main,
 					blocks,
@@ -1669,7 +1715,7 @@ export class TermBackend {
 			if (this.#options.images) {
 				const from = Math.max(0, -top);
 				const to = Math.min(block.rows.length, content - top);
-				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.cell().h);
+				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.rasterCell().h);
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;

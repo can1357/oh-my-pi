@@ -15,7 +15,7 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 it.skipIf(process.platform === "win32")(
 	"exits successfully after opening an existing dashboard without stopping it",
 	async () => {
-		using tempDir = TempDir.createSync("@omp-cli-stats-reuse-");
+		using tempDir = TempDir.createSync("omp-cli-stats-reuse-");
 		const opener = tempDir.join(process.platform === "darwin" ? "open" : "xdg-open");
 		await Bun.write(opener, "#!/bin/sh\nexit 0\n");
 		await fs.chmod(opener, 0o755);
