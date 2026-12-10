@@ -59,7 +59,7 @@ export function evalToolSandbox(
 	let settingsState: SettingsTestState;
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
-		temp = TempDir.createSync(options?.trackFileChanges ? trackedFilesPrefix(`${prefix}-`) : `@${prefix}-`);
+		temp = TempDir.createSync(options?.trackFileChanges ? trackedFilesPrefix(`${prefix}-`) : `${prefix}-`);
 		setAgentDir(temp.join("agent"));
 	});
 	afterEach(async () => {

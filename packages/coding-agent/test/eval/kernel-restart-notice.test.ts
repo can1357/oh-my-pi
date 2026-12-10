@@ -27,7 +27,7 @@ function makeSession(evalSessionId: string): ToolSession {
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings: Settings.isolated(),
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getEvalSessionId: () => evalSessionId,

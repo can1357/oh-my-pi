@@ -48,18 +48,43 @@ describe("EvalTool printed views", () => {
 		expect(cell?.views).toEqual([{ text: printed.trim(), view }]);
 	});
 
-	it("caps views at 16 per cell, drops oversized and empty ones, and leaves cells without views bare", async () => {
+	it("drops oversized and empty views, and the views past the cell's JSON budget", async () => {
+		const big = { kind: "markdown" as const, text: "x".repeat(30 * 1024) };
 		const views: EvalDisplayOutput[] = [
 			{ type: "view", text: "huge", view: { kind: "markdown", text: "x".repeat(33 * 1024) } },
 			{ type: "view", text: "  \n", view: { kind: "markdown", text: "blank" } },
 		];
-		for (let i = 0; i < 20; i++) views.push({ type: "view", text: `v${i}`, view: { kind: "json", value: [i] } });
+		for (let i = 0; i < 10; i++) views.push({ type: "view", text: `v${i}`, view: big });
 		const result = await execute("text\n", views);
 
 		const kept = result.details?.cells?.[0]?.views ?? [];
-		expect(kept).toHaveLength(16);
-		expect(kept.map(entry => entry.text)).toEqual(Array.from({ length: 16 }, (_, i) => `v${i}`));
+		expect(kept.map(entry => entry.text)).toEqual(Array.from({ length: 8 }, (_, i) => `v${i}`));
 		expect(resultText(result)).toBe("text");
+	});
+
+	it("keeps a small view only beside a full-size view of the same print site", async () => {
+		const full = (site: string, i: number): EvalDisplayOutput => ({
+			type: "view",
+			text: `long${i}`,
+			view: { kind: "json", value: [i] },
+			site,
+		});
+		const small = (site: string | undefined, i: number): EvalDisplayOutput => ({
+			type: "view",
+			text: `short${i}`,
+			view: { kind: "json", value: [i] },
+			...(site === undefined ? {} : { site }),
+			small: true,
+		});
+		const result = await execute("text\n", [
+			small("loop", 0),
+			full("loop", 1),
+			small("loop", 2),
+			small("once", 3),
+			small(undefined, 4),
+		]);
+
+		expect(result.details?.cells?.[0]?.views?.map(entry => entry.text)).toEqual(["short0", "long1", "short2"]);
 	});
 
 	it("places views whose printed lines the column cap cut", async () => {

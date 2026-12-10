@@ -185,6 +185,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
 	"fold-user-after-tool-result": wire("foldUserAfterToolResult", OAI),
+	"wrap-tool-result-json": wire("wrapToolResultJson", OAI),
 	"split-tool-calls": wire("splitToolCalls", OAI),
 	"requires-assistant-content-for-tool-calls": wire("requiresAssistantContentForToolCalls", OAI),
 	"requires-mistral-tool-ids": wire("requiresMistralToolIds", ["openai"]),
@@ -221,7 +222,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-prompt-cache-key": wire("supportsPromptCacheKey", ["openai"]),
 	"supports-reasoning-effort": wire("supportsReasoningEffort", OAI),
 	"supports-reasoning-params": wire("supportsReasoningParams", OAI),
-	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses"]),
+	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses", "bedrock"]),
 	"store-responses": wire("storeResponses", ["openai-responses"]),
 	"tool-name-prefix": wire("toolNamePrefix", ["openai-responses"], "scalar", ["_"]),
 	"reasoning-summary-default": wire("reasoningSummaryDefault", ["openai-responses"], "scalar", [
@@ -255,6 +256,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"fireworks",
 		"openrouter",
 	]),
+	"zai-preserved-thinking": wire("zaiPreservedThinking", ["openai"]),
 	"zai-reasoning-effort-dialect": wire("zaiReasoningEffortDialect", ["openai"]),
 
 	// ── wire: anthropic-messages ──
@@ -661,6 +663,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * pre-warm request.
 	 */
 	"prompt-cache-prewarm": { key: "promptCachePrewarm", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
+	 * Whether the provider fetches remote https image URLs (`image_url` with an
+	 * http(s) URL, Anthropic url sources, Gemini `fileData`). `#false` marks a
+	 * host that 400s on them and needs inline base64 data URLs, so the coding
+	 * agent's image broker never attaches mirror URLs for it. Read through
+	 * `compat/remote-image-urls.ts`. Unassigned: decided by API shape.
+	 */
+	"remote-image-urls": { key: "remoteImageUrls", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider reports a distinct server-side AI-credit charge on usage (`usage.aiu`); a reply without it is unknown, not free. */
 	"reports-aiu": { key: "reportsAiu", set: "catalog", shape: "scalar", values: [true, false] },
 	"long-usage-limit-fallback": { key: "longUsageLimitFallback", set: "catalog", shape: "scalar" },
@@ -682,6 +692,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		set: "catalog",
 		shape: "scalar",
 		values: ["free", "included", "variable", "unknown"],
+	},
+	/**
+	 * Cursor turns of this model rebuild their reasoning from the stored thinking blocks, so `hideThinkingSummary`
+	 * must keep that thinking. Read by the Cursor provider for both decisions.
+	 */
+	"replays-cursor-thinking-from-content": {
+		key: "replaysCursorThinkingFromContent",
+		set: "catalog",
+		shape: "scalar",
 	},
 	"requires-cursor-tool-schema-projection": {
 		key: "requiresCursorToolSchemaProjection",

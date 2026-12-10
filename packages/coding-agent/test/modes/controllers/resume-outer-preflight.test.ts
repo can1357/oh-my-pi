@@ -18,7 +18,7 @@ afterEach(() => vi.restoreAllMocks());
 
 async function createMode(opts: { flushFails?: boolean } = {}) {
 	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-resume-outer-");
+	const tempDir = TempDir.createSync("pi-resume-outer-");
 	await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	const settings = Settings.isolated({ "compaction.enabled": false });
 

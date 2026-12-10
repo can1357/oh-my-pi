@@ -4,7 +4,7 @@ import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 it("legacy AuthStorage creates a fresh agent database while a provider extension reads auth at init", async () => {
-	const projectDir = TempDir.createSync("@legacy-pi-auth-storage-");
+	const projectDir = TempDir.createSync("legacy-pi-auth-storage-");
 	const freshAgentDir = projectDir.join("fresh", "agent");
 	const envKeys = ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"];
 	const savedEnv = envKeys.map(key => process.env[key]);

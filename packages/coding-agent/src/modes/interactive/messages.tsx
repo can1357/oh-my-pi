@@ -24,6 +24,10 @@ import {
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
 } from "../../session/messages";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	isIdleCompactionMarkerInfo,
+} from "../../session/transcript/idle-compaction-marker";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
@@ -46,6 +50,7 @@ import {
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
+import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
@@ -80,6 +85,8 @@ export interface MessageFaceEnv {
 	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
+	/** Whether a prompt's attached images show as pictures (`terminal.showImages`); shown when absent. */
+	readonly showImages?: Accessor<boolean>;
 	/** SKILL.md of a skill chip. */
 	skillPath(name: string): string | undefined;
 	/** Whether a host handles transcript actions (the prompt's copy/edit controls). */
@@ -225,6 +232,12 @@ function customFace(
 			presented: message,
 		};
 	}
+	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+		const { details } = message;
+		return isIdleCompactionMarkerInfo(details)
+			? { face: () => <IdleCompactionMarker info={details} />, compact: () => true }
+			: undefined;
+	}
 	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Record<string, unknown>>).details;
 		return { face: () => <TangentDispatch details={details} /> };
@@ -315,6 +328,7 @@ function promptFace(
 					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
+					showImages: env.showImages,
 					synthetic,
 					liveSteered: message.liveSteered === true,
 					timestamp: message.timestamp,
