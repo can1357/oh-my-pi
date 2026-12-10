@@ -10,6 +10,7 @@
 
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Hindsight now keeps the last turns when a session ends while its memory write is still in flight: the final snapshot is saved and replayed on the next start instead of being dropped. In `full-session` mode it updates the session's one document, and a newer snapshot replaces an older one still waiting to be sent; in `last-turn` mode it is stored as its own document for the session and the turns it covers ([#22024](https://github.com/can1357/oh-my-pi/issues/22024)).
 
 ## [19.4.10] - 2026-12-09
 
