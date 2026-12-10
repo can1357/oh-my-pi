@@ -293,7 +293,7 @@ omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)
 | `1` | `--max-time` stopped a turn or the wait for background jobs, or a turn failed, as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
 | `2` | Usage error, including an unreadable or invalid schema. |
 | `3` | `--max-cost` stopped the run. |
-| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` superseded by a later background result and never replaced, or a run still waiting on background jobs with `async.printWake` off. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` superseded by a later background result and never replaced, or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
