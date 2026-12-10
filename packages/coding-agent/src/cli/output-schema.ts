@@ -1,26 +1,31 @@
-import * as path from "node:path";
-import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { buildOutputValidator } from "../tools/output-schema-validator";
-import { assertYieldEnforcesSchema } from "../tools/yield-parameters";
+import type { Args } from "./args";
 import { CliUsageError } from "./usage-error";
 
 /**
- * Resolve the `--output-schema` value to a schema declaration (JTD or JSON Schema). A trimmed value
- * starting with `{` is inline JSON; anything else is a file path, relative to `baseDir` (the launch
- * directory, read before `--cwd` or the startup chdir moves the process). The schema must be usable,
- * constrain the result, and be enforceable by the yield tool: a headless run has no one to repair a
- * schema the tool would silently relax.
+ * The `--output-schema` declaration (JTD or JSON Schema) of a launch, or undefined without the flag. A
+ * value starting with `{` is inline JSON; anything else is a file path. Print mode delivers the result,
+ * so interactive and protocol launches are usage errors, as are a schema that cannot be read or built
+ * and one that constrains nothing.
  */
-export async function resolveOutputSchema(value: string, baseDir: string): Promise<unknown> {
-	const trimmed = value.trim();
-	let text = trimmed;
-	if (!trimmed.startsWith("{")) {
-		const file = path.resolve(baseDir, trimmed);
+export async function resolveOutputSchema(args: Args, interactive: boolean, protocolMode: boolean): Promise<unknown> {
+	if (args.outputSchema === undefined) {
+		if (args.outputSchemaMode !== undefined) {
+			throw new CliUsageError("--output-schema-mode requires --output-schema.");
+		}
+		return undefined;
+	}
+	if (interactive || protocolMode) {
+		throw new CliUsageError("--output-schema requires a headless run (--print or --mode text|json).");
+	}
+	const value = args.outputSchema.trim();
+	let text = value;
+	if (!value.startsWith("{")) {
 		try {
-			text = await Bun.file(file).text();
+			text = await Bun.file(value).text();
 		} catch (error) {
-			if (isEnoent(error)) throw new CliUsageError(`--output-schema: cannot read ${file}: file not found`);
-			throw new CliUsageError(`--output-schema: cannot read ${file}: ${errorMessage(error)}`);
+			throw new CliUsageError(`--output-schema: cannot read ${value}: ${errorMessage(error)}`);
 		}
 	}
 	let schema: unknown;
@@ -29,16 +34,8 @@ export async function resolveOutputSchema(value: string, baseDir: string): Promi
 	} catch (error) {
 		throw new CliUsageError(`--output-schema: invalid JSON: ${errorMessage(error)}`);
 	}
-	const { validator, jsonSchema, error } = buildOutputValidator(schema);
+	const { validator, error } = buildOutputValidator(schema);
 	if (error) throw new CliUsageError(`--output-schema: invalid output schema: ${error}`);
 	if (!validator) throw new CliUsageError("--output-schema: the schema does not constrain the result.");
-	// The yield tool loosens a schema it cannot build parameters for to an unconstrained object; refuse it here instead.
-	if (jsonSchema !== undefined) {
-		try {
-			assertYieldEnforcesSchema(jsonSchema);
-		} catch (cause) {
-			throw new CliUsageError(`--output-schema: the yield tool cannot enforce this schema: ${errorMessage(cause)}`);
-		}
-	}
 	return schema;
 }

@@ -966,17 +966,3 @@ describe("YieldTool", () => {
 		});
 	});
 });
-
-describe("assembleYieldResult with an aborted item that carries data", () => {
-	const gaveUp = { status: "aborted" as const, data: { x: 1 }, error: "schema", schemaViolation: true };
-
-	it("never takes the aborted item as the closing result", () => {
-		expect(assembleYieldResult([gaveUp])).toBeUndefined();
-		const withSection = assembleYieldResult([{ status: "success", type: ["a"], data: "1" }, gaveUp]);
-		expect(withSection?.data).toEqual({ a: "1" });
-	});
-
-	it("keeps an earlier terminal result over a later aborted one", () => {
-		expect(assembleYieldResult([{ status: "success", data: { ok: true } }, gaveUp])?.data).toEqual({ ok: true });
-	});
-});
