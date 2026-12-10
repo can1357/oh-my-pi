@@ -16,7 +16,12 @@ import {
 	type TaskParams,
 	type YieldItem,
 } from "../../../task/task-details";
-import { assembleYieldResult, lastCompleteResultIndex, type YieldSectionShapes } from "../../../task/yield-sections";
+import {
+	assembleYieldResult,
+	lastCompleteResultIndex,
+	replacesCompleteResult,
+	type YieldSectionShapes,
+} from "../../../task/yield-sections";
 
 /** Agent rows a collapsed list shows; the rest fold into one `… N more agents` row. */
 export const COLLAPSED_AGENT_LIMIT = 4;
@@ -317,9 +322,6 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 export function standingYields(records: readonly YieldRecord[]): readonly YieldRecord[] {
 	const complete = lastCompleteResultIndex(records);
 	if (complete < 0) return records;
-	const later = records.slice(complete + 1);
-	const replaces = later.some(
-		item => item.status !== "aborted" && Array.isArray(item.type) && yieldLabels(item.type).length > 0,
-	);
-	return replaces ? later : [records[complete]];
+	const replaced = records.some((item, index) => index > complete && replacesCompleteResult(item));
+	return replaced ? records.slice(complete + 1) : [records[complete]];
 }
