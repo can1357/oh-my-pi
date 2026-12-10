@@ -11,7 +11,8 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
@@ -49,6 +50,12 @@ import {
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
+import {
+	buildStepDigest,
+	normalizeStepSummary,
+	requestStepSummary,
+	STEP_SUMMARY_PURPOSE,
+} from "../../step-summary/step-summarizer";
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
 import { proposeDispatchDetails } from "../../tools/resolve";
@@ -65,6 +72,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayStepSummaries,
 	cfgDisplaySmoothStreaming,
 	cfgErrorNotify,
 	cfgTerminalShowImages,
@@ -486,6 +494,11 @@ export class EventController {
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
+	/**
+	 * The newest standalone usage row's step and the signal that captions it (`display.stepSummaries`), set
+	 * where the row is presented and taken at `turn_end`.
+	 */
+	#stepCaption: { timestamp: number; summary: Signal<string | undefined> } | undefined;
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
 	constructor(private ctx: InteractiveModeContext) {
@@ -1658,6 +1671,7 @@ export class EventController {
 		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
+		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -2183,6 +2197,7 @@ export class EventController {
 	 * sure the live buffer's trailing partial gets flushed.
 	 */
 	#handleTurnEnd(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
+		this.#captionStep(event);
 		if (!cfgSpeechEnabled.get(settings)) return;
 		if (cfgSpeechMode.get(settings) !== "yield") {
 			vocalizer.flush();
@@ -2192,6 +2207,39 @@ export class EventController {
 		if (event.message.stopReason === "aborted") return; // interrupted: never speak the aborted partial
 		const text = extractTextContent(event.message);
 		if (text) vocalizer.speak(text);
+	}
+
+	/**
+	 * Caption the step that just ended on its standalone usage row. Fire-and-forget: the caption shows
+	 * whenever the reply arrives, and the reply is saved on the session as a `model_usage` entry attached to
+	 * the step, which a rebuilt transcript reads its captions from.
+	 */
+	#captionStep(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
+		const message = event.message;
+		if (message.role !== "assistant") return;
+		const caption = this.#stepCaption;
+		this.#stepCaption = undefined;
+		if (caption?.timestamp !== message.timestamp) return;
+		if (!cfgDisplayStepSummaries.get(settings)) return;
+		// A step that called no tool is the run's answer, which the transcript already shows.
+		if (event.toolResults.length === 0) return;
+		if (message.stopReason === "aborted" || message.stopReason === "error") return;
+		if (this.ctx.collabGuest) return;
+		const owner = this.ctx.viewSession;
+		if (!isLocalAgentSession(owner) || owner.isAborting) return;
+		const digest = buildStepDigest(message, event.toolResults, owner.obfuscator);
+		void (async () => {
+			await owner.settleInFlightMessagePersistence();
+			const journal = journalCompletion(owner.sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" });
+			const reply = await requestStepSummary(owner, digest, journal);
+			if (reply) caption.summary.set(normalizeStepSummary(owner.obfuscator?.deobfuscate(reply) ?? reply));
+		})()
+			// A caption is best effort: a failure here must not become an unhandled rejection.
+			.catch(error => {
+				logger.debug("step-summary: caption dropped", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
 	}
 
 	async #restartAssistantStream(message: AgentMessage): Promise<void> {
@@ -2580,6 +2628,7 @@ export class EventController {
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
 					const { usage, duration, ttft, timestamp } = event.message;
+					const summary = signal<string | undefined>(undefined);
 					this.ctx.present(() =>
 						usageRowBlock({
 							usage,
@@ -2587,8 +2636,10 @@ export class EventController {
 							ttftMs: ttft,
 							timestamp,
 							turnElapsedMs: turnElapsed,
+							summary,
 						}),
 					);
+					this.#stepCaption = { timestamp, summary };
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);
