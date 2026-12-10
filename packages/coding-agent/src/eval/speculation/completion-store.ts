@@ -19,8 +19,13 @@ export interface StreamedEvalCell {
 	language: SpeculationLanguage;
 }
 
+type AuthorizeEvalSpeculation = (toolCall: ToolCall, args: Readonly<Record<string, unknown>>) => boolean;
+
 /** A source prefix cannot rule out a binding that appears later in the cell. */
-export function streamedEvalCell(event: AgentEvent): StreamedEvalCell | undefined {
+export function streamedEvalCell(
+	event: AgentEvent,
+	authorize?: AuthorizeEvalSpeculation,
+): StreamedEvalCell | undefined {
 	if (event.type !== "message_update" || event.message.role !== "assistant") return undefined;
 	const assistantEvent = event.assistantMessageEvent;
 	if (assistantEvent.type !== "toolcall_delta" && assistantEvent.type !== "toolcall_end") return undefined;
@@ -40,6 +45,7 @@ export function streamedEvalCell(event: AgentEvent): StreamedEvalCell | undefine
 		}
 	}
 	if (!isRecord(args) || args.language !== "js" || typeof args.code !== "string") return undefined;
+	if (authorize && !authorize(toolCall, args)) return undefined;
 	return { code: args.code, language: args.language };
 }
 
@@ -166,9 +172,9 @@ export class EvalSpeculationStore {
 		return this.#launched;
 	}
 
-	observeEvent(event: AgentEvent): void {
+	observeEvent(event: AgentEvent, authorize: AuthorizeEvalSpeculation): void {
 		if (!this.#isEnabled() || this.#launched >= this.#maxPerTurn()) return;
-		const cell = streamedEvalCell(event);
+		const cell = streamedEvalCell(event, authorize);
 		if (cell) this.observe(cell.code, cell.language);
 	}
 

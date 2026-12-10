@@ -319,12 +319,14 @@ describe("streamed eval cell extraction", () => {
 				{ name: "eval", arguments: args },
 				{ eventType: "toolcall_delta", raw: JSON.stringify(args).slice(0, -2) },
 			),
+			() => true,
 		);
 		instance.observeEvent(
 			streamEvent({
 				name: "eval",
 				arguments: { ...args, code: `${args.code} function completion(x) { return x; }` },
 			}),
+			() => true,
 		);
 		expect(calls).toBeEmpty();
 	});
