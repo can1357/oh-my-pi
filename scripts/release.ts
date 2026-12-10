@@ -19,8 +19,30 @@
 import { parseArgs } from "node:util";
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
+import { STENCIL_RELEASE_KEYS, verifyBuildManifest } from "../packages/coding-agent/src/cli/build-manifest.ts";
 import { runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
+
+/**
+ * Whether build.stencil.so serves omp `version`'s manifest with a signature that verifies
+ * under a pinned release key and names that stable version: what the install scripts
+ * require before they accept a release, so only such a release may become their floor.
+ */
+async function servesSignedManifest(version: string): Promise<boolean> {
+	const base = `https://build.stencil.so/web/omp/${version}/omp-build-manifest.txt`;
+	const [manifest, signature] = await Promise.all([fetch(base), fetch(`${base}.sig`)]);
+	if (!manifest.ok || !signature.ok) return false;
+	try {
+		const verified = verifyBuildManifest(
+			new Uint8Array(await manifest.arrayBuffer()),
+			new Uint8Array(await signature.arrayBuffer()),
+			STENCIL_RELEASE_KEYS,
+		);
+		return verified.product === "omp" && verified.version === version && verified.channel === "stable";
+	} catch {
+		return false;
+	}
+}
 
 const changelogGlob = new Glob("packages/*/CHANGELOG.md");
 const packageJsonGlob = new Glob("packages/*/package.json");
@@ -434,6 +456,33 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 		}
 		await updateChangelogsForRelease(version);
 		console.log();
+
+		// The install scripts refuse a latest install older than their floor: the newest
+		// stable release of an earlier minor line. Trailing a whole minor keeps installs
+		// working while this release publishes and after pulling a bad patch release.
+		// Never lowered: the floor starts at the first release with a signed manifest.
+		// Only a release whose signed manifest is actually served counts: a tag whose
+		// publish failed would refuse every install of what the service still answers.
+		const current = /^OMP_VERSION_FLOOR="([^"]+)"$/m.exec(await Bun.file("scripts/install.sh").text())?.[1];
+		if (!current) throw new Error("scripts/install.sh has no OMP_VERSION_FLOOR");
+		const [major, minor] = version.split(".").map(Number) as [number, number];
+		let floor: string | undefined;
+		for (const tag of (await git(["tag", "--list", "v*", "--sort=-v:refname"]).text()).split("\n")) {
+			const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag.trim());
+			if (!match || Number(match[1]) > major || (Number(match[1]) === major && Number(match[2]) >= minor)) continue;
+			const candidate = match[0].slice(1);
+			if (compareVersions(candidate, current) <= 0) break;
+			if (await servesSignedManifest(candidate)) {
+				floor = candidate;
+				break;
+			}
+			console.log(`  ${candidate} has no published signed manifest; not a floor`);
+		}
+		if (floor) {
+			console.log(`Raising the install scripts' version floor from ${current} to ${floor}\n`);
+			await $`sd '^OMP_VERSION_FLOOR="[^"]+"' ${`OMP_VERSION_FLOOR="${floor}"`} scripts/install.sh`;
+			await $`sd '^\$OmpVersionFloor = "[^"]+"' ${`$$OmpVersionFloor = "${floor}"`} scripts/install.ps1`;
+		}
 	}
 
 	// 6. Run checks
