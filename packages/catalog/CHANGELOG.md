@@ -28,6 +28,7 @@
 - Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score.
 - Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score.
 - OpenRouter and Kilo `:tee` models now show the intelligence score of the model they serve.
+- Google Vertex AI `-maas` open models now show the intelligence score of the model they serve.
 
 ## [19.4.10] - 2026-12-09
 
