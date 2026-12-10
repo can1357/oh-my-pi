@@ -559,9 +559,9 @@ describe("runSubprocess", () => {
 		expect(result.abortReason).toBeUndefined();
 		for (const reminder of [texts[1], texts[2]]) {
 			expect(reminder).toContain("**Resume work**");
-			expect(reminder).not.toContain("This is the last reminder");
+			expect(reminder).not.toMatch(/last reminder/i);
 		}
-		expect(texts[3]).toContain("This is the last reminder");
+		expect(texts[3]).toMatch(/last reminder/i);
 		expect(texts[3]).not.toContain("**Resume work**");
 	});
 
@@ -582,7 +582,7 @@ describe("runSubprocess", () => {
 			expect(reminder).not.toContain("incremental section");
 		}
 		expect(texts[1]).toContain("**Yield an item**");
-		expect(texts[3]).toContain("This is the last reminder");
+		expect(texts[3]).toMatch(/last reminder/i);
 		expect(texts[3]).toMatch(/only one more `yield`/i);
 		expect(texts[3]).not.toContain("every remaining");
 		expect(texts[3]).not.toContain("per item not yet submitted");
