@@ -1713,10 +1713,31 @@ function sessionIdFromSessionPath(file: string): string | undefined {
  * (removed between the scan and this call) is kept as it is: it was listed a
  * moment ago.
  */
-async function resolveStableRealPath(file: string, realDirs: Map<string, Promise<string>>): Promise<string> {
+async function resolveStableRealPath(
+	file: string,
+	realDirs: Map<string, Promise<string>>,
+	depth = 0,
+	original = file,
+): Promise<string> {
 	try {
 		const linkStat = await fs.promises.lstat(file);
-		if (linkStat.isSymbolicLink()) return await fs.promises.realpath(file);
+		if (linkStat.isSymbolicLink()) {
+			// realpath(3) on a multiply-linked inode can name any of its hardlinks on
+			// macOS, so resolve the link as text and give the target the same
+			// parent-directory treatment, resolved from the target's real directory so
+			// relative `..` segments follow the kernel's resolution. Depth-bounded:
+			// dedupeRealPaths also runs on files nobody has stat'ed, and a link loop
+			// could reach it.
+			if (depth >= 32) return path.resolve(original);
+			const linkDir = path.dirname(file);
+			let realLinkDir = realDirs.get(linkDir);
+			if (!realLinkDir) {
+				realLinkDir = fs.promises.realpath(linkDir).catch(() => path.resolve(linkDir));
+				realDirs.set(linkDir, realLinkDir);
+			}
+			const target = path.resolve(await realLinkDir, await fs.promises.readlink(file));
+			return await resolveStableRealPath(target, realDirs, depth + 1, original);
+		}
 		// Resolve the parent directory, not the file itself: on macOS F_GETPATH on a
 		// hardlink can return a sibling hardlink's path when both are probed concurrently.
 		const dir = path.dirname(file);
@@ -1727,7 +1748,10 @@ async function resolveStableRealPath(file: string, realDirs: Map<string, Promise
 		}
 		return path.join(await realDir, path.basename(file));
 	} catch {
-		return path.resolve(file);
+		// A name that cannot be resolved (removed between the scan and this call) is
+		// kept as it is: it was listed a moment ago. Keeping the original, not the
+		// missing target, also stops two broken links to one file from merging.
+		return path.resolve(original);
 	}
 }
 
