@@ -21,7 +21,7 @@ function plugin(dir: TempDir, entries: Partial<PluginManifest>): InstalledPlugin
 }
 
 it("uses a tools directory's index instead of the declared extension modules", async () => {
-	using dir = TempDir.createSync("@omp-manifest-paths-");
+	using dir = TempDir.createSync("omp-manifest-paths-");
 	const entries = { extensions: ["./ext.ts"], tools: "." };
 	await Bun.write(
 		dir.join("package.json"),
@@ -35,7 +35,7 @@ it("uses a tools directory's index instead of the declared extension modules", a
 });
 
 it("reports invalid manifest entries without aborting valid sibling resolution (#19569)", async () => {
-	using dir = TempDir.createSync("@omp-manifest-paths-");
+	using dir = TempDir.createSync("omp-manifest-paths-");
 	await Bun.write(dir.join("index.js"), "export default function () {};");
 	const installed = plugin(dir, { extensions: [{ path: "./index.js" }, null, "./index.js"] as unknown as string[] });
 	expect(resolvePluginManifestEntries(installed, "extensions")).toEqual([
@@ -47,7 +47,7 @@ it("reports invalid manifest entries without aborting valid sibling resolution (
 });
 
 it("does not fall back to an index when authoritative extension entries are missing", async () => {
-	using dir = TempDir.createSync("@omp-manifest-paths-");
+	using dir = TempDir.createSync("omp-manifest-paths-");
 	await Bun.write(dir.join("extensions", "package.json"), JSON.stringify({ omp: { extensions: ["./missing.ts"] } }));
 	await Bun.write(dir.join("extensions", "index.ts"), "export default function () {};");
 	const installed = plugin(dir, { extensions: ["./extensions"] });

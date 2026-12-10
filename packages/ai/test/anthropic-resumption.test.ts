@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { resetAccountScopedProviderSessionState } from "@oh-my-pi/pi-ai/provider-session-state";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -193,6 +194,75 @@ describe("Anthropic reply resumption", () => {
 		expect(message.stopReason).toBe("stop");
 		expect(sent[1].body.resumption).toBeUndefined();
 		expect(sent[1].betas).not.toContain(RESUMPTION_BETA);
+	});
+
+	it("withholds the betas a 400 names as unexpected until the credential rotates", async () => {
+		const refused = ["resumption-2026-10-08", "tool-provenance-2026-10-26", "cache-diagnosis-2026-04-07"];
+		const rejection = (betas: string) => {
+			const named = [...refused, "oauth-2025-04-20"].filter(beta => betas.includes(beta));
+			return new Response(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "invalid_request_error",
+						message: `Unexpected value(s) ${named.map(beta => `\`${beta}\``).join(", ")} for the \`anthropic-beta\` header. Please consult our documentation at platform.claude.com/docs or try again without the header.`,
+					},
+				}),
+				{ status: 400 },
+			);
+		};
+		const done = () =>
+			sse([
+				start("msg_1"),
+				textStart(0),
+				text(0, "ok"),
+				stop(0),
+				{
+					type: "message_delta",
+					delta: { stop_reason: "end_turn" },
+					usage: { input_tokens: 10, output_tokens: 1 },
+				},
+				{ type: "message_stop" },
+			]);
+		const states = new Map<string, ProviderSessionState>();
+		const sent: Array<{ body: MessageCreateParams; betas: string }> = [];
+		// Refuses any request carrying a refused beta, the way the WIF-token endpoint does.
+		const fetch: FetchImpl = async (_input, init) => {
+			const body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
+			const betas = new Headers(init?.headers).get("anthropic-beta") ?? "";
+			sent.push({ body, betas });
+			return refused.some(beta => betas.includes(beta)) ? rejection(betas) : done();
+		};
+		const turn = () =>
+			streamAnthropic(MODEL, CONTEXT, {
+				apiKey: "sk-ant-oat01-test",
+				isOAuth: true,
+				sessionId: "sess",
+				providerSessionState: states,
+				fetch,
+			}).result();
+
+		const first = await turn();
+
+		expect(first.stopReason).toBe("stop");
+		expect(sent).toHaveLength(2);
+		expect(sent[0].body.diagnostics).toBeDefined();
+		const retry = sent[1];
+		for (const beta of refused) expect(retry.betas).not.toContain(beta);
+		expect(retry.betas).toContain("oauth-2025-04-20");
+		expect(retry.body.resumption).toBeUndefined();
+		expect(retry.body.diagnostics).toBeUndefined();
+
+		// The next turn starts without them instead of re-paying the 400.
+		await turn();
+		expect(sent).toHaveLength(3);
+		for (const beta of refused) expect(sent[2].betas).not.toContain(beta);
+
+		// Another account may accept them: a credential switch re-probes.
+		resetAccountScopedProviderSessionState(states);
+		await turn();
+		expect(sent).toHaveLength(5);
+		expect(sent[3].betas).toContain("tool-provenance-2026-10-26");
 	});
 
 	it("never opts API-key requests in", async () => {

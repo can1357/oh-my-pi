@@ -320,7 +320,7 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 }
 
 /** Whether `filePath` (after `@`/single-slash alias normalization) is a URL of a registered internal scheme. */
-function isInternalUrlPath(filePath: string): boolean {
+export function isInternalUrlPath(filePath: string): boolean {
 	return InternalUrlRouter.instance().canHandle(expandPath(filePath));
 }
 
