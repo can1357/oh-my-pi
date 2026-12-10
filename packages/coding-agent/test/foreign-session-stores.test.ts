@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -447,9 +447,18 @@ describe("AgySessionStore", () => {
 		{ no: 5, name: "parentConversationId", kind: "string" },
 	]);
 
+	/** agy keeps its stores in WAL mode and, once it exits, leaves them without `-wal`/`-shm`. */
+	function agyStore(file: string): Database {
+		const database = new Database(file);
+		database.run("PRAGMA journal_mode = wal");
+		// Apple's system SQLite keeps the sidecars on close by default; agy's SQLite does not.
+		database.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+		return database;
+	}
+
 	async function writeCheckpoint(index: number, includedStepIndexEnd?: number): Promise<void> {
 		await fs.mkdir(path.join(agyRoot(), "conversations"), { recursive: true });
-		const database = new Database(path.join(agyRoot(), "conversations", `${ids.main}.db`));
+		const database = agyStore(path.join(agyRoot(), "conversations", `${ids.main}.db`));
 		try {
 			database.run(
 				"CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, step_payload BLOB)",
@@ -480,7 +489,7 @@ describe("AgySessionStore", () => {
 
 	async function writeSummaries(rows: SummaryRow[]): Promise<void> {
 		await fs.mkdir(agyRoot(), { recursive: true });
-		const database = new Database(path.join(agyRoot(), "conversation_summaries.db"));
+		const database = agyStore(path.join(agyRoot(), "conversation_summaries.db"));
 		try {
 			database.run(
 				"CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, step_count integer, last_modified_time datetime, workspace_uris text, parent_conversation_id text, raw_summary blob)",
@@ -550,7 +559,7 @@ describe("AgySessionStore", () => {
 		}
 		// A subagent agy has not synced into its index yet is known only by its own trajectory metadata.
 		await fs.mkdir(path.join(agyRoot(), "conversations"), { recursive: true });
-		const trajectory = new Database(path.join(agyRoot(), "conversations", `${ids.unsyncedSubagent}.db`));
+		const trajectory = agyStore(path.join(agyRoot(), "conversations", `${ids.unsyncedSubagent}.db`));
 		try {
 			trajectory.run("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB)");
 			trajectory.run("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", [
