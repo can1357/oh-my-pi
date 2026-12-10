@@ -42,9 +42,9 @@ The agent can read memory files directly using `memory://` URLs with the `read` 
 | `memory://root/skills/<name>/SKILL.md` | A generated skill playbook                                                                                                         |
 | `memory://<memory-id>`                 | Full Mnemopi row (`mnemopi`) or Supermemory memory with versions, links and source (`supermemory`), with a YAML frontmatter header |
 
-The `memory://<memory-id>` form returns the full stored row rather than the clipped recall preview (recall content that exceeds the preview cap ends with a trailing `…`); agents are instructed to read it before any `memory_edit update`. Under `supermemory` it resolves in the calling session's namespace and adds the memory's earlier and later versions, linked memories and source document.
+The `memory://<memory-id>` form returns the full stored row; under `mnemopi` that is more than the clipped recall preview (recall content that exceeds the preview cap ends with a trailing `…`), and agents are instructed to read it before any `memory_edit update`. Under `supermemory` it resolves in the calling session's namespace and adds the memory's earlier and later versions, linked memories and source document.
 
-The `memory://root[/…]` rows are file-backed and only exist with `memory.backend: local`, which populates the on-disk memory root via the consolidation pipeline. Under `hindsight`, `mnemopi` or `supermemory` the root is never written, so those URLs do not resolve — use `recall`/`reflect` (and `read memory://<memory-id>` on `mnemopi` and `supermemory`) instead.
+The `memory://root[/…]` rows are file-backed and only exist with `memory.backend: local`, which populates the on-disk memory root via the consolidation pipeline. Under `hindsight`, `mnemopi` or `supermemory` the root is never written, so those URLs do not resolve — use `recall` (`reflect` on `hindsight` and `mnemopi`; `read memory://<memory-id>` on `mnemopi` and `supermemory`) instead.
 
 ### `/memory` slash command
 

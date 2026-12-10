@@ -92,4 +92,4 @@
 
 - Read the full `memory://<id>` row before every update. Copying a clipped recall preview into `content` would delete the unseen tail.
 - Prefer `invalidate` for stale working/episodic memories whose history may remain useful.
-- Use `forget` only when a working-memory row should be hard-deleted.
+- Mnemopi: use `forget` only when a working-memory row should be hard-deleted. Supermemory `forget` is a soft forget, like `invalidate`.

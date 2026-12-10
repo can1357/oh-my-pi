@@ -20,7 +20,7 @@
 
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`.
 - The tool is registered only for `memory.backend = "hindsight"`, `"mnemopi"`, or `"supermemory"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`); Supermemory requires an API key, an accepted base URL and no invalid `SUPERMEMORY_NAMESPACE` (`isSupermemoryConfigured(loadSupermemoryConfig(...))`).
-- In unrestricted sessions with an explicit tool list, registration auto-includes the shared `recall`/`retain`/`reflect` set for either supported backend. Restricted lists are not widened.
+- In unrestricted sessions with an explicit tool list, registration auto-includes the backend's memory tools: `recall`/`retain`/`reflect` for Hindsight and Mnemopi, `recall`/`retain` for Supermemory (plus `memory_edit` for Mnemopi and Supermemory). Restricted lists are not widened.
 - In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`recall --help`, `recall <args>` in `bash`); an explicitly requested tool remains top-level.
 - Execution is single-shot. The tool does not emit streaming argument/result updates.
 
@@ -58,7 +58,7 @@ When no matches exist:
 
 ## Flow
 
-1. `MemoryRecallTool.createIf(...)` exposes the tool when `memory.backend` is either `"hindsight"` or `"mnemopi"`.
+1. `MemoryRecallTool.createIf(...)` exposes the tool per [Registration / Visibility](#registration--visibility).
 2. `execute(...)` wraps the operation in `untilAborted(...)`.
 3. If the backend is `mnemopi`:
    - it reads `session.getMnemopiSessionState()` and throws if the backend was not started;
@@ -110,7 +110,7 @@ When no matches exist:
 
 ## Limits & Caps
 
-- Tool availability requires `memory.backend` to be `"hindsight"` or `"mnemopi"`; default `memory.backend` is `"off"`.
+- Tool availability: see [Registration / Visibility](#registration--visibility); default `memory.backend` is `"off"`.
 - Hindsight client default budget for raw `HindsightApi.recall(...)` is `"mid"`; this tool overrides from config.
 - Hindsight recall settings:
    - `hindsight.recallBudget = "mid"`

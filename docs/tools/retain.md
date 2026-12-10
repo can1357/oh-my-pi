@@ -27,7 +27,7 @@
 
 - Tool metadata: `strict = true`, `loadMode = "discoverable"`. Approval is dynamic: a call with any `scope: "global"` item has `approval = "write"`, because the write reaches every project's recall; otherwise `approval = "read"`, even though successful calls enqueue or perform memory writes.
 - The tool is registered only for `memory.backend = "hindsight"`, `"mnemopi"`, or `"supermemory"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`); Supermemory requires an API key, an accepted base URL and no invalid `SUPERMEMORY_NAMESPACE` (`isSupermemoryConfigured(loadSupermemoryConfig(...))`).
-- In unrestricted sessions with an explicit tool list, registration auto-includes the shared `recall`/`retain`/`reflect` set for either supported backend. Restricted lists are not widened.
+- In unrestricted sessions with an explicit tool list, registration auto-includes the backend's memory tools: `recall`/`retain`/`reflect` for Hindsight and Mnemopi, `recall`/`retain` for Supermemory (plus `memory_edit` for Mnemopi and Supermemory). Restricted lists are not widened.
 - In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`retain --help`, `retain <args>` in `bash`); an explicitly requested tool remains top-level.
 - Execution returns one final result and has no progress callback or cancellation parameter.
 
@@ -57,7 +57,7 @@ Mnemopi:
 
 ## Flow
 
-1. `MemoryRetainTool.createIf(...)` exposes the tool when `memory.backend` is either `"hindsight"` or `"mnemopi"`.
+1. `MemoryRetainTool.createIf(...)` exposes the tool per [Registration / Visibility](#registration--visibility).
 2. `execute(...)` re-reads `memory.backend` and dispatches to the matching session state.
 3. If the backend is `mnemopi`:
    - it fetches `session.getMnemopiSessionState()` and throws if the backend was not started;
@@ -91,7 +91,7 @@ Mnemopi:
    - tool-called retains are per-session work for the active backend;
    - persisted Hindsight memories are cross-session server-side bank data;
    - persisted Mnemopi memories are local SQLite data;
-   - subagents alias parent memory state for both supported backends.
+   - subagents alias parent memory state for every supported backend.
 
 ### Supermemory
 
@@ -123,7 +123,7 @@ Mnemopi:
 ## Limits & Caps
 
 - Input schema requires `items.length >= 1`; item strings have no schema-level minimum length.
-- Tool availability requires `memory.backend` to be `"hindsight"` or `"mnemopi"`; default `memory.backend` is `"off"`.
+- Tool availability: see [Registration / Visibility](#registration--visibility); default `memory.backend` is `"off"`.
 - Hindsight queue flush threshold and request batch size: 16 events.
 - Hindsight outbox capacity: 1000 undelivered events per destination; a call that would exceed it fails without writing anything or evicting older events.
 - Hindsight outbox retention: undelivered events are quarantined 7 days after they were written; quarantined events are deleted 30 days after quarantine.
