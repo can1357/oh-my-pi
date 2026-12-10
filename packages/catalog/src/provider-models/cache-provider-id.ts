@@ -40,6 +40,10 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// is authoritative, so a shared namespace would serve one workspace's ids,
 	// prices, and limits to another workspace's key for the full TTL.
 	otari: true,
+	// Kimchi's roster is the org's model feed, and discovery is authoritative,
+	// so a shared namespace would serve one org's ids, prices, and limits to
+	// another org's key for the full TTL.
+	kimchi: true,
 	// LiteLLM virtual keys have different /v1/models rosters on the same proxy.
 	litellm: true,
 	// Kiro's namespace is scoped per login route (OAuth) or per key and region
@@ -231,6 +235,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		// either re-runs discovery.
 		case "muse-code":
 		case "otari":
+		case "kimchi":
 		case "arkanecloud":
 		case "bifrost":
 		case "refuseless":

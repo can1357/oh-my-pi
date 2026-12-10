@@ -156,6 +156,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `bifrost`                        | `BIFROST_API_KEY`; optional `BIFROST_BASE_URL` for the gateway endpoint             |
 | `modal`                          | `MODAL_PROXY_TOKEN`; optional `MODAL_BASE_URL` for dedicated endpoints              |
 | `kilo`                           | `KILO_API_KEY`                                                                      |
+| `kimchi`                         | `KIMCHI_API_KEY`                                                                    |
 | `zai`                            | `ZAI_API_KEY`                                                                       |
 | `zenmux`                         | `ZENMUX_API_KEY`                                                                    |
 | `zhipu-coding-plan`              | `ZHIPU_API_KEY`                                                                     |

@@ -3121,6 +3121,56 @@ export function togetherModelManagerOptions(config?: ProviderConfig): ModelManag
 	return createSimpleOpenAICompletionsOptions("together", "https://api.together.xyz/v1", config);
 }
 
+export function kimchiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "kimchi",
+		defaultBaseUrl: "https://llm.kimchi.dev/openai/v1",
+		config,
+		requireApiKey: true,
+		// The org's model feed is credential-scoped: discovery replaces the
+		// bundled fallback roster and caches per credential.
+		dynamicModelsAuthoritative: true,
+		// A live `reasoning: false` on a bundled-referenced id must win the merge
+		// over the seed's reasoning seed flag.
+		dynamicReasoningAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("kimchi", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl,
+		}),
+		// Feed ids are gateway-specific; ladders come from the bundled reference
+		// (the `auto` seed), not the published catalog.
+		skipPublishedEffortLadders: true,
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			// Limits and per-token rates live on the gateway's endpoint record, not top-level fields.
+			// The gateway serves one endpoint per id; the first record is authoritative.
+			const endpoint = Array.isArray(entry.provider_endpoints) ? entry.provider_endpoints.find(isRecord) : undefined;
+			const endpointRecord = isRecord(endpoint) ? endpoint : {};
+			const pricing = isRecord(endpointRecord.pricing) ? endpointRecord.pricing : undefined;
+			const reasoning = typeof entry.reasoning === "boolean" ? entry.reasoning : model.reasoning;
+			return {
+				...model,
+				contextWindow: toPositiveNumber(endpointRecord.max_input_tokens, model.contextWindow),
+				maxTokens: toPositiveNumber(endpointRecord.max_output_tokens, model.maxTokens),
+				reasoning,
+				// A row that reports no reasoning must not carry a reference effort ladder.
+				...(reasoning ? {} : { thinking: undefined }),
+				// An explicit `tool_call: false` must suppress native tool dialects;
+				// an absent or true field keeps the assumed-support default.
+				...(entry.tool_call === false ? { supportsTools: false } : {}),
+				cost: pricing
+					? perTokenPricingCost({
+							prompt: pricing.input,
+							completion: pricing.output,
+							input_cache_read: pricing.cached_input,
+						})
+					: model.cost,
+			};
+		},
+	});
+}
+
 export function chutesModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
