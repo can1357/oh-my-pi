@@ -548,6 +548,41 @@ describe("history:// protocol", () => {
 		expect(summary.content).not.toContain("archived private plan");
 	});
 
+	it("drops archived summary reasoning when a budget settles thinking on omit", async () => {
+		const entries = journalEntries([
+			{
+				type: "compaction",
+				id: "compacted",
+				summary: "¶user: earlier ask\n¶think: archived private plan\n¶ai: visible summary reply",
+				firstKeptEntryId: "ask",
+				tokensBefore: 100,
+			},
+			{ type: "message", id: "ask", message: userMessage("next ask") },
+			{
+				type: "message",
+				id: "reply",
+				message: assistant([
+					{ type: "thinking", thinking: "deliberating ".repeat(60) },
+					{ type: "text", text: "live reply" },
+				]),
+			},
+		]) as unknown as SessionEntry[];
+		// A reader that takes reasoning back, so only the budget decides.
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: () => entries,
+				session: { getActiveModel: () => getBundledModel("openai", "gpt-4o-mini") } as unknown as ToolSession,
+			});
+
+		const roomy = await read("history://current/full?detail=thinking:auto");
+		expect(roomy.content).toContain("archived private plan");
+		const tight = await read("history://current/full?detail=thinking:auto&budget=500");
+		expect(tight.content).toContain("thinking omit");
+		expect(tight.content).toContain("visible summary reply");
+		expect(tight.content).not.toContain("archived private plan");
+	});
+
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(
 			InternalUrlRouter.instance().resolve("history://current/full", {
