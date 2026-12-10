@@ -11,7 +11,6 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import {
@@ -30,8 +29,6 @@ interface AsyncQuiescenceHarness {
 	runEndWaits: () => number;
 	emitTerminalYield: (data: unknown) => void;
 	emitAssistant: (text: string, totalTokens?: number) => void;
-	/** The turn ends the way Esc or an extension's `ctx.abort()` ends it. */
-	emitInterrupt: () => void;
 	finishJob: () => void;
 	/** The model cancels the job: it settles without a delivery and the run ends. */
 	cancelJob: () => void;
@@ -46,8 +43,6 @@ interface AsyncSessionOptions {
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
-	/** Waiting for the run end closes the run without the job delivering a result. */
-	quietRunEnd?: boolean;
 }
 
 /**
@@ -100,16 +95,6 @@ function createAsyncSession(
 		state.messages.push(message);
 		emit({ type: "message_end", message } as AgentSessionEvent);
 	};
-	const emitInterrupt = () => {
-		const message: AssistantMessage = {
-			...assistantStop(""),
-			stopReason: "aborted",
-			errorMessage: USER_INTERRUPT_LABEL,
-		};
-		state.messages.push(message);
-		const event: AgentSessionEvent = { type: "message_end", message };
-		emit(event);
-	};
 	const cancelJob = () => {
 		pendingAsync = false;
 		runningJobs = [];
@@ -123,7 +108,6 @@ function createAsyncSession(
 		runEndWaits: () => runEndWaitCount,
 		emitTerminalYield,
 		emitAssistant,
-		emitInterrupt,
 		finishJob,
 		cancelJob,
 		handOffs,
@@ -159,7 +143,7 @@ function createAsyncSession(
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
 			// A child agent that finishes without messaging back ends the run as is.
-			if (options.childAgent || options.quietRunEnd) pendingAsync = false;
+			if (options.childAgent) pendingAsync = false;
 			else harness.finishJob();
 		},
 		abort: async () => {
@@ -315,54 +299,6 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(harness.prompts[1]).toContain("job-1");
 		expect(result.exitCode).toBe(0);
 		expect(result.handedOffJobs).toBeUndefined();
-	});
-
-	it("sends no pending-jobs reminder after a deliberate stop, so a later yield cannot hide it", async () => {
-		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
-			if (promptIndex === 1) h.emitInterrupt();
-			else h.emitTerminalYield({ report: "LATE" });
-		});
-
-		const result = await runChild(harness, "pending-jobs-block-interrupted", {
-			parentAgentId: "Main",
-			settings: Settings.isolated({ "task.pendingJobs": "block" }),
-		});
-
-		expect(harness.prompts).toHaveLength(1);
-		expect(result.exitCode).toBe(1);
-		expect(result.output).not.toContain("LATE");
-	});
-
-	it("hands a plain subagent's jobs to its parent after a deliberate stop", async () => {
-		const harness = createAsyncSession(({ harness: h }) => h.emitInterrupt());
-
-		const result = await runChild(harness, "plain-interrupted-handoff", {
-			parentAgentId: "Main",
-			outputSchema: undefined,
-		});
-
-		expect(harness.prompts).toHaveLength(1);
-		expect(harness.handOffs).toEqual(["Main"]);
-		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
-	});
-
-	it("sends no notice or reminder when a block reminder turn is stopped deliberately", async () => {
-		const harness = createAsyncSession(
-			({ promptIndex, harness: h }) => {
-				if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: done" });
-				else h.emitInterrupt();
-			},
-			{ quietRunEnd: true },
-		);
-
-		const result = await runChild(harness, "pending-jobs-block-reminder-interrupted", {
-			parentAgentId: "Main",
-			settings: Settings.isolated({ "task.pendingJobs": "block" }),
-		});
-
-		expect(harness.prompts).toHaveLength(2);
-		expect(harness.runEndWaits()).toBe(1);
-		expect(result.output).toContain("REPORT: done");
 	});
 
 	it("hands jobs off when a message-result run ends its turn", async () => {

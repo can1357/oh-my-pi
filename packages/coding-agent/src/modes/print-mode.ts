@@ -26,7 +26,13 @@ import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import { finalizeSubprocessOutput } from "../task/executor";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
-import { endsRunOnYield, isYieldItem, remindUntilYield, supersedesYield } from "../task/yield-driver";
+import {
+	endedByDeliberateStop,
+	endsRunOnYield,
+	isYieldItem,
+	remindUntilYield,
+	supersedesYield,
+} from "../task/yield-driver";
 import { resetYieldTurnState } from "../tools/yield";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
 import {
@@ -645,6 +651,7 @@ async function runPrintModeCore(
 			yielded: () => yielded,
 			stopped: () =>
 				signalTeardownActive() ||
+				endedByDeliberateStop(session) ||
 				session.costCapRefusal !== costCapRefusalBeforeTurn ||
 				(options.deadline !== undefined && Date.now() >= options.deadline),
 			send: async (reminder, promptOptions) => {

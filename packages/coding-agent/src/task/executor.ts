@@ -153,7 +153,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import { endedByDeliberateStop, endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
+import { endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -3355,14 +3355,8 @@ async function driveSessionToResult(
 				// prompting again (mirrors waitForBudgetStop).
 				await awaitAbortable(monitor.waitForYieldTurnStop());
 				const yielded = monitor.yieldCalled();
-				// A deliberate stop sends no further model turn (reminder or notice), but the jobs and the run
-				// still settle below. A turn that failed would fail the reminder too: leave the jobs to settle passively.
-				const stopped = endedByDeliberateStop(session);
-				if (
-					pendingJobs?.mode === "block" &&
-					session.getLastAssistantMessage()?.stopReason !== "error" &&
-					!stopped
-				) {
+				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
+				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
 					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
 						const reminder = prompt.render(subagentJobsBlockTemplate, {
@@ -3384,12 +3378,10 @@ async function driveSessionToResult(
 						if (session.isRunActive) continue;
 					}
 				}
-				// A structured run stopped before any yield has nothing to hand off and no result to wait for.
-				if (stopped && structured && !yielded) break;
 				if (!session.isRunActive) {
 					// An isolated/no-parent subagent cannot leave a writer in a checkout
 					// that is about to disappear. Its finite strict deadline bounds this join.
-					if (!pendingJobs && !stopped) {
+					if (!pendingJobs) {
 						const owned = session.asyncJobManager
 							?.getAllJobs({ ownerId: session.getAgentId() })
 							.filter(
@@ -3406,7 +3398,7 @@ async function driveSessionToResult(
 					await awaitAbortable(session.waitForRunEnd());
 					continue;
 				}
-				if (!asyncPendingNoticeSent && !stopped) {
+				if (!asyncPendingNoticeSent) {
 					asyncPendingNoticeSent = true;
 					const running = session.getAsyncJobSnapshot()?.running ?? [];
 					if (running.length > 0) {
