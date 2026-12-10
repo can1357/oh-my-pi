@@ -185,6 +185,7 @@
 - Sections a subagent `yield`s after a complete result (once a steer, a message or a background result reopened the run) now replace that result instead of being dropped, and a data-less finalize no longer folds in sections sent before it ([#22458](https://github.com/can1357/oh-my-pi/pull/22458) by [@Dangerboi](https://github.com/Dangerboi))
 - The model frontier chart folds OpenRouter `:tee` and Vertex AI `-maas` routes into the model they serve instead of plotting duplicate points ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - The model frontier chart folds TEE routes (`:tee`, `-TEE`) and Vertex AI `-maas` routes into the model they serve instead of plotting duplicate points ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- Worker threads show the same intelligence and speed as the main thread for a model id that two providers classify as different models ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 
 ## [19.4.11] - 2026-12-10
 
