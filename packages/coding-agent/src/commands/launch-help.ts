@@ -77,6 +77,7 @@ export const launchHelp = {
 		}),
 		"from-claude": Flags.boolean({ description: "Import a Claude Code session into OMP" }),
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
+		"from-agy": Flags.boolean({ description: "Import an Antigravity CLI (agy) session into OMP" }),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
 		"session-id": Flags.string({
 			description: "Open the session with this ID (a lowercase UUID), or start one under it",
@@ -133,6 +134,10 @@ export const launchHelp = {
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
+		skill: Flags.string({
+			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
+			multiple: true,
+		}),
 		"only-mcp": Flags.string({
 			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
 		}),

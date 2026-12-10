@@ -239,7 +239,7 @@ async function copyBun(destination: string): Promise<string> {
 
 /** A running copy of the Bun binary, standing in for an app executable. */
 async function spawnDisposableExecutable(args: string[] = []) {
-	const dir = await TempDir.create("@omp-browser-app-path-");
+	const dir = await TempDir.create("omp-browser-app-path-");
 	const executable = await copyBun(dir.join(path.basename(process.execPath)));
 	const child = await spawnReady(executable, args);
 	return {
@@ -256,7 +256,7 @@ async function spawnDisposableExecutable(args: string[] = []) {
 async function spawnChromium(prefix: string, flags: string[] = []) {
 	const exe = await ensureChromiumExecutable();
 	if (!exe) throw new Error("Expected a Chromium executable");
-	const root = await TempDir.create(`@${prefix}`);
+	const root = await TempDir.create(`${prefix}`);
 	const profile = root.join("profile");
 	const port = await findFreeCdpPort();
 	const child = Bun.spawn(
@@ -540,7 +540,7 @@ describe("pickElectronTarget", () => {
 	});
 
 	test.skipIf(process.platform !== "linux")("reuses Chromium launched through a distro wrapper", async () => {
-		await using root = await TempDir.create("@omp-browser-wrapper-");
+		await using root = await TempDir.create("omp-browser-wrapper-");
 		using cdp = serveJson();
 		const wrapper = root.join("google-chrome");
 		const profile = `--user-data-dir=${root.join("profile")}`;
@@ -558,7 +558,7 @@ describe("pickElectronTarget", () => {
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
 			// Arch's /usr/bin/chromium is an ELF that execs /usr/lib/chromium/chromium.
-			await using root = await TempDir.create("@omp-browser-launcher-");
+			await using root = await TempDir.create("omp-browser-launcher-");
 			using cdp = serveJson();
 			const launcher = root.join("chromium");
 			const profile = root.join("profile");
@@ -685,7 +685,7 @@ describe("pickElectronTarget", () => {
 		async () => {
 			const exe = await ensureChromiumExecutable();
 			if (!exe) throw new Error("Expected a Chromium executable");
-			await using root = await TempDir.create("@omp-browser-spawned-owner-");
+			await using root = await TempDir.create("omp-browser-spawned-owner-");
 			await using prelude = makePrelude("spawned-owner");
 			const ownerId = `owner-${crypto.randomUUID()}`;
 			prelude.session.getEvalKernelOwnerId = () => ownerId;
@@ -720,7 +720,7 @@ describe("pickElectronTarget", () => {
 		async () => {
 			const exe = await ensureChromiumExecutable();
 			if (!exe) throw new Error("Expected a Chromium executable");
-			await using root = await TempDir.create("@omp-browser-empty-profile-");
+			await using root = await TempDir.create("omp-browser-empty-profile-");
 			await using prelude = makePrelude("empty-profile");
 			const flags = [...CHROME_FLAGS, "--no-startup-window", `--user-data-dir=${root.join("fresh")}`];
 			const name = uniqueName("empty-profile");
@@ -778,17 +778,18 @@ describe("pickElectronTarget", () => {
 			expect(await run(name, pageSize)).toMatchObject({ value: asked });
 			// Reopening the live tab resizes it the same way.
 			await invoke({ action: "open", name, app, viewport: { width: 400, height: 800 } });
-			expect(await run(name, pageSize)).toMatchObject({ value: { width: 400, height: 800, deviceScaleFactor: 2 } });
 			// A viewport larger than the user's window is still just emulation on this tab.
 			const emulated = await run(
 				name,
 				`const client = await page.createCDPSession();
 try {
+	const reopened = await tab.evaluate(() => ${windowSize});
 	const { windowId, bounds } = await client.send("Browser.getWindowForTarget");
 	const width = bounds.width + 200;
 	await tab.emulate({ viewport: { width, height: 800, scale: 2 } });
 	const after = await client.send("Browser.getWindowBounds", { windowId });
 	return {
+		reopened,
 		viewportApplied: (await tab.evaluate(() => innerWidth)) === width,
 		windowUnchanged: after.bounds.width === bounds.width && after.bounds.height === bounds.height,
 	};
@@ -796,7 +797,13 @@ try {
 	await client.detach();
 }`,
 			);
-			expect(emulated).toMatchObject({ value: { viewportApplied: true, windowUnchanged: true } });
+			expect(emulated).toMatchObject({
+				value: {
+					reopened: { width: 400, height: 800, deviceScaleFactor: 2 },
+					viewportApplied: true,
+					windowUnchanged: true,
+				},
+			});
 		},
 		30_000,
 	);

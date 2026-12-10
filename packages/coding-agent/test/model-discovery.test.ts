@@ -11,6 +11,8 @@ import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shar
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
+import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -19,7 +21,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -617,6 +619,62 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(fetch.to(CODEX_MODELS)).toEqual([]);
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
+	});
+
+	test("Codex discovery tags an account a credential source lends after discovery landed", async () => {
+		// Selection prefers tagged accounts and reads each one's Ultrafast offer from its tag.
+		await authStorage.credentials.set("openai-codex", {
+			type: "oauth",
+			access: "stored-codex",
+			refresh: "refresh-stored",
+			expires: Date.now() + 3_600_000,
+			accountId: "acct-stored",
+		});
+		const roster = (serviceTiers: string[]) => ({
+			models: [
+				{
+					slug: "gpt-6.1-sol",
+					display_name: "gpt-6.1-sol",
+					context_window: 272_000,
+					supported_in_api: true,
+					input_modalities: ["text"],
+					service_tiers: serviceTiers.map(id => ({ id, name: id })),
+				},
+			],
+		});
+		const fetch = routes({
+			[`${CODEX_MODELS}*`]: call =>
+				roster(
+					call.headers.get("authorization") === "Bearer lent-codex" ? ["priority", "ultrafast"] : ["priority"],
+				),
+		});
+		const registry = newRegistry(fetch);
+		const accountAccess = () => registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess;
+		await registry.refreshProvider("openai-codex", "online");
+		expect(accountAccess()).toEqual({ "acct-stored": { serviceTiers: ["priority"] } });
+
+		// Every discovery landing reaches the registry's followers as a batch.
+		const lentTagged = Promise.withResolvers<void>();
+		const follower = registry.subscribeMirror(() => {
+			if (accountAccess()?.["acct-lent"] !== undefined) lentTagged.resolve();
+		});
+		authStorage.credentials.setSource("openai-codex", {
+			list: async () => [
+				{
+					key: "lent.json",
+					credential: { access: "lent-codex", expires: Date.now() + 3_600_000, accountId: "acct-lent" },
+				},
+			],
+			fetch: async () => null,
+		});
+		await lentTagged.promise;
+		follower.unsubscribe();
+
+		expect(accountAccess()).toEqual({
+			"acct-stored": { serviceTiers: ["priority"] },
+			"acct-lent": { serviceTiers: ["priority", "ultrafast"] },
+		});
+		expect(auth(fetch.to(CODEX_MODELS)).filter(header => header === "Bearer lent-codex")).toHaveLength(1);
 	});
 
 	test("configured discovery suppresses built-in special OAuth discovery", async () => {
@@ -1709,10 +1767,28 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
+	});
+
+	test("configured litellm fallback refetches rows cached before a flat context_window was read", async () => {
+		const baseUrl = `${GW}/v1`;
+		writeRawModelsJson({ "litellm-test": provider(baseUrl, "litellm") });
+		cacheModels("litellm-test:litellm-rich-v10", [
+			localModel("litellm-test", "flat-window", {
+				api: "openai-completions",
+				baseUrl,
+				contextWindow: 128_000,
+			}),
+		]);
+		const registry = newRegistry(
+			routes({ [`${baseUrl}/models`]: { data: [{ id: "flat-window", context_window: 1_000_000 }] } }),
+		);
+		await registry.refreshProvider("litellm-test", "online-if-uncached");
+
+		expect(registry.find("litellm-test", "flat-window")?.contextWindow).toBe(1_000_000);
 	});
 
 	test("configured openai-models-list discovery ignores rows cached under the bare provider namespace", async () => {
@@ -1871,6 +1947,33 @@ describe("ModelRegistry runtime discovery", () => {
 			[{ id: "flat-max-tokens", max_tokens: 65_536 }, 65_536],
 			[{ id: "flat-max-tokens-and-context", context_length: 1_048_576, max_tokens: 65_536 }, 65_536, 1_048_576],
 			[{ id: "flat-over-context", context_length: 8_192, max_tokens: 65_536 }, 8_192],
+			// Gateways such as OpenGateway publish a flat `context_window` that the row otherwise omits.
+			[{ id: "flat-window", context_window: 1_000_000, max_output_tokens: 65_536 }, 65_536, 1_000_000],
+			[
+				{
+					id: "flat-window-outranks-sum",
+					context_window: 1_000_000,
+					limits: { max_input_tokens: 922_000, max_output_tokens: 128_000 },
+				},
+				128_000,
+				1_000_000,
+			],
+			[{ id: "length-outranks-flat-window", context_length: 100_000, context_window: 1_000_000 }, 32_768, 100_000],
+			[
+				{ id: "metadata-outranks-flat-window", metadata: { context_window: 200_000 }, context_window: 1_000_000 },
+				32_768,
+				200_000,
+			],
+			[{ id: "malformed-flat-window", context_window: "1M" }, 32_768, 128_000],
+			[
+				{
+					id: "fraction-flat-window",
+					context_window: 0.5,
+					limits: { max_input_tokens: 100_000, max_output_tokens: 32_768 },
+				},
+				32_768,
+				132_768,
+			],
 			[
 				{
 					id: "nested-outranks-flat",
@@ -1934,6 +2037,9 @@ describe("ModelRegistry runtime discovery", () => {
 			[
 				{ id: "nested-limits", ...endpoints, limits: { max_input_tokens: 200_000, max_output_tokens: 200_000 } },
 				{ id: "incomplete-nested-limits", ...endpoints, limits: { max_input_tokens: 200_000 } },
+				// OpenGateway-shaped proxy rows publish the window as a flat `context_window`.
+				{ id: "flat-window", ...endpoints, context_window: 1_000_000 },
+				{ id: "length-outranks-flat-window", ...endpoints, context_length: 100_000, context_window: 1_000_000 },
 			],
 			"proxy",
 		);
@@ -1946,6 +2052,13 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(models.find(model => model.id === "incomplete-nested-limits")).toMatchObject({
 			contextWindow: DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "flat-window")).toMatchObject({
+			contextWindow: 1_000_000,
+			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "length-outranks-flat-window")).toMatchObject({
+			contextWindow: 100_000,
 		});
 	});
 
@@ -2035,6 +2148,74 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
 
+	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
+	async function discoverWithReference(
+		type: "openai-models-list" | "proxy" | "litellm",
+		referenceProvider: string,
+		compat: OpenAICompat,
+	): Promise<Model> {
+		const reference = buildModel({
+			id: "host-pinned-model",
+			name: "Host Pinned Model",
+			provider: referenceProvider,
+			api: "openai-completions",
+			baseUrl: "https://pinned-host.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: ZERO_COST,
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat,
+		});
+		vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
+			buildModelReferenceIndex([reference]),
+		);
+		// A LiteLLM row whose rich metadata answers without `supported_openai_params`.
+		const [model] =
+			type === "litellm"
+				? await discoverLiteLLMModels(
+						{ provider: "custom", baseUrl: GW, api: "openai-completions", discovery: { type } },
+						noKeyCtx(
+							routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "vendor/host-pinned-model" }] } }),
+						),
+					)
+				: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+		expect(model?.reasoning).toBe(true);
+		return model!;
+	}
+
+	// The reference row's `supportsReasoningEffort: false` is its host's contract,
+	// not the model's: a "custom" reference is the discovering host and binds it,
+	// while a gateway serving another host's model keeps its own default.
+	test.each([
+		["openai-models-list", "pinned-host", "high"],
+		["proxy", "pinned-host", "high"],
+		["litellm", "pinned-host", "high"],
+		["openai-models-list", "custom", undefined],
+		["proxy", "custom", undefined],
+		["litellm", "custom", undefined],
+	] as const)(
+		"%s discovery from a %s reference that omits reasoning_effort sends %p",
+		async (type, referenceProvider, expected) => {
+			const model = await discoverWithReference(type, referenceProvider, { supportsReasoningEffort: false });
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
+	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
+	test.each([
+		["pinned-host", "high"],
+		["custom", "max"],
+	] as const)(
+		"openai-models-list discovery from a %s reference with a reasoning-effort map sends %p",
+		async (referenceProvider, expected) => {
+			const model = await discoverWithReference("openai-models-list", referenceProvider, {
+				reasoningEffortMap: { [Effort.High]: "max" },
+			});
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
 		async type => {
@@ -2056,6 +2237,17 @@ describe("ModelRegistry runtime discovery", () => {
 			expectFields(find("unlisted-plain"), { reasoning: false, thinking: undefined });
 		},
 	);
+
+	test("openai-models-list discovery keeps MiMo's effort remap on a custom gateway", async () => {
+		// The remap is MiMo lineage, not a borrowed host contract: without it a gateway sends `minimal`/`xhigh`,
+		// which MiMo does not serve, whenever probing is off.
+		// Venice's vendor-prefixed spelling is MiMo too.
+		const rows = await discoverRows([{ id: "XiaomiMiMo/MiMo-V2.5" }, { id: "xiaomi-mimo-v2-6-flash" }]);
+		expect(rows).toHaveLength(2);
+		for (const mimo of rows) {
+			expect(mimo?.compat).toMatchObject({ reasoningEffortMap: { minimal: "low", xhigh: "high" } });
+		}
+	});
 
 	test("openai-models-list discovery marks advertised reasoning ladders reasoning-capable (codex-lb metadata shape)", async () => {
 		// codex-lb nests `supported_reasoning_levels`, `default_reasoning_level`, identity and window under `metadata`;
@@ -2382,6 +2574,20 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("lms", "local-vlm")?.input).toEqual(["text", "image"]);
+	});
+
+	test("lm-studio discovery keeps the loaded context window over a flat architectural one", async () => {
+		writeRawModelsJson({ lms: provider(GW, "lm-studio") });
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: { data: [{ id: "local-llm", context_window: 262_144 }] },
+				[`${GW}/api/v0/models`]: {
+					data: [{ id: "local-llm", type: "llm", state: "loaded", loaded_context_length: 82_000 }],
+				},
+			}),
+		);
+		await registry.refresh();
+		expect(registry.find("lms", "local-llm")?.contextWindow).toBe(82_000);
 	});
 
 	test("lm-studio discovery serves decision models as judges over /v1/decisions", async () => {
@@ -2779,7 +2985,7 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	function copilotBase() {
-		const base = getBundledModel("github-copilot", "gpt-5.6-terra");
+		const base = getBundledModel("github-copilot", "gpt-5.3-codex");
 		if (!base?.headers) throw new Error("Expected bundled Copilot base to carry transport headers");
 		return base;
 	}
@@ -2788,9 +2994,9 @@ describe("ModelRegistry runtime discovery", () => {
 	function copilotLongContextVariant(base: Model) {
 		return buildModel({
 			...(base as ModelSpec<"openai-responses">),
-			id: "gpt-5.6-terra-1m",
-			name: "GPT-5.6 Terra (1M)",
-			requestModelId: "gpt-5.6-terra",
+			id: "gpt-5.3-codex-1m",
+			name: "GPT-5.3 Codex (1M)",
+			requestModelId: "gpt-5.3-codex",
 			contextWindow: 1_050_000,
 		});
 	}
@@ -2809,7 +3015,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.3-codex-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
@@ -2830,7 +3036,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.hydrateCredentialScopedModelCaches();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.3-codex-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {

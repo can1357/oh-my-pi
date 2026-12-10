@@ -64,10 +64,10 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactFrameSize,
 	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolveImageCountBudget, resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
-import { classifyModel, compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/identity";
 import { renderSnapcompactPng, resolveSnapcompactFont } from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths, isRecord, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -329,8 +329,8 @@ export function isShape(value: unknown): value is Shape {
 	return ShapeSchema.allows(value);
 }
 
-/** Eval-winning variant per wire family (fallback when the model id matches
- *  no known reader line). */
+/** Eval-winning variant per wire family (fallback when the catalog has no
+ *  `snapcompact-variant` rule for the reader). */
 const FAMILY_VARIANT: Record<ApiFamily, ShapeVariantName> = {
 	anthropic: "11on16-bw",
 	google: "8on22-bw",
@@ -356,55 +356,23 @@ export interface IdealShape {
 	frameSize?: number;
 }
 
-/** Eval-winning format per model line. The wire API only identifies the
- *  gateway — a Claude served through Vertex or OpenRouter still reads best
- *  with its own shape. Classified Anthropic models use the shared catalog
- *  identity parser; remaining model lines use first-match regex rules and fall
- *  back to the API family's winner at the standard 1568px frame. */
-const HIGH_RES_ANTHROPIC_VARIANT = { variant: "11on16-bw", frameSize: 1932 } as const satisfies IdealShape;
-const MODEL_VARIANTS: readonly (readonly [RegExp, IdealShape])[] = [
-	// Versionless Fable/Mythos aliases (e.g. `claude-fable-latest`) never parse
-	// a numeric version, so keep them on the high-res tier by name — every
-	// Fable/Mythos line reads it natively.
-	[/claude.*(fable|mythos)/i, HIGH_RES_ANTHROPIC_VARIANT],
-	// Older Claude lines downscale past 1568px — keep the safe size.
-	[/claude/i, { variant: "11on16-bw" }],
-	// Gemini 3.x bills a fixed 1,120-token budget per image regardless of
-	// pixels: 2048px packs more chars per frame at the same bill.
-	[/gemini/i, { variant: "8on22-bw", frameSize: 2048 }],
-	// gpt-5.5 patch billing is area-proportional; 1568 is already optimal.
-	[/gpt|codex/i, { variant: "8on22-bw" }],
-	// kimi-k3 chunked bench: `8on22-bw` scored f1 .915 @ $0.66 vs .813 on `8on16-bw` ($0.70);
-	// 1568 wins on chars/$ (image processor downscales past 1792px).
-	[/kimi/i, { variant: "8on22-bw" }],
-	// glm-4.6v .780 mono via direct vendor routing.
-	[/glm/i, { variant: "8on16-bw" }],
-];
-
-/** Eval-ideal format for a model id, or undefined when unmeasured. */
+/** Eval-ideal format for a model, from its catalog `snapcompact-variant` and
+ *  `snapcompact-frame-size` rules, keyed by the reader's lineage: the wire API
+ *  only identifies the gateway, so a Claude served through Vertex or
+ *  OpenRouter still reads best with its own shape. A frame size without a grid
+ *  rule sizes the wire family's grid, and one outside
+ *  {@link isConfigurableFrameSize} leaves the grid's own. Undefined when
+ *  unmeasured. */
 export function idealShapeVariant(modelId: string, target?: ShapeTarget): IdealShape | undefined {
-	const identity = target?.identity ?? classifyModel(target?.provider ?? "", modelId, { lenient: true });
-	const pin = resolveSnapcompactVariant({ ...target, id: modelId, identity });
-	const variant = isShapeVariantName(pin) ? pin : undefined;
-	const revision = identity.revision === undefined ? undefined : parseRevision(identity.revision);
-	const opusFloor = parseRevision("4.7");
-	if (
-		identity.class === "anthropic" &&
-		(identity.family === "fable" ||
-			identity.family === "mythos" ||
-			(identity.family === "opus" &&
-				revision !== undefined &&
-				opusFloor !== undefined &&
-				compareRevision(revision, opusFloor) >= 0))
-	) {
-		// Opus 4.7+ and Fable/Mythos read high-res natively: same recall and
-		// cost as 1568, a third fewer frames. 1932 is the largest *square* not
-		// downscaled under Anthropic's 4,784 visual-token cap ((1932/28)² =
-		// 69² = 4,761 ≤ 4,784 28px patches), and staying below 2000px clears
-		// the stricter ≤2000px limit for requests with more than 20 images.
-		return variant === undefined ? HIGH_RES_ANTHROPIC_VARIANT : { ...HIGH_RES_ANTHROPIC_VARIANT, variant };
-	}
-	return variant === undefined ? MODEL_VARIANTS.find(([pattern]) => pattern.test(modelId))?.[1] : { variant };
+	const reader = { ...target, id: modelId };
+	const pinned = resolveSnapcompactVariant(reader);
+	const size = resolveSnapcompactFrameSize(reader);
+	const frameSize = isConfigurableFrameSize(size) ? size : undefined;
+	const variant = isShapeVariantName(pinned) ? pinned : undefined;
+	if (variant === undefined && frameSize === undefined) return undefined;
+	const ideal: IdealShape = { variant: variant ?? FAMILY_VARIANT[apiFamily(target?.api)] };
+	if (frameSize !== undefined) ideal.frameSize = frameSize;
+	return ideal;
 }
 
 /** What will read the frames: the model id (shape and billing), the wire API
@@ -421,8 +389,8 @@ export interface ShapeTarget {
 /**
  * Pick the frame shape for a reader. An explicit `variant` (anything but
  * `"auto"`) forces that geometry; otherwise the model's configured shape
- * (`snapcompactShape`), else its model id, selects the shape — and frame
- * size — falling back to the API family's winner when the model is
+ * (`snapcompactShape`), else its catalog shape rules, select the shape — and
+ * frame size — falling back to the API family's winner when the model is
  * unmeasured. Either way the frame is no wider than the host's catalog
  * `image-max-edge`. Billing (token estimate, detail hint) is computed for
  * the resolved frame size from the model's catalog image rule. Accepts a
@@ -528,6 +496,9 @@ export const FRAME_TOKEN_ESTIMATE = 5024;
  *  standing request bodies at large context windows. */
 export const FRAME_DATA_BYTES_ESTIMATE = 170_000;
 
+/** Frame edge {@link FRAME_DATA_BYTES_ESTIMATE} was measured at. */
+const FRAME_DATA_BYTES_EDGE = 1932;
+
 /** Frame payload cap for a deployment without a catalog `inline-image-byte-budget`:
  *  an unmeasured backend can accept the HTTP body and still fail mid-stream
  *  with opaque 5xx errors. Keep this independent from visual-token budgeting:
@@ -550,7 +521,7 @@ export function frameDataBytesBudget(model: Model | undefined): number {
 const AREA_PRICED_VARIANTS: readonly ShapeGeometry[] = [SHAPE_VARIANTS["8on22-bw"], SHAPE_VARIANTS["11on16-bw"]];
 
 /** Frame-count cap a `budget` of base64 bytes implies for frames rendered by
- *  `shape`. {@link AREA_PRICED_VARIANTS} below 1932px are charged
+ *  `shape`. {@link AREA_PRICED_VARIANTS} below {@link FRAME_DATA_BYTES_EDGE} are charged
  *  {@link FRAME_DATA_BYTES_ESTIMATE} scaled by pixel area; every other shape
  *  pays the full estimate. */
 export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): number {
@@ -564,7 +535,7 @@ export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): nu
 			variant.columns === shape.columns &&
 			variant.lineRepeat === shape.lineRepeat,
 	);
-	const areaRatio = areaPriced ? (shape.frameSize / HIGH_RES_ANTHROPIC_VARIANT.frameSize) ** 2 : 1;
+	const areaRatio = areaPriced ? (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2 : 1;
 	const frameBytes = Math.min(FRAME_DATA_BYTES_ESTIMATE, Math.ceil(FRAME_DATA_BYTES_ESTIMATE * areaRatio));
 	return Math.max(1, Math.floor(budget / frameBytes));
 }
@@ -578,11 +549,21 @@ export function frameDataBytes(frames: readonly Pick<Frame, "data">[]): number {
  *  (strictest mainstream measured: Groq ~5). */
 export const DEFAULT_PROVIDER_IMAGE_BUDGET = 5;
 
+let fallbackProviderImageBudget = DEFAULT_PROVIDER_IMAGE_BUDGET;
+
+/** Set the budget for a deployment no catalog rule or model entry budgets (models.yml
+ *  `fallbackImageCountBudget`): a positive count, `"off"` for no count clamp, or
+ *  `undefined` for {@link DEFAULT_PROVIDER_IMAGE_BUDGET}. */
+export function setFallbackProviderImageBudget(budget: number | "off" | undefined): void {
+	fallbackProviderImageBudget =
+		budget === "off" ? Number.POSITIVE_INFINITY : (budget ?? DEFAULT_PROVIDER_IMAGE_BUDGET);
+}
+
 /** Most images one request to `model`'s deployment may carry, archive,
  *  system-prompt and tool-result imaging combined. */
 export function providerImageBudget(model: Model | undefined): number {
 	return (
-		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? DEFAULT_PROVIDER_IMAGE_BUDGET
+		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? fallbackProviderImageBudget
 	);
 }
 
@@ -594,6 +575,11 @@ export function providerFrameBudget(model: Model | undefined): number {
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
 export function readerImagesReadResults(model: Model): boolean {
 	return resolveCatalogPolicy(model).snapcompactImageReads === true;
+}
+
+/** Whether `model` reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`, opt-in). */
+export function readerTakesArchiveText(model: Model): boolean {
+	return resolveCatalogPolicy(model).snapcompactTextArchive === true;
 }
 
 /** Key under `CompactionEntry.preserveData` holding the frame archive. */
@@ -2165,6 +2151,50 @@ function denseCompanion(high: Shape, api: Api | undefined): Shape {
 		...(high.imageDetail && { imageDetail: high.imageDetail }),
 	};
 	return geometry(low).capacity > geometry(high).capacity ? low : high;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Whether every frame of `archive` is laid out as {@link compact} lays one out
+ * in `shape` for `reader`: the edge, grid, ink and detail hint of `shape` or of
+ * its dense companion for the foveated middle. Frames without shape metadata
+ * (older renderers) are the legacy sentence-ink grid. An externalized frame
+ * payload is read through `resolveFrameData`, at most once.
+ */
+export function archiveInShape(
+	archive: Archive,
+	shape: Shape,
+	reader: ShapeTarget | undefined,
+	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
+): boolean {
+	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
+	const laidOut = archive.frames.every(frame =>
+		tiers.some(
+			({ tier, cols, rows }) =>
+				frame.cols === cols &&
+				frame.rows === rows &&
+				(frame.variant ?? "sent") === tier.variant &&
+				(frame.lineRepeat ?? 1) === tier.lineRepeat &&
+				(frame.columns ?? 1) === (tier.columns ?? 1) &&
+				(frame.stopwordDim ?? false) === (tier.stopwordDim ?? false) &&
+				frame.detail === tier.imageDetail,
+		),
+	);
+	const first = archive.frames[0];
+	if (!laidOut || !first) return laidOut;
+	// Grids collide across cells and edges (8x8 cells at 1536 px and 6x6 at 1152 px are both 192x192), and all
+	// frames of an archive share one edge: the first frame's PNG header (IHDR width) holds it. A header that does
+	// not read as one is not in any shape.
+	const data = isUnresolvedBlobReference(first.data) ? resolveFrameData?.(first.data)?.read() : first.data;
+	const header = data === undefined ? undefined : Buffer.from(data.slice(0, 32), "base64");
+	return (
+		header !== undefined &&
+		header.length >= 24 &&
+		header.subarray(0, 8).equals(PNG_SIGNATURE) &&
+		header.toString("latin1", 12, 16) === "IHDR" &&
+		header.readUInt32BE(16) === shape.frameSize
+	);
 }
 
 /** One planned frame: the source slice and the shape (quality tier) to render. */

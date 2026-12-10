@@ -1329,6 +1329,53 @@ async fn release_held(owner: JoinHandle<String>, gate: &Path) {
 		.expect("held command task");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_fork_keeps_its_own_units_after_adoption() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release-root");
+	let shell = Arc::new(Shell::new(None));
+	let launch = || ShellRunOptions {
+		command: "/bin/sleep 15 & pid=$!".into(),
+		observe_jobs: true,
+		..Default::default()
+	};
+	let [source]: [crate::units::UnitInfo; 1] = shell
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	let held = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let [branch]: [crate::units::UnitInfo; 1] = fork
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	assert_eq!(source.token, branch.token, "separate shells allocate independently");
+	assert_ne!(source.pid, branch.pid);
+	assert!(shell.adopt(&fork));
+	assert!(fork.cancel_job(branch.token));
+	let waited = fork
+		.run(
+			ShellRunOptions { command: "wait \"$pid\"".into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.unwrap();
+	assert!(waited.exit_code.is_some_and(|s| s > 128));
+	assert!(fork.job_exit(branch.token).is_some());
+	assert!(shell.job_exit(source.token).is_none());
+	assert!(shell.cancel_job(source.token), "the busy source can control its own unit");
+	release_held(held, &gate).await;
+}
+
 /// A fork taken while a command runs starts from the state that command
 /// started from (variables, functions, cwd), without waiting for it; what the
 /// fork sets stays in the fork; sibling forks draw different `$RANDOM`s.
@@ -3054,7 +3101,7 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 	assert!(rx.try_recv().is_err(), "redirected output reached the run's own");
 	// `/dev/null` is no file to read back.
 	let [stream] = taps.list().try_into().expect("one stream");
-	assert!(stream.file);
+	assert_eq!(stream.kind, crate::taps::StreamKind::File);
 	assert_eq!(std::path::Path::new(&stream.consumer), root.path().join("run.log"));
 	assert!(stream.producer.contains("printf"), "command text: {}", stream.producer);
 	assert_eq!(stream.node, None, "a run without a trace names no node");

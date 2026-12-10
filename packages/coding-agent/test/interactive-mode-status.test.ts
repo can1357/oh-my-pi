@@ -132,7 +132,14 @@ describe("InteractiveMode.showStatus", () => {
 				newSession: async () => true,
 				agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
 			},
-			eventController: { resetTranscriptAnchors: () => {}, takeDisplaceableComponents: () => [] },
+			eventController: {
+				resetTranscriptAnchors: () => {},
+				takeDisplaceableComponents: () => [],
+				dispatchMainEvent: async () => {},
+				reconcileMainRun: () => {},
+				reconcileHostViewActivity: async () => {},
+				resetMainRun: () => {},
+			},
 			resetObserverRegistry: () => {},
 			syncRunningSubagentBadge: () => {},
 		});

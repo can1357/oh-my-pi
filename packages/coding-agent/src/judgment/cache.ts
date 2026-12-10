@@ -19,7 +19,14 @@
 import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Answer, JudgmentRequest, JudgmentResult, Question, Questions } from "@oh-my-pi/pi-ai";
+import {
+	type Answer,
+	idMap,
+	type JudgmentRequest,
+	type JudgmentResult,
+	type Question,
+	type Questions,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import {
@@ -198,7 +205,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 */
 	lookup(model: string, request: JudgmentRequest): CachedAnswers {
 		const { state, stateId } = stateKey(request);
-		const answers: Record<string, Answer> = {};
+		const answers: Record<string, Answer> = idMap();
 		try {
 			for (const name in request.questions) {
 				const key = questionKey(name, request.questions[name]);
@@ -207,7 +214,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 			}
 		} catch (error) {
 			logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: {} };
+			return { stateId, state, answers: idMap() };
 		}
 		return { stateId, state, answers };
 	}

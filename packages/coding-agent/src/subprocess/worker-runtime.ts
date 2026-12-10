@@ -408,7 +408,9 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 					dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
 					trustedDependencies: ["onnxruntime-node"],
 				},
-				probePackage: TRANSFORMERS_PACKAGE,
+				// A failed install can leave transformers extracted without onnxruntime-node
+				// (its postinstall downloads native binaries); probe both so it reinstalls.
+				probePackage: [TRANSFORMERS_PACKAGE, ONNX_RUNTIME_NODE_PACKAGE],
 				onPhase: phase =>
 					transport.send({
 						type: "progress",

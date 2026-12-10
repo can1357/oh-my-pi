@@ -263,7 +263,7 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 	let authStorage: AuthStorage | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-subagent-prewalk-auto-");
+		tempDir = TempDir.createSync("pi-subagent-prewalk-auto-");
 	});
 	afterEach(() => {
 		authStorage?.close();

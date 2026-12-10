@@ -1,10 +1,12 @@
 /** Drive an installed Tern by screen coordinates; no user panes, credentials, or model requests. */
 import { expect, test } from "bun:test";
+import { once } from "node:events";
 import * as fs from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { type } from "@oh-my-pi/omptype";
 import { $which, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
 const element = type({ "text?": "string", "title?": "string", rect: ["number", "number", "number", "number"] });
@@ -29,11 +31,12 @@ type TernHarness = {
 
 const picker = ".sf-layer > .sf-picker";
 const selectAll = process.platform === "darwin" ? "Meta+a" : "Ctrl+a";
+const reviewList = '.sf-list[data-role="omp.review.text"]';
 
-async function waitForPickerClose(ctl: TernHarness["ctl"], timeout: number): Promise<void> {
+async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: number): Promise<void> {
 	const deadline = performance.now() + timeout;
-	while ((await ctl("tree", picker)).nodes?.length) {
-		if (performance.now() >= deadline) throw new Error("picker did not close");
+	while ((await ctl("tree", selector)).nodes?.length) {
+		if (performance.now() >= deadline) throw new Error(`${selector} did not close`);
 		// The installed Tern process publishes DOM frames on the real clock.
 		await Bun.sleep(25);
 	}
@@ -44,7 +47,7 @@ async function withTern(
 	session?: (cwd: string) => readonly unknown[],
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
-	await using dir = await TempDir.create("@omp-tern-");
+	await using dir = await TempDir.create("omp-tern-");
 	const socket = dir.join("control.sock");
 	const home = dir.join("home");
 	const agent = dir.join("agent");
@@ -91,9 +94,16 @@ async function withTern(
 		timeout: 90_000,
 	});
 
+	// Tern's control socket exchanges newline-delimited commands and JSON replies. Keep one
+	// connection open so polling the UI tree does not spawn a new `tern ctl` process each time.
+	let client: Socket | undefined;
+	let replies: AsyncIterator<string>;
 	async function ctl(...args: string[]): Promise<ControlReply> {
-		const response = await $`${tern} ctl --control ${socket} ${args}`.env(env).quiet();
-		const data = reply.assert(response.json());
+		if (!client) throw new Error("Tern control connection is not open");
+		client.write(`${args.join(" ")}\n`);
+		const response = await replies.next();
+		if (response.done) throw new Error(`Tern control connection closed during ${args[0]}`);
+		const data = reply.assert(JSON.parse(response.value));
 		if (!data.ok) throw new Error(`${args[0]}: ${data.error}`);
 		return data;
 	}
@@ -132,6 +142,9 @@ async function withTern(
 				await Bun.sleep(25);
 			}
 		}
+		client = createConnection(socket);
+		await once(client, "connect");
+		replies = createInterface({ input: client })[Symbol.asyncIterator]();
 		await ctl("size", "1200", "800", "2");
 		await ctl("reduce-motion", "on");
 		await ctl("ready");
@@ -168,7 +181,11 @@ async function withTern(
 		if (await log.exists()) console.error((await log.text()).slice(-1600));
 		throw error;
 	} finally {
-		if (server.exitCode === null) await ctl("quit").catch(() => server.kill());
+		if (server.exitCode === null) {
+			if (client) await ctl("quit").catch(() => server.kill());
+			else server.kill();
+		}
+		client?.destroy();
 		await server.exited;
 	}
 }
@@ -211,12 +228,11 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			);
 			await chip("beta");
 			await draft(kept);
-			await waitForPickerClose(ctl, 10_000);
+			await waitForClose(ctl, picker, 10_000);
 			await ctl("key", selectAll);
 			await enterText("/annotate sample-source.ts");
 			await ctl("key", "Enter");
 
-			const reviewList = '.sf-list[data-role="omp.review.text"]';
 			await visible(`${reviewList} .sf-t-info`, node => node.text === "const", "highlighted TypeScript keyword");
 			await ctl("size", "850", "700", "2");
 			const isSecondLine = (node: Element) => node.text?.includes("const answer = 42;") === true;
@@ -235,10 +251,11 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					"paste annotations action",
 				),
 			);
+			// A file note references the file by path:line instead of embedding it (#22158).
 			await visible(
-				'.sf-card[data-role="omp.composer.chip"]',
-				node => node.text?.includes("Feedback on") === true,
-				"annotation feedback pasted into the composer",
+				".sf-editor",
+				node => node.text?.includes(`sample-source.ts:2 — ${annotationNote}`) === true,
+				"path:line annotation feedback pasted into the composer",
 			);
 		});
 	},
@@ -296,11 +313,13 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					}
 					const context = `${mode} ${command}`;
 					if (mode === "phone")
-						await pressVisible(".sf-editor", node => node.text === "What are we cooking?", "phone composer");
+						await pressVisible(".sf-deco.sf-caption", () => true, `${context}: tap the phone composer`);
 					await enterText(command);
 					if (mode === "phone")
-						await pressVisible("[title]", node => node.title?.startsWith("Send") === true, "phone Send button");
-					else await ctl("key", "Enter");
+						await visible(".sf-editor", node => node.text === command, `${context}: composer draft`, viewport);
+					// The phone layout does not expose a touch Send button here. Submit via the
+					// hardware keyboard; the picker interactions below still use real touch.
+					await ctl("key", "Enter");
 					await visible(
 						".sf-picker .pk-row.sel",
 						node => node.text?.includes("newerTurnWithoutBlocks") === true,
@@ -326,7 +345,9 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					if (command === "/copy") {
 						// Browse without changing the system clipboard.
 						await visible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`, viewport);
-						await pressVisible('.sf-picker .pk-btn[title^="Back"]', () => true, `${context}: Back action`);
+						// Tern moves the Escape-bound action to the phone header as Done.
+						const back = mode === "phone" ? ".sf-picker .pk-esc" : '.sf-picker .pk-btn[title^="Back"]';
+						await pressVisible(back, () => true, `${context}: Back action`);
 						await visible(
 							".sf-picker .pk-row.sel",
 							isEarlierTurn,
@@ -335,7 +356,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 						);
 						if (mode === "phone") continue;
 						await pressVisible('.sf-picker .pk-btn[title^="Close"]', () => true, `${context}: Close action`);
-						await waitForPickerClose(ctl, 2_000);
+						await waitForClose(ctl, picker, 2_000);
 						continue;
 					}
 					await pressVisible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`);
@@ -346,14 +367,17 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 							`${context}: click the second-block side preview`,
 						);
 					const source = await visible(
-						'.sf-list[data-role="omp.review.text"]',
+						reviewList,
 						node => node.text?.includes("sessionBlockTwo") === true,
 						`${context}: annotation contains the second snippet`,
 						viewport,
 					);
 					expect(source.text).not.toContain("sessionWholeTurnOnly");
 					expect(source.text).not.toContain("sessionBlockOne");
-					if (mode === "desktop") await ctl("key", "Escape");
+					if (mode === "desktop") {
+						await ctl("key", "Escape");
+						await waitForClose(ctl, reviewList, 2_000);
+					}
 				}
 			}, annotationSession);
 		}

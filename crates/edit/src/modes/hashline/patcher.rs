@@ -21,7 +21,7 @@ use super::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
 		tag_from_other_file_error, tag_path_missing_error,
 	},
-	parser::{ParseFailure, parse_patch},
+	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
 	types::{ApplyResult, BlockOpKind, BlockResolution, Edit, FileOp},
 };
@@ -44,7 +44,7 @@ fn parse_with_range_diagnostics(
 	section: &PatchSection,
 	files: &mut dyn FileSource,
 ) -> Result<Parsed, EditError> {
-	match parse_patch(&section.diff) {
+	match section.parse_body(false) {
 		Ok(parsed) => Ok(parsed),
 		Err(ParseFailure::InvalidAbsoluteRange(error)) => {
 			let enriched = files.read(&section.path).ok().and_then(|read| {
@@ -157,6 +157,18 @@ pub(crate) fn mismatch(
 		},
 		None => anchor_lines = authored_anchors,
 	}
+	// When the tag isn't from this exact path, list the other paths in this
+	// session that *did* issue the same tag — so the rejection can name the
+	// file the tag was actually for and the model doesn't follow a wrong-tree
+	// suggestion.
+	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
+	// A tag this path issued but no longer retains gets the stale-tag reply
+	// only when no other read file holds it. Otherwise the tag may have been
+	// pasted from that file, and the other-file reply names it. Both checks run
+	// before the reply records the current version: issuing its tag can evict
+	// the oldest tag the path remembers, which may be the one this edit names.
+	let hash_recognized =
+		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
 	// The reply hands back the current tag and prints the rows around each
 	// anchor in full, so those rows count as seen for a resend under it, minus
 	// the withheld authored numbers: a shift of one or two keeps them inside
@@ -171,10 +183,6 @@ pub(crate) fn mismatch(
 		.copied()
 		.collect()
 	});
-	// When the tag isn't from this exact path, list the other paths in this
-	// session that *did* issue the same tag — so the rejection can name the
-	// file the tag was actually for and the model doesn't follow a wrong-tree
-	// suggestion.
 	mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
@@ -184,8 +192,9 @@ pub(crate) fn mismatch(
 		moved_anchors,
 		changed_anchors,
 		removed_anchors,
-		hash_recognized: previous.is_some(),
-		tag_origin_paths: tag_origin_paths(store, canonical, expected),
+		hash_recognized,
+		anchors_relocated: previous.is_some(),
+		tag_origin_paths,
 	})
 }
 
@@ -563,6 +572,9 @@ fn assert_seen_lines(
 	}
 	let source = snapshot.text.split('\n').collect::<Vec<_>>();
 	let mut revealed = Vec::new();
+	// Some display cut a line the reply cannot reveal whole: a plain re-read
+	// cuts it again, so the reply asks for `:raw`.
+	let mut cut = false;
 	for &line in &unseen {
 		let Some(value) = usize::try_from(line)
 			.ok()
@@ -571,6 +583,7 @@ fn assert_seen_lines(
 		else {
 			continue;
 		};
+		cut |= max_columns != 0 && value.len() > max_columns;
 		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
@@ -596,7 +609,7 @@ fn assert_seen_lines(
 	let truncated = unseen.len() > revealed.len();
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
-			section, &unseen, &guarded, expected, canonical, store, text, current, false,
+			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
 	if !truncated {
@@ -608,10 +621,13 @@ fn assert_seen_lines(
 	}
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &UnseenLinesReveal {
-			lines: revealed,
-			truncated,
-		}),
+		unseen_lines_message(
+			section.path.as_str(),
+			&unseen,
+			expected,
+			&UnseenLinesReveal { lines: revealed, truncated },
+			cut,
+		),
 	))
 }
 

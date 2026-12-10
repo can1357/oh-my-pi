@@ -16,18 +16,22 @@ const kVisualization = Symbol("shellTrace.visualization");
 const kRestoredVisualization = Symbol("shellTrace.restoredVisualization");
 
 interface VisualizedShellTrace extends ShellTrace {
-	[kVisualization]?: RunTrace;
+	[kVisualization]?: WeakRef<RunTrace>;
 	[kRestoredVisualization]?: Promise<ShellVisualization | undefined>;
 }
 
-/** Bind a live run's snapshot to the run before publishing it, so paints present the run itself. */
+/**
+ * Bind a live run's snapshot to the run before publishing it, so paints present the run itself. The binding
+ * is weak: a snapshot lives in the transcript for the whole session, and the native run must not. The run's
+ * executor and the cards drawing it keep it alive.
+ */
 export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
-	(snapshot as VisualizedShellTrace)[kVisualization] = trace;
+	(snapshot as VisualizedShellTrace)[kVisualization] = new WeakRef(trace);
 }
 
-/** The live run this snapshot was bound to before publishing. */
+/** The live run this snapshot was bound to before publishing, while something still holds it. */
 export function attachedShellVisualization(snapshot: ShellTrace): RunTrace | undefined {
-	return (snapshot as VisualizedShellTrace)[kVisualization];
+	return (snapshot as VisualizedShellTrace)[kVisualization]?.deref();
 }
 
 /** Decode the archive once, on a native worker. Call from outside the paint path. */
@@ -56,7 +60,7 @@ const PERSISTED_TRACE_BYTES = 1024 * 1024;
  * without the values it expanded (argv, assignments, redirect targets, loop variables), which a command that
  * never printed them
  * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
- * run stays bound, so the current session keeps presenting the run itself. Live progress frames are not routed
+ * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not routed
  * through here: they carry the full trace so live views can draw values while the run is going. Undefined when
  * the structure alone is too large to persist, or when the run executed script text read at run time.
  */

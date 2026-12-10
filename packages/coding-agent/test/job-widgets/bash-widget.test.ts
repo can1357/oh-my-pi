@@ -23,9 +23,7 @@ function toolSession(manager: AsyncJobManager): ToolSession {
 			toolCallId === "bench" ? "measure req/s under load, goal 60 req/s" : undefined,
 		asyncJobManager: manager,
 		settings: Settings.isolated({
-			"async.enabled": true,
 			"launch.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"worktree.clone": false,
 			shellPath: SHELL,
@@ -45,7 +43,7 @@ describe("bash job widgets", () => {
 	});
 
 	async function start(command: string) {
-		await new BashTool(session).execute("bench", { command, async: true, pty: false });
+		await new BashTool(session).execute("bench", { command, timeout: 1, pty: false });
 		const [job] = manager.getAllJobs({ ownerId: "Main" });
 		if (!job) throw new Error("No bash job started");
 		return job;
@@ -103,7 +101,7 @@ describe("bash job widgets", () => {
 	// A command that redirects everything prints nothing of its own: without the file as a stream, a job
 	// inspector shows "no output" for as long as it runs, and its widget has no line to read.
 	it("offers the file a command redirects its output into as a stream, beside the running command's trace", async () => {
-		const temp = TempDir.createSync("@omp-redirect-");
+		const temp = TempDir.createSync("omp-redirect-");
 		try {
 			const dir = await fs.realpath(temp.path());
 			const job = await start(`cd '${dir}' && { printf 'round 1/3\\nround 2/3\\n'; sleep 30; } > bench.log 2>&1`);

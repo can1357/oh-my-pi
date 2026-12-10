@@ -10,7 +10,7 @@ test("surfaces a failed env-provider discovery after background startup", async 
 	restoreEnvValue("OLLAMA_BASE_URL", url);
 	restoreEnvValue("OLLAMA_HOST", undefined);
 	try {
-		await using kit = new LeanSessionKit("@omp-endpoint-warning-", {
+		await using kit = new LeanSessionKit("omp-endpoint-warning-", {
 			keys: ["openai"],
 			registry: (auth, modelsPath) =>
 				new ModelRegistry(auth, modelsPath, {

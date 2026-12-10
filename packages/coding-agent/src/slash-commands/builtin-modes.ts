@@ -16,6 +16,7 @@ import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
 	deleteModelPreset,
+	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
 	isCleanModelPresetSwitch,
@@ -368,7 +369,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "loop",
 		icon: "loop",
 		get description() {
-			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop; /loop again to disable.`;
+			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		allowArgs: true,
@@ -691,7 +692,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					ctx.showStatus(NO_PRESETS_MESSAGE);
 					return;
 				}
-				const picked = await ctx.showHookSelector("Switch to model preset", names);
+				const active = findActiveModelPreset(ctx.settings);
+				// Opens on the preset in use; typing filters, as in the other pickers.
+				const picked = await ctx.showHookSelector(
+					"Switch to model preset",
+					names,
+					{
+						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+						searchable: true,
+					},
+					{ kind: "user" },
+				);
 				if (picked === undefined) return;
 				args = `switch ${picked}`;
 			}

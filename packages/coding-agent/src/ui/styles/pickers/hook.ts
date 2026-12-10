@@ -29,6 +29,7 @@ export type HookLookTerm = PickerTerm & {
 	/** The heading (first title line, with the countdown's seconds). */
 	readonly title: string;
 	readonly details: readonly string[];
+	readonly detailWindow?: (width: number, budget: number) => { rows: string[]; page: number; lastPage: number };
 	readonly slider?: {
 		readonly caption?: string;
 		readonly segments: readonly { readonly label: string; readonly detail?: string }[];
@@ -197,11 +198,9 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 }
 
 /** The panel at `width`. */
-export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm): string[] {
+export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm, height?: number): string[] {
 	const inner = Math.max(1, width - 4);
 	const body: string[] = [""];
-	for (const line of term.details) body.push(...wrap(theme.style("accent", line), inner));
-	body.push("");
 	if (term.slider) body.push(...sliderRows(theme, term.slider, inner), "");
 	const rows = listRows(theme, term, inner);
 	const band = (text: string, highlight: boolean): string => (highlight ? theme.style("selectedBg", text) : text);
@@ -225,13 +224,28 @@ export function paintHookPanel(theme: Theme, width: number, term: HookLookTerm):
 		term.help ??
 		`${selectNavGlyphs()} navigate  ${bindingGlyph("tui.select.confirm", "enter")} select  ${bindingGlyph("tui.select.cancel", "escape")} cancel`;
 	body.push(...wrap(theme.style("dim", help), inner), "");
+	const details: string[] = [];
+	if (term.detailWindow) {
+		// The decision rows and hints stay pinned. The controller's maxVisible
+		// already budgets for the dock; share it between the choices and the plan.
+		const available = Math.min(term.maxVisible - rows.length, (height ?? Infinity) - body.length - 3);
+		const { rows: visible, page, lastPage } = term.detailWindow(inner, Math.max(2, available));
+		for (const row of visible) details.push(theme.style("accent", row));
+		if (lastPage > 0) {
+			const keys = `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}`;
+			details.push(theme.style("dim", truncate(`${keys} scroll · ${page + 1}/${lastPage + 1}`, inner)));
+		}
+	} else {
+		for (const line of term.details) details.push(...wrap(theme.style("accent", line), inner));
+	}
+	body.splice(1, 0, ...details, "");
 	return [boxTop(theme, width, term.title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
 }
 
 function paintHook(node: UiNode, cx: PaintContext): Block {
 	const term = (node.props() as { term?: HookLookTerm }).term;
 	if (!term || cx.width < 4) return { rows: [] };
-	return { rows: paintHookPanel(cx.theme, cx.width, term) };
+	return { rows: paintHookPanel(cx.theme, cx.width, term, cx.height), fittable: term.detailWindow !== undefined };
 }
 
 definePickerLook("omp.hook", paintHook);

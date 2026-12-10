@@ -11,8 +11,20 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
-import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import {
+	filterChildShellEnv,
+	hasFsCode,
+	isEacces,
+	isEexist,
+	isEnoent,
+	isPidAlive,
+	logger,
+	postmortem,
+	toError,
+	withTimeout,
+} from "@oh-my-pi/pi-utils";
+import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
+import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -30,6 +42,7 @@ import {
 	type DaemonNotifyEvent,
 	type DaemonOp,
 	type DaemonResponse,
+	type DaemonUpgradeRefusal,
 	type DaemonResult,
 	type DaemonTunnel,
 	type DaemonUnitEvent,
@@ -61,6 +74,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MODULE_OPEN_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 5 * 60_000;
 const UPGRADE_TIMEOUT_MS = 60_000;
+/** Backoff for re-asking a daemon that deferred an `upgrade` while its touch routes were open. */
+const UPGRADE_RETRY_MIN_MS = 5_000;
+const UPGRADE_RETRY_MAX_MS = 5 * 60_000;
 /** Extra time over a server-side timeout before the client gives up on the answer. */
 const TIMEOUT_SLACK_MS = 5_000;
 const RECONNECT_MIN_MS = 50;
@@ -73,6 +89,14 @@ const ABANDONED_LIMIT = 256;
 /** Server errors (`server.ts`) meaning "this daemon is going away; dial its successor". */
 const DAEMON_RESTARTING = "Daemon is restarting";
 const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
+
+/**
+ * Whether a declined `upgrade` is worth asking again. Daemons that predate `reason` send none; the
+ * client only asks an older daemon with an `exe`, so for them the only remaining cause is busy.
+ */
+function upgradeIsDeferred(reason: DaemonUpgradeRefusal | undefined): boolean {
+	return reason === undefined || reason === "busy";
+}
 
 /** The daemon answered a request with an error. */
 export class DaemonRejectedError extends Error {}
@@ -178,7 +202,9 @@ function dial(): Promise<IpcConnection> {
  * {@link readOrCreateToken} before any spawn). It outlives this process and
  * serves every project, so it never inherits this process's cwd: on Windows a
  * running process's cwd cannot be removed or renamed. Only the no-host
- * fallback pins a cwd, because its entry path is relative to it.
+ * fallback pins a cwd, because its entry path is relative to it. For the same
+ * reason it starts without the launch project's dotenv values, which every unit
+ * it spawns would otherwise inherit for the daemon's whole life (issue #22264).
  *
  * On Windows a detached `Bun.spawn` still leaves the child in every job object
  * this process is in, and a terminal host that terminates its job on close
@@ -189,7 +215,7 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });
@@ -402,6 +428,10 @@ class DaemonConnection implements DaemonClient {
 	#reconnectTimer: NodeJS.Timeout | undefined;
 	#reconnectDelayMs = RECONNECT_MIN_MS;
 	#replayTimer: NodeJS.Timeout | undefined;
+	/** Re-asks a busy daemon to `upgrade`; tied to `#upgradeRetryLink`. */
+	#upgradeRetryTimer: NodeJS.Timeout | undefined;
+	#upgradeRetryLink: Link | undefined;
+	#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
 	readonly #pending = new Map<string, PendingRequest>();
 	/** `open` requests given up on (timeout, abort): a late answer's lease must be released. */
 	readonly #abandonedOpens = new Set<string>();
@@ -458,7 +488,14 @@ class DaemonConnection implements DaemonClient {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
-		const conn = this.#link?.conn;
+		return this.#sendRequest(this.#link?.conn, operation, signal);
+	}
+
+	async #sendRequest<O extends DaemonOp>(
+		conn: IpcConnection | undefined,
+		operation: O,
+		signal?: AbortSignal,
+	): Promise<DaemonResult<O["op"]>> {
 		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
 		const id = crypto.randomUUID();
@@ -647,6 +684,7 @@ class DaemonConnection implements DaemonClient {
 		this.#reconnectTimer = undefined;
 		clearTimeout(this.#replayTimer);
 		this.#replayTimer = undefined;
+		this.#cancelUpgradeRetry();
 		this.#link?.conn.destroy();
 		this.#link = undefined;
 		this.#completionSinks.clear();
@@ -706,7 +744,8 @@ class DaemonConnection implements DaemonClient {
 				conn = await dial();
 			} catch (error) {
 				lastError = toError(error);
-				if (mode === "probe") throw lastError;
+				// Starting a daemon cannot make a denied endpoint accessible.
+				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
 				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
 					// A recent failed start (ours or any other caller's) holds back the next one.
 					const failure = await readStartFailure();
@@ -753,18 +792,25 @@ class DaemonConnection implements DaemonClient {
 	async #upgrade(link: Link, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
 		try {
-			const { reexec } = await this.#request({ op: "upgrade" });
-			// The daemon does not consider this build newer: it stays, nothing closes.
-			if (!reexec) return link;
+			// This upgrade is part of connecting; waiting for a connection here would await itself.
+			const result = await this.#sendRequest(link.conn, { op: "upgrade" });
+			// The daemon stays, nothing closes: it does not consider this build newer, or it is busy.
+			if (!result.reexec) {
+				if (upgradeIsDeferred(result.reason)) this.#deferUpgrade(link);
+				return link;
+			}
 		} catch (error) {
 			// Another client's upgrade is under way, or the daemon dropped the connection before answering.
 			logger.debug("Daemon upgrade request ended without an answer", { error: toError(error).message });
 		}
-		const closed = await Promise.race([link.closed.then(() => true), Bun.sleep(START_TIMEOUT_MS).then(() => false)]);
-		if (!closed) {
-			logger.warn("The omp daemon did not restart after an upgrade request; keeping the older build", {
-				build: link.welcome.daemon.build,
-			});
+		try {
+			await withTimeout(
+				link.closed,
+				START_TIMEOUT_MS,
+				"The omp daemon did not restart after an upgrade request; keeping the older build",
+			);
+		} catch (error) {
+			logger.warn(toError(error).message, { build: link.welcome.daemon.build });
 			return link;
 		}
 		// A re-exec keeps the PID and comes back on the same endpoint; spawning now could
@@ -787,6 +833,53 @@ class DaemonConnection implements DaemonClient {
 			});
 		}
 		return next;
+	}
+
+	/**
+	 * The daemon declined `upgrade` while touch routes were open: ask again with backoff for as long as
+	 * `link` lives. A new connection runs its own upgrade check, so the retry ends with this link.
+	 */
+	#deferUpgrade(link: Link): void {
+		if (this.#closed || this.#link !== link || link.conn.closed) return;
+		// A timer left by a replaced link must not block this one.
+		if (this.#upgradeRetryLink !== link) this.#cancelUpgradeRetry();
+		if (this.#upgradeRetryTimer !== undefined) return;
+		if (this.#upgradeRetryLink !== link) {
+			this.#upgradeRetryLink = link;
+			this.#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
+			logger.warn("The omp daemon deferred its upgrade while tool steps track file changes; retrying", {
+				build: link.welcome.daemon.build,
+				client: daemonBuildId(),
+			});
+		}
+		const delay = this.#upgradeRetryDelayMs;
+		this.#upgradeRetryDelayMs = Math.min(delay * 2, UPGRADE_RETRY_MAX_MS);
+		this.#upgradeRetryTimer = setTimeout(() => {
+			this.#upgradeRetryTimer = undefined;
+			if (this.#closed || this.#link !== link || link.conn.closed) return;
+			this.#sendRequest(link.conn, { op: "upgrade" }).then(
+				result => {
+					if (result.reexec) {
+						// The daemon closes this link; the next connection meets the successor.
+						logger.debug("The omp daemon accepted a deferred upgrade", { from: link.welcome.daemon.build });
+					} else if (upgradeIsDeferred(result.reason)) {
+						this.#deferUpgrade(link);
+					}
+				},
+				error => {
+					logger.debug("Deferred daemon upgrade request failed", { error: toError(error).message });
+					// A timeout or a failed re-exec keeps this link on the old image: keep asking while it lives.
+					this.#deferUpgrade(link);
+				},
+			);
+		}, delay);
+		this.#upgradeRetryTimer.unref();
+	}
+
+	#cancelUpgradeRetry(): void {
+		clearTimeout(this.#upgradeRetryTimer);
+		this.#upgradeRetryTimer = undefined;
+		this.#upgradeRetryLink = undefined;
 	}
 
 	#afterReconnect(): void {
@@ -900,6 +993,7 @@ class DaemonConnection implements DaemonClient {
 	#onClose(conn: IpcConnection): void {
 		if (this.#link?.conn !== conn) return;
 		this.#link = undefined;
+		this.#cancelUpgradeRetry();
 		// Leases die with the connection; nothing left to release.
 		this.#abandonedOpens.clear();
 		this.#rejectPending(new Error("Daemon connection closed"));

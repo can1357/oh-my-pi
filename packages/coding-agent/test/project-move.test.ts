@@ -238,3 +238,82 @@ test("does not replace an existing folder or its saved session bucket", async ()
 	expect((await readSessionHeaderPrefix(other))?.header.cwd).toBe(destination);
 	expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
 });
+
+test("virtual move rebases OMP state for a directory the caller already moved", async () => {
+	const cwd = path.join(source, "nested");
+	const newCwd = path.join(destination, "nested");
+	const id = crypto.randomUUID();
+	const witness = `We ran this in ${cwd}`;
+	const journal = sessionFile(cwd, id);
+	const relocatedJournal = sessionFile(newCwd, id);
+	await Bun.write(
+		journal,
+		newJournal(
+			cwd,
+			id,
+			`${JSON.stringify({ type: "message", id: "aaaaaaaa", parentId: null, message: { role: "user", content: witness } })}\n`,
+		),
+	);
+	{
+		using db = new Database(getHistoryDbPath(agentDir));
+		db.run("CREATE TABLE history(prompt TEXT, cwd TEXT)");
+		db.run("INSERT INTO history VALUES (?, ?)", [witness, cwd]);
+	}
+	const composer = getComposerCacheDbPath(agentDir);
+	await fs.mkdir(path.dirname(composer), { recursive: true });
+	{
+		using db = new Database(composer);
+		db.run("CREATE TABLE entries(project TEXT, kind TEXT, value TEXT, PRIMARY KEY (project, kind))");
+		db.run("INSERT INTO entries VALUES (?, 'ui', 'source ui'), (?, 'status', 'source status'), (?, 'ui', 'own ui')", [
+			source,
+			source,
+			destination,
+		]);
+	}
+	// The caller already relocated the directory and ran OMP there; OMP only sees the new path.
+	await fs.rename(source, destination);
+	const destinationSession = sessionFile(destination, crypto.randomUUID());
+	await Bun.write(destinationSession, newJournal(destination, crypto.randomUUID(), ""));
+	const sourceSession = sessionFile(source, crypto.randomUUID());
+	await Bun.write(sourceSession, newJournal(source, crypto.randomUUID(), ""));
+	// Recorded at an earlier location of the project that no longer exists.
+	const earlier = path.join(root, "earlier");
+	const orphan = path.join(path.dirname(sourceSession), `session_${crypto.randomUUID()}.jsonl`);
+	await Bun.write(orphan, newJournal(earlier, crypto.randomUUID(), ""));
+	// A live session that began as a draft here but has since moved to another project.
+	const elsewhere = path.join(root, "elsewhere");
+	const liveId = crypto.randomUUID();
+	await Bun.write(sessionFile(elsewhere, liveId), newJournal(elsewhere, liveId, ""));
+	const lease = tryAcquireSessionLease(liveId);
+	if (!lease) throw new Error("Could not acquire test session lease");
+	const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
+	if (!owners) throw new Error("Test session owners dir is not set");
+	const draftMarker = path.join(owners, `${liveId}.draft.json`);
+	await Bun.write(draftMarker, JSON.stringify({ id: liveId, cwd: source, directories: [] }));
+	try {
+		const moved = await cli("--virtual", source, destination);
+		expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
+	} finally {
+		lease.release();
+		await fs.rm(draftMarker, { force: true });
+	}
+	expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
+	expect(await Bun.file(path.join(newCwd, "keep.txt")).text()).toBe("workspace data");
+	expect(await Bun.file(journal).exists()).toBe(false);
+	expect((await readSessionHeaderPrefix(relocatedJournal))?.header.cwd).toBe(newCwd);
+	expect(await fs.stat(path.dirname(sourceSession)).catch(() => undefined)).toBeUndefined();
+	const merged = path.join(path.dirname(destinationSession), path.basename(sourceSession));
+	expect((await readSessionHeaderPrefix(merged))?.header.cwd).toBe(destination);
+	expect((await readSessionHeaderPrefix(destinationSession))?.header.cwd).toBe(destination);
+	using composerDb = new Database(composer, { readonly: true });
+	expect(composerDb.query("SELECT project, kind, value FROM entries ORDER BY kind").all()).toEqual([
+		{ project: destination, kind: "status", value: "source status" },
+		{ project: destination, kind: "ui", value: "own ui" },
+	]);
+	const adopted = path.join(path.dirname(destinationSession), path.basename(orphan));
+	expect((await readSessionHeaderPrefix(adopted))?.header.cwd).toBe(earlier);
+	expect(getRow(getHistoryDbPath(agentDir), "SELECT prompt,cwd FROM history")).toEqual({
+		prompt: witness,
+		cwd: newCwd,
+	});
+});

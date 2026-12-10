@@ -29,7 +29,7 @@ import { PromptDroppedError, SessionBusyError } from "../../session/agent-sessio
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -249,6 +249,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		patch: (bridge, key, patch) => bridge.session(key)?.applyPatch(patch),
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event, tokenRate) => bridge.session(key)?.applyEvent(event, tokenRate),
+		request: (bridge, key, state) => bridge.session(key)?.applyRequest(state),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
 		view: (bridge, key, state, entries, tokenRate) => bridge.session(key)?.applyView(state, entries, tokenRate),
 		viewPatch: (bridge, key, patch) => bridge.session(key)?.applyViewPatch(patch),
@@ -336,6 +337,26 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
+		// A dead worker's receiver must not keep refusing (or swallowing) its agent's messages, and the agent its
+		// extension drove there must not stay `running` or `idle` with nothing left to run, end or answer it.
+		attachReceiver: (bus, agentId, receive) => {
+			const onExit = (): void => {
+				const registry = AgentRegistry.global();
+				const ref = registry.get(agentId);
+				if (ref?.runsElsewhere && (ref.status === "running" || ref.status === "idle")) {
+					registry.setStatus(agentId, ref.sessionFile ? "parked" : "aborted", ref);
+				}
+			};
+			// `exit` aborts this before it drops tracked subscriptions, so the receiver is still ours here.
+			bridge.exited.signal.addEventListener("abort", onExit, { once: true });
+			const detach = bridge.track(bus.attachReceiver(agentId, receive));
+			return rpcSync(() => {
+				bridge.exited.signal.removeEventListener("abort", onExit);
+				detach();
+			});
+		},
+		hasReceiver: (bus, agentId) => bus.hasReceiver(agentId),
+		handToReceiver: (bus, agentId, message) => bus.handToReceiver(agentId, message),
 	};
 }
 

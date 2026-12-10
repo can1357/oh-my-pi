@@ -820,7 +820,7 @@ describe("ModelHub", () => {
 		});
 
 		test("overlay tombstones do not hide stored scoped default assignments", async () => {
-			await using root = await TempDir.create("@omp-model-hub-");
+			await using root = await TempDir.create("omp-model-hub-");
 			const roles = "modelRoles:\n  default: test/claude-haiku-4.5\n  smol: test/claude-haiku-4.5\n";
 			await Bun.write(root.join("agent", "config.yml"), `modelRoleStorage: project\n${roles}`);
 			await Bun.write(root.join("project", ".omp", "config.yml"), roles);

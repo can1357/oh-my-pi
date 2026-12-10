@@ -628,6 +628,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	getDisableReasoning?: () => boolean | undefined;
 
 	/**
+	 * Per-call description-pruning resolver, read together with {@link getModel}.
+	 * When set, it overrides the static {@link pruneToolDescriptions}, so a mid-run
+	 * model switch (prewalk handoff) sends the next call the new model's tool descriptions.
+	 */
+	getPruneToolDescriptions?: () => boolean;
+
+	/**
 	 * Per-call effective service-tier resolver. Unlike {@link getReasoning},
 	 * this is *authoritative*: when set, its return value (including
 	 * `undefined`) fully replaces the static `serviceTier` for the request and
@@ -770,6 +777,15 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected

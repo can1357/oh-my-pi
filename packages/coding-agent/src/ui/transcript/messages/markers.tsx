@@ -15,6 +15,10 @@ import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
+import {
+	formatIdleCompactionLabel,
+	type IdleCompactionMarkerInfo,
+} from "../../../session/transcript/idle-compaction-marker";
 
 /** What a divider shows and how the terminal draws it. */
 export interface DividerProps {
@@ -86,6 +90,23 @@ export function CacheMissMarker(props: { info: CacheInvalidation }): JSXNode {
 			ruleWidth={10}
 			role="omp.marker.cache-miss"
 			native={{ icon: "database", label: `Cache miss · ${tokens} tokens` }}
+			truncateWhenNarrow={false}
+		/>
+	);
+}
+
+/** A compaction performed during idle maintenance. */
+export function IdleCompactionMarker(props: { info: IdleCompactionMarkerInfo }): JSXNode {
+	const label = formatIdleCompactionLabel(props.info);
+	return (
+		<MessageDivider
+			glyph="cmd.compress"
+			label={label}
+			labelColor="muted"
+			ruleColor="dim"
+			ruleWidth={10}
+			role="omp.marker.idle-compaction"
+			native={{ icon: "database", label }}
 			truncateWhenNarrow={false}
 		/>
 	);

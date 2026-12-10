@@ -40,6 +40,7 @@ import {
 	plannedFrameTokens,
 	providerFrameBudget,
 	providerImageBudget,
+	setFallbackProviderImageBudget,
 	render,
 	renderMany,
 	resolveShape,
@@ -392,8 +393,12 @@ describe("shape resolution", () => {
 		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
 		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
 		[bedrockHaiku, { frameTokenEstimate: 1521 }],
-		// A built model's identity wins over re-parsing its id.
+		// A built model's identity wins over re-parsing its id, for its shape as for its price.
 		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		[
+			{ ...compat("house-vision-model"), identity: { class: "gemini", revision: "3.5.0" } },
+			{ cellHeight: 22, frameSize: 2048, frameTokenEstimate: 1120 },
+		],
 		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
 		[
 			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
@@ -443,6 +448,11 @@ describe("shape resolution", () => {
 		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
 		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
 		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		// A GLM row the taxonomy leaves unclassified, on Bedrock's Anthropic-family wire: the residue
+		// rule keeps GLM's grid instead of the wire's `11on16-bw`.
+		const bedrockGlm = getBundledModel("amazon-bedrock", "global.zai.glm-5.3");
+		expect(bedrockGlm.identity?.class).toBe("unknown");
+		expect(resolveShape(bedrockGlm)).toEqual(resolveShape(bedrockGlm, "8on16-bw"));
 		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
 		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
@@ -460,6 +470,15 @@ describe("shape resolution", () => {
 		// An unknown variant leaves the model-line default; an explicit setting wins over the model.
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "nope" } })).toEqual(resolveShape(gemini));
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
+	});
+
+	it("draws every Gemini 4 line in 8on22-bw at 2048px, Devin's raw effort uids included", () => {
+		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
+		// Devin lists effort uids as standalone rows; they must not fall back to the grid's own 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen-xhigh", "gemini-4-neon"]) {
+			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
+		}
 	});
 
 	it("renders frames no wider than the host's image edge", async () => {
@@ -1037,6 +1056,21 @@ describe("frame data budget", () => {
 		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+	});
+
+	it("applies the configured fallback only to hosts no rule budgets", () => {
+		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
+		try {
+			setFallbackProviderImageBudget(50);
+			expect(providerImageBudget(ramp)).toBe(50);
+			expect(providerImageBudget(opus)).not.toBe(50);
+			setFallbackProviderImageBudget("off");
+			expect(providerImageBudget(ramp)).toBe(Number.POSITIVE_INFINITY);
+			expect(providerFrameBudget(ramp)).toBe(MAX_FRAMES_DEFAULT);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
+		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 	});
 });
 

@@ -33,14 +33,17 @@ export interface FormAnswer {
 	answer: string;
 }
 
-/** A note attached to one checked choice option, separate from submitted values. */
+/**
+ * A note attached to one checked choice option, or to a `<booldeck>` card under its verdict; separate from
+ * submitted values.
+ */
 export interface OptionNote {
 	name: string;
 	question: string;
-	/** The option's shown label. */
+	/** The option's shown label; a card's side label, or `Skip`. */
 	option: string;
-	/** The option's submitted value, as it appears in the form data. */
-	value: string;
+	/** The submitted value, as it appears in the form data; none for a card left out of it (skipped). */
+	value?: string | boolean;
 	/**
 	 * In a form-dialog result, `[Image #N, WxH]` markers are numbered 1..K in order of appearance within this
 	 * note; `images[N-1]` is marker N's image.
@@ -48,6 +51,21 @@ export interface OptionNote {
 	text: string;
 	/** Pasted images of the note; present only when non-empty. */
 	images?: ImageContent[];
+}
+
+/**
+ * Images pasted into a form's free-text answers, by control `name`. A `[Image #N, WxH]` marker in
+ * that control's submitted text is numbered from 1 within the field; `images[N-1]` is marker N's image.
+ */
+export type FormImages = ReadonlyMap<string, readonly ImageContent[]>;
+
+/** One submitted form: its values, plus the option notes and free-text images that ride beside them. */
+export interface HtmlFormResult {
+	data: HtmlFormData;
+	/** Notes on chosen options; present only when non-empty. */
+	notes?: OptionNote[];
+	/** Pasted images of free-text answers, by control name; present only when non-empty. */
+	images?: FormImages;
 }
 
 /** Label of the free-text answer the UI adds to radio and checkbox groups ({@link ChoiceField.other}). */

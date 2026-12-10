@@ -39,7 +39,7 @@ for await (const _ of console) {}`,
 
 describe("session lease probe", () => {
 	it("counts a lease this process holds as held", () => {
-		using tempDir = TempDir.createSync("@omp-lease-self-");
+		using tempDir = TempDir.createSync("omp-lease-self-");
 		const sessionId = uniqueId("self");
 		const release = new FileSessionStorage().claimSession(sessionId, tempDir.join("self.jsonl"));
 		expect(isSessionLeaseHeld(sessionId)).toBe(true);
@@ -48,7 +48,7 @@ describe("session lease probe", () => {
 	});
 
 	it("ignores a draft marker left by a dead owner but still finds an active draft", async () => {
-		using tempDir = TempDir.createSync("@omp-lease-drafts-");
+		using tempDir = TempDir.createSync("omp-lease-drafts-");
 		const sessionId = uniqueId("draft");
 		const child = await spawnScript(
 			tempDir,
@@ -84,7 +84,7 @@ process.stdout.write(JSON.stringify([inactive, active, find()]));`,
 	});
 
 	it("never makes a concurrent claim fail", async () => {
-		using tempDir = TempDir.createSync("@omp-lease-race-");
+		using tempDir = TempDir.createSync("omp-lease-race-");
 		const sessionId = uniqueId("claim");
 		// Another process claims and releases the lease 3000 times while this one probes it in a tight loop.
 		const child = await spawnScript(
@@ -118,7 +118,7 @@ process.stdout.write(String(failures));`,
 	}, 60_000);
 
 	it("sees another process's lease until it exits; `omp session lease --json` lists only held ids", async () => {
-		using tempDir = TempDir.createSync("@omp-lease-cli-");
+		using tempDir = TempDir.createSync("omp-lease-cli-");
 		const heldId = uniqueId("held");
 		// Not a plain token, so claim and probe must agree on the hashed lease name.
 		const hashedHeldId = `${uniqueId("hashed")} with space/../x`;

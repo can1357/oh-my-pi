@@ -2,19 +2,32 @@ import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
-import { collapseSharedUsageReports, summarizeUsageResetCredits } from "../../session/usage-display";
+import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
 import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
+import type { Settings } from "../../config/settings";
+import { usageRefreshIntervalMs } from "../../config/model-settings";
+import type { AuthStorage } from "../../session/auth-storage";
+
+/**
+ * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
+ * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
+ */
+export async function requestUsageReports(session: {
+	settings: Settings;
+	modelRegistry: { authStorage: AuthStorage };
+	fetchUsageReports(): Promise<UsageReport[] | null>;
+}): Promise<UsageReport[] | null> {
+	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
+	return session.fetchUsageReports();
+}
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {
-	if (!windowLabel) return "";
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window" || normalizedLabel.includes(normalizedWindow)) return "";
-	return ` — ${windowLabel}`;
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? ` — ${shown}` : "";
 }
 
 function formatUsageAmount(limit: UsageLimit): string {
@@ -157,7 +170,11 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		getUsageReportingModelSelectors?: (reports: readonly UsageReport[]) => string[];
 	};
 	if (provider.fetchUsageReports) {
-		const reports = await provider.fetchUsageReports();
+		const reports = await requestUsageReports({
+			settings: runtime.session.settings,
+			modelRegistry: runtime.session.modelRegistry,
+			fetchUsageReports: provider.fetchUsageReports.bind(provider),
+		});
 		if (reports && reports.length > 0) {
 			const currentProvider = runtime.session.model?.provider;
 			const activeAccount = currentProvider

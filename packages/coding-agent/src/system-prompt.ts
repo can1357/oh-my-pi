@@ -47,8 +47,6 @@ import { expandTilde } from "./tools/path-utils";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 import { combine } from "./config/registry";
-import { cfgBashAutoBackgroundEnabled } from "./exec/settings";
-import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgTtsrBuiltinRules, cfgTtsrDisabledRules, cfgTtsrEnabled } from "./export/ttsr-settings";
 import {
 	cfgTuiAutoGraph,
@@ -60,7 +58,6 @@ import {
 import { cfgSecretsEnabled } from "./secrets/settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import {
-	cfgEncourageEdits,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
@@ -70,7 +67,6 @@ import {
 import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import {
-	cfgAsyncEnabled,
 	cfgOutEnabled,
 	cfgToolsIntentTracing,
 	cfgToolsCommandDocs,
@@ -101,12 +97,8 @@ export const cfgSystemPromptInputs = combine({
 	renderEmbeds: cfgTuiRenderEmbeds,
 	autoGraph: cfgTuiAutoGraph,
 	reactions: cfgTuiReactions,
-	encourageEdits: cfgEncourageEdits,
 	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
 	// the prompt builder (eager/batch delegation).
-	asyncEnabled: cfgAsyncEnabled,
-	bashAutoBackground: cfgBashAutoBackgroundEnabled,
-	evalAutoBackground: cfgEvalAutoBackgroundEnabled,
 	// Browser endpoint changes can enable pre-call platform safety guidance.
 	browserCdpUrl: cfgBrowserCdpUrl,
 	browserRelayUrl: cfgBrowserRelayUrl,
@@ -289,7 +281,7 @@ export async function discoverSystemPromptOverride(cwd?: string): Promise<System
 	});
 	for (const level of ["project", "user"] as const) {
 		const text = result.items.find(item => item.level === level && (item.kind ?? "text") === "text");
-		if (text) return { kind: "text", path: text.path, content: text.content };
+		if (text) return { kind: "text", path: text.path, content: await expandAtImports(text.content, text.path) };
 		const template = result.items.find(item => item.level === level && (item.kind ?? "text") === "template");
 		if (template) {
 			if (!template.content.trim()) {
@@ -311,8 +303,17 @@ export async function loadSystemPromptTemplateFile(filePath: string): Promise<st
 	return text;
 }
 
+export interface ResolvePromptInputOptions {
+	/** Expand `@path` imports when the input is read from a file. Literal strings are never expanded. */
+	expandAtImports?: boolean;
+}
+
 /** Resolve input as file path or literal string */
-export async function resolvePromptInput(input: string | undefined, description: string): Promise<string | undefined> {
+export async function resolvePromptInput(
+	input: string | undefined,
+	description: string,
+	options: ResolvePromptInputOptions = {},
+): Promise<string | undefined> {
 	if (!input) {
 		return input;
 	} else if (input.includes("\n")) {
@@ -320,7 +321,8 @@ export async function resolvePromptInput(input: string | undefined, description:
 	}
 
 	try {
-		return await Bun.file(input).text();
+		const text = await Bun.file(input).text();
+		return options.expandAtImports ? await expandAtImports(text, input) : text;
 	} catch (error) {
 		if (!hasFsCode(error, "ENAMETOOLONG") && !isEnoent(error)) {
 			logger.warn(`Could not read ${description} file`, { path: input, error: String(error) });
@@ -607,6 +609,8 @@ export interface BuildSystemPromptOptions {
 	crossInstanceAgents?: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+	/** The session may read MCP resources; false hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 	/**
 	 * Eval preludes advertised by this prompt. Each prelude's `guidance` is
 	 * appended as its own block after the rendered template, so custom templates
@@ -619,6 +623,11 @@ export interface BuildSystemPromptOptions {
 	includeModelInPrompt?: boolean;
 	/** Personality preset rendered into the default system prompt. "none" omits the block. Default: "default" */
 	personality?: Personality;
+	/**
+	 * Whether a reader sees the reply rendered (TUI, RPC/ACP clients): keeps the LaTeX/color formatting line. False
+	 * for a print run, whose reply is read as plain text. Default: true
+	 */
+	interactiveChrome?: boolean;
 	/** Whether to include the workspace directory tree in the system prompt. Default: false */
 	includeWorkspaceTree?: boolean;
 	/** Whether Mermaid fenced blocks render as terminal ASCII diagrams. Default: true */
@@ -631,8 +640,6 @@ export interface BuildSystemPromptOptions {
 	autoGraph?: boolean;
 	/** Whether the TUI lifts an opening emoji into a reaction badge on the user's message. Default: false */
 	reactions?: boolean;
-	/** Whether a critical rule makes file edits go through `edit` (sed/perl/python edits forbidden); false omits edit guidance. Default: true */
-	encourageEdits?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
 	activeRepoContext?: ActiveRepoContext | null;
 	/** Tools mounted as commands; renders the Tool Commands section when non-empty. `dynamic` marks external commands whose summary is third-party metadata. */
@@ -664,6 +671,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/** Rendered `toolInventory` text when block 0 carries it; undefined when omitted. */
+	inlinedToolInventory?: string;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -756,17 +765,18 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		outReplies = false,
 		crossInstanceAgents = false,
 		agentMessaging = true,
+		mcpUriAccess = true,
 		evalPreludes = [],
 		model,
 		includeModelInPrompt = true,
 		personality = "default",
+		interactiveChrome = true,
 		includeWorkspaceTree = false,
 		renderMermaid = true,
 		renderSvg = false,
 		renderEmbeds = false,
 		autoGraph = false,
 		reactions = false,
-		encourageEdits = true,
 		mountedCommands = [],
 		toolCommandDocs = "",
 		autoQaEnabled = false,
@@ -930,7 +940,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		providedActiveRepoContext !== undefined
 			? Promise.resolve(providedActiveRepoContext)
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
-	// "none" (explicit off — and every subagent) omits the block and skips the file lookup.
+	// "none" (explicit off — and every subagent and print run) omits the block and skips the file lookup.
 	const bundledPersonality = personality === "none" ? "" : PERSONALITY_SPECS[personality].trim();
 	const personalityPromise: Promise<string> =
 		personality === "none"
@@ -960,7 +970,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			"appendSystemPrompt",
 			providedResolvedAppendPrompt !== undefined
 				? Promise.resolve(providedResolvedAppendPrompt)
-				: resolvePromptInput(appendSystemPrompt, "append system prompt"),
+				: resolvePromptInput(appendSystemPrompt, "append system prompt", { expandAtImports: true }),
 			prepDefaults.resolvedAppendPrompt,
 		),
 		withDeadline("loadSystemPromptFiles", systemPromptCustomizationPromise, prepDefaults.systemPromptCustomization),
@@ -1072,6 +1082,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,
+		mcpUriAccess,
 	};
 	const filteredSkills = renderSkillDescriptions(
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
@@ -1140,6 +1151,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		// An explicit eager-tasks mode lifts balanced/restrained wording to eager; gated has its own eager-tasks text.
 		delegationTier: eagerTasks && delegationBias !== "gated" ? "eager" : delegationBias,
 		personality: personalityBlock,
+		interactiveChrome,
 		intentTracing: !!intentField,
 		intentField: intentField ?? "",
 		intentGuidance: $env.PI_INTENT_PROMPT || intentGuidance || "",
@@ -1158,7 +1170,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderEmbeds,
 		autoGraph,
 		reactions,
-		encourageEdits,
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),
 		toolCommandDocs,
@@ -1212,5 +1223,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	const inlinedToolInventory =
+		inlineToolDescriptors &&
+		!resolvedCustomPrompt &&
+		toolInventory.length > 0 &&
+		rendered.text.includes(toolInventory)
+			? toolInventory
+			: undefined;
+	return {
+		systemPrompt,
+		toolCommandCatalogNames,
+		inlinedToolInventory,
+		sources: { blocks: systemPrompt.slice(), sources },
+	};
 }

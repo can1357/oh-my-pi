@@ -4,11 +4,11 @@ import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
 
-/** Whether a wait snapshot contains only running jobs and no cancellations. */
+/** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length) return false;
+	if (d.hasNewOutput || d.cancelled?.length) return false;
 	return d.jobs.every(job => job?.status === "running");
 }
 
@@ -18,7 +18,7 @@ export type CoordinationOp = "send" | "wait" | "cancel";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: "bash" | "task" | "eval";
+	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
@@ -54,6 +54,11 @@ export interface JobSnapshot {
 	contextTokens?: number;
 	/** Running task only: the model's context window; see `AgentProgress.contextWindow`. */
 	contextWindow?: number;
+	/**
+	 * Running task only: the automatic retry the agent is waiting on, with the
+	 * wait left when the snapshot was taken; see `AgentProgress.retryState`.
+	 */
+	retry?: { attempt: number; maxAttempts: number; remainingMs: number };
 	/** The job's live widget, while one is being drawn; frozen at its last state once the job settles. */
 	widget?: JobWidgetView;
 	resultText?: string;
@@ -130,4 +135,6 @@ export interface CoordinationDetails {
 	agents?: AgentActivitySnapshot[];
 	/** `wait` was cut short by steering, a peer message, or a completion notice that injects next. */
 	interrupted?: boolean;
+	/** This elapsed result delivered complete lines that the reader will not receive again. */
+	hasNewOutput?: boolean;
 }

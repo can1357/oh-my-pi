@@ -17,18 +17,23 @@ afterEach(async () => {
 });
 
 function tempDir(): string {
-	const dir = TempDir.createSync("@pi-peek-");
+	const dir = TempDir.createSync("pi-peek-");
 	tempDirs.push(dir);
 	return dir.path();
 }
 
-class LargeFileSessionStorage extends FileSessionStorage {
-	override statSync(filePath: string) {
-		return { ...super.statSync(filePath), size: 9 * 1024 * 1024 };
-	}
-	override async readText(): Promise<string> {
+/**
+ * Plain file storage reporting a 9 MiB file and refusing a full read, so only streaming can load it.
+ * Instance overrides keep it plain: a subclass counts as a custom backend, which never streams.
+ */
+function largeFileStorage(): FileSessionStorage {
+	const storage = new FileSessionStorage();
+	const statSync = storage.statSync.bind(storage);
+	storage.statSync = filePath => ({ ...statSync(filePath), size: 9 * 1024 * 1024 });
+	storage.readText = async () => {
 		throw new Error("Large sessions must stream");
-	}
+	};
+	return storage;
 }
 
 /** A persisted session holding `inits`, flushed to storage by a trailing assistant message. */
@@ -51,7 +56,7 @@ describe("SessionManager.peekSessionInit", () => {
 		{ name: "the default file storage", makeStorage: () => undefined, owns: false },
 		{
 			name: "large file storage, streaming without a full read",
-			makeStorage: () => new LargeFileSessionStorage(),
+			makeStorage: largeFileStorage,
 			owns: false,
 		},
 		{ name: "non-file storage", makeStorage: () => new MemorySessionStorage(), owns: true },
@@ -91,7 +96,7 @@ describe("SessionManager.peekSessionInit", () => {
 			{ type: "session_init", id: "late-init", parentId: "late-header", systemPrompt: "late" },
 		]);
 		expect(await SessionManager.peekSessionInit(file)).toBeNull();
-		expect(await SessionManager.peekSessionInit(file, new LargeFileSessionStorage())).toBeNull();
+		expect(await SessionManager.peekSessionInit(file, largeFileStorage())).toBeNull();
 		expect(await SessionManager.peekSessionInit(path.join(tempDir(), "nope.jsonl"))).toBeNull();
 	});
 });

@@ -90,7 +90,7 @@ const inserts = (r: { items: readonly MentionItem[] } | null | undefined) => r?.
 const signal = () => new AbortController().signal;
 
 it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
-	const temp = TempDir.createSync("@pi-session-mentions-");
+	const temp = TempDir.createSync("pi-session-mentions-");
 	const cwd = temp.path();
 	const indexed = "01900000-0000-7000-8000-000000000001";
 	const unindexed = "01900000-0000-7000-8000-000000000002";
@@ -305,7 +305,7 @@ describe("arbitrateMentions (Intent Arbiter & Anti-Noise Budgeting)", () => {
 });
 
 it("FilesMentionSource lists every entry of a directory a path names, past a search's depth", async () => {
-	const temp = TempDir.createSync("@pi-file-mentions-");
+	const temp = TempDir.createSync("pi-file-mentions-");
 	try {
 		const names = Array.from({ length: 40 }, (_, i) => `d${String(i).padStart(2, "0")}`);
 		for (const name of names) fs.mkdirSync(path.join(temp.path(), "crates", name), { recursive: true });
@@ -354,6 +354,11 @@ describe("PeerMentions", () => {
 		const locked = source.querySync(ask("@chat:"));
 		expect(inserts(locked)).toEqual(["agent://4812", "agent://7001", "agent://7100"]);
 		expect(locked.items[1]!.pickerItem.facts?.right).toBe("stencil · pid 7001");
+	});
+
+	it("finds live peers of every project by title once a query is typed", () => {
+		expect(inserts(source.querySync(ask("@ment")))).toEqual(["agent://7001"]);
+		expect(inserts(source.querySync(ask("@gone")))).toEqual([]);
 	});
 });
 

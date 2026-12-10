@@ -33,6 +33,7 @@ import {
 	cfgTerminalShowProgress,
 	cfgSetupVersion,
 	cfgStatusLineLeftSegments,
+	cfgComposerPredictionTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
@@ -58,6 +59,7 @@ import {
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgModelRoles, cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { cfgCompactionIdleEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 /** Lets microtask-coalesced setting listeners run. */
 const tick = () => Promise.resolve();
@@ -315,7 +317,7 @@ describe("Settings", () => {
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
 		// TempDir retries on EBUSY from SQLite handle release delays on Windows.
-		tempDir = TempDir.createSync("@pi-settings-test-");
+		tempDir = TempDir.createSync("pi-settings-test-");
 		agentDir = tempDir.join("agent");
 		projectDir = tempDir.join("project");
 		fs.mkdirSync(agentDir, { recursive: true });
@@ -814,6 +816,34 @@ describe("Settings", () => {
 	});
 
 	describe("live persisted reload", () => {
+		it("applies edits to the main config at its overlay position before saving", async () => {
+			const base = tempDir.join("config-base.yml");
+			const later = tempDir.join("config-later.yml");
+			await writeYaml(base, {
+				compaction: { idleEnabled: false },
+				modelRoles: { default: "openai/base", smol: "openai/base-smol" },
+			});
+			await writeSettings({ modelRoles: { default: "openai/local" } });
+			await writeYaml(later, { modelRoles: { smol: "openai/later" } });
+			const settings = await init({ configFiles: [base, getConfigPath(), later] });
+
+			cfgCompactionIdleEnabled.set(settings, true);
+			settings.setModelRole("default", "openai/new");
+			settings.setModelRole("smol", "openai/local-smol");
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			await settings.reloadFromDisk();
+			expect(cfgCompactionIdleEnabled.get(settings)).toBe(true);
+			expect(settings.getModelRole("default")).toBe("openai/new");
+			expect(settings.getModelRole("smol")).toBe("openai/later");
+
+			settings.setModelRole("default", undefined);
+			expect(settings.getModelRole("default")).toBe("openai/base");
+			await settings.flush();
+		});
+
 		it("rejects malformed live configs without moving them aside or replacing effective settings", async () => {
 			await writeSettings({ setupVersion: 1, modelRoles: { global_role: "openai/global" } });
 			await writeYaml(projectConfigPath(), { modelRoles: { project_role: "openai/project" } });
@@ -1252,8 +1282,8 @@ describe("Settings", () => {
 					"openai/gpt-image-2",
 					"openai-codex/gpt-image-2",
 					"xai/grok-imagine-image",
-					"openrouter/google/gemini-3-pro-image",
-					"google/gemini-3-pro-image",
+					"openrouter/google/gemini-nano-banana-3",
+					"google/gemini-nano-banana-3",
 					"deepinfra/black-forest-labs/FLUX-2-pro",
 				]),
 			),
@@ -1626,5 +1656,23 @@ describe("Settings", () => {
 			await settings.reloadFromDisk();
 			expect(parseFailures()).toHaveLength(1);
 		});
+	});
+});
+
+describe("composer.predictionTimeoutMs", () => {
+	it("refuses a composer.predictionTimeoutMs that would arm an instant or invalid deadline, and takes any value from one second up", async () => {
+		using dir = TempDir.createSync("pi-prediction-timeout-");
+		const fromConfig = async (yaml: string) => {
+			await Bun.write(`${dir.path()}/config.yml`, `composer:\n  predictionTimeoutMs: ${yaml}\n`);
+			return cfgComposerPredictionTimeoutMs.get(
+				await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() }),
+			);
+		};
+		// A typo, a negative, too short for a prediction to ever arrive, beyond what AbortSignal.timeout
+		// accepts (it throws and kills the process), and a quoted number.
+		for (const yaml of ["soon", "-5", "500", "1e16", '"45000"']) {
+			await expect(fromConfig(yaml)).rejects.toThrow(/composer\.predictionTimeoutMs/);
+		}
+		expect(await fromConfig("1200")).toBe(1200);
 	});
 });

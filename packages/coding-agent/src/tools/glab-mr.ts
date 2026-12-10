@@ -1,7 +1,7 @@
 import { errorMessage, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { CwdLookupMemo } from "../utils/forge-cli";
-import { gitlab } from "../utils/gitlab";
+import { gitlab, gitlabHostFromEnv } from "../utils/gitlab";
 import { type PrDiffPayload, parsePrUnifiedDiff } from "./gh-pr-diff";
 import type { ViewLookupResult } from "./gh-view";
 import type { GlMrApi } from "./gl-types";
@@ -21,13 +21,6 @@ export function formatGitlabProjectArg(project: string): string {
 
 /** One namespace or project path segment of a GitLab project ref. */
 export const GITLAB_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
-/** A GitLab host with optional port; rejects userinfo, paths, and control characters. */
-export const GITLAB_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
-
-/** Whether the first segment of a `[host/]group/project` ref names a host (dotted, ported, or `localhost`). */
-export function isGitlabHostSegment(segment: string): boolean {
-	return segment.includes(".") || segment.includes(":") || segment === "localhost";
-}
 
 /** Parse a GitLab project web URL into a `<host>/<namespace…>/<project>` ref. */
 export function parseGitlabProjectWebUrl(webUrl: string): string | undefined {
@@ -54,15 +47,8 @@ export async function assertGitlabHostTrustedForEnvToken(
 ): Promise<void> {
 	if (!GITLAB_TOKEN_ENV_VARS.some(name => process.env[name])) return;
 	const trusted = new Set(["gitlab.com"]);
-	for (const name of ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"]) {
-		const value = process.env[name]?.trim();
-		if (!value) continue;
-		try {
-			trusted.add(new URL(value.includes("://") ? value : `https://${value}`).host.toLowerCase());
-		} catch {
-			logger.debug("glab: ignoring unparseable default host", { name, value });
-		}
-	}
+	const envHost = gitlabHostFromEnv();
+	if (envHost) trusted.add(envHost);
 	if (trusted.has(host)) return;
 	try {
 		const config = Bun.YAML.parse(await Bun.file(getGlabConfigPath()).text()) as { hosts?: unknown } | null;

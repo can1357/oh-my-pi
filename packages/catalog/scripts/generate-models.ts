@@ -42,7 +42,7 @@ import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
 	NANO_GPT_THINKING_SUFFIX_RE,
-	openCodeGoBaseUrlForApi,
+	openCodeProviderBaseUrlForApi,
 	projectOpenAIProReasoningAliases,
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
@@ -669,11 +669,11 @@ async function generateModels(selectedProvider?: string) {
 	allModels = applyKimiCodeMaxTokens(allModels);
 	allModels = applyFireworksDeepSeekReasoningShape(allModels);
 	// Previous-snapshot fallbacks keep their old baseUrl; re-base every OpenCode
-	// Go row so retained rows follow gateway endpoint moves (#15722). System One
-	// judge rows are not served by the Go gateway; they keep their seeded endpoint.
+	// Go and Console row so retained rows follow gateway endpoint moves (#15722,
+	// Zen → Console `/inference`). System One judge rows keep their seeded endpoint.
 	allModels = allModels.map(model =>
-		model.provider === "opencode-go" && model.api !== "typesafe"
-			? { ...model, baseUrl: openCodeGoBaseUrlForApi(model.api) }
+		(model.provider === "opencode-go" || model.provider === "opencode-zen") && model.api !== "typesafe"
+			? { ...model, baseUrl: openCodeProviderBaseUrlForApi(model.provider, model.api) }
 			: model,
 	);
 	// Normalize display names: gateway author prefixes ("OpenAI: …"), alias
@@ -803,7 +803,9 @@ function canonicalizeModelCompat(model: ModelSpec<Api>): void {
  * previous snapshot (or a copied reference row) are dropped so `buildModel`
  * reapplies only the current KDL policy. A tokenizer the row's own id resolves
  * is policy output too; a copied one survives only for ids policy cannot
- * classify (e.g. GitLab Duo aliases of Claude models).
+ * classify (e.g. GitLab Duo aliases of Claude models). Per-account discovery
+ * tags (`accountAccess`) are keyed by the generating machine's account ids and
+ * describe only its accounts, so they never reach the bundle.
  */
 export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	const spec = { ...model };
@@ -811,6 +813,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.accountAccess;
 	return buildModel(spec);
 }
 

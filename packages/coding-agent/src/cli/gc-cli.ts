@@ -1858,6 +1858,13 @@ async function runArchiveGc(
 			result.skippedActive += 1;
 			continue;
 		}
+		// An unreadable tree has an unknown owner, which counts as live.
+		const leases = await tryAcquireArchiveLeases(session.path).catch(() => null);
+		if (leases === null) {
+			result.skippedActive += 1;
+			continue;
+		}
+		for (const held of leases) held.release();
 		const cwdKey = sessionCwdKey(sessionsRoot, session);
 		const cwdSeen = inactiveSeenByCwd.get(cwdKey) ?? 0;
 		const keepGlobal = inactiveSeen < options.retainNewestGlobal;
@@ -1886,13 +1893,22 @@ async function runArchiveGc(
 	const archivedSessionIds: string[] = [];
 	const archivedSessions: SessionInfo[] = [];
 	for (const candidate of options.track.each("Archiving sessions", candidates)) {
+		let leases: FileLockHandle[] | null = null;
 		try {
+			// Retaken since the scan, and held through the move so no omp process resumes the session mid-move.
+			leases = await tryAcquireArchiveLeases(candidate.session.path);
+			if (leases === null) {
+				result.skippedActive += 1;
+				continue;
+			}
 			await moveSessionWithArtifacts(candidate);
 			result.archived += 1;
 			archivedSessionIds.push(candidate.session.id);
 			archivedSessions.push(candidate.session);
 		} catch (error) {
 			result.errors.push(`${candidate.session.path}: ${errorMessage(error)}`);
+		} finally {
+			for (const held of leases ?? []) held.release();
 		}
 	}
 
@@ -1963,6 +1979,15 @@ async function tryAcquireSessionTreeLeases(
 		leases.push(lease);
 	}
 	return { leases, transcripts };
+}
+
+/**
+ * Leases of every transcript in the session tree at `transcript`, for archiving
+ * ({@link tryAcquireSessionTreeLeases}). Null while any of them is live.
+ */
+async function tryAcquireArchiveLeases(transcript: string): Promise<FileLockHandle[] | null> {
+	const tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript));
+	return tree?.leases ?? null;
 }
 
 /**

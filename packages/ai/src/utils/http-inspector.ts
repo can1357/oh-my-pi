@@ -65,18 +65,13 @@ const RAW_HTTP_REQUEST_SAVE_FAILED_LINE = "raw-http-request-save-failed=";
 
 /**
  * Remove the local request-dump lines {@link appendRawHttpRequestDumpFor400} appends,
- * leaving only the provider-facing error text. Hosts that relay provider errors
- * (RPC `prompt_result`) must not leak OMP-local file paths.
+ * including when later context such as a retry fallback explanation follows them.
  */
 export function stripRawHttpRequestDiagnostics(message: string): string {
-	const lines = message.split("\n");
-	let end = lines.length;
-	while (
-		end > 0 &&
-		(lines[end - 1].startsWith(RAW_HTTP_REQUEST_LINE) || lines[end - 1].startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
-	)
-		end--;
-	return end === lines.length ? message : lines.slice(0, end).join("\n");
+	return message
+		.split("\n")
+		.filter(line => !line.startsWith(RAW_HTTP_REQUEST_LINE) && !line.startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
+		.join("\n");
 }
 
 export async function appendRawHttpRequestDumpFor400(

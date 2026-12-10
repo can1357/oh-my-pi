@@ -10,7 +10,7 @@ export async function startFakeRpcServer(
 	handler: (dir: TempDir) => string,
 	options: Omit<RpcClientOptions, "command"> = {},
 ): Promise<{ client: RpcClient; dir: TempDir; stop: () => Promise<void> }> {
-	const dir = await TempDir.create("@omp-fake-rpc-server-");
+	const dir = await TempDir.create("omp-fake-rpc-server-");
 	const scriptPath = dir.join("server.js");
 	await Bun.write(
 		scriptPath,
