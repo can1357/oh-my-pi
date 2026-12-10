@@ -282,7 +282,7 @@ path is read from the directory you launched omp in, even with `--cwd`.
 
 ```sh
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
-omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schema-mode strict "Is the build green?"
+omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schema-mode permissive "Is the build green?"
 ```
 
 - In text mode stdout carries only the assembled result as JSON and a newline.
@@ -290,16 +290,19 @@ omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schem
 - `--mode json` adds no event and the stream is otherwise unchanged. The result
   is the `data` of the last `tool_execution_end` event with `toolName: "yield"`,
   `isError: false` and `details.status: "success"`, and it counts only when the
-  exit status is `0`. A result submitted in parts (`type` labels) is the parts
-  merged by label, closed by the last yield whose `type` is not a list; text mode
-  assembles them for you. Yields of `task` subagents are not emitted as `yield`
-  events.
+  exit status is `0`. A result submitted in parts (`type` labels) ends at the
+  closing yield, the one whose `type` is not a list: if it carries `data`, that
+  `data` is the whole result and replaces the sections; only a closing yield
+  without `data` merges the sections by label. `complete: true`, or a section
+  sent on the forced last reminder, also closes the result. Text mode assembles
+  it for you. Yields of `task` subagents are not emitted as `yield` events.
 - The yield tool asks the model to correct a result that fails the schema up to
   three times. After that `strict` mode aborts the `yield` with the schema error
-  and the run fails (exit `4`), so the last successful `yield` event is always a
-  valid result. `permissive` mode accepts the data instead (`schemaOverridden`
-  in the event's `details`) and warns on stderr, so the printed JSON can still
-  violate the schema.
+  and the run fails (exit `4`). `permissive` mode accepts the data instead
+  (`schemaOverridden` in the event's `details`) and warns on stderr, so the
+  printed JSON can still violate the schema. The yield tool checks each section
+  alone and the assembled result only when the run finishes, so a successful
+  `yield` event is not proof of a valid result: trust it only at exit `0`.
 - Each prompt of the run (the piped or `@file` message and every positional
   message) starts fresh: only the last prompt's result is printed. The result of a
   job that holds the run, arriving after a `yield`, invalidates it, and the
@@ -323,7 +326,7 @@ Exit status:
 | `1` | `--max-time` expired, or the turn failed (provider error, aborted turn), even after a `yield`. |
 | `2` | Usage error, including an unreadable or invalid schema and a non-headless launch. |
 | `3` | `--max-cost` stopped the run. |
-| `4` | The run ended without a valid result: no `yield` after the reminders, a `yield` that reported an error or was aborted by `strict`, a result that fails the schema in `strict` mode, a `yield` superseded by a holding job's result and never replaced, a yield without data, or a run still waiting on jobs with `async.printWake` off. |
+| `4` | The run ended without a valid result: no `yield` after the reminders, a `yield` that reported an error or was aborted by `strict`, a result that fails the schema in `strict` mode, a `yield` superseded by a holding job's result and never replaced, or a run still waiting on jobs with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

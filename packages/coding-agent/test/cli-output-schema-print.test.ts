@@ -132,7 +132,7 @@ describe("omp -p --no-tools --output-schema", () => {
 		try {
 			const strict = await runCli(temp, server.url, "-p", "--output-schema", SCHEMA, "Answer in JSON.");
 			expect(strict).toMatchObject({ exitCode: 4, stdout: "" });
-			expect(strict.stderr).toContain("does not match schema");
+			expect(strict.stderr).toContain("schema_violation");
 			const permissive = await runCli(
 				temp,
 				server.url,
