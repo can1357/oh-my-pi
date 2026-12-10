@@ -3261,6 +3261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ensureGoalRegistered: config.ensureGoalRegistered,
 			reconcileSettingsGatedTools: config.reconcileSettingsGatedTools,
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
+			rendersToolCatalog: config.rendersToolCatalog,
 			getMcpServerInstructions: config.getMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
 			evalBoundToolNames: config.evalBoundToolNames,
@@ -8875,6 +8876,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Snapshots the startup tool signature after SDK session closures finish binding. */
 	captureInitialToolSignature(): void {
 		this.#tools.captureInitialToolSignature();
+	}
+
+	/** Rebuilds the base prompt when a settings change reshaped a tool its catalog renders. */
+	refreshToolCatalog(): Promise<void> {
+		return this.#tools.refreshToolCatalog();
 	}
 
 	/** Updates source provenance when a live registry entry is replaced or restored. */

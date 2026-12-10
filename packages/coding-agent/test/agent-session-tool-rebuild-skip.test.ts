@@ -139,7 +139,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 
 	interface SessionOptions extends Pick<
 		AgentSessionConfig,
-		"getMcpServerInstructions" | "createVibeTools" | "skills" | "reconcileSettingsGatedTools"
+		"getMcpServerInstructions" | "createVibeTools" | "skills" | "reconcileSettingsGatedTools" | "rendersToolCatalog"
 	> {
 		/** Rebuild stub; defaults to `tools:<names>`. Every call is counted by `rebuilds()`. */
 		rebuild?: (
@@ -254,6 +254,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 					toolCommandCatalogNames: catalog,
 				};
 			},
+			rendersToolCatalog: options.rendersToolCatalog,
 			getMcpServerInstructions: options.getMcpServerInstructions,
 			toolCommands,
 			skills: options.skills,
@@ -1200,6 +1201,28 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.prompt("turn 3");
 		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
 	});
+
+	it.each([true, false])(
+		"rebuilds on a no-op reconcileBuiltinTools when a tool's parameters change only if the prompt renders the catalog (%p)",
+		async catalog => {
+			let field = "target";
+			const probe = basicTool("probe", "Probe");
+			// A fresh schema on every read, like the settings-driven built-ins.
+			Object.defineProperty(probe, "parameters", { get: () => type({ [field]: "string" }) });
+			const { session, rebuilds } = newSession({
+				extraTools: [probe],
+				rendersToolCatalog: () => catalog,
+				reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+			});
+
+			await session.reconcileBuiltinTools();
+			expect(rebuilds()).toBe(0);
+
+			field = "language";
+			await session.reconcileBuiltinTools();
+			expect(rebuilds()).toBe(catalog ? 1 : 0);
+		},
+	);
 
 	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
 		let findAllowed = true;
