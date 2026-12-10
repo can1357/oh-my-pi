@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { escapeXmlText, logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
+import { errorMessage, escapeXmlText, logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { type HindsightMessage, prepareRetentionTranscript } from "../hindsight/content";
 import { countUserTurns, extractMessages, retentionStart, userTurnEntryIds } from "../hindsight/transcript";
@@ -31,7 +31,7 @@ import {
 import type { ConfiguredSupermemoryConfig } from "./config";
 
 /** `notice` source of Supermemory failures. */
-export const SUPERMEMORY_NOTICE_SOURCE = "Supermemory";
+const SUPERMEMORY_NOTICE_SOURCE = "Supermemory";
 
 const MAX_RECALL_QUERY_CHARS = 1_000;
 /** Semantic forget queries are limited to 2,000 chars server-side. */
@@ -144,7 +144,7 @@ function isRetentionCursor(data: unknown): data is RetentionCursorData {
 	);
 }
 
-export interface SupermemorySessionStateOptions {
+interface SupermemorySessionStateOptions {
 	session: AgentSession;
 	client: SupermemoryClient;
 	config: ConfiguredSupermemoryConfig;
@@ -162,7 +162,7 @@ export interface SupermemoryForkedRecall {
 }
 
 /** A subagent's alias of its parent's state; see {@link SupermemorySessionState.aliasOf}. */
-export interface SupermemoryAliasOptions {
+interface SupermemoryAliasOptions {
 	session: AgentSession;
 	aliasOf: SupermemorySessionStateApi;
 }
@@ -610,7 +610,7 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted || generation !== this.#recallGeneration) return undefined;
 		if (profile.status === "rejected" && memories.status === "rejected") {
-			const error = String(profile.reason instanceof Error ? profile.reason.message : profile.reason);
+			const error = errorMessage(profile.reason);
 			logger.warn("Supermemory: recall failed", { error });
 			this.session.emitNotice("warning", `Memory recall failed: ${error}`, SUPERMEMORY_NOTICE_SOURCE);
 			// A failed recall still consumes the first turn: a later success would change the cached system prompt.
@@ -652,9 +652,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 	 * never does) and only with `autoRecall` on. Fails open: no match, an abort or an error
 	 * returns `undefined`; compaction waits at most `supermemory.recallTimeoutMs`.
 	 */
-	async recallForCompaction(messages: HindsightMessage[], signal?: AbortSignal): Promise<string | undefined> {
+	async recallForCompaction(userTurn: string | undefined, signal?: AbortSignal): Promise<string | undefined> {
 		if (this.aliasOf || !this.automatic || this.#disposed || !this.#config.autoRecall) return undefined;
-		const query = messages.findLast(message => message.role === "user")?.content.trim();
+		const query = userTurn?.trim();
 		if (!query) return undefined;
 		try {
 			// Redact before cutting, as for first-turn recall.

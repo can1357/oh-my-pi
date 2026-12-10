@@ -139,27 +139,23 @@ export function flattenMessagesForRecall(messages: AgentMessage[]): HindsightMes
 	const out: HindsightMessage[] = [];
 	for (const msg of messages) {
 		if (msg.role === "user") {
-			const content = msg.content;
-			if (typeof content === "string") {
-				if (hasSubstantiveContent(content)) out.push({ role: "user", content });
-				continue;
-			}
-			if (Array.isArray(content)) {
-				const text = content
-					.filter((b): b is { type: "text"; text: string } => !!b && (b as { type?: unknown }).type === "text")
-					.map(b => b.text)
-					.join("\n");
-				if (hasSubstantiveContent(text)) out.push({ role: "user", content: text });
-			}
-			continue;
-		}
-		if (msg.role === "assistant") {
-			const text = msg.content
-				.filter((b): b is { type: "text"; text: string } => b.type === "text")
-				.map(b => b.text)
-				.join("\n");
-			if (hasSubstantiveContent(text)) out.push({ role: "assistant", content: text });
+			const content = extractUserText(msg);
+			if (hasSubstantiveContent(content)) out.push({ role: "user", content });
+		} else if (msg.role === "assistant") {
+			const content = extractAssistantText(msg);
+			if (hasSubstantiveContent(content)) out.push({ role: "assistant", content });
 		}
 	}
 	return out;
+}
+
+/** Text of the latest substantive user turn in `messages`, counting a user-invoked `/skill:` or collab prompt. */
+export function latestUserTurnText(messages: readonly AgentMessage[]): string | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i]!;
+		if (msg.role !== "user" && !(msg.role === "custom" && isUserTurnInitiator(msg))) continue;
+		const text = extractUserText(msg);
+		if (hasSubstantiveContent(text)) return text;
+	}
+	return undefined;
 }

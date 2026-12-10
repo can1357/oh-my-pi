@@ -339,6 +339,20 @@ describe("supermemoryBackend", () => {
 			expect(query).not.toContain("sm-synthetic-key");
 		});
 
+		it("recalls for a user-invoked /skill: turn that is the latest user turn", async () => {
+			const { search } = spyRecall();
+			const session = makeSession();
+			await start(session);
+			const messages = [
+				...compacted,
+				{ role: "assistant", content: [{ type: "text", text: "build answer" }] },
+				{ role: "custom", customType: "skill-prompt", attribution: "user", display: true, content: "review the deploy script" },
+				{ role: "custom", customType: "skill-prompt", attribution: "agent", display: true, content: "agent redirect" },
+			];
+			await supermemoryBackend.preCompactionContext!(messages as never, session.settings, session as never);
+			expect(search.mock.calls[0]?.[1]?.query).toBe("review the deploy script");
+		});
+
 		it("recalls nothing without a key, with autoRecall off, or for a subagent", async () => {
 			const { search } = spyRecall();
 			const off = makeSession({ settings: { "supermemory.autoRecall": false } });

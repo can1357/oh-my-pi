@@ -6,13 +6,13 @@
  * `supermemory.*` edits re-apply the whole backend (no `applySettings` hook), which
  * rebuilds the state, memory tools, and prompt.
  */
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, prompt } from "@oh-my-pi/pi-utils";
+import { latestUserTurnText } from "../hindsight/transcript";
 import type { MemoryBackend, MemoryBackendSearchResult, MemoryBackendStartOptions } from "../memory-backend/types";
 import supermemoryInstructions from "../prompts/system/supermemory-instructions.md" with { type: "text" };
 import { SupermemoryClient } from "./client";
 import { isSupermemoryConfigured, loadSupermemoryConfig, resolveSupermemoryNamespace } from "./config";
 import { SupermemorySessionState } from "./state";
-import { flattenMessagesForRecall } from "../hindsight/transcript";
 
 const NOT_INITIALISED = "Supermemory backend is not initialised for this session.";
 
@@ -96,7 +96,7 @@ export const supermemoryBackend: MemoryBackend = {
 		if (!isSupermemoryConfigured(loadSupermemoryConfig(settings))) return undefined;
 		const state = session?.getSupermemorySessionState();
 		if (!state) return undefined;
-		return await state.recallForCompaction(flattenMessagesForRecall(messages), signal);
+		return await state.recallForCompaction(latestUserTurnText(messages), signal);
 	},
 
 	async clear(_agentDir, _cwd, session): Promise<void> {
@@ -153,7 +153,7 @@ export const supermemoryBackend: MemoryBackend = {
 				})),
 			};
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = errorMessage(error);
 			logger.warn("Supermemory: search failed", { error: message });
 			return { backend: "supermemory", query, count: 0, items: [], message };
 		}
@@ -169,7 +169,7 @@ export const supermemoryBackend: MemoryBackend = {
 			});
 			return { backend: "supermemory", stored: 1, ids: [document.id], queued: document.status === "queued" };
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = errorMessage(error);
 			logger.warn("Supermemory: save failed", { error: message });
 			return { backend: "supermemory", stored: 0, message };
 		}
