@@ -3,6 +3,8 @@
 provider "venice" {
 	default-model "llama-3.3-70b"
 	env "VENICE_API_KEY"
+	// Venice web search (`/augment/search`) on the same API key.
+	web-search "venice"
 	discovery label="Venice" allow-unauthenticated=#true
 
 	class "qwen" {

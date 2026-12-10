@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added native web search for Venice models through Venice's search API, on the selected model's Venice key ([#22108](https://github.com/can1357/oh-my-pi/pull/22108) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

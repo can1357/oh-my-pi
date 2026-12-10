@@ -34,4 +34,10 @@ describe("hosted web search follows model lineage and transport", () => {
 		const model = proxy("claude-opus-4-5", "anthropic-messages", { webSearchModel: "claude-3-5-haiku" });
 		expect(model.webSearchModel).toBe("claude-haiku-4-5");
 	});
+
+	it.each<[string, string, Api, WebSearchGrounding | undefined]>([
+		["venice", "venice-uncensored", "openai-completions", "venice"],
+	])("a %s model %s on %s grants %p", (provider, id, api, grounding) => {
+		expect(buildModel(spec(api, provider, id)).webSearch).toBe(grounding);
+	});
 });
