@@ -1291,6 +1291,152 @@ describe("imported tool calls", () => {
 			{ name: "Tasks", tasks: [{ content: "Fix", status: "in_progress" }] },
 		]);
 	});
+
+	it("reads newer Codex rollouts: turn items repeat no message, and a code-mode script becomes an eval cell", async () => {
+		const cwd = path.join(tempRoot, "codex-items");
+		const item = (value: Record<string, unknown>) => ({ type: "item_completed", turn_id: "t1", item: value });
+		const scriptOutput = (status: string, text: string) => [
+			{ type: "input_text", text: `Script ${status}\nWall time 0.3 seconds\nOutput:\n` },
+			{ type: "input_text", text },
+		];
+		const records: Array<[string, Record<string, unknown>]> = [
+			["session_meta", { id: "codex-items", cwd }],
+			["turn_context", { model: "gpt-6.1-sol" }],
+			["response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Play music\n" }] }],
+			["event_msg", item({ type: "UserMessage", id: "u1", content: [{ type: "text", text: "Play music\n" }] })],
+			["event_msg", item({ type: "Reasoning", id: "rs_1", summary_text: ["Find a player"], raw_content: [] })],
+			[
+				"response_item",
+				{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "Find a player" }] },
+			],
+			["event_msg", item({ type: "AgentMessage", id: "msg_1", content: [{ type: "Text", text: "Looking." }] })],
+			[
+				"response_item",
+				{ type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Looking." }] },
+			],
+			[
+				"response_item",
+				{
+					type: "custom_tool_call",
+					call_id: "script",
+					name: "exec",
+					input: 'text(await tools.exec_command({cmd: "ls"}));',
+				},
+			],
+			[
+				"event_msg",
+				item({
+					type: "CommandExecution",
+					id: "exec-1",
+					command: ["/bin/zsh", "-lc", "ls"],
+					status: "completed",
+					aggregated_output: "a.mp3",
+					exit_code: 0,
+				}),
+			],
+			[
+				"event_msg",
+				item({
+					type: "McpToolCall",
+					id: "exec-2",
+					server: "codex_apps",
+					tool: "search",
+					arguments: { q: "lofi" },
+					status: "completed",
+					result: { content: [{ type: "text", text: "found" }] },
+				}),
+			],
+			["event_msg", item({ type: "Extension", kind: "web.search", id: "exec-3", query: "lofi girl" })],
+			[
+				"response_item",
+				{ type: "custom_tool_call_output", call_id: "script", output: scriptOutput("completed", "a.mp3") },
+			],
+			["response_item", { type: "custom_tool_call", call_id: "broken", name: "exec", input: "nope()" }],
+			[
+				"response_item",
+				{
+					type: "custom_tool_call_output",
+					call_id: "broken",
+					output: scriptOutput("failed", "ReferenceError: nope"),
+				},
+			],
+			// A turn item no response item holds: the only record of that reply.
+			["event_msg", item({ type: "AgentMessage", id: "msg_2", content: [{ type: "Text", text: "Playing now." }] })],
+		];
+		const file = await writeJsonl(
+			path.join(tempRoot, ".codex", "sessions", "rollout-codex-items.jsonl"),
+			records.map(([type, payload], ordinal) => ({
+				timestamp: new Date(Date.UTC(2026, 9, 21, 0, 0, ordinal)).toISOString(),
+				ordinal,
+				type,
+				payload,
+			})),
+		);
+		const manager = await new CodexSessionStore(path.join(tempRoot, ".codex")).load({
+			source: "codex",
+			id: "codex-items",
+			path: file,
+			cwd,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		const messages = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
+			.map(message =>
+				message.role === "toolResult"
+					? `result:${message.toolName}`
+					: message.role === "assistant"
+						? message.content.map(block => block.type).join("+")
+						: message.role,
+			);
+		expect(messages).toEqual([
+			"user",
+			"thinking",
+			"text",
+			"toolCall",
+			"result:eval",
+			"toolCall",
+			"result:eval",
+			"text",
+		]);
+		const [script, broken] = toolCalls(assistants(manager));
+		// A code-mode script replays as omp's own eval, not as Codex's `exec` custom tool.
+		expect(script).toEqual({
+			type: "toolCall",
+			id: "script",
+			name: "eval",
+			arguments: { language: "js", code: 'text(await tools.exec_command({cmd: "ls"}));' },
+		});
+		expect(broken?.name).toBe("eval");
+		const [ran, failed] = toolResults(manager);
+		expect(ran).toMatchObject({
+			isError: false,
+			content: [{ type: "text", text: "a.mp3" }],
+			details: {
+				cells: [
+					{
+						language: "js",
+						status: "complete",
+						durationMs: 300,
+						output: "a.mp3",
+						statusEvents: [
+							{ op: "run", cmd: "ls", code: 0, output: "a.mp3" },
+							{ op: "mcp__codex_apps_search", chars: 5 },
+							{ op: "web_search", query: "lofi girl" },
+						],
+					},
+				],
+			},
+		});
+		expect(failed).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: "ReferenceError: nope" }],
+			details: { isError: true, cells: [{ status: "error" }] },
+		});
+		expect(failed?.details).not.toHaveProperty("cells.0.statusEvents");
+	});
 });
 
 it("lists foreign sessions recorded in the launch folder first, every session behind Tab", async () => {
