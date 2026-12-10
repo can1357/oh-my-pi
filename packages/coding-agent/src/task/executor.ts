@@ -11,7 +11,7 @@ import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, Tool, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -38,6 +38,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import subagentContextSwitchPrompt from "../prompts/system/subagent-context-switch.md" with { type: "text" };
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
@@ -487,6 +488,18 @@ export function collectIrcPeerRoster(
 	return { peers, parkedCount, omittedCount };
 }
 
+const SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE = "subagent-context-switch";
+
+/** Parent transcript & prompt-cache snapshot for a context-inheriting subagent. */
+export interface ParentContextFork {
+	sourceSessionFile: string;
+	throughEntryId?: string;
+	systemPrompt: string[];
+	ownerTools: Tool[];
+	providerPromptCacheKey?: string;
+	taskPromptCacheKey?: string;
+}
+
 /** Options for subagent execution */
 export interface ExecutorOptions {
 	backgroundLifecycle?: CreateAgentSessionOptions["backgroundLifecycle"];
@@ -520,6 +533,11 @@ export interface ExecutorOptions {
 	 * the session did not start with a plan (or while plan mode is still active).
 	 */
 	planReference?: { path: string; content: string };
+	/**
+	 * Parent transcript & prompt-cache snapshot for context-inheriting subagents
+	 * (`inheritContext: "current" | "plan" | "checkpoint"`).
+	 */
+	parentContextFork?: ParentContextFork;
 	/** Pre-set UI label (e.g. eval bridge label). When absent, a tiny-model label is generated from the assignment. */
 	description?: string;
 	index: number;
@@ -5048,6 +5066,7 @@ interface SubagentSessionSpec {
 		| "resolveServiceTierByFamily"
 		| "onFirstChatDispatch"
 	>;
+	parentContextFork?: ParentContextFork;
 	prompt: SubagentPromptInputs;
 }
 
@@ -5063,6 +5082,31 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
 	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
 }
 
+function renderSubagentSystemPrompt(
+	inputs: SubagentPromptInputs,
+	workPoolYieldItems: readonly WorkPoolYieldItem[],
+	ircRoster: IrcPeerRosterData | undefined,
+	omitPlanReference = false,
+): string {
+	return prompt.render(subagentSystemPromptTemplate, {
+		agent: inputs.agentSystemPrompt,
+		context: inputs.context,
+		planReference: omitPlanReference ? "" : inputs.planReference,
+		planReferencePath: omitPlanReference ? "" : inputs.planReferencePath,
+		worktree: inputs.worktree,
+		cwd: inputs.cwd,
+		structured: inputs.structured,
+		outputSchema: inputs.outputSchema,
+		outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+		pendingJobs: inputs.pendingJobs,
+		workPoolYieldItems,
+		ircPeers: ircRoster?.peers ?? [],
+		ircParkedCount: ircRoster?.parkedCount ?? 0,
+		ircOmittedCount: ircRoster?.omittedCount ?? 0,
+		ircSelfId: inputs.ircEnabled ? inputs.id : "",
+	});
+}
+
 function buildSubagentSessionOptions(
 	spec: SubagentSessionSpec,
 	settings: Settings,
@@ -5076,8 +5120,15 @@ function buildSubagentSessionOptions(
 	// subagent revived after `/mcp reload` must see the manager's current tools.
 	const mcpTools = mcpFollower?.proxyTools() ?? [];
 	const customTools = spec.options.customTools ?? [];
+	const fork = spec.parentContextFork;
 	return {
 		...spec.options,
+		...(fork
+			? {
+					providerPromptCacheKey: fork.providerPromptCacheKey,
+					taskPromptCacheKey: fork.taskPromptCacheKey,
+				}
+			: {}),
 		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
 		mcpToolScope: mcpFollower?.scope,
 		syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
@@ -5089,45 +5140,31 @@ function buildSubagentSessionOptions(
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
-		systemPrompt: defaultPrompt => {
-			// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
-			// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
-			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
-			// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
-			// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
-			const ircRoster = !inputs.ircEnabled
-				? undefined
-				: inputs.reviving && inputs.ircRoster
-					? inputs.ircRoster
-					: (heldIrcRoster(inputs, defaultPrompt) ??
-						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
-				agent: inputs.agentSystemPrompt,
-				context: inputs.context,
-				planReference: inputs.planReference,
-				planReferencePath: inputs.planReferencePath,
-				worktree: inputs.worktree,
-				cwd: inputs.cwd,
-				structured: inputs.structured,
-				outputSchema: inputs.outputSchema,
-				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
-				pendingJobs: inputs.pendingJobs,
-				// Read the live item set through the registry instead of capturing the session, which
-				// would pin its whole graph past park. A revive builds while the registry session is
-				// null, so it renders the cleared set rather than the launch-time pooled instructions.
-				workPoolYieldItems:
-					ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
-				ircPeers: ircRoster?.peers ?? [],
-				ircParkedCount: ircRoster?.parkedCount ?? 0,
-				ircOmittedCount: ircRoster?.omittedCount ?? 0,
-				ircSelfId: inputs.ircEnabled ? inputs.id : "",
-			});
-			if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
-			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
-			// `<project-context>` block so spawns of the same agent share the static
-			// prompt prefix as a cache hit.
-			return [...defaultPrompt, subagentPrompt];
-		},
+		systemPrompt: fork
+			? [...fork.systemPrompt]
+			: defaultPrompt => {
+					// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
+					// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
+					// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
+					// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
+					// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
+					const ircRoster = !inputs.ircEnabled
+						? undefined
+						: inputs.reviving && inputs.ircRoster
+							? inputs.ircRoster
+							: (heldIrcRoster(inputs, defaultPrompt) ??
+								collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
+					const subagentPrompt = renderSubagentSystemPrompt(
+						inputs,
+						ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
+						ircRoster,
+					);
+					if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
+					// Per-spawn text (context, worktree, IRC roster) goes after the trailing
+					// `<project-context>` block so spawns of the same agent share the static
+					// prompt prefix as a cache hit.
+					return [...defaultPrompt, subagentPrompt];
+				},
 	};
 }
 
@@ -5224,6 +5261,8 @@ interface WarmReviveCapture {
 	 * fresh manager the reviver opens from disk.
 	 */
 	pendingCacheCandidate: string | undefined;
+	/** Compacted variant of the context-switch notice, re-injected if auto-compaction drops it after revive. */
+	compactedContextSwitchNotice?: string;
 }
 
 /** Keeps `capture.pendingCacheCandidate` current with `session`'s manager stash until it is disposed. */
@@ -5236,6 +5275,33 @@ function trackSubagentPendingCandidate(session: AgentSession, capture: WarmReviv
 		capture.pendingCacheCandidate =
 			manager.getHeader()?.taskPromptCacheKey === undefined ? manager.getTaskSiblingCandidate() : undefined;
 	});
+}
+
+function installSubagentContextSwitchCompactionGuard(session: AgentSession, compactedNotice: string): void {
+	const unsubscribe = session.subscribe(event => {
+		if (event.type !== "auto_compaction_end" || !event.result || event.aborted) return;
+		const hasNotice = session.agent.state.messages.some(
+			message => message.role === "custom" && message.customType === SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE,
+		);
+		if (!hasNotice) {
+			session.sessionManager.appendCustomMessageEntry(
+				SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE,
+				compactedNotice,
+				false,
+				undefined,
+				"agent",
+			);
+			session.agent.appendMessage({
+				role: "custom",
+				customType: SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE,
+				content: compactedNotice,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+		}
+	});
+	session.addDisposer(unsubscribe);
 }
 
 /** Keeps `capture.settings` current with `session`'s overlay writes until the session is disposed. */
@@ -5393,6 +5459,12 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
 				filterActiveTools: withoutParentOwnedTools,
 			});
+			if (capture.spec.parentContextFork) {
+				revived.agent.inheritToolDescriptions(capture.spec.parentContextFork.ownerTools);
+			}
+			if (capture.compactedContextSwitchNotice) {
+				installSubagentContextSwitchCompactionGuard(revived, capture.compactedContextSwitchNotice);
+			}
 			await replayRevivedAgentStart(revived);
 		} finally {
 			capture.spec.prompt.reviving = false;
@@ -5905,14 +5977,36 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				refused = true;
 				throw new AgentIdOwnedError(id);
 			}
-			const sessionManagerPromise = sessionFile
-				? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
-						initialCwd: effectiveCwd,
-						parentSession: options.sessionFile ?? undefined,
-						forkTrigger: "task",
-						suppressBreadcrumb: true,
-					})
-				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
+			const parentFork = options.parentContextFork;
+			if (parentFork && !sessionFile) {
+				throw new Error("inheritContext requires a persisted subagent session file.");
+			}
+			const sessionManagerPromise =
+				sessionFile && parentFork
+					? SessionManager.forkFrom(
+							parentFork.sourceSessionFile,
+							effectiveCwd,
+							path.dirname(sessionFile),
+							options.sessionStorage,
+							{
+								trigger: "task",
+								copyArtifacts: false,
+								suppressBreadcrumb: true,
+								sessionFile,
+								resetInheritedCost: true,
+								repairInterruptedTail: true,
+								throughEntryId: parentFork.throughEntryId,
+								additionalDirectories: worktree !== undefined ? [] : undefined,
+							},
+						)
+					: sessionFile
+						? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
+								initialCwd: effectiveCwd,
+								parentSession: options.sessionFile ?? undefined,
+								forkTrigger: "task",
+								suppressBreadcrumb: true,
+							})
+						: Promise.resolve(SessionManager.inMemory(effectiveCwd));
 			// Setup below can fail before this promise's consumption boundary.
 			// Observe rejection immediately while preserving it for the later await.
 			sessionManagerPromise.catch(() => {});
@@ -6151,6 +6245,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRenders: new Map(),
 					reviving: false,
 				},
+				parentContextFork: parentFork,
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
@@ -6198,7 +6293,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// request on an opted-in model persists it to the header so fork and
 				// reopen keep it. An empty parent lineage derives no candidate:
 				// ":<agent>" would coalesce every such parent onto one family.
-				if (options.parentPromptCacheKey) {
+				if (!parentFork && options.parentPromptCacheKey) {
 					sessionManager.setTaskSiblingCandidate(`${options.parentPromptCacheKey}:${agent.name}`);
 				}
 			} catch (err) {
@@ -6215,7 +6310,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// The SDK records a new session's initial model as the default role.
 			// Pin the child's own chain so a parent default sharing that model
 			// cannot steal its fallback routing. Resumed history keeps its role.
-			if (
+			if (parentFork) {
+				const persistedModel = session.model ?? model;
+				if (persistedModel) {
+					sessionManager.appendModelChange(
+						formatModelStringWithRouting(persistedModel),
+						retryFallbackRole ?? "default",
+					);
+				}
+				if (effectiveThinkingLevel !== undefined || session.thinkingLevel !== undefined) {
+					sessionManager.appendThinkingLevelChange(session.thinkingLevel, session.configuredThinkingLevel());
+				}
+			} else if (
 				!hasExistingModelRole &&
 				retryFallbackRole &&
 				model &&
@@ -6273,8 +6379,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// except under prewalk, whose plan nudge + todo gate require the
 			// subagent to commit its own todo list before the hand-off.
 			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
+			let reviveCapture: WarmReviveCapture | undefined;
 			if (sessionFile !== null) {
-				const reviveCapture: WarmReviveCapture = {
+				reviveCapture = {
 					sessionFile,
 					sessionStorage: sessionManager.getStorage(),
 					spec: sessionSpec,
@@ -6409,6 +6516,59 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						{ triggerTurn: false },
 					);
 				}
+			}
+			if (parentFork) {
+				session.agent.inheritToolDescriptions(parentFork.ownerTools);
+				if (session.getTodoPhases().length > 0) {
+					session.commitTodoPhases([]);
+				}
+				const enabledTools = session.getEnabledToolNames();
+				const ircRoster = sessionSpec.prompt.ircEnabled
+					? collectIrcPeerRoster(AgentRegistry.global(), id, sessionSpec.prompt.ircRoot.sessionFile)
+					: undefined;
+				const subagentContract = renderSubagentSystemPrompt(
+					sessionSpec.prompt,
+					options.workPoolYieldItems ?? [],
+					ircRoster,
+					!options.planReference,
+				);
+				const switchNotice = prompt.render(subagentContextSwitchPrompt, {
+					name: id,
+					isolated: worktree !== undefined,
+					worktree: worktree ?? "",
+					todoTool: enabledTools.includes("todo"),
+					waitTool: enabledTools.includes("wait"),
+					subagentContract,
+					compacted: false,
+				});
+				const compactedNotice = prompt.render(subagentContextSwitchPrompt, {
+					name: id,
+					isolated: worktree !== undefined,
+					worktree: worktree ?? "",
+					todoTool: enabledTools.includes("todo"),
+					waitTool: enabledTools.includes("wait"),
+					subagentContract,
+					compacted: true,
+				});
+				if (reviveCapture) {
+					reviveCapture.compactedContextSwitchNotice = compactedNotice;
+				}
+				sessionManager.appendCustomMessageEntry(
+					SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE,
+					switchNotice,
+					false,
+					undefined,
+					"agent",
+				);
+				session.agent.appendMessage({
+					role: "custom",
+					customType: SUBAGENT_CONTEXT_SWITCH_CUSTOM_TYPE,
+					content: switchNotice,
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				});
+				installSubagentContextSwitchCompactionGuard(session, compactedNotice);
 			}
 
 			readyAt = performance.now();

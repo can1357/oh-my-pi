@@ -1136,6 +1136,8 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
+export type ContextForkAnchor = "current" | "plan" | "checkpoint";
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -5137,6 +5139,52 @@ export class SessionManager {
 	}
 
 	/**
+	 * Latest `mode_change` entry marking plan approval (`mode === "none"` with `approvedPlanFilePath`),
+	 * used as a clean tree-fork anchor for subagents that inherit pre-approval exploration context through the plan approval entry.
+	 */
+	getPlanApprovedEntryId(): string | undefined {
+		const branch = this.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "mode_change") continue;
+			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
+			if (typeof entry.data?.approvedPlanFilePath === "string") {
+				return entry.id;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Pre-rewind leaf ID recorded by the most recent `rewind` (`branch_summary.details.exploredLeafId`),
+	 * allowing a subagent to fork the explored branch even after the parent rewound its own active leaf.
+	 */
+	getLastCheckpointExploredLeafId(): string | undefined {
+		const branch = this.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "branch_summary") continue;
+			const details = entry.details;
+			if (details && typeof details === "object" && "exploredLeafId" in details) {
+				const exploredLeafId = details.exploredLeafId;
+				if (typeof exploredLeafId === "string" && exploredLeafId.length > 0 && this.#index.has(exploredLeafId)) {
+					return exploredLeafId;
+				}
+			}
+		}
+		return undefined;
+	}
+
+	/** Resolve a named context-fork anchor (`current`, `plan`, or `checkpoint`) to an entry ID in this tree. */
+	resolveContextForkEntryId(anchor: ContextForkAnchor): string | undefined {
+		if (anchor === "current") return this.getLeafId() ?? undefined;
+		if (anchor === "plan") return this.getPlanApprovedEntryId();
+		return this.getLastCheckpointExploredLeafId();
+	}
+
+	/**
 	 * Fork a session into the current project directory: copy history from another
 	 * session file while creating a fresh session file in this sessionDir.
 	 *
@@ -5160,6 +5208,10 @@ export class SessionManager {
 			repairInterruptedTail?: boolean;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
+			/** Slice the forked history to the linear branch from root through this entry ID. */
+			throughEntryId?: string;
+			/** Override inherited additional workspace directories (e.g. `[]` for isolated worktrees). */
+			additionalDirectories?: readonly string[];
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -5176,10 +5228,17 @@ export class SessionManager {
 			throw err;
 		}
 		migrateToCurrentVersion(sourceEntries);
-		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		let history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
+		if (options?.throughEntryId) {
+			manager.#index.rebuild(history);
+			if (!manager.#index.has(options.throughEntryId)) {
+				throw new Error(`Fork anchor entry ${options.throughEntryId} not found in ${sourcePath}`);
+			}
+			history = manager.#index.pathTo(options.throughEntryId);
+		}
+		await resolveBlobRefsInEntries(history, manager.#blobs);
 		normalizeLoadedUsage(history);
 		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
 		manager.#resetToNewSession(
@@ -5198,7 +5257,11 @@ export class SessionManager {
 		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
 			? history.at(-1)?.id
 			: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
-		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
+		manager.#additionalDirectories = (
+			options?.additionalDirectories ??
+			sourceHeader?.additionalDirectories ??
+			[]
+		).filter(d => d !== path.resolve(cwd));
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
 		manager.#sessionName = manager.#header.title;

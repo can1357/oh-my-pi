@@ -9752,8 +9752,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		for (const entry of this.sessionManager.getBranch()) {
+		const branch = this.sessionManager.getBranch();
+		const inheritedThroughEntryId = this.sessionManager.getHeader()?.inheritedThroughEntryId;
+		const inheritedIds = inheritedThroughEntryId
+			? new Set(this.sessionManager.getBranch(inheritedThroughEntryId).map(e => e.id))
+			: undefined;
+		for (const entry of branch) {
 			if (entry.type === "message") messageCount++;
+			if (inheritedIds?.has(entry.id)) continue;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
 				pending = {
@@ -15162,16 +15168,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// The rewound turn's reply is the exploration branch's newest, so this records its prompt.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
+		const exploredLeafId = this.sessionManager.getLeafId();
+		const summaryDetails = {
+			startedAt: checkpointState.startedAt,
+			...(exploredLeafId ? { exploredLeafId } : {}),
+		};
 		this.#bash.withBranchTransition(() => {
 			try {
-				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
-					startedAt: checkpointState.startedAt,
-				});
+				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, summaryDetails);
 			} catch (error) {
 				logger.warn("Rewind branch checkpoint missing, falling back to root", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
+				this.sessionManager.branchWithSummary(null, report, summaryDetails);
 			}
 		});
 

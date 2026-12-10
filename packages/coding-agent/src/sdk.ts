@@ -2990,6 +2990,30 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (!model) return undefined;
 				return session.getPromptCacheKeyForModel(model) ?? session.agent.sessionId;
 			},
+			getParentContextForkSnapshot: async anchor => {
+				if (!session) return { error: "inheritContext requires an active parent session." };
+				const parentManager = session.sessionManager;
+				await parentManager.ensureOnDisk();
+				await parentManager.flush();
+				const sourceSessionFile = parentManager.getSessionFile();
+				if (!sourceSessionFile) return { error: "inheritContext requires a persisted parent session." };
+				const throughEntryId = parentManager.resolveContextForkEntryId(anchor);
+				if (anchor !== "current" && !throughEntryId) {
+					const label = anchor === "plan" ? "approved plan" : "rewind checkpoint";
+					return { error: `No ${label} anchor in this session; use inheritContext: "current" or omit it.` };
+				}
+				const taskPromptCacheKey = parentManager.getHeader()?.taskPromptCacheKey;
+				const providerPromptCacheKey =
+					session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? session.sessionId : undefined);
+				return {
+					sourceSessionFile,
+					throughEntryId,
+					systemPrompt: [...session.systemPrompt],
+					ownerTools: session.agent.normalizedTools(),
+					providerPromptCacheKey,
+					taskPromptCacheKey,
+				};
+			},
 			getPromptCacheEntry: () => session?.promptCacheEntry,
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),

@@ -30,10 +30,12 @@ import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import type { PlanModeState } from "../plan-mode/state";
+import type { ParentContextFork } from "../task/executor";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { ContextForkAnchor } from "../session/session-manager";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
@@ -390,6 +392,8 @@ export interface ToolSession {
 	getAgentSession?: () => AgentSessionHandle | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
+	/** Snapshot parent transcript & prompt-cache prefix for a context-inheriting subagent (`inheritContext`). */
+	getParentContextForkSnapshot?: (anchor: ContextForkAnchor) => Promise<ParentContextFork | { error: string }>;
 	/** Prompt cache entry the session's latest main-loop request wrote, while still current (see `AgentSession.promptCacheEntry`). */
 	getPromptCacheEntry?: () => PromptCacheEntry | undefined;
 	/** Whether something besides the current turn starts this agent's next one (see `AgentSession.hasWakeAfterTurn`). */
