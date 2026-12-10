@@ -108,7 +108,11 @@ export async function transcribeOpenAI(
 		{ signal: options.signal },
 	);
 
-	const body: unknown = await response.json();
+	return decodeTranscriptionResponse(model, await response.json());
+}
+
+/** Decode an OpenAI-shaped transcription body (`{ text, language?, duration?, segments?, words?, usage? }`). */
+export function decodeTranscriptionResponse(model: Model<Api>, body: unknown): TranscriptionResult {
 	const parsed = upstreamResponseSchema(body);
 	if (parsed instanceof type.errors) {
 		throw new AIError.ProviderResponseError(

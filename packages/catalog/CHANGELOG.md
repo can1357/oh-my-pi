@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))

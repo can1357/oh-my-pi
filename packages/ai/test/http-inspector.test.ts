@@ -66,6 +66,21 @@ describe("HTTP request dumps", () => {
 		expect(buildHttp400DumpPayload(dump, error, message).errorResponse).toEqual({ status: 400, message });
 	});
 
+	it("keeps recorded audio out of the dump without touching the sent body", () => {
+		const audio = { type: "input_audio", input_audio: { data: "UklGRgAAAAA=", format: "wav" } };
+		const body = {
+			model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+			messages: [{ role: "user", content: [audio, { type: "text", text: "Transcribe this audio." }] }],
+		};
+		const sent = structuredClone(body);
+		const payload = buildHttp400DumpPayload({ ...dump, body }, new HttpError(413, "too large"), "too large");
+		expect(JSON.stringify(payload)).not.toContain("UklGRgAAAAA=");
+		expect(payload.body).toMatchObject({
+			messages: [{ content: [{ input_audio: { format: "wav" } }, { text: "Transcribe this audio." }] }],
+		});
+		expect(body).toEqual(sent);
+	});
+
 	it.each(["x-api-key", "x-goog-api-key", "x-amz-security-token"])(
 		"redacts %s and URL queries but retains content type",
 		header => {

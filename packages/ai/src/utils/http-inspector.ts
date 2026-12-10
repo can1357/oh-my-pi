@@ -261,7 +261,34 @@ function sanitizeDump(dump: RawHttpRequestDump): RawHttpRequestDump {
 		...dump,
 		url: redactUrlQuery(dump.url),
 		headers: redactHeaders(dump.headers),
+		...(dump.body !== undefined && { body: redactInputAudio(dump.body) }),
 	};
+}
+
+/**
+ * Copy of `value` with the bytes of every OpenAI `input_audio` part replaced by a length marker:
+ * a dictation recording is user speech, not request shape, and must not land on disk. Subtrees
+ * without audio are shared, and the sent payload is never mutated.
+ */
+function redactInputAudio(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		let copy: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = redactInputAudio(value[index]);
+			if (item !== value[index]) (copy ??= value.slice())[index] = item;
+		}
+		return copy ?? value;
+	}
+	if (!value || typeof value !== "object") return value;
+	let copy: Record<string, unknown> | undefined;
+	for (const [key, item] of Object.entries(value)) {
+		const next =
+			key === "input_audio" && item && typeof item === "object" && "data" in item && typeof item.data === "string"
+				? { ...item, data: `[${item.data.length} base64 chars redacted]` }
+				: redactInputAudio(item);
+		if (next !== item) (copy ??= { ...value })[key] = next;
+	}
+	return copy ?? value;
 }
 
 /**

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `openrouter-transcriptions` (Kilo Gateway) and `openai-chat-transcribe` (audio-capable chat models) transcription runners ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+- HTTP 400/413 request dumps replace recorded `input_audio` data with a length marker ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
