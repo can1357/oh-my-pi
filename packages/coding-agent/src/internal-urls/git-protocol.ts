@@ -348,7 +348,7 @@ async function renderPatchSection(
 						"## Patch",
 						`Full patch (${formatBytes(patchBytes)}, ${lineCount} lines) saved to \`${artifactUrl}\`.`,
 						`- Search patch: \`grep(pattern="...", path="${artifactUrl}")\``,
-						`- Page lines: \`read(path="${artifactUrl}:1-200")\``,
+						`- Read patch: \`read(path="${artifactUrl}")\``,
 					],
 					notes: [`Full patch saved to ${artifactUrl}`],
 				};
