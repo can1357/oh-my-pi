@@ -88,7 +88,7 @@ export function validateGoalLaunch(args: Args, interactive: boolean): void {
 	if (!interactive) {
 		throw new CliUsageError("--goal requires an interactive terminal (not --print or --mode).");
 	}
-	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex) {
+	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex || args.fromAgy) {
 		throw new CliUsageError("--goal requires a fresh session (no resume, continue, fork, or import).");
 	}
 }
@@ -120,7 +120,15 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 	if (!interactive) {
 		throw new CliUsageError("--restore requires an interactive terminal (not --print or --mode).");
 	}
-	if (args.continue || args.fork || args.fromClaude || args.fromCodex || args.noSession || args.goal !== undefined) {
+	if (
+		args.continue ||
+		args.fork ||
+		args.fromClaude ||
+		args.fromCodex ||
+		args.fromAgy ||
+		args.noSession ||
+		args.goal !== undefined
+	) {
 		throw new CliUsageError(
 			"--restore resumes one existing session (no continue, fork, import, goal, or --no-session).",
 		);

@@ -51,6 +51,7 @@ it.each([
 	["--external-thinking", "externalThinking"],
 	["--from-claude", "fromClaude"],
 	["--from-codex", "fromCodex"],
+	["--from-agy", "fromAgy"],
 ] as const)("recognizes %s without consuming positional text", (flag, key) => {
 	expect(parseArgs([flag, "continue"])).toMatchObject({ [key]: true, messages: ["continue"], unrecognizedFlags: [] });
 });
