@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed tab changes and side panel requests arriving out of order after a reconnect, and reuse of debugger attachments Chrome already ended.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed
