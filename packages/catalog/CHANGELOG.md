@@ -13,7 +13,7 @@
 - Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
 ### Fixed
 
-- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history.
+- Gemini 3.5 Flash-Lite now reads snapcompact archives as plain text instead of image frames, avoiding severe recall loss on compacted history ([#22400](https://github.com/can1357/oh-my-pi/pull/22400) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.10] - 2026-12-09
 
