@@ -411,6 +411,42 @@ describe("TTSR stream buffers", () => {
 		const result = coordinator.afterToolCall({ toolCall } as AfterToolCallContext);
 		expect(result?.additionalContext).toContain("Test reminder");
 	});
+
+	it("delivers a once rule on the retry of a turn that errored before its tool ran", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const failed = assistantMessage([toolCall]);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(failed, JSON.stringify(toolCall.arguments)));
+		// The call completed streaming, so the rule matched it, but the provider failed the turn afterwards.
+		await coordinator.checkMessageUpdate(
+			update(failed, { type: "toolcall_end", contentIndex: 0, partial: failed as never, toolCall }),
+		);
+		coordinator.onAssistantMessageEnd({ ...failed, stopReason: "error" } as AssistantMessage);
+
+		const retried = { ...toolCall, id: "call-2" };
+		const retry = assistantMessage([retried]);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(retry, JSON.stringify(retried.arguments)));
+		coordinator.onAssistantMessageEnd({ ...retry, stopReason: "toolUse" } as AssistantMessage);
+
+		expect(coordinator.afterToolCall({ toolCall: retried } as AfterToolCallContext)?.additionalContext).toContain(
+			"Test reminder",
+		);
+	});
 });
 
 /**

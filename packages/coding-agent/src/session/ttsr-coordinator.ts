@@ -258,7 +258,7 @@ export class TtsrCoordinator {
 
 		this.#emitTriggerOnce(matchContext, matches);
 		if (!this.#shouldInterrupt(matches, matchContext)) {
-			this.#addPerToolInjections(toolCallId, matches, { markInjected: false });
+			this.#addPerToolInjections(toolCallId, matches);
 			return undefined;
 		}
 
@@ -501,11 +501,12 @@ export class TtsrCoordinator {
 		return id.length > 0 ? id : undefined;
 	}
 
-	#addPerToolInjections(
-		toolCallId: string,
-		rules: Rule[],
-		{ markInjected = true }: { markInjected?: boolean } = {},
-	): void {
+	/**
+	 * Buckets non-interrupting matches on the tool call they belong to. Repeat memory is committed only when
+	 * {@link #buildToolReminder} delivers the reminder: a turn that ends aborted or errored (a rate limit, say)
+	 * drops the bucket, and its retry must still be able to deliver the rule.
+	 */
+	#addPerToolInjections(toolCallId: string, rules: Rule[]): void {
 		const bucket = this.#perToolInjections.get(toolCallId) ?? [];
 		const seen = new Set(bucket.map(rule => rule.name));
 		const claimedElsewhere = new Set<string>();
@@ -522,7 +523,6 @@ export class TtsrCoordinator {
 		}
 		if (bucket.length === 0) return;
 		this.#perToolInjections.set(toolCallId, bucket);
-		if (markInjected && newlyAdded.length > 0) this.#manager?.markInjectedByNames(newlyAdded);
 	}
 
 	#markInjected(ruleNames: string[], deliveryTurn?: number): void {
