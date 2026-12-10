@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import {
+	errorMessage,
 	type FileLockHandle,
 	getComposerCacheDbPath,
 	getCustomSessionFilesDir,
@@ -435,8 +436,8 @@ export async function moveProject(
 	if (!virtual) await requireAbsent(to);
 	if (relativePathWithinNormalizedRoot(from, to) !== null)
 		throw new CliUsageError("Cannot move a directory into itself");
-	if (!virtual && info && (await fs.promises.stat(parent)).dev !== info.dev)
-		throw new CliUsageError("Source and destination must be on the same filesystem");
+	// rename(2) cannot cross filesystems: such a move copies the tree and deletes the source once committed.
+	const crossDevice = !virtual && info !== undefined && (await fs.promises.stat(parent)).dev !== info.dev;
 	const roots = [{ from, to }];
 	if (given !== from) roots.push({ from: given, to });
 	const rebase: MapPath = value => {
@@ -575,6 +576,20 @@ export async function moveProject(
 			if (!indexLock) throw new CliUsageError("OMP transcript indexing is in progress; retry shortly");
 			locks.push(indexLock);
 		}
+		// The copy lands beside the destination so publishing it stays an atomic rename.
+		let tree = from;
+		if (crossDevice) {
+			const dir = await fs.promises.mkdtemp(path.join(parent, ".omp-mv-"));
+			scratch.push(dir);
+			tree = path.join(dir, "tree");
+			await fs.promises.cp(from, tree, {
+				recursive: true,
+				preserveTimestamps: true,
+				verbatimSymlinks: true,
+				errorOnExist: true,
+				force: false,
+			});
+		}
 		using db = new Database(":memory:");
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		for (const [schema, file] of stores) {
@@ -587,6 +602,7 @@ export async function moveProject(
 			marker,
 			JSON.stringify({
 				roots,
+				...(tree !== from && { copy: tree }),
 				buckets: renames,
 				merges,
 				edits: edits.map(({ file, target, backup }) => ({ file, target, backup })),
@@ -594,11 +610,28 @@ export async function moveProject(
 			{ flag: "wx", mode: 0o600 },
 		);
 		for (const edit of edits) await publishEdit(edit, undo);
+		if (tree !== from) {
+			// The copy predates the edits just published inside the source tree; carry them over.
+			for (const { target } of edits) {
+				const moved = rebase(target);
+				if (moved !== target)
+					await fs.promises.cp(target, path.join(tree, path.relative(to, moved)), { preserveTimestamps: true });
+			}
+		}
 		for (const move of renames) await publishRename(move, undo);
 		for (const move of merges) await publishMerge(move, undo);
-		if (!virtual) await publishRename(roots[0], undo);
+		if (!virtual) await publishRename({ from: tree, to }, undo);
 		db.run("COMMIT");
+		// Committed: nothing past this point may roll back.
+		undo.length = 0;
 		movedPath = moveFile;
+		if (tree !== from) {
+			try {
+				await fs.promises.rm(from, { recursive: true });
+			} catch (err) {
+				throw new CliUsageError(`Moved to ${to}, but could not remove ${from}: ${errorMessage(err)}`);
+			}
+		}
 		return to;
 	} catch (err) {
 		const errors: unknown[] = [];
@@ -616,7 +649,10 @@ export async function moveProject(
 				`Move could not be rolled back; originals remain in ${scratch.join(", ")}`,
 			);
 		}
-		if (hasFsCode(err, "EXDEV")) throw new CliUsageError("Source and destination must be on the same filesystem");
+		if (hasFsCode(err, "EXDEV"))
+			throw new CliUsageError(
+				"Source and destination are on different mounts; move the directory yourself, then run `omp mv --virtual`",
+			);
 		throw err;
 	} finally {
 		try {
