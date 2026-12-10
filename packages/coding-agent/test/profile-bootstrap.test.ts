@@ -31,10 +31,22 @@ describe("extractProfileFlags", () => {
 		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName });
 	});
 
-	it.each([[["--resume", "id"]], [["--resume"]], [["--resume", ""]], [["--list-models", "@models.txt"]]])(
-		"preserves optional-value arguments before a profile (%j)",
-		argv =>
-			expect(extractProfileFlags([...argv, ...profile])).toEqual({ argv, profile: "work", aliasName: undefined }),
+	it.each<[string[], string?]>([
+		[["--resume", "id"], "id"],
+		[["--resume"]],
+		[["--resume", ""]],
+		[["--session=/s.jsonl"], "/s.jsonl"],
+		// A later bare flag opens the picker, as in args.ts; a bare --restore keeps the session.
+		[["--session", "/s.jsonl", "--resume"]],
+		[["--session", "/s.jsonl", "--restore"], "/s.jsonl"],
+		[["--list-models", "@models.txt"]],
+	])("preserves optional-value arguments before a profile (%j)", (argv, resume = undefined) =>
+		expect(extractProfileFlags([...argv, ...profile])).toEqual({
+			argv,
+			profile: "work",
+			aliasName: undefined,
+			resume,
+		}),
 	);
 
 	it.each(["--print", "-p"])("recognizes value-less launch flag %s", flag => {

@@ -3,7 +3,7 @@
 use clap::Parser;
 
 use crate::{
-	host::{ProcContext, Process},
+	host::{LossyString, ProcContext, Process},
 	proc_match,
 };
 
@@ -11,7 +11,7 @@ use crate::{
 #[derive(Parser)]
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct PgrepCommand {
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 
@@ -30,10 +30,22 @@ mod tests {
 
 	#[cfg(unix)]
 	fn matching_process() -> std::process::Child {
-		std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.expect("spawn matching process")
+		crate::host::sleeper("30")
+	}
+
+	/// The shell now hands process builtins raw operand bytes: a non-UTF-8
+	/// pattern parses lossily instead of failing as a usage error.
+	#[test]
+	fn a_non_utf8_operand_parses_lossily() {
+		use clap::Parser as _;
+
+		#[cfg(unix)]
+		let pattern = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"caf\xe9".to_vec());
+		#[cfg(windows)]
+		let pattern = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x63, 0xD800]);
+		let parsed = PgrepCommand::try_parse_from([std::ffi::OsString::from("pgrep"), pattern])
+			.expect("a non-UTF-8 operand is not a usage error");
+		assert!(parsed.argv[0].ends_with('\u{FFFD}'), "{:?}", parsed.argv);
 	}
 
 	async fn execute(argv: &[&str]) -> (i32, String) {

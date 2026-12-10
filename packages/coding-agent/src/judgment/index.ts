@@ -24,6 +24,7 @@ import {
 	chatTextBackend,
 	checkBoxQuestions,
 	createNativeJudge,
+	idMap,
 	type ImageContent,
 	isGatewayCredentialsExhausted,
 	isJudgmentApi,
@@ -33,6 +34,7 @@ import {
 	nativeJudgmentSupportsImages,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentGatewayRoute,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type Model,
@@ -51,7 +53,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { type FittedImage, fitImage } from "../utils/image-resize";
@@ -927,8 +929,15 @@ export class ChainJudge implements Judge {
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
 			const judge = createNativeJudge(model, { apiKey, headers });
+			const registry = this.#deps.registry;
 			return withCandidateSignal(
-				nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt)),
+				nativeJudge(
+					judge,
+					model,
+					this.#deps.cache,
+					attempt => this.#report(attempt),
+					route => servedCatalogModel(registry, model, route),
+				),
 				signal,
 			);
 		}
@@ -1022,7 +1031,7 @@ function withCandidateSignal(judge: Judge, parent: AbortSignal | undefined): Jud
 
 /** `answers` reduced to the headline values a `model_usage` entry journals. */
 function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<string, JudgmentRecordAnswer> {
-	const journaled: Record<string, JudgmentRecordAnswer> = {};
+	const journaled: Record<string, JudgmentRecordAnswer> = idMap();
 	for (const id in answers) {
 		const answer = answers[id];
 		switch (answer.type) {
@@ -1044,20 +1053,45 @@ function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<str
 }
 
 /**
+ * The priced catalog model behind a gateway-reported route: the gateway-qualified id under the requested
+ * model's provider (`<gateway>/<provider>/<model>`), then the plain upstream `<provider>/<model>`.
+ * Entries without known pricing are skipped (zero rates count only when the catalog declares them, e.g. a
+ * free tier); `undefined` when none is priced.
+ */
+function servedCatalogModel(registry: ModelRegistry, requested: Model, route: JudgmentGatewayRoute): Model | undefined {
+	const qualified = `${route.provider}/${route.model}`;
+	const references: [string, string][] = [
+		[requested.provider, qualified],
+		[route.provider, route.model],
+	];
+	for (const [provider, id] of references) {
+		const served = registry.find(provider, id);
+		if (!served) continue;
+		const pricing = getModelPricingStatus(served);
+		if (pricing !== "unknown" && pricing !== "variable") return served;
+	}
+	return undefined;
+}
+
+/**
  * Native judgment backend. Questions already answered about the same state
  * under this model come from `cache`; only the rest reach the provider (none
  * when every answer is cached). Each call reports exactly one attempt — failed
  * requests included so the ledger shows why a judgment errored — carrying the
  * state's identity and the answers the provider produced. Most judgment
  * APIs report tokens only, so a response without a billed amount is priced from
- * the catalog model; a route that bills (OpenRouter) keeps its reported cost.
- * Attempts and results carry the catalog id, not the wire id the judge sends.
+ * the catalog model (the served one when a gateway reports routing to another
+ * model the catalog prices, else the requested one); a route that bills
+ * (OpenRouter) keeps its reported cost. An answer a gateway routed to another
+ * model is never cached. Attempts and results carry the catalog id, not the
+ * wire id the judge sends.
  */
 function nativeJudge(
 	judge: NativeJudge,
 	model: Model,
 	cache: JudgmentCache | undefined,
 	report: (attempt: JudgmentAttempt) => void,
+	servedModel: (route: JudgmentGatewayRoute) => Model | undefined,
 ): Judge {
 	const cacheModel = `${model.provider}/${model.id}`;
 	return {
@@ -1079,8 +1113,8 @@ function nativeJudge(
 							})),
 						};
 			const cached = cache?.lookup(cacheModel, cacheRequest);
-			const known = cached?.answers ?? {};
-			const pending: Questions = {};
+			const known = cached?.answers ?? idMap<Answer>();
+			const pending: Questions = idMap();
 			let questions = 0;
 			let pendingCount = 0;
 			for (const id in request.questions) {
@@ -1119,14 +1153,14 @@ function nativeJudge(
 						},
 						{
 							signal: options?.signal,
+							// Each request is priced at the model its own route reports, before a split judgment sums them.
+							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
 							onPartialUsage: usage => {
 								partial = usage;
 							},
 						},
 					);
 				} catch (error) {
-					// A split judgment that fails still billed the chunks that succeeded.
-					if (partial.cost.total === 0) calculateCost(model, partial);
 					report({
 						...attempt,
 						usage: partial,
@@ -1138,8 +1172,8 @@ function nativeJudge(
 					throw error;
 				}
 				duration = Date.now() - sentAt;
-				if (fresh.usage.cost.total === 0) calculateCost(model, fresh.usage);
-				if (cache && cached) cache.record(cacheModel, cached, pending, fresh);
+				// A routed answer came from whatever model the gateway chose this time; never cache it.
+				if (cache && cached && fresh.gatewayRoute === undefined) cache.record(cacheModel, cached, pending, fresh);
 			}
 			const usage = fresh?.usage ?? tokenUsage(0, 0);
 			report({
@@ -1150,7 +1184,7 @@ function nativeJudge(
 				duration,
 				judgment: fresh ? { ...judgment, answers: journaledAnswers(fresh.answers) } : judgment,
 			});
-			const answers: Record<string, Answer> = {};
+			const answers: Record<string, Answer> = idMap();
 			for (const id in request.questions) {
 				const answer = known[id] ?? fresh?.answers[id];
 				if (answer) answers[id] = answer;
@@ -1162,6 +1196,7 @@ function nativeJudge(
 				// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
 				answers: answers as JudgmentResult<Q>["answers"],
 				usage,
+				...(fresh?.gatewayRoute === undefined ? {} : { gatewayRoute: fresh.gatewayRoute }),
 			};
 		},
 	};

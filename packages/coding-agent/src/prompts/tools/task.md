@@ -1,4 +1,3 @@
-{% if asyncEnabled %}
 {% if batchEnabled %}
 Spawn `tasks[]` concurrently; IDs return immediately.
 {% else %}
@@ -7,14 +6,6 @@ Spawn one agent; ID returns immediately.
 {% if hasBlockingAgents %}
 BLOCKING agents return inline.
 {% endif %}
-{% else %}
-{% if batchEnabled %}
-Run `tasks[]` synchronously.
-{% else %}
-Run one agent synchronously.
-{% endif %}
-{% endif %}
-{% if asyncEnabled %}
 {% if structured or hasStructuredAgents %}
 
 # Results
@@ -22,7 +13,6 @@ Run one agent synchronously.
 {% endif %}
 
 {{asyncGuidance}}
-{% endif %}
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.

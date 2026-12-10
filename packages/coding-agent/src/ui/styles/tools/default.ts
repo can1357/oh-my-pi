@@ -13,14 +13,14 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { jsonRows } from "@oh-my-pi/pi-tui/term/painters/json";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { argsSummaryCells, visibleArgKeys } from "../../tools/args";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
 import { resultPictures } from "./file-common";
-import { expandHint, isActive, moreLinesHint, statusGlyph } from "./frame";
-import { jsonTreeRows } from "./json-tree";
+import { EXPANDED_JSON, expandHint, isActive, moreLinesHint, statusGlyph } from "./frame";
 import { defineToolLook, isExpanded, type ToolProps, toolProps } from "./look";
 
 /** Output lines a collapsed card shows before its hint. */
@@ -76,9 +76,9 @@ function bodyRows(card: DefaultCard, theme: Theme, content: number): string[] {
 	}
 	if (card.expanded && card.args !== undefined) {
 		rows.push("", theme.fg("dim", "Args"));
-		const tree = jsonTreeRows(theme, card.args, undefined, ["i", "__partialJson"]);
+		const tree = jsonRows(theme, card.args, { ...EXPANDED_JSON, hidden: ["i", "__partialJson"] });
 		for (const row of tree.rows) rows.push(truncate(row, content));
-		if (tree.truncated) rows.push(theme.fg("dim", "…"));
+		if (tree.cut) rows.push(theme.fg("dim", "…"));
 		rows.push("");
 	}
 	let output: string[] | undefined;

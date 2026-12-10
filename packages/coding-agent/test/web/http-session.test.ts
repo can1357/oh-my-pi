@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
 
@@ -222,17 +223,24 @@ it("skips the body when the caller rejects the final MIME type, retaining respon
 	expect(result.headers).toContainEqual({ name: "content-type", value: "Video/MP4; x-test=1" });
 });
 
-it("caps the response at maxBytes and reports whether bytes were discarded", async () => {
+it.each([
+	["gzip", gzipSync],
+	["deflate", deflateSync],
+	["br", brotliCompressSync],
+	["zstd", Bun.zstdCompressSync],
+] as const)("caps decoded %s responses at maxBytes", async (coding, compress) => {
+	const encoded = compress(Buffer.from("0123456789"));
 	using server = serve(request => {
-		const encoding = request.headers.get("accept-encoding");
-		return new Response("0123456789", { headers: { "x-request-encoding": encoding ?? "missing" } });
+		if (!request.headers.get("accept-encoding")?.split(", ").includes(coding)) {
+			return new Response(null, { status: 406 });
+		}
+		return new Response(encoded, { headers: { "content-encoding": coding } });
 	});
 	const session = new HttpSession();
 	const clipped = await session.request({ url: server.url.href, maxBytes: 4 });
 	expect(clipped.status).toBe(200);
 	expect(clipped.body?.toString()).toBe("0123");
 	expect(clipped.truncated).toBe(true);
-	expect(clipped.headers).toContainEqual({ name: "x-request-encoding", value: "identity" });
 
 	const complete = await session.request({ url: server.url.href, maxBytes: 10 });
 	expect(complete.body?.toString()).toBe("0123456789");

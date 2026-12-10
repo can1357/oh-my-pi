@@ -703,15 +703,35 @@ pub(super) fn spawn(
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
+	// A spare runs the program as an already started interpreter: nothing
+	// can apply limits, a terminal, tracking or a measuring helper before
+	// its start-up any more.
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match report {
-		Some(report) => {
+	let tracked = seccomp.is_some() || report.is_some();
+	#[cfg(not(target_os = "linux"))]
+	let tracked = false;
+	let warm = (shared.config.warm_python
+		&& !tracked
+		&& redirs.is_none()
+		&& ctty.is_none()
+		&& tty.is_none()
+		&& rlimits.is_empty()
+		&& place == Place::Session)
+		.then(|| warm::Job::new(path, argv, env, cwd))
+		.flatten()
+		.and_then(|job| warm::claim(shared, &job, &program, &fds))
+		.map(|pid| Ok((pid, Place::Session)));
+	#[cfg(target_os = "linux")]
+	let (launched, report) = match (warm, report) {
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
+		(None, Some(report)) => {
 			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
 		},
-		None => (direct(&fds), None),
+		(None, None) => (direct(&fds), None),
 	};
 	#[cfg(not(target_os = "linux"))]
-	let launched = direct(&fds);
+	let launched = warm.unwrap_or_else(|| direct(&fds));
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
@@ -1820,6 +1840,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}
@@ -2051,6 +2075,7 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+mod warm;
 
 /// Whether spawns can track their process tree's file changes.
 #[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]

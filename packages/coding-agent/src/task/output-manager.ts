@@ -12,10 +12,12 @@
  * collisions across repeated or nested task invocations.
  */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { isWindowsReservedBasename } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_STEM, JSONL_SUFFIX } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { cfgTaskCrossInstance } from "./settings";
 
@@ -25,8 +27,8 @@ import { cfgTaskCrossInstance } from "./settings";
  * Repeated allocations of a name, found without regard to letter case, get a
  * `-2`, `-3`, … suffix. The fixed entries of the session folder and the Windows
  * device names (`CON`, `NUL`, …) are taken for an id without a parent prefix. On
- * resume, scans existing output and child-session files (a nested manager, the
- * folder of its parent's children) so prior state is never overwritten.
+ * resume, scans local output and saved child transcripts (in the parent's
+ * folder for nested managers) so prior state is never overwritten.
  */
 export class AgentOutputManager {
 	#initialized = false;
@@ -39,6 +41,7 @@ export class AgentOutputManager {
 	readonly #taken = new Set<string>();
 	readonly #getArtifactsDir: () => string | null;
 	readonly #getSessionFile: (() => string | undefined) | undefined;
+	readonly #sessionStorage: SessionStorage | undefined;
 	readonly #parentPrefix: string | undefined;
 	readonly #settings: Settings | undefined;
 
@@ -47,13 +50,20 @@ export class AgentOutputManager {
 	 * @param options.parentPrefix The id of the agent whose children this manager names.
 	 * @param options.getSessionFile That agent's session file. Its children's transcripts are
 	 *   written in the file's path without `.jsonl`, so a nested manager scans that folder.
+	 * @param options.sessionStorage The backend holding child transcripts if they aren't local files.
 	 */
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; settings?: Settings },
+		options?: {
+			parentPrefix?: string;
+			getSessionFile?: () => string | undefined;
+			sessionStorage?: SessionStorage;
+			settings?: Settings;
+		},
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#getSessionFile = options?.getSessionFile;
+		this.#sessionStorage = customSessionStorage(options?.sessionStorage);
 		this.#parentPrefix = options?.parentPrefix;
 		this.#settings = options?.settings;
 		// Reserve the advisor transcript stem: a subagent allocated this id would
@@ -68,12 +78,12 @@ export class AgentOutputManager {
 	}
 
 	/**
-	 * Seed the taken-id set from output files already on disk so a resumed
+	 * Seed the taken-id set from existing artifacts and transcripts so a resumed
 	 * session never reuses a name that would clobber a prior subagent's output.
 	 */
 	async #ensureInitialized(): Promise<void> {
 		if (this.#initialized) return;
-		this.#initializing ??= this.#seedFromDisk();
+		this.#initializing ??= this.#seedFromArtifacts();
 		await this.#initializing;
 		this.#initialized = true;
 	}
@@ -85,7 +95,7 @@ export class AgentOutputManager {
 		return this.#getArtifactsDir();
 	}
 
-	async #seedFromDisk(): Promise<void> {
+	async #seedFromArtifacts(): Promise<void> {
 		const dir = this.#scanDir();
 		if (!dir) return;
 
@@ -93,8 +103,10 @@ export class AgentOutputManager {
 		try {
 			files = await fs.readdir(dir);
 		} catch {
-			return; // Directory doesn't exist yet
+			files = []; // The local artifact directory may not exist on this host yet.
 		}
+		const transcripts = this.#sessionStorage?.listFilesSync(dir, "*.jsonl");
+		if (transcripts) for (const transcript of transcripts) files.push(path.basename(transcript));
 
 		const prefix = this.#parentPrefix ? `${this.#parentPrefix}.` : "";
 		for (const file of files) {

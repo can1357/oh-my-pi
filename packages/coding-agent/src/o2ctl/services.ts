@@ -14,7 +14,18 @@ import {
 	serviceUnitLogPath,
 	stopService,
 } from "../launch/services";
+import { cfgLaunchEnabled } from "../tools/settings";
 import { usageError, usageHelp } from "./usage";
+
+/** Named launch/readiness is available in both host modes. */
+export function canLaunchNamed(session: ToolSession): boolean {
+	return cfgLaunchEnabled.get(session.settings) && (session.isToolActive?.("bash") ?? true);
+}
+
+/** Only an interactive host manages or adopts processes through the shell namespace. */
+export function canManageServices(session: ToolSession): boolean {
+	return session.backgroundLifecycle === "interactive" && canLaunchNamed(session);
+}
 
 /** `o2ctl services` usage lines, without the `usage:` lead. */
 export const SERVICES_USAGE: readonly string[] = [
@@ -68,13 +79,14 @@ export async function runServicesCommand(
 		case "add": {
 			const [name, target] = rest;
 			if (!name || !target || rest.length !== 2) return usage("services add takes a service name and a pid or %job");
-			const unit = await adoptService(session, name, targetPid(target, request), signal);
+			const { unit, retiredJobId } = await adoptService(session, name, targetPid(target, request), signal);
 			const output = await adoptedOutput(serviceUnitLogPath(unit));
 			const source =
 				output === undefined
 					? "no output: its stdout and stderr are not regular files"
 					: `output: ${output} (read proc://${name})`;
-			return { stdout: `${serviceStatus(unit)}\n${source}\n`, stderr: "", exitCode: 0 };
+			const adoption = retiredJobId ? `proc://${retiredJobId} adopted → service ${name}\n` : "";
+			return { stdout: `${serviceStatus(unit)}\n${adoption}${source}\n`, stderr: "", exitCode: 0 };
 		}
 		case "list":
 		case "ls": {
