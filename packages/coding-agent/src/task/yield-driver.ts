@@ -1,7 +1,7 @@
 /**
  * The `yield` rules a subagent run and a headless `--output-schema` run share: which calls end the run,
  * which background results supersede a recorded yield, and the reminder ladder that asks a model for the
- * yield it skipped. Not re-exported by any barrel: it is not part of the SDK.
+ * yield it skipped.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
@@ -50,7 +50,7 @@ export interface YieldReminderLoop {
 	budgetStop?: { requested(): boolean; wait(): Promise<void> };
 	/**
 	 * Sends one reminder and waits for its turn. `final` is the last reminder: `options` pin `toolChoice`
-	 * to `yield`, and the sender arms `session.forcedFinalYield` for that turn. A throw ends the ladder.
+	 * to `yield`, and `session.forcedFinalYield` is armed until `send` returns. A throw ends the ladder.
 	 */
 	send(reminder: string, options: PromptOptions, final: boolean): Promise<void>;
 }
@@ -84,6 +84,7 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 			budgetStop,
 			structured,
 		});
+		if (final) session.forcedFinalYield = true;
 		try {
 			await loop.send(
 				reminder,
