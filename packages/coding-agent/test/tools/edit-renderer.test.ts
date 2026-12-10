@@ -255,7 +255,7 @@ describe("edit tool card", () => {
 	});
 
 	it("counts extra sloppy sections in the streaming call header", () => {
-		const input = "*** Edit File: a.ts\n*** Find\nfoo\n*** Edit File: b.ts\n*** Find\nbar";
+		const input = "@@:open a.ts\n@@:find\nfoo\n@@:rep\n@@:open b.ts\n@@:find\nbar\n@@:rep";
 		const rendered = callText({ input }, { editMode: "sloppy" });
 		expect(rendered).toContain("a.ts");
 		expect(rendered).toContain("(+1 more)");
