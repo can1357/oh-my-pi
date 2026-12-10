@@ -156,6 +156,9 @@ export class TtsrCoordinator {
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
 		this.#toolStreams.clear();
+		// Buckets belong to the previous message's tool calls, which have all run or been skipped
+		// by now; one never delivered must not keep claiming its rules.
+		this.#perToolInjections.clear();
 	}
 
 	/** Advances repeat-gap tracking at turn end. */
@@ -585,8 +588,7 @@ export class TtsrCoordinator {
 	}
 
 	#queueDeferredInjectionIfNeeded(message: AssistantMessage): void {
-		// Only a `toolUse` or `stop` ending runs its tool calls; any other drops their reminders and claims.
-		if (message.stopReason !== "toolUse" && message.stopReason !== "stop") this.#perToolInjections.clear();
+		if (message.stopReason === "aborted" || message.stopReason === "error") this.#perToolInjections.clear();
 		if (this.#abortPending || this.#pendingInjections.length === 0) return;
 		if (message.stopReason === "aborted" || message.stopReason === "error") {
 			this.#pendingInjections = [];
