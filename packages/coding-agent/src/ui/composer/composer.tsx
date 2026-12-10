@@ -58,6 +58,7 @@ import {
 } from "@oh-my-pi/pi-tui/term/widgets/editor";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import {
 	flattenRichText,
@@ -82,6 +83,7 @@ import {
 	type ParseTypedRichTextOptions,
 } from "../../atoms";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../styles/composer";
 import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
@@ -128,6 +130,7 @@ import { type Addressee, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
 /**
@@ -136,6 +139,16 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  * ({@link Composer.addActionHandler}).
  */
 export const FOCUS_ACTION = "focus:";
+
+/** Action fired when the user dismisses the leading model-switch compaction atom (Backspace at offset 0 or click). */
+export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
+
+/** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
+export interface ComposerPendingCompaction {
+	readonly method: CompactionMethod;
+	readonly reason?: PendingIdleCompactionReason;
+	readonly targetTokens?: number;
+}
 
 /** Live state the composer shows (set by the app). */
 export interface ComposerState {
@@ -162,12 +175,32 @@ export interface ComposerState {
 	 * the input and Send reads Skip & send (`omp.composer.skip`).
 	 */
 	readonly skipsAsk?: boolean;
+	/**
+	 * Deferred model-switch compaction queued for the next user turn: shown as a leading atom
+	 * (`<spotlight> <64K` / `<shake> <64K`) that Backspace at offset 0 (or clicking it) cancels.
+	 */
+	readonly pendingCompaction?: ComposerPendingCompaction;
+}
+
+/** Format the pending compaction chip's optional budget label (`<64k`), omitting the method name (shown in tooltip). */
+export function formatPendingCompactionLabel(pending: ComposerPendingCompaction): string | undefined {
+	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
 	if (a.running !== b.running || a.btw !== b.btw || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
+	if (a.pendingCompaction !== b.pendingCompaction) {
+		if (
+			a.pendingCompaction === undefined ||
+			b.pendingCompaction === undefined ||
+			a.pendingCompaction.method !== b.pendingCompaction.method ||
+			a.pendingCompaction.reason !== b.pendingCompaction.reason ||
+			a.pendingCompaction.targetTokens !== b.pendingCompaction.targetTokens
+		)
+			return false;
+	}
 	if (a.shell === b.shell) return true;
 	return (
 		a.shell !== undefined &&
@@ -370,6 +403,11 @@ const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
 	btw: "Asks a /btw side question",
+};
+const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
+	bash: "bash",
+	python: "python",
+	btw: "question",
 };
 
 /** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
@@ -2338,6 +2376,7 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		const bindings = getKeybindings();
+		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
 		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
 			this.#stepHistory("redo");
@@ -2488,6 +2527,25 @@ export class Composer {
 		this.#onEdit({ from, to, text: "", cursor: from, len: text.length });
 		this.#killAction = { revision: this.#revision, cursor: this.#cursor() };
 		return true;
+	}
+
+	/**
+	 * Backspace (or backward word/line kill) at offset 0 with no selection dismisses the leading
+	 * pending model-switch compaction atom before it can fire on submit.
+	 */
+	#dismissPendingCompactionOnKey(key: KeyEvent, bindings: KeybindingsManager): boolean {
+		const state = this.#state.peek();
+		if (!state.pendingCompaction || state.shell || state.btw || state.tangent !== undefined || state.skipsAsk)
+			return false;
+		if (this.#cursor() !== 0) return false;
+		if (this.field.fieldSelection?.range(0) || this.#vim?.selection()) return false;
+		const isBackwardDelete =
+			bindings.matches(key, "tui.editor.deleteCharBackward") ||
+			key.id === "shift+backspace" ||
+			bindings.matches(key, "tui.editor.deleteWordBackward") ||
+			bindings.matches(key, "tui.editor.deleteToLineStart");
+		if (!isBackwardDelete) return false;
+		return this.#actionHandlers.some(handler => handler(CANCEL_COMPACTION_ACTION, undefined));
 	}
 
 	/** The app.exit chord also forward-deletes in a non-empty draft, before any lower-priority binding. */
@@ -2791,12 +2849,13 @@ export class Composer {
 					<row
 						key="mode"
 						role="omp.composer.mode"
+						tone="accent"
 						align="center"
 						gap="xs"
 						title={`Asking the side question · back to the chat  ${key}`}
 						actions={{ click: "interrupt" }}
 					>
-						<text key="label" spans={[{ s: "accent", t: "btw" }]} wrap="none" />
+						<icon key="icon" name="question" />
 					</row>
 				);
 			}
@@ -2807,12 +2866,14 @@ export class Composer {
 					<row
 						key="mode"
 						role="omp.composer.mode"
+						tone="accent"
 						align="center"
 						gap="xs"
-						title={`Messaging the tangent · back to Main  ${key}`}
+						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
 						actions={{ click: "interrupt" }}
 					>
-						<text key="label" spans={[{ s: "accent", t: "tan" }, { t: ` ${tangent}` }]} wrap="none" />
+						<icon key="icon" name="branch" />
+						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
 					</row>
 				);
 			}
@@ -2830,12 +2891,33 @@ export class Composer {
 					</row>
 				);
 			}
+			const pendingCompaction = this.#state().pendingCompaction;
+			if (!s && pendingCompaction) {
+				const label = formatPendingCompactionLabel(pendingCompaction);
+				const target = label ? ` to ${label} tokens` : "";
+				const trigger = pendingCompaction.reason === "model-switch" ? "model switch" : "cold resume";
+				const method = `${pendingCompaction.method[0]?.toUpperCase() ?? ""}${pendingCompaction.method.slice(1)}`;
+				return (
+					<row
+						key="mode"
+						role="omp.composer.mode"
+						tone="accent"
+						align="center"
+						gap="xs"
+						title={`${method} compaction${target} on send (${trigger}) · ⌫ at start or click to cancel`}
+						actions={{ click: CANCEL_COMPACTION_ACTION }}
+					>
+						<icon key="icon" name="vibrate" />
+						{label && <text key="label" spans={[{ s: "accent strong", t: label }]} wrap="none" />}
+					</row>
+				);
+			}
 			if (!s) return null;
 			const title = s.excluded ? `${SHELL_TITLES[s.kind]} · not sent to the model` : SHELL_TITLES[s.kind];
 			return (
 				<row key="mode" role="omp.composer.mode" align="center" gap="xs" title={title}>
 					{s.excluded && <icon key="excluded" name="eye-off" title="Not sent to the model" />}
-					<text key="label" spans={[{ s: `${s.kind}Mode`, t: s.kind }]} wrap="none" />
+					<icon key="icon" name={SHELL_ICONS[s.kind]} />
 				</row>
 			);
 		};
@@ -3128,6 +3210,19 @@ export class Composer {
 			);
 		};
 
+		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern draws `modeChip` instead.
+		const terminalCompactionPrompt = (): TspText | undefined => {
+			if (nativeRendering()) return undefined;
+			const state = this.#state();
+			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
+				return undefined;
+			}
+			const glyph = (this.#symbols ?? (key => currentTheme().symbols.symbol(key)))("cmd.vibrate");
+			const label = formatPendingCompactionLabel(state.pendingCompaction);
+			const text = label ? `${glyph} ${label}` : glyph;
+			return [{ s: "accent strong", t: text }, { t: " " }];
+		};
+
 		const field = (
 			<editor
 				key="input"
@@ -3144,6 +3239,7 @@ export class Composer {
 					return anchor;
 				}}
 				decor={nativeDecor}
+				prompt={terminalCompactionPrompt}
 				placeholder={() =>
 					this.#text() === "" && !this.#shownPrediction()
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)

@@ -631,7 +631,9 @@ export class EventController {
 			auto_compaction_end: e => this.#handleAutoCompactionEnd(e),
 			// `/compact` drives its own loader (command-controller); these exist for RPC hosts.
 			manual_compaction_start: async () => {},
-			manual_compaction_end: async () => {},
+			manual_compaction_end: async () => {
+				this.ctx.syncComposerState();
+			},
 			auto_retry_start: e => this.#handleAutoRetryStart(e),
 			auto_retry_end: e => this.#handleAutoRetryEnd(e),
 			// The cache details show a refresh in flight; its hit moves the entry's expiry, a miss turns it cold.
@@ -652,6 +654,7 @@ export class EventController {
 				vocalizer.enforceProviderPolicy();
 				this.ctx.statusLine.refresh();
 				this.ctx.showActiveModelNotice();
+				this.ctx.syncComposerState();
 			},
 			// Header rebuild is owned by InteractiveMode's own session
 			// subscription (mirrors model_changed); nothing to do here.
@@ -2050,6 +2053,7 @@ export class EventController {
 			// draft either.
 			if (!event.message.synthetic) {
 				this.ctx.updatePendingMessagesDisplay();
+				this.ctx.syncComposerState();
 			}
 		} else if (event.message.role === "developer") {
 			// A run-initiating synthetic developer prompt (auto-continue, or a
@@ -3701,6 +3705,7 @@ export class EventController {
 		} else {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
+		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		this.#ensureWorkingLoaderWhileStreaming();
 	}

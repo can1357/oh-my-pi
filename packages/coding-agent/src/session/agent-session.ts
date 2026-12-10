@@ -605,6 +605,7 @@ import {
 } from "./session-entries";
 import {
 	type CompactionMethod,
+	type PendingColdCompaction,
 	SessionHandoff,
 	type SessionHandoffHost,
 	type ShakeMode,
@@ -9328,6 +9329,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#maintenance.abortCompaction(reason);
 	}
 
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction(): PendingColdCompaction | undefined {
+		return this.#maintenance.getPendingColdCompaction();
+	}
+
+	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
+	cancelPendingColdCompaction(): boolean {
+		return this.#maintenance.cancelPendingColdCompaction();
+	}
+
 	/**
 	 * Whether Spotlight compaction may run for this session (policy allows
 	 * Spotlight, Stencil auth is configured, and the account is not denied).
@@ -11392,7 +11403,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
 					followupQuery: isUserTurn ? expandedText : undefined,
-					isUserTurn,
+					isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
 				}),
 			);
 			if (this.#promptGeneration !== generation) {
@@ -14387,6 +14398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -15516,7 +15528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+	async #setModelWithProviderSessionReset(model: Model, options?: { restoringSession: boolean }): Promise<void> {
 		const currentModel = this.model;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -15525,6 +15537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// idle Codex WebSocket stays connected that long.
 			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
 			if (isChanging) {
+				if (!options?.restoringSession) this.#maintenance.noteModelSwitch(currentModel);
 				this.#clearInheritedProviderPromptCacheKey();
 			}
 		}
@@ -16618,6 +16631,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
 			this.#maintenance.cancelSpeculation();
+			this.#maintenance.resetColdCompactionState();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16654,7 +16668,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(currentModel !== undefined &&
 						(!routedModelsAreEqual(currentModel, targetModel) || currentModel.api !== targetModel.api));
 				if (shouldResetProviderState) {
-					await this.#setModelWithProviderSessionReset(targetModel);
+					await this.#setModelWithProviderSessionReset(targetModel, {
+						restoringSession: switchingToDifferentSession,
+					});
 				} else {
 					this.agent.setModel(targetModel);
 				}
@@ -17451,6 +17467,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
+		this.#maintenance.resetColdCompactionState();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

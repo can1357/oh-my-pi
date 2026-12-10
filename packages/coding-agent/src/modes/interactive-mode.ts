@@ -435,6 +435,7 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionSpotlightTargetTokens,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
@@ -539,6 +540,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
+	"compaction.spotlightTargetTokens": cfgCompactionSpotlightTargetTokens,
 	"recap.enabled": cfgRecapEnabled,
 	"recap.idleSeconds": cfgRecapIdleSeconds,
 	"composer.predictions": cfgComposerPredictions,
@@ -1636,6 +1638,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.lastAssistantUsage = undefined;
 		this.servedModelTracker = new ServedModelTracker();
 		this.pendingTools.clear();
+		this.syncComposerState();
 	}
 	readonly #uiHelpers: UiHelpers;
 	#sttController: STTController | undefined;
@@ -2015,14 +2018,18 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#btwController.isFocused();
 			this.#tangents.focused();
 			this.#extensionUiController.composerAsk();
-			untrack(() => this.#syncComposerState());
+			untrack(() => this.syncComposerState());
 		});
 		// Idle, the status row keeps the working row's trailer; the status facts follow renames, pins and events.
+		// Also tracks cache-expiry / idle-timeout edges so a pending cold-resume compaction chip appears on time.
 		this.#effect(() => {
 			this.statusLine.facts();
 			const working = this.hud.status.row()?.kind === "working";
 			const trailer = working ? undefined : untrack(() => this.#workingRowTrailer());
-			untrack(() => this.hud.status.idleTrailer.set(trailer));
+			untrack(() => {
+				this.hud.status.idleTrailer.set(trailer);
+				this.syncComposerState();
+			});
 		});
 		this.composer.setPredictions({
 			choices: () => this.#eventController.composerPrediction.choices,
@@ -2693,6 +2700,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#idleMaintenanceActivity.ready = true;
 		if (!options.suppressWelcomeIntro) this.playWelcomeIntro();
 		this.syncIdleMaintenanceView();
+		this.syncComposerState();
 		this.#scheduleStartupBackground(options.startupBackgroundWork);
 	}
 
@@ -3707,6 +3715,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("compaction.enabled", "compaction.methodOrder")) {
 			this.statusLine.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		}
+		if (
+			any(
+				"compaction.idleEnabled",
+				"compaction.idleThresholdTokens",
+				"compaction.idleMethodOrder",
+				"compaction.spotlightTargetTokens",
+			)
+		) {
+			this.syncComposerState();
+		}
 
 		// Field comparisons skip effects the keybinding toggles already applied. The blocks read
 		// these flags reactively; rows already in scrollback change only with a replay.
@@ -3981,15 +3999,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// A focused subagent's view fades the outline so the borrowed session reads as such.
 		this.composer.setBorderColor(color, this.focusedAgentId !== undefined);
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
-	/** The composer's mode: running, shell/`/btw` draft, subagent view, skipping the ask above. */
-	#syncComposerState(): void {
+	/** Refresh the composer's mode chips and pending cold-resume/model-switch compaction indicator. */
+	syncComposerState(): void {
 		this.#composerHintRevision.set(this.#composerHintRevision.peek() + 1);
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
+		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
@@ -4003,6 +4022,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			...(tangent !== undefined ? { tangent } : {}),
 			...(viewing ? { viewing } : {}),
 			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
+			...(pendingCompaction
+				? {
+						pendingCompaction: {
+							method: pendingCompaction.method,
+							reason: pendingCompaction.reason,
+							...(pendingCompaction.targetTokens !== undefined
+								? { targetTokens: pendingCompaction.targetTokens }
+								: {}),
+						},
+					}
+				: {}),
 		});
 	}
 
@@ -6851,7 +6881,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void {
 		this.#working.show(kind, spec);
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
 	clearWorking(kind?: WorkingKind): boolean {
@@ -6867,13 +6897,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A run still waiting on outside work or its advisors gets its row back naming the wait.
 		if (cleared) this.#eventController.restoreWaitLabel();
 		// Synced regardless: Stop also follows `session.isStreaming`, which clears after the submission returns.
-		this.#syncComposerState();
+		this.syncComposerState();
 		return cleared;
 	}
 
 	ensureWorkingRow(): void {
 		this.#working.ensureTurn();
-		this.#syncComposerState();
+		this.syncComposerState();
 	}
 
 	interceptInput(handler: InputInterceptor): () => void {
