@@ -5,6 +5,7 @@
 ### Fixed
 
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- Fixed Claude subscription requests to newly released models failing once with `claude_code_version_too_old`; the current Claude Code version is now looked up from npm ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.10] - 2026-12-09
 

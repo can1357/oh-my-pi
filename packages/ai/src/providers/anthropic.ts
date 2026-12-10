@@ -149,6 +149,7 @@ import {
 	claudeCodeSystemInstruction,
 	adoptRequiredClaudeCodeVersion,
 	claudeToolPrefix,
+	ensureClaudeCodeVersion,
 	getClaudeCodeVersion,
 } from "./claude-code-fingerprint";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
@@ -1764,6 +1765,15 @@ const streamAnthropicOnce = (
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
+			// OAuth requests carry the Claude Code identity (User-Agent, billing
+			// header), whose version gates newer models; resolve the current release
+			// so a new model doesn't cost a `claude_code_version_too_old` round trip.
+			// Only a process's first lookup is awaited; later re-checks run in the
+			// background. The registry is public, so the lookup uses the global fetch
+			// rather than the provider's (possibly proxied or credentialed) fetcher.
+			if (!transport && !options?.client && (options?.isOAuth ?? isAnthropicOAuthToken(apiKey))) {
+				await ensureClaudeCodeVersion(fetch, options?.signal);
+			}
 			let { client, isOAuthToken } = resolveClient();
 			// Message threads: own client and session only; per-call context messages forbid one.
 			const threadSessionId = options?.sessionId;
