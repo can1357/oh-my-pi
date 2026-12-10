@@ -53,7 +53,10 @@ import type {
 
 /** The unresolved paths of the checkout `context` addresses, or an error. */
 function requireRepo(context: ResolveContext | WriteContext | undefined): { repo: VcsGitRepo; cwd: string } {
-	const cwd = resolveCwd(context);
+	// The session's cwd is where both read and write actually run: reads may
+	// carry an activeRepoRoot, writes never do, and a path resolved in one
+	// checkout must never be mutated in another.
+	const cwd = context?.session?.cwd ?? resolveCwd(context);
 	const repo = vcs.git(cwd);
 	if (!repo) {
 		throw new Error(`merge:// requires a git repository (not found from '${cwd}')`);
@@ -199,8 +202,17 @@ async function inventoryText(
 			return "No merge, rebase, cherry-pick, revert or git am is in progress. Preview a merge before running it: merge://preview/<branch>.";
 		}
 		lines.push(`All paths of this ${operation} are resolved.`);
-		const hits: VcsMarkerHit[] = await repo.mergeMarkerHits(signal).catch(() => []);
-		if (hits.length > 0) {
+		let hits: VcsMarkerHit[] | undefined;
+		try {
+			hits = await repo.mergeMarkerHits(signal);
+		} catch {
+			hits = undefined;
+		}
+		if (hits === undefined) {
+			lines.push(
+				"Leftover conflict markers could not be checked in this checkout. Inspect the staged files (read <path>:conflicts) before continuing.",
+			);
+		} else if (hits.length > 0) {
 			const shown = hits.slice(0, 10).map(hit => `${hit.path} (${hit.blocks} block${hit.blocks === 1 ? "" : "s"})`);
 			const more = hits.length > 10 ? `, …(+${hits.length - 10} more)` : "";
 			lines.push(
@@ -374,19 +386,26 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		}
 
 		const state = await repo.mergeState(signal);
+		// The target is either a whole path or a stage suffix on one. Try the
+		// exact path first: a file named `ours` lives at `merge://ours`, so only
+		// a path that is not unresolved may be read as `<path>/<stage>`.
+		const stageOf = (suffix: string) =>
+			suffix === "base" ? 1 : suffix === "ours" ? 2 : suffix === "theirs" ? 3 : undefined;
+		const exact = state.entries.find(candidate => candidate.path === target);
 		const slash = target.lastIndexOf("/");
-		const tail = slash === -1 ? "" : target.slice(slash + 1);
+		const suffixStage = slash === -1 ? undefined : stageOf(target.slice(slash + 1));
 		const entryPath = slash === -1 ? target : target.slice(0, slash);
-		const entry = state.entries.find(candidate => candidate.path === entryPath);
-		if (!entry) throw new ToolError(`${entryPath} is not unresolved`);
-		if (tail === "base" || tail === "ours" || tail === "theirs") {
-			const stage = tail === "base" ? 1 : tail === "ours" ? 2 : 3;
-			const content = await repo.mergeStageContent(entryPath, stage, signal);
+		const staged =
+			suffixStage === undefined ? undefined : state.entries.find(candidate => candidate.path === entryPath);
+		const entry = exact ?? staged;
+		if (!entry)
+			throw new ToolError(`${exact === undefined && staged === undefined ? target : entryPath} is not unresolved`);
+		if (!exact && staged && suffixStage !== undefined) {
+			const content = await repo.mergeStageContent(entryPath, suffixStage, signal);
 			if (content.binary) return buildResource(url, `(binary: ${content.bytes.length} bytes)`, true);
 			const text = new TextDecoder().decode(content.bytes).replace(/\n$/, "");
 			return buildResource(url, content.truncated ? `${text}\n[stage content truncated at 8 MiB]` : text, true);
 		}
-		if (tail) throw new ToolError(`${target} is not unresolved`);
 		if (session && (entry.kind === "content" || entry.kind === "add-add")) {
 			await registerUnmergedConflicts(session, repo.info().repoRoot, [entry], signal);
 		}
@@ -399,6 +418,11 @@ export class MergeProtocolHandler implements ProtocolHandler {
 	}
 
 	async write(_url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
+		if (_url.rawHost || _url.rawPathname?.replace(/^\/+|\/+$/g, "")) {
+			throw new ToolError(
+				'merge:// writes address the whole inventory: use `write({ path: "merge://", content })` with one `<path or glob>: @choice` directive per line.',
+			);
+		}
 		const { repo, cwd } = requireRepo(context);
 		const signal = context?.signal;
 		const session = context?.session;
@@ -451,6 +475,8 @@ export class MergeProtocolHandler implements ProtocolHandler {
 			signal,
 		);
 		const failedPaths = new Set(failures.map(failure => failure.path));
+		// Whole-path resolutions retire the path's registered blocks; the
+		// still-unresolved paths keep theirs.
 		for (const directive of plan) {
 			if (failedPaths.has(directive.path)) continue;
 			const absolutePath = path.join(root, directive.path);
@@ -480,7 +506,13 @@ export class MergeProtocolHandler implements ProtocolHandler {
 		} else {
 			lines.push(`${remaining.entries.length} unmerged path(s) left in this ${operation}.`);
 		}
-		return { content: [{ type: "text", text: lines.join("\n") }], details: {} };
+		return {
+			content: [{ type: "text", text: lines.join("\n") }],
+			details: {},
+			// A write that resolved nothing is a failed call, not a success with
+			// prose: the write tool takes its status from `isError`.
+			isError: counts.size === 0 ? true : undefined,
+		};
 	}
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {

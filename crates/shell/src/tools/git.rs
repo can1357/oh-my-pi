@@ -143,16 +143,14 @@ fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receive
 			next: Next::Git { args: call.argv[1..].to_vec(), to_stderr: false },
 		});
 	}
-	let args: Vec<String> = call.argv[1..]
-		.iter()
-		.map(|a| a.to_str_lossy().into_owned())
-		.collect();
+	let argv = call.argv[1..].to_vec();
+	let args: Vec<String> = argv.iter().map(|a| a.to_str_lossy().into_owned()).collect();
 	let cwd = call.cwd.to_path_lossy().into_owned();
 	let env = call.env.clone();
 	let config = config.clone();
 	let (tx, rx) = flume::bounded(1);
 	let job = move || {
-		let _ = tx.send(run_layers(layers, &args, &cwd, &env, &config));
+		let _ = tx.send(run_layers(layers, &args, &argv, &cwd, &env, &config));
 		waker.wake();
 	};
 	if let Err(err) = std::thread::Builder::new().name("pi-git".into()).spawn(job) {
@@ -168,6 +166,7 @@ fn prepare(call: &ToolCall, config: &ToolConfig, waker: Waker) -> flume::Receive
 fn run_layers(
 	layers: GitLayers,
 	args: &[String],
+	argv: &[BString],
 	cwd: &Path,
 	env: &EnvView,
 	config: &ToolConfig,
@@ -191,10 +190,14 @@ fn run_layers(
 			},
 		}
 	}
-	if let Some(note) = Review::leftover_markers(cwd, args) {
-		out.push((2, format!("omp: {note}\n").into_bytes()));
+	// An invocation redirected to another index or repository would be judged
+	// against the wrong checkout: scan only when git looks where we look.
+	if !env_redirected(exported.clone()) {
+		if let Some(note) = Review::leftover_markers(cwd, args) {
+			out.push((2, format!("omp: {note}\n").into_bytes()));
+		}
 	}
-	let plain = |out| Prepared { out, next: Next::Git { args: args_of(args), to_stderr: false } };
+	let plain = |out| Prepared { out, next: Next::Git { args: argv.to_vec(), to_stderr: false } };
 	if !layers.smart_worktree || env_redirected(exported) {
 		return plain(out);
 	}

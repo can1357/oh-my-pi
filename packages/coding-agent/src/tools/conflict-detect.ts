@@ -935,6 +935,7 @@ export function formatConflictSummary(
 	const anyBase = entries.some(e => e.baseLines !== undefined);
 	if (oursLabel) lines.push(`- ours = ${oursLabel}`);
 	if (theirsLabel) lines.push(`- theirs = ${theirsLabel}`);
+	if (anyBase) lines.push(`- base = ${baseLabel ?? "(no label)"}`);
 	const unmerged = entries.find(e => e.unmerged && e.unmerged !== "content")?.unmerged;
 	if (unmerged) lines.push(`- kind = ${describeKind(unmerged)}`);
 	lines.push(

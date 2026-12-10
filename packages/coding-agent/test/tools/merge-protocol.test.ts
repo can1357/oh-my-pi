@@ -93,12 +93,14 @@ async function conflictedRepo(): Promise<{
 		"imports.kt": "import a.Base\n",
 		"registry.toml": "[entries]\n",
 		"gone.txt": "old\n",
+		"src/deep/nested.txt": "base\n",
 	});
 	await runGit(root, "checkout", "-q", "-b", "topic");
 	await commitFiles(root, "topic", {
 		"shared.txt": "a\nb-topic\nc\n",
 		"imports.kt": "import a.Base\nimport a.Topic\n",
-		"registry.toml": '[entries]\nid = "topic"\n',
+		"src/deep/nested.txt": "topic\n",
+		"registry.toml": '[entries]\ntopic_id = "topic"\n',
 		"gone.txt": null,
 		"both.txt": "topic\n",
 	});
@@ -106,9 +108,10 @@ async function conflictedRepo(): Promise<{
 	await commitFiles(root, "main", {
 		"shared.txt": "a\nb-main\nc\n",
 		"imports.kt": "import a.Base\nimport a.Main\n",
-		"registry.toml": '[entries]\nid = "main"\n',
+		"registry.toml": '[entries]\nmain_id = "main"\n',
 		"gone.txt": "new\n",
 		"both.txt": "main\n",
+		"src/deep/nested.txt": "main\n",
 	});
 	await runGit(root, "-c", "merge.conflictStyle=diff3", "merge", "--no-commit", "topic").catch(() => "");
 	return { root, ...(await toolsFor(root)) };
@@ -120,7 +123,7 @@ describe("merge://", () => {
 		const text = await read("merge://");
 		for (const part of [
 			"Merge in progress: ours = main",
-			"Unresolved: 5 path(s) — 3 content, 1 add/add, 1 modify/delete",
+			"Unresolved: 6 path(s) — 4 content, 1 add/add, 1 modify/delete",
 			"1 block  imports.kt",
 			"1 block  registry.toml",
 			"add/add — both sides added the file",
@@ -151,6 +154,13 @@ describe("merge://", () => {
 		}
 	});
 
+	it("addresses a nested path and its stages", async () => {
+		const { read } = await conflictedRepo();
+		const detail = await read("merge://src/deep/nested.txt");
+		expect(detail).toContain("src/deep/nested.txt — both sides changed lines");
+		expect(await read("merge://src/deep/nested.txt/ours")).toBe("main");
+	});
+
 	it("reads a present stage and refuses an absent one", async () => {
 		const { read } = await conflictedRepo();
 		await expect(read("merge://gone.txt/theirs")).rejects.toThrow(/not in the index/);
@@ -178,7 +188,7 @@ describe("merge://", () => {
 	});
 
 	it("resolves paths and globs in one write", async () => {
-		const { root, read, write } = await conflictedRepo();
+		const { root, write } = await conflictedRepo();
 		const text = await write(
 			"merge://",
 			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"),
@@ -188,10 +198,14 @@ describe("merge://", () => {
 		expect(text).toContain("Resolved 2 path(s): @union");
 		const imports = await Bun.file(path.join(root, "imports.kt")).text();
 		expect(imports).toBe("import a.Base\nimport a.Main\nimport a.Topic\n");
-		expect(await Bun.file(path.join(root, "registry.toml")).text()).toBe('[entries]\nid = "main"\nid = "topic"\n');
+		// Valid TOML: independent keys, not the same key twice.
+		expect(await Bun.file(path.join(root, "registry.toml")).text()).toBe(
+			'[entries]\nmain_id = "main"\ntopic_id = "topic"\n',
+		);
 		expect(await Bun.file(path.join(root, "both.txt")).text()).toBe("topic\n");
 		expect(await Bun.file(path.join(root, "gone.txt")).text()).toBe("new\n");
-		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("shared.txt");
+		// The nested content path is untouched by those directives.
+		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("shared.txt\nsrc/deep/nested.txt");
 	});
 
 	it("rejects an invalid directive without touching anything", async () => {
@@ -206,13 +220,18 @@ describe("merge://", () => {
 	it("stages the last conflict block and names the continue command", async () => {
 		const { root, read, write, session } = await conflictedRepo();
 		await read("merge://");
-		await write("merge://", ["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"));
+		await write(
+			"merge://",
+			["both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union", "src/deep/nested.txt: @ours"].join(
+				"\n",
+			),
+		);
 		const entry = getConflictHistory(session)
 			.entries()
 			.find(block => block.absolutePath === path.join(root, "shared.txt"));
 		expect(entry).toBeDefined();
 		const text = await write(`conflict://${entry!.id}`, "a\nresolved\nc\n");
-		expect(text).toContain("All 5 paths of this merge are resolved — continue with `git merge --continue`.");
+		expect(text).toContain("All 6 paths of this merge are resolved — continue with `git merge --continue`.");
 		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
 	});
 
@@ -220,7 +239,14 @@ describe("merge://", () => {
 		const { root, read, write } = await conflictedRepo();
 		await write(
 			"merge://",
-			["shared.txt: @ours", "both.txt: @theirs", "gone.txt: @ours", "*.kt: @union", "*.toml: @union"].join("\n"),
+			[
+				"shared.txt: @ours",
+				"both.txt: @theirs",
+				"gone.txt: @ours",
+				"*.kt: @union",
+				"*.toml: @union",
+				"src/deep/nested.txt: @ours",
+			].join("\n"),
 		);
 		await Bun.write(
 			path.join(root, "imports.kt"),

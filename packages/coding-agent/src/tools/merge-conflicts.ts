@@ -152,11 +152,13 @@ export function parseMergeDirectives(
 		}
 		const [, target, choiceText] = match;
 		const choice = choiceText as ResolveChoice;
-		const isGlob = /[*?[{]/.test(target);
-		const matched = isGlob
-			? [...kinds.keys()].filter(unmerged => new Bun.Glob(target).match(unmerged))
-			: kinds.has(target)
-				? [target]
+		// An exact unresolved path wins over glob interpretation: a file named
+		// `routes/[id].ts` must be addressable as printed.
+		const isGlob = !kinds.has(target) && /[*?[{]/.test(target);
+		const matched = kinds.has(target)
+			? [target]
+			: isGlob
+				? [...kinds.keys()].filter(unmerged => new Bun.Glob(target).match(unmerged))
 				: [];
 		if (matched.length === 0) {
 			problems.push(isGlob ? `\`${target}\` matches no unresolved path` : `\`${target}\` is not unresolved`);

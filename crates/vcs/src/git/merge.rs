@@ -7,7 +7,10 @@
 //! own `ort` strategy predicts what `git merge` would do (rename detection,
 //! directory/file conflicts).
 
-use std::collections::BTreeMap;
+use std::{
+	collections::BTreeMap,
+	path::{Path, PathBuf},
+};
 
 use gix::{bstr::ByteSlice, index::entry::Stage};
 
@@ -54,7 +57,7 @@ impl GitRepo {
 		let stage_entry = entry.stages[usize::from(slot)].clone().ok_or_else(|| {
 			Error::backend("git show", format!("stage {stage} of {path} is not in the index"))
 		})?;
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		let id = gix::ObjectId::from_hex(stage_entry.id.as_bytes())
 			.map_err(|err| Error::backend("git show", err))?;
 		let object = repo
@@ -85,7 +88,8 @@ impl GitRepo {
 		for request in requests {
 			plan.insert(request.path.as_str(), request.choice);
 		}
-		let repo = self.gix()?;
+		// Object and index work only: reftable repositories open here too.
+		let repo = self.gix_objects()?;
 		let root = self.root();
 		let mut filter = None;
 		let mut outcomes = Vec::with_capacity(plan.len());
@@ -140,15 +144,14 @@ impl GitRepo {
 						None => filter.insert(super::filter::WorktreeFilter::staging(&repo, op)?),
 					};
 					let bytes = pipeline.git_to_worktree(path, blob.take_data())?;
-					if let Some(parent) = full.parent() {
-						std::fs::create_dir_all(parent)?;
-					}
-					std::fs::write(&full, bytes)?;
+					// The index keeps the stage's mode; the worktree must carry it
+					// too, because stage_files reads it back from disk.
+					write_worktree_file(root, &full, bytes, executable(entry.stages[slot].as_ref()))?;
 				},
-				ResolveChoice::Delete => {
-					if full.exists() {
-						std::fs::remove_file(&full)?;
-					}
+				ResolveChoice::Delete => match std::fs::symlink_metadata(&full) {
+					Ok(_) => remove_worktree_entry(root, &full)?,
+					Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+					Err(err) => return Err(err.into()),
 				},
 				ResolveChoice::Worktree => {},
 			}
@@ -196,7 +199,7 @@ impl GitRepo {
 			return Ok(Vec::new());
 		}
 		let paths = self.changed_files(&DiffOptions { cached: true, ..DiffOptions::default() })?;
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		let index = load_index_or_empty(&repo, "git ls-files")?;
 		let mut hits = Vec::new();
 		for path in paths {
@@ -232,7 +235,7 @@ impl GitRepo {
 				.into_checked(&args)?;
 			return Ok(unmerged_from_ls_files(&output.stdout));
 		}
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		let index = load_index_or_empty(&repo, "git ls-files --unmerged")?;
 		let mut entries: Vec<UnmergedEntry> = Vec::new();
 		for entry in index.entries() {
@@ -270,41 +273,43 @@ impl GitRepo {
 	fn merge_labels(&self, operation: Option<&str>) -> (Option<String>, Option<String>) {
 		let git_dir = &self.info().git_dir;
 		let head_short = |this: &Self| this.head_sha().ok().flatten().map(|sha| short(&sha));
-		let ours = match operation {
-			Some("rebase") => match read_trimmed(&git_dir.join("rebase-merge/head-name")) {
-				Some(name) if name != "detached HEAD" => {
-					Some(name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned())
-				},
-				_ => self
+		// During a rebase the index's stage 2 is the commit being replayed
+		// (`ours`), not the checked-out branch: rebase-merge/head-name names the
+		// branch being rebased, which is the side the result is built onto.
+		let head_branch = read_trimmed(&git_dir.join("rebase-merge/head-name"))
+			.map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned());
+		match operation {
+			Some("rebase") => (
+				head_branch
+					.or_else(|| self.current_branch().ok().flatten())
+					.or_else(|| head_short(self)),
+				read_first_line(&git_dir.join("rebase-merge/message"))
+					.or_else(|| short_file(git_dir, "rebase-merge/onto"))
+					.or_else(|| read_first_line(&git_dir.join("rebase-apply/msg-clean"))),
+			),
+			operation => {
+				let ours = self
 					.current_branch()
 					.ok()
 					.flatten()
-					.or_else(|| head_short(self)),
+					.or_else(|| head_short(self));
+				let theirs = match operation {
+					Some("merge") => read_first_line(&git_dir.join("MERGE_MSG"))
+						.or_else(|| short_file(git_dir, "MERGE_HEAD")),
+					Some("am") => read_first_line(&git_dir.join("rebase-apply/msg-clean")),
+					Some("cherry-pick") => self
+						.commit_details("CHERRY_PICK_HEAD")
+						.ok()
+						.and_then(|details| first_line(&details.message)),
+					Some("revert") => self
+						.commit_details("REVERT_HEAD")
+						.ok()
+						.and_then(|details| first_line(&details.message)),
+					_ => None,
+				};
+				(ours, theirs)
 			},
-			_ => self
-				.current_branch()
-				.ok()
-				.flatten()
-				.or_else(|| head_short(self)),
-		};
-		let theirs = match operation {
-			Some("merge") => read_first_line(&git_dir.join("MERGE_MSG"))
-				.or_else(|| short_file(git_dir, "MERGE_HEAD")),
-			Some("rebase") => read_first_line(&git_dir.join("rebase-merge/message"))
-				.or_else(|| short_file(git_dir, "rebase-merge/onto"))
-				.or_else(|| read_first_line(&git_dir.join("rebase-apply/msg-clean"))),
-			Some("am") => read_first_line(&git_dir.join("rebase-apply/msg-clean")),
-			Some("cherry-pick") => self
-				.commit_details("CHERRY_PICK_HEAD")
-				.ok()
-				.and_then(|details| first_line(&details.message)),
-			Some("revert") => self
-				.commit_details("REVERT_HEAD")
-				.ok()
-				.and_then(|details| first_line(&details.message)),
-			_ => None,
-		};
-		(ours, theirs)
+		}
 	}
 
 	/// `(applied, total)` of a sequenced operation, when both are readable.
@@ -321,6 +326,102 @@ impl GitRepo {
 		}
 		(None, None)
 	}
+}
+
+/// Whether a stage entry's mode marks it executable.
+fn executable(stage: Option<&UnmergedStage>) -> bool {
+	stage.is_some_and(|stage| stage.mode == "100755")
+}
+
+/// Write `bytes` at `full`, creating missing directories but never writing
+/// through a symlink: a path that is (or whose parent is) a symlink pointing
+/// outside the checkout would otherwise overwrite an unrelated file. An
+/// existing symlink at the destination is replaced, as `git checkout` does.
+fn write_worktree_file(root: &Path, full: &Path, bytes: Vec<u8>, executable: bool) -> Result<()> {
+	if !inside_worktree(root, full)? {
+		return Err(Error::backend(
+			"git checkout",
+			format!("{} escapes the checkout through a symlink", full.display()),
+		));
+	}
+	if let Some(parent) = full.parent() {
+		std::fs::create_dir_all(parent)?;
+	}
+	if std::fs::symlink_metadata(full).is_ok_and(|meta| meta.file_type().is_symlink()) {
+		std::fs::remove_file(full)?;
+	}
+	std::fs::write(full, bytes)?;
+	set_executable(full, executable)?;
+	Ok(())
+}
+
+/// Remove one worktree entry (file or symlink), never a directory.
+fn remove_worktree_entry(root: &Path, full: &Path) -> Result<()> {
+	if !inside_worktree(root, full)? {
+		return Err(Error::backend(
+			"git checkout",
+			format!("{} escapes the checkout through a symlink", full.display()),
+		));
+	}
+	std::fs::remove_file(full)?;
+	Ok(())
+}
+
+/// Whether `path` resolves inside `root`: no existing ancestor (or the path
+/// itself) is a symlink, and a symlink at the destination points inside.
+fn inside_worktree(root: &Path, path: &Path) -> Result<bool> {
+	if !path.starts_with(root) {
+		return Ok(false);
+	}
+	let mut current = path
+		.parent()
+		.map_or_else(PathBuf::default, Path::to_path_buf);
+	loop {
+		match std::fs::symlink_metadata(&current) {
+			Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+			Ok(_) => {},
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+			Err(err) => return Err(err.into()),
+		}
+		if current == root {
+			break;
+		}
+		let Some(parent) = current.parent() else {
+			return Ok(false);
+		};
+		current = parent.to_path_buf();
+	}
+	match std::fs::symlink_metadata(path) {
+		Ok(meta) if meta.file_type().is_symlink() => {
+			// Replacing a symlink is fine when its target stays in the checkout.
+			let target = std::fs::canonicalize(path)?;
+			Ok(target.starts_with(&std::fs::canonicalize(root)?))
+		},
+		_ => Ok(true),
+	}
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path, executable: bool) -> Result<()> {
+	use std::os::unix::fs::PermissionsExt as _;
+	let mut permissions = std::fs::metadata(path)?.permissions();
+	let mode = permissions.mode();
+	let wanted = if executable {
+		mode | 0o111
+	} else {
+		mode & !0o111
+	};
+	if wanted != mode {
+		permissions.set_mode(wanted);
+		std::fs::set_permissions(path, permissions)?;
+	}
+	Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "matches the fallible unix implementation")]
+const fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
+	Ok(())
 }
 
 /// The conflict kind the stages that exist describe.
@@ -509,7 +610,11 @@ fn unmerged_from_ls_files(stdout: &str) -> Vec<UnmergedEntry> {
 
 /// Count strict conflict-marker blocks: a column-0 opener, an optional base
 /// section, a separator, and a closer. Mirrors the TypeScript scanner in
-/// `packages/coding-agent/src/tools/conflict-detect.ts`.
+/// `packages/coding-agent/src/tools/conflict-detect.ts`. Only the default
+/// seven-character markers are recognized: `.gitattributes`
+/// `conflict-marker-size` can widen them per path, and those blocks are not
+/// counted (the inventory then reports no markers while the file still holds
+/// them).
 pub fn count_conflict_markers(bytes: &[u8]) -> usize {
 	const OURS: &[u8] = b"<<<<<<<";
 	const BASE: &[u8] = b"|||||||";
