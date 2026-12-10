@@ -80,7 +80,7 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-advisor-toggle-");
+		tempDir = TempDir.createSync("pi-advisor-toggle-");
 		const testAgentDir = path.join(tempDir.path(), "agent");
 		await fs.mkdir(testAgentDir, { recursive: true });
 		setAgentDir(testAgentDir);
@@ -181,7 +181,7 @@ describe("AgentSession advisor toggle", () => {
 		const agentDir = tempDir.join("watchdog-agent");
 		const config = path.join(agentDir, "WATCHDOG.yml");
 		const rule = path.join(agentDir, "rule.md");
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		await Bun.write(config, "instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n");
 		await Bun.write(rule, "Original shared watchdog rule.");
@@ -364,7 +364,7 @@ describe("AgentSession advisor toggle", () => {
 			config,
 			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
 		);
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		const { session: target } = await createAgentSession({
 			cwd,
@@ -612,7 +612,6 @@ describe("AgentSession advisor toggle", () => {
 			[9],
 		);
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"advisor.enabled": true,
 			"compaction.enabled": false,
 		});
@@ -795,7 +794,7 @@ describe("AgentSession advisor toggle", () => {
 
 	/** A session with its own persisted manager and `extensionRunner`, one branchable entry and $0.50 advisor spend. */
 	async function branchableSession(extensionRunner: object) {
-		const branchDir = TempDir.createSync("@pi-advisor-branch-");
+		const branchDir = TempDir.createSync("pi-advisor-branch-");
 		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
 		const branchSession = newSession({
 			sessionManager: branchManager,

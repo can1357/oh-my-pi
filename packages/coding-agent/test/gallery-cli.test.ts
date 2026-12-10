@@ -61,8 +61,8 @@ describe("gallery harness", () => {
 				if ((await renderGalleryState(name, fixture, state, 100)).length === 0) empty.push(`${name}/${state}`);
 			}
 		}
-		// Every block draws at least its header, except a pending ask whose questions live in the panel.
-		expect(empty).toEqual(["ask/streaming", "ask/progress"]);
+		// An executing ask renders its questions in the panel instead of the transcript.
+		expect(empty).toEqual(["ask/progress"]);
 	});
 
 	it("routes each state to the matching args/result (streaming args vs result, success vs error)", async () => {

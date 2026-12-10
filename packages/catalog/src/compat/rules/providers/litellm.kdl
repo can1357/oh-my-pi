@@ -1,10 +1,20 @@
 // Provider-wire compat for "litellm".
 
 provider "litellm" {
+	endpoint-type "gateway" {
+		// Card `owned_by` names the upstream provider; the proxy's headers name the proxy.
+		detect header-prefix="x-litellm-"
+	}
 	default-model "claude-opus-5-5"
 	env "LITELLM_API_KEY"
 	discovery label="LiteLLM" allow-unauthenticated=#true
 
 	// The proxy groups request logs into sessions by this header.
 	session-header "x-litellm-session-id"
+
+	// Claude groups ride chat completions; the proxy forwards `cache_control` on message
+	// parts to Anthropic, which caches nothing without explicit breakpoints (#19927).
+	class "anthropic" {
+		cache-control-format "anthropic"
+	}
 }

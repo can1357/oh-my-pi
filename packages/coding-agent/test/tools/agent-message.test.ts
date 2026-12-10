@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -175,6 +176,20 @@ describe("write agent:// messaging", () => {
 			new WriteTool(disabled).execute("disabled", { path: "agent://Scout", content: "hello" }),
 		).rejects.toThrow("Peer messaging is unavailable in this session.");
 		expect(received.get("Scout")).toEqual([]);
+	});
+
+	it("rejects subagent sends when task.peerMessaging is off, but not the main agent's", async () => {
+		registerPeer("Worker");
+		registerPeer("Scout");
+		const settings = Settings.isolated({ "task.peerMessaging": false });
+		const subagent = { ...makeSession({ senderId: "Worker" }), settings, taskDepth: 1 };
+		await expect(
+			new WriteTool(subagent).execute("peer", { path: "agent://Scout", content: "hello" }),
+		).rejects.toThrow("Peer messaging is unavailable in this session.");
+		const main = { ...makeSession(), settings };
+		const result = await new WriteTool(main).execute("steer", { path: "agent://Scout", content: "steer" });
+		expect(result.isError).toBeFalsy();
+		expect(received.get("Scout")?.map(message => message.body)).toEqual(["steer"]);
 	});
 
 	it("permits plan-mode messaging, but rejects path suffixes and empty content", async () => {

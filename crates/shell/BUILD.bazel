@@ -31,6 +31,8 @@ rust_library(
         "src/bash/*.txt",
         # The Windows console's terminfo entry (`terminfo_db.rs` `include_bytes!`).
         "src/bash/vm/zsh/terminfo/*",
+        # The warm Python spare's bootstrap (`warm.rs` `include_str!`).
+        "src/sys/spawn/unix/warm/boot.py",
     ]),
     crate_name = "omp_shell",
     edition = "2024",

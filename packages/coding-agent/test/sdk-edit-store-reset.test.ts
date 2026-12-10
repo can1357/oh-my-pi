@@ -21,7 +21,7 @@ describe("sdk edit-store session reset", () => {
 	let kit: LeanSessionKit;
 	let file: string;
 	beforeEach(() => {
-		kit = new LeanSessionKit("@omp-edit-store-reset-", { keys: ["anthropic"] });
+		kit = new LeanSessionKit("omp-edit-store-reset-", { keys: ["anthropic"] });
 		file = kit.dir.join("a.rs");
 	});
 	afterEach(() => kit[Symbol.asyncDispose](), 60_000);
@@ -29,7 +29,6 @@ describe("sdk edit-store session reset", () => {
 	function createSession(): Promise<AgentSession> {
 		const dir = kit.dir.path();
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"browser.enabled": false,
 			"computer.enabled": false,
 			"compaction.enabled": false,

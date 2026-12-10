@@ -1,0 +1,19 @@
+// Provider-wire compat for the "mlx-lm" serving engine (`mlx_lm.server`).
+// Rules-only: custom providers select it with models.yml `type: mlx-lm`.
+
+provider "mlx-lm" {
+	endpoint-type "engine" {
+		// Python's default `BaseHTTP/…` header is shared by any stdlib server; only
+		// with mlx-lm's owner-less cards is it this engine.
+		detect server="BaseHTTP/" entry-keys="id object created"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// Thinking controls exist only as `chat_template_kwargs`, merged into
+		// `apply_chat_template`; there are no top-level reasoning fields.
+		thinking-format "chat-template"
+		// The server never reads `tool_choice`: a forced or named choice would
+		// be silently ignored, so none is sent and callers see the limitation.
+		supports-tool-choice #false
+	}
+}

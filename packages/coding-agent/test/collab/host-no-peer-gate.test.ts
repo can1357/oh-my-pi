@@ -53,7 +53,7 @@ async function quietHost() {
 		Object.assign(fixture.ctx.session, { isStreaming: streaming });
 		fixture.emit({ type: streaming ? "agent_start" : "agent_end" } as AgentSessionEvent);
 	};
-	return { ...fixture, socket, sent, hello, setStreaming };
+	return { ...fixture, socket, send, sent, hello, setStreaming };
 }
 
 const note = (id: string) => ({
@@ -102,5 +102,68 @@ describe("collab host with no joined guest", () => {
 		h.setStreaming(true);
 		vi.advanceTimersByTime(500);
 		expect(states()).toBe(2);
+	});
+});
+
+const compactionStart: AgentSessionEvent = {
+	type: "auto_compaction_start",
+	reason: "threshold",
+	action: "context-full",
+};
+const compactionEnd: AgentSessionEvent = {
+	type: "auto_compaction_end",
+	action: "context-full",
+	result: undefined,
+	aborted: false,
+	willRetry: false,
+};
+
+function sentStates(h: { send: { mock: { calls: unknown[][] } } }): Extract<CollabFrame, { t: "state" }>[] {
+	return h.send.mock.calls
+		.map(([frame]) => (typeof frame === "string" ? JSON.parse(frame) : frame) as CollabFrame)
+		.filter((frame): frame is Extract<CollabFrame, { t: "state" }> => frame.t === "state");
+}
+
+describe("collab host compaction state broadcast", () => {
+	it("re-arms state broadcast when auto_compaction_end fires before session.isCompacting clears", async () => {
+		const h = await quietHost();
+		vi.useFakeTimers();
+		h.hello(1);
+
+		Object.assign(h.ctx.session, { isCompacting: true });
+		h.emit(compactionStart);
+		vi.advanceTimersByTime(150);
+		expect(sentStates(h).at(-1)?.state.isCompacting).toBe(true);
+
+		// auto_compaction_end fires while isCompacting is still true (e.g. a slow hook >100 ms).
+		h.emit(compactionEnd);
+		vi.advanceTimersByTime(150);
+		expect(sentStates(h).at(-1)?.state.isCompacting).toBe(true);
+
+		// Once the finally block clears isCompacting, the re-armed debounce emits isCompacting: false.
+		Object.assign(h.ctx.session, { isCompacting: false });
+		vi.advanceTimersByTime(150);
+		expect(sentStates(h).at(-1)?.state.isCompacting).toBe(false);
+	});
+
+	it("sends the settled snapshot when compaction starts and ends inside one debounce window", async () => {
+		const h = await quietHost();
+		vi.useFakeTimers();
+		h.hello(1);
+		vi.advanceTimersByTime(150);
+		const before = sentStates(h).length;
+
+		// The snapshot never changed, but a guest that saw the start and lost the end needs a settled frame.
+		Object.assign(h.ctx.session, { isCompacting: true });
+		h.emit(compactionStart);
+		Object.assign(h.ctx.session, { isCompacting: false });
+		h.emit(compactionEnd);
+		vi.advanceTimersByTime(150);
+		expect(sentStates(h).length).toBe(before + 1);
+		expect(sentStates(h).at(-1)?.state.isCompacting).toBe(false);
+
+		// Only once: the end edge is spent.
+		vi.advanceTimersByTime(500);
+		expect(sentStates(h).length).toBe(before + 1);
 	});
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	extractRetryHint,
+	type FetchRetry,
 	type FetchWithRetryOptions,
 	fetchWithRetry,
 	isUnexpectedSocketCloseMessage,
@@ -112,6 +113,8 @@ it.each([
 	["Your limit will reset in 13 minutes", 13 * minute],
 	["429 5-hour usage limit reached. Resets in 45min.", 45 * minute],
 	["429 5-hour usage limit reached. Resets in 2hr 15min.", 2 * hour + 15 * minute],
+	["429 usage limit reached. Resets in 2h15m.", 2 * hour + 15 * minute],
+	["429 usage limit reached. Resets in 2h0m.", 2 * hour],
 	["429 Weekly usage limit reached. Resets in 3 days.", 3 * 24 * hour],
 	["API error (429): Individual quota reached. Resets in 71h48m47s.", 71 * hour + 48 * minute + 47_000],
 	['{"metadata":{"quotaResetDelay":"17h48m25.5s"}}', 64_105_500],
@@ -208,4 +211,26 @@ it("honors a body Retry-After HTTP date when deciding whether to fail fast in fe
 	);
 	expect(response.status).toBe(429);
 	expect(attempts).toBe(1);
+});
+
+it("reports each retry to onRetry without forwarding it to fetch", async () => {
+	const retries: FetchRetry[] = [];
+	const inits: Array<RequestInit | undefined> = [];
+	let calls = 0;
+	const result = await runFetch(
+		async (_input, init) => {
+			inits.push(init);
+			calls++;
+			if (calls === 1) throw new Error("connection reset");
+			if (calls === 2) return new Response("slow down", { status: 429, statusText: "Too Many Requests" });
+			return new Response("done");
+		},
+		{ onRetry: retry => retries.push(retry) },
+	);
+	expect(await result.text()).toBe("done");
+	expect(retries).toEqual([
+		{ attempt: 1, maxAttempts: 3, reason: expect.stringContaining("connection reset"), delayMs: 1 },
+		{ attempt: 2, maxAttempts: 3, status: 429, reason: "Too Many Requests", delayMs: 1 },
+	]);
+	expect(inits.every(init => init === undefined || !("onRetry" in init))).toBe(true);
 });

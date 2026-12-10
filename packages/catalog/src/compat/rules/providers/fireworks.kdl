@@ -3,6 +3,9 @@
 provider "fireworks" priority=-1 {
 	default-model "kimi-k3"
 	env "FIREWORKS_API_KEY"
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
 	discovery label="Fireworks"
 
 	// Replaces the provider-keyed Fireworks minimal-effort remap.

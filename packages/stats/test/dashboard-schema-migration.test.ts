@@ -8,7 +8,7 @@ import { getConfigRootDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-schema-migration-");
+installStatsTestIsolation("pi-stats-schema-migration-");
 
 /**
  * A 19.3-era `stats.db`: `messages` exists, but the `aiu_nano` column added
