@@ -122,6 +122,11 @@ class "deepseek" {
 	// floor). verified: OpenRouter billing matched it exactly on Fireworks and
 	// DeepInfra and within one token on Together, 256px to 4000px.
 	// Later Flash releases stay on their wire fallback until measured.
+	// Snapcompact archive as text: V4.1 Flash bills images by area (~1,690 px²
+	// per token) and barely reads 8px glyphs, so no frame layout reaches its text
+	// recall for fewer tokens. On real transcripts text scored F1 .893, the
+	// unassigned `8on22-bw` at 1568px .587, and the best layout tried (16x26
+	// cells at 1092px) .886 at text's token cost.
 	family "flash" {
 		revision ">=4.1 <4.2" {
 			image-tokenization {
@@ -132,6 +137,7 @@ class "deepseek" {
 				max-tokens 1024
 				min-pixels 295936
 			}
+			snapcompact-text-archive #true
 		}
 	}
 	// DeepSeek's API retired the V4.0 Flash ids and serves both with the
@@ -150,6 +156,7 @@ class "deepseek" {
 				max-tokens 1024
 				min-pixels 295936
 			}
+			snapcompact-text-archive #true
 		}
 	}
 }

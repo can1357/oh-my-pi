@@ -11,7 +11,7 @@ const testContext: Context = { messages: [{ role: "user", content: "hello", time
 const testToken = "ghu_test_copilot_token";
 const CLI = "copilot-developer-cli";
 const chatModel = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-const responsesModel = getBundledModel("github-copilot", "gpt-5-mini") as Model<"openai-responses">;
+const responsesModel = getBundledModel("github-copilot", "gpt-5.2") as Model<"openai-responses">;
 const idOf = (headers: Headers) => headers.get("Copilot-Integration-Id");
 
 function send(
@@ -101,7 +101,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 
 	it("omits OpenAI priority service tier while native OpenAI keeps it", async () => {
 		const { fetch, requests } = captureFetch();
-		await send(getBundledModel("github-copilot", "gpt-5.4") as Model<"openai-responses">, fetch, {
+		await send(getBundledModel("github-copilot", "gpt-5.2") as Model<"openai-responses">, fetch, {
 			serviceTier: "priority",
 		});
 		await send(getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">, fetch, {

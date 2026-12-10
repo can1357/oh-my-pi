@@ -263,16 +263,23 @@ describe("TerminalImages: budget", () => {
 		expect(frame(images, blocks).rows.map(r => r.state)).toEqual(["fallback", "fallback", "fallback", "image"]);
 	});
 
-	it("demotes SIXEL and iTerm2 images too", () => {
-		const { images } = rig({ images: "iterm" }, { budget: 1 });
+	it("demotes SIXEL images past the budget", () => {
+		const { images } = rig({ images: "sixel" }, { budget: 1 });
 		const a = paint(images, image("a"), { maxColumns: 4, maxRows: 2, fallback: "[a]" });
 		const b = paint(images, image("b"), { maxColumns: 4, maxRows: 2, fallback: "[b]" });
-		const { rows, sequences } = frame(images, [a, b]);
+		const { rows } = frame(images, [a, b]);
+		expect(rows[0]!.state).toBe("fallback");
 		expect(rows[0]!.rows).toEqual(["[a]", RESERVED_ROW]);
-		expect(rows[1]!.rows).toEqual([
-			RESERVED_ROW,
-			`\x1b7\x1b[1A\x1b]1337;File=inline=1;width=2;height=2:${PNG_1PX}\x07\x1b8`,
-		]);
+	});
+
+	it("keeps iTerm2 images drawn past the budget, since they live in the text grid", () => {
+		const { images } = rig({ images: "iterm" }, { budget: 2 });
+		const blocks = ["a", "b", "c"].map(key =>
+			paint(images, image(key), { maxColumns: 4, maxRows: 2, fallback: `[${key}]` }),
+		);
+		const { rows, sequences } = frame(images, blocks);
+		expect(rows.map(r => r.state)).toEqual(["image", "image", "image"]);
+		expect(rows[0]!.rows).toEqual(anchoredRows(itermImage(PNG_1PX, 2, 2), 2));
 		expect(sequences).toBe("");
 	});
 });
@@ -309,6 +316,27 @@ describe("TerminalImages: fallback and SIXEL", () => {
 			[120, 240],
 			[500, 1000],
 		]);
+	});
+
+	it("lays a SIXEL image out in the displayed cell shape, encoding the raster stretched to the protocol cell", async () => {
+		// The terminal reports 10x20 cells but shows them 0.8 wide as tall (16x20): a square takes 10x8 cells,
+		// its raster encoded 100x160 so the terminal's stretch shows it square.
+		const requests: [number, number][] = [];
+		const { images } = rig(
+			{ images: "sixel", cell: { w: 10, h: 20 }, cellAspect: 0.8 },
+			{
+				encodeSixel: async (_bytes, w, h) => {
+					requests.push([w, h]);
+					return "\x1bPq#0~\x1b\\";
+				},
+			},
+		);
+		const block = paint(images, { ...image("s"), widthPx: 160, heightPx: 160 }, { fallback: "[s]" });
+		expect(block.block()).toMatchObject({ state: "pending", columns: 10, rows: Array(8).fill(RESERVED_ROW) });
+		await images.whenEncoded();
+		expect(block.block()).toMatchObject({ state: "image", columns: 10 });
+		expect(block.block().rows).toHaveLength(8);
+		expect(requests).toEqual([[100, 160]]);
 	});
 
 	it("sends an iTerm2 image taller than the screen at the screen's height, at its natural size once it fits", () => {

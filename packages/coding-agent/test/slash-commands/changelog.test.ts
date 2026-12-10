@@ -37,6 +37,6 @@ describe("/changelog", () => {
 		const h = tuiSlash({ handleChangelogCommand: vi.fn(async () => {}) });
 		expect(await h.run("/changelog last 3")).toBe(true);
 		expect(h.handleChangelogCommand).toHaveBeenCalledWith("last 3");
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });

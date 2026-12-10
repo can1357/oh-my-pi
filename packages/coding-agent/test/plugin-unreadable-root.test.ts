@@ -12,7 +12,7 @@ afterEach(clearClaudePluginRootsCache);
 const skipPermissionTests = process.platform === "win32" || process.getuid?.() === 0;
 
 async function checkDenial(deny: "root" | "plugin"): Promise<void> {
-	using dir = TempDir.createSync("@omp-plugin-denied-");
+	using dir = TempDir.createSync("omp-plugin-denied-");
 	const cwd = dir.join("project");
 	const home = dir.join("home");
 	const root = dir.join("home", ".omp", "plugins");

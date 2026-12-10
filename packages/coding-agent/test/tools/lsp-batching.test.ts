@@ -32,7 +32,7 @@ describe("createLspWritethrough batching", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-lsp-batch-");
+		tempDir = TempDir.createSync("omp-lsp-batch-");
 	});
 
 	afterEach(() => {
@@ -129,7 +129,7 @@ describe.skipIf(process.getuid?.() === 0)("createLspWritethrough batching with a
 	const disposers: Array<() => void> = [];
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-lsp-batch-broker-");
+		tempDir = TempDir.createSync("omp-lsp-batch-broker-");
 		// The seam hands handlers a symlink-resolved path and `os.tmpdir()` sits
 		// under `/var` — itself a link — on macOS, so a lexical fixture root would
 		// differ from the brokered path for a reason unrelated to this test.
@@ -195,7 +195,7 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 	let linted: LintedMode[];
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-lsp-shebang-");
+		tempDir = TempDir.createSync("omp-lsp-shebang-");
 		sessionManager = SessionManager.inMemory(tempDir.path());
 		authStorage = await AuthStorage.create(":memory:");
 		linted = [];

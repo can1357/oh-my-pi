@@ -12,7 +12,7 @@ afterEach(() => {
 });
 
 it("rejects bare --resume with --no-session before opening the picker (#12008)", async () => {
-	using dir = TempDir.createSync("@omp-no-session-resume-");
+	using dir = TempDir.createSync("omp-no-session-resume-");
 	const sessionDir = dir.path();
 	const header = { type: "session", id: "existing-session", cwd: sessionDir, timestamp: new Date().toISOString() };
 	await Bun.write(dir.join("existing.jsonl"), `${JSON.stringify(header)}\n`);

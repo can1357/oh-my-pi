@@ -10,12 +10,16 @@ describe("openai-responses sampling-param gating (#5606)", () => {
 		["openai", "gpt-5", false],
 		["github-copilot", "gpt-5.6-luna", false],
 		["openai", "gpt-4o-mini", true],
-	] as const)("%s/%s forwards temperature: %p", async (provider, id, supported) => {
+	] as const)("%s/%s respects model support without sending non-standard top_k", async (provider, id, supported) => {
 		const model = getBundledModel(provider, id) as Model<"openai-responses">;
-		expect(model.compat.supportsSamplingParams).toBe(supported);
-		const body = await captureRequest(model, ctx, { temperature: 0 });
-		if (supported) expect(body.temperature).toBe(0);
-		else expect(body).not.toHaveProperty("temperature");
+		const body = await captureRequest(model, ctx, { temperature: 0, topP: 0.8, topK: 40 });
+		expect(body).not.toHaveProperty("top_k");
+		if (supported) {
+			expect(body).toMatchObject({ temperature: 0, top_p: 0.8 });
+		} else {
+			expect(body).not.toHaveProperty("temperature");
+			expect(body).not.toHaveProperty("top_p");
+		}
 	});
 
 	it("disables native reasoning with effort none when an external scratchpad replaces it", async () => {
