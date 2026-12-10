@@ -36,8 +36,6 @@ function createFocused<V extends object = object, S extends object = object>(
 		handleUsageCommand: vi.fn(async () => {}),
 		handleExportCommand: vi.fn(async (_text: string) => {}),
 		handleJobsCommand: vi.fn(async (_options: unknown) => {}),
-		// A text host: no tray, so `/jobs` lists the jobs.
-		focusFleet: vi.fn(() => false),
 		showResetUsageSelector: vi.fn(async () => {}),
 	};
 	const t = createInputContext({

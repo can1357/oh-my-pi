@@ -22,6 +22,7 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { $env, asRecord, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { PerplexityRequest, PerplexitySearchResult } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -44,8 +45,6 @@ const DEFAULT_TEMPERATURE = 0.2;
 const DEFAULT_NUM_SEARCH_RESULTS = 20;
 const OAUTH_API_VERSION = "2.18";
 const OAUTH_USER_AGENT = "Perplexity/641 CFNetwork/1568 Darwin/25.2.0";
-const ANONYMOUS_USER_AGENT =
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
 
 /**
  * Query-string operators Perplexity's search backend tolerates as text signal.
@@ -654,7 +653,7 @@ async function callPerplexityAsk(
 		Accept: "text/event-stream",
 		Origin: "https://www.perplexity.ai",
 		Referer: "https://www.perplexity.ai/",
-		"User-Agent": auth.type === "anonymous" ? ANONYMOUS_USER_AGENT : OAUTH_USER_AGENT,
+		"User-Agent": auth.type === "anonymous" ? chromeUserAgent("macos") : OAUTH_USER_AGENT,
 		"X-Request-ID": requestId,
 	};
 	if (auth.type === "oauth") {

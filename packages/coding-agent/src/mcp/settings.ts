@@ -17,6 +17,29 @@ export const cfgMcpEnableProjectConfig = register({
 	},
 });
 
+const NO_ALLOWED_SERVERS: readonly string[] = [];
+
+/**
+ * Session scope for MCP discovery: when non-empty, only the configured servers with these
+ * names load; every other discovered server is skipped. `--only-mcp` sets it for one run.
+ */
+export const cfgMcpAllowedServers = register({
+	id: "mcp.allowedServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
+/**
+ * ACP sessions skip on-disk MCP discovery: the host owns MCP through `session/new.mcpServers`.
+ * Servers named here are still loaded from the on-disk configs into every ACP session, merged
+ * with the host's list (a host server of the same name wins). Empty: ACP loads only host servers.
+ */
+export const cfgMcpAcpServers = register({
+	id: "mcp.acpServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
 export const cfgMcpStartupTimeoutMs = register({
 	id: "mcp.startupTimeoutMs",
 	type: "number",

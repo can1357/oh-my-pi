@@ -13,6 +13,7 @@ import {
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -704,6 +705,23 @@ describe("terminal title runtime", () => {
 			resetEmitted();
 			vi.advanceTimersByTime(400);
 			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
+	it("keeps the title prefix, stripped of control characters, on the static title written after the native path fails on Windows (#20839)", () => {
+		withPlatform("win32", () => {
+			// BEL/ESC in the prefix would end the raw OSC title early and inject sequences.
+			setTerminalTitlePrefix("\u001b🔵\u0007");
+			try {
+				setSessionTerminalTitle("windows-project");
+				setTerminalTitleState("working");
+				resetEmitted();
+				native.succeeds = false;
+				setSessionTerminalTitle("windows-project-2");
+				expect(emittedTitles().at(-1)).toBe("🔵 π : windows-project-2");
+			} finally {
+				setTerminalTitlePrefix("");
+			}
 		});
 	});
 

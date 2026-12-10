@@ -16,8 +16,10 @@ import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wir
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { formatAiuCredits } from "../../../session/aiu-billing";
 import {
+	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
@@ -601,7 +603,9 @@ const LIMIT_COLUMNS: TspTableColumn[] = [
 function DetailReport(props: { readonly model: UsageDashboardModel; readonly card: ProviderCard }): JSXNode {
 	const { model, card } = props;
 	const nowMs = model.nowMs;
-	const reports = collapseSharedUsageReports(model.data.reports).filter(report => report.provider === card.provider);
+	const reports = bindExhaustedUsageWindows(collapseSharedUsageReports(model.data.reports)).filter(
+		report => report.provider === card.provider,
+	);
 	const unavailable = card.unavailableAccounts;
 	const facts: { k: TspText; v: TspText }[] = [];
 	const notes = [...new Set(reports.flatMap(report => report.notes ?? []))];
@@ -641,12 +645,8 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			const key = bucketKey(label, limit);
 			let bucket = buckets.get(key);
 			if (!bucket) {
-				const windowLabel = limit.window?.label ?? limit.window?.id ?? limit.scope.windowId;
-				const named =
-					!windowLabel ||
-					windowLabel.toLowerCase() === "quota window" ||
-					label.toLowerCase().includes(windowLabel.toLowerCase());
-				bucket = { label, window: named ? undefined : sanitizeDisplayLine(windowLabel), rows: [] };
+				const window = shownWindowLabel(label, limit.window?.label ?? limit.window?.id ?? limit.scope.windowId);
+				bucket = { label, window: window === undefined ? undefined : sanitizeDisplayLine(window), rows: [] };
 				buckets.set(key, bucket);
 			}
 			const fraction = resolveUsedFraction(limit);

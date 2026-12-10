@@ -151,7 +151,13 @@ function toolList(tool: string | string[] | undefined): string[] | undefined {
 	return typeof tool === "string" ? [tool] : tool;
 }
 
-async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSignal): Promise<ArchiveView<unknown>> {
+/** `recapJournal`: the history.db whose recap journal `recaps` reads; undefined, the process agent dir's. */
+async function archiveView(
+	params: ArchiveParams,
+	cwd: string,
+	recapJournal: string | undefined,
+	signal?: AbortSignal,
+): Promise<ArchiveView<unknown>> {
 	// A session id prefix as given, or a `.jsonl` transcript path resolved against the cwd.
 	const ref = (id: string) => (id.endsWith(".jsonl") ? resolveToCwd(id, cwd) : id);
 	// A transcript is bounded by its character budget, not a record limit.
@@ -190,7 +196,7 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 		case "search":
 			return archiveSearch(params.query, scope());
 		case "recaps":
-			return archiveRecaps(scope());
+			return archiveRecaps(scope(), recapJournal);
 		case "grep": {
 			const sources = params.sources ?? ["user", "assistant", "thinking", "args", "result"];
 			const options = { sources, tools: toolList(params.tool) };
@@ -233,7 +239,10 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors)
 				throw new ToolError(`archive received invalid arguments: ${parsed.summary}`);
-			const view = await archiveView(parsed, session.cwd, context.signal);
+			// A session rooted in an agent dir of its own journals its recaps in that dir's history.db; the
+			// other views list sessions under the process agent dir and read its journal.
+			const recapJournal = session.sessionManager?.getRecapJournalPath?.();
+			const view = await archiveView(parsed, session.cwd, recapJournal, context.signal);
 			return { content: [{ type: "text", text: view.text }], details: view.records };
 		},
 		status: describeArchiveCall,

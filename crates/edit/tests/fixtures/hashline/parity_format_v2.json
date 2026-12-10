@@ -355,19 +355,19 @@
 			"parse": [
 				{
 					"input": "DEL 2",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"DEL 2\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"DEL 2\"."
 				},
 				{
 					"input": "DEL.BLK 2",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"DEL.BLK 2\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"DEL.BLK 2\"."
 				},
 				{
 					"input": "COPY 2",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"COPY 2\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"COPY 2\"."
 				},
 				{
 					"input": "COPY.BLK 2",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"COPY.BLK 2\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"COPY.BLK 2\"."
 				}
 			]
 		},
