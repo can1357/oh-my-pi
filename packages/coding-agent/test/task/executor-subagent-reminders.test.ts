@@ -260,7 +260,7 @@ describe("runSubprocess", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain('"batch": true');
 		expect(result.output).not.toContain("intruder");
-		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("waits out a running turn before installing the pooled contract", async () => {

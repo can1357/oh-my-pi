@@ -229,7 +229,7 @@ describe("YieldTool", () => {
 			[{ data: { ok: true }, error: "boom" }, "yield cannot contain both data and error"],
 			[{ error: { message: "boom" } }, "error must be a string"],
 			[{ type: ["notes"] }, 'Section "notes" carries no `data`'],
-			[{ type: "summary", data: null, error: null }, "none were submitted"],
+			[{ type: "summary", data: null, error: null }, "and there are none"],
 		])("rejects %j", async (args, message) => {
 			await expect(makeTool().execute("call-invalid", args as never)).rejects.toThrow(message);
 		});
@@ -350,7 +350,7 @@ describe("YieldTool", () => {
 		it("rejects a data-less terminal type with no submitted sections, then aborts instead of retrying forever", async () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			await expect(tool.execute("call-empty-finalize", { type: "result" } as never)).rejects.toThrow(
-				/only finalizes sections submitted since the last complete result, and none were submitted since/,
+				/only finalizes sections submitted since the last complete result \(if any\), and there are none/,
 			);
 			for (let attempt = 0; attempt < 2; attempt++) {
 				await expect(tool.execute("call-empty-retry", { type: "result" } as never)).rejects.toThrow(
@@ -384,7 +384,7 @@ describe("YieldTool", () => {
 			await tool.execute("call-complete", { data: { findings: ["complete"] } });
 			// S0 was submitted, but before the complete result that replaced it.
 			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow(
-				"only finalizes sections submitted since the last complete result, and none were submitted since. Send the result in `data`.",
+				"only finalizes sections submitted since the last complete result (if any), and there are none. Send the result in `data`.",
 			);
 			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
 			const finalize = await tool.execute("call-finalize-later", { type: "result" });

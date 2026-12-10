@@ -64,6 +64,7 @@ afterEach(async () => {
 
 async function runSteered(
 	outputSchema: object,
+	followUpSchema: object | undefined,
 	completeResult: (label: string) => unknown,
 	steeredArguments: Record<string, unknown>[],
 ) {
@@ -149,7 +150,7 @@ async function runSteered(
 			agent: AGENT,
 			message: "continue",
 			artifactsDir,
-			outputSchema,
+			outputSchema: followUpSchema,
 		});
 		unsubscribe();
 
@@ -167,7 +168,7 @@ async function runSteered(
 }
 
 it("settles on the steered yield even when message preparation outlasts the earlier yield", async () => {
-	expect(await runSteered({}, label => label, [])).toEqual({
+	expect(await runSteered({}, undefined, label => label, [])).toEqual({
 		exitCode: 0,
 		output: '"steered"',
 		status: "idle",
@@ -182,7 +183,9 @@ it("replaces a complete pre-steer result with the sections sent after the steer,
 		properties: { notes: { type: "string" } },
 		required: ["notes"],
 	};
-	const outcome = await runSteered(schema, notes => ({ notes }), [{ type: ["notes"], data: "post-steer notes" }]);
+	const outcome = await runSteered(schema, schema, notes => ({ notes }), [
+		{ type: ["notes"], data: "post-steer notes" },
+	]);
 	expect(outcome).toMatchObject({ exitCode: 0, status: "idle" });
 	expect(JSON.parse(outcome.output)).toEqual({ notes: "post-steer notes" });
 }, 30_000);
