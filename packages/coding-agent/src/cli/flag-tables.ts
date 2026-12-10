@@ -53,6 +53,8 @@ const STRING_FIELDS = {
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",
 	"--append-system-prompt": "appendSystemPrompt",
+	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
+	"--agent-name": "agentName",
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
@@ -67,6 +69,8 @@ const LIST_FIELDS = {
 	/** Workspace directories beyond cwd for this session. */
 	"--add-dir": "addDir",
 	"--hook": "hooks",
+	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
+	"--skill": "skillPaths",
 	"--extension": "extensions",
 	"-e": "extensions",
 	"--trusted-extension": "trustedExtensions",
@@ -84,6 +88,7 @@ const BOOLEAN_FIELDS = {
 	"-c": "continue",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
+	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
 	"--no-lsp": "noLsp",
@@ -231,6 +236,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		else result.thinking = thinking;
 	},
 	"--skills": assign("skills", commaList),
+	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
 };
 
@@ -254,6 +260,11 @@ export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
 		rejectEmpty: true,
 	},
 };
+
+/** A session arg naming a file rather than an id. */
+export function isSessionPathArg(arg: string): boolean {
+	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+}
 
 /** Whether an optional-value flag consumes `next`. */
 export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
@@ -311,6 +322,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--fork": true,
 	"--from-claude": true,
 	"--from-codex": true,
+	"--from-agy": true,
 	"--goal": true,
 	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
 	"--session-id": true,
@@ -319,12 +331,11 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 /**
  * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
  * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
- * positionals (already in the transcript), then reopens `restoreSessionSource` with `--restore`.
+ * positionals (already in the transcript); the caller adds the `--restore` that reopens the session.
  * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.
  */
 export function restartArgv(
 	argv: string[],
-	restoreSessionSource: string | undefined,
 	drop?: Readonly<Record<string, true>>,
 	droppedValues?: Map<string, string>,
 ): string[] {
@@ -347,6 +358,5 @@ export function restartArgv(
 		kept.push(arg);
 		if (consumesNext) kept.push(argv[++i]);
 	}
-	if (restoreSessionSource !== undefined) kept.push("--restore", restoreSessionSource);
 	return kept;
 }

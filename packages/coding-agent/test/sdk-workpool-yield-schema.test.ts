@@ -179,6 +179,7 @@ describe("SDK workpool yield schema", () => {
 						planReference: "",
 						planReferencePath: "",
 						worktree: "",
+						cwd: "/repo",
 						structured: true,
 						outputSchema: undefined,
 						outputSchemaOverridesAgent: false,

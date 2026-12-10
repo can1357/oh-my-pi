@@ -118,15 +118,16 @@ describe("InputController.handleDequeue (Alt+Up)", () => {
 		expect(t.getText()).toBe(expected);
 	});
 
-	test("falls back to the compaction queue and pops only its last entry", () => {
+	test("falls back to the compaction queue and restores only its last entry with its secret atom", () => {
+		const secret = { type: "secret", id: "local-key" } as const;
 		const t = makeCtx({
 			compaction: [
 				{ text: "compaction one", mode: "followUp", images: undefined },
-				{ text: "compaction two", mode: "followUp", images: undefined },
+				{ text: "compaction two @s:local-key", richText: ["compaction two ", secret], mode: "followUp" },
 			],
 		});
 		t.dequeue();
-		expect(t.getText()).toBe("=> compaction two");
+		expect(t.ctx.composer.richText()).toEqual(["=> compaction two ", secret]);
 		expect(t.texts(t.ctx.compactionQueuedMessages)).toEqual(["compaction one"]);
 	});
 });

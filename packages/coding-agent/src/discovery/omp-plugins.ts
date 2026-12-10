@@ -37,6 +37,7 @@ import {
 	expandEnvVarsDeep,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpPlatforms,
 	parseRequestIdFormat,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -240,6 +241,7 @@ interface RawMcpServer {
 	timeout?: number;
 	requestIdFormat?: unknown;
 	instructions?: unknown;
+	platforms?: unknown;
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
@@ -306,12 +308,19 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid instructions ${JSON.stringify(cfg.instructions)}, ignoring`,
 				);
 			}
+			const platforms = parseMcpPlatforms(cfg.platforms);
+			if (platforms === undefined && cfg.platforms != null) {
+				logger.warn(
+					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid platforms ${JSON.stringify(cfg.platforms)}, ignoring`,
+				);
+			}
 			items.push({
 				name: serverName,
 				...(cfg.enabled !== undefined && { enabled: cfg.enabled }),
 				...(cfg.timeout !== undefined && { timeout: cfg.timeout }),
 				...(requestIdFormat !== undefined && { requestIdFormat }),
 				...(instructions !== undefined && { instructions }),
+				...(platforms !== undefined && { platforms }),
 				...(rooted.command !== undefined && { command: rooted.command }),
 				...(cfg.args !== undefined && { args: cfg.args }),
 				...(cfg.env !== undefined && { env: cfg.env }),

@@ -43,7 +43,7 @@ async function runTan(parent: AgentSession, work: string, onClone: () => Promise
 }
 
 it("sends the parent's recalled system prompt unchanged from a /tan clone", async () => {
-	using dir = TempDir.createSync("@omp-tan-memory-recall-");
+	using dir = TempDir.createSync("omp-tan-memory-recall-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	const systemPrompts: string[][] = [];
@@ -60,7 +60,6 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 		pendingStarts.shift()?.resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
@@ -76,7 +75,7 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 		const parent = await createParent(dir, auth, settings);
 		try {
 			await mnemopiStarts[0]!.promise;
-			getMnemopiSessionState(parent)!.rememberScoped(MEMORY);
+			await getMnemopiSessionState(parent)!.rememberScoped(MEMORY);
 			await parent.prompt("Where is the deploy host?");
 			await parent.prompt("And which host serves staging?");
 			const parentPrompt = systemPrompts.at(-1)!;
@@ -95,7 +94,7 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 });
 
 it("retains only new /tan turns in a separate Hindsight document", async () => {
-	using dir = TempDir.createSync("@omp-tan-hindsight-retain-");
+	using dir = TempDir.createSync("omp-tan-hindsight-retain-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	const apiUrl = "http://hindsight.test";
@@ -126,7 +125,6 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		(options.session.sessionId.includes(":tan:") ? cloneStarted : parentStarted).resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,

@@ -78,7 +78,7 @@ describe("listResourceTemplates -32601 handling", () => {
 it.each([undefined, "-32603"])(
 	"keeps concrete resources on templates list error %s",
 	async errorCode => {
-		await using dir = await TempDir.create("@omp-mcp-templates-");
+		await using dir = await TempDir.create("omp-mcp-templates-");
 		const manager = new MCPManager(dir.path());
 		const docs: MCPStdioServerConfig = {
 			type: "stdio",
