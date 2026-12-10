@@ -62,10 +62,24 @@ describe("CatalogMetricsIndex", () => {
 			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
 			["Kimi Code global's bare K3.1 Pro id", "kimi-code-global", "k3.1-pro", 46.6],
 			["OpenRouter's TEE lane", "openrouter", "deepseek/deepseek-v4.1-flash-1017:tee", 32.4],
+			["Chutes' TEE lane", "chutes", "deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE", 32.4],
 			["a Vertex AI MaaS endpoint", "google-vertex", "deepseek-ai/deepseek-v4.1-flash-1017-maas", 32.4],
 			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
 		] as const)("%s", (_label, provider, id, int) => {
 			expect(served.resolve(model(provider, id))?.int).toBe(int);
+		});
+
+		test("rows that share an id but not a model never fill each other, in either order", () => {
+			const v41 = model("deepseek", "deepseek-v4-flash", { int: 32.4 });
+			const v4 = model("fireworks", "deepseek-v4-flash", { tps: 159.3 });
+			for (const rows of [
+				[v4, v41],
+				[v41, v4],
+			]) {
+				const index = new CatalogMetricsIndex(rows);
+				const resolved = index.resolve(model("openrouter", "deepseek/deepseek-v4-flash"));
+				expect([resolved?.int, resolved?.tps]).toEqual([undefined, 159.3]);
+			}
 		});
 	});
 
