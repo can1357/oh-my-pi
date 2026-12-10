@@ -1,7 +1,9 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEvalJs } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { cfgTaskSteps } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -21,12 +23,12 @@ describe("tool catalog after a mid-session settings change", () => {
 		vi.restoreAllMocks();
 	});
 
-	const start = (settings: Settings, model = gemini) => {
+	const start = (settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [{ name: "task", description: "Task worker", systemPrompt: "Worker", source: "bundled" }],
 			projectAgentsDir: null,
 		});
-		return kit.start({ settings, model, toolNames: ["bash", "task"] });
+		return kit.start({ settings, model: gemini, toolNames: ["bash", "task"], ...options });
 	};
 
 	/** Lets the coalesced settings watchers run, then waits for the prompt rebuild they queued. */
@@ -68,12 +70,31 @@ describe("tool catalog after a mid-session settings change", () => {
 		expect(declaration(session, "bash")).toContain("configured tools.maxTimeout: 30s");
 	});
 
-	it.each([
-		["a setting no rendered tool reads", gemini, (settings: Settings) => cfgStartupQuiet.set(settings, true)],
-		["a reshaped tool the prompt does not render", gpt, (settings: Settings) => cfgToolsMaxTimeout.set(settings, 30)],
-	])("keeps the prompt for %s", async (_label, model, change) => {
+	// Restricted sessions keep their roster and never reconcile tool gates, yet eval's schema still follows them.
+	it("drops a disabled eval runtime from a restricted session's catalog without changing its tools", async () => {
 		const settings = Settings.isolated({ inlineToolDescriptors: "auto" });
-		const session = await start(settings, model);
+		const session = await start(settings, { toolNames: ["eval"], restrictToolNames: true });
+		expect(declaration(session, "eval")).toContain('"js"');
+
+		cfgEvalJs.set(settings, false);
+		await settle(session);
+
+		expect(declaration(session, "eval")).not.toContain('"js"');
+		expect(session.getActiveToolNames()).toContain("eval");
+	});
+
+	it.each<[string, CreateAgentSessionOptions["model"], Partial<CreateAgentSessionOptions>, (s: Settings) => void]>([
+		["a setting no rendered tool reads", gemini, {}, settings => cfgStartupQuiet.set(settings, true)],
+		["a reshaped tool the prompt does not render", gpt, {}, settings => cfgToolsMaxTimeout.set(settings, 30)],
+		[
+			"a reshaped tool under a fixed prompt",
+			gemini,
+			{ systemPrompt: "Fixed agent instructions." },
+			settings => cfgToolsMaxTimeout.set(settings, 30),
+		],
+	])("keeps the prompt for %s", async (_label, model, options, change) => {
+		const settings = Settings.isolated({ inlineToolDescriptors: "auto" });
+		const session = await start(settings, { model, ...options });
 		const prompt = session.systemPrompt;
 
 		change(settings);
