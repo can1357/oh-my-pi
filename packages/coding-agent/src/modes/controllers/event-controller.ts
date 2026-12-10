@@ -299,6 +299,8 @@ export class EventController {
 	#turnStartedAt: number | undefined = undefined;
 	/** The running turn's token and cost totals, shown under its last answer on a TSP terminal. */
 	readonly #turnUsage = new TurnUsageTally();
+	/** The reply a TTSR rewind stopped while its rerun is pending; it shows the turn's usage if no rerun comes. */
+	#rewoundReply: { view: AssistantView; message: AssistantMessage } | undefined;
 	/** When the last completed run ended; stale `#turnStartedAt` anchors are cleared against it. */
 	#lastAgentEndAt: number | undefined = undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
@@ -585,6 +587,7 @@ export class EventController {
 			retry_fallback_applied: e => this.#handleRetryFallbackApplied(e),
 			retry_fallback_succeeded: e => this.#handleRetryFallbackSucceeded(e),
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
+			ttsr_rewind_cancelled: async () => this.#settleRewoundUsage(),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
 			irc_message: e => this.#handleIrcMessage(e),
@@ -1669,7 +1672,8 @@ export class EventController {
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
 		this.#turnStartedAt = undefined;
-		this.#turnUsage.reset();
+		this.#turnUsage.forget();
+		this.#rewoundReply = undefined;
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
@@ -1891,6 +1895,7 @@ export class EventController {
 			// run's initiating message (user attribution): seed the prompt→yield
 			// delta from it, the same as a user message.
 			if (event.message.role === "custom" && isUserTurnInitiator(event.message)) {
+				this.#settleRewoundUsage();
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
 			}
@@ -1925,6 +1930,7 @@ export class EventController {
 			// Only genuinely user-attributed prompts anchor the delta; a mid-run
 			// agent-attributed `user` message (advisor tool-loop redirect) must not.
 			if (event.message.attribution !== "agent") {
+				this.#settleRewoundUsage();
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
 			}
@@ -1980,6 +1986,7 @@ export class EventController {
 			// starts fresh work without a new agent_start: clear the preceding user
 			// prompt's anchor so its rows don't inherit the old turn's span.
 			if (event.message.synthetic) {
+				this.#settleRewoundUsage();
 				// A deliberate operator action (`.`, `c` continue shortcut) is the
 				// turn's own prompt: anchor the delta to it instead of clearing.
 				if (event.message.userInitiated) this.#turnStartedAt = event.message.timestamp;
@@ -2139,15 +2146,28 @@ export class EventController {
 	}
 
 	/**
-	 * Adopt the rebuild's replayed user-prompt timestamp so a still-running turn
-	 * keeps its prompt→yield delta. Focus attach and mid-turn rebuilds reset the
-	 * controller's turn start before replaying entries; without the handoff the
-	 * in-flight assistant `message_end` would render the usage row without the
-	 * elapsed figure. Mirrors {@link inheritDisplaceableTodo}. Drops the
-	 * candidate when the rebuild saw no user message.
+	 * Adopt the rebuild's view of the still-running turn. Focus attach resets the controller's turn state
+	 * before replaying entries; without the handoff the in-flight assistant `message_end` would render the
+	 * usage row without the elapsed figure, and without the requests the replay already counted (a
+	 * TTSR-rewound reply's among them, which a cancelled rerun still closes the turn on). An in-place
+	 * rebuild keeps the controller's own count, which already holds those requests; it only moves a
+	 * pending rewound reply onto its redrawn view. Mirrors {@link inheritDisplaceableTodo}. Keeps the
+	 * current turn start when the rebuild saw no user message; `carried` is absent when the replay did not
+	 * see the run start (clipped).
 	 */
-	inheritTurnStart(turnStartedAt: number | undefined): void {
+	inheritTurn(
+		turnStartedAt: number | undefined,
+		carried?: {
+			readonly usage: TurnUsageTally;
+			readonly rewoundReply: { view: AssistantView; message: AssistantMessage } | undefined;
+		},
+	): void {
 		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
+		if (!carried) return;
+		const replayed = carried.rewoundReply;
+		if (this.#turnUsage.adopt(carried.usage)) this.#rewoundReply ??= replayed;
+		else if (replayed && this.#rewoundReply?.message.timestamp === replayed.message.timestamp)
+			this.#rewoundReply = replayed;
 	}
 
 	/**
@@ -2605,7 +2625,11 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+			// A TTSR rewind re-runs the request: the turn goes on, so its usage carries into the
+			// rerun's tally instead of closing the turn on the rewound fragment.
+			const rewound = streaming.rewound.peek();
+			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt, { ended: !rewound });
+			this.#rewoundReply = rewound ? { view: lastAssistant, message: event.message } : undefined;
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
 				const readCallIds = groupedReadUsageCallIds(event.message);
@@ -3193,6 +3217,18 @@ export class EventController {
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
 		if (!last || last.stopReason === "aborted") return { state: "idle" };
 		return { state: "done" };
+	}
+
+	/**
+	 * Closes the turn on the TTSR-rewound reply when its rerun never came (the rewind was cancelled or
+	 * skipped, or a new prompt started first), so the rewound request's usage still shows.
+	 */
+	#settleRewoundUsage(): void {
+		const rewound = this.#rewoundReply;
+		if (!rewound) return;
+		this.#rewoundReply = undefined;
+		const summary = this.#turnUsage.close(rewound.message, this.#turnStartedAt);
+		if (summary) rewound.view.turnUsage.set(summary);
 	}
 
 	async #finishAgentEnd(

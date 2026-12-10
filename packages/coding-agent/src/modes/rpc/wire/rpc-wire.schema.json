@@ -4630,6 +4630,18 @@
 			],
 			"description": "Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."
 		},
+		"TtsrRewindCancelledEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "ttsr_rewind_cancelled"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "A TTSR rewind ended without re-running the request (cancelled or skipped), so the rewound request was the last of its turn."
+		},
 		"TodoReminderEvent": {
 			"type": "object",
 			"properties": {
@@ -4869,6 +4881,9 @@
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"
+				},
+				{
+					"$ref": "#/$defs/TtsrRewindCancelledEvent"
 				},
 				{
 					"$ref": "#/$defs/TodoReminderEvent"
