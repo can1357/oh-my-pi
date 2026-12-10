@@ -547,8 +547,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {
 			// A view option reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
-			const messages = branchTranscriptMessages(branch, (options.detail.thinking ?? "omit") !== "omit");
-			content = renderTranscriptMessages(messages, options).text;
+			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
+			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+			if (summaryThinking && view.detail.thinking === "omit") {
+				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+			}
+			content = view.text;
 			note = "Source: caller-bound live session branch (transcript view)";
 		} else {
 			content = formatCurrentBranchFullHistory(branch, {
