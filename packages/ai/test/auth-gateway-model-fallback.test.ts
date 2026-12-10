@@ -165,14 +165,16 @@ describe("auth-gateway model fallback", () => {
 		expect((await chat()).status).toBe(503);
 	});
 
-	it("returns the primary error when valid JSON is too deeply nested to serialize for a fallback", async () => {
-		const { url } = boot(toBackup);
-		const nested = `${"[".repeat(100_000)}0${"]".repeat(100_000)}`;
-		const response = await fetch(`${url}/v1/chat/completions`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json", Authorization: `Bearer ${GATEWAY_TOKEN}` },
-			body: `{"model":"mock/primary","messages":[{"role":"user","content":"hi"}],"extra":${nested}}`,
+	it("returns the primary error when serializing the fallback request fails", async () => {
+		boot(toBackup);
+		const stringify = JSON.stringify;
+		const serialize = vi.spyOn(JSON, "stringify").mockImplementation((value: unknown, ...args: unknown[]) => {
+			if ((value as { model?: string } | null)?.model === `${backup.provider}/${backup.id}`) {
+				throw new RangeError("Maximum call stack size exceeded");
+			}
+			return Reflect.apply(stringify, JSON, [value, ...args]);
 		});
+		const response = await chat().finally(() => serialize.mockRestore());
 		expect(response.status).toBe(503);
 		expect(primary.calls).toHaveLength(1);
 		expect(backup.calls).toHaveLength(0);

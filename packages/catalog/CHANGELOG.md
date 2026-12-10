@@ -5,6 +5,7 @@
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
+- Fallback chains keep distinct upstream pins for the same OpenRouter Decisions model, including through custom and Vercel-hosted relays ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.4.10] - 2026-12-09
 
@@ -233,8 +234,6 @@
 ### Fixed
 
 - Fixed Codex service tiers, such as Ultrafast, being hidden for accounts that support them when the first logged-in account has a plan that does not.
-- Distinct upstream pins for the same OpenRouter Decisions model no longer collapse into one fallback ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
-- Fallback chains keep distinct upstream pins for the same OpenRouter Decisions model, including through custom and Vercel-hosted relays ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.2.0] - 2026-11-25
 

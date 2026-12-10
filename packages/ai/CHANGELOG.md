@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Auth-gateway hosts can set `fallbackModels` to retry failed JSON requests with other models ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
+
 ### Fixed
 
 - On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
@@ -296,9 +300,6 @@
 
 - Fixed Codex requests incorrectly sending a service tier to accounts whose plans do not support it.
 - Successful OAuth token refreshes now restore normal account selection after a temporary refresh outage.
-### Added
-
-- Auth-gateway hosts can set `fallbackModels` to retry failed JSON requests with other models ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.2.0] - 2026-11-25
 
@@ -320,9 +321,6 @@
 - omp auth-gateway now preserves Codex session and thread headers and uses Claude Code and OpenCode session identifiers for prompt-cache affinity, improving cache reuse through the gateway.
 - Anthropic (Claude Pro/Max) logins now refresh the way Claude Code 2.1.332 does and are disabled only when Anthropic rejects the refresh token with `invalid_grant`; a failed background refresh no longer fails requests while the access token is still valid, and a 403 "OAuth token has been revoked" refreshes the same login before switching accounts.
 - Reduced CPU spent scanning streamed DeepSeek prose and long inline code spans that quote template tokens.
-### Added
-
-- Auth-gateway hosts can pass `fallbackModels` to resend a failed request to other models; `shouldTryFallbackModel()` and `answerWithFallbacks()` are the status rule and walk that the router and `stdio` share ([#18406](https://github.com/can1357/oh-my-pi/pull/18406) by [@enieuwy](https://github.com/enieuwy))
 
 ### Fixed
 

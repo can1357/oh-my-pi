@@ -72,7 +72,7 @@ describe("auth-gateway asynchronous video generation", () => {
 			],
 			fallbackModels: failedModelFallback && (() => [failedModelFallback]),
 			upstream: call =>
-				failedModelFallback && call.method === "POST" && call.json?.model === "google/veo-3.1"
+				failedModelFallback && call.method === "POST" && call.url.endsWith("/videos")
 					? new Response("unavailable", { status: 503 })
 					: answer(call),
 		});
