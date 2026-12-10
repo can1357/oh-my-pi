@@ -1678,7 +1678,7 @@ interface SubagentRunMonitor {
 /**
  * True when `message` is a background result that supersedes a `yield` recorded before it: the
  * session-injected async-result follow-up ({@link ASYNC_RESULT_MESSAGE_TYPE}) of at least one job that
- * holds the run. A delivery of only passive jobs (`cmd &`), which never hold the run open, leaves the yield alone.
+ * holds the run. A delivery of only passive (observe-only) jobs, which never hold the run open, leaves the yield alone.
  */
 function supersedesYield(message: AgentMessage | undefined): boolean {
 	if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return false;
@@ -2358,7 +2358,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 				// An async result of a job that holds the run, injected after a recorded
 				// yield, supersedes that yield: its payload predates the job outcome the
-				// model is now being shown. A delivery of only passive jobs (`cmd &`) is
+				// model is now being shown. A delivery of only passive (observe-only) jobs is
 				// just noted. Un-latch so the quiescence barrier's
 				// reminder ladder demands a fresh yield. Guarded on the run signal:
 				// once the run is completing, late injections must not destabilize

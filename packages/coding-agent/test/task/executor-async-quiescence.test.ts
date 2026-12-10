@@ -3,7 +3,7 @@
  * `yield` recorded while an owner background job can still wake the run parks
  * the run instead of terminating it, and an async-result of a job that holds the
  * run, delivered after that yield, supersedes it — the run only completes on a
- * yield that postdates every such result. A passive job's (`cmd &`) result is
+ * yield that postdates every such result. A passive (observe-only) job's result is
  * only noted. A model that never refreshes a superseded yield must fail the run
  * rather than surface the stale payload as a clean success.
  */
@@ -45,7 +45,7 @@ interface AsyncSessionOptions {
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
 	/**
-	 * The delivered result names its job: passive (`cmd &`) when true, holding the run when false. A passive
+	 * The delivered result names its job: passive (observe-only) when true, holding the run when false. A passive
 	 * job never holds the run, so pair `true` with `childAgent`: the result lands while the child agent finishes.
 	 */
 	passive?: boolean;
