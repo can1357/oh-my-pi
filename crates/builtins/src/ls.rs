@@ -2885,7 +2885,6 @@ pub enum Format {
 	Commas,
 }
 
-#[allow(dead_code)]
 enum SizeOrDeviceId {
 	Size(String),
 	Device(String, String),
