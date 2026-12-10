@@ -75,6 +75,8 @@
 - Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
 - Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22474](https://github.com/can1357/oh-my-pi/pull/22474) by [@asuffield](https://github.com/asuffield)).
 - `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22475](https://github.com/can1357/oh-my-pi/pull/22475) by [@asuffield](https://github.com/asuffield)).
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters.
+- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out.
 
 ### Changed
 
