@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
-import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { cfgDisabledExtensionList } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -68,7 +68,7 @@ describe("context-file prompt refresh", () => {
 			initializeWithSettings(settings);
 		}
 
-		cfgDisabledExtensions.set(settings, [PROJECT_CONTEXT_EXTENSION_ID]);
+		cfgDisabledExtensionList.set(settings, [PROJECT_CONTEXT_EXTENSION_ID]);
 		await session.refreshSkills();
 		expect(prompt(session)).not.toContain(INITIAL_CONTEXT);
 	});
