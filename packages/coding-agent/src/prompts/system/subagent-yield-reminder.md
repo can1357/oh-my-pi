@@ -29,8 +29,7 @@ Last turn had no tool call → session idle. Reminder {{retryCount}} of {{maxRet
 {% if retryCount >= maxRetries %}
 {% if workPool %}
 
-This is the last reminder. Call `yield` now; do not call any other tool. First applicable:
-Only one more `yield` is accepted and it ends the run; items you do not send are not submitted.
+This is the last reminder. Call `yield` now; do not call any other tool. Only one more `yield` is accepted and it ends the run; items you do not send are not submitted. First applicable:
 1. **Yield the item you can complete** — `yield` with its numbered `key` and its report in `data`, `type` omitted. If it is incomplete, yield what you have and say what is missing.
 2. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): `yield` that item's `key` with `error` describing attempts and exact blocker. NEVER fabricate a "forced immediate-yield" or "system reminder required termination" reason; reminder not a blocker.
 
