@@ -886,9 +886,22 @@ export function withCredentialRedaction<T>(enabled: boolean, fn: () => T): T {
 	return credentialRedactionScope.run(enabled, fn);
 }
 
+/**
+ * Redacted text memo kept on the message or block that owns the text. Credential patterns are fixed, so the memo
+ * holds until the owner's text changes. Not enumerable: spreads, clones and wire serialization never carry it.
+ */
+const kCredentialText = Symbol("transform-messages.credentialText");
+type CredentialTextOwner = object & { [kCredentialText]?: { input: string; output: string } };
+
 export function redactSensitiveCredentials(text: string): string {
+	return redactCredentialText(text);
+}
+
+function redactCredentialText(text: string, owner?: CredentialTextOwner): string {
 	if (!isCredentialRedactionActive()) return text;
-	return text.replace(SENSITIVE_TOKEN_RE, match => {
+	const cached = owner?.[kCredentialText];
+	if (cached?.input === text) return cached.output;
+	const output = text.replace(SENSITIVE_TOKEN_RE, match => {
 		if (!hasPlausibleCredentialEntropy(match)) return match;
 		const lower = match.toLowerCase();
 		if (lower.startsWith("gh")) {
@@ -905,6 +918,14 @@ export function redactSensitiveCredentials(text: string): string {
 		}
 		return "[token_redacted]";
 	});
+	if (owner && Object.isExtensible(owner)) {
+		Object.defineProperty(owner, kCredentialText, {
+			value: { input: text, output },
+			configurable: true,
+			writable: true,
+		});
+	}
+	return output;
 }
 
 export function redactSensitiveInObject(val: unknown): { result: unknown; changed: boolean } {
@@ -945,7 +966,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 		if (msg.role === "user" || msg.role === "developer") {
 			const userMsg = msg as UserMessage | DeveloperMessage;
 			if (typeof userMsg.content === "string") {
-				const redacted = redactSensitiveCredentials(userMsg.content);
+				const redacted = redactCredentialText(userMsg.content, userMsg);
 				if (redacted === userMsg.content) return msg;
 				return { ...userMsg, content: redacted } as Message;
 			}
@@ -953,7 +974,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = contentArray.map((block): UserMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactCredentialText(block.text, block);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -969,7 +990,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = toolResultMsg.content.map((block): ToolResultMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactCredentialText(block.text, block);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -988,13 +1009,13 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let replayStateChanged = false;
 			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactCredentialText(block.text, block);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
 					}
 				} else if (block.type === "thinking") {
-					const redacted = redactSensitiveCredentials(block.thinking);
+					const redacted = redactCredentialText(block.thinking, block);
 					if (redacted !== block.thinking) {
 						changed = true;
 						replayStateChanged = true;
