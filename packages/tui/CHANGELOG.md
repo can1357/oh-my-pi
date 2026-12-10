@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Short `elapsed` times in the terminal now read like Tern's (`0.9s`, `4m 05s`, `1h 02m`) instead of `950ms`, `4m 5s` and `1h 2m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.4.11] - 2026-12-10
 
 ### Fixed

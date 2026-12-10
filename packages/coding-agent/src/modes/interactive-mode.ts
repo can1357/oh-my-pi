@@ -7256,6 +7256,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(sessionContext: SessionContext, options?: RenderSessionContextOptions): void {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
+		// The replay notes again each receipt it draws: a delivery hides its rows only for those.
+		this.#fleet.forgetReceipts();
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
 
@@ -7266,6 +7268,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void> {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
+		this.#fleet.forgetReceipts();
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
 	}
 

@@ -56,4 +56,32 @@ describe("async-result rows (#21357)", () => {
 			["Background job cancelled", "warning", "warning"],
 		]);
 	});
+
+	it("drops a receipted run's outcome row but keeps its notes", () => {
+		const rows = asyncResultRows(
+			{
+				jobs: [
+					{
+						jobId: "Review11",
+						type: "task",
+						status: "completed",
+						endTime: 1000,
+						meta: {
+							artifactError: "write",
+							minimized: { filter: "dedupe", inputBytes: 4096, outputBytes: 1024, artifactId: "a1" },
+						},
+					},
+					{ jobId: "bg_19", type: "bash", status: "completed", endTime: 2000 },
+				],
+			},
+			1,
+			run => run === "Review11@1000",
+		);
+		const text = rows.map(row => row.parts.map(part => part?.text ?? "").join(" "));
+		expect(text).toHaveLength(3);
+		expect(text[0]).toContain("Full output was not saved completely (artifact write failed)");
+		expect(text[1]).toContain("Minimized: dedupe");
+		expect(text[2]).toContain("bg_19");
+		expect(text.join("\n")).not.toContain("Review11");
+	});
 });

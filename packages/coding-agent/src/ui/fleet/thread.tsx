@@ -10,10 +10,11 @@
  * Buttons carry `<act>=<ref>`; nothing under them handles the act, so it reaches the
  * transcript's action handler, which routes it to the tray feed or the composer.
  */
-import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
+import { formatElapsed, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import { TRAY_GLYPHS } from "../dock/tray";
+import { ResultCard } from "../transcript/messages/result-card";
 import type { AgentThread, FleetSentDetails, Receipt } from "./types";
 
 /** A fleet row's button: `act` is `<act>=<ref>`. */
@@ -106,14 +107,19 @@ export function receiptLine(text: string): string {
 	return line.length > RECEIPT_LINE_MAX ? `${line.slice(0, RECEIPT_LINE_MAX - 1)}…` : line;
 }
 
-/** `+184 −41 · 12m · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
-export function receiptMeta(details: Receipt): string {
+/** What a receipt's head adds after the verb (`+184 −41`, `12m 05s`, `exit 1`, `$0.58`); none when nothing is known. */
+function receiptFacts(details: Receipt): string[] {
 	const parts: string[] = [];
 	if (details.added || details.removed) parts.push(`+${details.added ?? 0} −${details.removed ?? 0}`);
-	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatDuration(details.durationMs));
+	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatElapsed(details.durationMs));
 	if (details.exitCode) parts.push(`exit ${details.exitCode}`);
 	if (details.cost !== undefined && details.cost > 0) parts.push(formatCost(details.cost));
-	return parts.join(" · ");
+	return parts;
+}
+
+/** `+184 −41 · 12m 05s · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
+export function receiptMeta(details: Receipt): string {
+	return receiptFacts(details).join(" · ");
 }
 
 /** The receipt's one-line text: what the terminal and a copy read. */
@@ -125,9 +131,15 @@ export function receiptText(details: Receipt): string {
 
 /**
  * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
- * once it failed, Retry (Re-run for a job).
+ * once it failed, Retry (Re-run for a job). An agent's outcome is its result card (`ResultCard`:
+ * name, status, model, run time; the receipt's summary line, its whole report behind the fold).
  */
-export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
+export function FleetReceipt(props: {
+	readonly details: Receipt;
+	/** The transcript-wide expansion an agent's result card follows (default folded). */
+	readonly expanded?: Reactive<boolean>;
+	readonly onToggle?: (expanded: boolean) => void;
+}): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
 	const job = details.kind === "job";
@@ -146,16 +158,30 @@ export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
 			gap="xs"
 			aria={receiptText(details).replace("\n", ", ")}
 		>
-			<row key="head" role="omp.fleet.receipt.head" gap="xs" align="baseline">
-				<text key="glyph" role="omp.fleet.receipt.glyph" text={TRAY_GLYPHS[details.status]} wrap="none" />
-				<text key="name" role="omp.fleet.receipt.name" text={details.name} wrap="none" />
-				<text key="verb" role="omp.fleet.receipt.verb" text={RECEIPT_VERBS[details.status]} wrap="none" />
-				{meta !== "" && (
-					<text key="meta" role="omp.fleet.receipt.meta" spans={[{ s: "dim", t: meta }]} wrap="none" />
-				)}
-			</row>
-			{details.summary !== "" && (
-				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="none" />
+			{job ? (
+				[
+					<row key="head" role="omp.fleet.receipt.head" gap="xs" align="baseline">
+						<text key="glyph" role="omp.fleet.receipt.glyph" text={TRAY_GLYPHS[details.status]} wrap="none" />
+						<text key="name" role="omp.fleet.receipt.name" text={details.name} wrap="none" />
+						<text key="verb" role="omp.fleet.receipt.verb" text={RECEIPT_VERBS[details.status]} wrap="none" />
+						{meta !== "" && (
+							<text key="meta" role="omp.fleet.receipt.meta" spans={[{ s: "dim", t: meta }]} wrap="none" />
+						)}
+					</row>,
+					details.summary !== "" && (
+						<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="none" />
+					),
+				]
+			) : (
+				<ResultCard
+					name={details.name}
+					status={details.status}
+					facts={details.model ? [sanitizeText(details.model), ...receiptFacts(details)] : receiptFacts(details)}
+					summary={details.summary}
+					report={details.report ?? ""}
+					expanded={props.expanded ?? false}
+					{...(props.onToggle ? { onToggle: props.onToggle } : {})}
+				/>
 			)}
 			<FleetButtons buttons={buttons} role="omp.fleet.receipt.acts" />
 		</col>

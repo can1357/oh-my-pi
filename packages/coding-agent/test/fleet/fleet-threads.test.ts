@@ -25,11 +25,15 @@ import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
-import type { FleetView, Receipt } from "../../src/ui/fleet/types";
+import { FLEET_RECEIPT_MESSAGE_TYPE, type FleetView, type Receipt } from "../../src/ui/fleet/types";
+import "../../src/ui/styles";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
 import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type MessageFaceEnv, messageFace } from "../../src/modes/interactive/messages";
+import { printRows } from "../../src/ui/print-rows";
 
 /** Every node under `value` (accessors read, lists flattened), depth first. */
 function nodes(value: JSXNode): UiNode[] {
@@ -456,6 +460,32 @@ describe("mention marks", () => {
 	});
 });
 
+/** What message faces read: the fleet `threads`, everything else inert. */
+function faceEnv(threads: FleetView): MessageFaceEnv {
+	return {
+		expanded: () => false,
+		activityVisible: () => true,
+		advisorCollapsedLines: () => 0,
+		renderer: () => undefined,
+		onRenderError: (_customType, error) => {
+			throw error;
+		},
+		imageLinks: () => undefined,
+		skillPath: () => undefined,
+		actions: () => false,
+		hour12: () => undefined,
+		promptZones: () => false,
+		magicKeywords: () => [],
+		onUserAction: () => {},
+		fleet: threads,
+	};
+}
+
+/** A displayed custom message of `customType`. */
+function customMessage(customType: string, details: unknown): AgentMessage {
+	return { role: "custom", customType, content: "", display: true, details, timestamp: 1 } as AgentMessage;
+}
+
 describe("receipts", () => {
 	it("record one receipt when a main-owned background agent settles, none for plain jobs or others", () => {
 		const jobs = jobManager([
@@ -502,6 +532,7 @@ describe("receipts", () => {
 				durationMs: 720_000,
 				cost: 0.58,
 				summary: "Added the Files & Editor settings page",
+				run: "task-1@721000",
 			},
 		]);
 		// Settled already: a later change records nothing more.
@@ -570,6 +601,183 @@ describe("receipts", () => {
 		});
 	});
 
+	it("summarize structured output by its fields, and keep the whole report and model for the card", () => {
+		const data = { verdict: "clean", reviewed_head: "abc1234", findings: [], summary: "The check passed." };
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"Verdict",
+				{
+					id: "Verdict",
+					kind: "subagent",
+					label: "Verdict",
+					status: "completed",
+					lastUpdate: 0,
+					progress: progress("Verdict", { status: "completed", resolvedModel: "anthropic/claude-opus-5-5" }),
+				},
+			],
+		]);
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ sessions, jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data, null, 2)}\n</output>\n</task-result>`,
+				structured: { source: "caller", mode: "permissive", status: "valid", data },
+			}),
+		]);
+		expect(rows.map(row => row.details)).toEqual([
+			{
+				ref: "Verdict",
+				kind: "agent",
+				name: "Verdict",
+				status: "done",
+				durationMs: 3_000,
+				summary: "verdict: clean · reviewed_head: abc1234 · findings: 0 · The check passed.",
+				model: "anthropic/claude-opus-5-5",
+				report: JSON.stringify(data, null, 2),
+				run: "Verdict@4000",
+			},
+		]);
+	});
+
+	it("lead a failed agent's card with its failure reason, its report folded beneath", () => {
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"Verdict",
+				{
+					id: "Verdict",
+					kind: "subagent",
+					label: "Verdict",
+					status: "failed",
+					lastUpdate: 0,
+					progress: progress("Verdict", { status: "failed" }),
+				},
+			],
+		]);
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows, items } = fleet({ sessions, jobs: () => jobs.manager });
+		items.set([agentItem("Verdict", "failed", { why: "Exceeded request budget" })]);
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\nAll checks pass.\n\n- lint clean\n</output>\n</task-result>`,
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details).toMatchObject({ status: "failed", summary: "Exceeded request budget" });
+		const folded = Bun.stripANSI(printRows(() => FleetReceipt({ details }), 120).join("\n"));
+		expect(folded).toContain("Verdict failed");
+		expect(folded).toContain("Exceeded request budget");
+		expect(folded).not.toContain("All checks pass.");
+		const open = Bun.stripANSI(printRows(() => FleetReceipt({ details, expanded: true }), 120).join("\n"));
+		expect(open).toContain("All checks pass.");
+		expect(open).toContain("lint clean");
+	});
+
+	it("point a cut report's card at the agent's full output", () => {
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Digest", status, { type: "task", agentId: "Digest", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Digest" agent="task" status="completed" duration="3s">\n<meta lines="900" size="40000" />\n<preview full-output="agent://Digest">\nCollected the logs.\n- line 1\n</preview>\n</task-result>`,
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details.summary).toBe("Collected the logs.");
+		expect(details.report).toContain("Collected the logs.");
+		expect(details.report).toContain("agent://Digest");
+	});
+
+	it("lead an accepted output that failed its schema with the validation error", () => {
+		const data = { verdict: "clean" };
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data, null, 2)}\n</output>\n</task-result>`,
+				structured: {
+					source: "caller",
+					mode: "permissive",
+					status: "invalid",
+					data,
+					error: "missing required field findings",
+				},
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details.status).toBe("done");
+		expect(details.summary).toContain("missing required field findings");
+		expect(details.report).toBe(JSON.stringify(data, null, 2));
+	});
+
+	it("strip terminal controls from a schema error before it leads the card", () => {
+		const data = { verdict: "clean" };
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data)}\n</output>\n</task-result>`,
+				structured: {
+					source: "caller",
+					mode: "permissive",
+					status: "invalid",
+					data,
+					error: "unexpected property \u001b]0;pwned\u0007\u001b[31mred\u001b[0m",
+				},
+			}),
+		]);
+		const { summary } = rows[0]!.details as Receipt;
+		expect(summary).toContain("unexpected property");
+		expect(summary).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f]/);
+	});
+
+	it("draw an agent's receipt as its result card: head facts, summary, the report folded, Show kept", () => {
+		const details: Receipt = {
+			ref: "Verdict",
+			kind: "agent",
+			name: "Verdict",
+			status: "done",
+			durationMs: 3_000,
+			summary: "verdict: clean · reviewed_head: abc1234",
+			model: "anthropic/claude-opus-5-5",
+			report: JSON.stringify({ verdict: "clean", reviewed_head: "abc1234" }, null, 2),
+		};
+		const folded = Bun.stripANSI(printRows(() => FleetReceipt({ details }), 120).join("\n"));
+		expect(folded).toContain("Verdict");
+		expect(folded).toContain("anthropic/claude-opus-5-5");
+		expect(folded).toContain("verdict: clean · reviewed_head: abc1234");
+		expect(folded).not.toContain('"verdict"');
+		expect(folded).toContain("Show");
+		const open = Bun.stripANSI(printRows(() => FleetReceipt({ details, expanded: true }), 120).join("\n"));
+		expect(open).toContain('"reviewed_head": "abc1234"');
+		createRoot(dispose => {
+			const receipt = FleetReceipt({ details });
+			const [card] = nodes(receipt).filter(node => node.kind === "card");
+			expect(propsOf(card!)).toMatchObject({
+				head: [{ t: "Verdict" }, { t: " done" }],
+				status: "done",
+				collapsible: true,
+				collapsed: true,
+			});
+			expect(propsOf(card!).meta).toContain("anthropic/claude-opus-5-5");
+			expect(clicks(receipt)).toEqual(["tray.open=Verdict"]);
+			dispose();
+		});
+	});
+
 	it("draw a delivery's jobs natively, leaving its task jobs to their agents' receipts", () => {
 		const delivery = (...jobs: AsyncResultJob[]) => ({ customType: "async-result", content: "", details: { jobs } });
 		const task: AsyncResultJob = { jobId: "UxCharts", type: "task", status: "completed" };
@@ -595,6 +803,63 @@ describe("receipts", () => {
 		} finally {
 			setNativeRenderingForTest(false);
 		}
+	});
+
+	it("draw a replayed subagent's result once: its receipt card, not the delivery's rows under it", () => {
+		const { threads } = fleet();
+		const env = faceEnv(threads);
+		const receipt: Receipt = {
+			ref: "UxCharts",
+			kind: "agent",
+			name: "UxCharts",
+			status: "done",
+			summary: "Charts render.",
+			model: "anthropic/claude-opus-5-5",
+			report: "Charts render.\n\n- axis labels fixed",
+			run: "UxCharts@5000",
+		};
+		const jobs: AsyncResultJob[] = [
+			{ jobId: "UxCharts", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 },
+			{ jobId: "UxDialogs", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 },
+			{ jobId: "bg_7", type: "bash", status: "completed", durationMs: 1000, endTime: 5_000 },
+		];
+		// Replay order: the receipt was recorded when its agent settled, the delivery after.
+		const faces = [customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt), customMessage("async-result", { jobs })].map(
+			message => messageFace(message, env)!,
+		);
+		const text = Bun.stripANSI(printRows(() => faces.map(face => face.face()), 140).join("\n"));
+		expect(text.match(/UxCharts/g)).toHaveLength(1);
+		expect(text).toContain("UxCharts done · anthropic/claude-opus-5-5");
+		// An agent without a receipt, and a command job, keep their delivery rows.
+		expect(text).toContain("UxDialogs");
+		expect(text).toContain("bg_7");
+	});
+
+	it("hide a delivery's row only for the run whose receipt the transcript draws", () => {
+		const { threads } = fleet();
+		const env = faceEnv(threads);
+		const receipt: Receipt = {
+			ref: "Verdict",
+			kind: "agent",
+			name: "Verdict",
+			status: "done",
+			summary: "Clean.",
+			report: "Clean.",
+			run: "Verdict@5000",
+		};
+		const delivery = (endTime: number) =>
+			customMessage("async-result", {
+				jobs: [{ jobId: "Verdict", type: "task", status: "completed", durationMs: 1000, endTime }],
+			});
+		const draw = (message: AgentMessage) =>
+			Bun.stripANSI(printRows(() => messageFace(message, env)!.face(), 140).join("\n"));
+		draw(customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt));
+		expect(draw(delivery(5_000))).not.toContain("Verdict");
+		// A later run of the same agent left no receipt (the tray was not drawn): its row stays.
+		expect(draw(delivery(9_000))).toContain("Background job completed [task] Verdict");
+		// A replay forgets the receipts it does not draw again (another session's transcript).
+		threads.forgetReceipts();
+		expect(draw(delivery(5_000))).toContain("Background job completed [task] Verdict");
 	});
 });
 

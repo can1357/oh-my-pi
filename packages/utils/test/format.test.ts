@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatDuration } from "@oh-my-pi/pi-utils/format";
+import { formatAge, formatDuration, formatElapsed } from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -29,6 +29,22 @@ describe("formatDuration", () => {
 		expect(formatDuration(59_940)).toBe("59.9s");
 		expect(formatDuration(59_960)).toBe("1m");
 		expect(formatDuration(119_600)).toBe("1m59s");
+	});
+});
+
+describe("formatElapsed", () => {
+	it("reads like Tern's elapsed timer: tenths under a minute, padded seconds under an hour, padded minutes past it", () => {
+		expect(formatElapsed(950)).toBe("0.9s");
+		expect(formatElapsed(59_990)).toBe("59.9s");
+		expect(formatElapsed(60_000)).toBe("1m 00s");
+		expect(formatElapsed(65_000)).toBe("1m 05s");
+		expect(formatElapsed(1_853_000)).toBe("30m 53s");
+		expect(formatElapsed(3_725_000)).toBe("1h 02m");
+	});
+
+	it("clamps non-positive and non-finite inputs to 0.0s", () => {
+		expect(formatElapsed(-5)).toBe("0.0s");
+		expect(formatElapsed(Number.NaN)).toBe("0.0s");
 	});
 });
 

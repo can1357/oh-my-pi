@@ -19,6 +19,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { magicKeywordRanges } from "../session/magic-keywords";
+import { structuredReport, structuredSummary } from "../task/report-summary";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
@@ -28,6 +29,7 @@ import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	type FleetSentDetails,
+	jobRunKey,
 	type Receipt,
 	type FleetView,
 	type JobRun,
@@ -100,6 +102,9 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 
 /** A markdown heading (`## Files changed`): a section's name, not what was done. */
 const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
+
+/** Where a task result cut to its preview keeps the whole output (`<preview full-output="agent://…">`). */
+const FULL_OUTPUT = /<preview\b[^>]*\bfull-output="([^"]+)"/;
 
 /**
  * The lines inside the first of `tags` that holds text in a task result's
@@ -212,6 +217,8 @@ export class FleetThreads implements FleetView {
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
+	/** Job runs ({@link jobRunKey}) whose receipt this transcript draws: noted as each is drawn, cleared before a replay. */
+	readonly #receipted = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
 
@@ -286,6 +293,19 @@ export class FleetThreads implements FleetView {
 
 	openMention(ref: string): void {
 		this.#host.act("fleet.open", ref);
+	}
+
+	receipted(run: string): boolean {
+		return this.#receipted.has(run);
+	}
+
+	noteReceipt(run: string): void {
+		this.#receipted.add(run);
+	}
+
+	/** Forget every receipt noted: the transcript is about to be replayed, which notes the ones it draws again. */
+	forgetReceipts(): void {
+		this.#receipted.clear();
 	}
 
 	job(id: string): JobRun | undefined {
@@ -496,10 +516,31 @@ export class FleetThreads implements FleetView {
 		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
 		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
 		const report = envelope(text, ["output", "preview"]);
+		const error = envelope(text, ["error"]);
+		// Structured output reads as JSON: the summary names its fields, the card pretty-prints it.
+		const data = job.structured?.data;
+		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
+		// A permissive yield accepted against its schema leads with what the check found.
+		const check = job.structured;
+		const checkError = check?.error && check.status !== "valid" ? sanitizeText(check.error) : "";
+		const checkNote =
+			checkError && check?.status === "invalid" ? `Output does not match its schema: ${checkError}` : checkError;
 		const summary =
 			status === "failed"
-				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
-				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
+				? why || summaryLine(error) || summaryLine(report) || summaryLine(text.split("\n"))
+				: checkNote ||
+					(structured ? structuredSummary(structured) : summaryLine(report)) ||
+					plainLine(session?.progress?.recentOutput ?? []) ||
+					summaryLine(text.split("\n"));
+		// A report cut to its preview points at the agent's full output.
+		const fullOutput = FULL_OUTPUT.exec(text)?.[1];
+		const textBody = (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
+		const body = structured
+			? JSON.stringify(structured, null, 2)
+			: fullOutput
+				? `${textBody}\n\n…\n\nFull output: \`${fullOutput}\``
+				: textBody;
+		const model = session?.progress?.resolvedModelIdentity ?? session?.progress?.resolvedModel;
 		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
@@ -509,6 +550,9 @@ export class FleetThreads implements FleetView {
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
 			summary: receiptLine(summary),
+			...(model ? { model } : {}),
+			...(body ? { report: body } : {}),
+			...(job.endTime !== undefined ? { run: jobRunKey(job.id, job.endTime) } : {}),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {

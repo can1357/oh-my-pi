@@ -166,6 +166,7 @@ function customFace(
 					{...(fold ?? { expanded: env.expanded })}
 					visible={env.activityVisible}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
+					{...(env.fleet ? { receipted: (run: string) => env.fleet!.receipted(run) } : {})}
 				/>
 			),
 			presented: message,
@@ -251,7 +252,9 @@ function customFace(
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
-		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
+		if (details?.kind !== "agent") return undefined;
+		if (details.run) env.fleet?.noteReceipt(details.run);
+		return { face: fold => <FleetReceipt details={details} {...(fold ?? { expanded: env.expanded })} /> };
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetSentDetails>).details;
