@@ -2796,12 +2796,25 @@ export class AcpAgent implements Agent {
 
 	async #applyPlanModel(record: ManagedSessionRecord): Promise<void> {
 		const { session } = record;
-		if (session.getPlanModeState()?.enabled) {
+		const state = session.getPlanModeState();
+		if (state?.enabled) {
 			const current = session.model;
 			const resolved = session.resolveRoleModelWithThinking("plan");
 			if (!resolved.model) return;
-			if (current) {
-				record.prePlanModel ??= { model: current, thinkingLevel: session.configuredThinkingLevel() };
+			if (current && !record.prePlanModel) {
+				record.prePlanModel = { model: current, thinkingLevel: session.configuredThinkingLevel() };
+				// A deferred switch captures the selection after plan entry journaled it; journal the one a live
+				// exit restores so a reload agrees.
+				const journaled = session.sessionManager
+					.getBranchView()
+					.findLast(entry => entry.type === "mode_change")?.data;
+				const captured = this.#prePlanJournalData(record.prePlanModel);
+				if (
+					journaled?.prePlanModelIdentity !== captured.prePlanModelIdentity ||
+					journaled?.prePlanThinkingLevel !== captured.prePlanThinkingLevel
+				) {
+					session.sessionManager.appendModeChange("plan", this.#planJournalData(record, state.planFilePath));
+				}
 			}
 			const transition = resolvePlanModelTransition(current, resolved, false);
 			if (transition.kind === "thinking") {
