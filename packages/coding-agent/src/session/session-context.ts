@@ -65,6 +65,19 @@ function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	);
 }
 
+function isRolloverInterjection(entry: SessionEntry): boolean {
+	if (entry.type === "message" && entry.message.role === "user") {
+		// Parent-agent steers can be standalone assignments, not edits to a human request.
+		return entry.message.steering === true && entry.message.attribution !== "agent";
+	}
+	// A user-invoked skill can also be queued as a steer. Unmarked custom
+	// requests (including idle parent IRC and collab) still open a turn.
+	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
+	return (
+		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
+	);
+}
+
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
 	return archive.frames.some(frame => frame.font === undefined && frame.variant === undefined);
 }
@@ -802,26 +815,29 @@ export function buildBranchContext(
 			pushMessage(compactionSummaryMsg);
 		}
 
-		// Notes-backed windows do not summarize a discarded turn prefix. Recover
-		// its latest authoritative request verbatim, independently of the
-		// disposable tail. Parent IRC delivered while idle is persisted as a
-		// custom message, while a mid-stream parent steer is a user message; both
-		// are request candidates, but peer IRC remains ordinary agent context.
-		// Resolve from the branch journal so repeated rollovers and resume retain
-		// it too, without copying messages into compaction metadata or transcripts.
-		// Attribution follows the shared turn-initiator semantics so a
-		// user-invoked skill or writable-collab request is retained like an
-		// ordinary one instead of being skipped for an older plain user message.
+		// A notebook does not summarize the discarded prefix of the current
+		// request. Retain the initiating request and its interjections, including
+		// amendments and cancellations, in journal order and without replaying
+		// any that already survived in the tail.
 		if (
 			!options?.transcript &&
 			isRecord(compaction.details) &&
 			compaction.details.kind === "experimental-context-rollover"
 		) {
+			let droppedInterjections: SessionEntry[] | undefined;
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
 				if (!isRolloverRequestEntry(entry)) continue;
-				if (i < firstKeptIdx) appendMessage(entry);
-				break;
+				if (!isRolloverInterjection(entry)) {
+					if (i < retainedStart) appendMessage(entry);
+					break;
+				}
+				if (i < retainedStart) (droppedInterjections ??= []).push(entry);
+			}
+			if (droppedInterjections) {
+				for (let i = droppedInterjections.length - 1; i >= 0; i--) {
+					appendMessage(droppedInterjections[i]);
+				}
 			}
 		}
 
