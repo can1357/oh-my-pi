@@ -24,6 +24,7 @@ import {
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
+import { formatRetryFallbackSelectorLabel } from "../../session/retry-fallback-chains";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -3563,13 +3564,18 @@ export class EventController {
 		const reason = event.reason
 			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 			: "";
-		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
+		const lookup = this.ctx.session.modelRegistry;
+		const from = formatRetryFallbackSelectorLabel(event.from, lookup);
+		const to = formatRetryFallbackSelectorLabel(event.to, lookup);
+		this.ctx.showWarning(`Fallback: ${from} -> ${to}${reason}`);
 	}
 
 	async #handleRetryFallbackSucceeded(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
 	): Promise<void> {
-		this.ctx.showStatus(`Fallback succeeded on ${event.model}`);
+		this.ctx.showStatus(
+			`Fallback succeeded on ${formatRetryFallbackSelectorLabel(event.model, this.ctx.session.modelRegistry)}`,
+		);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

@@ -24,7 +24,12 @@ import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui"
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
-import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
+import {
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseRoutedModelString,
+	type RoutedModelString,
+} from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
@@ -55,11 +60,23 @@ import { editLine, type LineState } from "../settings/line-edit";
 import { glyph, ModelBrowserState, thinkingGlyph } from "./model-browser-state";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
-/** A Roles-view row: a role, a model/wildcard chain header, a chain entry, or a "+ New …" row. */
+/**
+ * A Roles-view row: a role, a model/wildcard chain header, a chain entry, or a "+ New …" row. A chain
+ * entry keeps its configured `selector` (the text writes and lookups use) beside what its row shows.
+ */
 export type RolesRow =
 	| { kind: "role"; role: string }
 	| { kind: "chainKey"; role: string }
-	| { kind: "fallback"; role: string; chainIndex: number; selector: string }
+	| {
+			kind: "fallback";
+			role: string;
+			chainIndex: number;
+			selector: string;
+			/** The entry's `provider/id`, `@upstream` routing kept, effort suffix dropped. */
+			model: string;
+			/** The entry's explicit effort; undefined when it inherits. */
+			thinkingLevel: ConfiguredThinkingLevel | undefined;
+	  }
 	| { kind: "separator" }
 	| { kind: "newFallback" }
 	| { kind: "newRole" };
@@ -930,8 +947,7 @@ export class ModelHubState {
 			for (const role of roles) {
 				rows.push({ kind: "role", role });
 				const chain = chains[role] ?? [];
-				for (let i = 0; i < chain.length; i++)
-					rows.push({ kind: "fallback", role, chainIndex: i, selector: chain[i]! });
+				for (let i = 0; i < chain.length; i++) rows.push(this.#fallbackRow(role, i, chain[i]!));
 			}
 		};
 		const visible = this.visibleRoleIds();
@@ -948,11 +964,25 @@ export class ModelHubState {
 			.sort()) {
 			const chain = chains[key] ?? [];
 			rows.push({ kind: "chainKey", role: key });
-			for (let i = 0; i < chain.length; i++)
-				rows.push({ kind: "fallback", role: key, chainIndex: i, selector: chain[i]! });
+			for (let i = 0; i < chain.length; i++) rows.push(this.#fallbackRow(key, i, chain[i]!));
 		}
 		rows.push({ kind: "newFallback" });
 		this.#rolesRows = rows;
+	}
+
+	/** A chain entry's row: its model and explicit effort apart, an unparsable entry shown as written. */
+	#fallbackRow(role: string, chainIndex: number, selector: string): RolesRow {
+		const parsed = this.#parseFallbackEntry(selector);
+		if (!parsed) return { kind: "fallback", role, chainIndex, selector, model: selector, thinkingLevel: undefined };
+		const base = `${parsed.provider}/${parsed.id}`;
+		return {
+			kind: "fallback",
+			role,
+			chainIndex,
+			selector,
+			model: parsed.upstream ? `${base}@${parsed.upstream}` : base,
+			thinkingLevel: parsed.thinkingLevel === ThinkingLevel.Inherit ? undefined : parsed.thinkingLevel,
+		};
 	}
 
 	/** Re-read everything after settings changed outside the hub. */
@@ -1267,24 +1297,11 @@ export class ModelHubState {
 	}
 
 	/** A chain entry's model, effort and `@upstream` routing (an exact literal id wins over routing). */
-	#parseFallbackEntry(
-		raw: string,
-	):
-		| { provider: string; id: string; thinkingLevel?: ConfiguredThinkingLevel; upstream: string | undefined }
-		| undefined {
-		const trimmed = raw.trim();
-		const parse = (pattern: string) =>
-			parseModelString(pattern, {
-				allowMaxSuffix: true,
-				allowAutoAlias: true,
-				isLiteralModelId: (provider, id) => this.#findFallbackModel(provider, id) !== undefined,
-			});
-		const literal = parse(trimmed);
-		if (literal && this.#findFallbackModel(literal.provider, literal.id)) return { ...literal, upstream: undefined };
-		const routing = splitUpstreamRouting(trimmed);
-		if (!routing) return literal ? { ...literal, upstream: undefined } : undefined;
-		const parsed = parse(routing.base.trim());
-		return parsed ? { ...parsed, upstream: routing.upstream } : undefined;
+	#parseFallbackEntry(raw: string): RoutedModelString | undefined {
+		return parseRoutedModelString(raw, {
+			...MAX_THINKING_SUFFIX_OPTIONS,
+			isLiteralModelId: (provider, id) => this.#findFallbackModel(provider, id) !== undefined,
+		});
 	}
 
 	/** `t` on a chain entry: inherit, off and the model's efforts (wildcards always inherit). */
@@ -1426,7 +1443,7 @@ export class ModelHubState {
 		if (index === null) return;
 		const selector = this.fallbackChains()[role]?.[index];
 		if (selector) {
-			// Suffixed entries carry effort the rows don't show: preselect by the base.
+			// The list offers bare models: preselect by the entry's base, without its effort or routing.
 			const parsed = this.#parseFallbackEntry(selector);
 			this.browser.selectSelector(parsed ? `${parsed.provider}/${parsed.id}` : selector);
 		}

@@ -6,7 +6,12 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
+import {
+	type ModelStringParseOptions,
+	parseModelString,
+	parseRoutedModelString,
+	type RoutedModelString,
+} from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -1148,6 +1153,30 @@ describe("parseModelString", () => {
 		],
 	])("%s with options %j", (selector, options, expected) => {
 		expect(parseModelString(selector, options)).toEqual(expected);
+	});
+});
+
+describe("parseRoutedModelString", () => {
+	const VERTEX = "google-vertex/claude-opus-4-8@default";
+	const glm = { provider: "openrouter", id: "z-ai/glm-4.7", thinkingLevel: Effort.High, upstream: "cerebras" };
+	// The /models Roles rows and the fallback notices both parse with it: a proven literal id keeps its
+	// `@`, and only an unproven one routes, with the effort on either side of the slug.
+	test.each<[string, ModelStringParseOptions | undefined, RoutedModelString | undefined]>([
+		[
+			`${VERTEX}:high`,
+			{ isLiteralModelId: literalIds(VERTEX) },
+			{ provider: "google-vertex", id: "claude-opus-4-8@default", thinkingLevel: Effort.High, upstream: undefined },
+		],
+		[
+			`${VERTEX}:high`,
+			undefined,
+			{ provider: "google-vertex", id: "claude-opus-4-8", thinkingLevel: Effort.High, upstream: "default" },
+		],
+		[`${GLM_CEREBRAS}:high`, undefined, glm],
+		["openrouter/z-ai/glm-4.7:high@cerebras", undefined, glm],
+		["claude-opus-4-8", undefined, undefined],
+	])("%s with options %j", (selector, options, expected) => {
+		expect(parseRoutedModelString(selector, options)).toEqual(expected);
 	});
 });
 
