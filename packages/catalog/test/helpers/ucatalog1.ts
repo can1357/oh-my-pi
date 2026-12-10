@@ -23,6 +23,6 @@ export function fixtureModel<T extends Api>(
 }
 
 export async function withTempDir(run: (dir: string) => Promise<void>): Promise<void> {
-	await using temp = await TempDir.create("@catalog-test-");
+	await using temp = await TempDir.create("catalog-test-");
 	await run(temp.path());
 }

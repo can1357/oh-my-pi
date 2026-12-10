@@ -29,7 +29,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
   `await file.doubleClick(); const doc = await computer.window({ app: "Preview", title: "report.pdf", wait: 3000 }); await doc.ax();`.
-- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods.
+- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods. `id` is a string (`"39452"`, not `39452`).
   Python: dicts (`w["x"]`, `w.get("pid")`). Handle: `await computer.window(w["id"])`.
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
@@ -67,10 +67,13 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - On macOS it launches or reopens only when needed, behind the user's app,
     and returns the app with `window`, its frontmost `ComputerWindow` (null if none appeared within 3 s); other platforms return `window: null`.
   - It requires exec approval and cannot run with `read_only: true`.
-  - Deliberate activation defaults off, and an app may still activate itself.
+  - Deliberate activation defaults off.
   - On macOS `computer.apps.open(fileFolderOrUrl, {app?, reveal?})` opens a document, folder or URL
     in its default app (or `app`) behind the user's app, in one call;
     `reveal: true` instead shows the file or folder selected in Finder, which comes to the front. A relative path resolves against the session's folder.
+  - An app may still activate itself, as some do whenever they show a window. On macOS, when an open without `activate` or `reveal`
+    returns with the opened app in front where another app was when it started, the result's `inFrontOf` is that other app (`{id, name, path, running, pid}`)
+    and the run output names both; a script opening several items stops at the first result with `inFrontOf` unless the user asked for that app in front.
 - `await computer.display(id | "active" | "all")` returns a live display target with screenshot/zoom/input helpers and its own coordinate frame.
   - Full screenshots reselect `"active"`; later input/zoom stay pinned to that delivered frame.
   - Keyboard input refuses a focused window on another monitor.
@@ -228,6 +231,9 @@ await win.click(120, 48, button="right")
   - A plain left drag across the text of one native text element (TextEdit, other AppKit text views and fields)
     becomes an AX selection with no mouse input: `drag` returns `{start, length, text}`,
     or throws `AxFailed`/`AxUnconfirmed` as `selectText` does (check the selection before retrying).
+  - A left drag on a slider or scroll bar reads its value back. A web slider the page did not follow is finished with a
+    track press (the output names the value it reads) or `AXIncrement`/`AXDecrement` steps.
+    `InputFailed` means the value is unconfirmed: read it, then use arrow keys or increment/decrement actions.
   - A left-button drag or `holdMouse` anywhere else (files, rows, font tiles, links, selected text, right-to-left text, web pages including their text)
     could start a drag and drop that macOS finishes at the user's real pointer, so it has no background route.
     - To select web page text in the background, click where it starts and shift-click where it ends, or double- or triple-click it.
@@ -246,7 +252,7 @@ await win.click(120, 48, button="right")
   and every other spelling `perform()` takes for `AXOpen` and `AXShowMenu` are refused too.
 - On macOS, `AxUnconfirmed` means an AX action may already have taken effect.
   Inspect fresh AX or a screenshot before repeating it; NEVER retry blindly.
-- `UserIntervened` (macOS or X11): the user kept typing or clicking until the takeover's admission deadline, so no takeover started;
+- `UserIntervened` (macOS, Windows or X11): the user kept typing or clicking until the takeover's admission deadline, so no takeover started;
   on macOS they also came to that app, or typed or clicked in it; on X11 they pressed a key or button during takeover.
   Nothing more was sent, and the tool never reruns it in takeover.
   - The user's edits stand: NEVER undo or retype over them.
