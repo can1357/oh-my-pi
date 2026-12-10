@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options.
+- Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options ([#22510](https://github.com/can1357/oh-my-pi/pull/22510) by [@simonbunge](https://github.com/simonbunge)).
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed
