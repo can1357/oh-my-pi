@@ -2,7 +2,7 @@
 // (and does not set `show-in-login-list #false`) must appear here; providers
 // without a login flow sort alphabetically after this list. Keep a group's
 // members together, in menu order.
-login-order "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
+login-order "openai-codex" "openai-codex-device" "openai-chatgpt" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
 	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "google" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
 	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \

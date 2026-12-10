@@ -88,6 +88,31 @@ describe("logins an auth broker stores but does not serve", () => {
 		await temp.remove();
 	});
 
+	test("keeps ChatGPT subscription tokens out of broker uploads, snapshots and refresh replies", async () => {
+		const provider = "openai-chatgpt";
+		const credential = {
+			type: "oauth" as const,
+			access: "local-access",
+			refresh: "local-renewal",
+			expires: Date.now() + 3_600_000,
+			clientId: "issued-client",
+			issuer: "https://auth.openai.com",
+			subject: "person",
+			idToken: "local-identity",
+		};
+		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+		await expect(client.uploadCredential(provider, credential)).rejects.toThrow("must stay on this device");
+		const [row] = await brokerStorage.credentials.upsert(provider, credential);
+		const snapshot = await client.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
+		expect(snapshot.snapshot.credentials.some(entry => entry.provider === provider)).toBe(false);
+		const reply = await fetch(new URL(`/v1/credential/${row!.id}/refresh`, handle.url), {
+			method: "POST",
+			headers: { Authorization: `Bearer ${TOKEN}` },
+		});
+		expect(reply.status).toBe(404);
+	});
+
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {
 		stopServing();
 		const remote = await brokerClientStore();

@@ -65,6 +65,16 @@ For ClinePass, set `CLINE_API_KEY` or run `/login cline-pass` to open the Cline 
 
 For Command Code, set `COMMAND_CODE_API_KEY` or run `/login commandcode`; login checks the key against Command Code's `/alpha/whoami` endpoint and rejects it only on a 401, as the Command Code CLI does, so a 403 or an unreachable check keeps the key. Claude models use the Anthropic Messages endpoint, the ten GPT models use the OpenAI Responses endpoint, and every other model uses Chat Completions, the same split the Command Code CLI uses. Thinking levels, image input, output limits, and prices follow the Command Code CLI's model registry; Claude Sonnet 5.5, whose thinking levels and image input that registry does not list yet, takes those two from Anthropic's catalog. The GPT models can run hosted web search, but not hosted image generation, which Command Code does not serve. TypeSafe's `typesafe/jev` decision model is available to the `judge` role. `omp usage`, `/usage`, and the status line show the credit balance, plus the five-hour and weekly windows on plans that have them. These figures come from the account endpoints the Command Code CLI uses; the Provider API docs do not document them.
 
+### Sign in with ChatGPT
+
+Run `/login openai-chatgpt` (or `omp login openai-chatgpt`) and approve **Sign in with ChatGPT** in your browser. Inference requires an eligible ChatGPT subscription and permission to use your plan. Select an `openai-chatgpt` model; no OpenAI API key is required or used as a fallback.
+
+When you sign in again, choose a saved registration or add another account. Only the account you last selected can serve requests; a limit or expired session never switches you to another account. To reconnect, run `/login openai-chatgpt` again and select that registration.
+
+Use `/logout` to revoke the renewable session and remove its local tokens. The registration stays on this device so the next sign-in can reuse it. If OMP cannot confirm revocation, disconnect Oh My Pi in [ChatGPT Settings](https://chatgpt.com/settings/usage). Subscription credentials stay local rather than using an auth broker.
+
+The `openai` API-key provider and legacy `openai-codex` sign-in remain available separately.
+
 ### Pinning a key in `models.yml`
 
 A custom provider's `apiKey` is resolved as **environment-variable-name-or-literal**: if the value names an exact-case environment variable with a non-empty value, that value is used; otherwise the string itself is the key. Prefixing the value with `!` runs it as a shell command and uses the trimmed stdout (see [Model and Provider Configuration](./models.md) for the full value syntax).

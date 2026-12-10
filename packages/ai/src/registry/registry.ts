@@ -5,6 +5,7 @@ import { buildProviderDefinition, type ProviderTransport } from "./build";
 import { cloudflareAiGatewayTransport } from "./cloudflare-ai-gateway";
 import { kiroTransport } from "./kiro";
 import { museCodeTransport } from "./muse-code";
+import { openAIChatGPTTransport } from "./openai-chatgpt";
 import { snowflakeTransport } from "./snowflake";
 import type { ProviderDefinition } from "./types";
 
@@ -18,6 +19,7 @@ const TRANSPORTS: Record<string, ProviderTransport> = {
 	"bedrock-mantle": bedrockMantleTransport,
 	"cloudflare-ai-gateway": cloudflareAiGatewayTransport,
 	kiro: kiroTransport,
+	"openai-chatgpt": openAIChatGPTTransport,
 	"muse-code": museCodeTransport,
 	snowflake: snowflakeTransport,
 };

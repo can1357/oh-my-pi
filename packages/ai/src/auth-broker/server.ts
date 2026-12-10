@@ -492,7 +492,10 @@ class SnapshotSource {
 	#currentRows(): GenerationSnapshotRows {
 		if (this.#rows?.generation === this.#storage.credentials.generation) return this.#rows;
 		const snapshot = this.#storage.credentials.snapshot();
-		const rows: GenerationSnapshotRows = { generation: snapshot.generation, credentials: snapshot.credentials };
+		const rows: GenerationSnapshotRows = {
+			generation: snapshot.generation,
+			credentials: snapshot.credentials.filter(entry => entry.provider !== "openai-chatgpt"),
+		};
 		this.#rows = rows;
 		return rows;
 	}
@@ -968,6 +971,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				const refreshMatch = req.method === "POST" ? pathname.match(REFRESH_ROUTE) : null;
 				if (refreshMatch) {
 					const id = Number.parseInt(refreshMatch[1], 10);
+					if (
+						opts.storage.credentials.hasOAuth("openai-chatgpt") &&
+						opts.storage.credentials.list("openai-chatgpt").some(entry => entry.id === id)
+					) {
+						return json(404, { error: `No credential with id=${id}` });
+					}
 					const reason = url.searchParams.get("reason");
 					try {
 						const entry = await opts.storage.oauth.refresh(

@@ -289,6 +289,10 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  */
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
+	if (provider === "openai-chatgpt") {
+		const { issuer, subject, clientId } = credential;
+		return issuer && subject && clientId ? `oidc:${JSON.stringify([issuer, subject, clientId])}` : null;
+	}
 	// Explicit fields precede token claims of the same kind. When the policy's
 	// preferred field is present no JWT claim can change the resulting key.
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
@@ -342,6 +346,10 @@ export function matchesReplacementCredential(
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
 		return false;
+	}
+	if (provider === "openai-chatgpt") {
+		const incomingKey = resolveCredentialIdentityKey(provider, incoming);
+		return incomingKey !== null && incomingKey === existingIdentityKey;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
 	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
@@ -527,6 +535,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
 	#deleteByProviderStmt: Statement;
+	#hardDeleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
@@ -600,6 +609,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#deleteByProviderStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
 			);
+			this.#hardDeleteByProviderStmt = prepare("DELETE FROM auth_credentials WHERE provider = ?");
 			this.#hardDeleteStmt = prepare("DELETE FROM auth_credentials WHERE id = ?");
 			this.#getCacheStmt = prepare(`SELECT value FROM cache WHERE key = ? AND expires_at > ${SQLITE_NOW_EPOCH}`);
 			this.#getCacheIncludingExpiredStmt = prepare("SELECT value FROM cache WHERE key = ?");
@@ -2036,6 +2046,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		try {
+			const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
+			if (row?.provider === "openai-chatgpt") {
+				return this.#hardDeleteStmt.run(id).changes > 0;
+			}
 			const result = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
 			return result.changes > 0;
 		} catch {
@@ -2045,10 +2059,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * CAS-style disable: only soft-deletes the row when its (opened) `data` still
-	 * matches `expectedData` and the row has not already been disabled. Used by
-	 * the OAuth refresh-failure path to avoid clobbering a peer that rotated the
-	 * row between our pre-check and the disable.
+	 * CAS-style disable: removes a ChatGPT subscription credential or soft-deletes
+	 * another provider's row only when its opened data still matches `expectedData`
+	 * and it has not already been disabled. This protects a peer's rotated grant.
 	 */
 	tryDisableAuthCredentialIfMatches(
 		id: number,
@@ -2061,12 +2074,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				const row = this.#credentialState(id);
 				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+				if (row.provider === "openai-chatgpt") return this.#hardDeleteStmt.run(id).changes > 0;
 				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
 			})
 			.immediate();
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
+			if (provider === "openai-chatgpt") {
+				this.#hardDeleteByProviderStmt.run(provider);
+				return;
+			}
 			this.#deleteByProviderStmt.run(normalizeDisabledCause(disabledCause), provider);
 		} catch {
 			// Ignore delete failures

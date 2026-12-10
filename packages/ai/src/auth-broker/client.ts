@@ -445,6 +445,9 @@ export class AuthBrokerClient {
 		credential: AuthCredential,
 		signal?: AbortSignal,
 	): Promise<CredentialUploadResponse> {
+		if (provider === "openai-chatgpt") {
+			throw new AuthBrokerError("ChatGPT subscription credentials must stay on this device");
+		}
 		const body: CredentialUploadRequest = { provider, credential };
 		return this.#request<CredentialUploadResponse>("POST", "/v1/credential", {
 			body,

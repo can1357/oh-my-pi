@@ -3,6 +3,12 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
 import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
+import type { ChatGPTLoginController } from "../registry/oauth/openai-chatgpt";
+import {
+	CHATGPT_PROVIDER_ID,
+	clearChatGPTRegistration,
+	selectChatGPTRegistration,
+} from "../registry/oauth/openai-chatgpt-state";
 import type { OAuthProviderId } from "../registry/oauth/types";
 import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
@@ -95,7 +101,8 @@ export class OAuthAccounts implements OAuthApi {
 			);
 			if (answer.trim().toLowerCase() !== "yes") throw new AIError.LoginCancelledError();
 		}
-		const result = await def.login({
+		if (provider === CHATGPT_PROVIDER_ID) await this.#deps.pool.adoptExternalChanges();
+		const callbacks: ChatGPTLoginController & OAuthLoginController = {
 			onAuth: ctrl.onAuth,
 			onProgress: ctrl.onProgress,
 			onPrompt: ctrl.onPrompt,
@@ -103,7 +110,15 @@ export class OAuthAccounts implements OAuthApi {
 			onBrowserSession: ctrl.onBrowserSession,
 			signal: ctrl.signal,
 			fetch: ctrl.fetch,
-		});
+			...(provider === CHATGPT_PROVIDER_ID
+				? {
+						chatGPTActiveCredentials: this.#getStoredOAuthSelections(provider).map(
+							selection => selection.credential,
+						),
+					}
+				: {}),
+		};
+		const result = await def.login(callbacks);
 		if (typeof result === "string") {
 			// Some flows (e.g. ollama) return "" to signal that no key was entered.
 			if (!result) {
@@ -126,6 +141,10 @@ export class OAuthAccounts implements OAuthApi {
 		// shadow the new OAuth row, while preserving other active OAuth credentials.
 		const storedAs = def.storeCredentialsAs ?? provider;
 		const credentialId = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
+		if (storedAs === CHATGPT_PROVIDER_ID) {
+			if (credentialId === undefined) throw new AIError.ConfigurationError("ChatGPT session could not be saved.");
+			await selectChatGPTRegistration(newCredential);
+		}
 		// Re-login is the recovery path once the account's entitlement changed:
 		// verdicts against the old authorization must not outlive it.
 		if (credentialId !== undefined) this.#deps.blocks.clearForLogin(storedAs, credentialId);
@@ -161,15 +180,24 @@ export class OAuthAccounts implements OAuthApi {
 		credentialId: number,
 		options: OAuthSignOutOptions = {},
 	): Promise<OAuthSignOutResult> {
+		if (provider === CHATGPT_PROVIDER_ID) await this.#deps.pool.adoptExternalChanges();
 		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
 		if (!credential) return { removed: false };
 		const signOut = getProviderDefinition(provider)?.signOut;
 		let signOutError: string | undefined;
 		if (signOut && credential.type === "oauth") {
 			try {
+				if (provider === CHATGPT_PROVIDER_ID) {
+					try {
+						await clearChatGPTRegistration(credential);
+					} catch {
+						signOutError = "The selected ChatGPT registration could not be cleared.";
+					}
+				}
 				await signOut(credential, { signal: options.signal });
 			} catch (error) {
-				signOutError = error instanceof Error ? error.message : String(error);
+				const detail = error instanceof Error ? error.message : String(error);
+				signOutError = signOutError ? `${signOutError} ${detail}` : detail;
 			}
 		}
 		const removed = await this.#deps.pool.removeById(provider, credentialId);
@@ -185,7 +213,11 @@ export class OAuthAccounts implements OAuthApi {
 			return undefined;
 		}
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
-		if (!resolved) return undefined;
+		if (
+			!resolved ||
+			(provider === CHATGPT_PROVIDER_ID && !this.#deps.affinity.allows(provider, sessionId, resolved.credential))
+		)
+			return undefined;
 		const { credential, credentialId } = resolved;
 		return {
 			accessToken: credential.access,
@@ -305,7 +337,10 @@ export class OAuthAccounts implements OAuthApi {
 				: undefined;
 		const activeLastUsedAtMs = activeCredentialId !== undefined ? sessionCredential?.lastUsedAtMs : undefined;
 		return this.#getStoredOAuthSelections(provider).map((selection, position) => {
-			const active = selection.credentialId === activeCredentialId;
+			const active =
+				provider === CHATGPT_PROVIDER_ID
+					? this.#deps.affinity.allows(provider, sessionId, selection.credential)
+					: selection.credentialId === activeCredentialId;
 			return {
 				position,
 				credentialId: selection.credentialId,

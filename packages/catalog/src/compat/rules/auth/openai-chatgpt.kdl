@@ -1,0 +1,9 @@
+auth "openai-chatgpt" {
+	name "OpenAI (ChatGPT subscription)"
+	login "custom" hook="openai-chatgpt"
+	refresh hook="openai-chatgpt"
+	sign-out hook="openai-chatgpt"
+	device-bound #true
+	required-scope "chatgpt.tokens.use.direct"
+	manage-url "https://chatgpt.com/settings/usage" label="Manage ChatGPT usage"
+}

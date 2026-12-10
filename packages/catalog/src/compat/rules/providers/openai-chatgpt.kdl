@@ -1,0 +1,14 @@
+// ChatGPT subscription Responses deployment; OAuth credentials are issued for this fixed endpoint.
+provider "openai-chatgpt" {
+	default-model "gpt-6.2-sol"
+
+	// Documented subscription model, retained for offline selection.
+	seed api="openai-responses" base-url="https://api.openai.com/v1" bundle="always" {
+		model "gpt-6.2-sol" name="GPT-6.2 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=0
+			limits context=1050000 max-tokens=128000
+		}
+	}
+}

@@ -16,6 +16,7 @@ export const CUSTOM_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
 	"devin-windsurf": () => import("../oauth/devin-windsurf").then(module => module.loginDevinWindsurfHook),
 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.loginAntigravityCli),
 	"kiro-login": () => import("../oauth/kiro").then(module => module.loginKiroHook),
+	"openai-chatgpt": () => import("../oauth/openai-chatgpt").then(module => module.loginOpenAIChatGPT),
 };
 export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
 	"github-copilot": () => import("../oauth/github-copilot").then(module => module.refreshGitHubCopilotHook),
@@ -23,5 +24,11 @@ export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
 	snowflake: () => import("../oauth/snowflake").then(module => module.refreshSnowflakeToken),
 	"antigravity-cli": () => import("../oauth/antigravity-cli").then(module => module.refreshAntigravityCli),
 	"kiro-refresh": () => import("../oauth/kiro").then(module => module.refreshKiroHook),
+	"openai-chatgpt": () =>
+		import("../oauth/openai-chatgpt-tokens").then(
+			module => (credentials, signal) => module.refreshOpenAIChatGPTToken(credentials, { signal }),
+		),
 };
-export const CUSTOM_SIGN_OUT_HOOKS: Record<string, Lazy<SignOutHook>> = {};
+export const CUSTOM_SIGN_OUT_HOOKS: Record<string, Lazy<SignOutHook>> = {
+	"openai-chatgpt": () => import("../oauth/openai-chatgpt").then(module => module.signOutOpenAIChatGPT),
+};

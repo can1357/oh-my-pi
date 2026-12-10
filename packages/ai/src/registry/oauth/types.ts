@@ -12,6 +12,18 @@ export type OAuthCredentials = {
 	accountId?: string;
 	apiEndpoint?: string;
 	/**
+	 * OAuth client issued to this credential's registration. Sign in with ChatGPT
+	 * stores the dynamic client identity separately from the access token so that
+	 * refresh and reauthorization cannot accidentally switch clients.
+	 */
+	clientId?: string;
+	/** Verified OpenID issuer for the credential's registered identity. */
+	issuer?: string;
+	/** Verified OpenID subject bound to the issued OAuth client. */
+	subject?: string;
+	/** ID token retained for authorized refresh and identity verification. */
+	idToken?: string;
+	/**
 	 * GitHub Copilot: the account meters usage in AI credits
 	 * (`token_based_billing`), so requests record no premium-request estimate.
 	 * Read at login and from each Copilot quota fetch; absent when unknown.

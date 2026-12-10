@@ -3,6 +3,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import { isUsageLimitOutcome } from "../error/rate-limit";
+import { CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
@@ -263,6 +264,9 @@ export class RateLimits implements LimitsApi {
 				? (this.#deps.blocks.blockedUntil(provider, routing.providerKey, targetIndex, routing.blockScope) ??
 					blockedUntil)
 				: blockedUntil;
+		if (provider === CHATGPT_PROVIDER_ID) {
+			return { switched: false, blockedUntilMs: mergedBlockedUntil, priorBlockedUntilMs, priorBlockedUntilTimed };
+		}
 
 		const remainingCredentials = this.#deps.pool
 			.credentials(provider)
@@ -592,6 +596,7 @@ export class RateLimits implements LimitsApi {
 		sessionId: string | undefined,
 		options?: RotateCredentialOptions,
 	): Promise<CredentialRotation> {
+		if (provider === CHATGPT_PROVIDER_ID) return { switched: false };
 		await this.#deps.pool.adoptExternalChanges();
 		const error = options?.error;
 		const status = AIError.status(error);

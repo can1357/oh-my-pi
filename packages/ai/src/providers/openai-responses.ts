@@ -2,6 +2,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -223,6 +224,18 @@ const OPENAI_RESPONSES_CHAIN_STALE_FAILURE_LIMIT = 3;
 const OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES = 1;
 const OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS = 500;
 
+const CHATGPT_RESPONSES_BASE_URL = "https://api.openai.com/v1";
+
+function enforceChatGPTResponsesParams(params: OpenAIResponsesSamplingParams): void {
+	params.stream = true;
+	params.store = false;
+	delete params.previous_response_id;
+	delete params.prompt_cache_retention;
+	delete params.prompt_cache_options;
+	delete params.max_output_tokens;
+	delete params.temperature;
+}
+
 function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean {
 	switch (event.type) {
 		case "response.output_text.delta":
@@ -233,7 +246,6 @@ function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean
 		case "response.custom_tool_call_input.delta":
 			return typeof event.delta === "string" && event.delta.length > 0;
 		case "response.reasoning_summary_part.done":
-			return true;
 		case "response.output_item.done":
 			return true;
 		default:
@@ -782,7 +794,14 @@ const streamOpenAIResponsesOnce = (
 			// avoid perturbing provider conversation state without cold-starting the cache.
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
-			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
+			const chatGPTSubscription = model.provider === "openai-chatgpt";
+			const apiKey = options?.apiKey || (chatGPTSubscription ? "" : getEnvApiKey(model.provider)) || "";
+			if (chatGPTSubscription && (!apiKey || apiKey === NO_AUTH_SENTINEL || apiKey.startsWith("sk-"))) {
+				throw new AIError.MissingApiKeyError(
+					"openai-chatgpt",
+					"Run /login openai-chatgpt to use your ChatGPT subscription.",
+				);
+			}
 			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
 				resolveOpenAIRequestSetup(model, {
 					apiKey,
@@ -802,11 +821,24 @@ const streamOpenAIResponsesOnce = (
 				options?.providerSessionState,
 			));
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+			if (chatGPTSubscription) {
+				if (resolvedBaseUrl !== CHATGPT_RESPONSES_BASE_URL) {
+					throw new AIError.ConfigurationError(
+						"OpenAI ChatGPT subscription requests require https://api.openai.com/v1",
+					);
+				}
+				for (const name in headers) {
+					if (name !== "Authorization" && name.toLowerCase() === "authorization") delete headers[name];
+				}
+				headers.Authorization = `Bearer ${apiKey}`;
+			}
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
-				? "websocket"
-				: "sse";
+			attemptContext.mode ??= chatGPTSubscription
+				? "sse"
+				: resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+					? "websocket"
+					: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =
@@ -843,6 +875,7 @@ const streamOpenAIResponsesOnce = (
 					? (options.promptCache.breakpoint ?? "message-boundaries")
 					: undefined;
 			if (
+				!chatGPTSubscription &&
 				!useWebSocket &&
 				isOpenAIResponsesStatefulEnabled(options, model) &&
 				routingSessionId &&
@@ -877,6 +910,7 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
 				applyReasoningEffortFallbackForRequest(payload);
+				if (chatGPTSubscription) enforceChatGPTResponsesParams(payload);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -1010,7 +1044,12 @@ const streamOpenAIResponsesOnce = (
 						body: requestParams,
 						signal: requestSignal,
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(
+								chatGPTSubscription
+									? (input, init) => (options?.fetch ?? fetch)(input, { ...init, redirect: "error" })
+									: (options?.fetch ?? fetch),
+								model,
+							),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1883,7 +1922,8 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	if (model.provider !== "openai-chatgpt")
+		applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
