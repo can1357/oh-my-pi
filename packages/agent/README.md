@@ -163,7 +163,7 @@ const agent = new Agent({
 });
 ```
 
-The loop digests the exact arguments each tool receives and writes the digest on the result as `ToolResultMessage.inputDigest`; compaction dedupe compares these. The arguments may hold secrets your `transformToolCallArguments` restored, so `inputDigestKey` must never be stored in or derivable from the session file, or anyone holding the file (or a shared copy of it) can test guesses offline. Keep it in per-install storage instead; omp derives it from its secret placeholder key. Without `inputDigestKey` the loop falls back to a random key per process. That is a degrade, not a default to rely on: digests stay safe, but compaction dedupe then never pairs results recorded before a restart with results recorded after it.
+The loop digests the exact arguments each tool receives and writes the digest on the result as `ToolResultMessage.inputDigest`; compaction dedupe compares these. The arguments may hold secrets your `prepareToolExecutionArguments` expanded, so `inputDigestKey` must never be stored in or derivable from the session file, or anyone holding the file (or a shared copy of it) can test guesses offline. Keep it in per-install storage instead; omp derives it from its secret placeholder key. Without `inputDigestKey` the loop falls back to a random key per process. That is a degrade, not a default to rely on: digests stay safe, but compaction dedupe then never pairs results recorded before a restart with results recorded after it.
 
 ## Agent State
 

@@ -8,9 +8,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
@@ -22,8 +22,11 @@ import type {
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { richTextFromProviderText, richTextToMarkdownView } from "@oh-my-pi/pi-coding-agent/atoms/format";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	buildSecretObfuscator,
 	builtinCredentialSecretEntries,
 	collectEnvSecrets,
 	createToolInputDigestKey,
@@ -34,13 +37,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets";
 import {
 	collectNativeReplayRegexSecretValues,
-	deobfuscateAssistantContent,
-	deobfuscateAgentMessages,
 	deobfuscateToolArguments,
 	obfuscateMessages,
 	obfuscateNativeReplay,
 	obfuscateProviderContext,
 	obfuscateToolArguments,
+	obfuscateToolResult,
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
@@ -51,8 +53,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/placeholder";
 import { compileSecretRegex } from "@oh-my-pi/pi-coding-agent/secrets/regex";
 import { regexRematchesInContext } from "@oh-my-pi/pi-coding-agent/secrets/replacement";
+import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getAgentDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 
 type AssistantContent = AssistantMessage["content"][number];
@@ -166,6 +170,43 @@ describe("Unicode empty regex matches", () => {
 	it("finishes replacement-context probes around an earlier supplementary character", () => {
 		const regex = compileSecretRegex("(?:TOKEN)?", "u");
 		expect(finishScan(() => regexRematchesInContext("B", regex, { text: "😀A", start: 2, end: 3 }))).toBe(false);
+	});
+});
+
+describe("SecretObfuscator stream cuts", () => {
+	it("settles only prefixes whose redaction the rest of the text cannot change", () => {
+		const obfuscator = new SecretObfuscator(
+			[
+				...builtinCredentialSecretEntries(),
+				{ type: "plain", content: "open sesame now" },
+				{ type: "regex", content: "(?:alpha|gamma)\\s+beta" },
+			],
+			"Q".repeat(43),
+		);
+		const armor = (edge: string) => `-----${edge} PRIVATE KEY-----`;
+		const text = [
+			"Intro words before anything else.",
+			"say open sesame now please",
+			`token gh${"p_"}Zx9Qm2Lp7Rt4Vb8Nc1Kd5Hf3Jg6Ws0YeAa1Bb done`,
+			`Authorization: ${"Bearer"} abcdefghijklmnopqrstuvwx1234 ok`,
+			"alpha  beta then gamma\nbeta",
+			armor("BEGIN"),
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+			armor("END"),
+			"trailing words that let everything above settle, with enough of them to pass the window.",
+		].join("\n");
+		const whole = obfuscator.obfuscate(text);
+		for (const secret of ["sesame", "Zx9Qm2", "abcdefghij", "alpha  beta", "gamma\nbeta", "MIIEvQ"]) {
+			expect(whole).not.toContain(secret);
+		}
+		let cut = 0;
+		for (let length = 1; length <= text.length; length++) {
+			const next = obfuscator.streamPrefixEnd(text.slice(0, length), cut);
+			expect(next).toBeGreaterThanOrEqual(cut);
+			cut = next;
+			expect(whole.startsWith(obfuscator.obfuscate(text.slice(0, cut)))).toBe(true);
+		}
+		expect(cut).toBeGreaterThan(text.indexOf("trailing"));
 	});
 });
 
@@ -334,6 +375,141 @@ describe("lazy placeholder key", () => {
 	});
 });
 
+describe("SecretObfuscator named secrets", () => {
+	it("reads legacy boolean settings as explicitly enabled or disabled, not auto", () => {
+		expect(cfgSecretsEnabled.get(Settings.isolated({ "secrets.enabled": true }))).toBe("on");
+		expect(cfgSecretsEnabled.get(Settings.isolated({ "secrets.enabled": false }))).toBe("off");
+	});
+
+	it("round-trips an explicit short PIN by either token without returning plaintext in display metadata", () => {
+		const obfuscator = new SecretObfuscator([], KEY);
+		const pin = "0420";
+		const token = obfuscator.registerNamedSecret("door-pin", pin);
+		const bare = token.replace("DOORPIN_", "");
+		expect(token).toMatch(/^\$\$DOORPIN_/);
+		expect(obfuscator.obfuscate(`enter ${pin}`)).toBe(`enter ${token}`);
+		for (const spelling of [token, bare]) {
+			expect(obfuscator.describePlaceholder(spelling)).toEqual({ id: "door-pin", ephemeral: false, n: undefined });
+			expect(obfuscator.deobfuscate(spelling)).toBe(pin);
+		}
+		expect(obfuscator.describePlaceholder("$$NOTMINTED:M$$")).toBeUndefined();
+		expect(obfuscator.describePlaceholder(token.replace(/^\$\$|\$\$$/g, "xx"))).toBeUndefined();
+		expect(() => obfuscator.registerNamedSecret("door-pin", "")).toThrow("A secret cannot be empty");
+		expect(obfuscator.placeholderForNamedSecret("door-pin")).toBe(token);
+	});
+
+	it("replaces a cached outbound projection and revokes both aliases when a named value rotates", () => {
+		const obfuscator = new SecretObfuscator([], KEY);
+		const oldValue = "former-password";
+		const oldToken = obfuscator.registerNamedSecret("remote", oldValue);
+		const oldKey = obfuscator.projectionKey;
+		const newValue = "current-password";
+		const input = `${oldValue} ${newValue}`;
+		expect(obfuscator.batch(() => obfuscator.obfuscate(input))).toBe(`${oldToken} ${newValue}`);
+
+		const newToken = obfuscator.registerNamedSecret("remote", newValue);
+		expect(obfuscator.projectionKey).not.toBe(oldKey);
+		expect(obfuscator.batch(() => obfuscator.obfuscate(input))).toBe(`${oldValue} ${newToken}`);
+		for (const spelling of [oldToken, oldToken.replace("REMOTE_", "")]) {
+			expect(obfuscator.describePlaceholder(spelling)).toBeUndefined();
+			expect(obfuscator.deobfuscate(spelling)).toBe(spelling);
+		}
+		expect(obfuscator.deobfuscate(newToken)).toBe(newValue);
+
+		const enabledKey = obfuscator.projectionKey;
+		obfuscator.setObfuscating(false);
+		expect(obfuscator.projectionKey).not.toBe(enabledKey);
+		expect(obfuscator.obfuscate(newValue)).toBe(newValue);
+		expect(obfuscator.deobfuscate(newToken)).toBe(newValue);
+	});
+
+	it.each([
+		{ source: "plain", entry: plain("configured-password") },
+		{ source: "regex", entry: rx("configured-[a-z]+") },
+	])("keeps a $source scanner token usable after named takeover and removal", ({ entry }) => {
+		const value = "configured-password";
+		const obfuscator = new SecretObfuscator([entry], KEY);
+		const scannerToken = obfuscator.obfuscate(value);
+		expect(obfuscator.describePlaceholder(scannerToken)).toEqual({});
+
+		const namedToken = obfuscator.registerNamedSecret("server", value);
+		expect(obfuscator.obfuscate(value)).toBe(namedToken);
+		expect(obfuscator.deobfuscate(scannerToken)).toBe(value);
+
+		expect(obfuscator.removeNamedSecret("server")).toBe(true);
+		expect(obfuscator.obfuscate(value)).toBe(scannerToken);
+		expect(obfuscator.describePlaceholder(scannerToken)).toEqual({});
+		expect(obfuscator.deobfuscate(scannerToken)).toBe(value);
+	});
+
+	it("retains a shared bare alias until all named owners are removed", () => {
+		const obfuscator = new SecretObfuscator([], KEY);
+		const value = "shared-password";
+		const first = obfuscator.registerNamedSecret("alpha", value);
+		const ephemeralId = "e-d4e5f6";
+		obfuscator.registerNamedSecret(ephemeralId, value, { ephemeral: true, n: 2 });
+		const bare = first.replace("ALPHA_", "");
+
+		expect(obfuscator.describePlaceholder(bare)?.id).toBe(ephemeralId);
+		expect(obfuscator.describeNamedSecret("alpha")?.ephemeral).toBe(false);
+		obfuscator.removeNamedSecret(ephemeralId);
+		expect(obfuscator.findNamedSecretIdByValue(value)).toBe("alpha");
+		expect(obfuscator.obfuscate(value)).toBe(first);
+		expect(obfuscator.describePlaceholder(bare)?.id).toBe("alpha");
+		expect(obfuscator.deobfuscate(bare)).toBe(value);
+
+		obfuscator.removeNamedSecret("alpha");
+		expect(obfuscator.describePlaceholder(bare)).toBeUndefined();
+		expect(obfuscator.deobfuscate(bare)).toBe(bare);
+	});
+
+	it("omits a formerly safe friendly prefix once a new secret collides with it", () => {
+		const obfuscator = new SecretObfuscator([], KEY);
+		const value = "sensitive-password";
+		const original = obfuscator.registerNamedSecret("drive-access", value);
+		expect(original).toMatch(/^\$\$DRIVEACCESS_/);
+		const ephemeral = obfuscator.registerNamedSecret("e-a1b2c3", "ACCESS", { ephemeral: true, n: 4 });
+		expect(obfuscator.describePlaceholder(ephemeral)).toEqual({ id: "e-a1b2c3", ephemeral: true, n: 4 });
+		expect(obfuscator.nextEphemeralIndex()).toBe(5);
+
+		const current = obfuscator.placeholderForNamedSecret("drive-access")!;
+		expect(current).not.toContain("ACCESS");
+		expect(obfuscator.deobfuscate(current)).toBe(value);
+	});
+
+	it("creates a persisted placeholder key only for named secrets in auto mode and protects it one-way", async () => {
+		using dir = TempDir.createSync("pi-named-obfuscator-");
+		const options = { cwd: dir.path(), agentDir: dir.path(), keyDir: dir.path(), includeScanner: false };
+		const configured = "not-a-session-secret";
+		await Bun.write(dir.join("secrets.yml"), `- type: plain\n  content: ${configured}\n`);
+		expect(await buildSecretObfuscator(options)).toBeUndefined();
+		expect(await getExistingSecretPlaceholderKey(dir.path())).toBeUndefined();
+
+		const first = await buildSecretObfuscator({
+			...options,
+			namedSecrets: [{ id: "saved", value: "my-saved-password", ephemeral: false }],
+		});
+		const key = (await getExistingSecretPlaceholderKey(dir.path()))!;
+		const token = first!.placeholderForNamedSecret("saved");
+		expect(first!.obfuscate(configured)).toBe(configured);
+		expect(first!.obfuscate(key)).not.toContain(key);
+		expect(() => first!.registerNamedSecret("placeholder-key", key)).toThrow(
+			"Encryption keys cannot be registered as named secrets",
+		);
+
+		const restored = await buildSecretObfuscator({ ...options, namedSecrets: first!.getNamedSecrets() });
+		expect(restored!.placeholderForNamedSecret("saved")).toBe(token);
+		const unrelated = await buildSecretObfuscator(options);
+		expect(unrelated!.describePlaceholder(token!)).toBeUndefined();
+		expect(unrelated!.deobfuscate(token!)).toBe(token!);
+		expect(unrelated!.obfuscate(key)).not.toContain(key);
+
+		const scanner = await buildSecretObfuscator({ ...options, includeScanner: true });
+		expect(scanner!.obfuscate(configured)).not.toContain(configured);
+		expect(scanner!.describePlaceholder(token!)).toBeUndefined();
+	});
+});
+
 describe("SecretObfuscator message transforms", () => {
 	const secret = "SUPER_SECRET_TOKEN_12345";
 	const obfuscator = new SecretObfuscator([plain(secret)]);
@@ -348,6 +524,39 @@ describe("SecretObfuscator message transforms", () => {
 		};
 		expect(JSON.stringify(obfuscated)).not.toContain("API_KEY=abc");
 		expect(deobfuscateToolArguments(regexObfuscator, obfuscated)).toEqual(original);
+	});
+
+	it("masks tool result text, detail keys and values, and provider metadata without rewriting image bytes", () => {
+		const obfuscator = new SecretObfuscator([rx("srv_[a-z0-9]{12}", { friendlyName: "server" })], KEY);
+		const pin = "0420";
+		const scannerValue = `srv_${"xy12".repeat(3)}`;
+		const pinToken = obfuscator.registerNamedSecret("door-pin", pin);
+		// The bytes happen to contain the PIN's literal digits, but they are opaque.
+		const image: ImageContent = { type: "image", data: "QUJD0420REVG", mimeType: "image/png" };
+		const result: AgentToolResult<unknown> = {
+			content: [{ type: "text", text: `Token: ${scannerValue}` }, image],
+			details: { files: { [`path/${scannerValue}`]: [{ pin, status: "locked" }] } },
+			providerMetadata: {
+				type: "computer",
+				screenshot: { type: "computer_screenshot", file_id: `file-${pin}` },
+				acknowledgedSafetyChecks: [{ id: "check_1", message: `Lock ${scannerValue}` }],
+			},
+		};
+
+		const masked = obfuscateToolResult(obfuscator, result);
+		const text = masked.content[0];
+		if (text?.type !== "text") throw new Error("expected redacted tool output");
+		const scannerToken = text.text.slice("Token: ".length);
+		expect(text.text).toMatch(/^Token: \$\$SERVER_[A-Z0-9]+:L\$\$$/);
+		expect(obfuscator.describePlaceholder(scannerToken)).toEqual({});
+		expect(masked.details).toEqual({ files: { [`path/${scannerToken}`]: [{ pin: pinToken, status: "locked" }] } });
+		expect(masked.providerMetadata).toEqual({
+			type: "computer",
+			screenshot: { type: "computer_screenshot", file_id: `file-${pinToken}` },
+			acknowledgedSafetyChecks: [{ id: "check_1", message: `Lock ${scannerToken}` }],
+		});
+		expect(masked.content[1]).toBe(image);
+		expect(obfuscateToolResult(obfuscator, masked)).toBe(masked);
 	});
 
 	it("obfuscates conversation messages but passes the system prompt and tool schemas through by reference", () => {
@@ -1297,13 +1506,12 @@ describe("SecretObfuscator placeholder identity", () => {
 		},
 	);
 
-	it("leaves hash-delimited tokens inert while restoring current placeholders", () => {
+	it("leaves legacy hash-delimited tokens inert while resolving current keyed tool arguments", () => {
 		const obfuscator = new SecretObfuscator([plain("legacy-secret")]);
 		const current = obfuscator.obfuscate("legacy-secret");
-		const restored = deobfuscateAgentMessages(obfuscator, [
-			assistant([{ type: "text", text: `legacy #XRRS# current ${current}` }]),
-		])[0] as AssistantMessage;
-		expect(restored.content[0]).toEqual({ type: "text", text: "legacy #XRRS# current legacy-secret" });
+		expect(deobfuscateToolArguments(obfuscator, { command: `legacy #XRRS# current ${current}` })).toEqual({
+			command: "legacy #XRRS# current legacy-secret",
+		});
 	});
 
 	it("deobfuscates placeholders after friendlyName changes", () => {
@@ -1665,8 +1873,9 @@ describe("assistant replay thought signatures", () => {
 		expect(rewrittenPart?.thoughtSignature).not.toBe("c2lnbmVkLW9yaWdpbmFsLWNhbGw=");
 		expect(untouchedPart?.thoughtSignature).toBe("c2lnbmVkLXVudG91Y2hlZC1jYWxs");
 
-		const restored = deobfuscateAssistantContent(obfuscator, obfuscated.content);
-		expect(restored[0]).toMatchObject({ arguments: { command: `deploy --token ${secret}` } });
+		expect(deobfuscateToolArguments(obfuscator, rewritten.arguments)).toEqual({
+			command: `deploy --token ${secret}`,
+		});
 		expect(obfuscateMessages(obfuscator, [obfuscated])).toEqual([obfuscated]);
 	});
 
@@ -2236,75 +2445,16 @@ describe("native replay secret obfuscation", () => {
 	});
 });
 
-describe("deobfuscateAgentMessages (display restore)", () => {
-	const secret = "DISPLAY_SECRET_TOKEN_123";
-	const obfuscator = new SecretObfuscator([plain(secret)]);
-	const placeholder = obfuscator.obfuscate(secret);
+describe("masked secret rendering", () => {
+	it("renders named, ephemeral, and scanner echoes as chips, not values or keyed tokens", () => {
+		const scannerValue = "scanner-secret";
+		const obfuscator = new SecretObfuscator([plain(scannerValue)], KEY);
+		const named = obfuscator.registerNamedSecret("deploy-key", "svc_password");
+		const ephemeral = obfuscator.registerNamedSecret("e-a1b2c3", "session_password", { ephemeral: true, n: 2 });
+		const scanner = obfuscator.obfuscate(scannerValue);
+		const answer = richTextFromProviderText(`Use ${named}, ${ephemeral}, then ${scanner}.`, obfuscator);
 
-	it("restores assistant text, tool calls, and summaries while leaving raw user text and thinking untouched", () => {
-		const userMsg: AgentMessage = { role: "user", content: `literal ${placeholder} token`, timestamp: 1 };
-		const messages: AgentMessage[] = [
-			userMsg,
-			assistant([
-				{ type: "text", text: `answer ${placeholder}` },
-				{ type: "thinking", thinking: `reason ${placeholder}` },
-				{
-					type: "toolCall",
-					id: "call_1",
-					name: "read",
-					arguments: { path: `path ${placeholder}` },
-					intent: `intent ${placeholder}`,
-				},
-			]),
-			{ role: "branchSummary", summary: `branch ${placeholder}`, fromId: "x", timestamp: 3 },
-			{
-				role: "compactionSummary",
-				summary: `compact ${placeholder}`,
-				shortSummary: `short ${placeholder}`,
-				tokensBefore: 0,
-				timestamp: 4,
-			},
-		];
-
-		const restored = deobfuscateAgentMessages(obfuscator, messages);
-
-		expect((restored[1] as AssistantMessage).content).toEqual([
-			{ type: "text", text: `answer ${secret}` },
-			// Opaque thinking is never walked.
-			{ type: "thinking", thinking: `reason ${placeholder}` },
-			{
-				type: "toolCall",
-				id: "call_1",
-				name: "read",
-				arguments: { path: `path ${secret}` },
-				intent: `intent ${secret}`,
-			},
-		]);
-		expect(restored[2]).toMatchObject({ summary: `branch ${secret}` });
-		expect(restored[3]).toMatchObject({ summary: `compact ${secret}`, shortSummary: `short ${secret}` });
-		// The user message is persisted raw and never walked.
-		expect(restored[0]).toBe(userMsg);
-	});
-
-	it("restores compactionSummary block text while leaving snapcompact image bytes intact", () => {
-		const imageData = `frame${secret}bytes==`;
-		const [restored] = deobfuscateAgentMessages(obfuscator, [
-			{
-				role: "compactionSummary",
-				summary: `summary ${placeholder}`,
-				tokensBefore: 0,
-				blocks: [
-					{ type: "text", text: `archived ${placeholder}` },
-					{ type: "image", data: imageData, mimeType: "image/png" },
-				],
-				timestamp: 1,
-			},
-		]);
-		expect(restored).toMatchObject({
-			blocks: [
-				{ type: "text", text: `archived ${secret}` },
-				{ type: "image", data: imageData },
-			],
-		});
+		const { text } = richTextToMarkdownView(answer, { symbols: () => "🔒" });
+		expect(text).toBe("Use 🔒 #deploy-key, 🔒 #2, then 🔒.");
 	});
 });

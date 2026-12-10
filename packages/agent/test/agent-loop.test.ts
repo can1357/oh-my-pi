@@ -2218,6 +2218,33 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded?.message).toBe("later aside failed");
 		});
 
+		it("discards stop-boundary asides when the follow-up drain throws", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw new Error("follow-up preparation aborted");
+					},
+				}),
+			).rejects.toThrow("follow-up preparation aborted");
+			expect(delivered).toBe(true);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
 		it("evaluates aside thunks at injection and skips ones that return null", async () => {
 			let polls = 0;
 			const { events, mock } = await runLoop({
@@ -3262,6 +3289,74 @@ describe("agentLoop passive additionalContext", () => {
 		expect(eventsOf(events, "tool_execution_end")[0].isError).toBe(true);
 	});
 
+	it("expands tool args only for execute and sanitizes output before observers", async () => {
+		const token = "@@keyed@@";
+		const secret = "local-execution-value";
+		const redact = (text: string) => text.replaceAll(secret, token);
+		const observed: unknown[] = [];
+		const detached: AgentEvent[] = [];
+		let emitLateUpdate: (() => void) | undefined;
+		const { events, messages, mock } = await runLoop({
+			tools: [
+				echoTool([], {
+					async execute(_id, { value }, _signal, onUpdate, context) {
+						expect(value).toBe(secret);
+						onUpdate?.({ content: [{ type: "text", text: `partial ${value}` }], details: { value } });
+						emitLateUpdate = () =>
+							onUpdate?.({ content: [{ type: "text", text: `detached ${value}` }], details: { value } });
+						context?.addAdditionalContext?.(`tool context ${value}`);
+						return { content: [{ type: "text", text: `result ${value}` }], details: { value } };
+					},
+				}),
+			],
+			responses: [{ content: [call("echo", { value: `routed:${token}` }, "tool-1")] }, DONE],
+			getToolContext: contextSink,
+			convertToLlm: developerConverter,
+			transformToolCallArguments: args => ({ ...args, value: String(args.value).replace(/^routed:/, "") }),
+			onDetachedToolUpdate: event => {
+				detached.push(event);
+			},
+			prepareToolExecutionArguments: args => ({ ...args, value: String(args.value).replaceAll(token, secret) }),
+			transformToolResult: result => ({
+				...result,
+				content: result.content.map(block =>
+					block.type === "text" ? { ...block, text: redact(block.text) } : block,
+				),
+				details:
+					typeof result.details === "object" && result.details !== null && "value" in result.details
+						? { value: redact(String(result.details.value)) }
+						: result.details,
+			}),
+			sanitizeToolText: redact,
+			afterToolCall: async ({ args, result }) => {
+				observed.push({ args, result });
+				return { content: [{ type: "text", text: `hook ${secret}` }], additionalContext: `hook context ${secret}` };
+			},
+		});
+
+		expect(observed).toEqual([
+			{
+				args: { value: token },
+				result: expect.objectContaining({
+					details: { value: token },
+					content: [{ type: "text", text: `result ${token}` }],
+				}),
+			},
+		]);
+		expect(eventsOf(events, "tool_execution_start")[0].args).toEqual({ value: token });
+		const [update] = eventsOf(events, "tool_execution_update");
+		expect(update.args).toEqual({ value: token });
+		expect(update.partialResult.details).toEqual({ value: token });
+		expect(toolResultText(update.partialResult)).toBe(`partial ${token}`);
+		expect(toolResultText(toolResults(messages)[0])).toBe(`hook ${token}`);
+		expect(developerTexts(mock)).toEqual([`tool context ${token}\n\nhook context ${token}`]);
+		emitLateUpdate?.();
+		const [late] = eventsOf(detached, "tool_execution_update");
+		expect(late.args).toEqual({ value: token });
+		expect(toolResultText(late.partialResult)).toBe(`detached ${token}`);
+		expect(JSON.stringify({ events, messages, detached })).not.toContain(secret);
+	});
+
 	it("afterToolCall overrides content and isError on the emitted tool result", async () => {
 		const seen: Array<{ args: unknown; isError: boolean }> = [];
 		const { events, messages } = await runLoop({
@@ -3844,6 +3939,40 @@ describe("speculative tool execution", () => {
 			expect(calls).toEqual(expected);
 		},
 	);
+
+	it("does not pass private execution arguments to speculative reconciliation", async () => {
+		const seen: string[] = [];
+		const streamed = tool({
+			name: "streamed",
+			parameters: valueArgs,
+			speculation: {
+				stream: {
+					open: () => ({
+						...noopSession,
+						matchesFinalArgs(args) {
+							seen.push(`reconcile:${String(args.value)}`);
+							return true;
+						},
+					}),
+				},
+			},
+			async execute(_id, args) {
+				seen.push(`execute:${args.value}`);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		await runLoop({
+			tools: [streamed],
+			streamFn: scriptedStream(streamedCall("stream-1", "keyed")),
+			speculativeToolExecution: { enabled: true },
+			prepareToolExecutionArguments: args => {
+				seen.push(`prepare:${String(args.value)}`);
+				return { ...args, value: "private" };
+			},
+		});
+
+		expect(seen).toEqual(["reconcile:keyed", "prepare:keyed", "execute:private"]);
+	});
 
 	it("reconciles streamed calls when the provider iterator ends without a final event", async () => {
 		const discarded: string[] = [];

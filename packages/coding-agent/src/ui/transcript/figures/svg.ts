@@ -23,7 +23,7 @@ export function figureMaxRows(viewportRows: number): number {
 	return Math.max(1, Math.floor(viewportRows * FIGURE_VIEWPORT_SHARE));
 }
 
-/** A terminal cell in device pixels. */
+/** A terminal cell in device pixels (the image layout cell; its width may be fractional). */
 export interface FigureCell {
 	readonly w: number;
 	readonly h: number;
@@ -174,8 +174,8 @@ function pngSize(png: Uint8Array): { w: number; h: number } {
 export async function rasterizeFigure(svg: string, cell: FigureCell, maxRows?: number): Promise<FigureRaster> {
 	const maxHeight = maxRows === undefined ? MAX_EDGE_PX : Math.min(MAX_EDGE_PX, maxRows * cell.h);
 	const png = await rasterizeSvg(new TextEncoder().encode(svg), MAX_EDGE_PX, maxHeight, cell.h / PX_PER_ROW, {
-		widthPx: cell.w,
-		heightPx: cell.h,
+		widthPx: Math.max(1, Math.round(cell.w)),
+		heightPx: Math.max(1, Math.round(cell.h)),
 	});
 	const size = pngSize(png);
 	return { blob: registerBlob(png, "image/png"), ...size };

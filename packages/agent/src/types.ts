@@ -203,16 +203,26 @@ export interface SteeringQueueState {
  */
 export interface AgentToolCallingOptions {
 	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
+	 * Optional argument rewrite before execution and speculation reconciliation.
+	 * The result can be observed by callbacks and must not contain expanded secrets.
 	 */
 	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	/** Prepare private arguments consumed only by `tool.execute`, e.g. expand secret placeholders. */
+	prepareToolExecutionArguments?: (
+		args: Record<string, unknown>,
+		toolName: string,
+		tool?: AgentTool,
+	) => Record<string, unknown>;
+	/** Sanitize partial and final results before they reach hooks, events, telemetry or history. */
+	transformToolResult?: (result: AgentToolResult<unknown>, toolName: string) => AgentToolResult<unknown>;
+	/** Sanitize free-form tool context and telemetry exception fields. */
+	sanitizeToolText?: (text: string) => string;
 	/**
 	 * HMAC key for `ToolResultMessage.inputDigest`, resolved on each digest (so
 	 * memoize it; a throw only drops that digest). The arguments it digests may
-	 * hold secrets the transform above restored, so the key must never be stored
-	 * in or derivable from the session file: whoever holds a digest and its key can
-	 * test guesses offline. Persisting it outside the session (coding-agent
+	 * hold secrets `prepareToolExecutionArguments` expanded, so the key must never
+	 * be stored in or derivable from the session file: whoever holds a digest and
+	 * its key can test guesses offline. Persisting it outside the session (coding-agent
 	 * derives it from the per-install secret placeholder key) keeps digests
 	 * comparable across restarts. Without it each process uses a random key of
 	 * its own, so compaction dedupe never pairs results recorded before a restart
@@ -630,6 +640,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	getDisableReasoning?: () => boolean | undefined;
 
 	/**
+	 * Per-call description-pruning resolver, read together with {@link getModel}.
+	 * When set, it overrides the static {@link pruneToolDescriptions}, so a mid-run
+	 * model switch (prewalk handoff) sends the next call the new model's tool descriptions.
+	 */
+	getPruneToolDescriptions?: () => boolean;
+
+	/**
 	 * Per-call effective service-tier resolver. Unlike {@link getReasoning},
 	 * this is *authoritative*: when set, its return value (including
 	 * `undefined`) fully replaces the static `serviceTier` for the request and
@@ -772,6 +789,15 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
@@ -927,8 +953,7 @@ export interface BeforeToolCallContext {
 	/** The resolved tool the call dispatches to. */
 	tool: AgentTool;
 	/**
-	 * Validated tool arguments. The same reference is forwarded to `tool.execute`
-	 * (after any `transformToolCallArguments` pass), so in-place mutations stick;
+	 * Validated tool arguments. In-place mutations feed the dispatch pipeline;
 	 * a returned `BeforeToolCallResult.args` replaces them entirely.
 	 */
 	args: Record<string, unknown>;
@@ -942,9 +967,9 @@ export interface AfterToolCallContext {
 	assistantMessage: AssistantMessage;
 	/** The raw tool call block from `assistantMessage.content`. */
 	toolCall: AgentToolCall;
-	/** Validated tool arguments used for execution (post `beforeToolCall` mutations). */
+	/** Validated and rewritten tool arguments, before any private execution-only preparation. */
 	args: Record<string, unknown>;
-	/** The executed tool result before any `afterToolCall` overrides are applied. */
+	/** The sanitized execution result before any `afterToolCall` overrides are applied. */
 	result: AgentToolResult<any>;
 	/** Whether the executed tool result is currently treated as an error. */
 	isError: boolean;

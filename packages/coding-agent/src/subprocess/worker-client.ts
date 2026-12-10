@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
+import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -143,26 +144,27 @@ export function resolveCliEntryCmd(): string[] {
 }
 
 /**
- * Resolve the command for `/restart` to re-exec the build the launcher on PATH
- * now names. A compiled binary's `process.execPath` is the realpath of the
- * image that started this process; with versioned installs (Homebrew kegs) an
- * upgrade repoints the launcher while the old keg stays installed, so
- * re-execing `process.execPath` would bring the open session back on the old
- * version (issue #19454). Re-exec the launcher this process was started
- * through when it now points at a different executable: `argv0` itself when
- * it is a full path, else its PATH lookup. Never a different `omp` on PATH: a
- * build started by path restarts as itself. On Windows a bare `argv0` names no
- * launcher: `cmd.exe` runs a copy in the current directory before PATH and
- * still passes the bare name, while PowerShell passes the full path. Keep the
- * unchanged entry command otherwise, and leave workers on
+ * Resolve the command that relaunches omp later: `/restart` re-execs it, and
+ * OSC 7577 reports it as the resume command a terminal may run after a reboot.
+ * A compiled binary's `process.execPath` is the realpath of the image that
+ * started this process; versioned installs (Homebrew kegs, mise, Nix, asdf)
+ * put it in a per-version directory behind a stable launcher, repoint the
+ * launcher on upgrade, and eventually delete the old directory. Naming
+ * `process.execPath` would bring the session back on the old version
+ * (issue #19454) or, once it is pruned, not at all (issue #21641). Name the
+ * launcher this process was started through instead, spelled as found and not
+ * resolved through symlinks: `argv0` itself when it is a full path, else its
+ * PATH lookup. Never a different `omp` on PATH: a build started by path
+ * restarts as itself. On Windows a bare `argv0` names no launcher: `cmd.exe`
+ * runs a copy in the current directory before PATH and still passes the bare
+ * name, while PowerShell passes the full path. Keep the entry command when no
+ * executable launcher is found, and leave workers on
  * {@link resolveExecutablePath} so they stay pinned to the parent build
  * (issues #16262, #19259).
  */
 export function resolveRestartCmd(): string[] {
 	if (!isCompiledBinary()) return resolveCliEntryCmd();
-	const executable = resolveExecutablePath();
-	const running = stripWindowsExtendedLengthPathPrefix(process.execPath);
-	const argv0 = stripWindowsExtendedLengthPathPrefix(process.argv0);
+	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath
 		? isFullyQualifiedPath(argv0)
@@ -171,14 +173,7 @@ export function resolveRestartCmd(): string[] {
 		: process.platform === "win32"
 			? null
 			: $which(argv0, { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
-	if (!launcher || !isExecutable(launcher)) return [executable];
-	let sameBuild: boolean;
-	try {
-		sameBuild = fs.realpathSync(launcher) === fs.realpathSync(running);
-	} catch {
-		sameBuild = path.resolve(launcher) === path.resolve(running);
-	}
-	return sameBuild ? [executable] : [launcher];
+	return launcher && isExecutable(launcher) ? [launcher] : [resolveExecutablePath()];
 }
 
 /** Whether the file at `process.execPath` is no longer the image this process runs (replaced or unlinked). */

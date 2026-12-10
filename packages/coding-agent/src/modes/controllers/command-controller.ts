@@ -46,17 +46,24 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { announceSessionMove } from "../../session/session-move-notice";
+import { announceSessionMove, isEmptySession } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
-import { type CompactMode, findCompactMode } from "../../session/compact-modes";
+import {
+	type CompactMode,
+	findCompactMode,
+	formatShakeSummary,
+	type ShakeMode,
+	type ShakeResult,
+} from "../../session/compaction";
 import {
 	currentRuntimeIdentity,
 	formatRuntimeIdentity,
@@ -72,7 +79,6 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -99,9 +105,16 @@ import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/
 import { openPath } from "../../utils/open";
 import { resumeCommand } from "../../utils/resume-command";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
-import { collapseSharedUsageReports, formatLimitTitle, summarizeUsageResetCredits } from "../../session/usage-display";
+import {
+	bindExhaustedUsageWindows,
+	collapseSharedUsageReports,
+	formatLimitTitle,
+	shownWindowLabel,
+	summarizeUsageResetCredits,
+} from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
@@ -110,6 +123,7 @@ import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../c
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
 	createDefaultTerminalLaunchRequest,
+	detectTerminalLaunchMultiplexer,
 	getTerminalLaunchPlacement,
 	launchTerminal,
 	TerminalLaunchError,
@@ -247,7 +261,7 @@ export class CommandController {
 		const report = this.#report;
 		if (!report || report.sheet) return false;
 		this.#report = undefined;
-		this.ctx.shell.dock.slot("report").clear();
+		this.ctx.shell.dismissDock("report");
 		report.dispose();
 		return true;
 	}
@@ -706,6 +720,9 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Cache Write:")} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
 		}
 		info += `${currentTheme().fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+		if (stats.tokensMissingCalls) {
+			info += `${currentTheme().fg("dim", "Calls without token counts:")} ${stats.tokensMissingCalls.toLocaleString()}\n`;
+		}
 
 		const cacheStatus = this.ctx.session.getPromptCacheStatus();
 		if (cacheStatus) {
@@ -985,7 +1002,11 @@ export class CommandController {
 				return;
 			}
 			try {
-				usageReports = await provider.fetchUsageReports();
+				usageReports = await requestUsageReports({
+					settings: this.ctx.session.settings,
+					modelRegistry: this.ctx.session.modelRegistry,
+					fetchUsageReports: provider.fetchUsageReports.bind(provider),
+				});
 			} catch (error) {
 				this.ctx.showError(`Failed to fetch usage data: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -1428,8 +1449,6 @@ export class CommandController {
 	}
 
 	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
-		this.ctx.clearTransientSessionUi();
-
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1437,11 +1456,8 @@ export class CommandController {
 			}
 		}
 		if (!(await this.ctx.session.newSession(options))) return;
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
-		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+		// Unfocus any subagent before resetting the transcript so the new session starts on main.
+		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
@@ -1449,7 +1465,7 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
+		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();
 
 		this.ctx.present(() => successLineView(label));
@@ -1488,10 +1504,11 @@ export class CommandController {
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.clearTransientSessionUi();
+		this.ctx.resetTranscript();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
@@ -1548,14 +1565,15 @@ export class CommandController {
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
-		const multiplexer = dependencies.classifyMultiplexer(environment);
+		const classified = dependencies.classifyMultiplexer(environment);
 		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
-		const tern = multiplexer === null ? resolveTernPane(environment) : null;
+		const tern = classified === null ? resolveTernPane(environment) : null;
 		if (tern) {
 			const refusal = await this.#forkIntoTern(tern, placement);
 			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
 			return;
 		}
+		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
@@ -1576,7 +1594,7 @@ export class CommandController {
 			return;
 		}
 
-		const childArgs = restartArgv(dependencies.argv(), undefined, FORK_LAUNCH_OVERRIDES);
+		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
 		if (hasForkApiKeyOverride(childArgs)) {
 			this.ctx.showError(
 				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
@@ -1595,8 +1613,9 @@ export class CommandController {
 			}
 		}
 
+		let saved: boolean;
 		try {
-			await this.ctx.sessionManager.flush();
+			saved = await this.#saveForFork();
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
 			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
@@ -1604,7 +1623,7 @@ export class CommandController {
 		}
 
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!sessionFile) {
+		if (!saved || !sessionFile) {
 			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
 			return;
 		}
@@ -1682,6 +1701,17 @@ export class CommandController {
 	}
 
 	/**
+	 * Write the session file a fork opened in another terminal reads as its omp starts. The file is
+	 * otherwise created only by the first reply, so a fork during the first turn would find none.
+	 * Resolves false when the session is not persisted at all (`--no-session`).
+	 */
+	async #saveForFork(): Promise<boolean> {
+		await this.ctx.sessionManager.ensureOnDisk();
+		await this.ctx.session.flushToDisk();
+		return this.ctx.sessionManager.isSessionOnDisk();
+	}
+
+	/**
 	 * `/fork` inside Tern pane `tern`: ask Tern to run `omp --fork` of this session in a new pane beside
 	 * this one, or for `window` in a new tab after this one's, which keeps the original session (a Tern
 	 * from before fork tabs opens a pane). Resolves undefined once the fork is Tern's, else why Tern did
@@ -1690,7 +1720,6 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -1702,8 +1731,7 @@ export class CommandController {
 				return message;
 			}
 			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
-			// The new pane's omp reads the session file as it starts.
-			await this.ctx.session.flushToDisk();
+			if (!(await this.#saveForFork())) return "the current session is not persisted";
 			try {
 				forked = await client.fork(
 					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
@@ -1741,7 +1769,8 @@ export class CommandController {
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
 	 * A running turn is interrupted first (see `#relocateSession`), and the move
-	 * leaves a notice in the transcript for the model.
+	 * leaves a notice in the transcript for the model, except in an empty
+	 * session, which moves without a word, as if it had started there.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
 		let input: string | undefined = targetPath?.trim() || undefined;
@@ -1787,6 +1816,8 @@ export class CommandController {
 				return;
 			}
 		}
+		// Read before a running turn is interrupted: an empty session moves without a word.
+		const quiet = isEmptySession(this.ctx.session);
 		const moved = await this.#withSessionMove(async () => {
 			if (!isDirectory) {
 				const confirmed = await this.ctx.showHookConfirm(
@@ -1809,7 +1840,7 @@ export class CommandController {
 			}
 			return this.#relocateSession(resolvedPath);
 		});
-		if (moved) {
+		if (moved && !quiet) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
 			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
@@ -2264,7 +2295,11 @@ export class CommandController {
 
 		const dropped =
 			result.toolResultsDropped +
+			(result.toolResultsCompacted ?? 0) +
 			result.blocksDropped +
+			(result.blocksCompacted ?? 0) +
+			(result.proseDropped ?? 0) +
+			(result.proseCompacted ?? 0) +
 			(result.imagesDropped ?? 0) +
 			(result.thinkingBlocksDropped ?? 0) +
 			(result.interruptedThinkingNotesDropped ?? 0);
@@ -2295,17 +2330,24 @@ export class CommandController {
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
-		if (session.isBackgroundCompacting || (background && session.isCompacting)) {
+		if (
+			session.isBackgroundCompacting ||
+			(background && session.isCompacting) ||
+			// A foreground `/compact` already running on this session (the composer stays usable while
+			// another view is focused).
+			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
+		) {
 			this.ctx.showWarning("Context compaction is already in progress");
 			return "failed";
 		}
 		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
 		const inView = () =>
-			!background || (this.ctx.viewSession === session && this.ctx.sessionManager.getSessionId() === sessionId);
+			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
 		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
 		const label = background ? `${verb} in the background` : verb;
 		const startedAt = Date.now();
+		let manualSpec: WorkingSpec | undefined;
 		if (background) {
 			// The composer stays free: the run takes the status row only while no turn holds it.
 			this.ctx.hud.status.background.run.set({
@@ -2314,12 +2356,16 @@ export class CommandController {
 				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
 			});
 		} else {
-			this.ctx.showWorking("maintenance", {
+			manualSpec = {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
-			});
+			};
+			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
+			if (this.ctx.viewSession === session) {
+				this.ctx.showWorking("maintenance", manualSpec);
+			}
 		}
 
 		let outcome: CompactionOutcome = "ok";
@@ -2327,8 +2373,14 @@ export class CommandController {
 			try {
 				await session.compact(instructions, options);
 			} finally {
-				if (background) this.ctx.hud.status.background.run.set(undefined);
-				else this.ctx.clearWorking("maintenance");
+				if (background) {
+					this.ctx.hud.status.background.run.set(undefined);
+				} else {
+					if (manualSpec) this.ctx.eventController.clearManualCompactionSpec(session, manualSpec);
+					if (this.ctx.viewSession === session) {
+						this.ctx.clearWorking("maintenance");
+					}
+				}
 			}
 			if (inView()) {
 				this.ctx.rebuildChatFromMessages();
@@ -2426,11 +2478,8 @@ function resolveProviderUsageTotal(reports: UsageReport[]): number {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme): string {
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window") return "";
-	if (normalizedLabel.includes(normalizedWindow)) return "";
-	return uiTheme.fg("dim", `(${windowLabel})`);
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
 /** ` (org · plan)` suffix for providers whose orgName is an organization. */
@@ -2688,7 +2737,7 @@ export function renderUsageReports(
 	usageModelSelectors: readonly string[] = [],
 	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
+	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];
 	const latestFetchedAt = Math.max(0, ...reports.map(report => report.fetchedAt ?? 0));
 	const headerSuffix = latestFetchedAt ? ` (${formatDuration(nowMs - latestFetchedAt)} ago)` : "";

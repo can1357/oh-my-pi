@@ -481,7 +481,7 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  *
  * Recorded call arguments never decide identity: they show what the model
  * asked for, not what the tool received after intent stripping, validation,
- * `beforeToolCall`, and the host argument transform, any of which can depend on
+ * `beforeToolCall`, and the host argument transforms, any of which can depend on
  * state the record does not keep (a replaced MCP schema, a live setting, an
  * in-place edit). The digest captured that input when the tool received it. A
  * result without one is never deduped, neither blanked nor used as the newer

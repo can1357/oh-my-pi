@@ -121,13 +121,11 @@ function streamingAborts(files: Preview[]): number {
 		agent: { abort: () => aborts++ },
 		settings: Settings.isolated({ "edit.streamingAbort": true }),
 		sessionManager: { getCwd: () => process.cwd() },
-		model: () => undefined,
 		isDisposed: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		discardAssistantTurn() {},
 	} as unknown as StreamGuardsHost);
 	guard.maybeAbort({
 		type: "tool_stream_update",
@@ -177,7 +175,7 @@ describe("edit on a remote handler-written URL", () => {
 	});
 
 	function setup(shared?: Remote) {
-		const dir = TempDir.createSync("@omp-edit-remote-");
+		const dir = TempDir.createSync("omp-edit-remote-");
 		dirs.push(dir);
 		const remote: Remote = shared ?? { files: new Map(), io: [] };
 		if (!shared) registerRemote(remote);

@@ -1,4 +1,3 @@
-{% if asyncEnabled %}
 {% if batchEnabled %}
 Spawn `tasks[]` concurrently; IDs return immediately.
 {% else %}
@@ -7,14 +6,6 @@ Spawn one agent; ID returns immediately.
 {% if hasBlockingAgents %}
 BLOCKING agents return inline.
 {% endif %}
-{% else %}
-{% if batchEnabled %}
-Run `tasks[]` synchronously.
-{% else %}
-Run one agent synchronously.
-{% endif %}
-{% endif %}
-{% if asyncEnabled %}
 {% if structured or hasStructuredAgents %}
 
 # Results
@@ -22,7 +13,6 @@ Run one agent synchronously.
 {% endif %}
 
 {{asyncGuidance}}
-{% endif %}
 
 # Inputs
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
@@ -93,6 +83,6 @@ Tasks NEVER run full builds or whole test suites mid-flight; you run those once 
 
 # Available Agents
 {% if spawningDisabled %}Agent spawning is currently disabled.
-{% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<model agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
+{% else %}{% if hasModelMentions %}`m<N>` = user-tagged model (`<MDL id="<N>" agent="m<N>" name="…"/>`), not specialist; spawn only when user names it.
 {% endif %}{% for agent in agents %}- `{{ agent.name }}`{% if agent.readOnly %} (read-only, no edits){% endif %}{% if agent.tools %} (tools: {{ agent.tools | join(", ") }}){% endif %}{% if agent.blocking %} (BLOCKING; inline result){% endif %}{% if agent.structured %} (STRUCTURED; schema result){% endif %}: {{ agent.description }}
 {% endfor %}{% endif %}

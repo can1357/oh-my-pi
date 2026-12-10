@@ -16,6 +16,7 @@ import type {
 	IfBenchObserver,
 	IfBenchTurnRecord,
 } from "../modes/view-model/apps/if-bench-board";
+import { formatBenchCost } from "../cli/bench-runtime";
 import { createLiveBoard, type LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import { printRows } from "../ui/print-rows";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -216,7 +217,7 @@ function verdictSpans(report: IfBenchModelReport, meta: IfBenchBoardMeta): TspSp
 		`${formatDuration(Math.round(meanTurnMs(report)))}/turn`,
 	];
 	if (report.outputTokens > 0) stats.push(`${formatNumber(report.outputTokens)} tok`);
-	if (report.cost > 0) stats.push(formatCost(report.cost));
+	if (report.cost > 0) stats.push(formatBenchCost(report.cost));
 	const spans: TspSpan[] = [
 		report.failure ? { s: "error", t: "✗ " } : { s: "success", t: "✓ " },
 		{ s: "strong", t: report.label },
@@ -254,10 +255,6 @@ function meanTurnMs(report: IfBenchModelReport): number {
 	return report.durationMs / report.turns.length;
 }
 
-function formatCost(cost: number): string {
-	return `$${cost >= 0.095 ? cost.toFixed(2) : cost.toFixed(3)}`;
-}
-
 /**
  * Ranked comparison table: depth first (turns, then actions), latency only as a
  * tie-break, because surviving one more turn always beats answering faster.
@@ -289,7 +286,7 @@ export function formatIfBenchScoreboard(summary: IfBenchSummary, width = PLAIN_W
 				),
 				turn: cell(formatDuration(Math.round(meanTurnMs(report)))),
 				tokens: cell(report.outputTokens > 0 ? formatNumber(report.outputTokens) : "-"),
-				cost: cell(report.cost > 0 ? formatCost(report.cost) : "-"),
+				cost: cell(report.cost > 0 ? formatBenchCost(report.cost) : "-"),
 			},
 		};
 	});

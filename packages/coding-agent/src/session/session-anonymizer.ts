@@ -87,6 +87,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"version",
 		"resolvedModelIsFallback",
 		"perCallModel",
+		"taskEffortCeiling",
 		"display",
 		"synthetic",
 		"steering",
@@ -107,12 +108,14 @@ const FIELD_RULES: Record<string, Rule> = {
 		"readOnly",
 		"restrictToolNames",
 		"readSummarize",
+		"memory",
 		"isolated",
 		"streamIndex",
 		"errorStatus",
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
+		"errorInternal",
 		"duration",
 		"ttft",
 		"dt",
@@ -216,10 +219,12 @@ const FIELD_RULES: Record<string, Rule> = {
 		"type",
 		"role",
 		"titleSource",
+		"forkTrigger",
 		"thinkingLevel",
 		"perCallThinkingLevel",
 		"configured",
 		"serviceTier",
+		"cacheRetention",
 		"purpose",
 		"stopReason",
 		"source",
@@ -278,6 +283,8 @@ const FIELD_RULES: Record<string, Rule> = {
 		"id",
 		"parentId",
 		"continuationOf",
+		"forkedAt",
+		"branchOf",
 		"toolCallId",
 		"call_id",
 		"responseId",
@@ -348,7 +355,17 @@ const FIELD_RULES: Record<string, Rule> = {
 		"prompt",
 		"reply",
 	]),
-	...fields("label", ["title", "previousTitle", "label", "injectedRules", "intent", "emoji", "nf"]),
+	...fields("label", [
+		"title",
+		"previousTitle",
+		"label",
+		"injectedRules",
+		"intent",
+		"emoji",
+		"nf",
+		"skills",
+		"hiddenSkills",
+	]),
 	...fields("error", ["errorMessage", "explanation", "errorClassificationMessage", "upstreamError"]),
 	...fields("tool", ["toolName", "tools", "mountedTools", "declared", "deferred", "active"]),
 	name: "name",
@@ -954,7 +971,7 @@ const SUBCOMMANDS: Record<string, true> = {
 };
 
 /** Prefix programs after which a new command name follows. */
-const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "xargs", "do", "then", "else"]);
+const COMMAND_PREFIXES = new Set(["sudo", "env", "time", "timeout", "nohup", "setsid", "xargs", "do", "then", "else"]);
 
 /** Programs whose `-N` is a count selector (`head -3`, `git log -3`). */
 const NUMERIC_FLAG_PROGRAMS = new Set(["head", "tail", "git", "jj"]);

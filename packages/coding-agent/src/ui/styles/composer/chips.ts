@@ -90,8 +90,8 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
 		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
-			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");
-			return `${line ? theme.fg("muted", line) : ""}${" ".repeat(INNER_COLS - visibleWidth(line))}`;
+			// Cut and pad in one engine: re-measuring the cut line in JS can exceed INNER_COLS.
+			return theme.fg("muted", truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "", true));
 		});
 	} else {
 		const picture = children.find(child => child.kind === "image");

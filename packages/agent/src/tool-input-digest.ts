@@ -3,7 +3,7 @@
  *
  * The agent loop digests the arguments object it hands to the tool at the
  * moment of dispatch: after intent stripping, validation, `beforeToolCall`, and
- * the host argument transform. Compaction dedupe compares these digests instead
+ * the host argument transforms. Compaction dedupe compares these digests instead
  * of reconstructing inputs from recorded calls, which cannot show what the tool
  * received.
  *

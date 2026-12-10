@@ -4,19 +4,18 @@ import { getBundledModels, getBundledProviders } from "../src/models";
 
 /**
  * Providers referenced by rules that have no bundled catalog rows:
- * local runtimes, hosted-search facades, and routing-variant device peers.
- * Additions require a comment naming the runtime path that resolves them.
+ * hosted-search facades, routing-variant device peers, and live-only hosts.
+ * Endpoint types (`endpoint-type` in `providers/<id>.kdl`) are resolved at
+ * runtime through a custom provider's `providerType` (models.yml `type`) and
+ * need no entry. Additions require a comment naming the runtime path that
+ * resolves them.
  */
 const RUNTIME_ONLY_PROVIDERS = new Set([
-	// Local runtimes, hosted-search facades, and routing-variant device peers.
+	// Hosted-search facades and routing-variant device peers.
 	"kimi-search",
-	"ollama",
 	"siliconflow",
 	"zai-search",
 	"synthetic-search",
-	"llama.cpp",
-	"lm-studio",
-	"vllm",
 	"openai-codex-device",
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
 	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
@@ -31,8 +30,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"factory-droid",
 	"refuseless",
 	"cloudflare-workers-ai",
-	// User-configured models.yml providers: LiteLLM proxy and the NousResearch inference API.
-	"litellm",
+	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",
 ]);
 
@@ -82,6 +80,7 @@ function collectReferencedProviders(): Map<string, string> {
 describe("compat rules conformance", () => {
 	test("every referenced provider id is bundled or runtime-only", () => {
 		const known = new Set<string>(getBundledProviders());
+		for (const endpointType in rules.endpointTypes) known.add(endpointType);
 		const offenders: string[] = [];
 		for (const [provider, source] of collectReferencedProviders()) {
 			if (!known.has(provider) && !RUNTIME_ONLY_PROVIDERS.has(provider)) {
