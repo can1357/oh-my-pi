@@ -12,6 +12,7 @@
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- Reworded the requirement-word conventions in the bundled compression prompt and the prompt-authoring skills to describe uppercase requirement words without citing RFC 2119 ([#21763](https://github.com/can1357/oh-my-pi/pull/21763) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
