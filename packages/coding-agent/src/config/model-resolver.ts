@@ -1492,12 +1492,13 @@ export interface AgentModelPatternResolutionOptions {
 	fallbackModelPattern?: string;
 }
 
-interface EffectiveAgentModelSelection {
+/** Effective agent model patterns and the selector they came from; no `source` means the session fallback. */
+export interface EffectiveAgentModelSelection {
 	source?: string | string[];
 	patterns: string[];
 }
 
-function resolveEffectiveAgentModelSelection(
+export function resolveEffectiveAgentModelSelection(
 	options: AgentModelPatternResolutionOptions,
 ): EffectiveAgentModelSelection {
 	const { requestModel, settingsOverride, agentModel, settings, activeModelPattern, fallbackModelPattern } = options;
