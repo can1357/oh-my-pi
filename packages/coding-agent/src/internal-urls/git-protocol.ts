@@ -570,8 +570,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {
 		try {
-			const cwd = resolveCwd(context);
-			const repo = vcs.git(cwd);
+			const repo = vcs.git(resolveCwd(context));
 			if (!repo) return [];
 			const signal = context?.signal;
 			const [branches, commits, tags] = await Promise.all([

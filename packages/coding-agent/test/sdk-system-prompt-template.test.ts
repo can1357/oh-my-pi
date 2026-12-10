@@ -14,7 +14,7 @@ const CONFLICT = "systemPromptTemplate cannot be combined with a literal custom 
 let kit: LeanSessionKit;
 const originalAgentDir = getAgentDir();
 beforeEach(() => {
-	kit = new LeanSessionKit("@omp-sdk-system-prompt-template-", { keys: ["openai"] });
+	kit = new LeanSessionKit("omp-sdk-system-prompt-template-", { keys: ["openai"] });
 	// User-level SYSTEM.md / SYSTEM_TEMPLATE.md come from the global agent dir and outrank the templates under test.
 	setAgentDir(kit.dir.join("global-agent"));
 });

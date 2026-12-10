@@ -1041,6 +1041,11 @@ impl GitRepo {
 	/// - `after` is the blob HEAD records, or, for a deletion, neither HEAD nor
 	///   the index has the path.
 	///
+	/// Entries that left HEAD where it was are not moves: `worktree add -b`
+	/// ends with one (its `reset --hard` to the new HEAD), and so does
+	/// `reset --hard` on a branch. Uncommitted work they discard still fails
+	/// the `before` test.
+	///
 	/// A latest entry made by a commit never matches, so content written and
 	/// committed in one run counts as a change. Restoring HEAD's content over
 	/// uncommitted work (`git checkout -- path`, `git reset --hard`, an edit)
@@ -1069,10 +1074,10 @@ impl GitRepo {
 			return Ok(false);
 		}
 		let latest = match head.log_iter().rev() {
-			Ok(Some(mut lines)) => lines
-				.next()
-				.transpose()
-				.map_err(|e| Error::backend(OP, e))?,
+			Ok(Some(lines)) => lines
+				.map(|line| line.map_err(|e| Error::backend(OP, e)))
+				.find(|line| !line.as_ref().is_ok_and(|l| l.previous_oid == l.new_oid))
+				.transpose()?,
 			Ok(None) => None,
 			Err(e) => return Err(Error::backend(OP, e)),
 		};
@@ -1655,6 +1660,17 @@ mod tests {
 		let worktree = GitRepo::require(&added)?;
 		assert!(worktree.checked_out("f.txt", None, two)?);
 		assert!(!worktree.checked_out("f.txt", None, one)?);
+
+		// `worktree add -b` ends with a `reset --hard` that logs a no-op move;
+		// the files are still the new HEAD's.
+		let branched = root.join("branched");
+		git(root, &["worktree", "add", "-q", "-b", "wt", "branched", "main"])?;
+		let worktree = GitRepo::require(&branched)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		// A later `reset --hard` on the branch logs another no-op move; the
+		// work it discards still counts.
+		git(&branched, &["reset", "-q", "--hard"])?;
+		assert!(!worktree.checked_out("f.txt", Some(b"uncommitted\n"), two)?);
 		Ok(())
 	}
 

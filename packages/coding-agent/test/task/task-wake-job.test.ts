@@ -61,7 +61,7 @@ describe("task agent revived after its run ended", () => {
 		const frames: AgentToolResult<TaskToolDetails>[] = [];
 		const tool = await TaskTool.create(
 			taskSession(
-				{ "async.enabled": true },
+				{},
 				{
 					asyncJobManager: manager,
 					getAgentId: () => "Parent",

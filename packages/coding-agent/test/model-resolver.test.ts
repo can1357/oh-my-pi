@@ -312,6 +312,19 @@ describe("parseModelPattern", () => {
 			expect(cli("proxy/foo-latest", { modelRegistry }).model).toBe(routedProxy);
 		});
 
+		test("ambiguous provider references stay unresolved on cold and indexed catalogs", () => {
+			const duplicate = mk("proxy", "model-4-1");
+			const distinct = mk("other", duplicate.id);
+			const models = [duplicate, distinct, mk("PROXY", duplicate.id), duplicate];
+			const lookup = (selector: string) => resolveProviderModelReference("Proxy", selector, models);
+			for (let pass = 0; pass < 3; pass++) {
+				expect(lookup("model-4-1")).toBeUndefined();
+				expect(lookup("MODEL-4-1")).toBeUndefined();
+				expect(lookup("model-4.1")).toBeUndefined();
+				expect(resolveProviderModelReference("other", duplicate.id, models)).toBe(distinct);
+			}
+		});
+
 		test("ids differing only by case on one provider each resolve their exact selector (#17580)", () => {
 			const bundled = opus("xiaomi", "mimo-v2.6-pro");
 			const custom = opus("xiaomi", "MiMo-V2.6-Pro");

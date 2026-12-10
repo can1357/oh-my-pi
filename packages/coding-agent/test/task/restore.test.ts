@@ -130,7 +130,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	it("goes on with each subagent cut off mid-turn as a job its parent receives, not with finished or killed ones", async () => {
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-subagents-");
+		tempDir = TempDir.createSync("pi-restore-subagents-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		recordSessionActivation(main);
@@ -187,7 +187,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	it("does not restart an abandoned subagent after the parent ran a replacement in a later process", async () => {
 		setSystemTime(new Date("2026-10-10T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-stale-");
+		tempDir = TempDir.createSync("pi-restore-stale-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
@@ -236,7 +236,7 @@ describe("restoreSession (omp --restore)", () => {
 
 	it("tells each parent which of its spawning calls continue as restored children, so it does not spawn them again", async () => {
 		setSystemTime(new Date("2026-10-12T00:00:00Z"));
-		tempDir = TempDir.createSync("@pi-restore-continuing-");
+		tempDir = TempDir.createSync("pi-restore-continuing-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
@@ -272,7 +272,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 
 	it("recovers a revived subagent when another process exits before its turn is written", async () => {
-		tempDir = TempDir.createSync("@pi-restore-revival-crash-");
+		tempDir = TempDir.createSync("pi-restore-revival-crash-");
 		const cwd = tempDir.path();
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
 		const original = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -333,7 +333,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 
 	it("restores a cut-off subagent from a session created with /new in this process", async () => {
-		tempDir = TempDir.createSync("@pi-restore-new-session-");
+		tempDir = TempDir.createSync("pi-restore-new-session-");
 		const cwd = tempDir.path();
 		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		recordSessionActivation(current);
@@ -351,7 +351,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 
 	it("restores only work started after switching back to a previously abandoned session", async () => {
-		tempDir = TempDir.createSync("@pi-restore-switch-session-");
+		tempDir = TempDir.createSync("pi-restore-switch-session-");
 		const cwd = tempDir.path();
 		setSystemTime(new Date("2026-10-09T00:00:00Z"));
 		const target = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -376,7 +376,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 
 	it("does not guess which legacy subagents were running without a recorded process boundary", async () => {
-		tempDir = TempDir.createSync("@pi-restore-legacy-");
+		tempDir = TempDir.createSync("pi-restore-legacy-");
 		const cwd = tempDir.path();
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
