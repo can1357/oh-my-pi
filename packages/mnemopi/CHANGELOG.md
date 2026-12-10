@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal freezes of up to a minute when recalling or saving memories. The memory graph now limits links per memory and gradually trims excess links from existing memories during normal use ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed the on-demand fastembed runtime install failing permanently on Linux x64 when the onnxruntime-node CUDA postinstall download 404s: the fastembed runtime install now skips the CUDA download unless explicitly opted in, detects an incomplete install via a missing `onnxruntime-node` and retries it, and reports runtime-install failures at warn level (#21731) ([#21740](https://github.com/can1357/oh-my-pi/pull/21740) by [@koeria](https://github.com/koeria)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Fixed

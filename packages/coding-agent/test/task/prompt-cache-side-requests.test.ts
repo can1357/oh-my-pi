@@ -31,7 +31,7 @@ it.each([
 ] as const)(
 	"keeps primary, ephemeral, and handoff routing consistent for %s",
 	async (_name, switchToLuna, explicit) => {
-		using dir = TempDir.createSync("@omp-task-side-cache-");
+		using dir = TempDir.createSync("omp-task-side-cache-");
 		const auth = await AuthStorage.create(dir.join("auth.db"));
 		auth.keys.setRuntime("muse-code", "test-key");
 		auth.keys.setRuntime("openai-codex", "test-key");
@@ -54,7 +54,6 @@ it.each([
 			taskPromptCacheKey: "parent:task",
 			sessionManager: SessionManager.inMemory(dir.path()),
 			settings: Settings.isolated({
-				"async.enabled": false,
 				"marketplace.autoUpdate": "off",
 				"compaction.enabled": false,
 				"compaction.keepRecentTokens": 1,
