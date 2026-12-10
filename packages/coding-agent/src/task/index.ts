@@ -26,6 +26,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -70,6 +71,7 @@ import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import {
+	cfgTaskAgentModelOverrides,
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
@@ -158,6 +160,8 @@ interface TaskDescriptionOptions {
 	asyncGuidance: string;
 	parentSpawns: string;
 	strictSchemaDefault: boolean;
+	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
+	settings: Settings;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -173,9 +177,15 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
+	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
+		...configuredAgentModels(
+			agent,
+			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			options.settings,
+		),
 		readOnly: isReadOnlyAgent(agent),
 		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
 		// `yield` is internal plumbing, never a capability the spawner routes on.
@@ -206,6 +216,30 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		asyncGuidance: options.asyncGuidance,
 		strictSchemaDefault: options.strictSchemaDefault,
 	});
+}
+
+/**
+ * The model candidates an agent's override or frontmatter configures, in the order the spawn
+ * tries them, with role aliases expanded (`@slow` names models, not the role's usual one).
+ * `modelRole` is set only when the whole selector is one role alias. Static config only, so
+ * the description stays prompt-cache stable; which candidate is available is decided at spawn.
+ * Empty when the agent follows the caller's model.
+ */
+function configuredAgentModels(
+	agent: AgentDefinition,
+	override: string | string[] | undefined,
+	settings: Settings,
+): { models?: string[]; modelRole?: string } {
+	const { source, patterns } = resolveEffectiveAgentModelSelection({
+		settingsOverride: override,
+		agentModel: agent.model,
+		settings,
+	});
+	if (source === undefined || patterns.length === 0) return {};
+	const selectors = normalizeModelPatternList(source);
+	const [selector] = selectors;
+	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
+	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
 }
 /**
  * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
@@ -915,6 +949,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			settings: this.session.settings,
 		});
 	}
 	private constructor(

@@ -38,4 +38,36 @@ describe("task description agent tool grants", () => {
 		expect(line("task")).toStartWith("- `task`");
 		expect(line("task")).not.toContain("tools:");
 	});
+
+	it("names the model each agent runs on, through its override or role", async () => {
+		const agent = (name: string, model?: string) => ({
+			name,
+			description: name,
+			systemPrompt: "",
+			...(model ? { model: [model] } : {}),
+			source: "bundled" as const,
+		});
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [agent("task"), agent("reviewer", "@slow"), agent("auditor", "@slow")],
+			projectAgentsDir: null,
+		});
+		const settings = Settings.isolated({
+			modelRoles: { slow: "vendor-a/deep-model:high", plan: "vendor-b/planner" },
+			"task.agentModelOverrides": { auditor: "@plan" },
+		});
+		const session = {
+			cwd: "/tmp/omp-agent-list-models",
+			hasUI: false,
+			settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		};
+		const { description } = await TaskTool.create(session as unknown as ToolSession);
+		const line = (name: string) => description.split("\n").find(entry => entry.startsWith(`- \`${name}\``)) ?? "";
+
+		expect(line("reviewer")).toContain("`@slow = vendor-a/deep-model:high`");
+		expect(line("auditor")).toContain("`@plan = vendor-b/planner`");
+		// An agent without a configured model follows the caller's model: nothing to name.
+		expect(line("task")).not.toContain("runs on");
+	});
 });
