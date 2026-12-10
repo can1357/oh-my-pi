@@ -8,6 +8,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 function git(cwd: string, ...args: string[]): string {
@@ -272,5 +273,62 @@ describe("GitProtocolHandler", () => {
 			activeRepoRoot: repoDir,
 		}));
 		expect(suggestions?.items.map(item => item.value)).toEqual(["git://branch/main"]);
+	});
+
+	it("renders inline patches for small edits on large files (>200 KiB)", async () => {
+		const largeLines = Array.from(
+			{ length: 4_000 },
+			(_, i) => `line ${String(i).padStart(5, "0")} 0123456789abcdef0123456789abcdef`,
+		);
+		const bigPath = path.join(repoDir, "large.txt");
+		await Bun.write(bigPath, `${largeLines.join("\n")}\n`);
+		git(repoDir, "add", "large.txt");
+		git(repoDir, "commit", "-m", "Add >200 KiB file");
+
+		largeLines[2_000] = "line 02000 MODIFIED";
+		await Bun.write(bigPath, `${largeLines.join("\n")}\n`);
+
+		const diffRes = await resolve("git://diff");
+		expect(diffRes.content).toContain("+line 02000 MODIFIED");
+		expect(diffRes.content).not.toContain("exceeds 256 KiB");
+	});
+
+	it("spills oversized diff and commit patches (>64 KiB) to local://<N>.log", async () => {
+		await using kit = new LeanSessionKit("pi-git-spill-");
+		const sessionManager = SessionManager.create(repoDir, kit.dir.join("sessions"));
+		const session = await kit.start({
+			cwd: repoDir,
+			sessionManager,
+			toolNames: ["read"],
+			restrictToolNames: true,
+			rules: [],
+		});
+		const readTool = session.getToolByName("read")!;
+
+		const bigDiffLines = Array.from(
+			{ length: 2_500 },
+			(_, i) => `added line ${String(i).padStart(5, "0")} abcdef0123456789abcdef0123456789`,
+		);
+		await Bun.write(path.join(repoDir, "spill.txt"), `${bigDiffLines.join("\n")}\n`);
+		git(repoDir, "add", "spill.txt");
+
+		const diffResult = await readTool.execute("spill-diff", { path: "git://diff/staged" });
+		const diffText = diffResult.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		const diffMatch = diffText.match(/local:\/\/(\d+)\.log/);
+		expect(diffMatch).not.toBeNull();
+		const diffLog = await readTool.execute("read-spill-diff", { path: `local://${diffMatch![1]}.log:1-20` });
+		const diffLogText = diffLog.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(diffLogText).toContain("diff --git a/spill.txt b/spill.txt");
+		expect(diffLogText).toContain("+added line 00000");
+
+		git(repoDir, "commit", "-m", "Add >120 KiB file");
+		const commitSha = git(repoDir, "rev-parse", "HEAD");
+		const commitResult = await readTool.execute("spill-commit", { path: `git://commit/${commitSha}` });
+		const commitText = commitResult.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		const commitMatch = commitText.match(/local:\/\/(\d+)\.log/);
+		expect(commitMatch).not.toBeNull();
+		const commitLog = await readTool.execute("read-spill-commit", { path: `local://${commitMatch![1]}.log:-10` });
+		const commitLogText = commitLog.content.map(b => (b.type === "text" ? b.text : "")).join("\n");
+		expect(commitLogText).toContain("+added line 02499");
 	});
 });
