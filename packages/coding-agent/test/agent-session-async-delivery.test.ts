@@ -850,7 +850,7 @@ describe("async result batch messages", () => {
 	});
 
 	it("marks only a passive job's delivery as not holding the run", () => {
-		expect(deliver(makeJob({ holdsRun: false }))?.details?.jobs[0]?.holdsRun).toBe(false);
+		expect(deliver(makeJob({ type: "bash", holdsRun: false }))?.details?.jobs[0]?.holdsRun).toBe(false);
 		expect(deliver(makeJob())?.details?.jobs[0]).not.toHaveProperty("holdsRun");
 	});
 
