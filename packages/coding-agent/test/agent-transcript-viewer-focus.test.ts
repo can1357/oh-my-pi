@@ -4,6 +4,8 @@
  *   the agent takes messages, and a read-only advisor's viewer still answers Esc and the hub key.
  * - It parses a subagent's `edit` calls in the mode the subagent's edit tool read them in (the
  *   parent's settings resolved for each reply's model), so cards name their target files, not `…`.
+ * - It settles a backgrounded call's card with the job's last frame, which the session recorded when
+ *   the job settled after the call's result, and draws the files it changed where the record lands.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,11 +19,12 @@ import { fullscreenMenuView, transcriptFocus } from "../src/modes/controllers/se
 import "../src/ui/tools";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
+import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { mountLayer } from "./helpers/layer-terminal";
 
 const AGENT_ID = "Main/agent";
-const tempDir = TempDir.createSync("@omp-transcript-viewer-");
+const tempDir = TempDir.createSync("omp-transcript-viewer-");
 const teardown: Array<() => void> = [];
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -131,4 +134,76 @@ it("names each reply's edit target in the mode its model selects", async () => {
 		expect.stringContaining("src/hashline-target.ts"),
 		expect.stringContaining("src/sloppy-target.ts"),
 	]);
+});
+
+it("shows a backgrounded call's output and files from the session's record of its job", async () => {
+	const at = new Date().toISOString();
+	const message = (id: string, body: object) => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: at,
+		message: body,
+	});
+	const sessionFile = tempDir.join("job-changes.jsonl");
+	const entries = [
+		{ type: "session", version: 3, id: AGENT_ID, timestamp: at },
+		message("call", {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "bash-call", name: "bash", arguments: { command: "./generate" } }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			stopReason: "toolUse",
+			usage: ZERO_USAGE,
+			timestamp: Date.now(),
+		}),
+		message("result", {
+			role: "toolResult",
+			toolCallId: "bash-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "Backgrounded as job bash-1." }],
+			details: { async: { state: "running", jobId: "bash-1", type: "bash" } },
+			isError: false,
+			timestamp: Date.now(),
+		}),
+		{
+			type: "custom",
+			id: "job-result",
+			parentId: null,
+			timestamp: at,
+			customType: JOB_RESULT_CUSTOM_TYPE,
+			data: {
+				toolCallId: "bash-call",
+				toolName: "bash",
+				result: {
+					content: [{ type: "text", text: "Generated the notes file." }],
+					details: {
+						async: { state: "completed", jobId: "bash-1", type: "bash" },
+						exitCode: 0,
+						changes: [
+							{
+								tool: "write",
+								mode: "execute",
+								exitCode: 0,
+								args: { path: "/repo/generated-notes.txt", content: "hello\n" },
+								inner: { resolvedPath: "/repo/generated-notes.txt" },
+							},
+						],
+					},
+				},
+			},
+		},
+	];
+	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const { model } = viewerModel("sub", 40, sessionFile);
+	const blocks = model.blocks();
+	expect(blocks.map(block => `${block.kind}:${block.id}`)).toEqual([
+		"assistant:call",
+		"tool:bash-call",
+		"tool:bash-call:change:0",
+	]);
+	const bash = blocks[1]!;
+	if (bash.kind !== "tool") throw new Error("Expected the bash card");
+	expect(bash.call.facts.result()?.content).toEqual([{ type: "text", text: "Generated the notes file." }]);
 });

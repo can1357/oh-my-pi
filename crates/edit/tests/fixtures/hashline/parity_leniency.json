@@ -256,7 +256,7 @@
 			"parse": [
 				{
 					"input": "PUT 2.= junk:\n+X",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"PUT 2.= junk:\"."
+					"error": "Error: line 1: \"PUT 2.= junk:\" is not a valid op or file header; nothing was applied. Ops: `PUT N.=M:`, `PUT N*:`, `PUT <N:`, `PUT >N:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. File header: `[PATH#TAG]` on its own line."
 				}
 			]
 		},

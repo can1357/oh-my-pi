@@ -40,6 +40,7 @@ const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	git: "Tag a diff, branch, commit, tag, PR, or issue (or #123)",
 	mcp: "Tag an MCP resource",
 	ssh: "Tag an SSH host",
+	s: "Tag a saved secret",
 };
 
 /** Universal right-aligned fact columns shared by all mention categories in Tern. */
@@ -167,7 +168,9 @@ export function arbitrateMentions(
 			const namespace = scope.namespace;
 			if (!namespace?.startsWith(lower)) continue;
 			const res = byId.get(scope.category);
-			if (res) matchingShortcuts.push(makeNamespaceShortcutItem(scope, namespace, res.total));
+			if (res && (scope.category !== "secrets" || res.available)) {
+				matchingShortcuts.push(makeNamespaceShortcutItem(scope, namespace, res.total));
+			}
 		}
 
 		// Case 1: Model `:effort`/`:speed` suffix typed or Files has no strong match while one non-file category clearly wins.
@@ -274,7 +277,9 @@ export function arbitrateMentions(
 	const scopes: MentionScopeView[] = [];
 	for (const def of MENTION_SCOPES) {
 		if (!metaById.has(def.category)) continue;
-		const count = shownCount(byId.get(def.category)?.total ?? 0);
+		const result = byId.get(def.category);
+		if (def.category === "secrets" && result?.available === false) continue;
+		const count = shownCount(result?.total ?? 0);
 		scopes.push({ id: def.id, label: def.label, icon: def.icon, ...(count !== undefined ? { count } : {}) });
 	}
 	const scopeId = mentionScopeOf(query);

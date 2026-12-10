@@ -268,6 +268,7 @@ export type AuthStorageProtocol = {
 		string[]
 	>;
 	"usage.setProvider": RpcMethod<[provider: Provider, usageProvider: UsageProvider, apiKey?: string], void>;
+	"usage.setRefreshInterval": RpcMethod<[intervalMs: number | null], void>;
 	"usage.removeProvider": RpcMethod<[provider: Provider], void>;
 	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 
@@ -327,7 +328,7 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage"
+	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */

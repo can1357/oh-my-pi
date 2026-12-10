@@ -1,14 +1,19 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { kStreamingPartialJson, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { TranscriptEntry } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
-import { assistantMessage, messageUpdate, toolEnd, useControllerEnv } from "../../helpers/ucodingagen14";
+import { assistantMessage, messageUpdate, toolEnd, toolStart, useControllerEnv } from "../../helpers/ucodingagen14";
 
-useControllerEnv();
+// Without pacing, each update draws everything received so far.
+useControllerEnv({ "display.smoothStreaming": false });
 
 const isCard = (entry: TranscriptEntry | undefined) => entry?.kind === "tool" && entry.tool.call !== undefined;
 
@@ -23,7 +28,7 @@ function fixture() {
 	};
 	const entries = () =>
 		ctx.shell.transcript.blocks().map(block => ({ entry: ctx.transcriptEntry(block), text: blockText(block, 100) }));
-	return { controller, update, entries };
+	return { ctx, controller, update, entries };
 }
 
 describe("EventController reply writes", () => {
@@ -43,6 +48,48 @@ describe("EventController reply writes", () => {
 		const reply = entries().find(({ entry }) => entry?.kind === "tool" && entry.tool.reply !== undefined);
 		expect(reply?.text).toContain("Short answer: yes");
 		expect(entries().some(({ entry }) => isCard(entry))).toBe(false);
+		controller.dispose();
+	});
+
+	it("streams a `write out://` under secrets as growing prose, never a card or a working-row intent", async () => {
+		const { ctx, controller, update, entries } = fixture();
+		const raw = assistantMessage([], { stopReason: "toolUse" });
+		const inner = new AssistantMessageEventStream();
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "synthetic-credential" }], "Q".repeat(43));
+		const stream = obfuscateProviderStream(obfuscator, inner);
+		const args = { path: "out://status.md", content: "Short answer: **yes**. ".repeat(12), i: "Answer mid-task" };
+		const wire = JSON.stringify(args);
+		const call: ToolCall = { type: "toolCall", id: "w1", name: "write", arguments: {} };
+		inner.push({ type: "start", partial: raw });
+		raw.content.push(call);
+		inner.push({ type: "toolcall_start", contentIndex: 0, partial: raw });
+		for (let at = 0; at < wire.length; at += 8) {
+			const json = wire.slice(0, at + 8);
+			setStreamingPartialJson(call, json);
+			call.arguments = parseStreamingJson(json);
+			inner.push({
+				type: "toolcall_delta",
+				contentIndex: 0,
+				delta: wire.slice(at, at + 8),
+				partial: { ...raw, content: [{ ...call }] },
+			});
+		}
+		call.arguments = args;
+		inner.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: raw });
+		inner.push({ type: "done", reason: "toolUse", message: raw });
+
+		const streamed: string[] = [];
+		for await (const event of stream) {
+			if (!("partial" in event)) continue;
+			await update(event.partial.content);
+			expect(entries().some(({ entry }) => isCard(entry))).toBe(false);
+			const reply = entries().find(({ entry }) => entry?.kind === "tool" && entry.tool.reply !== undefined);
+			if (event.type !== "toolcall_end" && reply?.text.trim()) streamed.push(reply.text.trim());
+		}
+		await controller.handleEvent(toolStart("w1", "write", args, args.i));
+		// The text grew over several updates before the call closed, as streamed assistant text does.
+		expect(new Set(streamed).size).toBeGreaterThan(2);
+		expect(ctx.setWorkingMessage).not.toHaveBeenCalledWith(args.i);
 		controller.dispose();
 	});
 

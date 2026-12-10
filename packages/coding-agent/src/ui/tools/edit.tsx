@@ -423,7 +423,7 @@ function hasPayload(args: EditArgs, context: EditContext): boolean {
 function magicCallView(input: string, state: ToolViewState, card: EditCard): ToolView {
 	const files = magicChanges(input);
 	const view = (file: MagicChange): JSXNode => (
-		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && file.open} />
+		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && !state.cancelled && file.open} />
 	);
 	const head = editHead({
 		path: files[0]?.path,
@@ -440,7 +440,11 @@ function magicCallView(input: string, state: ToolViewState, card: EditCard): Too
 	return {
 		head,
 		body,
-		term: { look: "edit", spinning: !state.argsComplete, edit: { cards: [card] } satisfies EditTerm },
+		term: {
+			look: "edit",
+			spinning: !state.argsComplete && !state.cancelled,
+			edit: { cards: [card] } satisfies EditTerm,
+		},
 	};
 }
 
@@ -460,7 +464,7 @@ function callLink(facts: CallFacts): EditCard["link"] {
 function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | undefined): ToolView {
 	const context = contextOf(state, defaultMode);
 	const facts = callFacts(args, state, context.mode);
-	const spinning = !state.argsComplete;
+	const spinning = !state.argsComplete && !state.cancelled;
 	const multi = multiPreview(context);
 	const more = facts.paths.length > 1 ? facts.paths.length - 1 : undefined;
 
@@ -508,7 +512,10 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		}
 		if (facts.applyPatchError) body.push({ k: "patchError", text: facts.applyPatchError });
 		// Expanded approval previews hide `preview`; `streaming` ends with the args.
-		if ((footer === "preview" && state.expanded) || (footer === "streaming" && state.argsComplete))
+		if (
+			(footer === "preview" && state.expanded) ||
+			(footer === "streaming" && (state.argsComplete || state.cancelled))
+		)
 			footer = undefined;
 		card = {
 			kind: "card",
@@ -517,7 +524,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			rename: facts.rename,
 			link: callLink(facts),
 			more,
-			icon: "spin",
+			icon: state.cancelled ? "pending" : "spin",
 			body,
 			footer,
 			phase: facts.applyPatchError ? "error" : "pending",
@@ -649,6 +656,10 @@ function fileParts(
 
 	const body: JSXNode[] = [];
 	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
+	const diffNotice =
+		details && "diffOmitted" in details && details.diffOmitted
+			? "Diff preview omitted: change exceeds the preview limit."
+			: undefined;
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (isError) {
@@ -657,6 +668,7 @@ function fileParts(
 			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
 		if (errorText) body.push(<ErrorText message={errorText} />);
 	} else if (diffText) body.push(<DiffNode diff={diffText} path={detailPath ?? rawPath} />);
+	else if (diffNotice) body.push(<NoteText message={diffNotice} />);
 	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
@@ -667,6 +679,7 @@ function fileParts(
 		!isError &&
 		!checkoutNotice &&
 		!details?.diff &&
+		!diffNotice &&
 		!details?.diagnostics &&
 		(op === "delete" || rename !== undefined);
 	let card: EditCard;
@@ -688,6 +701,7 @@ function fileParts(
 		if (isError) {
 			if (errorText) parts.push({ k: "error", text: errorText });
 		} else if (details?.diff) parts.push({ k: "diff", diff: details.diff, path: rawPath });
+		else if (diffNotice) parts.push({ k: "note", text: diffNotice });
 		else if (details) {
 			if (op !== "delete" && op !== "create" && !rename) {
 				const noChange = detailPath ? displayPath(detailPath) : rawPath ? displayPath(sanitizeText(rawPath)) : "";
@@ -737,6 +751,7 @@ function resultView(
 	const argPaths = args?.edits ? distinctPaths(args.edits.map(edit => str(edit.path))) : [];
 	if (perFile && (perFile.length > 1 || argPaths.length > 1)) {
 		const remaining = Math.max(0, argPaths.length - perFile.length);
+		const pending = state.isPartial && !state.cancelled ? remaining : 0;
 		let added = 0;
 		let removed = 0;
 		const cards: EditCard[] = [];
@@ -758,10 +773,8 @@ function resultView(
 				</FileSection>
 			);
 		});
-		if (remaining > 0)
-			body.push(
-				<spinner label={[{ s: "muted", t: `${remaining} more file${remaining > 1 ? "s" : ""} pending…` }]} />,
-			);
+		if (pending > 0)
+			body.push(<spinner label={[{ s: "muted", t: `${pending} more file${pending > 1 ? "s" : ""} pending…` }]} />);
 		return {
 			head: editHead({
 				files: done.length >= argPaths.length ? done : argPaths,
@@ -772,7 +785,7 @@ function resultView(
 			body,
 			tone: perFile.some(file => file.isError) ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
-			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending: remaining } satisfies EditTerm },
+			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
 		};
 	}
 	const file = fileParts(result, state, context, args);
