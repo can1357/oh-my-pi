@@ -50,7 +50,10 @@ export default class Move extends Command {
 		try {
 			const memory = flags.memories ? await projectMemoryMover(source) : undefined;
 			if (typeof memory === "string") throw new CliUsageError(`--memories: ${memory}`);
-			const moved = await moveProject(source, destination, { virtual: flags.virtual, beforeMove: memory?.beforeMove });
+			const moved = await moveProject(source, destination, {
+				virtual: flags.virtual,
+				beforeMove: memory?.beforeMove,
+			});
 			process.stdout.write(`${moved}\n`);
 			for (const line of (await memory?.afterMove(moved)) ?? []) process.stderr.write(`${line}\n`);
 		} finally {

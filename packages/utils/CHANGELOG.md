@@ -5,6 +5,7 @@
 ### Added
 
 - Added `openSqliteReader` to open an existing database for reading. It is query-only by default and initializes missing WAL sidecars, which Apple's SQLite cannot do on a read-only handle ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- `getSavedInstallId()` returns the install ID only if it was read from or saved to disk. ([#21683](https://github.com/can1357/oh-my-pi/pull/21683) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.4.10] - 2026-12-09
 
@@ -20,7 +21,6 @@
 
 - Markdown emphasis, link, and bracket matching ignores delimiters inside ANSI escape sequences ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
 - Hex colors now follow Bun’s palette mapping in 16- and 256-color terminals. Truecolor output and style resets are unchanged.
-- `getSavedInstallId()` returns the install id only when it is saved in `~/.omp/install-id`, not the fallback of one process.
 
 ## [19.4.9] - 2026-12-08
 
