@@ -1727,7 +1727,7 @@ export async function buildSessionOptions(
 	if (outputSchema !== undefined) {
 		// The run ends on a schema-validated `yield`; `--no-tools` then leaves exactly that tool.
 		options.outputSchema = outputSchema;
-		options.outputSchemaMode = parsed.outputSchemaMode;
+		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
 	}
 	if (parsed.noLsp) options.enableLsp = false;
