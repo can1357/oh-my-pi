@@ -277,7 +277,7 @@ export interface ReviewVerdict {
 	readonly findings: readonly FindingDetails[];
 }
 
-/** The review a reviewer's yields assemble into else undefined. */
+/** The review a reviewer's yields assemble into, else undefined. */
 export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | undefined {
 	const items: YieldItem[] = records.map(item => ({
 		data: item.data,
