@@ -26,6 +26,7 @@ import {
 	onCleanup,
 	type Signal,
 	signal,
+	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -345,6 +346,9 @@ export class TranscriptPresenter {
 			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
+		// A tool card may draw the reply's thinking natively (see `HostedThinking`).
+		const thinkingHosted = signal(false);
+		let hostedThinking: Accessor<readonly UiNode[]> = () => [];
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -386,6 +390,10 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
+			thinkingHosted,
+			onHostedThinking: sections => {
+				hostedThinking = sections;
+			},
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reactionTarget
 				? { onReaction: (emoji: string | undefined) => reactionTarget.set(emoji) }
@@ -431,6 +439,7 @@ export class TranscriptPresenter {
 			block,
 			model,
 			...signals,
+			thinking: { nodes: () => hostedThinking(), setHosted: thinkingHosted.set },
 			setToolResultMedia: (toolCallId, media) =>
 				signals.toolResultMedia.update(current => new Map(current).set(toolCallId, media)),
 		};

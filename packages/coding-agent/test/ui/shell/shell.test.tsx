@@ -91,6 +91,53 @@ describe("Transcript", () => {
 		});
 	});
 
+	it("gives Tern nothing for a reply until a part of it draws something", () => {
+		const transcript = new Transcript();
+		const text = signal("");
+		const a = transcript.append(() => <text text="a" />);
+		const reply = transcript.append(() => (
+			<col role="omp.assistant">
+				<col role="omp.thinking.extension" />
+				<md text={text} />
+			</col>
+		));
+		createRoot(() => {
+			// Only layout around blank text: no column of its own splits the blocks around it.
+			expect(transcript.nativeNodes()).toEqual([content(a)]);
+			// Settled while it draws nothing, it reaches Tern final once it does.
+			transcript.settle(reply);
+			text.set("Hello");
+			expect(transcript.nativeNodes()).toEqual([content(a), content(reply)]);
+			expect(isSettled(content(reply))).toBe(true);
+		});
+	});
+
+	it("leaves a terminal-only block out of a compact run, not a blank column that is no reply's", () => {
+		const transcript = new Transcript();
+		const elsewhere = signal(true);
+		const c1 = transcript.append(() => <text text="c1" />, { compact: () => true });
+		const bare = transcript.append(
+			() => (
+				<col>
+					<text text=" " />
+				</col>
+			),
+			{ compact: () => true },
+		);
+		const usage = transcript.append(() => <text text="usage" />, { compact: () => true, terminalOnly: elsewhere });
+		const c2 = transcript.append(() => <text text="c2" />, { compact: () => true });
+		createRoot(() => {
+			const [run] = transcript.nativeNodes();
+			expect(run!.children()).toEqual([content(c1), content(bare), content(c2)]);
+			// Once Tern no longer shows its content elsewhere, the block draws it itself.
+			elsewhere.set(false);
+			transcript.nativeNodes();
+			expect(run!.children()).toEqual([content(c1), content(bare), content(usage), content(c2)]);
+		});
+		// The terminal draws every block.
+		expect(transcript.nodes()).toHaveLength(4);
+	});
+
 	it("rebuilds scrollback once when removed blocks had rows there", () => {
 		const { transcript, retired, replays } = attachedTranscript();
 		const blocks = ["a", "b", "c"].map(t => transcript.append(() => <text text={t} />));

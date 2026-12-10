@@ -2,6 +2,7 @@
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
  * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
+ * Natively the same line may close the turn's last tool card instead (role `omp.usage`).
  * A step caption (`display.stepSummaries`) takes its own line above the metrics once it lands.
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
@@ -107,8 +108,8 @@ function stepSummarySpans(caption: string): TspSpan[] {
 	];
 }
 
-/** The metrics line (`omp.usage.turn`) alone. */
-function MetricsRow(props: UsageRowProps): JSXNode {
+/** The metrics line alone: `omp.usage` inside a tool card's body, else the turn's own row (`omp.usage.turn`). */
+function MetricsRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
 	const rate = throughput(props);
 	const metrics = usageMetrics(props);
 	const shared = sharedMetrics(props).map(({ label, value }) => (label ? `${label} ${value}` : value));
@@ -126,7 +127,7 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 	};
 	return (
 		<row
-			role="omp.usage.turn"
+			role={props.role ?? "omp.usage.turn"}
 			gap="none"
 			align="baseline"
 			title={() => (stamped(props) ? stamp(props.timestamp, read(props.hour12)) : undefined)}
@@ -141,7 +142,8 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 	);
 }
 
-export function UsageRow(props: UsageRowProps): JSXNode {
+/** `role`: `omp.usage` for the line inside a tool card's body, else the turn's own row. */
+export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
 	const metricsRow = <MetricsRow {...props} />;
 	return () => {
 		const caption = stepCaption(read(props.summary));

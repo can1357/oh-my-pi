@@ -4,7 +4,7 @@ import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-ag
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
-import { jsx } from "@oh-my-pi/pi-tui";
+import { jsx, nativeRendering } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
@@ -24,7 +24,11 @@ import {
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
-import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../session/transcript/read-tool-group";
+import {
+	groupedReadUsageCallIds,
+	readArgsCollapseIntoGroup,
+	usageCardToolCallId,
+} from "../../session/transcript/read-tool-group";
 import { replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
@@ -50,6 +54,7 @@ import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
+import type { ToolCall } from "../../ui/transcript/tool-block";
 import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -490,12 +495,14 @@ export class UiHelpers {
 		const erroredCalls = new Map<string, PendingTool>();
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
-		// group; every other turn keeps the standalone row below its tool blocks.
+		// group; every other turn keeps the standalone row below its tool blocks,
+		// which natively gives way to the turn's last card when nothing follows it.
 		let pendingUsage: Usage | undefined;
 		let pendingUsageDuration: number | undefined;
 		let pendingUsageTtft: number | undefined;
 		let pendingUsageTimestamp: number | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
+		let pendingUsageCard: ToolCall | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
 		let turnStartedAt: number | undefined;
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
@@ -534,20 +541,24 @@ export class UiHelpers {
 				sealReadGroup();
 				// A usage row closes the displacement window: the poll above it stays, sealed (#12248).
 				resolveWaitingPoll();
-				const durationMs = pendingUsageDuration;
-				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
-				const turnElapsed = pendingUsageTurnElapsed;
-				const summary = timestamp === undefined ? undefined : stepSummaries?.get(timestamp);
-				ctx.present(() =>
-					usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed, summary }),
-				);
+				const row = {
+					usage,
+					durationMs: pendingUsageDuration,
+					ttftMs: pendingUsageTtft,
+					timestamp,
+					turnElapsedMs: pendingUsageTurnElapsed,
+					summary: timestamp === undefined ? undefined : stepSummaries?.get(timestamp),
+				};
+				const drawn = pendingUsageCard?.attachUsage(row);
+				ctx.present(() => usageRowBlock(row), drawn ? { terminalOnly: drawn } : undefined);
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;
 			pendingUsageTtft = undefined;
 			pendingUsageTimestamp = undefined;
 			pendingReadUsageCallIds = undefined;
+			pendingUsageCard = undefined;
 			pendingUsageTurnElapsed = undefined;
 		};
 		// Rebuild-time mirror of the event controller's displaceable-poll
@@ -634,10 +645,19 @@ export class UiHelpers {
 					});
 				};
 
+				// The reply's first card draws its thinking natively and its last may draw the turn's usage
+				// (see `usageCardToolCallId`), so neither stands in a block of its own between the cards.
+				const firstToolCall = message.content.find(content => content.type === "toolCall");
+				const showImages = cfgTerminalShowImages.get(ctx.settings);
+				const usageCardId = usageCardToolCallId(message, showImages);
+				let usageCard: ToolCall | undefined;
 				for (const content of message.content) {
 					if (content.type !== "toolCall") continue;
 					const afterToolSegment = timeline.afterToolCalls.get(content.id);
-					if (options.preservedLiveToolCallIds?.has(content.id)) {
+					const preserved = options.preservedLiveTools?.get(content.id);
+					if (preserved) {
+						if (content === firstToolCall) preserved.call?.hostThinking(assistant.thinking);
+						if (content.id === usageCardId) usageCard = preserved.call;
 						appendAssistantSegment(content.id);
 						continue;
 					}
@@ -694,6 +714,8 @@ export class UiHelpers {
 						cwd: ctx.viewSession.sessionManager.getCwd(),
 						timestamp: message.timestamp,
 					});
+					if (content === firstToolCall) pending.call?.hostThinking(assistant.thinking);
+					if (content.id === usageCardId) usageCard = pending.call;
 					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
 					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
 					if (errorMessage) {
@@ -730,12 +752,15 @@ export class UiHelpers {
 				pendingUsageDuration = message.duration;
 				pendingUsageTtft = message.ttft;
 				pendingUsageTimestamp = message.timestamp;
-				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
+				pendingReadUsageCallIds = pendingUsage
+					? groupedReadUsageCallIds(message, nativeRendering(), showImages)
+					: undefined;
+				pendingUsageCard = pendingUsage ? usageCard : undefined;
 				pendingUsageTurnElapsed = cfgDisplayShowTurnTime.get(ctx.settings)
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;
 			} else if (message.role === "toolResult") {
-				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
+				if (options.preservedLiveTools?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);
 				// The placeholder for a call that never ran keeps the turn's error.
 				if (errored && isSyntheticToolResultMessage(message)) continue;

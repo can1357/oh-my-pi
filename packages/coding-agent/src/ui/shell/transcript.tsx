@@ -16,6 +16,10 @@
  * Compact blocks (one-row notices, markers) pack against compact neighbours:
  * the terminal draws no blank row between them and Tern shows the run as one
  * gapless block (a `col` with role `omp.compact`).
+ *
+ * Tern gets nothing for a reply column that draws nothing (a turn that only
+ * called tools, hidden thinking) or for a terminal-only block, so neither
+ * splits a run of blocks around it.
  */
 import {
 	type Accessor,
@@ -31,6 +35,7 @@ import {
 	type Signal,
 	settle,
 	signal,
+	structural,
 	type UiHandlers,
 	type UiNode,
 	untrack,
@@ -54,7 +59,8 @@ export interface TranscriptBlock extends ViewEntry {
 	readonly head: boolean;
 	/**
 	 * The nodes Tern receives for the block (reactive): its content without the terminal's
-	 * edge-trimming wrapper, or an inline block's children (see {@link BlockOptions.inline}).
+	 * edge-trimming wrapper, or an inline block's children (see {@link BlockOptions.inline}); none of
+	 * them while {@link BlockOptions.terminalOnly}, and no reply column that draws nothing.
 	 */
 	readonly native: Accessor<readonly UiNode[]>;
 }
@@ -89,6 +95,11 @@ export interface BlockOptions {
 	 * its spacers, as Tern lays out omp's start screen). Only with {@link spacedBelow}.
 	 */
 	readonly inline?: boolean;
+	/**
+	 * Natively the block draws nothing while this holds: Tern shows its content elsewhere (a request's
+	 * usage row, inside the request's last tool card). The terminal draws it as usual.
+	 */
+	readonly terminalOnly?: Accessor<boolean>;
 }
 
 /** What the transcript needs from the running host. */
@@ -133,10 +144,12 @@ export function settledRevision(): () => void {
 	return useContext(SettledRevision) ?? (() => {});
 }
 
-/** A mounted block's settle holds and the scope that owns it. */
+/** A mounted block's settle holds, the scope that owns it and the nodes it settles. */
 interface BlockHolds {
 	readonly owner: Owner | null;
 	readonly pending: Signal<readonly Accessor<boolean>[]>;
+	/** Every node Tern may receive for the block: one it gets nothing for yet settles too, for when it shows. */
+	readonly native: Accessor<readonly UiNode[]>;
 	/** {@link Transcript.settle} was asked. */
 	requested: boolean;
 }
@@ -267,7 +280,7 @@ export class Transcript {
 	settle(block: TranscriptBlock): void {
 		const holds = this.#holds.get(block.node);
 		if (!holds || block.node.disposed) {
-			settleBlock(block);
+			settleBlock(block, holds?.native ?? block.native);
 			return;
 		}
 		if (holds.requested) return;
@@ -277,7 +290,7 @@ export class Transcript {
 		untrack(() => buildTree(block.node));
 		runWithOwner(holds.owner, () =>
 			effect(() => {
-				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
+				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block, holds.native));
 			}),
 		);
 	}
@@ -406,7 +419,12 @@ export class Transcript {
 			for (const node of untrack(native)) this.#host?.redescribe(node);
 		};
 		const build = (): JSXNode => {
-			holds = { owner: getOwner(), pending: signal<readonly Accessor<boolean>[]>([]), requested: false };
+			holds = {
+				owner: getOwner(),
+				pending: signal<readonly Accessor<boolean>[]>([]),
+				native: () => native(),
+				requested: false,
+			};
 			return provide(SettleHolds, hold, () => provide(SettledRevision, revise, factory));
 		};
 		// A self-spaced block keeps its blank rows; any other has them trimmed (the separator spaces it).
@@ -419,6 +437,13 @@ export class Transcript {
 				? () => entry.node.children()
 				: () => [entry.node]
 			: () => entry.node.children();
+		// Owned by the block's scope, not by whoever mounts it.
+		const terminalOnly = options?.terminalOnly;
+		const shown = runWithOwner(holds!.owner, () =>
+			structural<readonly UiNode[]>(() => (terminalOnly?.() ? [] : native().filter(node => !drawsNothing(node))), {
+				equals: (a, b) => a.length === b.length && a.every((node, i) => node === b[i]),
+			}),
+		);
 		// A `select` nothing inside the block took (a link label in Markdown) reaches the transcript,
 		// as does an action nothing inside it handled (a task card's agent row). Natively the
 		// block's own nodes are the top of the path: they carry the fallbacks too.
@@ -430,7 +455,7 @@ export class Transcript {
 			head: options?.head === true,
 			...(options?.prompt ? { prompt: true } : {}),
 			native: () => {
-				const nodes = native();
+				const nodes = shown();
 				for (const node of nodes) this.#fallback(node);
 				return nodes;
 			},
@@ -440,13 +465,33 @@ export class Transcript {
 	}
 }
 
-/** Mark `block` final: its node, and the nodes Tern receives for it. */
-function settleBlock(block: TranscriptBlock): void {
+/** Mark `block` final: its node, and every node Tern may receive for it (`native`, unfiltered). */
+function settleBlock(block: TranscriptBlock, native: Accessor<readonly UiNode[]>): void {
 	settle(block.node);
 	// A retired block left the transcript: no native nodes to settle (like `buildTree`, never read
 	// a disposed node's children — a list that never resolved before disposal has no value).
 	if (block.node.disposed) return;
-	for (const node of block.native()) settle(node);
+	for (const node of native()) settle(node);
+}
+
+/**
+ * Whether `node` is a reply's column that would draw nothing natively: one showing no part (a turn
+ * that only called tools, hidden thinking), holding only layout around blank text.
+ */
+function drawsNothing(node: UiNode): boolean {
+	if (node.kind !== "col") return false;
+	// A col's props (`UiNode` does not narrow them by its kind).
+	const { role } = node.props() as { role?: string };
+	return (role === "omp.assistant" || role === "omp.assistant.rewound") && blank(node);
+}
+
+/** A layout `col`/`row` of blank nodes, or a `text`/`md` without visible text. */
+function blank(node: UiNode): boolean {
+	if (node.kind === "col" || node.kind === "row") return node.children().every(blank);
+	if (node.kind !== "text" && node.kind !== "md") return false;
+	// A text kind's props, as above.
+	const { text, spans } = node.props() as { text?: string; spans?: readonly { readonly t: string }[] };
+	return !text?.trim() && !spans?.some(span => span.t.trim());
 }
 
 /** Resolve every child list under `node` (disposed nodes have none). */

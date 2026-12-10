@@ -4077,7 +4077,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 		});
-		const preservedLiveToolCallIds = new Set<string>();
+		const preservedLiveTools = new Map<string, PendingTool>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
 		// group another pending read still shares.
@@ -4088,12 +4088,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!resolved) continue;
 			const details = message.details as { async?: { state?: string } } | undefined;
 			if (details?.async?.state === "running" && !followsViewportOnly(message.toolName, native)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
+				preservedLiveTools.set(message.toolCallId, resolved);
 				continue;
 			}
 			livePendingTools.delete(message.toolCallId);
 			if ([...livePendingTools.values()].includes(resolved)) {
-				preservedLiveToolCallIds.add(message.toolCallId);
+				preservedLiveTools.set(message.toolCallId, resolved);
 				continue;
 			}
 			live.delete(resolved.block);
@@ -4109,7 +4109,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				this.renderSessionContext(context, { preservedLiveTools });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}

@@ -12,6 +12,10 @@
  *
  * Merged presenters (`merge`) show the result view in place of the call's;
  * others stack the result body under the call body.
+ *
+ * Natively a card shown in full may also draw what would otherwise stand in a
+ * block of its own between cards: the thinking of the reply its call opens, at
+ * its top, and its request's usage, at its end.
  */
 import {
 	type Accessor,
@@ -21,6 +25,7 @@ import {
 	getOwner,
 	isUiNode,
 	type JSXNode,
+	nativeRendering,
 	Owner,
 	onCleanup,
 	runWithOwner,
@@ -52,6 +57,7 @@ import { readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
+import { UsageRow, type UsageRowProps } from "../overlays/panels/usage-row";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
@@ -62,6 +68,7 @@ import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
+import type { HostedThinking } from "./messages/assistant-message";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -235,6 +242,10 @@ export class ToolCall {
 	#shellRun: RunTrace | undefined;
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
+	/** The reply whose thinking the card draws natively (see {@link hostThinking}). */
+	readonly #thinking = signal<HostedThinking | undefined>(undefined);
+	/** The request's usage the card draws natively, and whether it does now (see {@link attachUsage}). */
+	readonly #usage = signal<AttachedUsage | undefined>(undefined);
 	#presenterThrew = false;
 	/**
 	 * Owns the call's computations, and through them the nodes its presenter builds. A call is made
@@ -463,6 +474,26 @@ export class ToolCall {
 		this.#presentation.set(presentation);
 	}
 
+	/**
+	 * Natively draw the thinking of the reply this call opens at the card's top while the card shows
+	 * in full: a column holding only thinking would split the run of cards. The terminal keeps it in
+	 * the reply.
+	 */
+	hostThinking(source: HostedThinking): void {
+		this.#thinking.set(source);
+	}
+
+	/**
+	 * Natively close the card with its request's usage while it shows in full: the request's last
+	 * call, with nothing shown after it, where a row of its own would split the run of cards. Returns
+	 * whether the card draws it now (reactive): the row stands aside natively only then.
+	 */
+	attachUsage(usage: UsageRowProps): Accessor<boolean> {
+		const drawn = signal(false);
+		this.#usage.set({ usage, drawn });
+		return drawn;
+	}
+
 	/** The edit preview a streaming edit-like call pushes (diffs per file). */
 	updateStreamPreview(preview: unknown): void {
 		this.#streamPreview.set(providerDisplayData(preview, this.#obfuscator?.(), true));
@@ -666,8 +697,16 @@ export class ToolCall {
 			running: () => !this.#sealed() && (this.#result() === undefined || this.#partial()),
 			args: this.#displayArgs,
 			now: this.#now,
+			thinking: this.#thinking,
+			usage: this.#usage,
 		};
 	}
+}
+
+/** A request's usage a card draws natively, and whether its block draws it now. */
+interface AttachedUsage {
+	readonly usage: UsageRowProps;
+	readonly drawn: Signal<boolean>;
 }
 
 interface ToolCallFacts {
@@ -687,6 +726,8 @@ interface ToolCallFacts {
 	readonly running: Accessor<boolean>;
 	readonly args: Accessor<unknown>;
 	readonly now: () => number;
+	readonly thinking: Accessor<HostedThinking | undefined>;
+	readonly usage: Accessor<AttachedUsage | undefined>;
 }
 
 /**
@@ -1067,6 +1108,29 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			if (facts.shellTouched() > 0 && !shellPending()) untrack(revise);
 		});
 	}
+	// Natively, while the card shows in full, it draws the reply's thinking at its top and the request's usage at
+	// its end, as long as a folded card's preview keeps that end of its body (`lines`: the top, `tail`: the end,
+	// `children`: all of it). Otherwise they go back to their own blocks, as once the card goes away (retracted).
+	const keeps = (end: "lines" | "tail"): boolean => {
+		const { hidden, collapsed, preview } = nodeProps();
+		if (!nativeRendering() || facts.presentation() !== "full" || hidden) return false;
+		return !collapsed || preview === "children" || (typeof preview === "object" && end in preview);
+	};
+	const hostsThinking = computed(() => keeps("lines"));
+	const drawsUsage = computed(() => keeps("tail"));
+	effect(() => {
+		const thinking = facts.thinking();
+		if (!thinking) return;
+		const hosted = hostsThinking();
+		untrack(() => thinking.setHosted(hosted));
+		onCleanup(() => thinking.setHosted(false));
+	});
+	effect(() => {
+		const attached = facts.usage();
+		if (!attached) return;
+		attached.drawn.set(drawsUsage());
+		onCleanup(() => attached.drawn.set(false));
+	});
 	const prop =
 		<K extends keyof ToolNodeProps>(name: K): Accessor<ToolNodeProps[K]> =>
 		() =>
@@ -1107,10 +1171,15 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			}}
 			onToggle={collapsed => call.toggle(collapsed)}
 		>
+			{() => facts.thinking()?.nodes()}
 			{() => body()}
 			{() => {
 				const thread = call.thread();
 				return thread && <FleetButtons buttons={thread.buttons} role="omp.job.acts" />;
+			}}
+			{() => {
+				const attached = facts.usage();
+				return attached?.drawn() && <UsageRow {...attached.usage} role="omp.usage" />;
 			}}
 		</tool>
 	);

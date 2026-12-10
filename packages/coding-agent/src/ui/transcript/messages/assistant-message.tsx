@@ -12,7 +12,8 @@
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
- *   live head.
+ *   live head. Natively, a reply that only thinks before its tool calls lends
+ *   the sections to its first card ({@link HostedThinking}).
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
@@ -30,6 +31,7 @@
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
+	type Accessor,
 	computed,
 	effect,
 	For,
@@ -38,7 +40,9 @@ import {
 	onCleanup,
 	type Reactive,
 	read,
+	resolveChildren,
 	signal,
+	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -86,6 +90,17 @@ export const ERROR_PREVIEW_ROWS = 8;
 export interface ToolResultMedia {
 	readonly images: readonly ImageContent[];
 	readonly mediaPath?: string;
+}
+
+/**
+ * A reply's thinking as a tool card draws it natively in the reply's place: the first card of a reply
+ * that only thinks before its calls, so no column of its own splits the run of cards.
+ */
+export interface HostedThinking {
+	/** The reply's thinking sections while a card hosts them, else none (reactive). */
+	readonly nodes: Accessor<readonly UiNode[]>;
+	/** Whether a card draws the thinking now: the reply's column leaves it out while one does. */
+	setHosted(hosted: boolean): void;
 }
 
 /** What an assistant block shows. Every field may be a signal the host moves. */
@@ -161,6 +176,13 @@ export interface AssistantMessageModel {
 	readonly contentOffset?: number;
 	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
+	/**
+	 * A tool card draws the reply's thinking natively (see {@link HostedThinking}); the reply's column
+	 * leaves it out while the reply shows no prose or images.
+	 */
+	readonly thinkingHosted?: Reactive<boolean>;
+	/** Receives the thinking sections a hosting card draws: the reply's own while hosted, else none. */
+	readonly onHostedThinking?: (sections: Accessor<readonly UiNode[]>) => void;
 }
 
 /** Renderers that threw once: reported once, then their input is drawn. */
@@ -359,16 +381,14 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	/** Bumped when a model's pick of a table's chart lands: the parts are built again with it. */
 	const chartPicks = signal(0);
 	const waiting = new Set<Promise<void>>();
-	let mounted = true;
-	onCleanup(() => {
-		mounted = false;
-	});
+	const mounted = signal(true);
+	onCleanup(() => mounted.set(false));
 	const awaitChart = (pick: Promise<void>): void => {
 		if (waiting.has(pick)) return;
 		waiting.add(pick);
 		void pick.then(() => {
 			waiting.delete(pick);
-			if (mounted) chartPicks.set(chartPicks.peek() + 1);
+			if (mounted.peek()) chartPicks.set(chartPicks.peek() + 1);
 		});
 	};
 
@@ -598,6 +618,36 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
+	const partNodes = resolveChildren(
+		<For each={slots}>
+			{slot => (
+				<ReplyPart
+					slot={slot}
+					part={() => parts().get(slot)}
+					now={now}
+					figureCell={model.figureCell}
+					figureRows={model.figureRows}
+					embedHost={model.embedHost}
+					showFigureImages={showFigureImages}
+					rate={() => read(model.thinkingRate) ?? 0}
+					tone={() => read(model.tone)}
+					thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
+					fleet={model.fleet}
+					onFold={(index, collapsed) => toggled.update(current => new Map(current).set(index, collapsed))}
+				/>
+			)}
+		</For>,
+	);
+	/** A thinking section's slot, or that of the column its extensions draw in. */
+	const isThinkingSlot = (slot: string | undefined): boolean => {
+		const kind = slot === undefined ? undefined : parts().get(slot)?.kind;
+		return kind === "thinking" || kind === "thinkingExtension";
+	};
+	/** A card draws the thinking: only while it is all the reply draws (no prose, image or error part). */
+	const hosted = computed(() => flag(model.thinkingHosted, false) && slots().every(isThinkingSlot));
+	model.onHostedThinking?.(() =>
+		mounted() && hosted() ? partNodes().filter(node => isThinkingSlot(node.key())) : [],
+	);
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
 		const current = reply();
 		if (!current || !flag(model.hideThinking, false) || flag(model.finalized, false)) return undefined;
@@ -653,35 +703,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
-				if (event.key === "request") {
-					requestFold.toggle(collapsed);
-					return;
-				}
-				if (!event.key.startsWith("k")) return;
-				const index = Number(event.key.slice(1));
-				if (!Number.isInteger(index)) return;
-				const next = new Map(toggled());
-				next.set(index, collapsed);
-				toggled.set(next);
+				// Thinking sections fold themselves (see `ReplyPart`'s `onFold`).
+				if (event.key === "request") requestFold.toggle(collapsed);
 			}}
 		>
-			<For each={slots}>
-				{slot => (
-					<ReplyPart
-						slot={slot}
-						part={() => parts().get(slot)}
-						now={now}
-						figureCell={model.figureCell}
-						figureRows={model.figureRows}
-						embedHost={model.embedHost}
-						showFigureImages={showFigureImages}
-						rate={() => read(model.thinkingRate) ?? 0}
-						tone={() => read(model.tone)}
-						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
-						fleet={model.fleet}
-					/>
-				)}
-			</For>
+			{() => (hosted() ? partNodes().filter(node => !isThinkingSlot(node.key())) : partNodes())}
 			<RequestLine
 				trace={() => read(model.request)}
 				content={showsContent}
@@ -782,6 +808,11 @@ function ReplyPart(props: {
 	tone: () => TspTone | undefined;
 	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
+	/**
+	 * A native terminal folded or opened thinking section `index`. The section handles it itself: hosted
+	 * in a tool card, its toggle must not fold the card.
+	 */
+	onFold: (index: number, collapsed: boolean) => void;
 }): JSXNode {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
@@ -892,6 +923,11 @@ function ReplyPart(props: {
 					hidden: thinking()?.hidden,
 					spaceAfter: thinking()?.spaceAfter,
 				})}
+				onToggle={(collapsed, event) => {
+					const part = thinking();
+					// Only the section's own fold: one inside its text names a node under it.
+					if (part && event.key.split("/").at(-1) === slot) props.onFold(part.index, collapsed);
+				}}
 			>
 				{() =>
 					live() ? (

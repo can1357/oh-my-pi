@@ -12,6 +12,7 @@
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- Native frontends keep a turn's tool cards together: thinking before the first call draws in that call's card, and the request's usage closes the last card (the read group, when the turn ends on grouped reads) ([#21765](https://github.com/can1357/oh-my-pi/pull/21765) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
