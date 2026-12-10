@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
+
 ## [19.4.11] - 2026-12-10
 
 ### Fixed

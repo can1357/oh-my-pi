@@ -3312,6 +3312,13 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
 	): Promise<void> {
 		this.composerPrediction.cancel();
+		this.#showAutoCompactionRow(event);
+		// The session resumes maintenance right after this handler, often with synchronous work
+		// (a shake plan, a snapcompact render) that holds the frame timer: paint the row first.
+		this.ctx.shell.host?.presentNow();
+	}
+
+	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
 		// instead of cancelling (#2819), so the row offers no cancel then.
 		if (this.ctx.viewSession === this.ctx.session) {

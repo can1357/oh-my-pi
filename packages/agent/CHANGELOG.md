@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

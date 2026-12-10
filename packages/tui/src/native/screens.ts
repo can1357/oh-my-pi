@@ -185,6 +185,12 @@ export class NativeSurfaces {
 		this.#inline.redescribe(node);
 	}
 
+	/** Send what changed on every open surface now instead of at its frame timer (see {@link Host.presentNow}). */
+	flush(): void {
+		this.#inline.flush();
+		this.#screen?.backend.flush();
+	}
+
 	/** The inline surface's `main` shows another document from the next frame on (see {@link Host.renew}). */
 	renew(): void {
 		this.#inline.renew();
