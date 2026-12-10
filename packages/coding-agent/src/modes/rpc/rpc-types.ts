@@ -857,6 +857,8 @@ export type RpcExtensionUIRequest =
 			checkedIndices?: number[];
 			/** Leading options that get a marker; trailing ones are actions. */
 			markableCount?: number;
+			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+			approval?: boolean;
 			timeout?: number;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }

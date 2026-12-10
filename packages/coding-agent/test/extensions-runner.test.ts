@@ -1638,7 +1638,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal) },
+				{ signal: expect.any(AbortSignal), approval: true },
 			);
 		});
 
@@ -1698,6 +1698,7 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
+				approval: true,
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
