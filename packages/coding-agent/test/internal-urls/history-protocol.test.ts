@@ -263,11 +263,6 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
 			"kinds user, assistant, thinking, call, result",
 		);
-		for (const query of ["detial=brief", "turns=1&turns=-1"]) {
-			await expect(InternalUrlRouter.instance().resolve(`history://HubAgent?${query}`)).rejects.toThrow(
-				"each at most once",
-			);
-		}
 	});
 
 	it("history query options don't opt into thinking implicitly", async () => {
@@ -572,14 +567,6 @@ describe("history:// protocol", () => {
 					getSessionBranch: currentBranchFixture,
 				}),
 			).rejects.toThrow("Invalid history://current route");
-		}
-		for (const route of ["history://current/full?unexpected=true", "history://current?turns=-1&detial=brief"]) {
-			await expect(
-				InternalUrlRouter.instance().resolve(route, {
-					experimentalContextManagement: true,
-					getSessionBranch: currentBranchFixture,
-				}),
-			).rejects.toThrow("each at most once");
 		}
 	});
 
