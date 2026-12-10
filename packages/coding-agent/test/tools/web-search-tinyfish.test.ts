@@ -84,7 +84,7 @@ describe("TinyFish web search provider", () => {
 	])("$name", async ({ query, sent }) => {
 		const { fetch, requests } = pagedFetch([results("tinyfish", 3)]);
 		await searchTinyFish({ ...params(query), fetch });
-		expect(requests.map(request => paramsOf(request.url))).toEqual([{ ...sent, num_results: "10", page: "0" }]);
+		expect(requests.map(request => paramsOf(request.url))).toEqual([{ ...sent, page: "0" }]);
 	});
 
 	it("authenticates a GET per page and applies numSearchResults across pages", async () => {
@@ -97,7 +97,7 @@ describe("TinyFish web search provider", () => {
 		expect(requests[0].init?.method ?? "GET").toBe("GET");
 		expect(requests[0].headers.get("X-API-Key")).toBe(TEST_KEY);
 		expect(requests.map(request => paramsOf(request.url))).toEqual(
-			["0", "1"].map(page => ({ query: "fresh fish", recency_minutes: "10080", num_results: "10", page })),
+			["0", "1"].map(page => ({ query: "fresh fish", recency_minutes: "10080", page })),
 		);
 		expect(response.provider).toBe("tinyfish");
 		expect(response.authMode).toBe("api_key");
@@ -120,7 +120,7 @@ describe("TinyFish web search provider", () => {
 		const { fetch, requests } = pagedFetch([results("limit", 10), results("limit", 10, 10)]);
 		const response = await searchTinyFish({ ...params("limit fish"), limit: 20, recency: "day", fetch });
 		expect(requests.map(request => paramsOf(request.url))).toEqual(
-			["0", "1"].map(page => ({ query: "limit fish", recency_minutes: "1440", num_results: "10", page })),
+			["0", "1"].map(page => ({ query: "limit fish", recency_minutes: "1440", page })),
 		);
 		expect(response.sources).toHaveLength(20);
 		expect(response.sources.at(-1)?.url).toBe("https://example.com/limit-19");
@@ -132,10 +132,21 @@ describe("TinyFish web search provider", () => {
 		const { fetch, requests } = pagedFetch([firstPage, results("raw-page", 10, 10)]);
 		const response = await searchTinyFish({ ...params("raw page fish"), limit: 11, fetch });
 		expect(pagesOf(requests)).toEqual(["0", "1"]);
-		expect(requests.map(request => request.url.searchParams.get("num_results"))).toEqual(["10", "10"]);
+		// TinyFish documents no result-count parameter; the page size is its own.
+		expect(requests.map(request => request.url.searchParams.has("num_results"))).toEqual([false, false]);
 		expect(response.sources).toHaveLength(11);
 		expect(response.sources[0]?.url).toBe("https://example.com/raw-page-1");
 		expect(response.sources.at(-1)?.url).toBe("https://example.com/raw-page-11");
+	});
+
+	it("stops after a short page below 10 results even when a small limit is not met", async () => {
+		const firstPage = results("short", 7);
+		firstPage[3] = { ...firstPage[3], url: null };
+		const { fetch, requests } = pagedFetch([firstPage, results("short", 10, 7)]);
+		const response = await searchTinyFish({ ...params("short fish"), limit: 7, fetch });
+		// A page below TinyFish's 10-result page size is the last one, whatever the local limit.
+		expect(pagesOf(requests)).toEqual(["0"]);
+		expect(response.sources).toHaveLength(6);
 	});
 
 	it("deduplicates and normalizes results across pages", async () => {
@@ -160,15 +171,13 @@ describe("TinyFish web search provider", () => {
 	});
 
 	it.each([
-		{ name: "page 0 returns fewer than 10 raw results", limit: 20, served: 9, numResults: "10", sources: 9 },
-		{ name: "the default 10-result page is full", limit: undefined, served: 10, numResults: "10", sources: 10 },
-		{ name: "the local limit is 10 or below", limit: 7, served: 10, numResults: "7", sources: 7 },
-	])("requests a single page when $name", async ({ limit, served, numResults, sources }) => {
+		{ name: "page 0 returns fewer than 10 raw results", limit: 20, served: 9, sources: 9 },
+		{ name: "the default 10-result page is full", limit: undefined, served: 10, sources: 10 },
+		{ name: "the local limit is 10 or below", limit: 7, served: 10, sources: 7 },
+	])("requests a single page when $name", async ({ limit, served, sources }) => {
 		const { fetch, requests } = pagedFetch([results("single", served)]);
 		const response = await searchTinyFish({ ...params("single fish"), limit, fetch });
-		expect(requests.map(request => paramsOf(request.url))).toEqual([
-			{ query: "single fish", num_results: numResults, page: "0" },
-		]);
+		expect(requests.map(request => paramsOf(request.url))).toEqual([{ query: "single fish", page: "0" }]);
 		expect(response.sources).toHaveLength(sources);
 		expect(response.sources.at(-1)?.url).toBe(`https://example.com/single-${sources - 1}`);
 	});

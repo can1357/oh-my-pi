@@ -14,6 +14,7 @@ import { SearchProvider } from "./base";
 import { classifyProviderHttpError, normalizeSearchText, siteHosts, withHardTimeout } from "./utils";
 
 const TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai";
+/** TinyFish takes no result-count parameter; each page holds up to this many results. */
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 20;
 const MAX_PAGE = 10;
@@ -30,7 +31,6 @@ const RECENCY_MINUTES: Record<NonNullable<SearchParams["recency"]>, number> = {
 
 export interface TinyFishSearchParams {
 	query: string;
-	num_results?: number;
 	recency?: SearchParams["recency"];
 	page?: number;
 	include_domains?: string[];
@@ -74,9 +74,6 @@ async function callTinyFishSearch(apiKey: string, params: TinyFishSearchParams):
 	}
 	if (params.language) {
 		url.searchParams.set("language", params.language);
-	}
-	if (params.num_results !== undefined) {
-		url.searchParams.set("num_results", String(params.num_results));
 	}
 	if (params.page !== undefined) {
 		url.searchParams.set("page", String(params.page));
@@ -140,11 +137,9 @@ function tinyFishLocale(lang: string | undefined): { location?: string; language
 /** Execute TinyFish web search. */
 export async function searchTinyFish(params: SearchParams): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	const pageSize = Math.min(numResults, DEFAULT_NUM_RESULTS);
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const tinyFishParams: TinyFishSearchParams = {
 		query: parsed.hasDirectives ? formatQuery(parsed, TINYFISH_QUERY_SYNTAX) : params.query,
-		num_results: pageSize,
 		recency: params.recency,
 		signal: params.signal,
 		timeoutMs: params.timeoutMs,
@@ -173,7 +168,7 @@ export async function searchTinyFish(params: SearchParams): Promise<SearchRespon
 					throw new Error("TinyFish Search API returned an unexpected response shape");
 				}
 				appendTinyFishSources(collected, searchPage.results, seenUrls);
-				if (searchPage.results.length < pageSize) break;
+				if (searchPage.results.length < DEFAULT_NUM_RESULTS) break;
 			}
 
 			return collected.slice(0, numResults);
