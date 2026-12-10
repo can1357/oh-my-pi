@@ -72,6 +72,8 @@
 - Added `omp spot` to rank and highlight lines in a file or piped input using Stencil Spotlight. Use `--query` to rank for a goal, `--json` for raw scores, and `--name` to label input.
 - Added `omp render-system` to inspect the system prompt for a fresh session or pipe it into `omp spot`. It supports print mode, model and template selection, context exclusions, and viewing individual or all tool prompts.
 - Added `omp mv --virtual` to transfer sessions, prompt history, and recaps after moving a project directory yourself. Existing sessions at the destination are preserved.
+- Added hybrid semantic session search (`judge` + `smol`) to `/resume` (`Alt+S`, `/resume ?<query>`), `omp --resume --search`, and `omp --search` ([#22365](https://github.com/can1357/oh-my-pi/pull/22365) by [@asuffield](https://github.com/asuffield)).
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters.
 
 ### Changed
 
