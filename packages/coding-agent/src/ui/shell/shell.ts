@@ -34,6 +34,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
@@ -155,6 +156,16 @@ export class Shell {
 	/** The running host (driver access, scrollback queries); undefined until started. */
 	get host(): Host | undefined {
 		return this.#host;
+	}
+
+	/**
+	 * Empty a panel slot the user is done with. A plain terminal holds a dock at the bottom in place
+	 * when it shrinks, so the panel's rows would stay blank: history replays instead when they would.
+	 * Not in a multiplexer: its history survives the clear, so a replay would duplicate it.
+	 */
+	dismissDock(name: DockSlot): void {
+		this.dock.slot(name).clear();
+		if (!insideMultiplexer(Bun.env)) this.#host?.replayHistory({ ifHeld: true });
 	}
 
 	/**

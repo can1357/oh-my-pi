@@ -71,9 +71,9 @@ describe("autoresearch before_agent_start handler", () => {
 	let cwdDir: TempDir;
 
 	beforeEach(() => {
-		dbDir = TempDir.createSync("@pi-autoresearch-bas-test-");
+		dbDir = TempDir.createSync("pi-autoresearch-bas-test-");
 		process.env.OMP_AUTORESEARCH_DB_DIR = dbDir.path();
-		cwdDir = TempDir.createSync("@pi-autoresearch-bas-cwd-");
+		cwdDir = TempDir.createSync("pi-autoresearch-bas-cwd-");
 		const gitDir = `${cwdDir.path()}/.git`;
 		vi.spyOn(vcs, "git").mockReturnValue({ currentBranch: async () => "autoresearch/test" } as unknown as VcsGitRepo);
 		vi.spyOn(vcs, "gitInfo").mockReturnValue({

@@ -472,17 +472,13 @@ describe("shape resolution", () => {
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
 	});
 
-	it("draws Gemini 4 Carbon and Hydrogen on Devin at 1568px, below a configured shape", () => {
-		const devin = (id: string) => ({ api: "devin-agent", provider: "devin", id }) as const;
-		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"]) {
-			expect(resolveShape(devin(id))).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1568 });
+	it("draws every Gemini 4 line in 8on22-bw at 2048px, Devin's raw effort uids included", () => {
+		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
+		// Devin lists effort uids as standalone rows; they must not fall back to the grid's own 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen-xhigh", "gemini-4-neon"]) {
+			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
 		}
-		expect(resolveShape({ api: "devin-agent", id: "gemini-4-carbon" }).frameSize).toBe(1568);
-		const configured = { ...devin("gemini-4-carbon"), snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } };
-		expect(resolveShape(configured).frameSize).toBe(1024);
-		// Neon on Devin and the same models on other hosts keep Gemini's 2048px frames.
-		expect(resolveShape(devin("gemini-4-neon")).frameSize).toBe(2048);
-		expect(resolveShape(getBundledModel("google", "gemini-4-carbon")).frameSize).toBe(2048);
 	});
 
 	it("renders frames no wider than the host's image edge", async () => {

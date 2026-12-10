@@ -55,7 +55,6 @@ function bash(): BashTool {
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
 		settings: Settings.isolated({
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"bash.direnv": "off",
 		}),
@@ -116,7 +115,7 @@ describe("bash git push cache invalidation", () => {
 	it("invalidates when a background push completes, not when it is dispatched", async () => {
 		const pending = Promise.withResolvers<BashResult>();
 		vi.spyOn(bashExecutor, "executeBash").mockReturnValue(pending.promise);
-		const result = await bash().execute("bg", { command: "git push", async: true });
+		const result = await bash().execute("bg", { command: "git push", timeout: 1 });
 		expect(result.details?.async?.state).toBe("running");
 		expect(cached(REPO)).toBe("head A");
 		pending.resolve(exited(0));

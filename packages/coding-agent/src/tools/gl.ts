@@ -53,7 +53,6 @@ export {
 	assertGitlabHostTrustedForEnvToken,
 	formatGitlabProjectArg,
 	getOrFetchMrDiff,
-	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
 	parseGitlabProjectWebUrl,
 	resolveDefaultGitlabProjectMemoized,
