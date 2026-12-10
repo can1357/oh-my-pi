@@ -10,6 +10,7 @@ import {
 	installRuntimeModuleResolver,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
+	runAsBun,
 	splitBareSpecifier,
 	writeRuntimeManifest,
 } from "../src/runtime-install";
@@ -212,6 +213,26 @@ describe("writeRuntimeManifest", () => {
 		const empty = await readManifest({ dependencies: { "kokoro-js": "1.2.1" }, overrides: {} });
 		expect("overrides" in empty).toBe(false);
 	});
+});
+
+test("times out an install while the package download is stalled", async () => {
+	const cwd = await tempDir();
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch() {
+			await Bun.sleep(1_000);
+			return new Response(null, { status: 404 });
+		},
+	});
+	try {
+		await writeRuntimeManifest(cwd, { dependencies: { fixture: new URL("fixture.tgz", server.url).href } });
+		await expect(runAsBun(["install", "--cwd", cwd, "--production"], { timeoutMs: 150 })).rejects.toThrow(
+			"timed out after 150ms",
+		);
+	} finally {
+		await server.stop(true);
+	}
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
