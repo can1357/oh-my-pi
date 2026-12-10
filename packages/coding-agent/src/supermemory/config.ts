@@ -14,7 +14,7 @@
  * Tuning fields read the `supermemory.*` setting handles.
  */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { clamp, launchTrustedEnv } from "@oh-my-pi/pi-utils";
+import { $env, clamp, launchTrustedEnv } from "@oh-my-pi/pi-utils";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
 import {
@@ -84,8 +84,12 @@ export function loadSupermemoryConfig(settings: Settings): SupermemoryConfig {
 	// no project's dotenv files enter the environment after startup.
 	const baseUrl = launchTrustedEnv("SUPERMEMORY_BASE_URL");
 	return {
-		// `null`: refused, and the launcher may have held a self-hosted origin; the public one is no substitute.
-		baseUrl: baseUrl === null ? null : validateBaseUrl(baseUrl?.trim() || DEFAULT_BASE_URL),
+		// `null`, or nothing trusted in place of a refused value: the launcher or the user's own files may
+		// have meant a self-hosted origin, and the public one is no substitute.
+		baseUrl:
+			baseUrl === null || (baseUrl === undefined && $env.SUPERMEMORY_BASE_URL?.trim())
+				? null
+				: validateBaseUrl(baseUrl?.trim() || DEFAULT_BASE_URL),
 		apiKey: launchTrustedEnv("SUPERMEMORY_API_KEY")?.trim() || null,
 		namespace: validateNamespace(launchTrustedEnv("SUPERMEMORY_NAMESPACE") ?? undefined),
 		scoping: cfgSupermemoryScoping.get(settings),
