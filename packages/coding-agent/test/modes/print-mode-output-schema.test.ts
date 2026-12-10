@@ -7,6 +7,7 @@ import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	type AgentSession,
+	type AgentSessionEvent,
 	PromptDroppedError,
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -165,9 +166,9 @@ describe("print mode with an output schema", () => {
 		expect(events.some(event => event.type === "structured_output")).toBe(false);
 	});
 
-	it("exits 1 with no stdout when strict mode sees data that never fits the schema", async () => {
+	it("exits 4 with no stdout when strict mode sees data that never fits the schema", async () => {
 		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
-		expect(await run(mock, { schemaMode: "strict" })).toBe(1);
+		expect(await run(mock, { schemaMode: "strict" })).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("does not match schema");
 	});
@@ -179,11 +180,11 @@ describe("print mode with an output schema", () => {
 		expect(stderr.join("")).toContain("schema");
 	});
 
-	it("reminds a model that never yields, forcing the yield tool on the last reminder, then exits 1", async () => {
+	it("reminds a model that never yields, forcing the yield tool on the last reminder, then exits 4", async () => {
 		// The mock API has no named tool choice of its own; stand in for a provider that forces one.
 		vi.spyOn(toolChoice, "buildNamedToolChoice").mockReturnValue(FORCED_YIELD);
 		const mock = createMockModel({ handler: () => prose("here is my answer in prose") });
-		expect(await run(mock)).toBe(1);
+		expect(await run(mock)).toBe(4);
 		expect(mock.calls).toHaveLength(4);
 		expect(mock.calls.map(call => call.options?.toolChoice)).toEqual([undefined, undefined, undefined, FORCED_YIELD]);
 		expect(stdout.join("")).toBe("");
@@ -234,11 +235,44 @@ describe("print mode with an output schema", () => {
 		expect(stderr.join("")).toContain("--max-time");
 	});
 
-	it("exits 1 with the model's reason when it aborts through yield", async () => {
+	it("exits 4 with the model's reason when it aborts through yield", async () => {
 		const mock = createMockModel({ responses: [yieldRaw({ error: "cannot classify this input" })] });
-		expect(await run(mock)).toBe(1);
+		expect(await run(mock)).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("cannot classify this input");
+	});
+
+	it("exits 4 instead of printing undefined when a permissive yield carries no data", async () => {
+		const listeners: Array<(event: AgentSessionEvent) => void> = [];
+		// The yield tool never submits data-less success; stand in for one reaching the run.
+		const yielded: AgentSessionEvent = {
+			type: "tool_execution_end",
+			toolCallId: "call_1",
+			toolName: "yield",
+			result: { content: [], details: { status: "success", data: undefined } },
+			isError: false,
+		};
+		const mock = createMockModel({
+			handler: () => {
+				for (const listener of listeners) listener(yielded);
+				return prose("done");
+			},
+		});
+		const session = await open(mock, "permissive");
+		const subscribe = session.subscribe.bind(session);
+		vi.spyOn(session, "subscribe").mockImplementation(listener => {
+			listeners.push(listener);
+			return subscribe(listener);
+		});
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SCHEMA,
+			outputSchemaMode: "permissive",
+		});
+		expect(code).toBe(4);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("no data");
 	});
 
 	it("assembles incremental sections and ends the ladder on the terminal finalize", async () => {
@@ -312,7 +346,7 @@ describe("print mode with an output schema", () => {
 			responses: [yieldCall({ answer: "first" })],
 			handler: () => prose("second prompt, still no tool"),
 		});
-		expect(await run(mock, { messages: ["second question"] })).toBe(1);
+		expect(await run(mock, { messages: ["second question"] })).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("without calling yield");
 		expect(mock.calls).toHaveLength(5);
@@ -413,7 +447,7 @@ describe("print mode with an output schema", () => {
 			// The job finishes only once the yield is recorded, so its result arrives after it.
 			afterYield(session, () => done.resolve("h-done"));
 		});
-		expect(code).toBe(1);
+		expect(code).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("without calling yield");
 		expect(mock.calls.length).toBeGreaterThan(2);
@@ -428,7 +462,7 @@ describe("print mode with an output schema", () => {
 			() => prose("waiting on the job"),
 			false,
 		);
-		expect(code).toBe(1);
+		expect(code).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("still waiting on background jobs");
 		// A reminder would not count while something can still wake the run.

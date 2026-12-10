@@ -88,6 +88,13 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
 
+/**
+ * Exit status of an `--output-schema` run that ended without a valid result: no yield, a yield that
+ * aborted or was superseded and never replaced, a result that fails the schema, or a run left waiting
+ * on background jobs. `--max-time` and provider failures keep exit 1.
+ */
+export const PRINT_MODE_NO_RESULT_EXIT_CODE = 4;
+
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
 	return sanitizeText(text).replace(/[\r\n\t]+/g, " ");
@@ -798,10 +805,14 @@ async function runPrintModeCore(
 		} else if (finalized.abortedViaYield || finalized.exitCode !== 0) {
 			schemaFailed = true;
 			writeStderrLine(`Error: ${singleLine(finalized.stderr)}`);
+		} else if (finalized.structuredOutput?.data === undefined) {
+			// A yield that carried no data (permissive mode lets one through) is no result: never print `undefined`.
+			schemaFailed = true;
+			writeStderrLine("Error: the yield carried no data; no result was produced.");
 		} else {
 			const structured = finalized.structuredOutput;
-			if (mode === "text") stdout.writeLine(`${JSON.stringify(structured?.data)}\n`);
-			if (structured?.status === "invalid") {
+			if (mode === "text") stdout.writeLine(`${JSON.stringify(structured.data)}\n`);
+			if (structured.status === "invalid") {
 				writeStderrLine(
 					`Warning: the result does not match --output-schema: ${singleLine(structured.error ?? "")}`,
 				);
@@ -889,8 +900,7 @@ async function runPrintModeCore(
 	}
 
 	await stderrTail;
-	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || deadlineExpired || schemaFailed) {
-		return 1;
-	}
+	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || deadlineExpired) return 1;
+	if (schemaFailed) return PRINT_MODE_NO_RESULT_EXIT_CODE;
 	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

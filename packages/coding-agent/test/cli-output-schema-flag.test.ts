@@ -144,6 +144,22 @@ describe("--output-schema session options", () => {
 		return { options, session };
 	}
 
+	it("makes the session strict unless --output-schema-mode says otherwise", async () => {
+		const open = (...argv: string[]) =>
+			buildSessionOptions(
+				parseArgs([...argv, "--output-schema", JSON.stringify(SCHEMA), "-p", "hi"]),
+				[],
+				SessionManager.inMemory(tempDir.path()),
+				new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				Settings.isolated(),
+				undefined,
+				undefined,
+				SCHEMA,
+			);
+		expect((await open()).outputSchemaMode).toBe("strict");
+		expect((await open("--output-schema-mode", "permissive")).outputSchemaMode).toBe("permissive");
+	});
+
 	it("makes --no-tools leave exactly the yield tool", async () => {
 		const { options, session } = await openSession("--no-tools");
 		expect(options).toMatchObject({ outputSchema: SCHEMA, outputSchemaMode: "strict", requireYieldTool: true });
