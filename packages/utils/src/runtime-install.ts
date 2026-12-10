@@ -422,11 +422,14 @@ export interface BunRunResult {
  */
 export async function runAsBun(
 	args: readonly string[],
-	options: { readonly cwd?: string; readonly env?: Record<string, string> } = {},
+	options: { readonly cwd?: string; readonly env?: Record<string, string>; readonly timeoutMs?: number } = {},
 ): Promise<BunRunResult> {
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
+	const signal = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
 	const proc = Bun.spawn([process.execPath, ...args], {
+		signal,
+		killSignal: "SIGKILL",
 		cwd: options.cwd,
 		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
 		stdout: "pipe",
@@ -437,12 +440,14 @@ export async function runAsBun(
 		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
+	if (signal?.aborted) throw new Error(`Runtime install timed out after ${options.timeoutMs}ms`);
 	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
 }
 
 async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
 	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
 		env: install.env,
+		timeoutMs: 10 * 60_000,
 	});
 	if (exitCode === 0) return;
 	throw new Error(
