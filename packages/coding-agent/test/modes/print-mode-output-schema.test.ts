@@ -261,12 +261,15 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(5);
 	});
 
-	it("keeps the prompt's result when a later /retry has nothing to retry", async () => {
-		const mock = createMockModel({ handler: () => yieldCall({ answer: "first" }) });
-		// The refused command still fails the run, as it does without a schema.
+	it.each([
+		["keeps the prompt's result", yieldCall({ answer: "first" }), '{"answer":"first"}\n', 1],
+		["still exits 1 when no result came", prose("no tool"), "", 4],
+	] as const)("when a later /retry has nothing to retry, %s", async (_name, reply, out, calls) => {
+		const mock = createMockModel({ handler: () => reply });
+		// The refused command fails the run, as it does without a schema, ahead of a missing result.
 		expect(await run(mock, { messages: ["/retry"] })).toBe(1);
-		expect(stdout.join("")).toBe('{"answer":"first"}\n');
-		expect(mock.calls).toHaveLength(1);
+		expect(stdout.join("")).toBe(out);
+		expect(mock.calls).toHaveLength(calls);
 	});
 
 	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
