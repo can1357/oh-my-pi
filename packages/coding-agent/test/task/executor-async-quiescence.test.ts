@@ -1,10 +1,11 @@
 /**
  * Quiescence barrier fresh-yield contract (PR #6119 review): a terminal
  * `yield` recorded while an owner background job can still wake the run parks
- * the run instead of terminating it, and an async-result delivered after that
- * yield supersedes it — the run only completes on a yield that postdates
- * every delivered result. A model that never refreshes its yield must fail
- * the run rather than surface the stale payload as a clean success.
+ * the run instead of terminating it, and an async-result of a job that holds the
+ * run, delivered after that yield, supersedes it — the run only completes on a
+ * yield that postdates every such result. A passive job's (`cmd &`) result is
+ * only noted. A model that never refreshes a superseded yield must fail the run
+ * rather than surface the stale payload as a clean success.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -43,7 +44,10 @@ interface AsyncSessionOptions {
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
-	/** The delivered result names its job: passive (`cmd &`) when true, holding the run when false. */
+	/**
+	 * The delivered result names its job: passive (`cmd &`) when true, holding the run when false. A passive
+	 * job never holds the run, so pair `true` with `childAgent`: the result lands while the child agent finishes.
+	 */
 	passive?: boolean;
 }
 
@@ -148,8 +152,10 @@ function createAsyncSession(
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
 			// A child agent that finishes without messaging back ends the run as is.
-			if (options.childAgent) pendingAsync = false;
-			else harness.finishJob();
+			if (options.childAgent) {
+				if (options.passive) harness.finishJob();
+				pendingAsync = false;
+			} else harness.finishJob();
 		},
 		abort: async () => {
 			abortCount += 1;
@@ -243,13 +249,15 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			({ promptIndex, harness: h }) => {
 				if (promptIndex === 1) h.emitTerminalYield({ report: "FIRST: build started" });
 			},
-			{ passive: true },
+			{ childAgent: "peer", passive: true },
 		);
 
 		const result = await runChild(harness, "quiescence-passive-result");
 
-		// The result landed after the yield but never held the run: no reminder demands a fresh one.
-		expect(harness.prompts).toHaveLength(2);
+		// The result landed while the run ended, after the yield, but never held the run: no reminder demands a
+		// fresh yield.
+		expect(harness.runEndWaits()).toBe(1);
+		expect(harness.prompts).toHaveLength(1);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("FIRST: build started");
 	});
