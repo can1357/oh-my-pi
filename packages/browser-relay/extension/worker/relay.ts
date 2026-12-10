@@ -75,6 +75,11 @@ export interface RelayHandlers {
  */
 let moment = 0;
 
+/** The next {@link moment}: mark one where it runs. */
+export function nextMoment(): number {
+	return ++moment;
+}
+
 /** A link epoch and the extension → relay calls in flight on it. */
 class Link implements RelayLink {
 	readonly calls = new RelayCalls();
@@ -105,7 +110,7 @@ class Link implements RelayLink {
 
 	/** Chrome answered this link's tab read: mark the moment, and give the tab events the link posted before it. */
 	tabsRead(): number {
-		this.tabsReadAt = ++moment;
+		this.tabsReadAt = nextMoment();
 		return this.#tabEvents;
 	}
 
@@ -275,12 +280,19 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 	}
 }
 
-const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
+/** Chat links, each with the function that sends on its port. */
+const chatLinks = new Map<Link, (message: ExtToRelayMessage) => void>();
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
-export function broadcastRelayEvent(message: ExtToRelayMessage): void {
-	post(message);
-	for (const send of chatLinks) send(message);
+/**
+ * Forward browser lifecycle events to each bridge tracking this Chrome profile. An activation's report passes its
+ * activation's {@link moment} as `activatedAt`, and skips a link whose hello read the tabs after it: that list already
+ * shows the activation, and the report would only bring back what Chrome read when it answered. A link that has not
+ * read them yet gets the report, which then counts toward its hello like any tab event.
+ */
+export function broadcastRelayEvent(message: ExtToRelayMessage, activatedAt = Number.POSITIVE_INFINITY): void {
+	// Moments start at 1, so an unread link's 0 is before any activation.
+	if ((link?.tabsReadAt ?? 0) < activatedAt) post(message);
+	for (const [origin, send] of chatLinks) if ((origin.tabsReadAt ?? 0) < activatedAt) send(message);
 }
 
 /**
@@ -302,11 +314,11 @@ export function connectChatRelay(
 	};
 	const close = (): void => {
 		origin.close("chat relay disconnected");
-		chatLinks.delete(send);
+		chatLinks.delete(origin);
 	};
 	// The link hears the browser's events from its start, as the discovery link does: its hello counts the ones posted
 	// before its tab read, and its relay applies the rest after the hello.
-	chatLinks.add(send);
+	chatLinks.set(origin, send);
 	void buildHello(origin)
 		.then(hello => {
 			if (!origin.open) return;

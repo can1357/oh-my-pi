@@ -9,7 +9,7 @@ import type {
 import { DownloadPairing } from "../download-pairing";
 import { onForeignFramesHidden } from "../foreign-frames";
 import { attachmentEnded } from "./attachments";
-import { broadcastRelayEvent } from "./relay";
+import { broadcastRelayEvent, nextMoment } from "./relay";
 import { snapshot } from "./tabs";
 
 /** Pairs the downloads driven tabs' pages report with Chrome's download items. */
@@ -37,6 +37,13 @@ const relayRequests = new Map<string, number>();
 const relayItems = new Set<number>();
 /** The name Chrome suggested for each running download, before any rename, by id. */
 const suggestedNames = new Map<number, string>();
+/**
+ * The moment ({@link nextMoment}) of each open tab's newest event: an activation's report is current only while that
+ * event is its own.
+ */
+const tabRevision = new Map<number, number>();
+/** The moment of the newest activation in each window whose activation report still waits on Chrome's answer. */
+const windowActivation = new Map<number, number>();
 
 /** The last segment of a path on Chrome's machine, which may use either separator. */
 function basename(file: string): string {
@@ -136,6 +143,24 @@ export async function allowAutomaticDownloads(url: string): Promise<AutomaticDow
 	return { origin, setting: after, changed: after !== before };
 }
 
+/** Report an activation from Chrome's answer about its tab, unless a newer event already shows what it would. */
+async function reportActivation(tabId: number, windowId: number, activatedAt: number): Promise<void> {
+	try {
+		const tab = await chrome.tabs.get(tabId);
+		// The tab changed or closed, or another tab of the window became active, while Chrome answered: the event that
+		// said so is newer than this answer's URL, title and selection. This holds for every link, so it is checked
+		// once; each link's own tab read is checked as the report goes out.
+		if (tabRevision.get(tabId) !== activatedAt || windowActivation.get(windowId) !== activatedAt) return;
+		const snap = snapshot(tab);
+		if (snap) broadcastRelayEvent({ t: "tabUpdated", tab: snap }, activatedAt);
+	} catch {
+		// The tab may have closed before Chrome answered.
+	} finally {
+		// Any report still waiting in this window is older than this one, so it is stale already.
+		if (windowActivation.get(windowId) === activatedAt) windowActivation.delete(windowId);
+	}
+}
+
 /** Register the listeners that forward browser events to the relay. */
 export function installRelayEvents(): void {
 	// A browser that runs this script without having granted `downloads` exposes no API here (the permission set
@@ -228,24 +253,23 @@ export function installRelayEvents(): void {
 		if (snap) broadcastRelayEvent({ t: "tabCreated", tab: snap });
 	});
 
-	chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
+	chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+		tabRevision.set(tabId, nextMoment());
 		const snap = snapshot(tab);
 		if (snap) broadcastRelayEvent({ t: "tabUpdated", tab: snap });
 	});
 
-	chrome.tabs.onActivated.addListener(({ tabId }) => {
-		void chrome.tabs
-			.get(tabId)
-			.then(tab => {
-				const snap = snapshot(tab);
-				if (snap) broadcastRelayEvent({ t: "tabUpdated", tab: snap });
-			})
-			.catch(() => {
-				// The tab may have closed before Chrome answered.
-			});
+	chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+		const activatedAt = nextMoment();
+		tabRevision.set(tabId, activatedAt);
+		// The activation's own window, which the tab may leave before Chrome answers.
+		windowActivation.set(windowId, activatedAt);
+		void reportActivation(tabId, windowId, activatedAt);
 	});
 
 	chrome.tabs.onRemoved.addListener(tabId => {
+		// A waiting report of the tab then finds no moment of its own, and none comes back: moments only grow.
+		tabRevision.delete(tabId);
 		broadcastRelayEvent({ t: "tabRemoved", tabId });
 	});
 }
