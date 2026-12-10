@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 it("overlaps registry refresh with session-file opening and session setup", async () => {
-	using tempDir = TempDir.createSync("@pi-task-launch-");
+	using tempDir = TempDir.createSync("pi-task-launch-");
 	const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 	try {
 		const refreshGate = Promise.withResolvers<void>();

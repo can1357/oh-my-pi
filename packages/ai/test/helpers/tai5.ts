@@ -42,7 +42,7 @@ export function installCodexTestHooks(): void {
 	beforeEach(() => {
 		for (const key of PROXY_ENV_KEYS) delete Bun.env[key];
 		__resetProxyCache();
-		tempDir = piUtils.TempDir.createSync("@pi-codex-stream-");
+		tempDir = piUtils.TempDir.createSync("pi-codex-stream-");
 		piUtils.setAgentDir(tempDir.path());
 		vi.spyOn(piUtils, "getInstallId").mockReturnValue(TEST_INSTALLATION_ID);
 	});

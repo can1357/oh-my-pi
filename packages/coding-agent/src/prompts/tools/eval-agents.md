@@ -42,12 +42,13 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
 {% endif %}
 {% endif %}
 {% if py %}
-workpool(agent?=None, *, name?=None, context?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}) → WorkPool
+workpool(agent?=None, *, name?=None, context?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}, fresh_agents?=None) → WorkPool
 {% else %}
-await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %} }) → WorkPool
+await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %}, freshAgents? }) → WorkPool
 {% endif %}
   {% if eagerDelegation %}Default for 2+ independent items.{% else %}Keep-alive worker pool for a batch of independent items.{% endif %}
   - {% if py %}`.push(*items)` (strings) → item ids; `.status()`; `.peek()`; `.close()`.{% else %}`await` each of `.push(...items)` (strings) → item ids, `.status()`, `.peek()`, `.close()`.{% endif %}
+  - {% if py %}`fresh_agents`{% else %}`freshAgents`{% endif %}: true = new agent per item, no shared context; false = reuse workers; omitted = `eval.workpool.freshAgents`.
   - Pool name = async job id; results auto-deliver.
   - The first full drain closes the pool: push the whole batch while it is active; next wave → new pool.
   - {% if waitTool %}Completely blocked? Leave `eval` and call the `wait` tool (not kernel `wait()`); {% endif %}NEVER poll.
@@ -55,7 +56,7 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
   - `model` selects each worker on its first turn (including every fresh worker); follow-ups reuse that session.
 {% endif %}
 {% if py and js %}
-  - JS: `pool = await workpool(agent, { name, context{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %} })`; `await` each pool method.
+  - JS: `pool = await workpool(agent, { name, context{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %}, freshAgents })`; `await` each pool method.
 {% endif %}
 ```
 

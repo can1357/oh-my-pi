@@ -290,7 +290,7 @@ describe("provider-native file clients", () => {
 
 describe("ProviderFileCache", () => {
 	test("persists sanitized handles by account and drops only the account whose handle expires", async () => {
-		using tempDir = TempDir.createSync("@omp-provider-file-cache-");
+		using tempDir = TempDir.createSync("omp-provider-file-cache-");
 		const indexPath = tempDir.join("provider-files.json");
 		const bytes = new Uint8Array([1, 3, 3, 7]);
 		const contentHash = hashProviderFileContent(bytes);
@@ -395,7 +395,7 @@ describe("ProviderFileManager", () => {
 	}
 
 	test("deduplicates concurrent uploads, decorates every image transiently, and reuses the cache", async () => {
-		using dir = TempDir.createSync("@omp-provider-file-manager-");
+		using dir = TempDir.createSync("omp-provider-file-manager-");
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const { manager, uploads } = fileManager(dir, async request => {
@@ -434,7 +434,7 @@ describe("ProviderFileManager", () => {
 	});
 
 	test("replaces mismatched and rejected handles but leaves unsupported models alone", async () => {
-		using dir = TempDir.createSync("@omp-provider-file-invalidation-");
+		using dir = TempDir.createSync("omp-provider-file-invalidation-");
 		const { manager, uploads, deleted } = fileManager(dir);
 		const context = userImages({
 			...image,

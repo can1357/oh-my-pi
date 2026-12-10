@@ -48,6 +48,7 @@ const PREPAINT_VALUE_FLAGS: Record<string, true> = {
 	"-e": true,
 	"--extension": true,
 	"--config": true,
+	"--only-mcp": true,
 	"--prepaint": true,
 };
 

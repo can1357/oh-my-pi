@@ -208,6 +208,7 @@ describe("structured subagent policy", () => {
 	const config = (settings: Config): PolicyCase => ({ session: { config: settings } });
 	const tier = (overrides: Config) => config({ "task.agentServiceTierOverrides": overrides });
 	const threshold = (overrides: Config) => config({ "task.agentCompactionThresholdOverrides": overrides });
+	const retention = (overrides: Config) => config({ "task.agentCacheRetentionOverrides": overrides });
 	const ROLES = { request: GPT, override: GPT, definition: GPT };
 	/** The agent selects `model` (default `@definition`); every role alias resolves to GPT. */
 	const roles = (call: Request, settings: Config = {}, model = "@definition"): PolicyCase => ({
@@ -242,6 +243,8 @@ describe("structured subagent policy", () => {
 		["an exact threshold", threshold({ worker: "80%", task: 90000 }), { compactionThresholdOverride: PERCENT_80 }],
 		["no threshold for another case", threshold({ Worker: "80%" }), { compactionThresholdOverride: undefined }],
 		["no threshold from the task key", threshold({ task: 90000 }), { compactionThresholdOverride: undefined }],
+		["an exact cache retention", retention({ worker: "short", task: "none" }), { cacheRetentionOverride: "short" }],
+		["no cache retention for another case", retention({ Worker: "short" }), { cacheRetentionOverride: undefined }],
 		["role: request alias first", roles({ model: "@request" }, override("@override")), { modelRole: "request" }],
 		["role: override alias next", roles({}, override("@override")), { modelRole: "override" }],
 		["no role: concrete override", roles({}, override(GPT)), { modelRole: undefined }],
@@ -711,7 +714,7 @@ describe("structured subagent artifacts and results", () => {
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
-		using dir = TempDir.createSync("@omp-structured-subagent-");
+		using dir = TempDir.createSync("omp-structured-subagent-");
 		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
 		const completed = {
 			...result(),
@@ -1144,13 +1147,13 @@ describe("session upstream routing inheritance", () => {
 		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
-		using dir = TempDir.createSync("@omp-subagent-upstream-");
+		using dir = TempDir.createSync("omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings: Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false }),
+			settings: Settings.isolated({ "task.isolation.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
@@ -1166,6 +1169,12 @@ describe("session upstream routing inheritance", () => {
 				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
 			});
 			expect(taskResult.isError).toBeFalsy();
+			const manager = parentSession.asyncJobManager;
+			const job = manager?.getJob("Worker");
+			if (!manager || !job) throw new Error("Worker was not scheduled");
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
+			expect(job.status, job.errorText).toBe("completed");
 			expect(dispatched).toHaveLength(1);
 			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {

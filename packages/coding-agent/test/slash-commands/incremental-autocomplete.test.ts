@@ -54,3 +54,16 @@ test("growing queries rerank underlying commands, refresh usage and live text, a
 	expect(provider.trySyncSlashCompletion("/modify")?.items[0]?.value).toBe("action");
 	expect(reads).toBe(3);
 });
+
+test("usage breaks skill match ties at the start of the prompt and after /queue", async () => {
+	const frequent = "skill:pr-reviewer-loop";
+	const unused = "skill:litellm-upgrade-pr-reviewer";
+	const provider = new CombinedAutocompleteProvider([{ name: unused }, { name: frequent }], process.cwd(), {
+		commandUsage: name => (name === frequent ? 68 : 0),
+	});
+
+	expect(provider.trySyncSlashCompletion("/pr-review")?.items.map(item => item.value)).toEqual([frequent, unused]);
+	const draft = "/queue /pr-review";
+	const midPrompt = await provider.getSuggestions([draft], 0, draft.length);
+	expect(midPrompt?.items.map(item => item.value)).toEqual([frequent, unused]);
+});
