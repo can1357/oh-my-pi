@@ -4,9 +4,11 @@
 
 ### Breaking Changes
 
+- `SessionMoveDetails` is now a closed object type alias rather than an interface, so declaration merging is no longer supported; its fields and runtime behavior are unchanged ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Custom memory hosts must provide memory admission: `SessionMemoryHost` needs `requestMemoryPublication`, `baseMemoryPublication` and `repairMemoryPublication`, and `SessionMaintenanceHost` and `SessionHandoffHost` need `prepareMemoryRequest`, which must record each memory refusal through its `onRefusal` callback before throwing it. Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 ### Added
 
+- SDK: `InputOrigin` and the `origin` option, including `SteerOptions.origin`, distinguish outside person/harness requests from automatic session input without changing message attribution or turn accounting; automatic input does not release queued input a refused request retained, and the exported task executor's assignments are inside input ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 
 ### Changed

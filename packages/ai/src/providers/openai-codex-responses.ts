@@ -181,6 +181,13 @@ import {
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
 
+function dispatchAdmission(
+	beforeDispatch: (() => void) | undefined,
+	onDispatchRefusal: ((error: unknown) => void) | undefined,
+): (() => void) | undefined {
+	return beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined;
+}
+
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	/**
@@ -2427,7 +2434,7 @@ class CodexStreamProcessor {
 			source,
 			connection,
 			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
-			beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined,
+			dispatchAdmission(beforeDispatch, onDispatchRefusal),
 		);
 		this.#steerPump.start(responseId);
 	}
@@ -3991,7 +3998,7 @@ class CodexWebSocketConnection {
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
-		const admit = beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined;
+		const admit = dispatchAdmission(beforeDispatch, onDispatchRefusal);
 		try {
 			yield* this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },

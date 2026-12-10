@@ -13,6 +13,14 @@ import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entrie
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { runSubagentFollowUpTurn } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { refuseFirstPreparation } from "../../../agent/test/helpers";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { recordedUserMessages, requestsCarrying } from "../helpers/queued-message-fixtures";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 import {
 	assistantStop,
 	childSessionDefaults,
@@ -147,4 +155,77 @@ describe("runSubprocess stepped spawns", () => {
 			expect.stringContaining("report STEP-TWO"),
 		]);
 	});
+});
+
+describe("retained executor assignment authority", () => {
+	const workspace = useMockWorkspace("omp-executor-origin-", "test/executor-assignment-origin");
+
+	it("delivers a parent follow-up assignment without releasing the worker's refused cohort", async () => {
+		const id = "ExecutorOrigin";
+		const retained = "executor retained worker request";
+		const assignment = "parent follow-up assignment";
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ handler: { content: ["worker result"] } });
+		const available = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...available(kind)]);
+		try {
+			const first = await runSubprocess({
+				id,
+				index: 0,
+				agent: { ...agent, tools: [] },
+				task: "initial parent assignment",
+				cwd: workspace.join("home", "work"),
+				artifactsDir: workspace.join("artifacts"),
+				modelOverride: "mock/mock-model",
+				authStorage,
+				modelRegistry,
+				settings: quietWorkerSettings({ "todo.enabled": false, modelRoles: { default: "mock/mock-model" } }),
+				enableLsp: false,
+				enableMCP: false,
+				enableIrc: false,
+			});
+			expect(first.exitCode).toBe(0);
+			const worker = AgentRegistry.global().get(id)?.session;
+			if (!worker) throw new Error("retained executor session missing");
+			refuseFirstPreparation(worker.agent, new RangeError("worker preparation refused"));
+			await worker.followUp(retained);
+			await worker.waitForIdle();
+			const before = worker.getSessionStatsWithoutAiu().userMessages;
+
+			const result = await runSubagentFollowUpTurn({
+				id,
+				agent,
+				message: assignment,
+				artifactsDir: workspace.join("artifacts"),
+			});
+
+			expect(recordedUserMessages(worker.messages, retained)).toBe(0);
+			expect(result.exitCode).toBe(0);
+			expect(
+				requestsCarrying(
+					mock.calls.map(call => call.context),
+					assignment,
+					true,
+				),
+			).toBeGreaterThan(0);
+			expect(
+				worker.messages.filter(
+					message => message.role === "user" && JSON.stringify(message.content).includes(assignment),
+				),
+			).toMatchObject([{ attribution: "agent" }]);
+			expect(worker.getSessionStatsWithoutAiu().userMessages).toBe(before + 1);
+			expect(worker.getQueuedMessages()).toMatchObject({ followUp: [retained] });
+			await worker.prompt("outside worker request", { origin: "outside" });
+			await worker.waitForIdle();
+			expect(recordedUserMessages(worker.messages, retained)).toBe(1);
+			expect(worker.getSessionStatsWithoutAiu().userMessages).toBe(before + 3);
+			await worker.prompt("later outside worker request", { origin: "outside" });
+			await worker.waitForIdle();
+			expect(recordedUserMessages(worker.messages, retained)).toBe(1);
+		} finally {
+			authStorage.close();
+		}
+	}, 30_000);
 });

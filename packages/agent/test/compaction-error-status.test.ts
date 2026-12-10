@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createAssistantMessage } from "./helpers";
+import { afterQueuedJobs, createAssistantMessage } from "./helpers";
 import {
 	HISTORY_TEXT,
 	makePreparation,
@@ -65,16 +65,6 @@ function summaryRequestOf(ctx: Context): SummaryRequest {
 	if (messages.includes(TURN_PREFIX_TEXT)) return "prefix";
 	if (messages.includes(HISTORY_TEXT)) return "history";
 	return "short";
-}
-
-/**
- * Resolves on the next macrotask, after every queued promise job. On the local split-summary path
- * `compact()` starts, fails and cancels its requests through promise jobs alone, so this orders those steps.
- */
-function afterQueuedJobs(): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	return promise;
 }
 
 /**

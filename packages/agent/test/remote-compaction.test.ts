@@ -54,6 +54,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import { sse as sseResponse } from "../../ai/test/helpers/tai10-copilot";
+import { compactionEvents, compactionSse, v1Response } from "./helpers/compaction-responses";
 import { withEnvValues as withEnv } from "./helpers/uagent2";
 
 const { isRecord } = piUtils;
@@ -151,31 +154,6 @@ function turnBody(
 
 function v2Request(model: Model, context?: { sessionId?: string; promptCacheKey?: string }) {
 	return buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", context), context);
-}
-
-function sseResponse(events: Array<Record<string, unknown>>): Response {
-	const body = events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { headers: { "content-type": "text/event-stream" } });
-}
-
-function compactionEvents(
-	item: Record<string, unknown> | string = "enc",
-	usage: Record<string, unknown> = { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-	doneType = "response.completed",
-): Array<Record<string, unknown>> {
-	const compactionItem = typeof item === "string" ? { type: "compaction", encrypted_content: item } : item;
-	return [
-		{ type: "response.output_item.done", output_index: 0, item: compactionItem },
-		{ type: doneType, response: { id: `response-${String(compactionItem.encrypted_content)}`, usage } },
-	];
-}
-
-function compactionSse(item?: Record<string, unknown> | string, usage?: Record<string, unknown>): Response {
-	return sseResponse(compactionEvents(item, usage));
-}
-
-function v1Response(encryptedContent = "enc"): Response {
-	return Response.json({ output: [{ type: "compaction", encrypted_content: encryptedContent }] });
 }
 
 /** A streamed assistant text turn, terminated the way the Codex backend ends a response. */
@@ -2979,10 +2957,8 @@ describe("compact() credential retry after the operation's admission refuses", (
 		const { model, preparation, refusing, respond } = wrapperCase(wrapper);
 		const { fetch, requests } = recordFetch(respond);
 		const { apiKey, retried } = rotatingKeys();
-		let admissions = 0;
-		const beforeDispatch = () => {
-			if (++admissions === refusing) throw refusal;
-		};
+		const admission = refusingAdmission(refusal, refusing);
+		const beforeDispatch = admission.beforeDispatch;
 		let rejected: { error: unknown } | undefined;
 		const result = await compact(preparation, model, apiKey, undefined, undefined, { fetch, beforeDispatch }).catch(
 			(error: unknown) => {
@@ -2991,7 +2967,7 @@ describe("compact() credential retry after the operation's admission refuses", (
 		);
 		expect(retried).toEqual([]);
 		expect(requests.map(request => request.headers.get("authorization"))).not.toContain("Bearer key-b");
-		expect(admissions).toBe(refusing);
+		expect(admission.calls()).toBe(refusing);
 		if (wrapper === "short summary endpoint") {
 			// The optional short summary is skipped, as any failed one is: the history summary sent before it stands.
 			expect(requests).toHaveLength(1);

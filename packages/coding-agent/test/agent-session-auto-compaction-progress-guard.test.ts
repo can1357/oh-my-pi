@@ -6,7 +6,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type CompactionPreparation, resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
@@ -897,14 +897,18 @@ describe("AgentSession auto-compaction progress guard", () => {
 				timestamp: trigger.timestamp + 1,
 			};
 			let endedWhileHandoffRan = false;
+			const ended = Promise.withResolvers<void>();
 			session.subscribe(event => {
-				if (event.type === "agent_end") endedWhileHandoffRan = session.compactionSpeculation === "running";
+				if (event.type === "agent_end") {
+					endedWhileHandoffRan = session.compactionSpeculation === "running";
+					ended.resolve();
+				}
 			});
 			try {
 				session.agent.emitExternalEvent({ type: "message_end", message: refused });
 				await scheduler.yield();
 				session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
-				for (let turn = 0; turn < 50 && !endedWhileHandoffRan; turn++) await scheduler.yield();
+				await withTimeout(ended.promise, 2_000, "The refused turn did not end while the handoff ran");
 				expect(endedWhileHandoffRan).toBe(true);
 			} finally {
 				handoffResult.resolve(HANDOFF_DOC);

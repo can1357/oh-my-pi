@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,10 +10,13 @@ import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/e
 import { buildSessionOptions, readPipedInput, submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { discoverTitleSystemPromptFile } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { createModeHarness } from "./helpers/tcodingagen19";
+import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 
 const cleanupDirs: string[] = [];
 
@@ -210,5 +214,98 @@ describe("submitInteractiveInput", () => {
 			expect.anything(),
 		);
 		expect(mode.showError).not.toHaveBeenCalled();
+	});
+
+	describe("pending origin release authority", () => {
+		for (const route of ["idle", "streaming"]) {
+			it.each([
+				{ label: "inside plain", kind: "plain", origin: "inside", releases: false },
+				{ label: "outside plain", kind: "plain", origin: "outside", releases: true },
+				{ label: "ordinary person's plain", kind: "plain", origin: undefined, releases: true },
+				{ label: "inside custom", kind: "custom", origin: "inside", releases: false },
+				{ label: "outside custom", kind: "custom", origin: "outside", releases: true },
+				{ label: "unflagged custom", kind: "custom", origin: undefined, releases: false },
+				{ label: "inside skill", kind: "skill", origin: "inside", releases: false },
+				{ label: "outside skill", kind: "skill", origin: "outside", releases: true },
+				{ label: "ordinary person's skill", kind: "skill", origin: undefined, releases: true },
+			] as const)(
+				`preserves $label origin through a real pending submission on the ${route} route`,
+				async ({ kind, origin, releases }) => {
+					const skillDir = await projectWith("origin.md", "---\nname: origin\n---\nSKILL-ORIGIN-BODY-MARKER\n");
+					const skill: Skill = {
+						name: "origin",
+						description: "",
+						filePath: path.join(skillDir, ".omp", "origin.md"),
+						baseDir: skillDir,
+						source: "test",
+					};
+					const wake = hold();
+					const mock = createMockModel({
+						responses: [{ content: ["seeded"] }, ...(route === "streaming" ? [wake.response] : [])],
+						handler: { content: ["answered"] },
+					});
+					const harness = await createModeHarness({
+						agent: { streamFn: mock.stream, convertToLlm },
+						setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+						session: () => ({
+							settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+						}),
+					});
+					const { mode, session } = harness;
+					let waking: Promise<boolean> | undefined;
+					try {
+						mode.skillCommands.set("skill:origin", skill);
+						await session.prompt("seed");
+						refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+						await session.followUp("retained before main dispatch");
+						await session.waitForIdle();
+						const before = session.getSessionStatsWithoutAiu().userMessages;
+						if (route === "streaming") {
+							waking = session.sendCustomMessage(
+								{
+									customType: "unrelated-wake",
+									content: "background wake",
+									display: false,
+									attribution: "agent",
+								},
+								{ triggerTurn: true },
+							);
+							await wake.reached;
+						}
+						const marker = kind === "skill" ? "SKILL-ORIGIN-BODY-MARKER" : "MAIN-ORIGIN-BODY-MARKER";
+						const input = mode.startPendingSubmission({
+							text: kind === "skill" ? "/skill:origin retain provenance" : marker,
+							customType: kind === "custom" ? "origin-main-input" : undefined,
+							origin,
+						});
+						await submitInteractiveInput(mode, session, input);
+						wake.release();
+						await waking;
+						await session.waitForIdle();
+
+						expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+						expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(
+							releases ? 1 : 0,
+						);
+						const delivered = session.messages.filter(
+							message => "content" in message && JSON.stringify(message.content).includes(marker),
+						);
+						expect(delivered).toHaveLength(1);
+						expect(delivered[0]).toMatchObject({ attribution: kind === "custom" ? "agent" : "user" });
+						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
+							before + (kind === "plain" ? 1 : 0) + (releases ? 1 : 0),
+						);
+						await session.followUp("later explicit request");
+						await session.waitForIdle();
+						expect(recordedUserMessages(session.messages, "retained before main dispatch")).toBe(1);
+						expect(session.agent.hasQueuedMessages()).toBe(false);
+					} finally {
+						wake.release();
+						await waking;
+						await harness.dispose();
+					}
+				},
+			);
+		}
 	});
 });

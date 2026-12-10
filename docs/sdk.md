@@ -272,13 +272,15 @@ Behavior:
 
 Related APIs:
 
-- `sendUserMessage(content, { deliverAs?, attribution? })`
-- `steer(text, images?, { attribution? })`
-- `followUp(text, images?, { synthetic?, attribution? })`
-- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
+- `sendUserMessage(content, { deliverAs?, attribution?, origin? })`
+- `steer(text, images?, { attribution?, origin? })` (`SteerOptions`)
+- `followUp(text, images?, { synthetic?, attribution?, origin? })`
+- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn?, origin? })`
 - `abort()`
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
+
+`origin: "outside"` releases input a refused request withheld; `"inside"` and unflagged synthetic, custom or extension input do not; ordinary unflagged prompts, steers, follow-ups and continue requests keep their ordinary release whatever the delivery mode, with attribution and turn accounting unchanged.
 
 ## Idle maintenance
 

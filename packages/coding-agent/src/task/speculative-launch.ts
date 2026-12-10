@@ -211,6 +211,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	readonly #planned = new Map<number, string>();
 	readonly #runs = new Map<number, SpawnRun>();
 	readonly #controller = new AbortController();
+	readonly #signal: AbortSignal;
 	#queue: Promise<void> = Promise.resolve();
 	/** Launching stopped for good: authorization, preflight, or start refused an item. */
 	#halted = false;
@@ -218,10 +219,12 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 
 	constructor(options: TaskLaunchSessionOptions) {
 		this.#options = options;
+		const owner = options.authorizer.owner;
+		this.#signal = owner ? AbortSignal.any([this.#controller.signal, owner.signal]) : this.#controller.signal;
 	}
 
 	update(toolCall: AgentToolCall, partialJson?: string): void {
-		if (this.#closed || this.#halted || partialJson === undefined) return;
+		if (!this.#canStart() || this.#halted || partialJson === undefined) return;
 		const scanner = this.#scanner;
 		scanner.feed(partialJson);
 		// Items are launchable only once `context` closed before them: every
@@ -242,7 +245,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 
 	/** The call finished streaming: abort on error or delta, else launch the remainder. */
 	finalize(context: ToolSpeculationFinalizeContext): void {
-		if (this.#closed) return;
+		if (!this.#canStart()) return;
 		const spawns = this.#options.launcher.spawns(context.args);
 		if (!spawns) {
 			this.discard("finished task call is invalid");
@@ -265,10 +268,21 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 
 	/**
 	 * Hand every launched run whose spawn params equal `spawns[index]` to the
-	 * dispatching call and abort the rest. Closes the session.
+	 * dispatching call and abort the rest. Closes the session. A request that
+	 * stopped while launches settled adopts nothing: the session is discarded
+	 * and adoption rejects with the request's accepted refusal, else its
+	 * cancellation, else the session lifetime the discard closed (a request that
+	 * ended without either), so dispatch never starts ordinary replacements.
 	 */
 	async adopt(spawns: readonly TaskParams[]): Promise<Map<number, SpawnRun>> {
 		await this.#queue;
+		const owner = this.#options.authorizer.owner;
+		if (owner?.canStart() === false) {
+			this.discard("request ended before speculative task adoption");
+			owner.complete();
+			owner.signal.throwIfAborted();
+			this.#signal.throwIfAborted();
+		}
 		const adopted = new Map<number, SpawnRun>();
 		if (this.#closed) return adopted;
 		this.#close();
@@ -299,6 +313,10 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		this.#options.onClose();
 	}
 
+	#canStart(): boolean {
+		return !this.#closed && this.#options.authorizer.owner?.canStart() !== false;
+	}
+
 	#matches(spawns: readonly TaskParams[]): boolean {
 		for (const [index, planned] of this.#planned) {
 			const spawn = spawns[index];
@@ -319,17 +337,17 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		spawn: TaskParams,
 		index: number,
 	): Promise<void> {
-		if (this.#closed || this.#halted) return;
+		if (!this.#canStart() || this.#halted) return;
 		const { authorizer, tool, launcher } = this.#options;
 		const authorization = await authorizer.authorizeLaunch({ tool, toolCall, args });
-		if (this.#closed) return;
+		if (!this.#canStart()) return;
 		if (!authorization.allowed) {
 			this.#halted = true;
 			return;
 		}
 		let run: SpawnRun | undefined;
 		try {
-			run = await launcher.start(toolCall.id, spawn, index, this.#controller.signal);
+			run = await launcher.start(toolCall.id, spawn, index, this.#signal);
 		} catch {
 			run = undefined;
 		}
@@ -337,8 +355,8 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 			this.#halted = true;
 			return;
 		}
-		if (this.#closed) {
-			run.discard("speculative task launch closed while starting");
+		if (!this.#canStart()) {
+			run.discard("speculative task request ended while starting");
 			return;
 		}
 		this.#runs.set(index, run);

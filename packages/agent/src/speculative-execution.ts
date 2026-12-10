@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type {
+	AgentOperationOwner,
 	AgentToolCall,
 	SpeculativeAuthorization,
 	SpeculativeLaunchContext,
@@ -56,20 +57,27 @@ class TrackedStreamSession implements ToolSpeculationStreamSession {
 	#closed = false;
 	#finalized = false;
 
-	constructor(readonly inner: ToolSpeculationStreamSession) {}
+	constructor(
+		readonly inner: ToolSpeculationStreamSession,
+		readonly owner?: AgentOperationOwner,
+	) {}
 
 	update(toolCall: AgentToolCall, partialJson?: string): void | Promise<void> {
-		if (!this.#closed) return this.inner.update(toolCall, partialJson);
+		if (!this.#closed && this.owner?.canStart() !== false) return this.inner.update(toolCall, partialJson);
 	}
 
 	async finalize(context: Parameters<ToolSpeculationStreamSession["finalize"]>[0]): Promise<void> {
-		if (this.#closed || this.#finalized) return;
+		if (this.#closed || this.#finalized || this.owner?.canStart() === false) return;
 		await this.inner.finalize(context);
 		this.#finalized = true;
 	}
 
 	async commit(): Promise<void> {
 		if (this.#closed) return;
+		if (this.owner?.canStart() === false) {
+			await this.discard("request ended before speculative commit");
+			return;
+		}
 		this.#closed = true;
 		await this.inner.commit();
 	}
@@ -94,12 +102,19 @@ export class SpeculativeOperationCoordinator {
 	#streamSessions = new Map<string, TrackedStreamSession>();
 	#closed = false;
 
-	constructor(readonly config: SpeculativeToolExecutionConfig) {}
+	constructor(
+		readonly config: SpeculativeToolExecutionConfig,
+		readonly owner?: AgentOperationOwner,
+	) {}
+
+	#canStart(): boolean {
+		return !this.#closed && this.owner?.canStart() !== false;
+	}
 
 	/** Track `session` for `toolCallId`; false when closed or the ID already has one. */
 	registerStreamSession(toolCallId: string, session: ToolSpeculationStreamSession): boolean {
-		if (this.#closed || this.#streamSessions.has(toolCallId)) return false;
-		this.#streamSessions.set(toolCallId, new TrackedStreamSession(session));
+		if (!this.#canStart() || this.#streamSessions.has(toolCallId)) return false;
+		this.#streamSessions.set(toolCallId, new TrackedStreamSession(session, this.owner));
 		return true;
 	}
 
@@ -129,7 +144,7 @@ export class SpeculativeOperationCoordinator {
 
 	/** Bind this coordinator to `message` for dispatch when it still tracks sessions. */
 	attach(message: AssistantMessage): void {
-		if (this.#closed || this.#streamSessions.size === 0) return;
+		if (!this.#canStart() || this.#streamSessions.size === 0) return;
 		// Non-enumerable: message snapshots spread the message and must not carry the coordinator.
 		Object.defineProperty(message, kSpeculationCoordinator, { value: this, configurable: true, writable: true });
 	}
@@ -171,6 +186,10 @@ export class SpeculativeOperationCoordinator {
 	async reconcileFinalCalls(calls: ReadonlyMap<string, AgentToolCall>): Promise<void> {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- discardStreamSession mutates the map during iteration
 		for (const toolCallId of [...this.#streamSessions.keys()]) {
+			if (!this.#canStart()) {
+				await this.close("request ended before speculative reconciliation");
+				return;
+			}
 			const finalCall = calls.get(toolCallId);
 			if (!finalCall) {
 				await this.discardStreamSession(toolCallId, "final outer tool call changed");
@@ -189,11 +208,14 @@ export class SpeculativeOperationCoordinator {
 
 	/** Host-gated permission for a stream session to start effectful work; denies without a host. */
 	async authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization> {
-		if (this.#closed) return { allowed: false, reason: "speculation coordinator is closed" };
+		if (!this.#canStart()) return { allowed: false, reason: "speculation request is no longer active" };
 		const host = this.config.host;
 		if (!host) return { allowed: false, reason: "host does not authorize speculative launches" };
 		try {
-			return await host.authorizeLaunch(context);
+			const authorization = await host.authorizeLaunch(context);
+			return this.#canStart()
+				? authorization
+				: { allowed: false, reason: "speculation request ended during authorization" };
 		} catch {
 			return { allowed: false, reason: "host launch authorization failed" };
 		}

@@ -12,6 +12,7 @@ import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
@@ -176,15 +177,15 @@ describe("summarization fold under the caller's admission", () => {
 
 	// Failure mode: the fold reads a refusal worded as a context overflow as the provider's, halves the window and
 	// sends the history again once the admission passes.
-	test.each([
-		["an overflow-looking Error", new Error(OVERFLOW)],
-		["an overflow-looking string", OVERFLOW],
-	])("ends the fold on a summary its admission refused with %s, replanning nothing", async (_, refusal) => {
+	test.each(
+		refusalRows(new Error(OVERFLOW), ["an overflow-looking Error", "an overflow-looking string", "undefined"]).slice(
+			0,
+			2,
+		),
+	)("ends the fold on a summary its admission refused with %s, replanning nothing", async (_, refusal) => {
 		const sent = spyAdmittedProvider();
-		let admissions = 0;
-		const beforeDispatch = () => {
-			if (++admissions === 1) throw refusal;
-		};
+		const admission = refusingAdmission(refusal);
+		const beforeDispatch = admission.beforeDispatch;
 		// One window, well above the smallest one worth replanning.
 		const history = turns(12);
 		let rejected: { error: unknown } | undefined;
@@ -194,7 +195,7 @@ describe("summarization fold under the caller's admission", () => {
 			rejected = { error };
 		});
 		expect(sent).toEqual([]);
-		expect(admissions).toBe(1);
+		expect(admission.calls()).toBe(1);
 		expect(rejected).toBeDefined();
 		expect(rejected?.error).toBe(refusal);
 		// A later explicit summary is a new operation.

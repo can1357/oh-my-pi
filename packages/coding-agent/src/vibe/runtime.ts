@@ -929,7 +929,7 @@ export class VibeSessionRegistry {
 			const live = registered?.session;
 			// Steer only into the run this turn drives; a settling turn is waiting out a continuation.
 			if (live?.isStreaming && !record.turn.settling) {
-				await live.steer(message, undefined, { attribution: "agent" });
+				await live.steer(message, undefined, { attribution: "agent", origin: "inside" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };
 			}

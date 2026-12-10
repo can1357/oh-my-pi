@@ -17,6 +17,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { createCodexModel } from "./helpers";
+import { refusalRows, refusingAdmission } from "./helpers/refusing-admission";
 import {
 	CHATGPT_BACKEND,
 	captureFetch,
@@ -464,21 +465,16 @@ describe("codex live steering under the request's admission", () => {
 
 	// Failure mode: a steer frame leaves without the request's admission, so the request goes on with input the
 	// admission would have refused.
-	it.each([
-		["an Error", new RangeError("publication withdrawn")],
-		["a string", "publication withdrawn"],
-	])(
+	it.each(refusalRows().slice(0, 2))(
 		"ends the request whose steer its admission refused with %s, sending no steer and keeping the input",
 		async (_, refusal) => {
 			installWaitingResponse();
 			const state: State = new Map();
 			const steering = oneShotSteering("use tabs");
 			const hello = user("Draft a plan");
-			let admissions = 0;
 			// The create is admitted; the steer, the request's next send, is refused.
-			const beforeDispatch = () => {
-				if (++admissions === 2) throw refusal;
-			};
+			const admission = refusingAdmission(refusal, 2);
+			const beforeDispatch = admission.beforeDispatch;
 			let rejected: { error: unknown } | undefined;
 			await admittedTurn(state, [hello], { liveSteering: steering.source, beforeDispatch }).catch(
 				(error: unknown) => {
@@ -486,7 +482,7 @@ describe("codex live steering under the request's admission", () => {
 				},
 			);
 			expect(steers()).toEqual([]);
-			expect(admissions).toBe(2);
+			expect(admission.calls()).toBe(2);
 			expect(creates()).toHaveLength(1);
 			expect(rejected).toBeDefined();
 			expect(rejected?.error).toBe(refusal);

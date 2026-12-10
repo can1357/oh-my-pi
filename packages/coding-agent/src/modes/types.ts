@@ -40,7 +40,7 @@ import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
+import type { DroppedPrompt, InputOrigin, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -123,6 +123,8 @@ export type YieldCompaction = ConversationPosition & {
 
 export type SubmittedUserInput = {
 	text: string;
+	/** Preserved from the actual producer through pending-input and main-loop dispatch. */
+	origin?: InputOrigin;
 	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
@@ -917,6 +919,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -1214,7 +1217,11 @@ export interface InteractiveModeContext {
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
+	): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
 	readonly sessionModes: ExtensionSessionModes;

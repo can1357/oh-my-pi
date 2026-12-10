@@ -4,6 +4,13 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 export * from "./helpers/queued-message-preparation";
 
+/** Resolves on the next macrotask, after already-queued promise jobs and I/O callbacks. */
+export function afterQueuedJobs(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
 /** Creates a Codex model whose provider policy enables Harmony leak mitigation. */
 export function createHarmonyMitigationModel(): Model<"openai-codex-responses"> {
 	return buildModel({

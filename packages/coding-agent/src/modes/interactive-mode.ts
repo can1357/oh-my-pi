@@ -119,6 +119,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
@@ -1442,7 +1443,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingPlanReview:
 		| {
 				request: PlanReviewRequestedEvent;
-				remote?: { choice: PlanReviewChoice; feedback?: string };
+				/** An extension's pick is outside only when it explicitly relays a person's choice. */
+				remote?: { choice: PlanReviewChoice; feedback?: string; origin?: InputOrigin };
 				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
 				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
 				/** A remote Save: writes the plan to its default file name; the review stays open. */
@@ -2941,7 +2943,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 				this.#pendingGoalContinuationTurns++;
 				this.onInputCallback!(
-					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
+					this.startPendingSubmission({
+						text: prompt,
+						customType: "goal-continuation",
+						display: false,
+						origin: "inside",
+					}),
 				);
 			} finally {
 				this.syncIdleMaintenanceView();
@@ -2999,7 +3006,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, origin: "inside" }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -3478,6 +3485,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -3491,6 +3499,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			origin: input.origin,
 			cancelled: false,
 			started: false,
 		};
@@ -5004,7 +5013,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	resolvePlanReview(
 		reviewId: string,
 		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
 	): boolean {
 		const pending = this.#pendingPlanReview;
 		const pick = this.#planReviewPick;
@@ -5024,7 +5033,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			pending.save();
 			return true;
 		}
-		pending.remote = { choice, feedback };
+		pending.remote = { choice, feedback, origin: input?.origin };
 		if (pick(choice)) return true;
 		pending.remote = undefined;
 		return false;
@@ -5305,6 +5314,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
+			/** A person's pick is outside; an extension's pick forwards only the origin it supplied. */
+			origin: InputOrigin | undefined;
 		},
 	): Promise<boolean> {
 		const previousPresentation = this.#planModePreviousToolPresentation ?? {
@@ -5416,13 +5427,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#hidePlanReview(options.reviewOwner);
 		// A turn queued during compaction may already run: queue the directive behind it as a follow-up.
 		if (this.session.isStreaming) {
-			await this.session.followUp(planModePrompt, undefined, { synthetic: true });
+			await this.session.followUp(planModePrompt, undefined, { synthetic: true, origin: options.origin });
 		} else {
 			try {
-				await this.session.prompt(planModePrompt, { synthetic: true });
+				await this.session.prompt(planModePrompt, { synthetic: true, origin: options.origin });
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await this.session.followUp(planModePrompt, undefined, { synthetic: true });
+				await this.session.followUp(planModePrompt, undefined, { synthetic: true, origin: options.origin });
 			}
 		}
 		return true;
@@ -5740,7 +5751,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
+			const options = { synthetic: true, origin: "outside" as const, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {
@@ -6233,6 +6244,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		if (this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
 		const remote = pending.remote;
+		// A local pick is the person's request; a remote extension pick forwards only its declared origin.
+		const pickOrigin: InputOrigin | undefined = remote ? remote.origin : "outside";
 		const closePlanReview = (): void => this.#hidePlanReview(pending);
 
 		if (choice === "execute" || choice === "compact" || choice === "keep") {
@@ -6267,6 +6280,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					compactBeforeExecute: choice === "compact",
 					executionModel,
 					reviewOwner: pending,
+					origin: pickOrigin,
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {
@@ -6281,11 +6295,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
 			try {
 				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement });
+					const input = this.startPendingSubmission({ text: refinement, origin: pickOrigin ?? "inside" });
 					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 					this.onInputCallback(input);
 				} else {
-					await this.session.prompt(refinement);
+					await this.session.prompt(refinement, { origin: pickOrigin ?? "inside" });
 					this.#planReviewAnnotationState.delete(annotationStateKey);
 				}
 			} catch (error) {

@@ -19,6 +19,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 afterEach(disposeTestSessions);
 
@@ -239,4 +241,42 @@ describe("AgentSession scheduled prompts", () => {
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
 	});
+});
+
+it("releases a refused cohort once when the person's scheduled prompt becomes due", async () => {
+	const retained = "scheduled retained request";
+	const scheduled = "scheduled explicit request";
+	const delivered = Promise.withResolvers<void>();
+	const { session, mock } = createTestSession({ mock: { handler: { content: ["answered"] } } });
+	await session.prompt("seed");
+	refuseFirstPreparation(session.agent, new RangeError("scheduled preparation refused"));
+	await session.followUp(retained);
+	await session.waitForIdle();
+	session.subscribe(event => {
+		if (
+			event.type === "message_end" &&
+			event.message.role === "user" &&
+			JSON.stringify(event.message.content).includes(scheduled)
+		) {
+			delivered.resolve();
+		}
+	});
+	session.scheduledPrompts.add(scheduled, Date.now() - 1);
+	session.scheduledPrompts.start();
+	await delivered.promise;
+	await session.waitForIdle();
+
+	expect(recordedUserMessages(session.messages, retained)).toBe(1);
+	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
+	expect(
+		requestsCarrying(
+			mock.calls.map(call => call.context),
+			scheduled,
+			true,
+		),
+	).toBeGreaterThan(0);
+	await session.prompt("later scheduled control", { origin: "outside" });
+	await session.waitForIdle();
+	expect(recordedUserMessages(session.messages, retained)).toBe(1);
+	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
 });

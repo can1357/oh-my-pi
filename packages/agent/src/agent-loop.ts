@@ -95,6 +95,7 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentOperationOwner,
 	AgentPreModelCallResult,
 	AgentTool,
 	AgentToolArgStream,
@@ -842,12 +843,15 @@ async function emitTurnEnd(
 	message: AgentMessage,
 	toolResults: ToolResultMessage[],
 	config: AgentLoopConfig,
+	owner: AgentOperationOwner,
 	signal?: AbortSignal,
 	context?: Omit<AgentTurnEndContext, "message" | "toolResults">,
 	runHookOnAbortedMessage = false,
 ): Promise<void> {
+	owner.complete();
 	stream.push({ type: "turn_end", message, toolResults });
 	config.onTurnEndEmitted?.();
+	owner.complete();
 	const terminalYield = signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON;
 	const isAbortedOrError =
 		message.role === "assistant" && (message.stopReason === "aborted" || message.stopReason === "error");
@@ -859,6 +863,7 @@ async function emitTurnEnd(
 		willContinue: false,
 		...context,
 	});
+	owner.complete();
 }
 
 function createGateStopMessage(model: Model, reason: string | undefined): AssistantMessage {
@@ -1236,7 +1241,9 @@ function endAgentStream(
 	newMessages: AgentMessage[],
 	telemetry: AgentTelemetry | undefined,
 	stepCount: number,
+	owner: AgentOperationOwner,
 ): void {
+	owner.complete();
 	stream.push(buildAgentEndEvent(newMessages, telemetry, stepCount));
 	stream.end(newMessages);
 }
@@ -1326,6 +1333,27 @@ async function runLoopBody(
 		armDeadline();
 		signal = signal ? AbortSignal.any([signal, deadlineAbortController.signal]) : deadlineAbortController.signal;
 	}
+	let runRefusal = config.runRefusal;
+	if (!runRefusal) {
+		const refused = new AbortController();
+		const onRefusal = config.onDispatchRefusal;
+		runRefusal = Object.assign(
+			createDispatchRefusalRecord(error => {
+				refused.abort(error);
+				onRefusal?.(error);
+			}),
+			{ refusalSignal: refused.signal },
+		);
+	}
+	const record = runRefusal;
+	const operationSignal = signal ? AbortSignal.any([signal, record.refusalSignal]) : record.refusalSignal;
+	let active = true;
+	// One captured authority governs final outcomes and starts. Already-running ordinary tools keep their own signals.
+	const owner: AgentOperationOwner = {
+		signal: operationSignal,
+		canStart: () => active && !record.refusal && !operationSignal.aborted,
+		complete: record.throwIfRefused,
+	};
 
 	const softRequirementState = config.softToolRequirementState ?? { escalations: 0 };
 	let preserveSoftRequirementState = false;
@@ -1342,7 +1370,7 @@ async function runLoopBody(
 	let liveDeferred: AgentMessage[] = [];
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		// A refusal the run accepted before the cancellation stays its outcome: the turn ends as refused, not here.
-		if (!signal?.aborted || !config.isUndeliveredQueuedMessage || config.runRefusal?.refusal) return false;
+		if (!signal?.aborted || !config.isUndeliveredQueuedMessage || record.refusal) return false;
 		preparation?.end("aborted", messages.length);
 		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
 		for (const list of [currentContext.messages, newMessages]) {
@@ -1357,15 +1385,15 @@ async function runLoopBody(
 		);
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
-		await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		await emitTurnEnd(stream, currentContext, aborted, [], config, owner, signal, { willContinue: false });
+		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 		return true;
 	};
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
 			emitInputMessages(stream, messagesToEmit);
-			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+			endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 			return;
 		}
 		// Check for steering messages at start (user may have typed while waiting).
@@ -1378,6 +1406,7 @@ async function runLoopBody(
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 			stream.push({ type: "turn_start" });
 			emitInputMessages(stream, messagesToEmit);
+			record.throwIfRefused();
 			throw error;
 		}
 		let harmonyRetryAttempt = 0;
@@ -1415,6 +1444,7 @@ async function runLoopBody(
 				signal,
 				stream,
 				config,
+				owner,
 				telemetry,
 				invokeAgentSpan,
 				[],
@@ -1429,7 +1459,7 @@ async function runLoopBody(
 				stream,
 				executionResult.additionalContext,
 			);
-			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
+			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, owner, signal, {
 				willContinue: !isDeadlineExceeded(config.deadline),
 				unresolvedToolCallIds: executionResult.unresolvedToolCallIds,
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
@@ -1439,7 +1469,7 @@ async function runLoopBody(
 			// A tool hook may mark its completed result as terminal (e.g. subagent
 			// yield) — same stop-before-next-model-call rule as the main loop.
 			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 		}
@@ -1452,7 +1482,7 @@ async function runLoopBody(
 			while (hasMoreToolCalls || pendingMessages.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
 					emitInputMessages(stream, messagesToEmit);
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 				// Park at the turn boundary while the process-wide pause gate is
@@ -1496,7 +1526,7 @@ async function runLoopBody(
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
 					prep.laps.lap("syncContextMs");
-					config.runRefusal?.throwIfRefused();
+					owner.complete();
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 
 					if (!directiveResolvedForTurn) {
@@ -1527,12 +1557,12 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
-					config.runRefusal?.throwIfRefused();
+					owner.complete();
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					prep.laps.lap("beforeModelCallMs");
-					config.runRefusal?.throwIfRefused();
+					owner.complete();
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					prep.end("failed", turnMessages.length);
@@ -1541,6 +1571,7 @@ async function runLoopBody(
 						emitTurnInputs();
 						turnOpen = true;
 					}
+					record.throwIfRefused();
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1559,6 +1590,7 @@ async function runLoopBody(
 							stream.push({ type: "turn_start" });
 							emitInputMessages(stream, turnMessages);
 							turnOpen = true;
+							record.throwIfRefused();
 							throw error;
 						}
 					}
@@ -1575,6 +1607,7 @@ async function runLoopBody(
 							stopMessage,
 							[],
 							config,
+							owner,
 							signal,
 							{ willContinue: false },
 							true,
@@ -1582,7 +1615,7 @@ async function runLoopBody(
 						turnOpen = false;
 					}
 					preserveSoftRequirementState = !signal?.aborted;
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 
@@ -1595,9 +1628,7 @@ async function runLoopBody(
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
 				let inputsEmitted = false;
-				// The model call's refusal record, read before any automatic retry of the call: the run's own when the run
-				// keeps one, so a refusal any channel of the run accepts ends this call too.
-				const record = config.runRefusal ?? createDispatchRefusalRecord(config.onDispatchRefusal);
+				// Every call shares the captured run authority, including low-level loops without an Agent host.
 				try {
 					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await streamAssistantResponse(
@@ -1609,6 +1640,7 @@ async function runLoopBody(
 						invokeAgentSpan,
 						stepCounter,
 						record,
+						owner,
 						streamFn,
 						harmonyRetryAttempt,
 						hostToolChoice,
@@ -1722,19 +1754,17 @@ async function runLoopBody(
 					errorMessage: string | undefined,
 					status: "aborted" | "skipped" | "error",
 				): ToolResultMessage => {
-					const result = createAbortedToolResult(
+					return appendUnexecutedToolResult(
 						toolCall,
 						stream,
+						currentContext,
+						config,
+						telemetry,
 						reason,
 						errorMessage,
-						config.transformToolResult,
+						status,
+						result => newMessages.push(result),
 					);
-					currentContext.messages.push(result);
-					newMessages.push(result);
-					// No execute_tool span starts for a placeholder result. Mirror the collector entry so the run's
-					// tool counters and `coverage.toolsInvoked` reflect what the user saw on the wire.
-					recordSkippedTool(telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status });
-					return result;
 				};
 
 				if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -1765,11 +1795,12 @@ async function runLoopBody(
 						);
 						toolResults.push(result);
 					}
-					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
+					await emitTurnEnd(stream, currentContext, message, toolResults, config, owner, signal, {
+						willContinue: false,
+					});
 					turnOpen = false;
 
-					stream.push(buildAgentEndEvent(newMessages, telemetry, stepCounter.count));
-					stream.end(newMessages);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 
@@ -1869,6 +1900,7 @@ async function runLoopBody(
 						signal,
 						stream,
 						config,
+						owner,
 						telemetry,
 						invokeAgentSpan,
 						[...liveAccepted, ...liveDeferred],
@@ -1953,7 +1985,7 @@ async function runLoopBody(
 					hasMoreToolCalls = true;
 				}
 
-				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
+				await emitTurnEnd(stream, currentContext, message, toolResults, config, owner, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
@@ -1961,7 +1993,7 @@ async function runLoopBody(
 				turnOpen = false;
 
 				if (isDeadlineExceeded(config.deadline)) {
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 				// On external abort (user interrupt), leave the steering queue intact: the
@@ -2008,7 +2040,7 @@ async function runLoopBody(
 			}
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 
@@ -2018,7 +2050,7 @@ async function runLoopBody(
 			yieldLaps.lap("beforeYieldMs");
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 			// Skip queue drains when externally aborted (same stranding hazard as above).
@@ -2048,8 +2080,9 @@ async function runLoopBody(
 			break;
 		}
 
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 	} finally {
+		active = false;
 		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
 			softRequirementState.id = undefined;
@@ -2272,6 +2305,7 @@ async function streamAssistantResponse(
 	invokeAgentSpan: Span | undefined,
 	stepCounter: StepCounter,
 	record: DispatchRefusalRecord,
+	owner: AgentOperationOwner,
 	streamFn?: StreamFn,
 	harmonyRetryAttempt = 0,
 	hostToolChoice?: ToolChoice,
@@ -2307,15 +2341,9 @@ async function streamAssistantResponse(
 	const promptToolAbortController = ownedDialect ? new AbortController() : undefined;
 	// The run's refusal ends this call at once, whatever the provider sends after it: it aborts the call's private
 	// provider work (never the caller's signal) and ends the wait for the provider's next event with the refusal.
-	const refusalSignal = config.runRefusal?.refusalSignal;
-	const raceSignal =
-		requestSignal && refusalSignal
-			? AbortSignal.any([requestSignal, refusalSignal])
-			: (requestSignal ?? refusalSignal);
+	const raceSignal = requestSignal ? AbortSignal.any([requestSignal, owner.signal]) : owner.signal;
 	const finalRequestSignal = promptToolAbortController
-		? raceSignal
-			? AbortSignal.any([raceSignal, promptToolAbortController.signal])
-			: promptToolAbortController.signal
+		? AbortSignal.any([raceSignal, promptToolAbortController.signal])
 		: raceSignal;
 	// The credential is chosen for the tier this request will ask for.
 	const requestApiKey = withRequestServiceTier(
@@ -2421,6 +2449,7 @@ async function streamAssistantResponse(
 		for (const { result } of cursorToolResults) context.messages.push(result);
 		const additionalContext = joinAdditionalContext(cursorToolResults.map(entry => entry.additionalContext));
 		if (additionalContext !== undefined) context.messages.push(createAdditionalContextMessage(additionalContext));
+		owner.complete();
 	};
 
 	const finishChat = async (message: AssistantMessage): Promise<void> => {
@@ -2431,14 +2460,27 @@ async function streamAssistantResponse(
 			responseHeaders: capturedHeaders,
 			baseUrl: model.baseUrl,
 		});
+		if (record.refusal) {
+			// The assistant was already published before its terminal hook ran. Pair its unstarted calls before
+			// completion restores the refusal; the caller must not lose those results when the call cannot return.
+			for (const toolCall of message.content) {
+				if (toolCall.type !== "toolCall" || (toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
+					continue;
+				}
+				if (cursorToolResults.some(entry => entry.result.toolCallId === toolCall.id)) continue;
+				appendUnexecutedToolResult(toolCall, stream, context, config, telemetry, "aborted", undefined, "aborted");
+			}
+		}
+		owner.complete();
 	};
 
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
+		const result = await runInActiveSpan(chatSpan, async () => {
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			owner.complete();
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
@@ -2494,7 +2536,7 @@ async function streamAssistantResponse(
 			const speculationConfig =
 				config.speculativeToolExecution?.enabled === true ? config.speculativeToolExecution : undefined;
 			const speculationCoordinator = speculationConfig
-				? new SpeculativeOperationCoordinator(speculationConfig)
+				? new SpeculativeOperationCoordinator(speculationConfig, owner)
 				: undefined;
 			const speculationPlansFromStream =
 				!config.transformAssistantMessage || config.transformAssistantMessagePreservesToolCalls === true;
@@ -2600,13 +2642,14 @@ async function streamAssistantResponse(
 						// actually dispatch. The same gate keeps stream sessions from reaching
 						// dispatch for truncated, expired, or soft-tool-rejected turns.
 						const finalToolCallsCanDispatch =
+							owner.canStart() &&
 							!requestSignal?.aborted &&
 							(canDispatchFinalToolCalls?.(finalMessage) ??
 								(finalMessage.stopReason !== "error" &&
 									finalMessage.stopReason !== "aborted" &&
 									finalMessage.stopReason !== "length"));
 						const preparedDispatch = finalToolCallsCanDispatch
-							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
+							? await prepareToolCallDispatch(finalMessage, context, config, owner, requestSignal)
 							: undefined;
 						if (preparedDispatch?.size) {
 							preparedDispatchByMessage.set(finalMessage, preparedDispatch);
@@ -2616,7 +2659,12 @@ async function streamAssistantResponse(
 								await speculationCoordinator.close("final message cannot reach tool dispatch");
 							} else {
 								await speculationCoordinator.reconcileFinalCalls(
-									speculativeFinalCalls(finalMessage, preparedDispatch, config.transformToolCallArguments),
+									speculativeFinalCalls(
+										finalMessage,
+										preparedDispatch,
+										config.transformToolCallArguments,
+										owner,
+									),
 								);
 								speculationCoordinator.attach(finalMessage);
 							}
@@ -2725,7 +2773,12 @@ async function streamAssistantResponse(
 						case "toolcall_delta":
 						case "toolcall_end":
 							if (partialMessage) {
-								if (event.type === "toolcall_start" && speculationCoordinator && speculationPlansFromStream) {
+								if (
+									event.type === "toolcall_start" &&
+									speculationCoordinator &&
+									speculationPlansFromStream &&
+									owner.canStart()
+								) {
 									// Stream sessions plan from pre-transform arguments: with a
 									// transformer that may rewrite calls, the authoritative call may
 									// differ, so any speculative work started from the original would
@@ -2739,7 +2792,10 @@ async function streamAssistantResponse(
 												parentToolCallId: toolCall.id,
 											});
 											if (session) {
-												if (!speculationCoordinator.registerStreamSession(toolCall.id, session)) {
+												if (
+													!owner.canStart() ||
+													!speculationCoordinator.registerStreamSession(toolCall.id, session)
+												) {
 													await session.discard("stream speculation coordinator rejected session");
 												}
 											}
@@ -2865,13 +2921,14 @@ async function streamAssistantResponse(
 				trailing = snapshotAssistantMessage(trailing);
 				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
+					owner.canStart() &&
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
 						(trailing.stopReason !== "error" &&
 							trailing.stopReason !== "aborted" &&
 							trailing.stopReason !== "length"));
 				const preparedDispatch = finalToolCallsCanDispatch
-					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
+					? await prepareToolCallDispatch(trailing, context, config, owner, requestSignal)
 					: undefined;
 				if (preparedDispatch?.size) {
 					preparedDispatchByMessage.set(trailing, preparedDispatch);
@@ -2881,7 +2938,7 @@ async function streamAssistantResponse(
 						await speculationCoordinator.close("final message cannot reach tool dispatch");
 					} else {
 						await speculationCoordinator.reconcileFinalCalls(
-							speculativeFinalCalls(trailing, preparedDispatch, config.transformToolCallArguments),
+							speculativeFinalCalls(trailing, preparedDispatch, config.transformToolCallArguments, owner),
 						);
 						speculationCoordinator.attach(trailing);
 					}
@@ -2906,6 +2963,8 @@ async function streamAssistantResponse(
 				throw error;
 			}
 		});
+		owner.complete();
+		return result;
 	} catch (err) {
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
@@ -3344,6 +3403,7 @@ async function prepareToolCallDispatch(
 	assistantMessage: AssistantMessage,
 	context: AgentContext,
 	config: AgentLoopConfig,
+	owner: AgentOperationOwner,
 	signal: AbortSignal | undefined,
 ): Promise<Map<string, PreparedToolCall>> {
 	const { resolveFallbackTool, suggestFallbackToolNames, intentTracing, beforeToolCall } = config;
@@ -3354,6 +3414,7 @@ async function prepareToolCallDispatch(
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (!owner.canStart()) break;
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`recal`, a mis-separated MCP name)
 		// that providers reject when replayed as a function-call name.
@@ -3403,6 +3464,7 @@ async function prepareToolCallDispatch(
 		if (observableArgs === undefined) continue;
 		entry.args = observableArgs;
 		if (!beforeToolCall || !tool) continue;
+		if (!owner.canStart()) break;
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
@@ -3470,9 +3532,11 @@ function speculativeFinalCalls(
 	assistantMessage: AssistantMessage,
 	preparedDispatch: ReadonlyMap<string, PreparedToolCall>,
 	transformToolCallArguments: AgentLoopConfig["transformToolCallArguments"],
+	owner: AgentOperationOwner,
 ): Map<string, AgentToolCall> {
 	const calls = new Map<string, AgentToolCall>();
 	for (const content of assistantMessage.content) {
+		if (!owner.canStart()) break;
 		if (content.type !== "toolCall" || (content as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
 			continue;
 		}
@@ -3507,6 +3571,7 @@ async function executeToolCalls(
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	config: AgentLoopConfig,
+	owner: AgentOperationOwner,
 	telemetry: AgentTelemetry | undefined,
 	invokeAgentSpan: Span | undefined,
 	// Steering the provider took off the queue during the response that emitted
@@ -3570,7 +3635,7 @@ async function executeToolCalls(
 	// that bypassed the streamed path is prepared here instead.
 	const preparedDispatch =
 		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		(await prepareToolCallDispatch(assistantMessage, currentContext, config, owner, signal));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {
@@ -3648,6 +3713,7 @@ async function executeToolCalls(
 	};
 
 	const isToolAborted = (record: (typeof records)[number]): boolean =>
+		!owner.canStart() ||
 		signal?.aborted === true ||
 		(record.signal.aborted && !(record.handlesToolInterrupt && record.signal.reason === TOOL_INTERRUPT_ABORT_REASON));
 
@@ -3804,9 +3870,10 @@ async function executeToolCalls(
 		// Park before starting this tool while the process-wide pause gate is
 		// engaged. Tools already executing are unaffected (pausing never aborts);
 		// a batch interrupted mid-pause unwinds via the signal checks below.
-		while (agentPauseGate.paused && !record.signal.aborted) {
+		const pauseSignal = agentPauseGate.paused ? AbortSignal.any([record.signal, owner.signal]) : undefined;
+		while (agentPauseGate.paused && !isToolAborted(record)) {
 			refreshPauseState();
-			await agentPauseGate.waitUntilResumed(record.signal);
+			await agentPauseGate.waitUntilResumed(pauseSignal);
 		}
 		config.onPauseChange?.(false);
 
@@ -3814,7 +3881,11 @@ async function executeToolCalls(
 		const transformResult = (result: AgentToolResult<unknown>): AgentToolResult<unknown> =>
 			transformToolResult ? transformToolResult(result, toolCall.name) : result;
 		const abortedResult = (): AgentToolResult<unknown> =>
-			transformResult(createToolSignalAbortedResult(signal?.aborted ? signal : record.signal));
+			transformResult(
+				createToolSignalAbortedResult(
+					signal?.aborted ? signal : record.signal.aborted ? record.signal : owner.signal,
+				),
+			);
 		// Validation (and the beforeToolCall hook) ran in the prepare phase; a
 		// failure recorded there surfaces here at the record's scheduled slot so
 		// result emission keeps batch order.
@@ -4299,6 +4370,27 @@ export function createSyntheticToolResultMessage(
 		isError: true,
 		timestamp: Date.now(),
 	};
+}
+
+/** Append and account for a call that never executed, preserving any per-consumer append before telemetry. */
+function appendUnexecutedToolResult(
+	toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	context: AgentContext,
+	config: AgentLoopConfig,
+	telemetry: AgentTelemetry | undefined,
+	reason: "aborted" | "error" | "skipped" | "length",
+	errorMessage: string | undefined,
+	status: "aborted" | "skipped" | "error",
+	appendNewMessage?: (result: ToolResultMessage) => void,
+): ToolResultMessage {
+	const result = createAbortedToolResult(toolCall, stream, reason, errorMessage, config.transformToolResult);
+	context.messages.push(result);
+	appendNewMessage?.(result);
+	// No execute_tool span starts for a placeholder result. Mirror the collector entry so the run's
+	// tool counters and `coverage.toolsInvoked` reflect what the user saw on the wire.
+	recordSkippedTool(telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status });
+	return result;
 }
 
 /**

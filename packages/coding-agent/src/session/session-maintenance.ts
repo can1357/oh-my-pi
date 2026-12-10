@@ -6570,6 +6570,7 @@ export class SessionMaintenance {
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const memoryRefusal = options.memoryRefusal ?? createDispatchRefusalRecord();
+		options = { ...options, memoryRefusal };
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -6696,7 +6697,6 @@ export class SessionMaintenance {
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(reason, willRetry, {
 				...options,
-				memoryRefusal,
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: true,
 				fallbackFromMethod: options.fallbackFromMethod ?? method,
@@ -6721,7 +6721,6 @@ export class SessionMaintenance {
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(reason, willRetry, {
 				...options,
-				memoryRefusal,
 				methodIndex: methodIndex + 1,
 				fallbackFromMethod: options.fallbackFromMethod ?? method,
 			});
@@ -7067,7 +7066,6 @@ export class SessionMaintenance {
 					);
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
-						memoryRefusal,
 						methodIndex: methodIndex + 1,
 					});
 				}
@@ -7257,7 +7255,6 @@ export class SessionMaintenance {
 					);
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
-						memoryRefusal,
 						methodIndex: methodIndex + 1,
 					});
 				}
@@ -7577,7 +7574,6 @@ export class SessionMaintenance {
 				if (laterUsable) {
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
-						memoryRefusal,
 						methodIndex: methodIndex + 1,
 					});
 				}
@@ -7633,7 +7629,8 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const errorMessage = error instanceof Error ? error.message : "compaction failed";
+			const errorMessage =
+				error instanceof Error ? error.message : error === undefined ? "compaction failed" : String(error);
 			const contextErrorMessage =
 				reason === "overflow"
 					? `Context overflow recovery failed: ${errorMessage}`
@@ -7658,7 +7655,6 @@ export class SessionMaintenance {
 				);
 				return await this.runAutoCompaction(reason, willRetry, {
 					...options,
-					memoryRefusal,
 					methodIndex: methodIndex + 1,
 				});
 			}

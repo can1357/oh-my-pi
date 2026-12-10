@@ -190,8 +190,8 @@ export interface DispatchRefusalFence extends DispatchRefusalRecord {
  * pass through the root as well, before `admit` or after it: their refusal is the request's, recorded and told as
  * `admit`'s is, a throw once `signal` aborted is that cancellation, and after a refusal none of them is called again.
  * The refusal observers that transport kept hear the refusal the root recorded, each time the root throws it, and
- * never that cancellation. A root over another root's admission (a lower owner's fence over its owner's) runs them
- * through that root too, as `admit` reports its own refusal to it.
+ * never that cancellation. A root over another root's admission (a lower owner's fence over its owner's) records
+ * the ancestor's accepted refusal before interpreting cancellation, for its own admission and retained admissions.
  */
 export function createDispatchRefusalFence(
 	admit: () => void,
@@ -204,32 +204,28 @@ export function createDispatchRefusalFence(
 		onRefusal?.(error);
 	});
 	const outer = rootOf(admit);
-	const run = (
-		admission: () => void,
-		through: RootAdmission | undefined,
-		accepted: ((error: unknown) => void) | undefined,
-	): void => {
+	const run = (admission: () => void, accepted: ((error: unknown) => void) | undefined): void => {
 		const recorded = record.refusal;
 		if (recorded) {
 			tellRefusal(accepted, recorded.error);
 			throw recorded.error;
 		}
 		try {
-			if (through) through(admission);
+			if (outer) outer(admission, record.refuse);
 			else admission();
 		} catch (error) {
-			// Cancellation that came first wins: nothing is recorded, and no observer hears of it.
-			if (signal?.aborted) throw signal.reason;
+			// An ancestor's accepted refusal was recorded before its abort reaches this descendant.
+			if (!record.refusal && signal?.aborted) throw signal.reason;
 			record.refuse(error);
-			tellRefusal(accepted, error);
-			throw error;
+			const original = record.outcome(error);
+			tellRefusal(accepted, original);
+			throw original;
 		}
 	};
-	const beforeDispatch: Admission = () => run(admit, undefined, undefined);
+	const beforeDispatch: Admission = () => run(admit, undefined);
 	beforeDispatch[WRAPPED_ADMISSION] = admit;
 	beforeDispatch[REQUEST_ROOT] = (admission, accepted) => {
-		if (admission === beforeDispatch) run(admit, undefined, accepted);
-		else run(admission, outer, accepted);
+		run(admission === beforeDispatch ? admit : admission, accepted);
 	};
 	// Built on first read, which every root that reads it does before its first admission: a root that never reads it
 	// keeps no listener on the caller's signal.

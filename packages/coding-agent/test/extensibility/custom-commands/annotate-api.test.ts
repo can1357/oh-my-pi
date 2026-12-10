@@ -22,6 +22,9 @@ import { createResolvedReviewTarget } from "@oh-my-pi/pi-coding-agent/extensibil
 import type { SendUserMessageOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "../../../src/ui/theme/service";
+import { refuseFirstPreparation } from "../../../../agent/test/helpers";
+import { hold, recordedUserMessages, requestsCarrying } from "../../helpers/queued-message-fixtures";
+import { createTestSession, disposeTestSessions } from "../../helpers/t-agent-session-7";
 
 const DIFF = `diff --git a/src/value.ts b/src/value.ts
 --- a/src/value.ts
@@ -76,6 +79,8 @@ beforeAll(() => {
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+afterEach(disposeTestSessions);
 
 describe("annotations API: submit", () => {
 	it("quotes the addressed source line and pastes the same feedback /annotate would", async () => {
@@ -398,4 +403,101 @@ describe("annotations API: open", () => {
 		expect(await scoped.annotations.open({ source: { kind: "text", text: "line" } })).toBeUndefined();
 		expect(scopedCustom).toHaveBeenCalledTimes(1);
 	});
+});
+
+describe("annotation delivery release authority", () => {
+	for (const kind of ["text", "diff"] as const) {
+		for (const busy of [false, true]) {
+			it.each(["open", "submit"] as const)(
+				`${kind} %s delivery ${busy ? "behind a running turn" : "while idle"} releases only operator input`,
+				async action => {
+					const retained = "annotation retained request";
+					const note = "annotation closure feedback";
+					const wake = hold();
+					const { session, sessionManager, mock } = createTestSession({
+						responses: [{ content: ["seeded"] }, ...(busy ? [wake.response] : [])],
+						mock: { handler: { content: ["answered"] } },
+					});
+					await session.prompt("seed");
+					refuseFirstPreparation(session.agent, new RangeError("annotation preparation refused"));
+					await session.followUp(retained);
+					await session.waitForIdle();
+					const waking = busy
+						? session.sendCustomMessage(
+								{ customType: "annotation-wake", content: "unrelated wake", display: false },
+								{ triggerTurn: true },
+							)
+						: Promise.resolve();
+					const ctx = {
+						mode: "tui",
+						hasUI: true,
+						cwd: process.cwd(),
+						sessionManager,
+						isIdle: () => !session.isStreaming,
+						ui: { supportsEditor: true, pasteToEditor: vi.fn(), notify: vi.fn() },
+					} as unknown as AnnotationContext;
+					let delivery: Promise<unknown> = Promise.resolve();
+					const api = createAnnotationsAPI(
+						() => ctx,
+						(text, options) => {
+							delivery = session.sendUserMessage(text, options);
+						},
+					);
+					try {
+						if (busy) await wake.reached;
+						if (action === "open" && kind === "text") {
+							spyOn(fullscreen, "showTextReviewOverlay").mockResolvedValue({
+								action: "paste",
+								annotations: [{ scope: "text", note }],
+							});
+						} else if (action === "open") {
+							spyOn(fullscreen, "showCodeReviewOverlay").mockResolvedValue({
+								action: "review",
+								annotations: [{ scope: "file", path: "src/value.ts", occurrence: 1, note }],
+							});
+						}
+						const source =
+							kind === "text"
+								? { kind: "text" as const, text: "reviewed line" }
+								: { kind: "diff" as const, diff: DIFF };
+						if (action === "open") {
+							await api.open({ source, deliver: "send" });
+						} else if (kind === "text") {
+							await api.submit({
+								source: { kind: "text", text: "reviewed line" },
+								notes: [{ note }],
+								deliver: "send",
+							});
+						} else {
+							await api.submit({
+								source: { kind: "diff", diff: DIFF },
+								notes: [{ path: "src/value.ts", note }],
+								deliver: "send",
+							});
+						}
+						wake.release();
+						await delivery;
+						await waking;
+						await session.waitForIdle();
+
+						expect(recordedUserMessages(session.messages, retained)).toBe(action === "open" ? 1 : 0);
+						expect(
+							requestsCarrying(
+								mock.calls.map(call => call.context),
+								note,
+								true,
+							),
+						).toBeGreaterThan(0);
+						await session.prompt("later outside annotation request", { origin: "outside" });
+						await session.waitForIdle();
+						expect(recordedUserMessages(session.messages, retained)).toBe(1);
+					} finally {
+						wake.release();
+						await delivery;
+						await waking;
+					}
+				},
+			);
+		}
+	}
 });

@@ -460,7 +460,7 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior, origin: input.origin });
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
@@ -473,6 +473,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				origin: input.origin,
 			});
 		} else {
 			let forwarded = false;
@@ -483,6 +484,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					origin: input.origin,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

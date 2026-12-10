@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentContext,
@@ -11,10 +11,23 @@ import type {
 	AgentToolContext,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { LiveSteerClaim, LiveSteering, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessageEvent,
+	LiveSteerClaim,
+	LiveSteering,
+	Message,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { createHarmonyMitigationModel, createUserMessage, gate, refuseFirstPreparation } from "./helpers";
+import { refusalRows } from "../../ai/test/helpers/refusing-admission";
+import {
+	createAssistantMessage,
+	createHarmonyMitigationModel,
+	createUserMessage,
+	gate,
+	refuseFirstPreparation,
+} from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
 function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -300,11 +313,7 @@ describe("agent loop live steering", () => {
 
 describe("live steering a refused request touched", () => {
 	/** Each value a request's admission can refuse with, and the error text the refused run ends with. */
-	const REFUSALS: [string, unknown, string][] = [
-		["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
-		["a string", "publication withdrawn", "publication withdrawn"],
-		["undefined", undefined, "undefined"],
-	];
+	const REFUSALS = refusalRows();
 
 	type FirstCall = (live: LiveSteering, signal: AbortSignal, options: SimpleStreamOptions) => Promise<MockResponse>;
 
@@ -739,6 +748,347 @@ describe("live steering a refused request touched", () => {
 		await expectWithheld(agent, mock, steer, "publication withdrawn");
 		await expectTakenOnce(agent, mock, steer);
 	});
+
+	/**
+	 * Leaves a live claim's preparation pending while the provider finishes. The finalizer and preparation
+	 * gates are independent: the test chooses which terminal owner wins before releasing either one.
+	 */
+	function finalizingResponse(
+		answer: MockResponse,
+		refusal: unknown,
+		path: "terminal event" | "trailing result" = "terminal event",
+		finalizer: "telemetry" | "cursor result" | "none" = "telemetry",
+		tools?: AgentTool[],
+	) {
+		const preparing = gate();
+		const finalizing = gate();
+		const opened = Promise.withResolvers<void>();
+		const runs: string[] = [];
+		let claiming: Promise<unknown> | undefined;
+		let cursorResult: Promise<unknown> | undefined;
+		let first = true;
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					opened.resolve();
+					await live.wait(signal);
+					claiming = live.claim(signal);
+					await preparing.entered;
+					if (finalizer === "cursor result") {
+						cursorResult = Promise.resolve(
+							options?.cursorOnToolResult?.({
+								role: "toolResult",
+								toolCallId: "cursor-completed",
+								toolName: "server-tool",
+								content: [{ type: "text", text: "already completed" }],
+								isError: false,
+								timestamp: Date.now(),
+							}),
+						);
+					}
+					return answer;
+				},
+			],
+			handler: { content: ["answered"] },
+		});
+		const streamFn: StreamFn = async (model, context, options) => {
+			const response = await mock.stream(model, context, options);
+			if (!first || path === "terminal event") {
+				first = false;
+				return response;
+			}
+			first = false;
+			// Some providers end iteration without a terminal event and supply the final message only via result().
+			const trailing = new AssistantMessageEventStream();
+			trailing.result = () => response.result();
+			trailing[Symbol.asyncIterator] = async function* (): AsyncGenerator<AssistantMessageEvent> {
+				for await (const event of response) {
+					if (event.type !== "done" && event.type !== "error") yield event;
+				}
+			};
+			return trailing;
+		};
+		const agent = new Agent({
+			initialState: { model: mock.model, tools: tools ?? [probeTool(runs)] },
+			convertToLlm,
+			streamFn,
+			telemetry: finalizer === "telemetry" ? { onChatUsage: finalizing.wait } : undefined,
+			cursorOnToolResult:
+				finalizer === "cursor result"
+					? async () => {
+							await finalizing.wait();
+							return undefined;
+						}
+					: undefined,
+		});
+		refuseFirstPreparation(agent, refusal, { before: preparing.wait });
+		const settlePreparation = async () => {
+			preparing.release();
+			await claiming;
+		};
+		return { agent, mock, runs, opened, finalizing, settlePreparation, cursorResult: () => cursorResult };
+	}
+
+	const FINAL_RESULTS: [string, MockResponse][] = [
+		["provider error", PROVIDER_ERROR],
+		["aborted", { stopReason: "aborted", errorMessage: "provider stopped" }],
+		["stop", { content: ["finished"] }],
+		["tool use", PROBE_CALL],
+	];
+	for (const path of ["terminal event", "trailing result"] as const) {
+		for (const finalizer of ["telemetry", "cursor result"] as const) {
+			for (const [shape, answer] of FINAL_RESULTS) {
+				it.each(REFUSALS)(
+					`keeps %s accepted during ${finalizer} finalization of a ${shape} ${path}`,
+					async (_, refusal, text) => {
+						const fixture = finalizingResponse(answer, refusal, path, finalizer);
+						const { agent, mock, runs, opened, finalizing, settlePreparation } = fixture;
+						let refusalAccepted = false;
+						const ordinaryCompletionsAfterRefusal: AgentMessage[] = [];
+						let stopHooks = 0;
+						agent.setOnTurnEnd(() => void stopHooks++);
+						agent.subscribe(event => {
+							if (
+								refusalAccepted &&
+								event.type === "message_end" &&
+								event.message.role === "assistant" &&
+								!event.message.errorDispatchRefused
+							) {
+								ordinaryCompletionsAfterRefusal.push(event.message);
+							}
+						});
+						const running = agent.prompt("start");
+						await opened.promise;
+						const steer = createUserMessage("use tabs");
+						agent.steer(steer);
+						await finalizing.entered;
+						// Drain the runnable microtasks: the only unfinished provider work is the cursor-result join.
+						const checkpoint = Promise.withResolvers<void>();
+						setImmediate(checkpoint.resolve);
+						await checkpoint.promise;
+						await settlePreparation();
+						refusalAccepted = true;
+						finalizing.release();
+						await running;
+						await fixture.cursorResult();
+
+						expect(ordinaryCompletionsAfterRefusal).toEqual([]);
+						expect(stopHooks).toBe(0);
+						expect(runs).toEqual([]);
+						expect(agent.state.isStreaming).toBe(false);
+						await expectWithheld(agent, mock, steer, text);
+						await expectTakenOnce(agent, mock, steer);
+					},
+				);
+			}
+		}
+	}
+
+	it.each(REFUSALS)("does not attach a preparation's late %s to the successor run", async (_, refusal) => {
+		const preparing = gate();
+		const successor = gate();
+		const firstOpened = Promise.withResolvers<void>();
+		let claiming: Promise<unknown> | undefined;
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					firstOpened.resolve();
+					await live.wait(signal);
+					claiming = live.claim(signal);
+					await preparing.entered;
+					return PROVIDER_ERROR;
+				},
+				async () => {
+					await successor.wait();
+					return { content: ["successor answered"] };
+				},
+			],
+		});
+		const agent = new Agent({ initialState: { model: mock.model }, convertToLlm, streamFn: mock.stream });
+		refuseFirstPreparation(agent, refusal, { before: preparing.wait });
+		const firstRun = agent.prompt("start");
+		await firstOpened.promise;
+		agent.steer(createUserMessage("late preparation"));
+		await preparing.entered;
+		await firstRun;
+		const nextRun = agent.prompt("next");
+		await successor.entered;
+		preparing.release();
+		await claiming;
+		successor.release();
+		await nextRun;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
+			false,
+		);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	for (const order of ["refusal first", "cancellation first"] as const) {
+		it.each(REFUSALS)(`preserves ${order} during finalization with %s`, async (_, refusal, text) => {
+			const { agent, mock, opened, finalizing, settlePreparation } = finalizingResponse(PROVIDER_ERROR, refusal);
+			const running = agent.prompt("start");
+			await opened.promise;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await finalizing.entered;
+			if (order === "refusal first") {
+				await settlePreparation();
+				agent.abort();
+			} else {
+				agent.abort();
+				await settlePreparation();
+			}
+			finalizing.release();
+			await running;
+
+			if (order === "refusal first") {
+				await expectWithheld(agent, mock, steer, text);
+			} else {
+				expect(
+					agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused),
+				).toBe(false);
+			}
+			await expectTakenOnce(agent, mock, steer);
+		});
+	}
+
+	it.each(REFUSALS)("ignores late %s while the aborted-stream finalizer waits", async (_, refusal) => {
+		const preparing = gate();
+		const finalizing = gate();
+		const opened = Promise.withResolvers<void>();
+		let claiming: Promise<unknown> | undefined;
+		let calls = 0;
+		const mock = createMockModel({ handler: { content: ["answered"] } });
+		const streamFn: StreamFn = async (model, context, options) => {
+			if (++calls > 1) return mock.stream(model, context, options);
+			const live = options?.liveSteering;
+			const signal = options?.signal;
+			if (!live || !signal) throw new Error("live steering was not offered");
+			opened.resolve();
+			await live.wait(signal);
+			claiming = live.claim(signal);
+			await preparing.entered;
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: createAssistantMessage([{ type: "text", text: "partial" }]) });
+			return stream;
+		};
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			convertToLlm,
+			streamFn,
+			telemetry: { onChatUsage: finalizing.wait },
+		});
+		refuseFirstPreparation(agent, refusal, { before: preparing.wait });
+		const running = agent.prompt("start");
+		await opened.promise;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await preparing.entered;
+		agent.abort();
+		await finalizing.entered;
+		preparing.release();
+		await claiming;
+		finalizing.release();
+		await running;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
+			false,
+		);
+		await agent.prompt("next");
+		expect(calls).toBe(2);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+	});
+
+	for (const startedFirst of [false, true]) {
+		it.each(REFUSALS)(
+			`starts no ${startedFirst ? "later" : "parked"} tool after a live preparation refuses with %s`,
+			async (_, refusal, text) => {
+				const runs: string[] = [];
+				const parked = Promise.withResolvers<void>();
+				const probe = probeTool(runs);
+				const originalExecute = probe.execute.bind(probe);
+				probe.execute = async (...params) => {
+					if (startedFirst && runs.length === 0) agentPauseGate.pause();
+					return originalExecute(...params);
+				};
+				const fixture = finalizingResponse(
+					{
+						content: [
+							{ type: "toolCall", id: "probe-1", name: "probe", arguments: {} },
+							{ type: "toolCall", id: "probe-2", name: "probe", arguments: {} },
+						],
+					},
+					refusal,
+					"terminal event",
+					startedFirst ? "none" : "telemetry",
+					[probe],
+				);
+				const { agent, mock, opened, finalizing, settlePreparation } = fixture;
+				const unsubscribe = agent.onPauseChange(paused => {
+					if (paused) parked.resolve();
+				});
+				try {
+					const running = agent.prompt("start");
+					await opened.promise;
+					const steer = createUserMessage("use tabs");
+					agent.steer(steer);
+					if (!startedFirst) {
+						await finalizing.entered;
+						agentPauseGate.pause();
+						finalizing.release();
+					}
+					await parked.promise;
+					await settlePreparation();
+					agentPauseGate.resume();
+					await running;
+
+					expect(runs).toEqual(startedFirst ? ["probe"] : []);
+					const results = agent.state.messages.filter(message => message.role === "toolResult");
+					expect(results.map(result => result.toolCallId)).toEqual(["probe-1", "probe-2"]);
+					expect(results.map(result => result.isError)).toEqual(startedFirst ? [false, true] : [true, true]);
+					await expectWithheld(agent, mock, steer, text);
+					await expectTakenOnce(agent, mock, steer);
+				} finally {
+					agentPauseGate.resume();
+					unsubscribe();
+				}
+			},
+		);
+	}
+
+	for (const hook of ["turn end", "before yield"] as const) {
+		it.each(REFUSALS)(`projects %s accepted while the ${hook} hook waits`, async (_, refusal, text) => {
+			const { agent, mock, opened, settlePreparation } = finalizingResponse(
+				{ content: ["finished"] },
+				refusal,
+				"terminal event",
+				"none",
+			);
+			const finalizing = gate();
+			if (hook === "turn end") agent.setOnTurnEnd(finalizing.wait);
+			else agent.setOnBeforeYield(finalizing.wait);
+			const running = agent.prompt("start");
+			await opened.promise;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await finalizing.entered;
+			await settlePreparation();
+			finalizing.release();
+			await running;
+
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		});
+	}
 
 	it("still ends on an ordinary provider error event, its steer drained, when no preparation refused", async () => {
 		const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {

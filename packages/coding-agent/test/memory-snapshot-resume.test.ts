@@ -49,21 +49,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			const settings = Settings.isolated({ "memory.backend": "local" });
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson known before the resume" });
 
-			const first = SessionManager.create(cwd, dir.join("sessions"));
-			first.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-			first.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: "hi" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "test",
-				usage: ZERO_USAGE,
-				stopReason: "stop",
-				timestamp: Date.now(),
-			});
-			await first.flush();
-			const sessionFile = first.getSessionFile();
-			if (!sessionFile) throw new Error("session has no file");
+			const { session: first, file: sessionFile } = await answeredSession(cwd, dir.join("sessions"));
 			const beforeResume = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, {
 				sessionManager: first,
 			});
@@ -93,21 +79,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			const settings = Settings.isolated({ "memory.backend": "local" });
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson known before the resume" });
 
-			const first = SessionManager.create(cwd, dir.join("sessions"));
-			first.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-			first.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: "hi" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "test",
-				usage: ZERO_USAGE,
-				stopReason: "stop",
-				timestamp: Date.now(),
-			});
-			await first.flush();
-			const sessionFile = first.getSessionFile();
-			if (!sessionFile) throw new Error("session has no file");
+			const { session: first, file: sessionFile } = await answeredSession(cwd, dir.join("sessions"));
 			const beforeResume = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, {
 				sessionManager: first,
 			});
@@ -141,21 +113,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			await saveLearnedLesson(agentDir, projectA, { content: "Lesson of project A" });
 			await saveLearnedLesson(agentDir, projectB, { content: "Lesson of project B" });
 
-			const session = SessionManager.create(projectA, dir.join("sessions"));
-			session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-			session.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: "hi" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "test",
-				usage: ZERO_USAGE,
-				stopReason: "stop",
-				timestamp: Date.now(),
-			});
-			await session.flush();
-			const sessionFile = session.getSessionFile();
-			if (!sessionFile) throw new Error("session has no file");
+			const { session, file: sessionFile } = await answeredSession(projectA, dir.join("sessions"));
 			await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, { sessionManager: session });
 
 			const moved = await SessionManager.open(sessionFile, dir.join("sessions"));
@@ -180,21 +138,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			const settings = Settings.isolated({ "memory.backend": "local" });
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson kept through startup" });
 
-			const session = SessionManager.create(cwd, dir.join("sessions"));
-			session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-			session.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: "hi" }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "test",
-				usage: ZERO_USAGE,
-				stopReason: "stop",
-				timestamp: Date.now(),
-			});
-			await session.flush();
-			const sessionFile = session.getSessionFile();
-			if (!sessionFile) throw new Error("session has no file");
+			const { session, file: sessionFile } = await answeredSession(cwd, dir.join("sessions"));
 
 			const initial = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, session);
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
@@ -203,7 +147,6 @@ describe("resumed session memory block (issue #15704)", () => {
 				agentDir,
 				cwd,
 				settings,
-				() => true,
 			);
 			const afterRefresh = await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, {
 				sessionManager: resumed,
@@ -233,7 +176,6 @@ describe("resumed session memory block (issue #15704)", () => {
 				agentDir,
 				cwd,
 				settings,
-				() => true,
 			);
 			await session.flush();
 			const resumed = await SessionManager.open(file, dir.join("sessions"));

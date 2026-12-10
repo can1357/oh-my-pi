@@ -857,7 +857,7 @@ export class SessionTools {
 	}
 
 	/** Whether a render's memory went stale; a stale render withdraws the advisor memory it would have published. */
-	#memoryWentStale(stamp: MemoryPublicationStamp): boolean {
+	#withdrawIfMemoryStale(stamp: MemoryPublicationStamp): boolean {
 		if (isPublishedMemoryCurrent(this.#host, stamp)) return false;
 		this.#host.setAdvisorMemoryPrompt?.(undefined);
 		return true;
@@ -2048,7 +2048,7 @@ export class SessionTools {
 				frozenSignature = implicitRebuildSignature;
 			}
 		}
-		if (rebuiltMemoryStamp && this.#memoryWentStale(rebuiltMemoryStamp)) rebuiltSystemPrompt = undefined;
+		if (rebuiltMemoryStamp && this.#withdrawIfMemoryStale(rebuiltMemoryStamp)) rebuiltSystemPrompt = undefined;
 		if (rebuiltSystemPrompt && rebuiltSignature) {
 			// The restored transcript was sent with this prompt under the inherited cache key.
 			if (this.#lastAppliedToolSignature !== undefined && !restoresTranscriptPrompt) {
@@ -3198,7 +3198,7 @@ export class SessionTools {
 				// awaiting its final commit: its own lifecycle published its own
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				if (this.#memoryWentStale(memoryStamp)) return false;
+				if (this.#withdrawIfMemoryStale(memoryStamp)) return false;
 				this.#baseSystemPrompt = built.systemPrompt;
 				this.#systemPromptSources = built.sources;
 				this.#publishMemory(memoryStamp, built.advisorMemory);

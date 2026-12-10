@@ -11,6 +11,10 @@ import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { refusalRows } from "../../ai/test/helpers/refusing-admission";
+import { fixtureModel } from "../../catalog/test/helpers/ucatalog1";
+import { hold } from "../../coding-agent/test/helpers/queued-message-fixtures";
+import { compactionSse, v1Response } from "./helpers/compaction-responses";
 import { withEnvValues as withEnv } from "./helpers/uagent2";
 
 /**
@@ -45,18 +49,14 @@ const CLEAN_AWS_ENV = {
 	AWS_EC2_METADATA_DISABLED: "true",
 };
 
-const model: Model<"openai-responses"> = buildModel({
-	id: "openai.gpt-6-sol",
-	name: "GPT-6 Sol",
-	api: "openai-responses",
-	provider: "bedrock-mantle",
-	baseUrl: "https://bedrock-mantle.{region}.api.aws/openai/v1",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 400_000,
-	maxTokens: 128_000,
-});
+const model: Model<"openai-responses"> = buildModel(
+	fixtureModel("openai.gpt-6-sol", "openai-responses", "bedrock-mantle", {
+		name: "GPT-6 Sol",
+		baseUrl: "https://bedrock-mantle.{region}.api.aws/openai/v1",
+		contextWindow: 400_000,
+		maxTokens: 128_000,
+	}),
+);
 
 /** Runs `run` with only the fixture's web identity as an AWS credential source and an empty credential cache. */
 async function withWebIdentity<T>(run: () => Promise<T>): Promise<T> {
@@ -147,7 +147,7 @@ const V1: Protocol = {
 	name: "V1",
 	path: "/openai/v1/responses/compact",
 	encrypted: "enc-v1",
-	response: () => Response.json({ output: [{ type: "compaction", encrypted_content: "enc-v1" }] }),
+	response: () => v1Response("enc-v1"),
 	send: ({ apiKey = NO_AUTH_SENTINEL, memory = "MEMORY generation 1", signal, retryWait: _, ...options }) =>
 		requestOpenAiRemoteCompaction(
 			model,
@@ -163,23 +163,7 @@ const V2: Protocol = {
 	name: "V2",
 	path: "/openai/v1/responses",
 	encrypted: "enc-v2",
-	response: () =>
-		new Response(
-			[
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { type: "compaction", encrypted_content: "enc-v2" },
-				},
-				{
-					type: "response.completed",
-					response: { id: "response-enc-v2", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
-				},
-			]
-				.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
-				.join(""),
-			{ headers: { "content-type": "text/event-stream" } },
-		),
+	response: () => compactionSse("enc-v2"),
 	send: ({ apiKey = NO_AUTH_SENTINEL, memory = "MEMORY generation 1", signal, ...options }) =>
 		requestCompactionV2Streaming(
 			model,
@@ -268,20 +252,7 @@ const PROTOCOL_COMPOSITIONS = PROTOCOLS.flatMap(protocol =>
 	),
 );
 
-const REFUSALS = [
-	["an Error", new RangeError("memory publication withdrawn")],
-	["a string", "memory publication withdrawn"],
-	["undefined", undefined],
-] as const;
-
-type Outcome = { rejected: false; value: unknown } | { rejected: true; error: unknown };
-
-function settle(pending: Promise<unknown>): Promise<Outcome> {
-	return pending.then(
-		value => ({ rejected: false as const, value }),
-		(error: unknown) => ({ rejected: true as const, error }),
-	);
-}
+const REFUSALS = refusalRows(new RangeError("memory publication withdrawn"));
 
 /** `x-amz-date` (`YYYYMMDDTHHMMSSZ`) as a Date. */
 function amzDate(value: string): Date {
@@ -325,15 +296,13 @@ async function expectSignedRequest(request: InferenceRequest | undefined, protoc
 
 /** A gate on the Nth STS exchange: `held` resolves once that exchange is waiting, which stays unanswered until `release`. */
 function credentialGate(exchange = 1) {
-	const held = Promise.withResolvers<void>();
-	const released = Promise.withResolvers<void>();
+	const pending = hold();
 	return {
-		held: held.promise,
-		release: () => released.resolve(),
+		held: pending.reached,
+		release: pending.release,
 		hold: (call: number) => {
 			if (call !== exchange) return undefined;
-			held.resolve();
-			return released.promise;
+			return pending.wait();
 		},
 	};
 }
@@ -359,25 +328,25 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 				const publication = new Publication();
 				const log: string[] = [];
 				const told: unknown[] = [];
-				const pending = settle(
+				const pending = Promise.allSettled([
 					protocol.send({
 						...compose(wire.fetch, publication, log, refusal),
 						memory: publication.memory,
 						onDispatchRefusal: error => told.push(error),
 					}),
-				);
+				]);
 				await gate.held;
 				publication.publish();
 				gate.release();
-				const outcome = await pending;
+				const [outcome] = await pending;
 				expect({
 					inference: wire.inference.length,
 					sts: wire.sts.length,
 					admissions: log,
 					told: told.length,
-					rejected: outcome.rejected,
+					rejected: outcome.status === "rejected",
 				}).toEqual({ inference: 0, sts: 1, admissions: [...admitted], told: 1, rejected: true });
-				expect(outcome.rejected && outcome.error).toBe(refusal);
+				expect(outcome.status === "rejected" && outcome.reason).toBe(refusal);
 				expect(told[0]).toBe(refusal);
 
 				// A later explicit request, admitted at the new publication, is signed and sent once.
@@ -438,7 +407,7 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 				const cancellation = new Error("compaction cancelled after the refusal");
 				const log: string[] = [];
 				const told: unknown[] = [];
-				const pending = settle(
+				const pending = Promise.allSettled([
 					protocol.send({
 						fetch: wire.fetch,
 						beforeDispatch: publication.admission("own", log, refusal),
@@ -449,18 +418,18 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 							controller.abort(cancellation);
 						},
 					}),
-				);
+				]);
 				await gate.held;
 				publication.publish();
 				gate.release();
-				const outcome = await pending;
+				const [outcome] = await pending;
 				expect({
 					inference: wire.inference.length,
 					told: told.length,
-					rejected: outcome.rejected,
+					rejected: outcome.status === "rejected",
 					aborted: controller.signal.aborted,
 				}).toEqual({ inference: 0, told: 1, rejected: true, aborted: true });
-				expect(outcome.rejected && outcome.error).toBe(refusal);
+				expect(outcome.status === "rejected" && outcome.reason).toBe(refusal);
 			});
 		},
 	);
@@ -477,7 +446,7 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 				const controller = new AbortController();
 				const cancellation = new Error("compaction cancelled");
 				const told: unknown[] = [];
-				const pending = settle(
+				const pending = Promise.allSettled([
 					protocol.send({
 						fetch: wire.fetch,
 						beforeDispatch: publication.admission("own", [], new RangeError("memory publication withdrawn")),
@@ -485,18 +454,18 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 						signal: controller.signal,
 						onDispatchRefusal: error => told.push(error),
 					}),
-				);
+				]);
 				await gate.held;
 				controller.abort(cancellation);
 				publication.publish();
 				gate.release();
-				const outcome = await pending;
-				expect({ inference: wire.inference.length, told, rejected: outcome.rejected }).toEqual({
+				const [outcome] = await pending;
+				expect({ inference: wire.inference.length, told, rejected: outcome.status === "rejected" }).toEqual({
 					inference: 0,
 					told: [],
 					rejected: true,
 				});
-				expect(outcome.rejected && outcome.error).toBe(cancellation);
+				expect(outcome.status === "rejected" && outcome.reason).toBe(cancellation);
 			});
 		},
 	);
@@ -514,7 +483,7 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 			const refusal = new RangeError("memory publication withdrawn");
 			const log: string[] = [];
 			const told: unknown[] = [];
-			const pending = settle(
+			const pending = Promise.allSettled([
 				V2.send({
 					fetch: wire.fetch,
 					beforeDispatch: publication.admission("own", log, refusal),
@@ -522,19 +491,19 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 					onDispatchRefusal: error => told.push(error),
 					retryWait: async () => {},
 				}),
-			);
+			]);
 			await gate.held;
 			publication.publish();
 			gate.release();
-			const outcome = await pending;
+			const [outcome] = await pending;
 			expect({
 				inference: wire.inference.length,
 				sts: wire.sts.length,
 				admissions: log,
 				told: told.length,
-				rejected: outcome.rejected,
+				rejected: outcome.status === "rejected",
 			}).toEqual({ inference: 1, sts: 2, admissions: ["own", "own"], told: 1, rejected: true });
-			expect(outcome.rejected && outcome.error).toBe(refusal);
+			expect(outcome.status === "rejected" && outcome.reason).toBe(refusal);
 		});
 	});
 
@@ -558,8 +527,8 @@ describe("Bedrock Mantle compaction admission beneath SigV4 signing", () => {
 						memory: publication.memory,
 						onDispatchRefusal: error => told.push(error),
 					});
-				const first = await settle(send());
-				expect(first).toMatchObject({ rejected: true, error: { status: 401 } });
+				const [first] = await Promise.allSettled([send()]);
+				expect(first).toMatchObject({ status: "rejected", reason: { status: 401 } });
 				await send();
 				expect({ inference: wire.inference.length, sts: wire.sts.length, admissions: log, told }).toEqual({
 					inference: 2,

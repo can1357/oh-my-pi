@@ -20,6 +20,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { refuseFirstPreparation } from "../../agent/test/helpers/queued-message-preparation";
+import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import { collectRetries } from "./helpers/queued-message-fixtures";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
 
@@ -615,21 +617,22 @@ describe("AgentSession retry recovery", () => {
 
 		// Failure mode: a refusal of the turn's request by its own admission, worded as a transient provider failure,
 		// is retried as one, and the retry sends the refused turn once the admission passes.
-		it.each([
-			["a transient-looking Error", Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 })],
-			["a transient-looking string", RETRIABLE_SERVER_ERROR],
-		])(
+		it.each(
+			refusalRows(Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 }), [
+				"a transient-looking Error",
+				"a transient-looking string",
+				"undefined",
+			]).slice(0, 2),
+		)(
 			"ends a turn its admission refused with %s without retrying it, then answers the next prompt",
 			async (_, refusal) => {
 				const provider = createMockModel({ handler: { content: ["answered the next prompt"] } });
-				let admissions = 0;
-				const { session, prompt, retries } = heldSession(provider, () => {
-					if (++admissions === 1) throw refusal;
-				});
+				const admission = refusingAdmission(refusal);
+				const { session, prompt, retries } = heldSession(provider, admission.beforeDispatch);
 				await prompt("Refused by its admission.");
 				expect(retries).toEqual([]);
 				expect(provider.calls).toHaveLength(0);
-				expect(admissions).toBe(1);
+				expect(admission.calls()).toBe(1);
 				expect(session.agent.state.messages.at(-1)).toMatchObject({
 					role: "assistant",
 					stopReason: "error",
@@ -679,27 +682,16 @@ describe("AgentSession retry recovery", () => {
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 		});
 
-		/** Collects each `auto_retry_start` error message `session` emits. */
-		function collectRetries(session: AgentSession): string[] {
-			const retries: string[] = [];
-			session.subscribe(event => {
-				if (event.type === "auto_retry_start") retries.push(event.errorMessage);
-			});
-			return retries;
-		}
-
 		// Failure mode: a before-model-call hook refuses the call before any stream exists, and its refusal, worded as a
 		// transient failure or carrying no value at all, is retried as a provider failure or ends without its terminal
 		// state, so recovery reads the refusal by its text.
-		it.each([
-			[
+		it.each(
+			refusalRows(Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 }), [
 				"a transient-looking Error",
-				Object.assign(new Error(RETRIABLE_SERVER_ERROR), { status: 503 }),
-				RETRIABLE_SERVER_ERROR,
-			],
-			["a transient-looking string", RETRIABLE_SERVER_ERROR, RETRIABLE_SERVER_ERROR],
-			["undefined", undefined, "undefined"],
-		])(
+				"a transient-looking string",
+				"undefined",
+			]),
+		)(
 			"ends a turn a before-model-call hook refused with %s before any stream, without retrying it",
 			async (_, refusal, errorMessage) => {
 				const { session, agent, mock, prompt } = start({
@@ -822,11 +814,7 @@ describe("AgentSession retry recovery", () => {
 
 		// Failure mode: a steer's live preparation records the run's refusal, the provider then reports a transient error
 		// event, and recovery retries the refused request as a provider failure.
-		it.each([
-			["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
-			["a string", "publication withdrawn", "publication withdrawn"],
-			["undefined", undefined, "undefined"],
-		])(
+		it.each(refusalRows())(
 			"ends a turn whose live steer preparation refused with %s on that refusal, not the provider's later error",
 			async (_, refusal, errorMessage) => {
 				const first = claimThenAnswer({ stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR });

@@ -287,6 +287,17 @@ export interface AgentRunRefusal extends DispatchRefusalRecord {
 }
 
 /**
+ * The captured request authority shared by completion and every start or commit boundary.
+ * Its signal cancels private request work, never the caller's session or an ordinary tool already executing.
+ */
+export interface AgentOperationOwner {
+	readonly signal: AbortSignal;
+	canStart(): boolean;
+	/** Restore an accepted refusal after awaited finalization or cleanup, before publishing a terminal outcome. */
+	complete(): void;
+}
+
+/**
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
@@ -295,7 +306,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * run shares it as its own refusal record: a refusal the run accepts from any channel (a live claim's dequeue or
 	 * preparation, a queue or model-call hook, a send's admission) ends the active call before any later result of that
 	 * call is projected, and the loop reads it before each later dequeue, preparation and abort-before-model ending.
-	 * Without it, each call keeps a record of its own that reports to `onDispatchRefusal`.
+	 * Without it, the loop creates a shared run record that reports to `onDispatchRefusal`.
 	 */
 	runRefusal?: AgentRunRefusal;
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
@@ -860,6 +871,8 @@ export interface SpeculativeLaunchContext {
 
 /** Turn-scoped launch gate handed to a stream session; delegates to {@link SpeculativeExecutionHost.authorizeLaunch}. */
 export interface SpeculativeLaunchAuthorizer {
+	/** Present when launches belong to an agent request; standalone launch sessions can have no request owner. */
+	readonly owner?: AgentOperationOwner;
 	authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization>;
 }
 

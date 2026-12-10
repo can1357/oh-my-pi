@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
-import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AfterToolCallContext, Agent, type AgentEvent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
@@ -8,6 +9,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
+import { createAssistantMessage, createUserMessage, refuseFirstPreparation } from "../../agent/test/helpers";
 
 const CONDITION = "FORBIDDEN";
 
@@ -62,6 +64,7 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 			abort: vi.fn(),
 			followUp,
 			hasQueuedMessages,
+			hasDeliverableQueuedMessages: () => hasQueuedMessages(),
 			appendMessage,
 			replaceMessages,
 			waitForIdle,
@@ -677,5 +680,68 @@ describe("TTSR interrupt retry", () => {
 		expect(finalMessages[1]).toBe(queuedFollowUp);
 		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("TTSR delivery eligibility", () => {
+	it.each([
+		{ name: "only withheld input", eligible: false },
+		{ name: "eligible input as well", eligible: true },
+	])("schedules only deliverable input while retaining refused custody: $name", async ({ eligible }) => {
+		const { host, scheduleAgentContinue } = makeHost();
+		const mock = createMockModel({ handler: { content: ["answered"] } });
+		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream, followUpMode: "all" });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		host.agent = agent;
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 6,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const retained = createUserMessage("old withheld input");
+		agent.followUp(retained);
+		const message = assistantMessage();
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(textDelta(message, CONDITION));
+		coordinator.onAssistantMessageEnd({ ...message, stopReason: "stop" } as AssistantMessage);
+		const injection = agent.peekFollowUpQueue().at(-1);
+		expect(injection).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+
+		const refusal = new RangeError("queued delivery refused");
+		refuseFirstPreparation(agent, refusal);
+		await expect(agent.continue(undefined, { queuedOnly: true })).rejects.toBe(refusal);
+		const newer = createUserMessage("eligible automatic input");
+		if (eligible) agent.replaceQueue("followUp", [newer, ...agent.peekFollowUpQueue()]);
+		expect(agent.hasQueuedMessages()).toBe(true);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(eligible);
+		const scheduled = scheduleAgentContinue.mock.calls[0]![0];
+
+		expect(scheduled.shouldContinue?.()).toBe(eligible);
+		if (eligible) {
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(agent.state.messages).toContain(newer);
+			expect(mock.calls).toHaveLength(1);
+		} else {
+			scheduled.onSkip?.("should-continue-false");
+			expect(mock.calls).toHaveLength(0);
+			// Skipping a withheld delivery releases its uncommitted reservation, not its queue hold.
+			const retry = assistantMessage();
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(textDelta(retry, CONDITION));
+			coordinator.onAssistantMessageEnd({ ...retry, stopReason: "stop" } as AssistantMessage);
+			expect(agent.peekFollowUpQueue().filter(entry => entry.role === "custom")).toHaveLength(2);
+		}
+		expect(agent.state.messages).not.toContain(retained);
+		expect(agent.peekFollowUpQueue()).toContain(retained);
+		expect(agent.peekFollowUpQueue()).toContain(injection!);
+		agent.releaseWithheldQueuedMessages();
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(agent.state.messages.filter(entry => entry === retained)).toHaveLength(1);
+		expect(agent.state.messages.filter(entry => entry === injection)).toHaveLength(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 });

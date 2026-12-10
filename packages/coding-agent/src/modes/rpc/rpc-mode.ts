@@ -325,6 +325,7 @@ export async function runRpcSkillCommand(
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
 		streamingBehavior,
+		origin: "outside",
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
 		onPromptQueued,

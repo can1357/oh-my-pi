@@ -15,6 +15,7 @@ import {
 	admitDispatch,
 	admittedFetch,
 	createDispatchRefusalFence,
+	type DispatchRefusalFence,
 	lastDispatchOrigin,
 	rootDispatchOptions,
 	transportFetch,
@@ -213,6 +214,175 @@ const REFUSALS = [
 	["a string", "publication withdrawn"],
 	["undefined", undefined],
 ] as const;
+
+const NESTED_ROOT_CASES = [2, 3].flatMap(depth =>
+	[true, false].flatMap(identical =>
+		REFUSALS.map(
+			([value, refusal]) => [depth, identical ? "identical" : "distinct", value, identical, refusal] as const,
+		),
+	),
+);
+
+function nestedRootRequest(
+	depth: number,
+	identical: boolean,
+	refusal: unknown,
+	order: "ancestor abort only" | "refusal before cancellation" | "cancellation before refusal",
+) {
+	const model = fixtureModel("nested-root-refusal");
+	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+	const controller = new AbortController();
+	const cancellation = new Error("external cancellation");
+	const retained = mock(() => {
+		if (retained.mock.calls.length !== 1) return;
+		// Admission is synchronous: this fixes the order without a timer or an asynchronous rejection.
+		if (order === "cancellation before refusal") controller.abort(cancellation);
+		throw refusal;
+	});
+	const own = mock(() => {});
+	const send = mock(async () => chatSse());
+	const throwingNotices: unknown[] = [];
+	const keptNotices: unknown[] = [];
+	const rootNotices: unknown[][] = Array.from({ length: depth }, () => []);
+	const retries: ProviderRetry[] = [];
+	const fetch = transportFetch(
+		model,
+		transportFetch(model, send, retained, error => {
+			throwingNotices.push(error);
+			throw new Error("retained observer failed");
+		}),
+		retained,
+		error => keptNotices.push(error),
+	);
+	const base: StreamOptions = {
+		apiKey: TEST_KEY,
+		fetch,
+		beforeDispatch: identical ? retained : own,
+		onProviderRetry: retry => retries.push(retry),
+	};
+	const observe = (index: number) => (error: unknown) => {
+		rootNotices[index].push(error);
+		if (index === 0 && order === "refusal before cancellation") controller.abort(cancellation);
+	};
+	const roots: DispatchRefusalFence[] = [];
+	let options: StreamOptions = { ...base, signal: controller.signal };
+	// stream() constructs the last root, just as completion/compaction owners nest above it.
+	for (let index = 0; index < depth - 1; index++) {
+		const rooted = rootDispatchOptions({ ...options, onDispatchRefusal: observe(index) }, options.signal);
+		const root = rooted.root!;
+		roots.push(root);
+		options = { ...rooted.options, signal: root.signal };
+	}
+	return {
+		model,
+		context,
+		controller,
+		cancellation,
+		retained,
+		own,
+		send,
+		throwingNotices,
+		keptNotices,
+		rootNotices,
+		retries,
+		roots,
+		run: () =>
+			stream(model, context, { ...options, onDispatchRefusal: observe(depth - 1) })
+				.result()
+				.then(
+					message => ({ rejected: false, message, error: undefined }),
+					(error: unknown) => ({ rejected: true, message: undefined, error }),
+				),
+		recover: () => stream(model, context, base).result(),
+	};
+}
+
+// Failure mode: an ancestor accepts and aborts, but a descendant mistakes that abort for earlier cancellation.
+// Exercise both its own wrapped admission and a distinct retained admission routed through the ancestor.
+it.each(
+	NESTED_ROOT_CASES.flatMap(([depth, admissions, value, identical, refusal]) =>
+		(["ancestor abort only", "refusal before cancellation"] as const).map(
+			order => [depth, admissions, value, order, identical, refusal] as const,
+		),
+	),
+)(
+	"restores accepted refusal across %i roots with %s retained admissions, %s, %s",
+	async (depth, _admissions, _value, order, identical, refusal) => {
+		const request = nestedRootRequest(depth, identical, refusal, order);
+		const outcome = await request.run();
+		expect({
+			roots: request.rootNotices,
+			throwing: request.throwingNotices,
+			kept: request.keptNotices,
+			rejected: outcome.rejected,
+			error: outcome.error,
+		}).toEqual({
+			roots: Array.from({ length: depth }, () => [refusal]),
+			throwing: [refusal],
+			kept: [refusal],
+			rejected: true,
+			error: refusal,
+		});
+		for (const root of request.roots) {
+			expect(root.refusal).toEqual({ error: refusal });
+			expect(root.refusal?.error).toBe(refusal);
+			expect(root.outcome(request.cancellation)).toBe(refusal);
+			expect(root.refusalSignal.aborted).toBe(true);
+			const replayed: unknown[] = [];
+			let rejected = false;
+			let restored: unknown;
+			try {
+				admitDispatch(root.beforeDispatch, error => replayed.push(error));
+			} catch (error) {
+				rejected = true;
+				restored = error;
+			}
+			expect({ rejected, replayed }).toEqual({ rejected: true, replayed: [refusal] });
+			expect(restored).toBe(refusal);
+		}
+		expect(outcome.error).toBe(refusal);
+		expect(request.controller.signal.aborted).toBe(order === "refusal before cancellation");
+		expect(request.retries).toEqual([]);
+		expect(request.retained).toHaveBeenCalledTimes(1);
+		expect(request.own).not.toHaveBeenCalled();
+		expect(request.send).not.toHaveBeenCalled();
+		// Fresh explicit work may ask the hold again; the refused request and its replay may not.
+		expect((await request.recover()).stopReason).toBe("stop");
+		expect(request.retained).toHaveBeenCalledTimes(2);
+		expect(request.own).toHaveBeenCalledTimes(identical ? 0 : 1);
+		expect(request.send).toHaveBeenCalledTimes(1);
+		expect(request.retries).toEqual([]);
+		expect(request.keptNotices).toEqual([refusal]);
+	},
+);
+
+it.each(NESTED_ROOT_CASES)(
+	"records and notifies nothing across %i roots with %s retained admissions when cancellation precedes %s",
+	async (depth, _admissions, _value, identical, refusal) => {
+		const request = nestedRootRequest(depth, identical, refusal, "cancellation before refusal");
+		const outcome = await request.run();
+		expect({
+			roots: request.rootNotices,
+			throwing: request.throwingNotices,
+			kept: request.keptNotices,
+		}).toEqual({ roots: Array.from({ length: depth }, () => []), throwing: [], kept: [] });
+		for (const root of request.roots) {
+			expect(root.refusal).toBeUndefined();
+			expect(root.refusalSignal.aborted).toBe(false);
+			expect(root.outcome(request.cancellation)).toBe(request.cancellation);
+		}
+		expect(outcome.rejected).toBe(false);
+		expect(outcome.message?.stopReason).toBe("aborted");
+		expect(request.retained).toHaveBeenCalledTimes(1);
+		expect(request.own).not.toHaveBeenCalled();
+		expect(request.send).not.toHaveBeenCalled();
+		expect(request.retries).toEqual([]);
+		expect((await request.recover()).stopReason).toBe("stop");
+		expect(request.retained).toHaveBeenCalledTimes(2);
+		expect(request.send).toHaveBeenCalledTimes(1);
+		expect(request.keptNotices).toEqual([]);
+	},
+);
 
 type RetainedComposition = (
 	model: Model<Api>,

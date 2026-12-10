@@ -1066,3 +1066,61 @@ describe("queued input a refused dequeue or preparation touched", () => {
 		expect(occurrences(agent, followUp)).toBe(1);
 	});
 });
+
+describe("eligible input behind a refused cohort", () => {
+	it.each([
+		["steering", "all"],
+		["steering", "one-at-a-time"],
+		["followUp", "all"],
+		["followUp", "one-at-a-time"],
+	] as const)(
+		"delivers eligible %s identities in %s mode without taking or removing withheld identities",
+		async (queue, mode) => {
+			const { agent, mock } = readySetup({ steeringMode: mode, followUpMode: mode });
+			const retained = user("same text, different message");
+			const eligible = user("same text, different message");
+			const companion: AgentMessage = {
+				role: "developer",
+				content: [{ type: "text", text: "automatic companion" }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			const enqueue = (message: AgentMessage) =>
+				queue === "steering" ? agent.steer(message) : agent.followUp(message);
+			const pending = () => (queue === "steering" ? agent.peekSteeringQueue() : agent.peekFollowUpQueue());
+			const refusal = new RangeError("cohort refused");
+			refuseFirstPreparation(agent, refusal);
+			enqueue(retained);
+			await expect(agent.continue(undefined, { queuedOnly: true })).rejects.toBe(refusal);
+			expect(pending()).toEqual([retained]);
+			expect(agent.hasQueuedMessages()).toBe(true);
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+
+			const batches: AgentMessage[][] = [];
+			agent.prepareQueuedMessages = messages => {
+				batches.push([...messages]);
+				return undefined;
+			};
+			agent.setQueuedMessageGrouping(previous => previous === companion);
+			enqueue(companion);
+			enqueue(eligible);
+			await agent.continue(undefined, { queuedOnly: true });
+
+			expect(occurrences(agent, eligible)).toBe(1);
+			expect(occurrences(agent, companion)).toBe(1);
+			expect(occurrences(agent, retained)).toBe(0);
+			expect(batches).toEqual([[companion, eligible]]);
+			expect(pending()).toEqual([retained]);
+			expect(agent.hasQueuedMessages()).toBe(true);
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			expect(mock.calls).toHaveLength(1);
+
+			agent.releaseWithheldQueuedMessages();
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(occurrences(agent, retained)).toBe(1);
+			expect(occurrences(agent, eligible)).toBe(1);
+			expect(occurrences(agent, companion)).toBe(1);
+			expect(agent.hasQueuedMessages()).toBe(false);
+		},
+	);
+});

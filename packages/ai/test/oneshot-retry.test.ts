@@ -1,15 +1,15 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import { completeSimple, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { type OneshotRetryInfo, retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 
-import { refusingAdmission } from "./helpers/refusing-admission";
+import { refusalRows, refusingAdmission } from "./helpers/refusing-admission";
 import { chatSse } from "./helpers/tai12";
 import { assistant } from "./helpers/tai7";
-import { modelFixture } from "./helpers/uai9";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 function message(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return assistant([], { model: "claude-sonnet-4-6", ...overrides });
@@ -249,7 +249,7 @@ describe("retryTransientCompletion of a held completion", () => {
 		maxTokens: 100,
 		identity: classifyModel("held-provider", "held-model"),
 	} as Model<Api>;
-	const context: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+	const context = userContext("summarize", 1);
 	const TRANSIENT = "503 service unavailable: overloaded_error";
 
 	afterEach(() => {
@@ -288,16 +288,16 @@ describe("retryTransientCompletion of a held completion", () => {
 
 	// Failure mode: a refusal worded as a transient failure is retried after a backoff and sent once the admission
 	// passes, and an `undefined` refusal is read as a missing message (a TypeError) instead of surfacing.
-	it.each([
-		["a transient-looking Error", Object.assign(new Error(TRANSIENT), { status: 503 })],
-		["a transient-looking string", TRANSIENT],
-		["undefined", undefined],
-	])("ends a completion its admission refused with %s, unretried, with the refused value", async (_, refusal) => {
+	it.each(
+		refusalRows(Object.assign(new Error(TRANSIENT), { status: 503 }), [
+			"a transient-looking Error",
+			"a transient-looking string",
+			"undefined",
+		]),
+	)("ends a completion its admission refused with %s, unretried, with the refused value", async (_, refusal) => {
 		const sends = provider();
-		let admissions = 0;
-		const hold = () => {
-			if (++admissions === 1) throw refusal;
-		};
+		const admission = refusingAdmission(refusal);
+		const hold = admission.beforeDispatch;
 		const retries: OneshotRetryInfo[] = [];
 		let rejected: { error: unknown } | undefined;
 		await complete(hold, undefined, info => retries.push(info)).catch((error: unknown) => {
@@ -305,7 +305,7 @@ describe("retryTransientCompletion of a held completion", () => {
 		});
 		expect(retries).toEqual([]);
 		expect(sends()).toBe(0);
-		expect(admissions).toBe(1);
+		expect(admission.calls()).toBe(1);
 		expect(rejected).toBeDefined();
 		expect(rejected?.error).toBe(refusal);
 		// A later explicit request is a new request.
@@ -351,7 +351,7 @@ describe("retryTransientCompletion of a completion whose fetch retained an admis
 		provider: "test-oneshot-retained",
 		baseUrl: "https://oneshot-retained.invalid/v1",
 	});
-	const context: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+	const context = userContext("summarize", 1);
 	const TRANSIENT = "503 service unavailable: overloaded_error";
 
 	/** One completion through the retry over a `fetch` an earlier pass stamped an admission on; the call adds none. */

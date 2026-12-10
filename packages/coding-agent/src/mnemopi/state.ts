@@ -356,11 +356,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	resetConversationTracking(): void {
-		this.#recallGeneration++;
-		this.lastRetainedTurn = 0;
-		this.#retentionCursor = undefined;
-		this.hasRecalledForFirstTurn = false;
-		this.lastRecallSnippet = undefined;
+		this.restoreConversationTracking({
+			lastRetainedTurn: 0,
+			retentionCursor: undefined,
+			hasRecalledForFirstTurn: false,
+			lastRecallSnippet: undefined,
+		});
 	}
 
 	conversationTracking(): MnemopiConversationTracking {

@@ -465,10 +465,10 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			session.agent.clearFollowUpQueue();
 		});
 		let refused = false;
+		const refusal = new RangeError("usage denied");
 		session.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
 			if (refused) return;
 			refused = true;
-			const refusal = new RangeError("usage denied");
 			onRefusal?.(refusal);
 			throw refusal;
 		});
@@ -476,7 +476,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		session.agent.followUp({ role: "user", content: followUp, timestamp: Date.now() });
 		// The check refuses the follow-up's dequeue before any run (the session's `continue` is stubbed, so the agent's
 		// own runs here): the follow-up stays queued.
-		await Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true }).catch(() => undefined);
+		await expect(Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true })).rejects.toBe(refusal);
 		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
 		await maintain(session);
 

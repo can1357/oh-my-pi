@@ -93,6 +93,23 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	);
 }
 
+/**
+ * `queue` without the batch a dequeue took from it: one queued copy leaves per message taken, the earliest. Input the
+ * batch passed over (withheld by a refused request) keeps its place, and so does a later copy of a message queued more
+ * than once.
+ */
+function withoutTaken(queue: readonly AgentMessage[], taken: readonly AgentMessage[]): AgentMessage[] {
+	if (taken.length === queue.length) return [];
+	const counts = new Map<AgentMessage, number>();
+	for (const message of taken) counts.set(message, (counts.get(message) ?? 0) + 1);
+	return queue.filter(message => {
+		const count = counts.get(message);
+		if (!count) return true;
+		counts.set(message, count - 1);
+		return false;
+	});
+}
+
 function refreshToolChoiceForActiveTools(
 	toolChoice: ToolChoice | undefined,
 	tools: AgentContext["tools"] = [],
@@ -452,7 +469,8 @@ export class Agent {
 	 * Queued input a refused request touched: the batch whose preparation it refused, and, when its run ended refused,
 	 * what the run restores and the steering that waited for it. That input stays queued and visible, but no run
 	 * dequeues it, so no automatic drain or continuation sends it again, until a later explicit request releases it
-	 * ({@link releaseWithheldQueuedMessages}). A queue delivers only the input ahead of its first withheld message.
+	 * ({@link releaseWithheldQueuedMessages}). A dequeue passes over withheld input to the input no refused request
+	 * touched, and takes only those messages out of their queue.
 	 */
 	#withheldMessages = new WeakSet<AgentMessage>();
 	/** Whether anything was withheld since the last release; until then every queued message is deliverable. */
@@ -1686,9 +1704,9 @@ export class Agent {
 	}
 
 	/**
-	 * Whether `continue()` would deliver queued input: a queue whose next message no refused request withheld, or a
-	 * batch being prepared. {@link hasQueuedMessages} also counts withheld input, which stays queued until a later
-	 * explicit request releases it ({@link releaseWithheldQueuedMessages}).
+	 * Whether `continue()` would deliver queued input: a queued message no refused request withheld, or a batch being
+	 * prepared. {@link hasQueuedMessages} also counts withheld input, which stays queued until a later explicit request
+	 * releases it ({@link releaseWithheldQueuedMessages}).
 	 */
 	hasDeliverableQueuedMessages(): boolean {
 		return (
@@ -1711,6 +1729,15 @@ export class Agent {
 		this.#notifySteeringWaiters();
 	}
 
+	/**
+	 * The release epoch of queued input: how many times a later explicit request released what refused requests withheld
+	 * ({@link releaseWithheldQueuedMessages}). A host's hold on queued delivery belongs to the epoch it was taken in; a
+	 * newer release owns the queue.
+	 */
+	get queuedMessageReleaseEpoch(): number {
+		return this.#withheldReleases;
+	}
+
 	#withhold(messages: Iterable<AgentMessage>): void {
 		for (const message of messages) {
 			this.#withheldMessages.add(message);
@@ -1730,16 +1757,16 @@ export class Agent {
 		];
 	}
 
-	/** How many of `queue`'s messages precede its first withheld one ({@link #withheldMessages}): what a dequeue may take. */
-	#deliverableCount(queue: readonly AgentMessage[]): number {
-		if (!this.#anyWithheld) return queue.length;
-		const withheld = queue.findIndex(message => this.#withheldMessages.has(message));
-		return withheld < 0 ? queue.length : withheld;
+	/** `queue` without the input refused requests withheld ({@link #withheldMessages}): what a dequeue may take, in order. */
+	#deliverable(queue: readonly AgentMessage[]): readonly AgentMessage[] {
+		return this.#anyWithheld && queue.some(message => this.#withheldMessages.has(message))
+			? queue.filter(message => !this.#withheldMessages.has(message))
+			: queue;
 	}
 
-	/** Whether `queue` has a deliverable message: its first one is not withheld ({@link #deliverableCount} above zero). */
+	/** Whether `queue` holds a message no refused request withheld ({@link #withheldMessages}). */
 	#hasDeliverable(queue: readonly AgentMessage[]): boolean {
-		return queue.length > 0 && !this.#withheldMessages.has(queue[0]);
+		return this.#anyWithheld ? queue.some(message => !this.#withheldMessages.has(message)) : queue.length > 0;
 	}
 
 	/** Non-consuming view of the pending steering queue (insertion order, newest
@@ -1813,12 +1840,13 @@ export class Agent {
 	}
 
 	#dequeueMessages(queue: readonly AgentMessage[], mode: "all" | "one-at-a-time"): AgentMessage[] {
-		// Input behind a withheld message waits with it, so the queue keeps its order.
-		const deliverable = this.#deliverableCount(queue);
-		if (mode === "all") return queue.slice(0, deliverable);
-		let count = Math.min(1, deliverable);
-		while (count < deliverable && this.#queuedMessageGrouping?.(queue[count - 1], queue[count])) count++;
-		return queue.slice(0, count);
+		// Withheld input keeps its place; the batch passes over it to the input no refused request touched.
+		const deliverable = this.#deliverable(queue);
+		if (mode === "all") return deliverable.slice();
+		let count = Math.min(1, deliverable.length);
+		while (count < deliverable.length && this.#queuedMessageGrouping?.(deliverable[count - 1], deliverable[count]))
+			count++;
+		return deliverable.slice(0, count);
 	}
 
 	#deliverableBatch(queue: QueuedMessageQueue): AgentMessage[] {
@@ -1864,13 +1892,13 @@ export class Agent {
 
 	#dequeueSteeringMessages(): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("steering");
-		this.#steeringQueue = this.#steeringQueue.slice(messages.length);
+		if (messages.length > 0) this.#steeringQueue = withoutTaken(this.#steeringQueue, messages);
 		return messages;
 	}
 
 	#dequeueFollowUpMessages(): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("followUp");
-		this.#followUpQueue = this.#followUpQueue.slice(messages.length);
+		if (messages.length > 0) this.#followUpQueue = withoutTaken(this.#followUpQueue, messages);
 		return messages;
 	}
 
@@ -2387,10 +2415,11 @@ export class Agent {
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			hasSteeringMessages: () => {
-				const queue = this.#steeringQueue;
-				if (this.#steeringMode === "one-at-a-time")
-					return steeringQueueState(queue, this.#hasDeliverable(queue) ? 1 : 0);
-				return steeringQueueState(queue, this.#deliverableCount(queue));
+				const steering = this.#deliverable(this.#steeringQueue);
+				return steeringQueueState(
+					steering,
+					this.#steeringMode === "one-at-a-time" ? Math.min(1, steering.length) : steering.length,
+				);
 			},
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal, record.refusal !== undefined),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
@@ -2529,7 +2558,12 @@ export class Agent {
 				(!stoppedForAbort && !errorFromAgentLoop && errorStatus === undefined && errorId === undefined) ||
 				undefined;
 			if (errorInternal) {
-				logger.warn("Agent run threw", { provider: errorModel.provider, model: errorModel.id, error: err });
+				logger.warn("Agent run threw", {
+					provider: errorModel.provider,
+					model: errorModel.id,
+					error: failure,
+					err,
+				});
 			}
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;

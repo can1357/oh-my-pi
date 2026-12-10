@@ -618,7 +618,8 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return false;
 				}
-				if (!this.#host.agent.hasQueuedMessages()) {
+				// Only deliverable input starts delivery; input a refused request withheld waits for an explicit request.
+				if (!this.#host.agent.hasDeliverableQueuedMessages()) {
 					releaseReservation();
 					return false;
 				}

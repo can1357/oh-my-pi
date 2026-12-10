@@ -5,7 +5,7 @@ import { richTextToPlainCopy } from "../atoms/format";
 import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DroppedPrompt, InputOrigin } from "../session/agent-session-types";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -38,6 +38,8 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
+	/** Preserve an internal submission's origin; direct person/CLI invocation is outside. */
+	origin?: InputOrigin;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -159,8 +161,8 @@ export async function submitCliPrompt(
 		options.images,
 		text.slice(0, commandStart),
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	if (built) await ctx.session.promptCustomMessage(built.message, { ...built.options, origin: "outside" });
+	else await ctx.session.prompt(text, { ...promptOptions, origin: "outside" });
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */
@@ -196,7 +198,7 @@ export async function invokeSkillCommandFromText(
 			);
 		}
 		reachedSession = true;
-		await ctx.session.promptCustomMessage(built.message, promptOptions);
+		await ctx.session.promptCustomMessage(built.message, { ...promptOptions, origin: options?.origin ?? "outside" });
 		return true;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();

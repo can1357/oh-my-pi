@@ -28,12 +28,14 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { createDispatchRefusalFence, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import { sse } from "../../ai/test/helpers/tai10-copilot";
 import { createAssistantMessage } from "./helpers";
 
 const NATIVE_SUMMARY = "## Goal\nAudit the handlers.\n\n## Next Steps\n1. Continue with chunk 11.";
@@ -311,19 +313,13 @@ describe("compact() Anthropic native lane", () => {
 			},
 			{ type: "message_stop" },
 		];
-		return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-			headers: { "content-type": "text/event-stream" },
-		});
+		return sse(events);
 	}
 
 	// Failure mode: an admission the caller's fetch retained from an earlier pass refuses the native compaction, but
 	// neither the lane nor the oneshot retry above its attempts owns that refusal: a transient-worded refusal is retried
 	// and sent once the admission passes, and an `undefined` refusal surfaces as a TypeError.
-	test.each([
-		["an Error", new RangeError("network error ECONNRESET: publication withdrawn")],
-		["a string", "network error ECONNRESET: publication withdrawn"],
-		["undefined", undefined],
-	])(
+	test.each(refusalRows(new RangeError("network error ECONNRESET: publication withdrawn")))(
 		"keeps a refusal (%s) by an admission the caller's fetch retained terminal through the oneshot retry",
 		async (_, refusal) => {
 			const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;
@@ -332,10 +328,8 @@ describe("compact() Anthropic native lane", () => {
 				bodies.push(String(init?.body));
 				return nativeCompactionResponse(model);
 			};
-			let admissions = 0;
-			const retained = () => {
-				if (++admissions === 1) throw refusal;
-			};
+			const admission = refusingAdmission(refusal);
+			const retained = admission.beforeDispatch;
 			let retried = false;
 			const options = {
 				fetch: transportFetch(model, send, retained),
@@ -361,12 +355,157 @@ describe("compact() Anthropic native lane", () => {
 			);
 			expect(bodies).toHaveLength(0);
 			expect(retried).toBe(false);
-			expect(admissions).toBe(1);
+			expect(admission.calls()).toBe(1);
 			expect(outcome.rejected).toBe(true);
 			expect(outcome.error).toBe(refusal);
 			// A later explicit compaction is a new request: the retained admission admits it.
 			expect(await run()).toMatchObject({ content: NATIVE_SUMMARY, signature: "admitted-signature" });
 			expect(bodies).toHaveLength(1);
+		},
+	);
+
+	const nestedRefusals = [true, false].flatMap(identical =>
+		refusalRows(new RangeError("network error ECONNRESET: publication withdrawn")).map(
+			([value, refusal]) => [identical ? "identical" : "distinct", value, identical, refusal] as const,
+		),
+	);
+
+	function nestedNativeRequest(
+		identical: boolean,
+		refusal: unknown,
+		order: "ancestor abort only" | "refusal before cancellation" | "cancellation before refusal",
+	) {
+		const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;
+		const controller = new AbortController();
+		const cancellation = new Error("external cancellation");
+		const retained = vi.fn(() => {
+			if (retained.mock.calls.length !== 1) return;
+			if (order === "cancellation before refusal") controller.abort(cancellation);
+			throw refusal;
+		});
+		const own = vi.fn(() => {});
+		const send = vi.fn(async () => nativeCompactionResponse(model));
+		const ancestorNotices: unknown[] = [];
+		const nativeNotices: unknown[] = [];
+		const throwingNotices: unknown[] = [];
+		const keptNotices: unknown[] = [];
+		const ancestor = createDispatchRefusalFence(identical ? retained : own, controller.signal, error => {
+			ancestorNotices.push(error);
+			if (order === "refusal before cancellation") controller.abort(cancellation);
+		});
+		const fetch = transportFetch(
+			model,
+			transportFetch(model, send, retained, error => {
+				throwingNotices.push(error);
+				throw new Error("retained compaction observer failed");
+			}),
+			retained,
+			error => keptNotices.push(error),
+		);
+		const retried = vi.fn(() => {});
+		const request = {
+			context: { messages: [user("Summarize.")] },
+			instructions: "Summarize.",
+			maxTokens: 16_384,
+		};
+		const options = { fetch, telemetry: undefined, retry: { baseDelayMs: 0, onRetry: retried } };
+		return {
+			ancestor,
+			ancestorNotices,
+			nativeNotices,
+			throwingNotices,
+			keptNotices,
+			cancellation,
+			controller,
+			retained,
+			own,
+			send,
+			retried,
+			run: () =>
+				requestAnthropicNativeCompaction(model, "sk-ant-test", request, ancestor.signal, {
+					...options,
+					beforeDispatch: ancestor.beforeDispatch,
+					onDispatchRefusal: error => nativeNotices.push(error),
+				}).then(
+					result => ({ rejected: false, result, error: undefined }),
+					(error: unknown) => ({ rejected: true, result: undefined, error }),
+				),
+			recover: () =>
+				requestAnthropicNativeCompaction(model, "sk-ant-test", request, undefined, {
+					...options,
+					beforeDispatch: identical ? retained : own,
+				}),
+		};
+	}
+
+	// The real native lane adds its root above the completion-retry and stream roots. Its caller's accepted
+	// refusal must reach that lane before the ancestor-aborted signal is interpreted as cancellation.
+	test.each(
+		nestedRefusals.flatMap(([admissions, value, identical, refusal]) =>
+			(["ancestor abort only", "refusal before cancellation"] as const).map(
+				order => [admissions, value, order, identical, refusal] as const,
+			),
+		),
+	)(
+		"restores ancestor refusal through native Anthropic compaction with %s retained admissions, %s, %s",
+		async (_admissions, _value, order, identical, refusal) => {
+			const request = nestedNativeRequest(identical, refusal, order);
+			const outcome = await request.run();
+			expect({
+				ancestor: request.ancestorNotices,
+				native: request.nativeNotices,
+				throwing: request.throwingNotices,
+				kept: request.keptNotices,
+				rejected: outcome.rejected,
+				error: outcome.error,
+			}).toEqual({
+				ancestor: [refusal],
+				native: [refusal],
+				throwing: [refusal],
+				kept: [refusal],
+				rejected: true,
+				error: refusal,
+			});
+			expect(outcome.error).toBe(refusal);
+			expect(request.ancestor.refusal?.error).toBe(refusal);
+			expect(request.ancestor.outcome(request.cancellation)).toBe(refusal);
+			expect(request.controller.signal.aborted).toBe(order === "refusal before cancellation");
+			expect(request.send).not.toHaveBeenCalled();
+			expect(request.retained).toHaveBeenCalledTimes(1);
+			expect(request.own).not.toHaveBeenCalled();
+			expect(request.retried).not.toHaveBeenCalled();
+			expect(await request.recover()).toMatchObject({ content: NATIVE_SUMMARY, signature: "admitted-signature" });
+			expect(request.retained).toHaveBeenCalledTimes(2);
+			expect(request.send).toHaveBeenCalledTimes(1);
+			expect(request.own).toHaveBeenCalledTimes(identical ? 0 : 1);
+			expect(request.retried).not.toHaveBeenCalled();
+			expect(request.nativeNotices).toEqual([refusal]);
+		},
+	);
+
+	test.each(nestedRefusals)(
+		"records no native Anthropic compaction refusal with %s retained admissions when cancellation precedes %s",
+		async (_admissions, _value, identical, refusal) => {
+			const request = nestedNativeRequest(identical, refusal, "cancellation before refusal");
+			const outcome = await request.run();
+			expect({
+				ancestor: request.ancestorNotices,
+				native: request.nativeNotices,
+				throwing: request.throwingNotices,
+				kept: request.keptNotices,
+			}).toEqual({ ancestor: [], native: [], throwing: [], kept: [] });
+			expect(request.ancestor.refusal).toBeUndefined();
+			expect(request.ancestor.refusalSignal.aborted).toBe(false);
+			expect(outcome.rejected).toBe(true);
+			expect(AIError.is(AIError.classify(outcome.error), AIError.Flag.Abort)).toBe(true);
+			expect(request.send).not.toHaveBeenCalled();
+			expect(request.retained).toHaveBeenCalledTimes(1);
+			expect(request.own).not.toHaveBeenCalled();
+			expect(request.retried).not.toHaveBeenCalled();
+			expect(await request.recover()).toMatchObject({ content: NATIVE_SUMMARY, signature: "admitted-signature" });
+			expect(request.retained).toHaveBeenCalledTimes(2);
+			expect(request.send).toHaveBeenCalledTimes(1);
+			expect(request.keptNotices).toEqual([]);
 		},
 	);
 

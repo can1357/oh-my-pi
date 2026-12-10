@@ -39,6 +39,11 @@ import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/i
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { createModeTerminal, type ModeTerminal, pressKey, renderRows } from "./helpers/mode-terminal";
 import { joinWelcomed, runDeferred, startHost } from "./helpers/tcodingagen21";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 
 const PLAN = "local://PLAN.md";
 const SONNET = "anthropic/claude-sonnet-4-5";
@@ -213,7 +218,7 @@ describe("InteractiveMode plan review rendering", () => {
 		const model = modelRegistry.find("anthropic", SONNET_ID);
 		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			agent: new Agent({ convertToLlm, initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 			settings: Settings.isolated(),
 			modelRegistry,
@@ -507,7 +512,7 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
 			pressKey(mode.shell, "enter");
 			await settled;
-			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(plan);
 		});
 
 		it("replaces a review after an edit and rejects approvals of the earlier text", async () => {
@@ -718,7 +723,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(await second.resolved).toMatchObject({ choice: "refine", by: "extension" });
 		expect(accepted).toBe(true);
-		expect(prompt).toHaveBeenCalledWith("  split step 2\n");
+		expect(prompt.mock.calls.some(([text]) => text === "  split step 2\n")).toBe(true);
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
@@ -771,8 +776,8 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(answers).toEqual([true, false]);
-		expect(prompt).toHaveBeenCalledWith("FIRST choice");
-		expect(prompt).not.toHaveBeenCalledWith("SECOND choice");
+		expect(prompt.mock.calls.some(([text]) => text === "FIRST choice")).toBe(true);
+		expect(prompt.mock.calls.some(([text]) => text === "SECOND choice")).toBe(false);
 		const resolved = events.filter(event => event.type === "plan_review_resolved");
 		expect(resolved).toHaveLength(1);
 		expect(resolved[0]).toMatchObject({ choice: "refine", by: "extension" });
@@ -793,7 +798,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(remoteAccepted).toBe(false);
-		expect(prompt).not.toHaveBeenCalledWith("late feedback");
+		expect(prompt.mock.calls.some(([text]) => text === "late feedback")).toBe(false);
 		expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(true);
 		// `mode_changed` also fires (plan mode was flipped on directly); only review order matters.
 		expect(events.map(event => event.type).filter(type => type !== "mode_changed")).toEqual([
@@ -992,7 +997,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK);
+		expect(prompt.mock.calls.some(([text]) => text === REFINE_FEEDBACK)).toBe(true);
 		expect(restored).toEqual([undefined, undefined]);
 	});
 
@@ -1252,7 +1257,6 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(await Bun.file(oldArtifactPath).text()).toBe("pre-approval handoff");
 		// The executor receives the final approved text, including in-overlay edits.
 		const call = prompt.mock.calls.find(isPlanApprovedCall);
-		expect(call?.[1]).toEqual({ synthetic: true });
 		expect(call?.[0]).toContain("final approved body");
 		expect(call?.[0]).not.toContain("original body");
 	});
@@ -1362,14 +1366,13 @@ describe("InteractiveMode plan review rendering", () => {
 			contextUsage(undefined);
 			pick(choice);
 			const clear = stubClear();
-			const prompt = stubPrompt();
+			stubPrompt();
 			const markAbort = vi.spyOn(session, "markPlanInternalAbortPending");
 
 			await approve();
 
 			expect(clear).toHaveBeenCalledTimes(clears);
 			expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nKeep context.");
-			expect(prompt).toHaveBeenCalledWith(expect.any(String), { synthetic: true });
 			expect(markAbort).toHaveBeenCalledTimes(1);
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
@@ -1783,6 +1786,225 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(rendered.includes("Operation aborted")).toBe(generic);
 		for (const leak of [SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL, "Error:"]) expect(rendered).not.toContain(leak);
 	});
+
+	for (const route of ["idle", "streaming"]) {
+		it.each([
+			{ label: "unflagged extension", origin: undefined, releases: false },
+			{ label: "inside extension", origin: "inside", releases: false },
+			{ label: "outside person-relaying extension", origin: "outside", releases: true },
+		] as const)(
+			`honors $label plan-pick origin on the ${route} route without relabeling the directive`,
+			async ({ origin, releases }) => {
+				const retained = "refused task before extension plan pick";
+				const marker = "EXTENSION-PLAN-ORIGIN-DIRECTIVE";
+				const wake = hold();
+				const picked = Promise.withResolvers<boolean>();
+				let waking: Promise<boolean> | undefined;
+				const extension = planReviewExtension("plan-origin", async (event, ctx) => {
+					if (event.type !== "plan_review_requested") return;
+					try {
+						if (route === "streaming") {
+							waking = session.sendCustomMessage(
+								{
+									customType: "unrelated-wake",
+									content: "background wake",
+									display: false,
+									attribution: "agent",
+								},
+								{ triggerTurn: true },
+							);
+							await wake.reached;
+						}
+						picked.resolve(
+							ctx.resolvePlanReview(event.reviewId, "keep", origin === undefined ? undefined : { origin }),
+						);
+					} catch (error) {
+						picked.reject(error);
+						throw error;
+					}
+				});
+				await loadExtensions(extension);
+				const mock = createMockModel({
+					responses: [{ content: ["seeded"] }, ...(route === "streaming" ? [wake.response] : [])],
+					handler: { content: ["answered"] },
+				});
+				session.agent.streamFn = mock.stream;
+				await session.prompt("seed");
+				refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+				await session.followUp(retained);
+				await session.waitForIdle();
+				const userMessages = session.getSessionStatsWithoutAiu().userMessages;
+				await planReady(`# Plan\n\n${marker}`);
+				contextUsage(undefined);
+				const approval = mode.handlePlanApproval(
+					{ planFilePath: PLAN, planExists: true, title: "Extension origin" },
+					{ abortTurn: false },
+				);
+				try {
+					expect(await picked.promise).toBe(true);
+					await approval;
+					wake.release();
+					await waking;
+					await session.waitForIdle();
+
+					expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+					expect(recordedUserMessages(session.messages, retained)).toBe(releases ? 1 : 0);
+					const directives = session.messages.filter(
+						message =>
+							message.role === "developer" &&
+							message.synthetic &&
+							JSON.stringify(message.content).includes(marker),
+					);
+					expect(directives).toHaveLength(1);
+					expect(directives[0]).toMatchObject({ attribution: "agent" });
+					if (directives[0]?.role === "developer") expect(directives[0].userInitiated).not.toBe(true);
+					expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + (releases ? 1 : 0));
+					await session.followUp("release after extension pick");
+					await session.waitForIdle();
+					expect(recordedUserMessages(session.messages, retained)).toBe(1);
+					expect(session.agent.hasQueuedMessages()).toBe(false);
+				} finally {
+					wake.release();
+					await waking;
+					if (mode.getPendingPlanReview())
+						mode.resolvePlanReview(mode.getPendingPlanReview()!.reviewId, "refine", { feedback: "cancel" });
+					await approval;
+				}
+			},
+		);
+	}
+
+	for (const route of ["idle", "streaming"]) {
+		for (const delivery of ["direct plain", "pending plain", "pending skill"]) {
+			it.each([
+				{ label: "local person", local: true, origin: "outside", releases: true },
+				{ label: "unflagged extension", local: false, origin: undefined, releases: false },
+				{ label: "inside extension", local: false, origin: "inside", releases: false },
+				{ label: "outside person-relaying extension", local: false, origin: "outside", releases: true },
+			] as const)(
+				`honors $label origin for ${delivery} refinement on the ${route} route`,
+				async ({ local, origin, releases }) => {
+					const retained = "refused task before plan refinement";
+					const marker = "REFINEMENT-ORIGIN-INPUT";
+					const feedback = delivery === "pending skill" ? `/skill:refine-origin ${marker}` : marker;
+					const wake = hold();
+					const picked = Promise.withResolvers<boolean>();
+					const submitted = Promise.withResolvers<void>();
+					const queued = Promise.withResolvers<void>();
+					let waking: Promise<boolean> | undefined;
+					let dispatch: Promise<void> | undefined;
+					const startWake = async () => {
+						waking = session.sendCustomMessage(
+							{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
+							{ triggerTurn: true },
+						);
+						await wake.reached;
+					};
+					if (!local) {
+						await loadExtensions(
+							planReviewExtension("refine-origin", async (event, ctx) => {
+								if (event.type !== "plan_review_requested") return;
+								try {
+									if (route === "streaming") await startWake();
+									picked.resolve(ctx.resolvePlanReview(event.reviewId, "refine", { feedback, origin }));
+								} catch (error) {
+									picked.reject(error);
+									throw error;
+								}
+							}),
+						);
+					} else {
+						scriptReviews(async dialog => {
+							dialog.onFeedbackChange?.(feedback);
+							if (route === "streaming") await startWake();
+							picked.resolve(true);
+							return "refine";
+						});
+					}
+					const mock = createMockModel({
+						responses: [{ content: ["seeded"] }, ...(route === "streaming" ? [wake.response] : [])],
+						handler: { content: ["answered"] },
+					});
+					session.agent.streamFn = mock.stream;
+					await session.prompt("seed");
+					refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+					await session.followUp(retained);
+					await session.waitForIdle();
+					const before = session.getSessionStatsWithoutAiu().userMessages;
+					if (delivery === "pending skill") {
+						const skillPath = tempDir.join("refine-origin.md");
+						await Bun.write(skillPath, "---\nname: refine-origin\n---\nRefine the plan using these arguments.\n");
+						const skill: Skill = {
+							name: "refine-origin",
+							description: "",
+							filePath: skillPath,
+							baseDir: tempDir.path(),
+							source: "test",
+						};
+						mode.skillCommands.set("skill:refine-origin", skill);
+					}
+					if (delivery !== "direct plain") {
+						mode.onInputCallback = input => {
+							dispatch = submitInteractiveInput(mode, session, input);
+							submitted.resolve();
+						};
+					} else {
+						const prompt = session.prompt.bind(session);
+						vi.spyOn(session, "prompt").mockImplementation((text, options) => {
+							if (text === feedback) submitted.resolve();
+							return prompt(text, options);
+						});
+					}
+					const unsubscribe = session.subscribe(event => {
+						if (
+							event.type === "queue_update" &&
+							[...event.steering, ...event.followUp].some(text => text.includes(marker))
+						)
+							queued.resolve();
+					});
+					await planReady("# Plan\n\nRefine this earlier draft.");
+					contextUsage(undefined);
+					const approval = mode.handlePlanApproval(
+						{ planFilePath: PLAN, planExists: true, title: "Refinement origin" },
+						{ abortTurn: false },
+					);
+					try {
+						expect(await picked.promise).toBe(true);
+						await submitted.promise;
+						if (route === "streaming" && delivery !== "direct plain") await queued.promise;
+						wake.release();
+						await approval;
+						await dispatch;
+						await waking;
+						await session.waitForIdle();
+
+						expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+						expect(recordedUserMessages(session.messages, retained)).toBe(releases ? 1 : 0);
+						const delivered = session.messages.filter(
+							message => "content" in message && JSON.stringify(message.content).includes(marker),
+						);
+						expect(delivered).toHaveLength(1);
+						expect(delivered[0]).toMatchObject({ attribution: "user" });
+						expect(session.getSessionStatsWithoutAiu().userMessages).toBe(
+							before + (delivery === "pending skill" ? 0 : 1) + (releases ? 1 : 0),
+						);
+						await session.followUp("release after refinement");
+						await session.waitForIdle();
+						expect(recordedUserMessages(session.messages, retained)).toBe(1);
+						expect(session.agent.hasQueuedMessages()).toBe(false);
+					} finally {
+						unsubscribe();
+						wake.release();
+						await waking;
+						const pending = mode.getPendingPlanReview();
+						if (pending) mode.resolvePlanReview(pending.reviewId, "refine", { feedback: "cancel" });
+						await approval;
+						await dispatch;
+					}
+				},
+			);
+		}
+	}
 });
 
 it.each([

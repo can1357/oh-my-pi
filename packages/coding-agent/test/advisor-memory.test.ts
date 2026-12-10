@@ -32,13 +32,15 @@ import type { DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { writeLocalUrl } from "./helpers/agent-session-8";
-import { until } from "./helpers/tcodingagen21";
+import { hold as testHold } from "./helpers/queued-message-fixtures";
+import { createUserMessage } from "../../agent/test/helpers";
+import { sse as anthropicSse } from "../../ai/test/helpers/tai10-copilot";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -115,7 +117,7 @@ function rebuiltAdvisorPrompt(advised: AgentSession): string {
 /** A persisted session of the same project with a user message, for a switch to fail on. */
 async function targetSessionFile(): Promise<string> {
 	const target = SessionManager.create(tempDir.path(), tempDir.path());
-	target.appendMessage({ role: "user", content: "Another task.", timestamp: Date.now() });
+	target.appendMessage(createUserMessage("Another task."));
 	await target.close();
 	const file = target.getSessionFile();
 	if (!file) throw new Error("Expected the target session's file");
@@ -163,13 +165,6 @@ function captureMemoryRequests(
 		return mock.stream(model, context, options);
 	});
 	return requests;
-}
-
-/** An Anthropic Messages SSE response carrying `events`. */
-function anthropicSse(events: readonly ({ type: string } & Record<string, unknown>)[]): Response {
-	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-		headers: { "content-type": "text/event-stream" },
-	});
 }
 
 /** One Anthropic Messages SSE answer that says "ok". */
@@ -247,6 +242,47 @@ function failingRepair(
 		throw new Error(reason);
 	});
 	return repair;
+}
+
+/** A queued follow-up encounters the memory clear after its running turn's request was sent. */
+async function memoryRefusedFollowUp(summary: string) {
+	const live: { session?: AgentSession } = {};
+	const repair = failingRepair();
+	let clearOnSend = true;
+	const requests = captureMemoryRequests({
+		respond: async () => {
+			const advised = live.session;
+			if (!clearOnSend || !advised) return undefined;
+			clearOnSend = false;
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.failing = true;
+			await advised.followUp("Queued follow-up after the clear.");
+			return undefined;
+		},
+	});
+	vi.spyOn(localBackend, "start").mockImplementation(() => {});
+	await Bun.write(summaryFile(), summary);
+	const { session: advised } = await startAdvised("local", { inMemory: true });
+	live.session = advised;
+	advised.setAdvisorEnabled(false);
+	await advised.prompt("Running turn.");
+	await advised.waitForIdle();
+	return { advised, repair, requests };
+}
+
+/** Waits on speculation notifications, with a timeout only as the failure deadline. */
+async function waitForSpeculation(advised: AgentSession, predicate: () => boolean, message: string): Promise<void> {
+	const settled = Promise.withResolvers<void>();
+	const check = () => {
+		if (predicate()) settled.resolve();
+	};
+	const detach = advised.subscribeSpeculationState(check);
+	try {
+		check();
+		await withTimeout(settled.promise, 10_000, message);
+	} finally {
+		detach();
+	}
 }
 
 /** An agent whose stream belongs to no session; `requests` holds each request it sent. */
@@ -435,7 +471,6 @@ describe("advisor memory context", () => {
 			tempDir.path(),
 			tempDir.path(),
 			advised.settings,
-			() => true,
 		);
 		expect(rebuiltAdvisorPrompt(advised)).toContain(adopted);
 
@@ -847,16 +882,14 @@ describe("advisor memory context", () => {
 		const { session: advised } = await startAdvised("local", { extensions: [override] });
 		// An advisor review is a request of its own; only the session's primary requests are counted here.
 		advised.setAdvisorEnabled(false);
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const pending = testHold();
 		const detach = advised.agent.addBeforeModelCallHook(async () => {
-			entered.resolve();
-			await release.promise;
+			await pending.wait();
 		});
 		const turn = advised.prompt("First request.");
 		try {
 			await Promise.race([
-				entered.promise,
+				pending.reached,
 				turn.then(() => {
 					throw new Error("The primary request did not reach its capture checkpoint");
 				}),
@@ -870,10 +903,9 @@ describe("advisor memory context", () => {
 				tempDir.path(),
 				tempDir.path(),
 				advised.settings,
-				() => true,
 			);
 		} finally {
-			release.resolve();
+			pending.release();
 			detach();
 			await turn;
 		}
@@ -1000,28 +1032,7 @@ describe("advisor memory context", () => {
 	// once, refusing it again and again; or the refused follow-up is lost.
 	it("refuses a queued follow-up once while repair fails, keeps it queued, then delivers it", async () => {
 		tempDir = TempDir.createSync("pi-memory-queued-follow-up-");
-		const live: { session?: AgentSession } = {};
-		const repair = failingRepair();
-		let clearOnSend = true;
-		const requests = captureMemoryRequests({
-			respond: async () => {
-				const advised = live.session;
-				if (!clearOnSend || !advised) return undefined;
-				clearOnSend = false;
-				// The running turn's request went out before the clear; its follow-up is queued behind it.
-				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				repair.failing = true;
-				await advised.followUp("Queued follow-up after the clear.");
-				return undefined;
-			},
-		});
-		vi.spyOn(localBackend, "start").mockImplementation(() => {});
-		await Bun.write(summaryFile(), "CLEARED-QUEUED-MEMORY");
-		const { session: advised } = await startAdvised("local", { inMemory: true });
-		live.session = advised;
-		advised.setAdvisorEnabled(false);
-		await advised.prompt("Running turn.");
-		await advised.waitForIdle();
+		const { advised, repair, requests } = await memoryRefusedFollowUp("CLEARED-QUEUED-MEMORY");
 		expect(requests).toHaveLength(1);
 		expect(repair.refused).toBe(1);
 		expect(advised.messages.filter(isMemoryRefusal)).toHaveLength(1);
@@ -1326,27 +1337,7 @@ describe("advisor memory context", () => {
 	// recovery and stop hooks recognise it only by its text.
 	it("ends the turn of a memory-refused queued follow-up on its recorded refusal", async () => {
 		tempDir = TempDir.createSync("pi-memory-queued-refusal-record-");
-		const live: { session?: AgentSession } = {};
-		const repair = failingRepair();
-		let clearOnSend = true;
-		const requests = captureMemoryRequests({
-			respond: async () => {
-				const advised = live.session;
-				if (!clearOnSend || !advised) return undefined;
-				clearOnSend = false;
-				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-				repair.failing = true;
-				await advised.followUp("Queued follow-up after the clear.");
-				return undefined;
-			},
-		});
-		vi.spyOn(localBackend, "start").mockImplementation(() => {});
-		await Bun.write(summaryFile(), "CLEARED-QUEUED-RECORD-MEMORY");
-		const { session: advised } = await startAdvised("local", { inMemory: true });
-		live.session = advised;
-		advised.setAdvisorEnabled(false);
-		await advised.prompt("Running turn.");
-		await advised.waitForIdle();
+		const { advised, repair, requests } = await memoryRefusedFollowUp("CLEARED-QUEUED-RECORD-MEMORY");
 		expect(requests).toHaveLength(1);
 		expect(repair.refused).toBe(1);
 		expect(advised.messages.at(-1)).toMatchObject({
@@ -1364,15 +1355,13 @@ describe("advisor memory context", () => {
 		const notes = tempDir.join("notes.txt");
 		await Bun.write(notes, "Tool output.");
 		const live: { session?: AgentSession } = {};
-		const entered = Promise.withResolvers<void>();
-		const releaseRepair = Promise.withResolvers<void>();
+		const pendingRepair = testHold();
 		let holdRepair = false;
 		const build = localBackend.buildDeveloperInstructions;
 		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
 			if (!holdRepair) return build.apply(localBackend, args);
 			holdRepair = false;
-			entered.resolve();
-			await releaseRepair.promise;
+			await pendingRepair.wait();
 			throw new Error("memory repair unavailable");
 		});
 		let clearOnSend = false;
@@ -1396,9 +1385,9 @@ describe("advisor memory context", () => {
 		advised.setAdvisorEnabled(false);
 		clearOnSend = true;
 		const prompting = advised.prompt("Cancelled at its memory hook.");
-		await entered.promise;
+		await pendingRepair.reached;
 		await advised.abort();
-		releaseRepair.resolve();
+		pendingRepair.release();
 		await prompting;
 		await advised.waitForIdle();
 		const cancelled = advised.agent.state.messages.at(-1);
@@ -1416,27 +1405,18 @@ describe("advisor memory context", () => {
 		"ends a memory-refused %s run at its first model call without retrying or changing model",
 		async entry => {
 			tempDir = TempDir.createSync("pi-memory-entry-refusal-");
-			// Keep this fixture inline: it must also run against 548eeb65, whose test file has neither
-			// `captureMemoryRequests` nor `failingRepair`.
 			const requests: string[] = [];
 			const mock = createMockModel({ handler: async () => ({ content: [{ type: "text", text: "Recovered." }] }) });
-			const factory = settingsStream.createSettingsAwareStreamFn;
-			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-				factory(
-					settings,
-					async (requestModel, context, options) => {
-						await options?.beforeDispatch?.();
-						requests.push(JSON.stringify(context));
-						return mock.stream(requestModel, context, options);
-					},
-					slow,
-				),
-			);
+			replaceStreamBase(async (requestModel, context, options) => {
+				await options?.beforeDispatch?.();
+				requests.push(JSON.stringify(context));
+				return mock.stream(requestModel, context, options);
+			});
 			vi.spyOn(localBackend, "start").mockImplementation(() => {});
 			await Bun.write(summaryFile(), "CLEARED-FIRST-CALL-MEMORY");
 			// Reopen an unanswered user request: resume() must continue it, not prompt a new continue directive.
 			const manager = SessionManager.inMemory(tempDir.path());
-			manager.appendMessage({ role: "user", content: "Unanswered request.", timestamp: Date.now() });
+			manager.appendMessage(createUserMessage("Unanswered request."));
 			const settings = Settings.isolated({
 				"advisor.enabled": false,
 				"compaction.enabled": false,
@@ -1466,13 +1446,8 @@ describe("advisor memory context", () => {
 			expect(advised.messages.at(-1)).toMatchObject({ role: "user", content: "Unanswered request." });
 			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
 			expect(advised.agent.state.systemPrompt.join("\n")).toContain("CLEARED-FIRST-CALL-MEMORY");
-			const repair = { failing: true, refused: 0 };
-			const build = localBackend.buildDeveloperInstructions;
-			vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
-				if (!repair.failing) return build.apply(localBackend, args);
-				repair.refused++;
-				throw new Error("socket hang up");
-			});
+			const repair = failingRepair("socket hang up");
+			repair.failing = true;
 			const events: string[] = [];
 			let ended = Promise.withResolvers<void>();
 			advised.subscribe(event => {
@@ -1634,9 +1609,8 @@ describe("advisor memory context", () => {
 		clearOnSend = true;
 		nearThreshold = true;
 		await advised.prompt("Second turn nears the threshold.");
-		// The speculation has no completion signal of its own: wait until it settled, refused, or (past a missing
-		// barrier) sent and armed.
-		await until(
+		await waitForSpeculation(
+			advised,
 			() => (repair.refused > 0 || summaries().length > 0) && advised.compactionSpeculation !== "running",
 			"Timed out waiting for the speculation to settle",
 		);
@@ -1864,15 +1838,13 @@ describe("advisor memory context", () => {
 		"blocks late-cleared %s compaction before provider dispatch, then recovers",
 		async lane => {
 			tempDir = TempDir.createSync("pi-memory-native-remote-admission-");
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
+			const paused = testHold();
 			let hold = true;
 			let nativeContext: Context | undefined;
 			const pauseRequest = async () => {
 				if (!hold) return;
 				hold = false;
-				entered.resolve();
-				await release.promise;
+				await paused.wait();
 			};
 			captureMemoryRequests({
 				beforeNative: async context => {
@@ -1961,7 +1933,7 @@ describe("advisor memory context", () => {
 			let failure: unknown;
 			try {
 				await Promise.race([
-					entered.promise,
+					paused.reached,
 					compacting.then(cause => {
 						throw new Error("Compaction did not reach its dispatch checkpoint", { cause });
 					}),
@@ -1973,7 +1945,7 @@ describe("advisor memory context", () => {
 					.mockRejectedValue(new Error("clear refresh failed"));
 				restoreBuild = build.mockRestore.bind(build);
 			} finally {
-				release.resolve();
+				paused.release();
 				failure = await compacting;
 			}
 			expect(wire).toHaveLength(0);
@@ -2302,7 +2274,13 @@ describe("advisor memory context", () => {
 				}
 				const errorMessage =
 					lane === "automatic"
-						? `Auto-compaction failed: ${refusal instanceof Error ? refusal.message : "compaction failed"}`
+						? `Auto-compaction failed: ${
+								refusal instanceof Error
+									? refusal.message
+									: refusal === undefined
+										? "compaction failed"
+										: String(refusal)
+							}`
 						: refusal instanceof Error
 							? refusal.message
 							: refusal === undefined
@@ -2396,7 +2374,8 @@ describe("advisor memory context", () => {
 		clearOnSend = true;
 		nearThreshold = true;
 		await advised.prompt("Second turn nears the threshold.");
-		await until(
+		await waitForSpeculation(
+			advised,
 			() => repair.refused > 0 && advised.compactionSpeculation !== "running",
 			"Timed out waiting for the refused speculation to settle",
 		);
@@ -2404,7 +2383,11 @@ describe("advisor memory context", () => {
 		repair.failing = false;
 		nearThreshold = true;
 		await advised.prompt("Third turn nears the threshold again.");
-		await until(() => advised.compactionSpeculation === "armed", "Timed out waiting for the next speculation to arm");
+		await waitForSpeculation(
+			advised,
+			() => advised.compactionSpeculation === "armed",
+			"Timed out waiting for the next speculation to arm",
+		);
 		// Only the remote method sends to the endpoint; a later method speculates through the model alone.
 		expect(wire.length).toBeGreaterThan(0);
 		for (const body of wire) expect(body).not.toContain("CLEARED-REMOTE-SPECULATION-MEMORY");

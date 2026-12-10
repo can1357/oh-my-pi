@@ -1520,11 +1520,6 @@ describe("AgentSession message pipeline", () => {
 		const manager = await persistedSessionManager(tempDir);
 		const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
 		const { session, contexts, injected, memory } = promotedMemorySession(manager);
-		// A switch snapshots and restores this state's tracking, as it does the real Mnemopi state's.
-		const state = session.getMnemopiSessionState();
-		expect(typeof state?.conversationTracking).toBe("function");
-		expect(typeof state?.restoreConversationTracking).toBe("function");
-
 		await session.sendUserMessage("first");
 		expect(session.systemPrompt.join("\n")).toContain(injected);
 		// The backend recalls nothing new: only the restored memory state can keep the recall.

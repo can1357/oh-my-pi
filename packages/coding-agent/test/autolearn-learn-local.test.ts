@@ -218,7 +218,7 @@ describe("learned-lesson read-back", () => {
 		// Background pipeline writes the consolidated summary later.
 		await Bun.write(summaryFile, "Consolidated guidance here.\n");
 
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
 		const out = await prompt(session);
 		expect(out).toContain("Consolidated guidance here.");
 		expect(out).toContain("Prior-session lesson");
@@ -238,7 +238,7 @@ describe("learned-lesson read-back", () => {
 		await prompt({ sessionManager: session.sessionManager });
 		await Bun.write(summaryFile, "Unpublished guidance");
 
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
 
 		const active = await prompt(session);
 		expect(active ?? "").toContain("First-build lesson");
@@ -254,7 +254,7 @@ describe("learned-lesson read-back", () => {
 		await prompt({ sessionManager: startupSession("session-second.jsonl").sessionManager });
 		await Bun.write(summaryFile, "Shared guidance");
 
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(first, agentDir, cwd, settings, () => true);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(first, agentDir, cwd, settings);
 
 		const out = await prompt(first);
 		expect(out).toContain("Shared guidance");
@@ -285,11 +285,14 @@ describe("learned-lesson read-back", () => {
 			if (commitIf?.() !== false) options?.onPublished?.();
 		};
 		try {
-			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
 		} finally {
 			removal.resolve();
-			await clearing;
-			rmSpy.mockRestore();
+			try {
+				await clearing;
+			} finally {
+				rmSpy.mockRestore();
+			}
 		}
 
 		// The rebuild rendered the files the clear was removing.
@@ -307,7 +310,7 @@ describe("learned-lesson read-back", () => {
 		expect(initial ?? "").toContain("Original guidance");
 
 		await Bun.write(summaryFile, "Updated guidance");
-		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings, () => true);
+		await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
 
 		const active = await prompt(session);
 		expect(active ?? "").toContain("Original guidance");

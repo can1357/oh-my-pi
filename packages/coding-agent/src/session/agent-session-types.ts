@@ -499,6 +499,13 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
+/**
+ * Where input came from, set where it crosses the session's outer boundary. `"outside"` means a person, a harness or
+ * RPC client acting for them, or an extension relaying their request. `"inside"` means extensions, loops, job results,
+ * queued drains and other agents. Origin does not change attribution, user-turn accounting or cooldowns.
+ */
+export type InputOrigin = "outside" | "inside";
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
@@ -530,6 +537,8 @@ export interface PromptOptions {
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
+	/** Where this input came from; unflagged synthetic input is automatic. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Skip pre-send compaction checks for this prompt. */
@@ -598,6 +607,8 @@ export interface FollowUpOptions {
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this input came from; unflagged synthetic follow-ups are automatic. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -608,6 +619,8 @@ export interface SteerOptions {
 	richText?: readonly RichTextPart[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this input came from; unflagged steering keeps its legacy release. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -618,6 +631,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this extension message came from; unset input is inside. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 }
 
 /** Result from cycleModel(). */

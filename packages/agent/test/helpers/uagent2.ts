@@ -21,13 +21,9 @@ export function setEnv(key: string, value: string | undefined): void {
 
 /** Runs `fn` with `key` set to `value`, restoring the previous value afterwards. */
 export async function withEnv(key: string, value: string | undefined, fn: () => unknown): Promise<void> {
-	const saved = Bun.env[key];
-	setEnv(key, value);
-	try {
+	await withEnvValues({ [key]: value }, async () => {
 		await fn();
-	} finally {
-		setEnv(key, saved);
-	}
+	});
 }
 
 /** Runs `run` with `env` applied, restoring every value and resetting dependent caches before and after it. */

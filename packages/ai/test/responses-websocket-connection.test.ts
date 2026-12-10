@@ -140,8 +140,7 @@ describe("Responses physical WebSocket channel", () => {
 		await expect(failed.next()).rejects.toBe(error);
 		expect(socket.hasActiveRequest()).toBe(false);
 		expect(sent).toHaveLength(0);
-		const result: Record<string, unknown>[] = [];
-		for await (const frame of socket.streamRequest({ send: { type: "response.create" } }, {})) result.push(frame);
+		const result = await Array.fromAsync(socket.streamRequest({ send: { type: "response.create" } }, {}));
 		expect(result).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
 		expect(sent).toHaveLength(1);
 	});
@@ -212,8 +211,7 @@ describe("Responses physical WebSocket channel", () => {
 					undefined,
 					admit,
 				);
-				const frames = [];
-				for await (const frame of recovered) frames.push(frame);
+				const frames = await Array.fromAsync(recovered);
 				expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
 				expect(sent).toEqual([{ type: "response.create", instructions: "RECOVERED MEMORY" }]);
 			} finally {
@@ -255,8 +253,7 @@ describe("Responses physical WebSocket channel", () => {
 		socket.sendControl({ type: "response.steer" });
 		await acknowledged.promise;
 		await successorQueued.promise;
-		const result: Record<string, unknown>[] = [];
-		for await (const frame of socket.streamRequest({ receive: true }, {})) result.push(frame);
+		const result = await Array.fromAsync(socket.streamRequest({ receive: true }, {}));
 		expect(result).toEqual([
 			{ type: "response.created", response: { id: "resp_successor" } },
 			{ type: "response.completed", response: { id: "resp_successor" } },
@@ -418,17 +415,9 @@ describe("outbound raw-frame observer", () => {
 		const observer = outboundObserver(events, () => {
 			open = false;
 		});
-		const frames: Record<string, unknown>[] = [];
-		for await (const frame of socket.streamRequest(
-			{ send: { type: "response.create" } },
-			{},
-			undefined,
-			observer,
-			undefined,
-			admit,
-		)) {
-			frames.push(frame);
-		}
+		const frames = await Array.fromAsync(
+			socket.streamRequest({ send: { type: "response.create" } }, {}, undefined, observer, undefined, admit),
+		);
 		expect(events).toEqual(["admit open", `handoff ${CREATE}`, `observer ${CREATE}`]);
 		expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
 		// The next request's admission sees the gate the observer closed, and nothing more is sent.
@@ -503,15 +492,9 @@ describe("outbound raw-frame observer", () => {
 		const socket = connection();
 		await socket.connect();
 		for (const instructions of ["first", "second"]) {
-			const frames: Record<string, unknown>[] = [];
-			for await (const frame of socket.streamRequest(
-				{ send: { type: "response.create", instructions } },
-				{},
-				undefined,
-				observer,
-			)) {
-				frames.push(frame);
-			}
+			const frames = await Array.fromAsync(
+				socket.streamRequest({ send: { type: "response.create", instructions } }, {}, undefined, observer),
+			);
 			expect(frames).toEqual([{ type: "response.completed", response: { id: `resp_${instructions}` } }]);
 		}
 		expect(notified).toEqual([
@@ -528,13 +511,12 @@ describe("outbound raw-frame observer", () => {
 	it("delivers a request whose outbound observer throws", async () => {
 		const socket = connection();
 		await socket.connect();
-		const frames: Record<string, unknown>[] = [];
 		const observer = (event: RawSseEvent) => {
 			if (event.raw[0]?.startsWith(": ws →")) throw new Error("observer failed");
 		};
-		for await (const frame of socket.streamRequest({ send: { type: "response.create" } }, {}, undefined, observer)) {
-			frames.push(frame);
-		}
+		const frames = await Array.fromAsync(
+			socket.streamRequest({ send: { type: "response.create" } }, {}, undefined, observer),
+		);
 		expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
 		expect(sent).toEqual([{ type: "response.create" }]);
 	});

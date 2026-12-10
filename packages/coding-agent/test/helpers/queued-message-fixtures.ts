@@ -1,6 +1,8 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { gate } from "../../../agent/test/helpers/queued-message-preparation";
 
 /** How many transcript user messages carry `text`: each delivery records one. */
 export function recordedUserMessages(messages: readonly AgentMessage[], text: string): number {
@@ -17,15 +19,33 @@ export function requestsCarrying(contexts: readonly Context[], text: string, use
 
 /** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
 export function hold() {
-	const reached = Promise.withResolvers<void>();
-	const gate = Promise.withResolvers<void>();
-	const wait = () => {
-		reached.resolve();
-		return gate.promise;
-	};
+	const pending = gate();
+	const wait = pending.wait;
 	const response = async (): Promise<MockResponse> => {
 		await wait();
 		return { content: ["held"] };
 	};
-	return { reached: reached.promise, release: () => gate.resolve(), wait, response };
+	return { reached: pending.entered, release: pending.release, wait, response };
+}
+
+/** Collects each `auto_retry_start` error message `session` emits. */
+export function collectRetries(session: AgentSession): string[] {
+	const retries: string[] = [];
+	session.subscribe(event => {
+		if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+	});
+	return retries;
+}
+
+/** Starts an unrelated automatic wake, waits until it is held, and leaves its send in flight. */
+export async function holdUnrelatedWake(
+	session: AgentSession,
+	wake: { reached: Promise<void> },
+): Promise<{ inFlight: Promise<boolean> }> {
+	const inFlight = session.sendCustomMessage(
+		{ customType: "unrelated-wake", content: "background wake", display: false, attribution: "agent" },
+		{ triggerTurn: true },
+	);
+	await wake.reached;
+	return { inFlight };
 }

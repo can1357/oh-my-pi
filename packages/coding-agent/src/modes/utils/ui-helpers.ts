@@ -1459,6 +1459,7 @@ export class UiHelpers {
 					this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
+							origin: "outside",
 							onPromptQueued: onFirstQueued,
 							onPromptAdmitted: onFirstAdmitted,
 						})

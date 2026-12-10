@@ -1904,9 +1904,10 @@ export class SessionAdvisors {
 		return this.#advisors.length > 0;
 	}
 
-	/** Whether the primary's tail (past advisor cards) is a terminal text answer with nothing queued behind it. */
+	/** Whether the primary's tail (past advisor cards) is a terminal text answer with no deliverable work behind it. */
 	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
-		if (this.#host.agent.hasQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
+		// Input a refused request withheld stays queued but is no work a continuation would take.
+		if (this.#host.agent.hasDeliverableQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
 		let tail = messages.length - 1;
 		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;
