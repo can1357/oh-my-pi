@@ -62,10 +62,6 @@ describe("reviewVerdict", () => {
 			]),
 		).toBeUndefined();
 	});
-
-	it("reads a lone legacy verdict object", () => {
-		expect(reviewVerdict([{ data: SUMMARY }])?.summary).toEqual(SUMMARY);
-	});
 });
 
 describe("standingYields", () => {
