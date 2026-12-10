@@ -173,8 +173,18 @@ export class CatalogMetricsIndex {
 			if (!scoredEntries) {
 				this.#canonical.set(canonical, [{ ...metrics, identity: model.identity }]);
 				if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
-			} else if (scored.int === undefined || scored.tps === undefined) {
-				this.#canonical.set(canonical, { ...metrics, ...scored });
+			} else {
+				// Fill only from a row that may be the same model; an id two providers classify apart keeps two entries.
+				let target = scoredEntries.findIndex(entry => sameIdentity(entry.identity, model.identity));
+				if (target < 0) target = scoredEntries.findIndex(entry => exactHitAgrees(model.identity, entry.identity));
+				if (target >= 0) {
+					const scored = scoredEntries[target];
+					if (scored.int === undefined || scored.tps === undefined)
+						scoredEntries[target] = { ...metrics, ...scored };
+				} else {
+					scoredEntries.push({ ...metrics, identity: model.identity });
+					if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
+				}
 			}
 
 			const bare = canonical.replace(SNAPSHOT_SUFFIX_PATTERN, "");
