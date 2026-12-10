@@ -235,6 +235,7 @@ export type JudgmentRecordAnswer =
  * A native judgment as journaled on its {@link ModelUsageEntry}. No prompt text is written: the
  * judgment answer cache (`judgment-cache.db`) keeps the compressed state under `judgment_state.hash`.
  * Each answer links its state and model to the rendered question's instructions and criteria.
+ * Once all those answers age out of their questions' sample windows, the hash may no longer resolve.
  */
 export interface JudgmentRecord {
 	/** Hex `sha256` of the canonical state (and image digests): the cache's `judgment_state.hash`. */

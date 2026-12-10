@@ -1,11 +1,14 @@
 /**
- * Judgment answer cache schema v2 (`PRAGMA user_version = 2`), shared by the cache (`./cache`) and its
+ * Judgment answer cache schema v2, shared by the cache (`./cache`) and its
  * daemon-side migration (`./cache-migration`). v1 tables (`states`, `oracle`, `usage`) may coexist
  * while older builds keep writing them; the migration drains them.
  */
 import type { Database } from "bun:sqlite";
 import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
 
+/** Additive maintenance index; older clients can read and write v2 with or without it. */
+export const JUDGMENT_SAMPLE_INDEX_SQL =
+	"CREATE INDEX IF NOT EXISTS judgment_answer_samples ON judgment_answer(question, id)";
 // Keep these names distinct from v1: an older omp opening this file still creates its own tables.
 const SCHEMA = `
 CREATE TABLE judgment_state (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, content BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -23,12 +26,13 @@ CREATE TABLE judgment_usage (
  input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, price REAL NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX judgment_usage_state ON judgment_usage(state);
+${JUDGMENT_SAMPLE_INDEX_SQL};
 PRAGMA user_version=2;`;
 
 /**
- * Configure the connection (WAL, foreign keys) and create the v2 tables when absent; a fresh file also
- * gets incremental auto-vacuum.
- * @throws {Error} when the file carries a `user_version` other than 0 (v1) or 2.
+ * Configure WAL and foreign keys and initialize v2 if absent. For an existing cache,
+ * only the daemon worker builds the sample index; opening clients never wait to build it.
+ * @throws {Error} when the file carries an unsupported `user_version`.
  */
 export function initializeJudgmentCache(db: Database): void {
 	// Enabling WAL writes the first page. Set the pointer-map mode *before* that on a fresh file,
@@ -42,17 +46,6 @@ export function initializeJudgmentCache(db: Database): void {
 		if (version !== 0) throw new Error(`unsupported judgment cache version: ${version}`);
 		db.run(SCHEMA);
 	});
-}
-
-/** A daemon may have stopped after deleting the last legacy row or before reclaiming the free pages. */
-export function interruptedJudgmentMigration(db: Database): boolean {
-	return (
-		db
-			.query(
-				"SELECT 1 FROM sqlite_schema WHERE name IN ('judgment_legacy_answer', 'judgment_vacuum_pending') LIMIT 1",
-			)
-			.get() !== null
-	);
 }
 
 /** Whether all three v1 tables exist, i.e. there may be rows left for the migration to drain. */

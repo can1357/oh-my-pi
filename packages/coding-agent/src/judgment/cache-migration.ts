@@ -1,5 +1,6 @@
 /**
- * Moves a judgment cache's v1 rows into the v2 schema (`./cache-schema`), then reclaims the space.
+ * Moves a judgment cache's v1 rows into the normalized schema (`./cache-schema`), prunes its
+ * sample windows (`./cache-prune`), then reclaims the freed pages.
  *
  * Each batch of at most {@link BATCH_SIZE} rows is one `BEGIN IMMEDIATE` transaction that copies,
  * remaps legacy answer ids through `judgment_legacy_answer`, and deletes the source rows, checking
@@ -9,11 +10,14 @@
  * incremental auto-vacuum (`judgment_vacuum_pending` marks that step as owed across restarts).
  */
 import { Database } from "bun:sqlite";
-import { isSqliteBusyError } from "@oh-my-pi/pi-utils";
-import { hasLegacyJudgmentTables, initializeJudgmentCache } from "./cache-schema";
+import {
+	JUDGMENT_BATCH_SIZE as BATCH_SIZE,
+	pruneJudgmentCache,
+	reclaimJudgmentPages,
+	workerBatch,
+} from "./cache-prune";
+import { hasLegacyJudgmentTables, initializeJudgmentCache, JUDGMENT_SAMPLE_INDEX_SQL } from "./cache-schema";
 
-// Bound each writer transaction; the daemon yields its writer slot between batches.
-const BATCH_SIZE = 512;
 const ANSWER_JOINS = `FROM oracle o
  JOIN judgment_state s ON s.hash=unhex(o.state)
  JOIN judgment_model m ON m.name=o.model
@@ -99,31 +103,18 @@ CREATE TABLE IF NOT EXISTS judgment_vacuum_pending (id INTEGER PRIMARY KEY)`);
 export async function migrateJudgmentCache(dbPath: string): Promise<void> {
 	if (!(await Bun.file(dbPath).exists())) return;
 	using db = new Database(dbPath, { readwrite: true, create: false });
+	await workerBatch(() => initializeJudgmentCache(db));
 	const batch = db.transaction(() => drainBatch(db));
-	let initialized = false;
-	for (;;) {
-		try {
-			if (!initialized) {
-				if (!hasLegacyJudgmentTables(db) && !vacuumPending(db)) return;
-				initializeJudgmentCache(db);
-				initialized = true;
-			}
-			if (!batch.immediate()) {
-				if (!vacuumPending(db)) return;
-				// After the first full VACUUM, even a recreated v1 schema needs only incremental reclamation.
-				const mode = db.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()!.auto_vacuum;
-				if (mode !== 2) db.run("PRAGMA auto_vacuum=INCREMENTAL; VACUUM");
-				else db.run("PRAGMA incremental_vacuum");
-				db.run("DROP TABLE IF EXISTS judgment_vacuum_pending");
-				return;
-			}
-		} catch (error) {
-			if (!isSqliteBusyError(error)) throw error;
-			await Bun.sleep(50);
-			continue;
-		}
-		await Bun.sleep(0);
+	while (await workerBatch(batch.immediate)) await Bun.sleep(0);
+
+	await workerBatch(() => db.run(JUDGMENT_SAMPLE_INDEX_SQL));
+	await pruneJudgmentCache(db);
+	if (vacuumPending(db)) {
+		const mode = db.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()!.auto_vacuum;
+		if (mode !== 2) await workerBatch(() => db.run("PRAGMA auto_vacuum=INCREMENTAL; VACUUM"));
+		await workerBatch(() => db.run("DROP TABLE judgment_vacuum_pending"));
 	}
+	await reclaimJudgmentPages(db);
 }
 
 function vacuumPending(db: Database): boolean {
