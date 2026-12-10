@@ -473,6 +473,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),
+		parkView: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),

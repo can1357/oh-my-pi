@@ -1973,7 +1973,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				onChange: listener => observers.onChange(() => listener()),
 			},
 			jobs: () => this.session.asyncJobManager,
-			transcript: () => this.shell.transcript.blocks(),
+			transcript: this.shell.transcript.shownBlocks,
 			toolCall: block => {
 				const entry = this.#presenter.transcriptEntry(block);
 				return entry?.kind === "tool" ? entry.tool.call : undefined;
@@ -4093,6 +4093,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
+		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
@@ -6481,6 +6482,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#agentRegistryUnsubscribe?.();
 		this.#agentRegistryUnsubscribe = undefined;
 		this.#agentRegistrySubscriptionTarget = undefined;
+		this.#uiHelpers.discardParkedView();
 		this.#eventController.dispose();
 		this.#fireworks?.close();
 		this.statusLine.dispose();
@@ -6828,7 +6830,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		batch(() => this.#presenter.presentFileChanges(toolCallId, toolName, details, at));
 	}
 
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool {
 		return this.#presenter.presentReadGroup(options);
 	}
 
@@ -7130,6 +7132,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	resetTranscript(): void {
+		this.#uiHelpers.discardParkedView();
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
 		this.#headerBlocks = [];
@@ -7304,6 +7307,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	): Promise<void> {
 		for (const message of sessionContext.messages) this.noteDisplayableThinkingContent(message);
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
+	}
+
+	/** Park main before viewing an agent; reconcile optimistic prompts from durable history on return. */
+	parkView(): void {
+		this.#uiHelpers.parkView({
+			optimistic: !!this.#pendingSubmittedInput || this.#optimisticUserMessageBlocks.length !== 0,
+		});
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {

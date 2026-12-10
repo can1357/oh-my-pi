@@ -561,10 +561,9 @@ export class Reconciler {
 		return out;
 	}
 
-	#visit(rec: Rec): void {
+	#visit(rec: Rec, next?: Rec): void {
 		if (rec.dirty && rec.settled && rec.parent === this.#main) {
-			const before = this.#main.kids[this.#main.kids.indexOf(rec) + 1]?.id ?? null;
-			this.#republish(rec, this.#main, before);
+			this.#republish(rec, this.#main, next?.id ?? null);
 			return;
 		}
 		if (rec.dirty) {
@@ -576,7 +575,10 @@ export class Reconciler {
 		}
 		if (rec.childDirty) {
 			rec.childDirty = false;
-			for (const kid of rec.kids) if (kid.dirty || kid.childDirty) this.#visit(kid);
+			for (let i = 0; i < rec.kids.length; i++) {
+				const kid = rec.kids[i]!;
+				if (kid.dirty || kid.childDirty) this.#visit(kid, rec.kids[i + 1]);
+			}
 		}
 		if (rec.hoisting) this.#gatherHoists(rec);
 		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) this.#settle(rec);
@@ -799,9 +801,11 @@ export class Reconciler {
 		const renewing = rec === this.#main && this.#renewing;
 		if (renewing) this.#renewing = false;
 		let vacant: Map<string, Rec> | undefined;
+		let claimed: Set<Rec | undefined> | undefined;
 		for (const kid of renewing ? NO_RECORDS : old) {
-			if (kid.node?.disposed && kid.parent === rec && !slots.includes(kid))
-				(vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
+			if (!kid.node?.disposed || kid.parent !== rec) continue;
+			claimed ??= new Set(slots);
+			if (!claimed.has(kid)) (vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
 		}
 		for (let i = 0; i < placements.length; i++) {
 			const placement = placements[i]!;
