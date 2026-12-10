@@ -334,7 +334,7 @@ describe("print mode with an output schema", () => {
 	 */
 	async function runWithJobs(
 		start: (session: AgentSession) => void,
-		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean } = {},
+		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean; deadline?: number } = {},
 	): Promise<{ code: number; mock: MockModel }> {
 		let call = 0;
 		const later = options.later ?? prose("noted");
@@ -345,12 +345,13 @@ describe("print mode with an output schema", () => {
 				return options.first ?? yieldCall({ answer: "first" });
 			},
 		});
-		const session = await open(mock, { printWake: options.printWake });
+		const session = await open(mock, { printWake: options.printWake, deadline: options.deadline });
 		const code = await runPrintMode(session, {
 			mode: "text",
 			initialMessage: "answer with the schema",
 			outputSchema: SCHEMA,
 			outputSchemaMode: "strict",
+			deadline: options.deadline,
 		});
 		return { code, mock };
 	}
@@ -364,6 +365,20 @@ describe("print mode with an output schema", () => {
 			off();
 			done.resolve("h-done");
 		});
+	};
+
+	/** A holding job that never finishes by itself, so the run stays open until dispose cancels it. */
+	const holdUntilCancelled = (session: AgentSession): void => {
+		session.asyncJobManager!.register(
+			"bash",
+			"holding",
+			({ signal }) => {
+				const gate = Promise.withResolvers<string>();
+				signal.addEventListener("abort", () => gate.reject(signal.reason));
+				return gate.promise;
+			},
+			{ ownerId: "Main" },
+		);
 	};
 
 	it("asks for a fresh yield when a background result arrives after one", async () => {
@@ -385,24 +400,19 @@ describe("print mode with an output schema", () => {
 	});
 
 	it("sends no reminder to a run still waiting on background jobs when async.printWake is off", async () => {
-		const { code, mock } = await runWithJobs(
-			session => {
-				// Never finishes by itself, so the run stays open until dispose cancels it.
-				session.asyncJobManager!.register(
-					"bash",
-					"holding",
-					({ signal }) => {
-						const gate = Promise.withResolvers<string>();
-						signal.addEventListener("abort", () => gate.reject(signal.reason));
-						return gate.promise;
-					},
-					{ ownerId: "Main" },
-				);
-			},
-			{ first: prose("waiting on the job"), printWake: false },
-		);
+		const { code, mock } = await runWithJobs(holdUntilCancelled, {
+			first: prose("waiting on the job"),
+			printWake: false,
+		});
 		expect(code).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("exits 1 without a result when --max-time ends the wait on a job that holds the run after a yield", async () => {
+		const { code } = await runWithJobs(holdUntilCancelled, { deadline: Date.now() + 300 });
+		expect(code).toBe(1);
+		expect(stdout.join("")).toBe("");
+		expect(stderr.join("")).toContain("--max-time reached before the run ended");
 	});
 });
