@@ -16,6 +16,7 @@
 
 ### Changed
 
+- Compaction labels now name the method that ran, use your emoji or Nerd Font symbols, and mark a cold resume with a snowflake (`[cold]` in ASCII).
 - Removed the “Carry Foreign Reasoning to Claude” setting. Tool results no longer include notes taken from another model’s reasoning.
 - Archived reasoning stays out of Claude's history and archive tools, and out of recorded-session display snapshots built by tool-run SDK profilers. The saved transcript and native reasoning replay are unchanged.
 - Returning from a subagent draws only new messages when main’s history grew. If a reply, retry, or tool completion was mid-update, unchanged transcript rows stay mounted while the affected rows are repaired.

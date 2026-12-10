@@ -24,10 +24,7 @@ import {
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
 } from "../../session/messages";
-import {
-	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
-	isIdleCompactionMarkerInfo,
-} from "../../session/transcript/idle-compaction-marker";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,

@@ -30,7 +30,6 @@ import {
 	compactionContextTokens,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
-	createCustomMessage,
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
@@ -130,12 +129,9 @@ import {
 	type SpotlightCompactionRankResult,
 	type SpotlightRanker,
 } from "./compaction";
-import {
-	formatIdleCompactionLabel,
-	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
-	type IdleCompactionMarkerInfo,
-	type IdleCompactionTrigger,
-} from "./transcript/idle-compaction-marker";
+import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
+import { setCompactionPresentation } from "./compaction/presentation";
+import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
@@ -999,6 +995,17 @@ export class SessionMaintenance {
 	#emitLifecycleEvent(event: AgentSessionEvent, detach: boolean): Promise<void> {
 		return this.#host.emitSessionEvent(event, detach ? { detachExtensions: true } : undefined);
 	}
+	/** Bind local presentation to this attempt, including its late cancellation after another pass starts. */
+	#autoCompactionEmitter(method: CompactionMethod | undefined, trigger?: IdleCompactionTrigger) {
+		const facts = { method, trigger };
+		return (
+			event: Extract<AgentSessionEvent, { type: "auto_compaction_start" | "auto_compaction_end" }>,
+			detach: boolean,
+		) => {
+			setCompactionPresentation(event, facts);
+			return this.#emitLifecycleEvent(event, detach);
+		};
+	}
 	/**
 	 * Append plan-read protection to a prune/shake config so the active plan
 	 * file survives compaction alongside skill reads (the config defaults
@@ -1532,28 +1539,18 @@ export class SessionMaintenance {
 
 	/** Persist and surface a display-only transcript marker for a completed idle compaction. */
 	#appendIdleCompactionMarker(info: IdleCompactionMarkerInfo): void {
-		const label = formatIdleCompactionLabel(info);
 		const timestamp = Date.now();
+		const message = createCompactionMarker(info, new Date(timestamp).toISOString());
 		this.#host.sessionManager.appendCustomMessageEntry(
-			IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
-			label,
+			message.customType,
+			message.content,
 			true,
 			info,
 			"agent",
 			timestamp,
 			true,
 		);
-		this.#host.agent.appendMessage(
-			createCustomMessage(
-				IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
-				label,
-				true,
-				info,
-				new Date(timestamp).toISOString(),
-				"agent",
-				true,
-			),
-		);
+		this.#host.agent.appendMessage(message);
 	}
 
 	/**
@@ -1766,6 +1763,7 @@ export class SessionMaintenance {
 				!options?.internalGuidance
 			) {
 				const result = await this.#compactExperimentalContext(activeModel, compactionSignal, markCommitted);
+				setCompactionPresentation(result, { method: undefined });
 				options?.onComplete?.(result);
 				return finish(result);
 			}
@@ -1922,6 +1920,7 @@ export class SessionMaintenance {
 					codexCompaction: undefined,
 					advisorResetReason: "manual_compaction",
 				});
+				setCompactionPresentation(smolResult, { method: "smolscan" });
 				options?.onComplete?.(smolResult);
 				return finish(smolResult);
 			}
@@ -2238,6 +2237,7 @@ export class SessionMaintenance {
 				preserveData: stripSnapcompactState(preserveData),
 				...(providerReplayThroughEntryId ? { providerReplayThroughEntryId } : {}),
 			};
+			setCompactionPresentation(compactionResult, { method: fromExtension ? undefined : selectedMethod });
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
 		} catch (error) {
@@ -2474,6 +2474,7 @@ export class SessionMaintenance {
 			triggerContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
+			idleTrigger?: IdleCompactionTrigger;
 		},
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
@@ -2497,10 +2498,11 @@ export class SessionMaintenance {
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
 		const detachPostCommit = options.detachPostCommit === true;
+		const emitAuto = this.#autoCompactionEmitter(undefined, options.idleTrigger);
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action: "context-full" }, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action: "context-full" }, false);
 			if (controller.signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2524,7 +2526,7 @@ export class SessionMaintenance {
 					signal: controller.signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action: "context-full",
@@ -2542,7 +2544,7 @@ export class SessionMaintenance {
 				}
 			}
 			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2565,7 +2567,7 @@ export class SessionMaintenance {
 				branchRewritten ||
 				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
 			) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2634,7 +2636,7 @@ export class SessionMaintenance {
 			const safeToContinue = willRetry
 				? this.#compactionCreatedRetryFit()
 				: reason === "idle" || this.#compactionCreatedHeadroom();
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -2672,7 +2674,7 @@ export class SessionMaintenance {
 				historyRewritten: true,
 			};
 		} catch (error) {
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -6785,6 +6787,7 @@ export class SessionMaintenance {
 			});
 		}
 
+		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
 		const action: "context-full" | "handoff" | "snapcompact" | "remote" =
 			armedSpec?.action ??
 			(method === "remote"
@@ -6804,8 +6807,7 @@ export class SessionMaintenance {
 		try {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
-			const startEvent = { type: "auto_compaction_start" as const, reason, action };
-			await this.#emitLifecycleEvent(startEvent, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			if (armedSpec) {
 				// A background speculation already produced this compaction's
 				// summary; splice it in instead of paying for a blocking
@@ -6859,7 +6861,7 @@ export class SessionMaintenance {
 			}
 
 			if (!this.#model) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -6875,7 +6877,7 @@ export class SessionMaintenance {
 
 			const availableModels = this.#host.modelRegistry.getAvailable();
 			if (availableModels.length === 0) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -6987,7 +6989,10 @@ export class SessionMaintenance {
 					// compaction entry — surface it as a real (non-skipped) result so
 					// the TUI rebuilds the transcript instead of treating the pass as
 					// a benign no-op.
-					await this.#emitLifecycleEvent(
+					const emitRescue = frameRescueResult
+						? this.#autoCompactionEmitter("snapcompact", options.idleTrigger)
+						: emitAuto;
+					await emitRescue(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7055,7 +7060,7 @@ export class SessionMaintenance {
 						phase: options.phase,
 						triggerContextTokens: options.triggerContextTokens,
 					});
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7094,7 +7099,7 @@ export class SessionMaintenance {
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7110,7 +7115,7 @@ export class SessionMaintenance {
 					logger.warn("Auto-handoff returned no document; trying next preferred compaction method", {
 						reason,
 					});
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7299,7 +7304,7 @@ export class SessionMaintenance {
 				}
 				if (snapcompactBlocker) {
 					this.#host.emitNotice("warning", snapcompactBlocker, "compaction");
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -7609,7 +7614,7 @@ export class SessionMaintenance {
 					? `${action} compaction would not reduce context; trying the next preferred compaction method.`
 					: `${action} compaction would not reduce context.`;
 				this.#host.emitNotice("warning", noReductionMessage, "compaction");
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7665,7 +7670,7 @@ export class SessionMaintenance {
 			});
 		} catch (error) {
 			if (autoCompactionSignal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7689,7 +7694,7 @@ export class SessionMaintenance {
 					method,
 					error: errorMessage,
 				});
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7705,7 +7710,7 @@ export class SessionMaintenance {
 					methodIndex: methodIndex + 1,
 				});
 			}
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -7759,8 +7764,9 @@ export class SessionMaintenance {
 		pendingContextTokens?: number;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
+		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
 		if (autoCompactionSignal.aborted) {
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -7910,10 +7916,7 @@ export class SessionMaintenance {
 			}
 		}
 
-		await this.#emitLifecycleEvent(
-			{ type: "auto_compaction_end", action, result, aborted: false, willRetry },
-			detachPostCommit,
-		);
+		await emitAuto({ type: "auto_compaction_end", action, result, aborted: false, willRetry }, detachPostCommit);
 
 		if (retryFits) {
 			this.#host.scheduleAgentContinue({
@@ -8020,23 +8023,24 @@ export class SessionMaintenance {
 		fallbackFromMethod?: CompactionMethod,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "smolscan";
+		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		const signal = controller.signal;
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const branchEntries = this.#host.sessionManager.getBranch();
 			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
 					detachPostCommit,
 				);
 				return COMPACTION_CHECK_NONE;
 			}
 			if (!result) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8077,13 +8081,13 @@ export class SessionMaintenance {
 			});
 		} catch (error) {
 			if (signal.aborted || error instanceof CompactionCancelledError) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
 					detachPostCommit,
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -8121,8 +8125,9 @@ export class SessionMaintenance {
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		const signal = controller.signal;
+		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 			const shakeConfig =
 				action === "spotlight"
@@ -8142,7 +8147,7 @@ export class SessionMaintenance {
 				query: action === "spotlight" ? followupQuery : undefined,
 			});
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8206,7 +8211,7 @@ export class SessionMaintenance {
 						: reclaimed
 							? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
 							: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8231,7 +8236,7 @@ export class SessionMaintenance {
 					...(fallbackFromMethod && fallbackFromMethod !== action ? { fallbackFrom: fallbackFromMethod } : {}),
 				});
 			}
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -8276,7 +8281,7 @@ export class SessionMaintenance {
 			};
 		} catch (error) {
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -8289,7 +8294,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,

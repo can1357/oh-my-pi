@@ -75,7 +75,7 @@ describe("CommandController /shake", () => {
 	])("reports dropping %p and rebuilds the transcript", async (counts, description) => {
 		expect(await shakeThinking(counts)).toEqual({
 			redrawn: [1, 1, 1],
-			statuses: [`Dropped ${description} from this session.`],
+			statuses: [expect.stringContaining(`Shaken: dropped ${description} from this session.`)],
 		});
 	});
 

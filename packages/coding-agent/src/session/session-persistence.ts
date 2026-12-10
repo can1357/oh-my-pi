@@ -10,6 +10,7 @@ import {
 	isImageDataUrl,
 } from "./blob-store";
 import type { FileEntry } from "./session-entries";
+import { SHAKE_DELTA_TYPE } from "./compaction/types";
 
 const MAX_PERSIST_CHARS = 500_000;
 const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";

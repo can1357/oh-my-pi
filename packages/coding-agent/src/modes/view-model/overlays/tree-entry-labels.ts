@@ -7,6 +7,7 @@
  */
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { shortenPath, toPathList } from "../../../utils/render-utils";
+import { compactionEntryLabel } from "../../../session/compaction/transcript-label";
 
 /** Per-message cap on text folded into a row or the search index. */
 export const SEARCH_TEXT_LIMIT = 200;
@@ -228,6 +229,8 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 	const record = entry as Record<string, unknown> & { type: string };
 	const parts: string[] = [];
 	if (label) parts.push(label);
+	const action = compactionEntryLabel(record);
+	if (action) parts.push(action);
 	switch (record.type) {
 		case "message": {
 			const message = isRecord(record.message) ? record.message : {};
