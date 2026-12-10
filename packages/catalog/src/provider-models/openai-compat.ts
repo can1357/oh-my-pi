@@ -5679,13 +5679,20 @@ export function amdTokenLabModelManagerOptions(config?: ProviderConfig): ModelMa
 		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("amd-tokenlab")!,
 		config,
 		dynamicModelsAuthoritative: true,
+		// `architecture.input_modalities` is the deployment's whole truth for image input.
+		dynamicInputAuthoritative: true,
 		requireApiKey: true,
 		filterModel: entry => {
 			// The roster also lists aux routers whose only output is a `decision`.
 			const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
 			return !Array.isArray(output) || output.length === 0 || output.includes("text");
 		},
-		mapModel: mapWithBundledReference,
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			// The seed's modalities stand in only when the row omits its own.
+			const input = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
+			return Array.isArray(input) ? { ...model, input: toInputCapabilities(input) } : model;
+		},
 	});
 }
 

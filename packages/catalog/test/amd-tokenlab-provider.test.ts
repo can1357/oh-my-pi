@@ -13,8 +13,16 @@ const BASE_URL = "https://api.tokenlab.amd.com/v1";
 const served = (id: string) =>
 	buildModel(spec("openai-completions", "amd-tokenlab", id, { baseUrl: BASE_URL, reasoning: true }));
 
-/** A `/v1/models` row in the shape Token Lab serves (2026-12-09): no output cap, no effort ladder. */
-function row(id: string, output: string[] = ["text"]) {
+interface RowShape {
+	input?: string[];
+	output?: string[];
+}
+
+/**
+ * A `/v1/models` row in the shape Token Lab serves (2026-12-09): context and
+ * modalities, no output cap, no effort ladder. `input: undefined` omits the list.
+ */
+function row(id: string, { input = ["text", "image"], output = ["text"] }: RowShape = {}) {
 	return {
 		id,
 		name: id,
@@ -22,8 +30,21 @@ function row(id: string, output: string[] = ["text"]) {
 		owned_by: "amd",
 		context_length: 1048576,
 		supported_parameters: ["temperature", "max_tokens", "stream", "tools", "tool_choice", "reasoning_effort"],
-		architecture: { input_modalities: ["text", "image"], output_modalities: output },
+		architecture: { ...(input && { input_modalities: input }), output_modalities: output },
 	};
+}
+
+/** Resolves `/v1/models` once through the manager, with a fresh model cache. */
+async function discover(data: unknown[]) {
+	const { fetch, calls } = listFetch(data);
+	const models = await withTempDir(async dir => {
+		const options = {
+			...amdTokenLabModelManagerOptions({ apiKey: "tl-key", fetch }),
+			cacheDbPath: path.join(dir, "models.db"),
+		};
+		return (await resolveProviderModels(options, "online")).models;
+	});
+	return { models, calls };
 }
 
 describe("AMD Token Lab provider support", () => {
@@ -52,19 +73,12 @@ describe("AMD Token Lab provider support", () => {
 	});
 
 	test("live discovery is the served chat roster: decision routers drop, bundled caps fill the gaps", async () => {
-		const { fetch, calls } = listFetch([
+		const { models, calls } = await discover([
 			row("DeepSeek-V4.1-Flash"),
-			row("Clef", ["decision"]),
-			row("d3-flash", ["decision"]),
+			row("Clef", { output: ["decision"] }),
+			row("d3-flash", { output: ["decision"] }),
 			row("Future-Model"),
 		]);
-		const models = await withTempDir(async dir => {
-			const options = {
-				...amdTokenLabModelManagerOptions({ apiKey: "tl-key", fetch }),
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			return (await resolveProviderModels(options, "online")).models;
-		});
 
 		expect(calls).toMatchObject([{ url: `${BASE_URL}/models`, authorization: "Bearer tl-key" }]);
 		// Authoritative: seeded ids missing from the live roster (Qwen, Gemma, MiniCPM) drop too.
@@ -83,4 +97,15 @@ describe("AMD Token Lab provider support", () => {
 			maxTokens: null,
 		});
 	});
+
+	// `architecture.input_modalities` decides image input; the seed fills in only when the row omits it.
+	test.each<[string, string, RowShape, ("text" | "image")[]]>([
+		["an unseeded id advertising images", "Future-Model", { input: ["text", "image"] }, ["text", "image"]],
+		["a seeded vision model now listed text-only", "DeepSeek-V4.1-Flash", { input: ["text"] }, ["text"]],
+		["a seeded vision model with no live list", "Gemma-4-31B-IT", { input: undefined }, ["text", "image"]],
+	])("%s resolves input %p", async (_case, id, shape, input) => {
+		const { models } = await discover([row(id, shape)]);
+		expect(models.find(model => model.id === id)?.input).toEqual(input);
+	});
+
 });
