@@ -160,6 +160,36 @@ pub struct CommitDetails {
 	pub message: String,
 }
 
+/// Options for commit log queries ([`crate::git::GitRepo::log_commits`]).
+#[derive(Debug, Clone, Default)]
+pub struct LogOptions {
+	/// Starting revision (`HEAD` when `None`).
+	pub rev:   Option<String>,
+	/// Exclusive base revision (`base..rev`).
+	pub base:  Option<String>,
+	/// Optional repository-relative file or directory path filter.
+	pub path:  Option<String>,
+	/// Optional case-insensitive substring filter over the commit message.
+	pub grep:  Option<String>,
+	/// Maximum number of commits to return.
+	pub limit: usize,
+}
+
+/// One commit summary row from [`crate::git::GitRepo::log_commits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+	/// Full commit SHA.
+	pub sha:         String,
+	/// Abbreviated commit SHA.
+	pub short_sha:   String,
+	/// Author display name.
+	pub author_name: String,
+	/// Author date in ISO 8601 format.
+	pub date:        String,
+	/// Commit subject line.
+	pub subject:     String,
+}
+
 /// One blob or symlink of a tree listing ([`crate::git::GitRepo::ls_tree`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {

@@ -15,8 +15,8 @@ use super::{
 use crate::{
 	error::{Error, Result},
 	types::{
-		CommitAuthor, CommitDetails, HeadState, ShowResult, StatusOptions, StatusSummary, TreeEntry,
-		UntrackedMode, WorktreeEntry,
+		CommitAuthor, CommitDetails, HeadState, LogEntry, LogOptions, ShowResult, StatusOptions,
+		StatusSummary, TreeEntry, UntrackedMode, WorktreeEntry,
 	},
 };
 
@@ -668,6 +668,192 @@ impl GitRepo {
 		Ok(out)
 	}
 
+	/// Return structured commit log entries with optional range, path, and
+	/// case-insensitive message substring filters.
+	pub fn log_commits(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
+		if options.limit == 0 {
+			return Ok(Vec::new());
+		}
+		if options.rev.is_none() && options.base.is_none() && self.head_sha()?.is_none() {
+			return Ok(Vec::new());
+		}
+		if self.is_reftable() {
+			let mut args = vec![
+				"log".to_owned(),
+				"--no-show-signature".to_owned(),
+				"-z".to_owned(),
+				format!("--max-count={}", options.limit),
+				"--format=%H%x00%h%x00%an%x00%aI%x00%s".to_owned(),
+			];
+			if let Some(needle) = options.grep.as_deref().filter(|s| !s.is_empty()) {
+				args.push("--fixed-strings".to_owned());
+				args.push("-i".to_owned());
+				args.push(format!("--grep={needle}"));
+			}
+			args.push("--end-of-options".to_owned());
+			let rev_spec = match (&options.base, &options.rev) {
+				(Some(base), Some(rev)) => format!("{base}..{rev}"),
+				(Some(base), None) => format!("{base}..HEAD"),
+				(None, Some(rev)) => rev.clone(),
+				(None, None) => "HEAD".to_owned(),
+			};
+			args.push(rev_spec);
+			args.push("--".to_owned());
+			if let Some(path) = options
+				.path
+				.as_deref()
+				.map(|p| p.trim_matches('/'))
+				.filter(|p| !p.is_empty())
+			{
+				args.push(literal_pathspec(path));
+			}
+			let raw = cli_text_owned(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
+			if super::cli::is_truncated(&raw) {
+				return Err(Error::OutputTooLarge {
+					operation: "logCommits",
+					limit:     super::cli::OUTPUT_LIMIT_BYTES,
+				});
+			}
+			let mut out = Vec::new();
+			let mut fields = raw.split('\0');
+			while let Some(sha) = fields.next() {
+				if sha.is_empty() {
+					continue;
+				}
+				let Some(short_sha) = fields.next() else {
+					break;
+				};
+				let Some(author_name) = fields.next() else {
+					break;
+				};
+				let Some(date) = fields.next() else { break };
+				let Some(subject) = fields.next() else { break };
+				out.push(LogEntry {
+					sha:         sha.to_owned(),
+					short_sha:   short_sha.to_owned(),
+					author_name: author_name.to_owned(),
+					date:        date.to_owned(),
+					subject:     subject.trim_end_matches(['\r', '\n']).to_owned(),
+				});
+			}
+			return Ok(out);
+		}
+		let repo = self.gix()?;
+		let rev_name = options.rev.as_deref().unwrap_or("HEAD");
+		let head_id = repo
+			.rev_parse_single(rev_name)
+			.map_err(|err| Error::backend("git log", err))?
+			.object()
+			.map_err(|err| Error::backend("git log", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git log", err))?
+			.id;
+		let base_id = if let Some(base) = &options.base {
+			Some(
+				repo
+					.rev_parse_single(base.as_str())
+					.map_err(|err| Error::backend("git log", err))?
+					.object()
+					.map_err(|err| Error::backend("git log", err))?
+					.peel_to_commit()
+					.map_err(|err| Error::backend("git log", err))?
+					.id,
+			)
+		} else {
+			None
+		};
+		let mut walk = repo.rev_walk([head_id]);
+		if let Some(base_id) = base_id {
+			walk = walk.with_hidden([base_id]);
+		}
+		let walk = walk
+			.sorting(gix::revision::walk::Sorting::ByCommitTime(
+				gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+			))
+			.all()
+			.map_err(|err| Error::backend("git log", err))?;
+		let needle = options
+			.grep
+			.as_deref()
+			.filter(|s| !s.is_empty())
+			.map(str::to_lowercase);
+		let path_filter = options
+			.path
+			.as_deref()
+			.map(|p| p.trim_matches('/'))
+			.filter(|p| !p.is_empty());
+		let mut out = Vec::new();
+		for item in walk {
+			let info = item.map_err(|err| Error::backend("git log", err))?;
+			let commit = repo
+				.find_commit(info.id)
+				.map_err(|err| Error::backend("git log", err))?;
+			if let Some(needle) = &needle {
+				let message = commit
+					.message_raw()
+					.map_err(|err| Error::backend("git log", err))?
+					.to_str_lossy()
+					.to_lowercase();
+				if !message.contains(needle) {
+					continue;
+				}
+			}
+			if let Some(path) = path_filter {
+				let current = tree_entry_id_and_mode(
+					&commit
+						.tree()
+						.map_err(|err| Error::backend("git log", err))?,
+					path,
+				)?;
+				let mut parents = commit.parent_ids();
+				if let Some(first_parent) = parents.next() {
+					let mut treesame = false;
+					for parent_id in std::iter::once(first_parent).chain(parents) {
+						let Ok(parent_commit) = repo.find_commit(parent_id) else {
+							continue;
+						};
+						let Ok(parent_tree) = parent_commit.tree() else {
+							continue;
+						};
+						if tree_entry_id_and_mode(&parent_tree, path)? == current {
+							treesame = true;
+							break;
+						}
+					}
+					if treesame {
+						continue;
+					}
+				} else if current.is_none() {
+					continue;
+				}
+			}
+			let short_sha = commit
+				.short_id()
+				.map_err(|err| Error::backend("git log", err))?
+				.to_string();
+			let author = commit
+				.author()
+				.map_err(|err| Error::backend("git log", err))?;
+			let date = author
+				.time()
+				.map_err(|err| Error::backend("git log", err))?
+				.format(gix::date::time::format::ISO8601_STRICT)
+				.map_err(|err| Error::backend("git log", err))?;
+			let subject = commit_subject(&commit).map_err(|err| Error::backend("git log", err))?;
+			out.push(LogEntry {
+				sha: commit.id.to_string(),
+				short_sha,
+				author_name: author.name.to_str_lossy().into_owned(),
+				date,
+				subject,
+			});
+			if out.len() >= options.limit {
+				break;
+			}
+		}
+		Ok(out)
+	}
+
 	/// List commits in `base..head`, oldest first.
 	pub fn rev_list_range(&self, base: &str, head: &str) -> Result<Vec<String>> {
 		if self.is_reftable() {
@@ -719,11 +905,19 @@ impl GitRepo {
 		let a_id = repo
 			.rev_parse_single(a)
 			.map_err(|err| Error::backend("git merge-base", err))?
-			.detach();
+			.object()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.id;
 		let b_id = repo
 			.rev_parse_single(b)
 			.map_err(|err| Error::backend("git merge-base", err))?
-			.detach();
+			.object()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.peel_to_commit()
+			.map_err(|err| Error::backend("git merge-base", err))?
+			.id;
 		repo
 			.merge_base(a_id, b_id)
 			.map(|id| id.map(|id| id.detach().to_string()))
@@ -1481,6 +1675,15 @@ fn tree_entry_id(tree: &gix::Tree<'_>, path: &str) -> Result<Option<String>> {
 		.lookup_entry_by_path(path)
 		.map_err(|e| Error::backend("git rev-list", e))?
 		.map(|e| e.id().detach().to_string()))
+}
+fn tree_entry_id_and_mode(
+	tree: &gix::Tree<'_>,
+	path: &str,
+) -> Result<Option<(gix::object::tree::EntryMode, gix::ObjectId)>> {
+	Ok(tree
+		.lookup_entry_by_path(path)
+		.map_err(|e| Error::backend("git log", e))?
+		.map(|e| (e.mode(), e.object_id())))
 }
 fn parse_commit_details(raw: &str) -> CommitDetails {
 	let mut fields = raw.splitn(6, '\0');
@@ -2242,6 +2445,123 @@ mod tests {
 		fs::write(inc_git.join("bare-override.cfg"), "[extensions]\n\tworktreeConfig = true\n")?;
 		fs::write(inc_git.join("config.worktree"), "[core]\n\tbare = true\n")?;
 		assert!(GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+		Ok(())
+	}
+
+	#[test]
+	fn log_commits_filters_by_rev_range_path_grep_and_limit() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("src"))?;
+		commit(root, "README.md", "one\n", "Initial readme")?;
+		commit(root, "src/a.ts", "export const a = 1;\n", "feat: add alpha")?;
+		git(root, &["branch", "base"])?;
+		commit(root, "src/b.ts", "export const b = 2;\n", "fix: patch beta")?;
+		commit(root, "README.md", "two\n", "docs: update readme")?;
+		git(root, &["checkout", "-b", "topic", "base"])?;
+		commit(root, "src/topic.ts", "export const t = 3;\n", "feat: topic change")?;
+		git(root, &["checkout", "main"])?;
+
+		let all = repo.log_commits(&LogOptions { limit: 10, ..Default::default() })?;
+		assert_eq!(all.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), vec![
+			"docs: update readme",
+			"fix: patch beta",
+			"feat: add alpha",
+			"Initial readme"
+		]);
+		assert_eq!(all[0].author_name, "Test User");
+		assert_eq!(all[0].sha.len(), 40);
+		assert!(!all[0].short_sha.is_empty());
+		assert!(all[0].date.contains('T'));
+
+		let limited = repo.log_commits(&LogOptions { limit: 2, ..Default::default() })?;
+		assert_eq!(
+			limited
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["docs: update readme", "fix: patch beta"]
+		);
+
+		let topic_log = repo.log_commits(&LogOptions {
+			rev: Some("topic".to_owned()),
+			base: Some("main".to_owned()),
+			limit: 10,
+			..Default::default()
+		})?;
+		assert_eq!(
+			topic_log
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: topic change"]
+		);
+
+		let dir_filtered = repo.log_commits(&LogOptions {
+			path: Some("src".to_owned()),
+			limit: 10,
+			..Default::default()
+		})?;
+		assert_eq!(
+			dir_filtered
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["fix: patch beta", "feat: add alpha"]
+		);
+
+		let file_filtered = repo.log_commits(&LogOptions {
+			path: Some("src/a.ts".to_owned()),
+			limit: 10,
+			..Default::default()
+		})?;
+		assert_eq!(
+			file_filtered
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: add alpha"]
+		);
+
+		let grepped = repo.log_commits(&LogOptions {
+			grep: Some("BETA".to_owned()),
+			limit: 10,
+			..Default::default()
+		})?;
+		assert_eq!(
+			grepped
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["fix: patch beta"]
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn log_commits_skips_treesame_merge_commits() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("src"))?;
+		commit(root, "README.md", "one\n", "Initial readme")?;
+		git(root, &["checkout", "-b", "side"])?;
+		commit(root, "src/a.txt", "alpha\n", "feat: add src/a.txt on side")?;
+		git(root, &["checkout", "main"])?;
+		commit(root, "README.md", "two\n", "docs: advance main")?;
+		git(root, &["merge", "--no-ff", "side", "-m", "Merge side"])?;
+
+		let entries = repo.log_commits(&LogOptions {
+			path: Some("src/a.txt".to_owned()),
+			limit: 10,
+			..Default::default()
+		})?;
+		assert_eq!(
+			entries
+				.iter()
+				.map(|e| e.subject.as_str())
+				.collect::<Vec<_>>(),
+			vec!["feat: add src/a.txt on side"]
+		);
 		Ok(())
 	}
 }
