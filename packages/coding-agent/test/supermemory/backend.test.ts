@@ -2216,7 +2216,7 @@ describe("supermemoryBackend", () => {
 		expect(cursors(session).filter(([transcriptId]) => transcriptId === "t2")).toEqual([]);
 	});
 
-	it("/memory enqueue stops at a failed complete window instead of uploading the rest as one tail", async () => {
+	it("/memory enqueue reports a failed complete window instead of uploading the rest as one tail", async () => {
 		const create = vi
 			.spyOn(SupermemoryClient.prototype, "addDocument")
 			.mockRejectedValueOnce(new Error("Supermemory request failed with HTTP 503."))
@@ -2226,7 +2226,10 @@ describe("supermemoryBackend", () => {
 		});
 		await start(session);
 		for (const turn of ["one", "two", "three", "four"]) session.addTurn(turn);
-		await supermemoryBackend.enqueue!(temp.path(), "/tmp", session as never);
+		// The caller hears of the failure instead of reporting a sync that stored nothing.
+		await expect(supermemoryBackend.enqueue!(temp.path(), "/tmp", session as never)).rejects.toThrow(
+			"Supermemory request failed with HTTP 503.",
+		);
 		expect(create.mock.calls.map(call => [call[1]?.metadata?.turnStart, call[1]?.metadata?.turnEnd])).toEqual([
 			[0, 2],
 		]);

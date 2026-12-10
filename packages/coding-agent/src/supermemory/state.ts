@@ -731,17 +731,25 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		// transcript that `/new` or a reset swapped in meanwhile (its identity check then refuses it).
 		this.#followBranch();
 		const history = this.#settledHistory();
+		// The queue only logs a failed job; an explicit enqueue reports it to its caller, keeping the cursor.
+		let failure: unknown;
 		await this.#enqueueRetention(async () => {
-			await this.#retainDue(history);
-			const { messages } = history;
-			const userStarts = userTurnStarts(messages);
-			// Only a genuine partial tail: if a complete window failed above, uploading everything
-			// after it as one document would truncate it and skip those windows for good.
-			const open = userStarts.length - this.lastRetainedTurn;
-			if (open > 0 && open < this.#config.retainEveryNTurns) {
-				await this.#retainWindow(messages, userStarts, this.lastRetainedTurn, userStarts.length, history);
+			try {
+				await this.#retainDue(history);
+				const { messages } = history;
+				const userStarts = userTurnStarts(messages);
+				// Only a genuine partial tail: if a complete window failed above, uploading everything
+				// after it as one document would truncate it and skip those windows for good.
+				const open = userStarts.length - this.lastRetainedTurn;
+				if (open > 0 && open < this.#config.retainEveryNTurns) {
+					await this.#retainWindow(messages, userStarts, this.lastRetainedTurn, userStarts.length, history);
+				}
+			} catch (error) {
+				failure = error;
+				throw error;
 			}
 		});
+		if (failure !== undefined) throw failure;
 	}
 
 	/** The active branch's entries and where retention starts: a `/tan` fork skips the transcript it copied. */
@@ -877,7 +885,7 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		return true;
 	}
 
-	/** Uploads user turns `[startTurn, endTurn)` under the window's document id; resolves whether it was sent (or refused for good). */
+	/** Uploads user turns `[startTurn, endTurn)` under the window's document id; resolves whether it was sent (or refused for good), and rejects with a retryable failure. */
 	async #sendWindow(
 		messages: HindsightMessage[],
 		userStarts: number[],
@@ -913,10 +921,8 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 					this.#windowDocumentId(startId),
 				);
 			} catch (error) {
-				if (writeFailure(error) !== "rejected") {
-					logger.warn("Supermemory: auto-retain failed", { error: String(error) });
-					return false;
-				}
+				// Retryable: the window stays unretained; the retention queue logs it, `/memory enqueue` reports it.
+				if (writeFailure(error) !== "rejected") throw error;
 				// Refused for good: retrying it forever would block every later window.
 				const status = error instanceof SupermemoryHttpError ? error.status : undefined;
 				logger.warn("Supermemory: auto-retain refused", { error: String(error) });
