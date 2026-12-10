@@ -318,6 +318,7 @@ describe("ModelHub", () => {
 					modelRegistry: makeRegistry(() => models),
 					scopedModels: [],
 					effectiveServiceTier: () => undefined,
+					realizedFastTier: () => undefined,
 					refreshScopedModels: async () => {},
 				},
 				settings: Settings.isolated({ modelRoles: { default: "prov/smart-one" } }),
