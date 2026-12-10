@@ -23,6 +23,7 @@ export interface FindArgs {
 	readonly query?: string;
 	readonly grep_keywords?: unknown;
 	readonly path?: string;
+	readonly rev?: string;
 }
 
 /** One judged passage. */
@@ -64,6 +65,7 @@ export interface FindDetails {
 	readonly coverage?: "complete" | "partial";
 	readonly stats?: FindStats;
 	readonly scopePath?: string;
+	readonly rev?: string;
 	readonly timeout?: { readonly verified: number; readonly passages: number };
 	readonly lexicalFallback?: readonly {
 		readonly rel: string;
@@ -131,6 +133,7 @@ function callView(args: FindArgs | undefined, meta?: readonly TspText[]): ToolVi
 		facts.push(keywords.join(" "));
 	}
 	if (args?.path) facts.push(`in ${args.path}`);
+	if (args?.rev) facts.push(`rev:${args.rev}`);
 	return {
 		head: findHead(args?.query, meta ?? facts),
 		term: { look: "find", query: args?.query, facts } satisfies FindTerm,
@@ -261,8 +264,10 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		const more = hits.length - shown.length;
 		const footText = [more > 0 ? `${more} more hits` : undefined, keywords].filter(Boolean).join(" · ");
 		const scope = details.scopePath ? `in ${details.scopePath}` : undefined;
+		const rev = details.rev ? `rev:${details.rev}` : args?.rev ? `rev:${args.rev}` : undefined;
 		const meta: TspText[] = [`${countText(hits.length, "hit")} · ${countText(stats?.filesRead ?? 0, "file")}`];
 		if (scope) meta.push(scope);
+		if (rev) meta.push(rev);
 		return {
 			head: findHead(args?.query, [...meta, ...warningMeta]),
 			preview: { lines: PREVIEW_LINES },

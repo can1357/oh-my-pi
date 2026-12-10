@@ -8,3 +8,5 @@ git:// routes:
 - `git://tag/<name>` — tag target commit details and co-located tags.
 
 Range semantics: `a..b` compares tips directly (or lists commits in `b` excluding `a`); `a…b` (on `git://diff`) uses `merge-base(a, b)` as the base (`merge-base..b`).
+
+For historical file/tree inspection and search at a git revision, `read`, `grep`, `glob`, `ast_grep`, and `find` accept `rev`.

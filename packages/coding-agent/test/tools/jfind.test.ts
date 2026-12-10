@@ -785,4 +785,100 @@ describe("jfind cascade", () => {
 		// The judge took over, so the search itself is complete.
 		expect(result.coverage).toBe("complete");
 	});
+
+	it("searches another git branch via rev without the file existing on disk", async () => {
+		const repoDir = await tree({ "README.md": "# Main\n" });
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		runGit("add", "README.md");
+		runGit("commit", "-m", "initial");
+
+		runGit("checkout", "-b", "feat/unified-selector");
+		await Bun.write(path.join(repoDir, "feature.ts"), "export const feature = 1;\n");
+		runGit("add", "feature.ts");
+		runGit("commit", "-m", "add feature");
+		runGit("checkout", "main");
+
+		const judge = new FakeJudge(request => {
+			if (waveOf(request) === "tree") return 0.9;
+			const state = stateOf(request);
+			if ("files" in state) return 0.9;
+			return state.file === "feature.ts" ? 0.95 : 0.1;
+		});
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		const result = await findTool(repoDir).execute("find-rev", {
+			query: "feature export",
+			grep_keywords: ["feature"],
+			rev: "feat/unified-selector",
+		});
+		const text = firstText(result);
+		expect(text).toContain("feature.ts");
+		expect(result.details?.rev).toBe("feat/unified-selector");
+		expect(result.details?.hits.map(h => h.rel)).toEqual(["feature.ts"]);
+	});
+
+	it("returns approval cache targets for historical-only path with rev and formats Revision detail", async () => {
+		const repoDir = await tree({ "README.md": "# Main\n" });
+		const tool = findTool(repoDir);
+		const args = {
+			query: "historical symbol",
+			path: "does-not-exist-on-disk.ts",
+			rev: "feat/historical",
+		};
+		const targets = tool.approvalCacheTargets(args);
+		expect(targets).toBeDefined();
+		expect(targets!.length).toBeGreaterThan(0);
+
+		const details = tool.formatApprovalDetails(args);
+		expect(details.some(line => line.includes("Revision:") && line.includes("feat/historical"))).toBe(true);
+	});
+
+	it("reads through committed file and directory symlinks when searching with rev", async () => {
+		const repoDir = await tree({
+			"real/target.ts": "export const symlinkTarget = 42;\n",
+		});
+		await fs.symlink("real/target.ts", path.join(repoDir, "link-file.ts"));
+		await fs.symlink("real", path.join(repoDir, "link-dir"));
+
+		const runGit = (...args: string[]) => {
+			const proc = Bun.spawnSync(["git", ...args], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+			if (proc.exitCode !== 0) throw new Error(proc.stderr.toString("utf8"));
+		};
+		runGit("init", "-b", "main");
+		runGit("config", "user.name", "Test User");
+		runGit("config", "user.email", "test@example.com");
+		runGit("add", "real/target.ts", "link-file.ts", "link-dir");
+		runGit("commit", "-m", "commit symlinks");
+
+		const judge = new FakeJudge(request => {
+			if (waveOf(request) === "tree") return 0.9;
+			const state = stateOf(request);
+			if ("files" in state) return 0.9;
+			return 0.95;
+		});
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+
+		const fileResult = await findTool(repoDir).execute("find-symlink-file", {
+			query: "symlink target",
+			grep_keywords: ["symlinkTarget"],
+			path: "link-file.ts",
+			rev: "HEAD",
+		});
+		expect(fileResult.details?.hits.length).toBe(1);
+		expect(firstText(fileResult)).toContain("link-file.ts");
+
+		const dirResult = await findTool(repoDir).execute("find-symlink-dir", {
+			query: "symlink target",
+			grep_keywords: ["symlinkTarget"],
+			path: "link-dir/target.ts",
+			rev: "HEAD",
+		});
+		expect(dirResult.details?.hits.length).toBe(1);
+		expect(firstText(dirResult)).toContain("link-dir/target.ts");
+	});
 });
