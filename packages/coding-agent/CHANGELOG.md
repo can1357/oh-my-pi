@@ -11,6 +11,7 @@
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
+- The `eval` tool description now always points the model to `judge_batch` (`judgeBatch` in JS) for about 20+ homogeneous items sharing one yes/no, bucket or score question, with the rubric fixed before reading the data; it reads only the items the judge flags, is unsure about or fails on, instead of scanning them all by hand ([#19052](https://github.com/can1357/oh-my-pi/pull/19052) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
