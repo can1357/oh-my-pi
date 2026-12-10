@@ -53,6 +53,11 @@ import type {
 	ResumeSessionOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
+import { parsePanelSettings } from "../../panel/config";
+import type { PanelRunOptions, PanelRunPreview, PanelRunResult } from "../../panel/runtime";
+import { cfgPanel } from "../../panel/settings";
+import { formatPanelCompletionStatus, formatPanelProgress } from "../../panel/status";
+import type { PanelPersona, PanelSettings, PanelTaskMode } from "../../panel/types";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
@@ -108,6 +113,7 @@ import {
 import { loadDailyActivity } from "../../stats/activity-client";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { AgentProgress } from "../../task/task-details";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
@@ -133,6 +139,10 @@ import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
 import { type BranchVariantPath } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
+import { PanelConfirmation, type PanelConfirmationOptions } from "../components/panel-confirmation";
+import { PanelLineupBuilder } from "../components/panel-lineup-builder";
+import { PanelPersonaEditor } from "../components/panel-persona-editor";
+import { PanelRolePicker } from "../components/panel-role-picker";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
 import type { AdvisorConfigCallbacks, AdvisorConfigDeps } from "../../ui/overlays/advisor-config/model";
@@ -260,6 +270,28 @@ interface OpenMenu {
  */
 export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 	ctx.shell.focus(null);
+}
+
+type InteractivePanelRunOptions = Omit<PanelRunOptions, "onProgress" | "plan" | "session" | "signal">;
+
+function panelPreviewDetails(preview: PanelRunPreview, request: string): string[] {
+	const normalizedRequest = request.replace(/\s+/g, " ").trim();
+	const requestPreview =
+		normalizedRequest.length <= 160 ? normalizedRequest : `${normalizedRequest.slice(0, 157).trimEnd()}...`;
+	return [
+		`Role: @${preview.role.roleId} · ${preview.role.role.strategy}`,
+		...preview.members.map(member => {
+			const parts = [`${member.index + 1}. ${member.selector}`];
+			if (member.thinking !== undefined) parts.push(`thinking ${member.thinking}`);
+			if (member.persona !== undefined) parts.push(`persona ${member.persona}`);
+			return parts.join(" · ");
+		}),
+		...(requestPreview ? [`Request: ${requestPreview}`] : []),
+	];
+}
+
+function panelHasCompletedResults(result: PanelRunResult): boolean {
+	return result.results.some(member => member.status === "completed");
 }
 
 export class SelectorController {
@@ -862,6 +894,189 @@ export class SelectorController {
 			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
 			signal,
 		});
+	}
+
+	/**
+	 * Saved-role picker shown when a standard `/panel` invocation omits `@role`
+	 * and no default role is configured. Resolves with the picked role id, or
+	 * `undefined` on cancel; settles exactly once.
+	 */
+	showPanelRolePicker(settings: PanelSettings): Promise<string | undefined> {
+		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		const dialog = this.ctx.showEditorAreaDialog(
+			() =>
+				PanelRolePicker({
+					roles: settings.roles,
+					defaultRole: settings.defaultRole,
+					onSelect: roleId => {
+						resolve(roleId);
+						dialog.close();
+					},
+					onCancel: () => dialog.close(),
+				}),
+			{ focus: pickerFocus, onClose: () => resolve(undefined) },
+		);
+		return promise;
+	}
+
+	/**
+	 * Review a resolved lineup before dispatch, then keep one compact status
+	 * line current until all members settle or are aborted.
+	 */
+	async runPanelWithConfirmation(options: InteractivePanelRunOptions): Promise<PanelRunResult | undefined> {
+		const plan = this.ctx.session.preparePanelRun(options);
+		const { preview } = plan;
+		const approved = await this.#showPanelConfirmation({
+			title: "Run panel?",
+			details: panelPreviewDetails(preview, options.request),
+			confirmLabel: `Run ${preview.members.length}-member panel`,
+			cancelLabel: "Cancel",
+		});
+		if (!approved) return undefined;
+
+		const progress = new Map<string, Pick<AgentProgress, "status">>();
+		this.ctx.showStatus(formatPanelProgress(preview.members.length, progress));
+		const result = await this.ctx.session.runPanel({
+			...options,
+			plan,
+			onProgress: update => {
+				progress.set(update.id, { status: update.status });
+				this.ctx.showStatus(formatPanelProgress(preview.members.length, progress));
+			},
+		});
+		this.ctx.showStatus(formatPanelCompletionStatus(result));
+
+		if (result.cancelled) {
+			if (!panelHasCompletedResults(result)) {
+				this.ctx.showStatus("Panel cancelled before any member completed.");
+				return undefined;
+			}
+			if (!(await this.#confirmPartialPanelSynthesis(result))) {
+				this.ctx.showStatus("Panel partial synthesis discarded.");
+				return undefined;
+			}
+		}
+		return result;
+	}
+
+	#showPanelConfirmation(options: Omit<PanelConfirmationOptions, "onConfirm" | "onCancel">): Promise<boolean> {
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const dialog = this.ctx.showEditorAreaDialog(
+			() =>
+				PanelConfirmation({
+					...options,
+					onConfirm: () => {
+						resolve(true);
+						dialog.close();
+					},
+					onCancel: () => dialog.close(),
+				}),
+			{ focus: pickerFocus, onClose: () => resolve(false) },
+		);
+		return promise;
+	}
+
+	#confirmPartialPanelSynthesis(result: PanelRunResult): Promise<boolean> {
+		const completed = result.results.filter(member => member.status === "completed").length;
+		const failed = result.results.filter(member => member.status === "failed").length;
+		const aborted = result.results.filter(member => member.status === "aborted").length;
+		return this.#showPanelConfirmation({
+			title: "Panel cancelled",
+			details: [
+				`${completed} completed · ${failed} failed · ${aborted} aborted`,
+				"Use the retained completed results for a partial synthesis?",
+			],
+			confirmLabel: "Synthesize partial results",
+			cancelLabel: "Discard partial results",
+		});
+	}
+
+	/**
+	 * Fullscreen one-off panel lineup builder (`/panel lineup <answer|plan>
+	 * <request>`). The component hands its parsed ephemeral role to the host;
+	 * the host closes the builder and presents the same resolved-lineup review
+	 * that saved roles use before any member is dispatched.
+	 */
+	showPanelLineupBuilder(taskMode: PanelTaskMode, request: string): Promise<PanelRunResult | undefined> {
+		let panelSettings: PanelSettings;
+		try {
+			panelSettings = parsePanelSettings(cfgPanel.get(this.ctx.settings));
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return Promise.resolve(undefined);
+		}
+		const { promise, resolve } = Promise.withResolvers<PanelRunResult | undefined>();
+		let submitted = false;
+		const overlay = this.ctx.shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"panel-lineup",
+					PanelLineupBuilder({
+						deps: {
+							modelRegistry: this.ctx.session.modelRegistry,
+							settings: this.ctx.settings,
+							scopedModels: this.ctx.session.scopedModels,
+						},
+						context: { panelSettings, taskMode, request },
+						callbacks: {
+							onSubmit: async role => {
+								if (overlay.closed) return;
+								submitted = true;
+								overlay.close();
+								try {
+									resolve(await this.runPanelWithConfirmation({ taskMode, request, ephemeralRole: role }));
+								} catch (error) {
+									this.ctx.showError(error instanceof Error ? error.message : String(error));
+									resolve(undefined);
+								}
+							},
+							onAbort: () => this.ctx.session.abortPanel(),
+							onClose: () => overlay.close(),
+							notify: message => this.ctx.showStatus(message),
+						},
+					}),
+				),
+			{
+				focus: layerContent,
+				mouse: "click",
+				onClose: () => {
+					if (!submitted) resolve(undefined);
+				},
+			},
+		);
+		return promise;
+	}
+
+	/**
+	 * Fullscreen explicit-save panel persona editor (`/panel personas`). Raw
+	 * current personas (valid or not) are handed to the editor unfiltered so
+	 * malformed entries stay inspectable/deletable until saved away. Save
+	 * persists only `{ ...existingPanel, personas: next }`, leaving `roles`
+	 * and `defaultRole` untouched.
+	 */
+	showPanelPersonaEditor(): void {
+		const existingPanel = cfgPanel.get(this.ctx.settings);
+		const overlay = this.ctx.shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"panel-personas",
+					PanelPersonaEditor({
+						personas: existingPanel.personas,
+						callbacks: {
+							save: next => {
+								// The editor preserves raw entries that remain quarantined.
+								cfgPanel.set(this.ctx.settings, {
+									...existingPanel,
+									personas: next as Readonly<Record<string, PanelPersona>>,
+								});
+							},
+							close: () => overlay.close(),
+							notify: message => this.ctx.showStatus(message),
+						},
+					}),
+				),
+			{ focus: root => firstOfKind(root, "picker", "input", "editor"), mouse: "click" },
+		);
 	}
 
 	/**

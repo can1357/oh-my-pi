@@ -335,6 +335,17 @@ describe("InputController escape behavior", () => {
 			expect(t.session[abort]).not.toHaveBeenCalled();
 	});
 
+	it("aborts a running panel before main-view maintenance or a stream", () => {
+		const abortPanel = vi.fn(async () => {});
+		const t = setup({ session: { isPanelRunning: true, isStreaming: true, isCompacting: true, abortPanel } });
+		t.esc();
+
+		expect(abortPanel).toHaveBeenCalledTimes(1);
+		expect(t.session.abort).not.toHaveBeenCalled();
+		expect(t.session.abortCompaction).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("Cancelling panel…");
+	});
+
 	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const t = setup({ session: { isCompacting: true, isRetrying: true } });
@@ -443,6 +454,18 @@ describe("InputController Ctrl+C behavior", () => {
 		t.controller.handleCtrlC();
 		expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
 		expect(t.fn.sessionManager.flushSync).toHaveBeenCalledTimes(2);
+	});
+
+	it("aborts a running panel instead of clearing the editor or shutting down", () => {
+		const abortPanel = vi.fn(async () => {});
+		const t = setup({ session: { isPanelRunning: true, abortPanel } });
+		t.controller.handleCtrlC();
+
+		expect(abortPanel).toHaveBeenCalledTimes(1);
+		expect(t.ctx.clearEditor).not.toHaveBeenCalled();
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.fn.sessionManager.flushSync).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("Cancelling panel…");
 	});
 });
 
