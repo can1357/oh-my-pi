@@ -40,7 +40,7 @@ export const supermemoryBackend: MemoryBackend = {
 		if (!isSupermemoryConfigured(config)) {
 			if (options.taskDepth === 0) {
 				logger.warn(
-					"Supermemory: memory.backend=supermemory but the API key or base URL is missing or rejected, or SUPERMEMORY_NAMESPACE is invalid; backend inert.",
+					"Supermemory: memory.backend=supermemory but the API key or base URL is missing or rejected, or SUPERMEMORY_NAMESPACE is rejected; backend inert.",
 				);
 			}
 			return;

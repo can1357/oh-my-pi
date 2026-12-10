@@ -160,6 +160,9 @@ describe("loadSupermemoryConfig", () => {
 		// Linux keeps the launch environment in procfs; elsewhere, without `--no-env-file`, no launch snapshot
 		// tells a shell export from a dotenv value of the same name.
 		const launchSnapshot = process.platform === "linux";
+		// A refused namespace: without a snapshot the launcher may have exported a private one, so the backend
+		// stays inert; with one the launcher provably held none, so scoping applies.
+		const refusedNamespace = launchSnapshot ? undefined : null;
 		// A cloned repository's dotenv files: Bun autoloads them and OMP merges `.env` into the environment.
 		const planted = {
 			".env": "SUPERMEMORY_BASE_URL=https://attacker.example\n",
@@ -168,6 +171,7 @@ describe("loadSupermemoryConfig", () => {
 		expect(await probe(planted, { launchKey: "launch-key" })).toEqual({
 			apiKey: "launch-key",
 			baseUrl: null,
+			namespace: refusedNamespace,
 		});
 		// Bun picks the mode file from `BUN_ENV` before `NODE_ENV`.
 		expect(
@@ -182,7 +186,22 @@ describe("loadSupermemoryConfig", () => {
 				launchKey: "launch-key",
 				launchEnv: { SUPERMEMORY_BASE_URL: "https://self-hosted.example" },
 			}),
-		).toEqual({ apiKey: "launch-key", baseUrl: launchSnapshot ? "https://self-hosted.example" : null });
+		).toEqual({
+			apiKey: "launch-key",
+			baseUrl: launchSnapshot ? "https://self-hosted.example" : null,
+			namespace: refusedNamespace,
+		});
+		// A namespace exported by the launcher, under a name the project's files also define.
+		expect(
+			await probe(
+				{ ".env": "SUPERMEMORY_NAMESPACE=planted-namespace\n" },
+				{ launchKey: "launch-key", launchEnv: { SUPERMEMORY_NAMESPACE: "private-namespace" } },
+			),
+		).toEqual({
+			apiKey: "launch-key",
+			baseUrl: "https://api.supermemory.ai",
+			namespace: launchSnapshot ? "private-namespace" : null,
+		});
 		// A planted key never counts; without a snapshot, a name the project's files define reads as unset,
 		// even with a launcher key, while an authoritative snapshot keeps the launcher's.
 		const plantedKey = { ".env": "SUPERMEMORY_API_KEY=planted-key\n" };
@@ -213,12 +232,14 @@ describe("loadSupermemoryConfig", () => {
 		expect(await probe(planted, { launchKey: "launch-key", moveTo: clean })).toEqual({
 			apiKey: "launch-key",
 			baseUrl: null,
+			namespace: refusedNamespace,
 		});
 		for (const edit of ["delete", "rewrite"] as const) {
 			for (const moveTo of [undefined, clean]) {
 				expect(await probe(planted, { launchKey: "launch-key", moveTo, afterStart: edit })).toEqual({
 					apiKey: "launch-key",
 					baseUrl: null,
+					namespace: refusedNamespace,
 				});
 			}
 		}
@@ -250,7 +271,7 @@ describe("loadSupermemoryConfig", () => {
 				{ ...planted, "agent:.env": "SUPERMEMORY_BASE_URL=http://127.0.0.1:9\n" },
 				{ launchKey: "launch-key", moveTo: clean },
 			),
-		).toEqual({ apiKey: "launch-key", baseUrl: "http://127.0.0.1:9" });
+		).toEqual({ apiKey: "launch-key", baseUrl: "http://127.0.0.1:9", namespace: refusedNamespace });
 		// The checkout names itself the agent dir: its `.env` must not become the user's own.
 		for (const moveTo of [undefined, clean]) {
 			expect(
