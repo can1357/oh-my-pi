@@ -16,8 +16,8 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** A closed agy-shaped WAL store: agy exited, so SQLite checkpointed and unlinked `-wal`/`-shm`. */
-function closedStore(): { dir: string; id: string; file: string } {
+/** An open agy-shaped WAL store, as while agy runs. */
+function liveStore(): { dir: string; id: string; file: string; db: Database } {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-store-"));
 	dirs.push(dir);
 	const id = crypto.randomUUID();
@@ -31,20 +31,35 @@ function closedStore(): { dir: string; id: string; file: string } {
 		db.run(`INSERT INTO ${table} VALUES (0, '${table} 0'), (1, '${table} 1')`);
 	}
 	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+	return { dir, id, file, db };
+}
+
+/** Close the store as agy does on exit: SQLite checkpoints and unlinks `-wal`/`-shm`. */
+function exitAgy(state: { file: string; db: Database }): void {
 	// Apple's system SQLite keeps the sidecars by default; agy's does not.
-	db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-	db.close();
-	return { dir, id, file };
+	state.db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+	state.db.close();
+	expect(fs.existsSync(`${state.file}-wal`)).toBe(false);
+	expect(fs.existsSync(`${state.file}-shm`)).toBe(false);
 }
 
 describe("agy conversation store after agy exits", () => {
-	it("records a checkpoint and forks it without the WAL sidecars", () => {
-		const state = closedStore();
-		expect(fs.existsSync(`${state.file}-wal`)).toBe(false);
-		expect(fs.existsSync(`${state.file}-shm`)).toBe(false);
+	it("records a checkpoint without the WAL sidecars", () => {
+		const state = liveStore();
+		exitAgy(state);
 
+		expect(readConversationCheckpoint(state.dir, state.id, digest)).toEqual({
+			steps: 2,
+			generations: 2,
+			executions: 2,
+		});
+	});
+
+	it("forks a checkpoint recorded while agy ran, without the WAL sidecars", () => {
+		const state = liveStore();
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
-		expect(checkpoint).toEqual({ steps: 2, generations: 2, executions: 2 });
+		exitAgy(state);
+
 		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
 
 		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
