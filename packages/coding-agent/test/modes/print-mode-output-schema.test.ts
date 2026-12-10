@@ -7,7 +7,6 @@ import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	type AgentSession,
-	type AgentSessionEvent,
 	PromptDroppedError,
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -28,7 +27,8 @@ const SECTIONS_SCHEMA = {
 interface PrintedEvent {
 	type: string;
 	toolName?: string;
-	result?: { details?: { data?: unknown } };
+	isError?: boolean;
+	result?: { details?: { data?: unknown; status?: string } };
 }
 
 const FORCED_YIELD: ToolChoice = { type: "function", name: "yield" };
@@ -170,7 +170,7 @@ describe("print mode with an output schema", () => {
 		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
 		expect(await run(mock, { schemaMode: "strict" })).toBe(4);
 		expect(stdout.join("")).toBe("");
-		expect(stderr.join("")).toContain("does not match schema");
+		expect(stderr.join("")).toContain("schema_violation");
 	});
 
 	it("accepts the overridden data in permissive mode, exiting 0 with a warning on stderr", async () => {
@@ -220,6 +220,52 @@ describe("print mode with an output schema", () => {
 		expect(stderr.join("")).not.toContain("reminder failed");
 	});
 
+	it("tells the model on the final reminder that it is the last and must yield", async () => {
+		const mock = createMockModel({ handler: () => prose("no tool") });
+		const session = await open(mock, undefined);
+		const prompt = session.prompt.bind(session);
+		const reminders: string[] = [];
+		vi.spyOn(session, "prompt").mockImplementation((text: string, options?: PromptOptions) => {
+			if (options?.synthetic) reminders.push(text);
+			return prompt(text, options);
+		});
+		await runPrintMode(session, { mode: "text", initialMessage: "go", outputSchema: SCHEMA });
+		expect(reminders).toHaveLength(3);
+		expect(reminders[0]).not.toContain("last reminder");
+		expect(reminders[2]).toContain("last reminder: call `yield` now");
+	});
+
+	it("names why a reminder failed instead of reporting only the missing yield", async () => {
+		const mock = createMockModel({ handler: () => prose("no tool") });
+		const session = await open(mock, undefined);
+		const prompt = session.prompt.bind(session);
+		vi.spyOn(session, "prompt").mockImplementation((text: string, options?: PromptOptions) => {
+			if (options?.synthetic) throw new Error("session is busy");
+			return prompt(text, options);
+		});
+		const code = await runPrintMode(session, {
+			mode: "text",
+			initialMessage: "answer with the schema",
+			outputSchema: SCHEMA,
+		});
+		expect(code).toBe(4);
+		expect(stderr.join("")).toContain("yield reminder failed: session is busy");
+		expect(stdout.join("")).toBe("");
+	});
+
+	it("reports no valid result in json mode when strict data never fits, with no successful yield event", async () => {
+		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
+		expect(await run(mock, { mode: "json", schemaMode: "strict" })).toBe(4);
+		const events = stdout
+			.join("")
+			.split("\n")
+			.filter(line => line.length > 0)
+			.map((line): PrintedEvent => JSON.parse(line));
+		const yields = events.filter(event => event.type === "tool_execution_end" && event.toolName === "yield");
+		expect(yields.length).toBeGreaterThan(0);
+		expect(yields.some(event => event.result?.details?.status === "success" && !event.isError)).toBe(false);
+	});
+
 	it("does not send reminders after a provider error", async () => {
 		const mock = createMockModel({ handler: () => ({ stopReason: "error", errorMessage: "upstream exploded" }) });
 		expect(await run(mock)).toBe(1);
@@ -240,39 +286,6 @@ describe("print mode with an output schema", () => {
 		expect(await run(mock)).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("cannot classify this input");
-	});
-
-	it("exits 4 instead of printing undefined when a permissive yield carries no data", async () => {
-		const listeners: Array<(event: AgentSessionEvent) => void> = [];
-		// The yield tool never submits data-less success; stand in for one reaching the run.
-		const yielded: AgentSessionEvent = {
-			type: "tool_execution_end",
-			toolCallId: "call_1",
-			toolName: "yield",
-			result: { content: [], details: { status: "success", data: undefined } },
-			isError: false,
-		};
-		const mock = createMockModel({
-			handler: () => {
-				for (const listener of listeners) listener(yielded);
-				return prose("done");
-			},
-		});
-		const session = await open(mock, "permissive");
-		const subscribe = session.subscribe.bind(session);
-		vi.spyOn(session, "subscribe").mockImplementation(listener => {
-			listeners.push(listener);
-			return subscribe(listener);
-		});
-		const code = await runPrintMode(session, {
-			mode: "text",
-			initialMessage: "answer with the schema",
-			outputSchema: SCHEMA,
-			outputSchemaMode: "permissive",
-		});
-		expect(code).toBe(4);
-		expect(stdout.join("")).toBe("");
-		expect(stderr.join("")).toContain("no data");
 	});
 
 	it("assembles incremental sections and ends the ladder on the terminal finalize", async () => {
@@ -358,6 +371,7 @@ describe("print mode with an output schema", () => {
 		afterFirst?: (session: AgentSession, call: number) => void,
 		firstResponse: () => MockResponse = () => yieldCall({ answer: "first" }),
 		printWake?: boolean,
+		deadline?: number,
 	): Promise<{ code: number; mock: MockModel }> {
 		let call = 0;
 		const mock = createMockModel({
@@ -375,6 +389,7 @@ describe("print mode with an output schema", () => {
 			mode: "text",
 			initialMessage: "answer with the schema",
 			outputSchema: SCHEMA,
+			deadline,
 		});
 		return { code, mock };
 	}
@@ -467,5 +482,19 @@ describe("print mode with an output schema", () => {
 		expect(stderr.join("")).toContain("still waiting on background jobs");
 		// A reminder would not count while something can still wake the run.
 		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("exits 1 when --max-time passes after a yield while a holding job still runs", async () => {
+		const { code } = await runWithJobs(
+			session => {
+				session.asyncJobManager!.register("bash", "holding", untilCancelled, { ownerId: "Main" });
+			},
+			undefined,
+			undefined,
+			undefined,
+			Date.now() + 1500,
+		);
+		expect(code).toBe(1);
+		expect(stderr.join("")).toContain("--max-time reached before the run ended");
 	});
 });

@@ -151,15 +151,16 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 		let final = false;
 		try {
 			retryCount++;
+			// Last chance: the next accepted yield ends the run, incremental or not, so the pinned model
+			// cannot answer the pin forever. Armed for this prompt's turn only.
+			final = retryCount >= MAX_YIELD_REMINDERS;
 			const reminder = prompt.render(submitReminderTemplate, {
 				retryCount,
 				maxRetries: MAX_YIELD_REMINDERS,
 				budgetStop,
 				structured: loop.structured,
+				final,
 			});
-			// Last chance: the next accepted yield ends the run, incremental or not, so the pinned model
-			// cannot answer the pin forever. Armed for this prompt's turn only.
-			final = retryCount >= MAX_YIELD_REMINDERS;
 			await loop.send(
 				reminder,
 				{ attribution: "agent", synthetic: true, ...(final && toolChoice ? { toolChoice } : {}) },
