@@ -789,7 +789,7 @@ export class ModelControls {
 	#boundedAutoEffort(model: Model | undefined, resolved?: Effort): Effort | undefined {
 		let effort = resolved ?? resolveProvisionalAutoLevel(model);
 		const floor = cfgProvidersAutoThinkingMinEffort.get(this.#host.settings);
-		const floorIndex = THINKING_EFFORTS.indexOf(floor);
+		const floorIndex = THINKING_EFFORTS.findIndex(level => level === floor);
 		if (floor !== Effort.Low && model && effort !== undefined && THINKING_EFFORTS.indexOf(effort) < floorIndex) {
 			const supported = getSupportedEfforts(model);
 			const candidate = supported.find(level => THINKING_EFFORTS.indexOf(level) >= floorIndex);

@@ -66,6 +66,8 @@ describe("AgentSession role model thinking behavior", () => {
 			roles?: Record<string, string>;
 			/** Session (and global default) start in auto thinking. */
 			auto?: boolean;
+			floor?: "high" | "xhigh";
+			ceiling?: Effort;
 			persistent?: boolean;
 			streamFn?: StreamFn;
 		} = {},
@@ -81,7 +83,10 @@ describe("AgentSession role model thinking behavior", () => {
 			},
 			streamFn: options.streamFn,
 		});
-		sessionSettings = Settings.isolated({ "compaction.enabled": false });
+		sessionSettings = Settings.isolated({
+			"compaction.enabled": false,
+			...(options.floor ? { "providers.autoThinkingMinEffort": options.floor } : {}),
+		});
 		const roles = options.roles ?? {};
 		for (const role in roles) sessionSettings.setModelRole(role, roles[role]);
 		if (options.auto) cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
@@ -93,6 +98,7 @@ describe("AgentSession role model thinking behavior", () => {
 			settings: sessionSettings,
 			modelRegistry,
 			thinkingLevel: options.auto ? AUTO_THINKING : undefined,
+			thinkingLevelCeiling: options.ceiling,
 		});
 		return session;
 	}
@@ -311,6 +317,40 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(classifierSpy).toHaveBeenCalledTimes(1);
 		expect(promptSpy).toHaveBeenCalledTimes(1);
 		expectAuto(Effort.Medium, Effort.Medium);
+	});
+
+	it.each([
+		{
+			name: "raises a classified medium to high",
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			floor: "high",
+			ceiling: undefined,
+			expected: Effort.High,
+		},
+		{
+			name: "never promotes a sparse ladder to max",
+			efforts: [Effort.Low, Effort.Max],
+			floor: "xhigh",
+			ceiling: undefined,
+			expected: Effort.Low,
+		},
+		{
+			name: "lets the task ceiling override the floor",
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			floor: "high",
+			ceiling: Effort.Medium,
+			expected: Effort.Medium,
+		},
+	] as const)("$name on the model request", async ({ efforts, floor, ceiling, expected }) => {
+		const model: Model = { ...sonnet45(), thinking: { mode: "effort", efforts, defaultLevel: Effort.Low } };
+		const mock = createMockModel({ provider: model.provider, handler: { content: ["done"] } });
+		createSession({ model, auto: true, floor, ceiling, streamFn: mock.stream });
+		const classified = efforts.some(level => level === Effort.Medium) ? Effort.Medium : Effort.Low;
+		const classify = classifier().mockResolvedValue(classified);
+		await session.prompt("Implement a parser fix");
+		expect(classify).toHaveBeenCalledTimes(1);
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([expected]);
+		expectAuto(expected, expected);
 	});
 
 	it("does not record late classifier usage in a replacement session after abort", async () => {
