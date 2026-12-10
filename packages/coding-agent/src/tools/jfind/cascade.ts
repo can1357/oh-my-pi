@@ -319,9 +319,10 @@ class Cascade {
 						if (resolved.info.kind !== VcsTreeNodeKind.Blob) {
 							throw new Error(`Path is not a regular file at git revision ${gitRev.rev}: ${rel || "."}`);
 						}
-						if (resolved.info.size > maxBytes) {
+						const MAX_GIT_BLOB_READ_BYTES = 32 * 1024 * 1024;
+						if (resolved.info.size > MAX_GIT_BLOB_READ_BYTES) {
 							throw new Error(
-								`File '${resolved.rel}' at revision ${gitRev.rev} is ${resolved.info.size} bytes, exceeding the ${maxBytes} byte read limit.`,
+								`File '${resolved.rel}' at revision ${gitRev.rev} is ${resolved.info.size} bytes, exceeding the ${MAX_GIT_BLOB_READ_BYTES} byte read limit.`,
 							);
 						}
 						const blob = await gitRev.repo.readTreeBlob(gitRev.commitSha, resolved.rel, maxBytes, signal);
