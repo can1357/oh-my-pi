@@ -2699,53 +2699,65 @@ export class AcpAgent implements Agent {
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
 			if (previous?.enabled) return;
-			// Journal the pre-plan selection like the TUI so a reopened session can return to it.
-			const prePlan =
-				record.prePlanModel ??
-				(session.model && session.settings.getModelRole("plan")
-					? { model: session.model, thinkingLevel: session.configuredThinkingLevel() }
-					: undefined);
-			session.sessionManager.appendModeChange("plan", {
-				planFilePath,
-				...(prePlan
-					? {
-							prePlanModelIdentity: formatModelStringWithRouting(prePlan.model),
-							...(prePlan.thinkingLevel !== undefined ? { prePlanThinkingLevel: prePlan.thinkingLevel } : {}),
-						}
-					: {}),
-			});
+			session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			await this.#syncPlanModel(record);
 		} else {
 			const wasPlanning = session.getPlanModeState()?.enabled === true;
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
 			if (wasPlanning || approvedPlanFilePath) {
-				session.sessionManager.appendModeChange(
-					"none",
-					approvedPlanFilePath ? { approvedPlanFilePath } : undefined,
-				);
+				// Keep the pre-plan selection journaled until #applyPlanModel restores it: a deferred restore
+				// is dropped when the session closes first, and the next load restores it from this entry.
+				session.sessionManager.appendModeChange("none", {
+					...(approvedPlanFilePath ? { approvedPlanFilePath } : {}),
+					...this.#prePlanJournalData(record.prePlanModel),
+				});
 			}
 			await this.#syncPlanModel(record);
 		}
 	}
 
+	/** The TUI's plan journal shape: the plan path plus the selection a reopened session returns to. */
+	#planJournalData(record: ManagedSessionRecord, planFilePath: string): Record<string, unknown> {
+		const { session } = record;
+		// Until the plan model is applied (it may be deferred), the pre-plan selection is the current one.
+		const prePlan =
+			record.prePlanModel ??
+			(session.model && session.settings.getModelRole("plan")
+				? { model: session.model, thinkingLevel: session.configuredThinkingLevel() }
+				: undefined);
+		return { planFilePath, ...this.#prePlanJournalData(prePlan) };
+	}
+
+	#prePlanJournalData(prePlan: ManagedSessionRecord["prePlanModel"]): Record<string, unknown> {
+		if (!prePlan) return {};
+		return {
+			prePlanModelIdentity: formatModelStringWithRouting(prePlan.model),
+			...(prePlan.thinkingLevel !== undefined ? { prePlanThinkingLevel: prePlan.thinkingLevel } : {}),
+		};
+	}
+
 	/**
-	 * ACP reopens every session in Default mode. A session journaled in plan mode would otherwise come back on the
-	 * plan model with nothing left to return from, so restore the journaled pre-plan selection and record the exit.
+	 * ACP reopens every session in Default mode. A session journaled in plan mode, or one that left plan mode
+	 * before its deferred restore landed, would otherwise come back on the plan model with nothing left to
+	 * return from, so restore the journaled pre-plan selection and record the exit.
 	 */
 	async #leaveJournaledPlanMode(session: AgentSession): Promise<void> {
-		const { mode, modeData } = session.sessionManager.buildSessionContext();
-		if (mode !== "plan") return;
-		const identity = modeData?.prePlanModelIdentity;
-		const model =
-			typeof identity === "string" ? resolveExactModelIdentity(identity, session.modelRegistry) : undefined;
-		if (model) {
+		const entry = session.sessionManager.getBranchView().findLast(candidate => candidate.type === "mode_change");
+		if (entry?.type !== "mode_change") return;
+		const identity = entry.data?.prePlanModelIdentity;
+		if (entry.mode !== "plan" && !(entry.mode === "none" && typeof identity === "string")) return;
+		if (typeof identity === "string") {
+			// Background discovery may not have listed the pre-plan model yet.
+			await session.modelRegistry.awaitBackgroundRefresh();
+			const model = resolveExactModelIdentity(identity, session.modelRegistry);
 			const thinkingLevel =
-				typeof modeData?.prePlanThinkingLevel === "string"
-					? parseConfiguredThinkingLevel(modeData.prePlanThinkingLevel)
+				typeof entry.data?.prePlanThinkingLevel === "string"
+					? parseConfiguredThinkingLevel(entry.data.prePlanThinkingLevel)
 					: undefined;
 			try {
-				if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
+				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
+				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
 				else await session.setModelTemporary(model, thinkingLevel);
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
@@ -2805,6 +2817,8 @@ export class AcpAgent implements Agent {
 				await session.setModelTemporary(model, thinkingLevel);
 			}
 			record.prePlanModel = undefined;
+			// Restored: a later load must not restore this selection over the user's next choice.
+			session.sessionManager.appendModeChange("none");
 		}
 	}
 
@@ -2858,6 +2872,8 @@ export class AcpAgent implements Agent {
 			const current = session.getPlanModeState();
 			if (current?.enabled && current.planFilePath !== planFilePath) {
 				session.setPlanModeState({ ...current, planFilePath });
+				// Like the TUI, journal the promoted path so a resumed session plans against it.
+				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			}
 			// Without elicitation.form a retried propose hits the same refusal; a Default mode switch
 			// (#applyModeChange) is the way out, and it may already have cleared plan mode.
