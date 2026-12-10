@@ -113,8 +113,8 @@ impl GitRepo {
 			}
 			let full = root.join(path);
 			match choice {
-				ResolveChoice::Ours | ResolveChoice::Theirs => {
-					let slot = if choice == ResolveChoice::Ours { 1 } else { 2 };
+				choice @ (ResolveChoice::Ours | ResolveChoice::Theirs | ResolveChoice::Base) => {
+					let slot = choice.stage().expect("stage-taking choice");
 					let Ok(id) = gix::ObjectId::from_hex(
 						entry.stages[slot]
 							.as_ref()
@@ -137,7 +137,8 @@ impl GitRepo {
 						.map_err(|err| Error::backend("git checkout", err))?;
 					let op = match choice {
 						ResolveChoice::Ours => "git checkout --ours",
-						_ => "git checkout --theirs",
+						ResolveChoice::Theirs => "git checkout --theirs",
+						_ => "git checkout --merge",
 					};
 					let pipeline = match filter.as_mut() {
 						Some(pipeline) => pipeline,
@@ -147,6 +148,16 @@ impl GitRepo {
 					// The index keeps the stage's mode; the worktree must carry it
 					// too, because stage_files reads it back from disk.
 					write_worktree_file(root, &full, bytes, executable(entry.stages[slot].as_ref()))?;
+				},
+				ResolveChoice::Rerere => {
+					// Recorded resolutions are applied by the merge:// handler, which
+					// has the rr-cache mapping; nothing to check out here.
+					outcomes.push(ResolveOutcome {
+						path:   path.to_owned(),
+						status: ResolveStatus::Refused,
+						reason: Some("use merge:// for @rerere".to_owned()),
+					});
+					continue;
 				},
 				ResolveChoice::Delete => match std::fs::symlink_metadata(&full) {
 					Ok(_) => remove_worktree_entry(root, &full)?,
@@ -183,16 +194,27 @@ impl GitRepo {
 	}
 
 	/// The conflicts merging `theirs` into `ours` (default `HEAD`) would
-	/// produce, without touching the checkout.
-	pub fn merge_preview(&self, ours: Option<&str>, theirs: &str) -> Result<MergePreview> {
-		let args: Vec<String> =
-			["merge-tree", "--write-tree", "-z", "--messages", ours.unwrap_or("HEAD"), theirs]
-				.iter()
-				.map(|arg| (*arg).to_owned())
-				.collect();
+	/// produce, without touching the checkout. An explicit `merge_base`
+	/// replays one commit's patch instead of merging whole histories (a rebase
+	/// step is `merge-base = commit^`).
+	pub fn merge_preview(
+		&self,
+		ours: Option<&str>,
+		theirs: &str,
+		merge_base: Option<&str>,
+	) -> Result<MergePreview> {
+		let mut args: Vec<String> = ["merge-tree", "--write-tree", "-z", "--messages"]
+			.iter()
+			.map(|arg| (*arg).to_owned())
+			.collect();
+		if let Some(base) = merge_base {
+			args.push(format!("--merge-base={base}"));
+		}
+		args.push(ours.unwrap_or("HEAD").to_owned());
+		args.push(theirs.to_owned());
 		let output = super::cli::run_sync(self.root(), &args, super::cli::COMMAND_TIMEOUT)?;
 		match output.exit_code {
-			0 => Ok(MergePreview { clean: true, ..Default::default() }),
+			0 => Ok(MergePreview { clean: true, tree: first_tree(&output.stdout), ..Default::default() }),
 			1 => parse_merge_tree(&output.stdout),
 			_ => Err(Error::Cli {
 				command:   format!("git {}", args.join(" ")),
@@ -459,15 +481,17 @@ fn refusal(
 	root: &std::path::Path,
 ) -> Result<Option<String>> {
 	match choice {
-		ResolveChoice::Ours | ResolveChoice::Theirs => {
-			let (slot, side, other) = if choice == ResolveChoice::Ours {
-				(1, "our", "theirs")
-			} else {
-				(2, "their", "ours")
-			};
+		choice @ (ResolveChoice::Ours | ResolveChoice::Theirs | ResolveChoice::Base) => {
+			let slot = choice.stage().expect("stage-taking choice");
 			let Some(stage) = &entry.stages[slot] else {
+				let side = match choice {
+					ResolveChoice::Ours => "our",
+					ResolveChoice::Theirs => "their",
+					_ => "base",
+				};
 				return Ok(Some(format!(
-					"no {side} version: deleted on {side} side — use @{other} or @delete"
+					"no {side} version: not in the index for {} — use another side or @delete",
+					entry.path
 				)));
 			};
 			let mode = u32::from_str_radix(&stage.mode, 8).unwrap_or(0);
@@ -479,6 +503,9 @@ fn refusal(
 			}
 			Ok(None)
 		},
+		ResolveChoice::Rerere => Ok(Some(
+			"@rerere is resolved by merge:// from git's recorded resolutions".to_owned(),
+		)),
 		ResolveChoice::Worktree => {
 			let full = root.join(&entry.path);
 			match std::fs::metadata(&full) {
@@ -580,7 +607,13 @@ fn parse_merge_tree(stdout: &str) -> Result<MergePreview> {
 		.into_iter()
 		.map(|(path, stages)| UnmergedEntry { path, kind: kind_of(&stages), stages })
 		.collect();
-	Ok(MergePreview { clean: false, entries, notes })
+	Ok(MergePreview { clean: false, entries, notes, tree: Some(tree.to_owned()) })
+}
+
+/// The tree id at the head of `git merge-tree` output, when it looks like one.
+fn first_tree(stdout: &str) -> Option<String> {
+	let tree = stdout.split('\0').next().unwrap_or_default().trim();
+	(tree.len() == 40 && tree.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| tree.to_owned())
 }
 
 /// Unmerged entries from `git ls-files --stage -z` output.
@@ -971,7 +1004,7 @@ mod tests {
 				.reason
 				.as_deref()
 				.unwrap()
-				.contains("no our version: deleted on our side")
+				.contains("no our version: not in the index"),
 		);
 		assert_eq!(report.remaining, 1);
 		let report = repo
@@ -1023,14 +1056,14 @@ mod tests {
 		std::fs::write(dir.join("base.txt"), "one\nmain\nthree\n").unwrap();
 		git(dir, &["commit", "-qam", "main"]);
 
-		let preview = repo.merge_preview(None, "topic").unwrap();
+		let preview = repo.merge_preview(None, "topic", None).unwrap();
 		assert!(!preview.clean);
 		assert_eq!(preview.entries.len(), 1);
 		assert_eq!(preview.entries[0].path, "base.txt");
 		assert_eq!(preview.entries[0].kind, UnmergedKind::Content);
 		// A content conflict is described by its stages, so it is no note.
 		assert!(preview.notes.is_empty(), "{:?}", preview.notes);
-		assert_eq!(repo.merge_preview(Some("main"), "topic").unwrap().entries, preview.entries);
+		assert_eq!(repo.merge_preview(Some("main"), "topic", None).unwrap().entries, preview.entries);
 
 		// A rename/delete conflict has no stage list to describe it: it must
 		// surface as a note, not as silently misclassified entries.
@@ -1040,13 +1073,13 @@ mod tests {
 		git(dir, &["checkout", "-q", "main"]);
 		git(dir, &["rm", "-q", "base.txt"]);
 		git(dir, &["commit", "-qm", "delete base"]);
-		let renamed = repo.merge_preview(Some("main"), "renamed").unwrap();
+		let renamed = repo.merge_preview(Some("main"), "renamed", None).unwrap();
 		assert!(renamed.notes.iter().any(|note| note.contains("CONFLICT")), "{:?}", renamed.notes);
 		git(dir, &["checkout", "-q", "-b", "clean", "main"]);
 		std::fs::write(dir.join("other.txt"), "other\n").unwrap();
 		git(dir, &["add", "other.txt"]);
 		git(dir, &["commit", "-qm", "clean"]);
-		assert!(repo.merge_preview(Some("main"), "clean").unwrap().clean);
+		assert!(repo.merge_preview(Some("main"), "clean", None).unwrap().clean);
 	}
 
 	#[test]

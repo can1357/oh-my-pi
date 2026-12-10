@@ -32,7 +32,7 @@ export type UnmergedKind =
 	| "added-by-them";
 
 /** How a whole unmerged path can be resolved. */
-export type ResolveChoice = "ours" | "theirs" | "delete" | "worktree" | "union";
+export type ResolveChoice = "ours" | "theirs" | "base" | "rerere" | "delete" | "worktree" | "union";
 
 /** The operation a checkout is in the middle of, as `merge://` names it. */
 export function describeOperation(operation: string | null | undefined): string {
@@ -76,15 +76,15 @@ export function kindOptions(kind: UnmergedKind): readonly ResolveChoice[] {
 	switch (kind) {
 		case "content":
 		case "add-add":
-			return ["ours", "theirs", "union", "worktree"];
+			return ["ours", "theirs", "base", "union", "rerere", "worktree"];
 		case "deleted-by-us":
 		case "added-by-them":
-			return ["theirs", "delete"];
+			return ["theirs", "base", "delete"];
 		case "deleted-by-them":
 		case "added-by-us":
 			return ["ours", "delete"];
 		case "both-deleted":
-			return ["delete"];
+			return ["base", "delete"];
 	}
 }
 

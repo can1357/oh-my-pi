@@ -126,7 +126,7 @@ export async function registerUnmergedConflicts(
 	});
 }
 
-const MERGE_DIRECTIVE_RE = /^([^:]+):\s*@(ours|theirs|delete|worktree|union)$/;
+const MERGE_DIRECTIVE_RE = /^([^:]+):\s*@(ours|theirs|base|rerere|delete|worktree|union)$/;
 
 /**
  * Parse `merge://` write content: one `<path or glob>: @<choice>` directive

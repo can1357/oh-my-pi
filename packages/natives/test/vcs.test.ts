@@ -456,7 +456,9 @@ describe("merge bindings", () => {
 		const preview = await repo.mergePreview("topic", null);
 		expect(preview.clean).toBe(false);
 		expect(preview.entries.map(entry => entry.path)).toEqual(["gone.txt", "imports.kt", "shared.txt"]);
-		expect(await repo.mergePreview("topic", "main")).toEqual(preview);
+		const explicit = await repo.mergePreview("topic", "main");
+		expect(explicit.entries).toEqual(preview.entries);
+		expect(explicit.clean).toBe(false);
 		await git(root, "checkout", "-q", "-b", "clean");
 		await Bun.write(path.join(root, "other.txt"), "other\n");
 		await git(root, "add", "other.txt");

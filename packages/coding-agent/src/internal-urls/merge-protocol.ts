@@ -11,6 +11,7 @@
  * - `write merge://` — resolve whole paths (or globs) with directives
  *   (`<path>: @ours|@theirs|@delete|@worktree|@union`).
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
 	VcsGitRepo,
@@ -324,6 +325,13 @@ async function pathDetailText(
 				.join(", ")
 		: "none registered — read this file or merge:// to register them";
 	lines.push(`conflict blocks: ${history}`);
+	const recorded = await rerereRecorded(repo, entry.path);
+	if (recorded) {
+		const recordedLines = recorded.resolution.split("\n").length;
+		lines.push(
+			`rerere: a resolution of this conflict is recorded (${recordedLines} line(s)) — resolve it with @rerere`,
+		);
+	}
 	const options = kindOptions(kind)
 		.map(choice => `@${choice}`)
 		.join("|");
@@ -336,7 +344,7 @@ async function pathDetailText(
 /** The `merge://preview/<rev>` (or `<ours>..<theirs>`) read body. */
 async function previewText(repo: VcsGitRepo, rev: string, signal: AbortSignal | undefined): Promise<string> {
 	const [ours, theirs] = rev.includes("..") ? rev.split("..", 2) : [undefined, rev];
-	const preview: VcsMergePreview = await repo.mergePreview(theirs, ours, signal);
+	const preview: VcsMergePreview = await repo.mergePreview(theirs, ours, null, signal);
 	const oursLabel = ours ?? "HEAD";
 	const base = await repo.mergeBase(ours ?? "HEAD", theirs, signal).catch(() => null);
 	const baseLabel = base ? base.slice(0, 7) : "none";
@@ -353,6 +361,169 @@ async function previewText(repo: VcsGitRepo, rev: string, signal: AbortSignal | 
 		for (const note of preview.notes) lines.push(`  ${note}`);
 	}
 	return lines.join("\n");
+}
+
+/** path → preimage id, from `<gitDir>/MERGE_RR` (git's rerere map). */
+async function rerereMap(repo: VcsGitRepo): Promise<Map<string, string>> {
+	const map = new Map<string, string>();
+	try {
+		const text = await fs.readFile(path.join(repo.info().gitDir, "MERGE_RR"), "utf8");
+		for (const record of text.split("\0")) {
+			const tab = record.indexOf("\t");
+			if (tab > 0) map.set(record.slice(tab + 1), record.slice(0, tab));
+		}
+	} catch {
+		// No rerere state: every path reads as unrecorded.
+	}
+	return map;
+}
+
+/** The recorded resolution of one path, or null. */
+async function rerereRecorded(repo: VcsGitRepo, pathName: string): Promise<{ resolution: string } | null> {
+	const cache = path.join(repo.info().gitDir, "rr-cache");
+	const readPostimage = async (id: string) => fs.readFile(path.join(cache, id, "postimage"), "utf8").catch(() => null);
+	const mapped = (await rerereMap(repo)).get(pathName);
+	if (mapped) {
+		const resolution = await readPostimage(mapped);
+		if (resolution !== null) return { resolution };
+	}
+	// git drops MERGE_RR entries once it auto-applies a recorded resolution:
+	// match the worktree's conflict text against the recorded preimages instead.
+	let current: string;
+	try {
+		current = normalizePreimage(await fs.readFile(path.join(repo.info().repoRoot, pathName), "utf8"));
+	} catch {
+		return null;
+	}
+	let names: string[];
+	try {
+		names = await fs.readdir(cache);
+	} catch {
+		return null;
+	}
+	for (const name of names) {
+		const preimage = await fs.readFile(path.join(cache, name, "preimage"), "utf8").catch(() => null);
+		if (preimage === null || normalizePreimage(preimage) !== current) continue;
+		const resolution = await readPostimage(name);
+		if (resolution !== null) return { resolution };
+	}
+	return null;
+}
+
+/** Conflict text with marker labels dropped, as rerere's preimage stores it. */
+function normalizePreimage(text: string): string {
+	// git stores the conflict with common leading/trailing lines hoisted out of
+	// the markers, while a conflict regenerated from the index keeps them
+	// inside: strip them from both sides before comparing.
+	const lines = text
+		.replace(/\r\n/g, "\n")
+		.split("\n")
+		.map(line => line.replace(/^(<{7}|\|{7}|>{7}) .*$/, "$1"));
+	const start = lines.findIndex(line => line.startsWith("<<<<<<<"));
+	if (start === -1) return "";
+	const sep = lines.indexOf("=======", start);
+	const end = lines.findLastIndex(line => line.startsWith(">>>>>>>"));
+	if (sep === -1 || end < sep) return "";
+	const baseIndex = lines.findIndex((line, index) => index > start && index < sep && line.startsWith("|||||||"));
+	const ours = lines.slice(start + 1, baseIndex === -1 ? sep : baseIndex);
+	const theirs = lines.slice(sep + 1, end);
+	let lead = 0;
+	while (lead < ours.length && lead < theirs.length && ours[lead] === theirs[lead]) lead++;
+	let tail = 0;
+	while (
+		tail < ours.length - lead &&
+		tail < theirs.length - lead &&
+		ours[ours.length - 1 - tail] === theirs[theirs.length - 1 - tail]
+	) {
+		tail++;
+	}
+	const trim = (side: string[]) => side.slice(lead, side.length - tail).join("\n");
+	return `<<<<<<<\n${trim(ours)}\n=======\n${trim(theirs)}\n>>>>>>>`;
+}
+
+/** `merge://message`: the pending commit message, MERGE_MSG. */
+async function messageResource(
+	url: InternalUrl,
+	repo: VcsGitRepo,
+	signal: AbortSignal | undefined,
+): Promise<InternalResource> {
+	void signal;
+	const text = await fs.readFile(path.join(repo.info().gitDir, "MERGE_MSG"), "utf8").catch(() => "");
+	if (!text.trim()) {
+		return buildResource(
+			url,
+			"No pending commit message (MERGE_MSG is empty or absent). Write one: the message tool writes it before the continue command.",
+		);
+	}
+	return buildResource(url, text.replace(/\n$/, ""));
+}
+
+/**
+ * Write git's recorded rerere resolution for `pathName` over its worktree
+ * file, so the following `worktree` resolve stages it. Throws when nothing was
+ * recorded, or when the recorded resolution still holds conflict markers.
+ */
+async function resolveWithRerere(
+	repo: VcsGitRepo,
+	absolutePath: string,
+	pathName: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const recorded = await rerereRecorded(repo, pathName);
+	if (!recorded) {
+		throw new ToolError(
+			`no recorded resolution for ${pathName} (rerere has not seen this conflict before) — resolve its blocks with conflict://<N>`,
+		);
+	}
+	if (/^(<{7}|\|{7}|={7}|>{7})( |$)/m.test(recorded.resolution)) {
+		throw new ToolError(
+			`the recorded resolution of ${pathName} still holds conflict markers (git recorded a conflict, not a resolution) — resolve its blocks with conflict://<N>`,
+		);
+	}
+	void signal;
+	await fs.writeFile(absolutePath, recorded.resolution);
+}
+
+/** `merge://preview/rebase/<onto>`: replay each commit a rebase would replay. */
+async function rebasePreviewText(repo: VcsGitRepo, onto: string, signal: AbortSignal | undefined): Promise<string> {
+	if (!(await repo.headSha(signal))) return "Preview: nothing to replay onto HEAD (unborn HEAD).";
+	const base = await repo.mergeBase(onto, "HEAD", signal);
+	if (!base) return `Preview: ${onto} shares no history with HEAD.`;
+	// HEAD's commits not on onto, oldest first: what the rebase replays.
+	const commits = await repo.revListRange(onto, "HEAD", signal);
+	if (commits.length === 0) return `Preview: rebasing onto ${onto} replays nothing (HEAD already contains it).`;
+	const replay = [...commits];
+	const baseLabel = base.slice(0, 7);
+	// Replay onto the upstream tip, carrying each simulated result forward as an
+	// unreachable commit object (merge-tree merges commits, not trees). The
+	// merge base stays the original one, as a rebase's does for the whole run.
+	let current = onto;
+	for (const [index, commit] of replay.entries()) {
+		const subject = await repo
+			.commitDetails(commit, signal)
+			.then(details => details.message.split("\n")[0] ?? "")
+			.catch(() => "");
+		// A rebase step is one commit's patch: its parent is the merge base.
+		const preview = await repo.mergePreview(commit, current, `${commit}~1`, signal);
+		if (!preview.clean) {
+			const rows = preview.entries.map(entry => ({ path: entry.path, kind: entry.kind as UnmergedKind }));
+			const lines = [
+				`Preview: rebasing ${replay.length} commit(s) onto ${onto} (merge base ${baseLabel}) stops at commit ${index + 1}/${replay.length}: ${commit.slice(0, 7)} ${subject}`.trimEnd(),
+				`${preview.entries.length} path(s) would conflict:`,
+				"",
+				...groupLines(rows, false),
+			];
+			if (preview.notes.length > 0) {
+				lines.push("notes:");
+				for (const note of preview.notes) lines.push(`  ${note}`);
+			}
+			return lines.join("\n");
+		}
+		if (preview.tree) {
+			current = await repo.commitTree(preview.tree, [current], `rebase preview: ${commit}`).catch(() => current);
+		}
+	}
+	return `Preview: rebasing ${replay.length} commit(s) onto ${onto} (merge base ${baseLabel}) is clean — no conflicts.`;
 }
 
 /**
@@ -392,7 +563,14 @@ export class MergeProtocolHandler implements ProtocolHandler {
 			throw new ToolError("expected merge://preview/<rev> or merge://preview/<ours>..<theirs>");
 		}
 		if (target.startsWith("preview/")) {
-			return buildResource(url, await previewText(repo, target.slice("preview/".length), signal));
+			const rev = target.slice("preview/".length);
+			if (rev.startsWith("rebase/")) {
+				return buildResource(url, await rebasePreviewText(repo, rev.slice("rebase/".length), signal));
+			}
+			return buildResource(url, await previewText(repo, rev, signal));
+		}
+		if (target === "message") {
+			return messageResource(url, repo, signal);
 		}
 
 		const state = await repo.mergeState(signal);
@@ -429,6 +607,15 @@ export class MergeProtocolHandler implements ProtocolHandler {
 
 	async write(_url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
 		if (_url.rawHost || _url.rawPathname?.replace(/^\/+|\/+$/g, "")) {
+			const target = targetOf(_url);
+			if (target === "message") {
+				const { repo } = requireRepo(context);
+				await fs.writeFile(path.join(repo.info().gitDir, "MERGE_MSG"), content);
+				return {
+					content: [{ type: "text", text: "Wrote the pending commit message (MERGE_MSG)." }],
+					details: {},
+				};
+			}
 			throw new ToolError(
 				'merge:// writes address the whole inventory: use `write({ path: "merge://", content })` with one `<path or glob>: @choice` directive per line.',
 			);
@@ -451,25 +638,29 @@ export class MergeProtocolHandler implements ProtocolHandler {
 			session?.cwd ?? cwd,
 			async () => {
 				for (const directive of plan) {
-					if (directive.choice !== "union") {
-						requests.push({ path: directive.path, choice: directive.choice });
+					if (directive.choice === "union" || directive.choice === "rerere") {
+						const absolutePath = path.join(root, directive.path);
+						try {
+							if (directive.choice === "union") {
+								await resolveWithUnion(
+									session ?? ({ cwd } as ToolSession),
+									absolutePath,
+									formatPathRelativeToCwd(absolutePath, cwd),
+									signal,
+								);
+							} else {
+								await resolveWithRerere(repo, absolutePath, directive.path, signal);
+							}
+							requests.push({ path: directive.path, choice: "worktree" });
+						} catch (error) {
+							failures.push({
+								path: directive.path,
+								reason: error instanceof ToolError ? error.message : String(error),
+							});
+						}
 						continue;
 					}
-					const absolutePath = path.join(root, directive.path);
-					try {
-						await resolveWithUnion(
-							session ?? ({ cwd } as ToolSession),
-							absolutePath,
-							formatPathRelativeToCwd(absolutePath, cwd),
-							signal,
-						);
-						requests.push({ path: directive.path, choice: "worktree" });
-					} catch (error) {
-						failures.push({
-							path: directive.path,
-							reason: error instanceof ToolError ? error.message : String(error),
-						});
-					}
+					requests.push({ path: directive.path, choice: directive.choice });
 				}
 				if (requests.length > 0) {
 					const report = await repo.mergeResolve(requests, signal);

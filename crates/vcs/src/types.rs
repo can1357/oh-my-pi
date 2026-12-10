@@ -577,6 +577,10 @@ pub enum ResolveChoice {
 	Ours,
 	/// Take stage 3.
 	Theirs,
+	/// Take stage 1: abandon both sides' changes.
+	Base,
+	/// Take the content git rerere recorded for this conflict, if any.
+	Rerere,
 	/// Remove the path.
 	Delete,
 	/// Take the worktree content as it is.
@@ -584,11 +588,14 @@ pub enum ResolveChoice {
 }
 
 impl ResolveChoice {
-	/// Parse the wire name (`ours`, `theirs`, `delete`, `worktree`).
+	/// Parse the wire name (`ours`, `theirs`, `base`, `rerere`, `delete`,
+	/// `worktree`).
 	pub fn parse(name: &str) -> Option<Self> {
 		match name {
 			"ours" => Some(Self::Ours),
 			"theirs" => Some(Self::Theirs),
+			"base" => Some(Self::Base),
+			"rerere" => Some(Self::Rerere),
 			"delete" => Some(Self::Delete),
 			"worktree" => Some(Self::Worktree),
 			_ => None,
@@ -600,8 +607,20 @@ impl ResolveChoice {
 		match self {
 			Self::Ours => "ours",
 			Self::Theirs => "theirs",
+			Self::Base => "base",
+			Self::Rerere => "rerere",
 			Self::Delete => "delete",
 			Self::Worktree => "worktree",
+		}
+	}
+
+	/// The stage this choice checks out, if it takes a stage at all.
+	pub const fn stage(self) -> Option<usize> {
+		match self {
+			Self::Ours => Some(1),
+			Self::Theirs => Some(2),
+			Self::Base => Some(0),
+			Self::Rerere | Self::Delete | Self::Worktree => None,
 		}
 	}
 }
@@ -663,6 +682,9 @@ pub struct MergePreview {
 	/// git's informational messages for conflicts the index stages do not
 	/// describe (rename/delete, modify/delete, file/directory).
 	pub notes:   Vec<String>,
+	/// The tree `git merge-tree` wrote: the merge result when clean, the
+	/// partially merged tree when conflicted. Lets a caller chain previews.
+	pub tree:    Option<String>,
 }
 
 /// A staged file that still holds conflict markers.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { vcsGitDiscover } from "@oh-my-pi/pi-natives";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -55,6 +56,17 @@ async function commitFiles(cwd: string, message: string, files: Record<string, s
 	await runGit(cwd, "commit", "-qm", message);
 }
 
+/** Tools a merge test drives: text-returning read/write plus the raw write result. */
+interface MergeTools {
+	read: (target: string) => Promise<string>;
+	write: (target: string, content: string) => Promise<string>;
+	writeMerge: (
+		target: string,
+		content: string,
+	) => Promise<{ isError?: boolean; content: Array<{ type: string; text?: string }> }>;
+	session: ToolSession;
+}
+
 /** Read/write tools of a session working in `root`. */
 async function toolsFor(root: string) {
 	const session = {
@@ -72,6 +84,7 @@ async function toolsFor(root: string) {
 		read: async (target: string) => getText(await readTool.execute("read", { path: target })),
 		write: async (target: string, content: string) =>
 			getText(await writeTool.execute("write", { path: target, content })),
+		writeMerge: (target: string, content: string) => writeTool.execute("write", { path: target, content }),
 	};
 }
 
@@ -81,12 +94,7 @@ async function toolsFor(root: string) {
  * both add `both.txt`; a diff3 merge of `topic` into `main` conflicts on all
  * five paths without committing.
  */
-async function conflictedRepo(): Promise<{
-	root: string;
-	read: (t: string) => Promise<string>;
-	write: (t: string, c: string) => Promise<string>;
-	session: ToolSession;
-}> {
+async function conflictedRepo(): Promise<{ root: string } & MergeTools> {
 	const root = await initRepo();
 	await commitFiles(root, "base", {
 		"shared.txt": "a\nb\nc\n",
@@ -263,5 +271,83 @@ describe("merge://", () => {
 		await fs.mkdir(bare, { recursive: true });
 		const { read } = await toolsFor(bare);
 		await expect(read("merge://")).rejects.toThrow(/requires a git repository/);
+	});
+});
+
+describe("merge:// extensions", () => {
+	it("@base writes the common ancestor over a conflicted path", async () => {
+		const { root, write } = await conflictedRepo();
+		const text = await write("merge://", "shared.txt: @base");
+		expect(text).toContain("Resolved 1 path(s): @base");
+		expect(await Bun.file(path.join(root, "shared.txt")).text()).toBe("a\nb\nc\n");
+	});
+
+	it("@rerere applies git's recorded resolution", async () => {
+		const root = await initRepo();
+		await runGit(root, "config", "rerere.enabled", "true");
+		await commitFiles(root, "base", { "s.txt": "one\ntwo\nthree\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "topic", { "s.txt": "one\ntopic\nthree\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "s.txt": "one\nmain\nthree\n" });
+		await runGit(root, "merge", "topic").catch(() => "");
+		// Resolve and finish once so git records the resolution.
+		await Bun.write(path.join(root, "s.txt"), "one\nresolved\nthree\n");
+		await runGit(root, "add", "s.txt");
+		await runGit(root, "commit", "-qm", "merged");
+		// Replay the same conflict.
+		await runGit(root, "reset", "-q", "--hard", "HEAD~1");
+		await runGit(root, "merge", "topic").catch(() => "");
+		// git auto-applied the recorded resolution, so the worktree is already
+		// resolved and MERGE_RR is gone: regenerate a conflict from the index
+		// stages for @rerere to match against the recorded preimage.
+		const stage = async (n: number) =>
+			Buffer.from((await vcsGitDiscover(root)!.showBlob(`:${n}:s.txt`)).data).toString();
+		const [ours, theirs] = [await stage(2), await stage(3)];
+		// rerere records the 2-way marker form (no base section).
+		await Bun.write(path.join(root, "s.txt"), `<<<<<<< HEAD\n${ours}=======\n${theirs}>>>>>>> topic\n`);
+
+		const { read, write } = await toolsFor(root);
+		expect(await read("merge://s.txt")).toContain("rerere: a resolution of this conflict is recorded");
+		const text = await write("merge://", "s.txt: @rerere");
+		expect(text).toContain("Resolved 1 path(s): @rerere");
+		expect(await Bun.file(path.join(root, "s.txt")).text()).toBe("one\nresolved\nthree\n");
+		expect(await runGit(root, "diff", "--name-only", "--diff-filter=U")).toBe("");
+	});
+
+	it("@rerere reports a path git never recorded", async () => {
+		const { writeMerge } = await conflictedRepo();
+		const written = await writeMerge("merge://", "shared.txt: @rerere");
+		expect(written.isError).toBe(true);
+		expect(getText(written)).toContain("no recorded resolution");
+	});
+
+	it("reads and writes the pending merge message", async () => {
+		const { root, read, write } = await conflictedRepo();
+		expect(await read("merge://message")).toContain("Merge branch 'topic'");
+		await write("merge://message", "merge topic into main\n\nKeeps both registries.\n");
+		expect(await Bun.file(path.join(root, ".git", "MERGE_MSG")).text()).toBe(
+			"merge topic into main\n\nKeeps both registries.\n",
+		);
+	});
+
+	it("previews a rebase commit by commit", async () => {
+		const root = await initRepo();
+		await commitFiles(root, "base", { "s.txt": "one\ntwo\n" });
+		await runGit(root, "checkout", "-q", "-b", "topic");
+		await commitFiles(root, "first", { "s.txt": "one\ntopic\n" });
+		await commitFiles(root, "second", { "t.txt": "topic only\n" });
+		await runGit(root, "checkout", "-q", "main");
+		await commitFiles(root, "main", { "s.txt": "one\nmain\n" });
+		await runGit(root, "checkout", "-q", "topic");
+		const { read } = await toolsFor(root);
+
+		const text = await read("merge://preview/rebase/main");
+		expect(text).toContain("stops at commit 1/2");
+		expect(text).toContain("s.txt");
+
+		await runGit(root, "checkout", "-q", "-b", "clean", "main");
+		await commitFiles(root, "clean", { "other.txt": "other\n" });
+		expect(await read("merge://preview/main..clean")).toContain("is clean — no conflicts");
 	});
 });

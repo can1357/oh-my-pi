@@ -285,6 +285,8 @@ pub struct VcsMergePreview {
 	pub clean:   bool,
 	pub entries: Vec<VcsUnmergedEntry>,
 	pub notes:   Vec<String>,
+	/// Tree written by `git merge-tree`, for chaining previews.
+	pub tree:    Option<String>,
 }
 /// A staged file that still holds conflict markers.
 #[napi(object)]
@@ -611,6 +613,7 @@ impl From<core::MergePreview> for VcsMergePreview {
 			clean:   v.clean,
 			entries: v.entries.into_iter().map(Into::into).collect(),
 			notes:   v.notes,
+			tree:    v.tree,
 		}
 	}
 }
@@ -1856,7 +1859,7 @@ impl VcsGitRepo {
 					omp_vcs::Error::backend(
 						"git merge resolve",
 						format!(
-							"unknown choice '{}' — use ours, theirs, delete, or worktree",
+							"unknown choice '{}' — use ours, theirs, base, rerere, delete, or worktree",
 							request.choice
 						),
 					)
@@ -1868,16 +1871,18 @@ impl VcsGitRepo {
 	}
 
 	/// The conflicts merging `theirs` into `ours` (default `HEAD`) would
-	/// produce, without touching the checkout.
+	/// produce, without touching the checkout. `mergeBase` replays one
+	/// commit's patch instead of merging whole histories.
 	#[napi]
 	pub fn merge_preview(
 		&self,
 		theirs: String,
 		ours: Option<String>,
+		merge_base: Option<String>,
 		signal: Option<Unknown>,
 	) -> Promise<VcsMergePreview> {
 		blocking("vcs.mergePreview", self.inner.clone(), signal, move |r| {
-			r.merge_preview(ours.as_deref(), &theirs).map(Into::into)
+			r.merge_preview(ours.as_deref(), &theirs, merge_base.as_deref()).map(Into::into)
 		})
 	}
 
