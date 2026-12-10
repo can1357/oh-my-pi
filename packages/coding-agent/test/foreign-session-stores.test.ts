@@ -144,6 +144,60 @@ async function loadClaudeModelHistory(models: string[]): Promise<SessionManager>
 }
 
 describe("ClaudeSessionStore", () => {
+	it("hides what Claude Code added to user turns, which the model keeps, and shows commands run with arguments", async () => {
+		const file = await writeJsonl(path.join(tempRoot, "claude-harness.jsonl"), [
+			claudeUser(
+				"<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>",
+				{ uuid: "c1" },
+			),
+			claudeUser("<local-command-stdout>Set model to opus</local-command-stdout>", { uuid: "c2", parentUuid: "c1" }),
+			claudeUser(
+				"<command-message>notion</command-message>\n<command-name>/notion</command-name>\n<command-args>draft notes</command-args>",
+				{ uuid: "c3", parentUuid: "c2" },
+			),
+			claudeUser([{ type: "text", text: "Base directory for this skill: /skills/notion" }], {
+				uuid: "c4",
+				parentUuid: "c3",
+				isMeta: true,
+			}),
+			claudeUser(
+				[
+					{ type: "text", text: "<ide_opened_file>The user opened a.ts in the IDE.</ide_opened_file>" },
+					{ type: "text", text: "fix the bug" },
+				],
+				{ uuid: "c5", parentUuid: "c4" },
+			),
+			claudeUser("<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>", {
+				uuid: "c6",
+				parentUuid: "c5",
+			}),
+			claudeUser("why does this prompt quote <system-reminder> tags?", { uuid: "c7", parentUuid: "c6" }),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "harness",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+
+		const prompts = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
+		expect(prompts).toEqual([
+			"/notion draft notes",
+			[{ type: "text", text: "fix the bug" }],
+			"why does this prompt quote <system-reminder> tags?",
+		]);
+		const hidden = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
+		// The /model record, its output, the expanded skill, the IDE note and the task notification.
+		expect(hidden.map(entry => [entry.customType, entry.display])).toEqual(Array(5).fill(["claude-context", false]));
+		const context = JSON.stringify(buildSessionContext(manager.getEntries()).messages);
+		expect(context).toContain("Base directory for this skill");
+		expect(context).toContain("<task-notification>");
+	});
+
 	it("uses current history metadata and converts linked messages in memory", async () => {
 		const { info, store } = await createClaudeFixture();
 		expect(info).toMatchObject({
