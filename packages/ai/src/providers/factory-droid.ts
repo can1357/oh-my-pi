@@ -371,6 +371,7 @@ type ForwardedOptions = Pick<
 	| "onPayload"
 	| "onResponse"
 	| "onSseEvent"
+	| "onProviderRetry"
 	| "providerRetryWait"
 	| "acceptEmptyResponse"
 	| "maxRetryDelayMs"
@@ -481,6 +482,7 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 		omitClaudeCodeAppHeaders: true,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,
 		userProfileId: options?.userProfileId,
 		metadata: options?.metadata,
@@ -773,6 +775,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
+					onProviderRetry: options?.onProviderRetry,
 					providerRetryWait: options?.providerRetryWait,
 					acceptEmptyResponse: options?.acceptEmptyResponse,
 					maxRetryDelayMs: options?.maxRetryDelayMs,

@@ -85,3 +85,6 @@ harness = false
 [[bench]]
 name = "sys_spawn"
 harness = false
+[[bench]]
+name = "warm_python"
+harness = false

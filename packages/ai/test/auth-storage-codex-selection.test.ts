@@ -1896,6 +1896,27 @@ describe("AuthStorage codex oauth ranking", () => {
 	});
 });
 
+describe("AuthStorage codex saved reset", () => {
+	test("routes to the reset account when its post-reset usage refresh fails", async () => {
+		const consumeReset = async () => Response.json({ code: "reset" });
+		const storage = makeStorage({ usageFetch: consumeReset as unknown as typeof fetch });
+		const exhausted: CodexUsage = [
+			[1, 2 * HOUR_MS],
+			[0.4, 3 * DAY_MS],
+		];
+		const ids = await codexPool({ "acct-drained": exhausted, "acct-reset": exhausted });
+		await storage.usage.reports();
+		const outcome = await storage.resets.redeem({
+			target: { provider: CODEX, credentialId: ids["acct-reset"], creditId: "credit-1" },
+		});
+		expect(outcome.ok).toBe(true);
+
+		// The refresh that should observe the reset fails; only the pre-reset report remains.
+		usageByAccount.delete("acct-reset");
+		expect(await storage.keys.get(CODEX, "after-reset")).toBe("api-acct-reset");
+	});
+});
+
 describe("AuthStorage claude oauth ranking", () => {
 	test("prefers the account whose expiring weekly headroom drains fastest", async () => {
 		await claudePool({

@@ -518,7 +518,7 @@ async function loadSsoCachedToken(
 	// Prefer the deterministic hash for legacy `sso_start_url` profiles or the
 	// session name for the newer `sso-session` shape; otherwise scan.
 	const candidates: string[] = [];
-	const hash = await sha1Hex(sessionName || startUrl);
+	const hash = Bun.SHA1.hash(sessionName || startUrl, "hex");
 	candidates.push(`${hash}.json`);
 	for (const entry of entries) {
 		if (entry.endsWith(".json") && !candidates.includes(entry)) candidates.push(entry);
@@ -624,14 +624,6 @@ async function writeSsoCachedToken(file: string, token: SsoCachedToken): Promise
 		logger.debug("aws-credentials: failed to persist refreshed SSO token", { file, err: String(err) });
 		await fs.promises.rm(tmp, { force: true }).catch(() => {});
 	}
-}
-
-async function sha1Hex(input: string): Promise<string> {
-	const digest = await globalThis.crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
-	const bytes = new Uint8Array(digest);
-	let out = "";
-	for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
-	return out;
 }
 
 // ---------- credential_process ----------

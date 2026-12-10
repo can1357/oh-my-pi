@@ -32,7 +32,7 @@ let newDir: string;
 beforeAll(async () => {
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	initTheme();
-	fixtureDir = await TempDir.create("@omp-rename-itest-");
+	fixtureDir = await TempDir.create("omp-rename-itest-");
 	({ oldDir, newDir } = await makeFixtures(fixtureDir.path()));
 });
 

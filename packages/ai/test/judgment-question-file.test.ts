@@ -19,6 +19,14 @@ describe("judgeQuestions", () => {
 		});
 	});
 
+	it("keeps a __proto__ question id as an own key", () => {
+		const file = JSON.parse('{"__proto__":{"instructions":"Proto?"},"normal":{"instructions":"Normal?"}}');
+		const questions = judgeQuestions(file);
+		expect(Object.keys(questions).sort()).toEqual(["__proto__", "normal"]);
+		expect(Reflect.get(questions, "__proto__")).toEqual({ type: "noul", instructions: "Proto?" });
+		expect(questions.normal).toEqual({ type: "noul", instructions: "Normal?" });
+	});
+
 	it("rejects a score question with a single level", () => {
 		expect(() => judgeQuestions({ severity: { instructions: "How bad?", criteria: ["calm"] } })).toThrow(
 			'score question "severity" needs at least two levels',

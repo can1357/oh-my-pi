@@ -72,7 +72,7 @@ describe("executePythonWithKernel", () => {
 			(_, i) => `line${i}: ${"x".repeat(85)}`,
 		);
 		const largeOutput = `${lines.join("\n")}\nTAIL\n`;
-		using tempDir = TempDir.createSync("@python-executor-artifacts-");
+		using tempDir = TempDir.createSync("python-executor-artifacts-");
 		const artifactPath = path.join(tempDir.path(), "0.python.txt");
 
 		const result = await runCell({}, largeOutput, { allocateArtifact: spillTo(artifactPath, "0") });
