@@ -448,8 +448,6 @@ export interface SqliteReaderOptions {
 	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
 	 */
 	queryOnly?: boolean;
-	/** Bun's strict parameter binding (named parameters without their prefix). */
-	strict?: boolean;
 }
 
 /**
@@ -457,16 +455,16 @@ export interface SqliteReaderOptions {
  * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
  * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
  * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. Run statements via `db.query()`: an unfinalized
- * `db.prepare()` statement keeps the file open (Windows then refuses to delete it).
+ * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
+ * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
+ * open (Windows then refuses to delete it).
  */
-export function openSqliteReader(filePath: string, options: SqliteReaderOptions = {}): Database {
-	const { queryOnly = true, strict = false } = options;
+export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
 	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict }), queryOnly);
+		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
 	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
-		return configureSqliteReader(new Database(filePath, { readonly: true, strict }), queryOnly);
+		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
 	} catch (error) {
 		if (!isSqliteCantOpenError(error)) throw error;
 	}

@@ -225,7 +225,7 @@ class Engine {
 		}
 		let db: Database;
 		try {
-			db = openSqliteReader(historyDbPath, { strict: true });
+			db = openSqliteReader(historyDbPath);
 		} catch (error) {
 			// No history yet (fresh install) is not an error.
 			if (!isEnoent(error)) logger.debug("text-predict: history unavailable", { error: String(error) });

@@ -203,7 +203,7 @@ function decodeSummary(value: Uint8Array | null): AgyTrajectorySummary | undefin
 function readSummaryIndex(root: string, index: Map<string, AgyIndexEntry>): void {
 	let database: Database;
 	try {
-		database = openSqliteReader(path.join(root, "conversation_summaries.db"), { strict: true });
+		database = openSqliteReader(path.join(root, "conversation_summaries.db"));
 	} catch {
 		return;
 	}
@@ -249,7 +249,7 @@ function readSummaryIndex(root: string, index: Map<string, AgyIndexEntry>): void
 function trajectoryHidden(root: string, id: string): boolean {
 	let database: Database;
 	try {
-		database = openSqliteReader(path.join(root, "conversations", `${id}.db`), { strict: true });
+		database = openSqliteReader(path.join(root, "conversations", `${id}.db`));
 	} catch {
 		return false;
 	}
@@ -374,7 +374,7 @@ function checkpointCoverage(root: string, id: string): Map<number, number> {
 	const coverage = new Map<number, number>();
 	let database: Database;
 	try {
-		database = openSqliteReader(path.join(root, "conversations", `${id}.db`), { strict: true });
+		database = openSqliteReader(path.join(root, "conversations", `${id}.db`));
 	} catch {
 		return coverage;
 	}
