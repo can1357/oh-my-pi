@@ -2204,8 +2204,9 @@ export class ExtensionRunner {
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
+			// Main-session controls: an advisor's handlers share this runner but must not drive them.
 			get sessionModes() {
-				return getSessionModes();
+				return agent.kind === "sub" ? undefined : getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
 			// Live: the session's list after a reload or re-point.

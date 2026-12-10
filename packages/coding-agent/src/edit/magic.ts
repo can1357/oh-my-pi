@@ -368,9 +368,8 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
 			role: selector ? undefined : "smol",
+			usageOnly: true,
 		});
-		const last = messages.at(-1);
-		const promptText = last?.role === "user" && typeof last.content === "string" ? last.content : undefined;
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
@@ -391,7 +390,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, promptText);
+				journal?.(attempt);
 				return attempt;
 			},
 			{ signal: combined, provider: model.provider },

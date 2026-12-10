@@ -4093,7 +4093,9 @@ fn retarget_bang(k: &mut Kernel, job_vproc: Vpid, unit: &Unit, stages: &[(Vpid, 
 	}
 	match lone(last_entry) {
 		Some(stage) => {
-			if let Some(unit) = k.units.get_mut(&job_vproc) { unit.pipeline = true; }
+			if let Some(unit) = k.units.get_mut(&job_vproc) {
+				unit.pipeline = true;
+			}
 			let bang = &mut k.bangs[i];
 			bang.vproc = last;
 			bang.stage = stage;
@@ -4174,7 +4176,10 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					use crate::bash::{StdFd, UnitAdmission, UnitStart};
 					let job = k.job_id(cx.store);
 					let text = job_text(k, cx, vp, unit, op.node);
-					let run = k.units.get(&vp.vpid).map_or_else(|| vp.lineage.run(), |u| u.run);
+					let run = k
+						.units
+						.get(&vp.vpid)
+						.map_or_else(|| vp.lineage.run(), |u| u.run);
 					let admission = cx.host.unit_started(&UnitStart {
 						parent: vp.lineage.unit,
 						run,
@@ -4182,31 +4187,50 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						job,
 						text: BStr::new(&text),
 						detached: child.lineage.detached,
-						std_out: child.fds.iter().any(|(_, f)| f.std_output() == Some(StdFd::Stdout)),
-						std_err: child.fds.iter().any(|(_, f)| f.std_output() == Some(StdFd::Stderr)),
+						std_out: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stdout)),
+						std_err: child
+							.fds
+							.iter()
+							.any(|(_, f)| f.std_output() == Some(StdFd::Stderr)),
 					});
 					match admission {
 						UnitAdmission::Untracked => {},
 						UnitAdmission::Tracked { token, io } => {
 							let stdout = io.stdout.map(FdRef::from_file);
 							let stderr = io.stderr.map(FdRef::from_file);
-							let slots: Vec<_> = child.fds.iter().filter_map(|(fd, f)| {
-								let replacement = match f.std_output()? {
-									StdFd::Stdout => stdout.as_ref(),
-									StdFd::Stderr => stderr.as_ref(),
-									StdFd::Stdin => None,
-								}?;
-								Some((fd, replacement.clone()))
-							}).collect();
+							let slots: Vec<_> = child
+								.fds
+								.iter()
+								.filter_map(|(fd, f)| {
+									let replacement = match f.std_output()? {
+										StdFd::Stdout => stdout.as_ref(),
+										StdFd::Stderr => stderr.as_ref(),
+										StdFd::Stdin => None,
+									}?;
+									Some((fd, replacement.clone()))
+								})
+								.collect();
 							for (fd, replacement) in slots {
 								child.fds.set(fd, Some(replacement));
 							}
-							child.lineage.set(crate::bash::Lineage { unit: Some(token), ..*child.lineage }, run);
-							k.units.insert(vpid, super::BackgroundUnit { token, job, parent: vp.lineage.unit, run, pipeline: false });
+							child
+								.lineage
+								.set(crate::bash::Lineage { unit: Some(token), ..*child.lineage }, run);
+							k.units.insert(vpid, super::BackgroundUnit {
+								token,
+								job,
+								parent: vp.lineage.unit,
+								run,
+								pipeline: false,
+							});
 						},
 						UnitAdmission::Refused { mut message } => {
 							message.push(b'\n');
-							vp.out.push_back(PendingWrite { fd: 2, bytes: message, off: 0 });
+							vp.out
+								.push_back(PendingWrite { fd: 2, bytes: message, off: 0 });
 							super::jobctl::forget_vproc(k, vpid);
 							vp.status = 1;
 							return Flow::Jump(info.end);
@@ -4227,7 +4251,8 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						let cwd = vp.cwd.clone();
 						let number = vp.jobs.add(job, vpid, text, control, cwd);
 						if let Some(unit) = k.units.get(&vpid) {
-							cx.host.unit_identified(unit.token, Some(number), None, false);
+							cx.host
+								.unit_identified(unit.token, Some(number), None, false);
 						}
 						if vp.parent.is_none() {
 							super::jobctl::started(k, cx, vpid, number);

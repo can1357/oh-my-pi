@@ -939,9 +939,13 @@ mod tests {
 				continue;
 			};
 			let data = std::fs::read(&path).expect("read font file");
-			let expected = Face::parse(&data, index)
-				.ok()
-				.and_then(|face| face.raw_face().table(Tag::from_bytes(b"cmap")));
+			// The file read validates only the directory and `cmap`; a face that
+			// does not parse is rejected later by its outlines, so it has no
+			// parsed table to compare against.
+			let Ok(parsed) = Face::parse(&data, index) else {
+				continue;
+			};
+			let expected = parsed.raw_face().table(Tag::from_bytes(b"cmap"));
 			assert_eq!(
 				read_file_cmap(&path, index).as_deref(),
 				expected,

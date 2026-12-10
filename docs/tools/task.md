@@ -136,8 +136,8 @@ Artifacts and side channels:
       - explicit kill (Agent Hub, RPC `cancel_subagent`, collab, vibe), or an aborted agent without a reviver → registry status `aborted`, session disposed, kill tombstone written; a later message or Hub revive reopens the transcript as a fresh `parked` generation, removes the tombstone, and revives it;
       - manager shutdown → dispose/unregister the process-local session without a kill tombstone;
       - isolated kept-alive run → follows the same idle/parking/revival path while retaining its workspace; explicit release captures final patches/branch state and cleans the isolation handle;
-      - everything else (success and failure alike) → status `idle` with the live session attached, and `AgentLifecycleManager.global().adopt(id, { idleTtlMs, revive })` arms the park timer. The reviver reopens the session JSONL.
-16.   Lifecycle thereafter: `idle` agents are parked after `task.agentIdleTtlMs` (session disposed; `AgentRef` + session file retained); `write agent://<id>` or the Agent Hub revives parked and killed agents back to `idle`. `"Main"` is never parked.
+      - everything else (success and failure alike) → status `idle` with the live session attached, and `AgentLifecycleManager.global().adopt(id, { idleTtlMs, maxIdleAgents, revive })` arms the park timer and enforces the idle cap. The reviver reopens the session JSONL.
+16.   Lifecycle thereafter: `idle` agents are parked after `task.agentIdleTtlMs`, or earlier once `task.maxIdleAgents` is exceeded (session disposed; `AgentRef` + session file retained); `write agent://<id>` or the Agent Hub revives parked and killed agents back to `idle`. `"Main"` is never parked.
 
 ## Modes / Variants
 
@@ -195,7 +195,8 @@ Artifacts and side channels:
 - Per-spawn effort is opt-in: `task.enableEffort` defaults to `false`; when false, `effort` is omitted from the dynamic model-facing schema.
 - Concurrency: `task.maxConcurrency` defaults to `32`; `0` means unlimited. One session-scoped `Semaphore` is resized from the live setting before every acquire/release and bounds every `SpawnRun` across task calls, including sync and speculative runs.
 - Isolation baseline: each repository's uncommitted snapshot is capped at `1 GiB` (`ISOLATION_BASELINE_MAX_CONTENT_BYTES` in `task/worktree.ts`). Oversized snapshots fail before spawning rather than buffering unbounded content.
-- Idle TTL: `task.agentIdleTtlMs`, default `420_000` ms (7 min); `<= 0` disables parking and keeps idle sessions live until exit.
+- Idle TTL: `task.agentIdleTtlMs`, default `420_000` ms (7 min); `<= 0` disables TTL parking.
+- Idle cap: `task.maxIdleAgents`, default `16`; `<= 0` disables. When more adopted agents are idle with a live session (not parking, no pending IRC wakes), the longest-idle are parked at once regardless of TTL. Checked on adopt and on every transition to `idle`.
 - Worker threads: `task.workerThreads`, default `4` (the most used); `0` keeps subagents on the main thread. Fewer than 9 concurrent subagents (`SUBAGENT_WORKER_THRESHOLD`) never use a worker; then one worker per doubling (9, 18, 36, 72). A worker with no running subagent and no open session exits after 60 s idle, the last one included.
 - Per-subagent output truncation: `MAX_OUTPUT_BYTES = 500_000` and `MAX_OUTPUT_LINES = 5000` in `packages/coding-agent/src/task/types.ts` (overridable via `PI_TASK_MAX_OUTPUT_BYTES` / `PI_TASK_MAX_OUTPUT_LINES`). Full raw output is still written to `<id>.md`.
 - Progress coalescing: `PROGRESS_COALESCE_MS = 150`; recent-output tail: `RECENT_OUTPUT_TAIL_BYTES = 8 * 1024` (last 8 non-empty lines).
@@ -221,7 +222,7 @@ Artifacts and side channels:
 - Job registration failure returns `Failed to start background task job(s): ...`; a batch that schedules only some jobs reports the failed ids in the immediate text and keeps the started ones running.
 - Child failures surface as `SingleResult.exitCode = 1` with `stderr`/`error` populated; the async job is marked failed but the delivery text still carries the output plus a follow-up/transcript hint.
 - Per-call workers also fail if credentials are unavailable or a later main-loop request loses approval or cannot honor the requested-effort cap; they do not drop `model` or use an automatic model fallback. A Factory response served by another model, or carrying a fallback handoff block, fails the worker: the request omits Factory's refusal chain, so a handoff is a violation rather than an answer. Cold revival refuses legacy per-call records without the canonical `perCallModelIdentity` and saved `perCallThinkingLevel`, an unavailable exact saved route, a model no longer granted (a removed/disabled agent or a non-live real parent grants nothing), or an effort floor above the live `task.maxEffort`. Revival waits for a model-registry refresh already in flight before the exact lookup; it does not start one, so a cold registry fails the revival with `Cannot revive subagent "<id>": its per-call model <provider/model-id> is no longer available. A per-call worker revives only on its exact saved model.`
-- If the child omits `yield`, `finalizeSubprocessOutput(...)` injects warnings such as `SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.`
+- If the child omits `yield` on a run or follow-up turn it was driven to finish, `finalizeSubprocessOutput(...)` injects warnings such as `SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.` An undriven turn (an IRC wake or a prompt the user typed to the agent) that does not yield is a reply: it fails only on an error, an abort, an unanswered tool result or a finalize throw, as its delivery does.
 - `agent://<id>` reads report unavailable sessions/artifact directories, missing ids, or invalid JSON for field extraction. `agent://all` is write-only; message targets cannot carry JSON-path suffixes.
 
 ## Notes

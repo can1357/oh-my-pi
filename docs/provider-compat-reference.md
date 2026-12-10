@@ -134,6 +134,7 @@ Types: `OpenAICompat` / `ResolvedOpenAISharedCompat` in `packages/catalog/src/ty
 | `supportsPromptCacheKey`                       | Kimi Code                                                                                                                    | Emits the normalized top-level `prompt_cache_key`                                                                                                                    |
 | `nativeKimiK3Reasoning`                        | K3 on native Kimi/Moonshot routes                                                                                            | Preserves native effort with forced `"required"`                                                                                                                     |
 | `zaiReasoningEffortDialect`                    | GLM-5.2 on Z.AI/Zhipu                                                                                                        | Adds `tool_stream: true` with tools and uses the model output ceiling                                                                                                |
+| `zaiPreservedThinking`                         | GLM 4.7+ on Z.AI/Zhipu hosts                                                                                                 | Adds `thinking.clear_thinking: false` while thinking is enabled                                                                                                      |
 
 ### Responses-only flags (`ResolvedOpenAIResponsesCompat`)
 

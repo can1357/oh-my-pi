@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
 import {
 	buildServiceTierByFamily,
@@ -1369,7 +1370,7 @@ effect(cfgProvidersOpenaiCodexDaybreak, enabled => configureCodexAccessPrograms(
 export const cfgProvidersCacheRetention = register({
 	id: "providers.cacheRetention",
 	type: "enum",
-	values: ["auto", "short", "long", "none"] as const,
+	values: CACHE_RETENTION_SETTING_VALUES,
 	default: "auto",
 	ui: {
 		tab: "providers",

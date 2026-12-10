@@ -74,23 +74,23 @@ describe("session selector automatic-fork families", () => {
 			const tree = rows(selector)
 				.filter(row => row.id !== "fresh" && row.id !== "kept")
 				.slice(1);
-			expect(tree.map(row => row.id)).toEqual(["base", "first", "edited", "second"]);
+			expect(tree.map(row => row.id)).toEqual(["base", "second", "first", "edited"]);
 			// The graph between the cursor's column plus the tree's indent and the title.
 			const graph = (id: string): string => {
 				const line = tree.find(row => row.id === id)!.line;
 				return line.slice(line.indexOf("│") + 6, line.indexOf(`${id} title`));
 			};
-			// `base` forks twice: `first` continues its lane, `second` opens one to the right that runs past
-			// `first` and `edited` (a fork of `first`) down to its node.
+			// `base` forks twice: `first` continues its lane, `second` opens one to the right and closes it right
+			// under `base`, before `first` and `edited` (a fork of `first`) go on down the first lane.
 			expect(graph("base")).toBe("•─╮ ");
-			expect(graph("first")).toBe("• │ ");
-			expect(graph("edited")).toBe("• │ ");
-			expect(graph("second")).toBe("  • ");
+			expect(graph("second")).toBe("│ • ");
+			expect(graph("first")).toBe("• ");
+			expect(graph("edited")).toBe("• ");
 			for (const id of ["base", "first", "edited", "second"])
 				expect(lines.join("\n")).toContain(`${id} ask → ${id} answer`);
 
 			// Folding from another member lands on the family's row.
-			selector.press("up", "up", "alt+e");
+			selector.press("down", "alt+e");
 			expect(rows(selector).map(row => row.id)).toEqual(["fresh", "second", "kept"]);
 			expect(selector.enter()?.id).toBe("second");
 		} finally {
@@ -137,17 +137,18 @@ describe("session selector automatic-fork families", () => {
 			await loaded;
 			const lines = selector.screen().split("\n");
 			const at = (text: string): number => lines.findIndex(line => line.includes(text));
-			// Top to bottom: heading, each split above the branches leaving it, each leaf named by its branch.
+			// Top to bottom: heading, each split above the branches leaving it, side branches before the line they
+			// left goes on, each leaf named by its branch.
 			const order = [
 				"base title",
 				"4 branches · latest",
 				"after “base ask”",
-				"→ base answer",
 				"after “first ask”",
 				"branched with “first branch”",
-				"nothing new yet",
 				"edited ask",
+				"nothing new yet",
 				"→ second answer",
+				"→ base answer",
 			];
 			const found = order.map(at);
 			expect(found.every(index => index >= 0)).toBe(true);
@@ -155,8 +156,8 @@ describe("session selector automatic-fork families", () => {
 			// A leaf's detail says where it ended; one that left inside a turn says so.
 			expect(lines[at("edited ask") + 1]).toContain("from mid-turn");
 			expect(lines[at("nothing new yet") + 1]).toContain("→ first answer");
-			// Only leaves take the cursor: from the first leaf, ↓ passes the split to `first`'s leaf.
-			selector.press("up", "up", "up", "down");
+			// Only leaves take the cursor: from `second`, ↑ lands on `first`'s leaf.
+			selector.press("up");
 			expect(selector.enter()?.id).toBe("first");
 		} finally {
 			selector.term.dispose();
@@ -190,13 +191,39 @@ describe("session selector automatic-fork families", () => {
 		try {
 			selector.press("down", "alt+e");
 			await loaded;
-			selector.press("up", "up");
+			selector.press("down", "down");
 			const cursor = selector
 				.screen()
 				.split("\n")
 				.find(line => line.includes("deep end"));
 			// A regression draws the heading and splits and cuts the session's own line, cursor and all.
 			expect(cursor).toContain("❯");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
+	it("draws a family wider than half the row as the lanes around the selected session, the rest behind `…`", () => {
+		const minute = (at: number): string => new Date(Date.UTC(2024, 0, 1, 10, at)).toISOString();
+		const root = session("root", minute(0), minute(0));
+		// Forty rewinds of the root: each but the newest takes a lane of its own beside the root's.
+		const forks = Array.from({ length: 40 }, (_, at) =>
+			session(`r${at}`, minute(at + 1), minute(at + 1), { parent: "root", trigger: "rewind" }),
+		);
+		const selector = mountSessionSelector(
+			{ sessions: [...forks].reverse().concat(root) },
+			{ columns: 100, rows: 30 },
+		);
+		try {
+			selector.press("alt+e", "up");
+			const line = selector
+				.screen()
+				.split("\n")
+				.find(row => row.includes("❯"))!;
+			// A regression draws all 40 lanes, squeezing the selected session's title out of its row.
+			expect(line).toContain("r38 title");
+			expect(line.indexOf("…")).toBeGreaterThan(-1);
+			expect(line.indexOf("…")).toBeLessThan(line.indexOf("•"));
 		} finally {
 			selector.term.dispose();
 		}

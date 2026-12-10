@@ -3306,7 +3306,8 @@ export class InputController {
 			},
 			finish: () => {
 				const text = pasted.join(" ");
-				if (text && this.#focusedPromptPasteTarget() === target) this.ctx.shell.paste(text);
+				// Typed, not pasted again: the prompt would take a refused path for a path paste, forever.
+				if (text && this.#focusedPromptPasteTarget() === target) target.insertText(text);
 			},
 		};
 	}
@@ -3702,8 +3703,13 @@ export class InputController {
 			},
 			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
-				const manager = this.ctx.viewSession.sessionManager;
-				return { cwd: manager.getCwd(), sessionId: manager.getSessionId(), sessionFile: manager.getSessionFile() };
+				const { sessionManager: manager, activeRepoRoot } = this.ctx.viewSession;
+				return {
+					cwd: manager.getCwd(),
+					sessionId: manager.getSessionId(),
+					sessionFile: manager.getSessionFile(),
+					activeRepoRoot,
+				};
 			},
 			keybindings: this.ctx.keybindings,
 			copyCurrentLine: () => this.handleCopyCurrentLine(),

@@ -69,6 +69,16 @@ import { isLightTheme } from "../ui/theme/service";
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
 
+/** How each {@link SettingProvenance} reads in messages. */
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+	env: "environment variable",
+	runtime: "session override",
+	overlay: "--config overlay",
+	project: "project config",
+	global: "global config",
+	default: "default",
+};
+
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
 	[key: string]: unknown;
@@ -1300,6 +1310,24 @@ export class Settings {
 		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
 		if (getByPath(this.#global, segments) !== undefined) return "global";
 		return this.#parent?.getProvenance(setting) ?? "default";
+	}
+
+	/**
+	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
+	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
+	 * `null` or empty. `undefined` when the global list is in effect.
+	 */
+	listReplacedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined && !this.#softPins.has(setting)) return "runtime";
+		for (const [layer, values] of [
+			["overlay", this.#configOverlay],
+			["project", projectLayerForMerge(this.#project)],
+		] as const) {
+			const value = getByPath(values, segments);
+			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
+		}
+		return this.#parent?.listReplacedBy(setting);
 	}
 
 	/**

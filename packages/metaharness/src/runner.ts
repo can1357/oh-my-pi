@@ -1005,12 +1005,6 @@ function writeReport(st: RenderState, benchDir: string, exitCode: number): strin
 
 // ──────────────────────────────────────────────────────────────────── setup
 
-function which(bin: string): string | null {
-	const r = spawnSync("bash", ["-lc", `command -v ${bin}`], { encoding: "utf8" });
-	const out = r.stdout?.trim();
-	return r.status === 0 && out ? out : null;
-}
-
 function readPkgVersion(): string {
 	const raw = readJson(path.join(CODING_AGENT_DIR, "package.json"));
 	if (raw && typeof raw === "object") {
@@ -1316,13 +1310,17 @@ function writeModelsYaml(benchDir: string, cfg: Config): string {
 	return file;
 }
 
-function gatewayHealthOk(url: string): boolean {
+async function gatewayHealthOk(url: string): Promise<boolean> {
 	const hostUrl = url
 		.replace("host.docker.internal", "127.0.0.1")
 		.replace(VMNET_HOST_IP, "127.0.0.1")
 		.replace(/\/+$/, "");
-	const r = spawnSync("curl", ["-s", "--max-time", "4", `${hostUrl}/healthz`], { encoding: "utf8" });
-	return r.status === 0 && (r.stdout ?? "").includes('"ok":true');
+	try {
+		const response = await fetch(`${hostUrl}/healthz`, { signal: AbortSignal.timeout(4_000), redirect: "manual" });
+		return (await response.text()).includes('"ok":true');
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -1610,13 +1608,13 @@ interface BenchmarkRun {
 }
 
 async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
-	if (!which("harbor")) {
+	if (!Bun.which("harbor")) {
 		throw new Error("harbor not found on PATH. Install with: uv tool install harbor");
 	}
-	if (cfg.agent === "omp" && cfg.envType === "docker" && !which("docker")) {
+	if (cfg.agent === "omp" && cfg.envType === "docker" && !Bun.which("docker")) {
 		throw new Error("docker not found on PATH (required to run task containers).");
 	}
-	if (cfg.envType === "apple-container" && !which("container")) {
+	if (cfg.envType === "apple-container" && !Bun.which("container")) {
 		throw new Error(
 			"Apple 'container' CLI not found. Install with: brew install container && container system start",
 		);
@@ -1657,7 +1655,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 	let modelsYaml = "";
 	if (cfg.agent === "omp" && cfg.gateway) {
 		modelsYaml = writeModelsYaml(benchDir, cfg);
-		if (!gatewayHealthOk(cfg.gatewayUrl)) {
+		if (!(await gatewayHealthOk(cfg.gatewayUrl))) {
 			process.stderr.write(
 				yellow(
 					`warning: gateway ${cfg.gatewayUrl} health check failed (continuing). Is the pm2 'omp-auth-gateway' running?\n`,
@@ -1698,7 +1696,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 	}
 
 	// Pre-run cleanup of leftover Harbor resources, if requested.
-	if ((cfg.cleanup || cfg.cleanupForce) && cfg.envType === "docker" && which("docker")) {
+	if ((cfg.cleanup || cfg.cleanupForce) && cfg.envType === "docker" && Bun.which("docker")) {
 		runDockerCleanup(cfg.cleanupForce);
 	}
 
@@ -1780,7 +1778,7 @@ async function runBenchmark(cfg: Config): Promise<BenchmarkRun> {
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "cleanup") {
-		if (!which("docker")) throw new Error("docker not found on PATH (required for cleanup).");
+		if (!Bun.which("docker")) throw new Error("docker not found on PATH (required for cleanup).");
 		runDockerCleanup(true);
 		return;
 	}

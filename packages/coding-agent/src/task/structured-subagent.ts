@@ -18,6 +18,7 @@ import {
 	resolveModelOverride,
 } from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
@@ -81,6 +82,7 @@ import { parseIsolationBackend } from "./worktree";
 import {
 	cfgIsolationBackend,
 	cfgTaskAgentAccountPools,
+	cfgTaskAgentCacheRetentionOverrides,
 	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
 	cfgTaskAgentServiceTierOverrides,
@@ -214,6 +216,8 @@ export interface EffectiveSubagentPolicy {
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
+	/** Exact-name `task.agentCacheRetentionOverrides` entry; replaces `providers.cacheRetention` for this child only. */
+	cacheRetentionOverride?: CacheRetentionSettingValue;
 	/** Exact-name `task.agentAccountPools` entry: the only OAuth accounts the child may use, per listed provider. */
 	oauthAccountPools?: OAuthAccountPools;
 	/** Absent for a per-call `model`: a requested model that cannot run fails instead of falling back to the parent's. */
@@ -553,6 +557,12 @@ export async function resolveEffectiveSubagentPolicy(
 	const compactionThresholdOverride = Object.hasOwn(compactionThresholdOverrides, agentName)
 		? compactionThresholdOverrides[agentName]
 		: undefined;
+	const cacheRetentionOverrides = validateAgentCacheRetentionOverrides(
+		cfgTaskAgentCacheRetentionOverrides.get(request.session.settings),
+	);
+	const cacheRetentionOverride = Object.hasOwn(cacheRetentionOverrides, agentName)
+		? cacheRetentionOverrides[agentName]
+		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
 	const perCallSelector: unknown = request.perCallModel;
@@ -609,6 +619,7 @@ export async function resolveEffectiveSubagentPolicy(
 		modelRole,
 		serviceTierOverride,
 		compactionThresholdOverride,
+		cacheRetentionOverride,
 		oauthAccountPools,
 		parentActiveModelPattern,
 		perCallModelGrants,
@@ -675,7 +686,10 @@ export async function reserveStructuredSubagentId(
 	if (identity?.id) return identity.id;
 	const manager =
 		session.agentOutputManager ??
-		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { settings: session.settings });
+		new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+			sessionStorage: session.sessionManager?.getStorage?.(),
+			settings: session.settings,
+		});
 	session.agentOutputManager ??= manager;
 	return manager.allocate(identity?.label);
 }
@@ -767,6 +781,7 @@ function buildExecutorOptions(
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
+		cacheRetentionOverride: policy.cacheRetentionOverride,
 		oauthAccountPools: policy.oauthAccountPools,
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		parentActiveProvider: session.getActiveModel?.()?.provider,
@@ -788,6 +803,7 @@ function buildExecutorOptions(
 					outputSchemaMode: policy.schema.mode,
 				}),
 		sessionFile: lease.sessionFile,
+		sessionStorage: lease.sessionFile ? session.sessionManager?.getStorage?.() : undefined,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,

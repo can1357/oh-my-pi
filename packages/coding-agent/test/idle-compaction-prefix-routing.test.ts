@@ -4,7 +4,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
-	isSpotlightCompactionAvailable,
 	resolveIdleCompactionPlan,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -14,6 +13,7 @@ import {
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
 	isIdleCompactionMarkerInfo,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/idle-compaction-marker";
+import { spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
@@ -236,12 +236,12 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// Without Stencil auth (no env var, no stencil authStorage entry, not in Tern), Spotlight is unavailable.
-		expect(isSpotlightCompactionAvailable(session.settings, undefined, "anthropic", {})).toBe(false);
+		expect(spotlightSessionAccess(session.settings, undefined, "anthropic", {})).toBe("unavailable");
 		expect(
-			isSpotlightCompactionAvailable(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
+			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
 				STENCIL_API_KEY: "valid-token",
 			}),
-		).toBe(false);
+		).toBe("unavailable");
 		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
 		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "cold",
@@ -273,9 +273,9 @@ describe("prefix-aware idle compaction routing", () => {
 		const deniedUrl = "http://waitlisted-compaction.test/v1/spotlight";
 		const waitlistedSettings = Settings.isolated({ "spotlight.url": deniedUrl });
 		const deniedToken = "waitlisted-compaction-token";
-		expect(
-			isSpotlightCompactionAvailable(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken }),
-		).toBe(true);
+		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
+			"unknown",
+		);
 		const client = new SpotlightClient({
 			url: deniedUrl,
 			timeoutMs: 5_000,
@@ -289,15 +289,25 @@ describe("prefix-aware idle compaction routing", () => {
 		await expect(
 			client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } }),
 		).rejects.toThrow();
-		expect(
-			isSpotlightCompactionAvailable(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken }),
-		).toBe(false);
-		// Another account on the same URL remains eligible.
-		expect(
-			isSpotlightCompactionAvailable(waitlistedSettings, undefined, "anthropic", {
-				STENCIL_API_KEY: "other-entitled-token",
-			}),
-		).toBe(true);
+		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
+			"unavailable",
+		);
+		// Another account on the same URL remains eligible, and is granted once Spotlight answers it.
+		const entitledToken = "other-entitled-token";
+		const entitledEnv = { STENCIL_API_KEY: entitledToken };
+		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("unknown");
+		const entitled = new SpotlightClient({
+			url: deniedUrl,
+			timeoutMs: 5_000,
+			credential: { resolve: async () => entitledToken, close() {} } as never,
+			fetch: (async () =>
+				Response.json({
+					answers: { q: { scores: [0.5] } },
+					usage: { input_tokens: 1 },
+				})) as unknown as typeof fetch,
+		});
+		await entitled.probeAccess();
+		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");
 	});
 
 	it("arms the idle timer for the next warm-prefix method when spotlight is 1st pref but unavailable", async () => {

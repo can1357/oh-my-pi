@@ -993,6 +993,20 @@ export const cfgDisplayShowTurnTime = register({
 	},
 });
 
+export const cfgDisplayStepSummaries = register({
+	id: "display.stepSummaries",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Step Summaries",
+		description:
+			"Caption each tool-calling step in plain English above its usage row; a step of reads folded into a read group has no row of its own and stays uncaptioned. Each caption sends a small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries the step's text and its tool calls and results, but not your request or the model's thinking.",
+		condition: "tokenUsageShown",
+	},
+});
+
 export const cfgDisplayCacheMissMarker = register({
 	id: "display.cacheMissMarker",
 	type: "boolean",
@@ -1502,6 +1516,46 @@ export const cfgComposerPredictionAlternatives = register({
 			return `Ask for up to four distinct predictions instead of one, most likely first. The ghost text shows the first one your draft matches; after inserting one, press ${formatKeyHint("tab")} again to pick another. The same single request returns a few more output tokens`;
 		},
 		condition: "composerPredictionsEnabled",
+	},
+});
+
+/** Below this a prediction has no time to arrive before the request is abandoned. */
+const PREDICTION_TIMEOUT_MIN_MS = 1_000;
+
+/** Fails the load on a typo or a value `AbortSignal.timeout` would throw on, instead of silently reading the default. */
+function validatePredictionTimeoutMs(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (
+		typeof value !== "number" ||
+		!Number.isFinite(value) ||
+		value < PREDICTION_TIMEOUT_MIN_MS ||
+		value > Number.MAX_SAFE_INTEGER
+	) {
+		throw new Error(
+			`composer.predictionTimeoutMs must be a number of milliseconds from ${PREDICTION_TIMEOUT_MIN_MS} up, got ${JSON.stringify(value)}`,
+		);
+	}
+}
+
+export const cfgComposerPredictionTimeoutMs = register({
+	id: "composer.predictionTimeoutMs",
+	type: "number",
+	default: 15_000,
+	validate: validatePredictionTimeoutMs,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Prediction Timeout",
+		get description() {
+			return "How long to wait for a prediction; one that has not arrived by then is no longer shown. Raise it on slow providers where predictions regularly time out";
+		},
+		condition: "composerPredictionsEnabled",
+		options: [
+			{ value: "5000", label: "5 seconds" },
+			{ value: "15000", label: "15 seconds" },
+			{ value: "30000", label: "30 seconds" },
+			{ value: "60000", label: "1 minute" },
+		],
 	},
 });
 

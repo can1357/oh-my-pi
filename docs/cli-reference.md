@@ -90,12 +90,13 @@ Argument handling:
 | `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
+| `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                           |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
 | `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                           |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
-persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
-are mutually exclusive and cannot be combined with `--continue`, `--resume`,
+persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
+`--from-agy` are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`.
 
 #### Model selection

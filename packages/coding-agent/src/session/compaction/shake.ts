@@ -15,17 +15,9 @@ import {
 	type SessionEntry,
 	type ShakeConfig,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { CompactionDriver } from "./types";
 
 /** Default target token budget when `/compact shake` or cold-resumption shake trims to budget. */
 export const DEFAULT_SHAKE_COMPACT_TARGET_TOKENS = 64_000;
-
-/** Unified {@link CompactionDriver} descriptor for progressive algorithmic trimming (`shake`). */
-export const shakeCompactionDriver: CompactionDriver = {
-	method: "shake",
-	requiresWarmPrefix: false,
-	canRun: () => true,
-};
 
 /** Plan a score-free progressive shake compaction targeting `targetTokens`. */
 export function planShakeCompaction(

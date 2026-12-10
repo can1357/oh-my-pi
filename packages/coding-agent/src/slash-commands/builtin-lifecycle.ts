@@ -18,7 +18,7 @@ import {
 } from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
-import { announceSessionMove } from "../session/session-move-notice";
+import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	cleanSourceCheckoutIfConfigured,
@@ -544,12 +544,12 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "resume",
 		icon: "history",
 		description: "Resume a different session",
-		inlineHint: "[session id|@claude|@codex]",
+		inlineHint: "[session id|@claude|@codex|@agy]",
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
 			const sessionArg = command.args.trim();
-			if (sessionArg === "@claude" || sessionArg === "@codex") {
-				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : "codex");
+			if (sessionArg === "@claude" || sessionArg === "@codex" || sessionArg === "@agy") {
+				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : "agy");
 				return;
 			}
 			if (!sessionArg) {
@@ -734,6 +734,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			if (!command.args) return usage("Usage: /move <path>", runtime);
 			const fromCwd = runtime.sessionManager.getCwd();
+			const quiet = isEmptySession(runtime.session);
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
 			const missing = await requireDirectory(resolvedPath, runtime);
 			if (missing) return missing;
@@ -746,8 +747,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const failure = await relocateHeadlessSession(runtime, resolvedPath);
 			if (failure) return failure;
 			const cwd = runtime.sessionManager.getCwd();
-			// A move to the directory the session already ran in records no notice.
-			if (cwd !== fromCwd) await announceSessionMove(runtime.session, { fromCwd, cwd });
+			// Neither a move to the directory the session already ran in nor one of an empty session
+			// records a notice.
+			if (cwd !== fromCwd && !quiet) await announceSessionMove(runtime.session, { fromCwd, cwd });
 			await runtime.output(`Moved to ${cwd}.`);
 		},
 		handleTui: relocateHandler((ctx, arg) => ctx.handleMoveCommand(arg)),

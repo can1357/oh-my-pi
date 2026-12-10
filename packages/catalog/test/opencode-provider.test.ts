@@ -76,6 +76,18 @@ test.each([
 	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 });
 
+test("opencode-go serves the free Savant SKU's wire-exact low/high/max ladder with the gateway's high default (#22272)", () => {
+	const model = buildModel(
+		modelSpec("subq-savant-1.4-free", "openai-responses", "opencode-go", {
+			baseUrl: GO_V1,
+			contextWindow: 1_000_000,
+		}),
+	);
+	expect(model.thinking?.mode).toBe("effort");
+	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	expect(model.thinking?.defaultLevel).toBe(Effort.High);
+});
+
 test.each([
 	["opencode-go", "https://opencode.ai/zen/go"],
 	["opencode-zen", ZEN],
@@ -701,6 +713,12 @@ describe("OpenCode provider discovery", () => {
 		// Unbundled future Muse Spark revisions stay on /responses (#10610).
 		["opencode-go", "muse-spark-1.4-contributor", "openai-responses", GO_V1, false],
 		["opencode-zen", "muse-spark-1.4-contributor-free", "openai-responses", ZEN_V1, false],
+		// Muse Ember routes to /responses across revisions; exact ids invalidate stale completions caches (#22339).
+		["opencode-go", "muse-ember-1.1-free", "openai-responses", GO_V1, true],
+		["opencode-go", "muse-ember-1.1", "openai-responses", GO_V1, false],
+		["opencode-zen", "muse-ember-1.0", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.1-free", "openai-responses", ZEN_V1, true],
+		["opencode-zen", "muse-ember-1.2", "openai-responses", ZEN_V1, false],
 		// #12359, #12030
 		["opencode-go", "union-alpha", "anthropic-messages", "https://opencode.ai/inference/go", true],
 		["opencode-zen", "union-alpha", "anthropic-messages", ZEN, true],
@@ -713,6 +731,27 @@ describe("OpenCode provider discovery", () => {
 		const { options, byId } = await discover(provider, [id]);
 		expect(byId.get(id)).toMatchObject({ api, ...(baseUrl ? { baseUrl } : {}) });
 		if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
+	});
+
+	// Routing alone is covered by the table above; this pins the ladder that rides with it.
+	test("gives Go and Zen Muse Ember discovery the minimal..max effort ladder on Responses (#22339)", async () => {
+		for (const [provider, id, baseUrl] of [
+			["opencode-go", "muse-ember-1.1-free", GO_V1],
+			["opencode-zen", "muse-ember-1.2", ZEN_V1],
+		] as const) {
+			const { byId } = await discover(provider, [id]);
+			const model = buildModel(byId.get(id)!);
+			expect(model).toMatchObject({
+				api: "openai-responses",
+				baseUrl,
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+				},
+			});
+			expect(model.thinking?.unverified).toBeUndefined();
+		}
 	});
 
 	test("routes Go Argon and Zen Gemini 4 discovery to native Gemini with thinking levels (#17031, #15977)", async () => {
