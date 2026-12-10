@@ -645,7 +645,7 @@ async function delimitedPathPartResolves(
 			await statFs.stat(absoluteBasePath);
 			return true;
 		} catch (err) {
-			if (err instanceof UrlFsError && err.code === "ENOENT") return false;
+			if ((err instanceof UrlFsError && err.code === "ENOENT") || hasFsCode(err, "ENAMETOOLONG")) return false;
 			throw err;
 		}
 	}
