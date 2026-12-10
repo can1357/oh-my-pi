@@ -861,7 +861,7 @@ describe("YieldTool", () => {
 			// Valid submissions did not consume the budget.
 			await expectRetryLadder(
 				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				"Output does not match schema",
+				/Output does not match schema.*before the schema constraint is dropped/,
 			);
 			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
 			expect(override.details).toEqual({
@@ -887,7 +887,7 @@ describe("YieldTool", () => {
 			expect(recorded.content).toEqual([
 				{
 					type: "text",
-					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later yield replaces it, the run fails with a schema violation.",
+					text: "Result recorded after 4 failed attempt(s), but it fails the schema: unless a later complete `yield` replaces it, the run fails with a schema violation.",
 				},
 			]);
 		});

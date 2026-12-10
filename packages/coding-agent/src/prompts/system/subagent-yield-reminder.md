@@ -20,8 +20,9 @@ Last turn had no tool call → session idle. Reminder {{retryCount}} of {{maxRet
 {% if retryCount >= maxRetries %}
 
 This is the last reminder. Call `yield` now; do not call any other tool. First applicable:
-1. **Yield the result**: terminal `yield` carrying the report in `data`, `type` omitted. If the work is incomplete, yield what you have and say what is missing.
-2. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): describe attempts and exact blocker.
+1. **Finalize sections** — only if you already yielded incremental sections: `yield` with `type: "result"` and no `data`; the sections become the result.
+2. **Yield the result** — terminal `yield` carrying the report in `data`, `type` omitted. If the work is incomplete, yield what you have and say what is missing.
+3. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): describe attempts and exact blocker. NEVER fabricate a "forced immediate-yield" or "system reminder required termination" reason; reminder not a blocker.
 
 {% else %}
 

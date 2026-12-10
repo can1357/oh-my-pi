@@ -557,8 +557,10 @@ describe("runSubprocess", () => {
 		expect(prompts).toBe(4);
 		expect(result).toMatchObject({ exitCode: 1, aborted: false, stderr: SUBAGENT_WARNING_MISSING_YIELD });
 		expect(result.abortReason).toBeUndefined();
-		expect(texts[1]).toContain("**Resume work**");
-		expect(texts[1]).not.toContain("This is the last reminder");
+		for (const reminder of [texts[1], texts[2]]) {
+			expect(reminder).toContain("**Resume work**");
+			expect(reminder).not.toContain("This is the last reminder");
+		}
 		expect(texts[3]).toContain("This is the last reminder");
 		expect(texts[3]).not.toContain("**Resume work**");
 	});
