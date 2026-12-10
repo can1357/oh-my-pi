@@ -10,7 +10,7 @@ import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
-import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import type { AgentSessionEvent } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
@@ -51,10 +51,10 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
 import {
-	STEP_SUMMARY_CUSTOM_TYPE,
-	type StepSummaryEntryData,
-	StepSummarizer,
-	stepRequestFromMessages,
+	buildStepDigest,
+	normalizeStepSummary,
+	requestStepSummary,
+	STEP_SUMMARY_PURPOSE,
 } from "../../step-summary/step-summarizer";
 import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
@@ -495,20 +495,10 @@ export class EventController {
 	// once instead of twice.
 	#vocalizedMessageUpdates = new WeakSet<object>();
 	/**
-	 * Caption services (`display.stepSummaries`) by the session whose steps they caption, each built on its
-	 * first captioned step so credentials, secret obfuscation, and earlier-caption context never cross
-	 * sessions. A focus move keeps them, so a caption in flight still lands in its own session; an owner whose
-	 * session was replaced under it (`/new`, switching saved sessions) gets a fresh one, and
-	 * {@link resetMainRun} and {@link dispose} drop them all, and a session's own disposal drops its service, so a
-	 * finished subagent's session is not kept alive here.
+	 * The newest standalone usage row's step and the signal that captions it (`display.stepSummaries`), set
+	 * where the row is presented and taken at `turn_end`.
 	 */
-	readonly #stepSummarizers = new Map<AgentSession, { sessionId: string; summarizer: StepSummarizer }>();
-	/** Sessions whose disposal already drops their caption service, so a service rebuilt for one hooks it once. */
-	readonly #stepSummarizerHooked = new WeakSet<AgentSession>();
-	/** Stops the caption services when `display.stepSummaries` is turned off; set while any exists. */
-	#unlistenStepSummaries: (() => void) | undefined;
-	/** Captioners of standalone usage rows awaiting their step's caption, by assistant-message timestamp; drained at `turn_end`. */
-	#uncaptionedUsageRows = new Map<number, (summary: string) => void>();
+	#stepCaption: { timestamp: number; summary: Signal<string | undefined> } | undefined;
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
 	constructor(private ctx: InteractiveModeContext) {
@@ -668,8 +658,6 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#disposeStepSummarizers();
-		this.#uncaptionedUsageRows.clear();
 	}
 
 	/** Forget the current turn's tool-call bookkeeping: timeline cards, streamed-call routing, and reply blocks. */
@@ -1409,7 +1397,6 @@ export class EventController {
 	 */
 	resetMainRun(): void {
 		this.#mainRunGeneration++;
-		this.#disposeStepSummarizers();
 		this.#mainRunning = false;
 		this.#mainCompacting = false;
 		this.clearStaleAutoCompactionSpec(this.ctx.session);
@@ -1684,8 +1671,7 @@ export class EventController {
 		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
-		// Captions in flight stay with their own sessions and persist there; only the rows they would draw on are gone.
-		this.#uncaptionedUsageRows.clear();
+		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -2224,93 +2210,29 @@ export class EventController {
 	}
 
 	/**
-	 * Caption a finished tool-calling step on its standalone usage row and persist the
-	 * caption for replay. Fire-and-forget: the caption lands whenever the request returns.
-	 * Nothing reads the session branch or writes to it until the step's own messages are persisted (they
-	 * queue behind the event, and a local caption resolves at once), so the caption's entry follows
-	 * the step's tool results. It is persisted while the step is still on its session's selected branch
-	 * (not after `/tree` or a rewind left it off), whatever the view shows; only a view still on that
-	 * session draws it live, and any other rebuilds it from the entry. A step whose usage was folded into
-	 * a compact read group has no registered row and gets no request, nor does one the user interrupted.
+	 * Caption the step that just ended on its standalone usage row. Fire-and-forget: the caption shows
+	 * whenever the reply arrives, and the reply is saved on the session as a `model_usage` entry attached to
+	 * the step, which a rebuilt transcript reads its captions from.
 	 */
 	#captionStep(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
 		const message = event.message;
 		if (message.role !== "assistant") return;
-		const caption = this.#uncaptionedUsageRows.get(message.timestamp);
-		this.#uncaptionedUsageRows.clear();
-		if (!caption || message.stopReason === "aborted" || message.stopReason === "error") return;
+		const caption = this.#stepCaption;
+		this.#stepCaption = undefined;
+		if (caption?.timestamp !== message.timestamp) return;
 		if (!cfgDisplayStepSummaries.get(settings)) return;
-		// A collab guest mirrors the host's steps: captioning them here would send the host's work
-		// out on the guest's account and write entries into the guest's replica.
+		// A step that called no tool is the run's answer, which the transcript already shows.
+		if (event.toolResults.length === 0) return;
+		if (message.stopReason === "aborted" || message.stopReason === "error") return;
 		if (this.ctx.collabGuest) return;
 		const owner = this.ctx.viewSession;
-		// Remote-focused views do not expose their provider metadata or secret obfuscator.
-		if (!owner || !isLocalAgentSession(owner) || !owner.modelRegistry || !owner.agent) return;
-		// Esc mid tool batch still ends the step with `toolUse` and abort-error results: nothing worth a caption.
-		if (owner.isAborting) return;
-		if (!this.#stepSummarizerHooked.has(owner)) {
-			this.#stepSummarizerHooked.add(owner);
-			owner.addDisposer(() => this.#dropStepSummarizer(owner));
-		}
-		let entry = this.#stepSummarizers.get(owner);
-		if (!entry || entry.sessionId !== owner.sessionId) {
-			entry?.summarizer.dispose();
-			// Turning the setting off cancels requests in flight rather than only hiding what they return.
-			this.#unlistenStepSummaries ??= cfgDisplayStepSummaries.listen(settings, enabled => {
-				if (!enabled) this.#disposeStepSummarizers();
-			});
-			entry = {
-				sessionId: owner.sessionId,
-				summarizer: new StepSummarizer({
-					settings: owner.settings,
-					registry: owner.modelRegistry,
-					sessionId: owner.sessionId,
-					getSessionProvider: () => owner.model?.provider,
-					obfuscator: () => owner.obfuscator,
-					costGate: () => owner.costGate,
-					telemetry: () => owner.agent.telemetry,
-					prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
-					// The agent's messages are the selected branch's: a step a rewind left behind is not among them.
-					onSelectedBranch: at =>
-						owner.messages.findLast(m => m.role === "assistant" && m.timestamp === at) !== undefined,
-					// Spent only when the warning was drawn: a failure while another session is viewed is reported
-					// again by the next one after the view returns.
-					onUnavailable: message => {
-						if (this.ctx.viewSession !== owner) return false;
-						this.ctx.showWarning(message);
-						return true;
-					},
-				}),
-			};
-			this.#stepSummarizers.set(owner, entry);
-		}
-		const { summarizer } = entry;
-		const sessionManager = owner.sessionManager;
-		const sessionFile = sessionManager.getSessionFile();
-		// Read from the owner's own messages: the focus moves that rebuilt this view's transcript never touch them.
-		const request = stepRequestFromMessages(owner.messages, message);
+		if (!isLocalAgentSession(owner) || owner.isAborting) return;
+		const digest = buildStepDigest(message, event.toolResults, owner.obfuscator);
 		void (async () => {
 			await owner.settleInFlightMessagePersistence();
-			if (sessionManager.getSessionFile() !== sessionFile) return;
-			// The entry the step ended on: its usage record hangs off it, and it tells a moved leaf from an advanced one.
-			const stepLeafId = sessionManager.getLeafId();
-			// Pinned to the step, so a leaf moved since then is neither used as the parent nor advanced.
-			const recordUsage = journalCompletion(sessionManager, {
-				purpose: STEP_SUMMARY_CUSTOM_TYPE,
-				role: "tiny",
-				usageOnly: true,
-			});
-			const summary = await summarizer.summarize({ message, toolResults: event.toolResults, request }, recordUsage);
-			if (!summary || sessionManager.getSessionFile() !== sessionFile) return;
-			// Appending writes onto the current leaf: only while the step is still on its branch.
-			if (stepLeafId !== null) {
-				let id = sessionManager.getLeafId();
-				while (id !== null && id !== stepLeafId) id = sessionManager.getEntry(id)?.parentId ?? null;
-				if (id === null) return;
-			}
-			const data: StepSummaryEntryData = { messageTimestamp: message.timestamp, summary };
-			sessionManager.appendCustomEntry(STEP_SUMMARY_CUSTOM_TYPE, data);
-			if (this.ctx.viewSession === owner) caption(summary);
+			const journal = journalCompletion(owner.sessionManager, { purpose: STEP_SUMMARY_PURPOSE, role: "tiny" });
+			const reply = await requestStepSummary(owner, digest, journal);
+			if (reply) caption.summary.set(normalizeStepSummary(owner.obfuscator?.deobfuscate(reply) ?? reply));
 		})()
 			// A caption is best effort: a failure here must not become an unhandled rejection.
 			.catch(error => {
@@ -2318,19 +2240,6 @@ export class EventController {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			});
-	}
-
-	/** Stop and forget the caption service of `owner`, a session that was disposed. */
-	#dropStepSummarizer(owner: AgentSession): void {
-		this.#stepSummarizers.get(owner)?.summarizer.dispose();
-		this.#stepSummarizers.delete(owner);
-	}
-
-	#disposeStepSummarizers(): void {
-		this.#unlistenStepSummaries?.();
-		this.#unlistenStepSummaries = undefined;
-		for (const { summarizer } of this.#stepSummarizers.values()) summarizer.dispose();
-		this.#stepSummarizers.clear();
 	}
 
 	async #restartAssistantStream(message: AgentMessage): Promise<void> {
@@ -2720,7 +2629,7 @@ export class EventController {
 					this.#resolveDisplaceablePoll();
 					const { usage, duration, ttft, timestamp } = event.message;
 					const summary = signal<string | undefined>(undefined);
-					const block = this.ctx.present(() =>
+					this.ctx.present(() =>
 						usageRowBlock({
 							usage,
 							durationMs: duration,
@@ -2730,17 +2639,7 @@ export class EventController {
 							summary,
 						}),
 					);
-					if (cfgDisplayStepSummaries.get(settings)) {
-						this.#uncaptionedUsageRows.set(timestamp, text => {
-							// Redrawing a row already in scrollback clears and replays the whole display;
-							// the persisted caption shows there on the next rebuild or resume instead.
-							if (this.ctx.shell.transcript.retired(block)) return;
-							this.ctx.shell.transcript.redraw([block], () => {
-								summary.set(text);
-								return true;
-							});
-						});
-					}
+					this.#stepCaption = { timestamp, summary };
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);
