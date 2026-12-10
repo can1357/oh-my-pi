@@ -40,6 +40,8 @@ import {
 } from "../session/transcript-view";
 import {
 	bashExecutionToText,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	pythonExecutionToText,
 	type BashExecutionMessage,
@@ -50,7 +52,7 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
-import { buildSessionContext } from "../session/session-context";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
@@ -107,16 +109,22 @@ const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
+
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
  * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
  * (`-1`, `3,5`) work as in `archive.transcript`.
- *
  * @throws {Error} when a parameter is malformed.
  */
-function historyViewOptions(url: InternalUrl, title: string, reader?: Model | null): TranscriptViewOptions {
+function historyViewOptions(
+	url: InternalUrl,
+	title: string,
+	reader?: Model | null,
+): TranscriptViewOptions & { detail: HistoryDetail } {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
@@ -178,23 +186,16 @@ interface RefLookup {
 	storage?: SessionStorage;
 }
 
-/** The query options of `history://<id>`, which `history://current` takes too. */
-const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
-
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
  * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>` and for a query option `history://<id>` lacks.
+ * id; throws for any other `current/<path>`.
  */
 function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (
-		url.pathname !== "/full" ||
-		url.hash ||
-		[...url.searchParams.keys()].some(option => !HISTORY_QUERY_OPTIONS.includes(option))
-	) {
+	if (url.pathname !== "/full" || url.hash) {
 		throw new Error(
 			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
 		);
@@ -433,6 +434,37 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 }
 
 /**
+ * The branch's entries as transcript messages, every one kept: the branch is
+ * already the selected path, so no leaf is resolved again, and a call whose
+ * result has not landed stays. Summaries keep archived reasoning only when
+ * `includeThinking`.
+ */
+function branchTranscriptMessages(entries: readonly SessionEntry[], includeThinking: boolean): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			const message = customMessageEntryMessage(entry);
+			if (message) messages.push(message);
+		} else if (entry.type === "compaction") {
+			messages.push(
+				createCompactionSummaryMessage(
+					summaryText(entry.summary, includeThinking),
+					entry.tokensBefore,
+					entry.timestamp,
+				),
+			);
+		} else if (entry.type === "branch_summary" && entry.summary) {
+			messages.push(
+				createBranchSummaryMessage(summaryText(entry.summary, includeThinking), entry.fromId, entry.timestamp),
+			);
+		}
+	}
+	return messages;
+}
+
+/**
  * Render every persisted entry on the caller's live branch without the
  * compaction filters that shape model context. Each block begins with the
  * durable session-entry id, making references unambiguous across compactions
@@ -540,21 +572,31 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
 		const reader = context.session?.getActiveModel?.();
-		// A query option reads the branch as `history://<id>` does, compacted turns included.
-		const content = HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))
-			? renderTranscriptMessages(
-					buildSessionContext([...branch], undefined, undefined, { transcript: true }).messages,
-					historyViewOptions(url, "# Current branch", reader),
-				).text
-			: formatCurrentBranchFullHistory(branch, {
-					includeThinking: reader !== undefined && readerIncludesThinking(reader),
-				});
+		let content: string;
+		let note: string;
+		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {
+			// A view option reads the branch as `history://<id>` does, compacted turns included.
+			const options = historyViewOptions(url, "# Current branch", reader);
+			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
+			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+			if (summaryThinking && view.detail.thinking === "omit") {
+				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+			}
+			content = view.text;
+			note = "Source: caller-bound live session branch (transcript view)";
+		} else {
+			content = formatCurrentBranchFullHistory(branch, {
+				includeThinking: reader !== undefined && readerIncludesThinking(reader),
+			});
+			note = "Source: caller-bound live session branch (full, uncompacted)";
+		}
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: ["Source: caller-bound live session branch (full, uncompacted)"],
+			notes: [note],
 		};
 	}
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
