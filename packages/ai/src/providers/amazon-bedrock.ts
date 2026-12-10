@@ -50,6 +50,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -61,7 +62,7 @@ import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStrea
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
-import { transformMessages } from "./transform-messages";
+import { type DemotedReasoningOptions, transformMessages } from "./transform-messages";
 import { failStream, finishStream } from "./assistant-stream";
 
 /**
@@ -320,6 +321,7 @@ async function sendBedrockRequest(
 			signal: watchdog.signal,
 			fetch: options.fetch,
 			timeout: false,
+			onRetry: retry => notifyProviderRetry(options, model, retry),
 		});
 		if (!response.ok && endpoint === "invoke-with-response-stream")
 			responseBody = await response.text().catch(() => "");
@@ -915,7 +917,10 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			const cacheRetention = resolveCacheRetention(options.cacheRetention);
 			const promptCachePolicy = resolvePromptCachePolicy(model, cacheRetention);
-			const convertedMessages = convertMessages(context, model, promptCachePolicy);
+			const convertedMessages = convertMessages(context, model, promptCachePolicy, {
+				omitDemotedReasoning: options.omitDemotedReasoning,
+				relocateDemotedReasoning: options.relocateDemotedReasoning,
+			});
 			const toolPlan = planToolConfig(context.tools, options.toolChoice, convertedMessages);
 			let toolConfig = toolPlan.toolConfig;
 			const sentinelInjected = toolPlan.sentinelInjected;
@@ -1499,9 +1504,10 @@ function convertMessages(
 	context: Context,
 	model: Model<"bedrock-converse-stream">,
 	promptCachePolicy: BedrockPromptCachePolicy,
+	options?: DemotedReasoningOptions,
 ): WireMessage[] {
 	const result: WireMessage[] = [];
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), options);
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];

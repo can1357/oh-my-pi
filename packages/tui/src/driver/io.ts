@@ -53,6 +53,10 @@ export type MouseTracking = "off" | "click" | "drag" | "any";
 /** Hardware cursor shape (DECSCUSR); `default` is the one the user configured. */
 export type CursorShape = "default" | "block" | "underline" | "bar";
 
+/** Stdin event listeners owned by the input half while started. */
+export type TerminalStdinListenerMap = Partial<
+	Record<"data" | "readable" | "end" | "close" | "error", (...args: never[]) => void>
+>;
 /** The input/lifecycle half of a {@link TerminalDriver}. */
 export interface TerminalInput extends Pick<
 	TerminalDriver,
@@ -61,6 +65,10 @@ export interface TerminalInput extends Pick<
 	readonly identity: TerminalIdentity;
 	/** Quiesce input and consume trailing replies in raw mode before a graceful or fatal handoff. */
 	drainInput?(flush: () => Promise<void>): Promise<void>;
+	/** Restore sequence for terminal input modes (cached after stop). */
+	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
+	/** Stdin listeners owned by this input half while started. */
+	stdinListeners?(): TerminalStdinListenerMap;
 	/** Relinquish stdin synchronously (also works when a drain is in progress). */
 	stop(): void;
 	/** The writer is switching to (`true`) or back from the alternate screen; returns the bytes to wrap the switch in. */

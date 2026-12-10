@@ -13,6 +13,7 @@ import {
 } from "../../src/tools/run-scope";
 import { ToolAbortError } from "../../src/tools/tool-errors";
 import { rejectionOf } from "../helpers/rejection";
+import { pendingElement } from "../../src/tools/browser/tab-arguments";
 
 const runScopeModuleUrl = new URL("../../src/tools/run-scope.ts", import.meta.url).href;
 
@@ -221,6 +222,14 @@ describe("browser run cancellation", () => {
 		expect(received).toEqual([]);
 	});
 
+	it("keeps a pending tab.id(n) element's methods on the run's tab (issue #22073)", async () => {
+		const run = runFixture();
+		const button = { click: async () => "clicked" };
+		const tab = run.bind({ id: (_n: number) => pendingElement(Promise.resolve(button)) });
+		expect(await tab.id(1).click()).toBe("clicked");
+		expect(await tab.id(1)).toBe(button);
+	});
+
 	it("keeps native promises recognizable without exposing a frozen browser constructor to a sibling", async () => {
 		const release = Promise.withResolvers<void>();
 		const work = (async () => "complete")();
@@ -287,6 +296,7 @@ describe("browser run cancellation", () => {
 			await second.track(async () => {
 				expect([firstOwn, firstReplaced, NativePromise]).not.toContain(Promise);
 				expect(Object.isFrozen(Promise)).toBe(false);
+				// oxlint-disable-next-line unicorn/no-single-promise-in-promise-methods -- the run's own Promise.all is under test
 				void Promise.all([facade.fail()]).catch(reason => {
 					throw reason;
 				});
@@ -346,7 +356,7 @@ describe("browser run cancellation", () => {
 
 	it("keeps a real worker alive through floated browser and continuation rejections", async () => {
 		vi.useRealTimers();
-		using directory = TempDir.createSync("@omp-browser-rejections-");
+		using directory = TempDir.createSync("omp-browser-rejections-");
 		const worker = directory.join("worker.ts");
 		await Bun.write(
 			worker,

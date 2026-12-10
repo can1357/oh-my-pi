@@ -122,7 +122,7 @@ describe("collab read-only links", () => {
 	});
 
 	it.each(["advisor", "sub"] as const)("gates %s transcripts requested by a view-link guest", async kind => {
-		await using dir = await TempDir.create("@pi-collab-transcript-");
+		await using dir = await TempDir.create("pi-collab-transcript-");
 		const id = `transcript-${kind}-${crypto.randomUUID()}`;
 		const text = `${JSON.stringify({ type: "message", content: id })}\n`;
 		const file = dir.join("session.jsonl");
