@@ -24,8 +24,6 @@ function createSession(cwd: string, settings: Record<string, unknown> = {}): Too
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"tools.approvalMode": "always-ask",
 			"tools.guardRules": true,
 			...settings,

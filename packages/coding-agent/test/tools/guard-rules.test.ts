@@ -19,8 +19,6 @@ function createSession(cwd: string, settings: Record<string, unknown> = {}): Too
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			// Probes run only where their answer can change the decision; yolo is covered separately.
 			"tools.approvalMode": "always-ask",
 			"tools.guardRules": true,
