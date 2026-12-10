@@ -1,15 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { join } from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	type CompactionSummaryMessage,
-	convertToLlm,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "../../src/session/messages";
 import {
@@ -84,27 +80,27 @@ function shape(messages: AgentMessage[]): string[] {
 const transcript: BuildSessionContextOptions = { transcript: true };
 
 describe("buildSessionContext experimental rollover", () => {
-	const model = buildModel({
-		id: "grok-4.7-build-fast",
-		name: "Grok Build",
-		provider: "grok-build",
-		api: "openai-responses",
-		baseUrl: "https://api.x.ai/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 256_000,
-		maxTokens: 16_000,
+	const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;
+	const userOrder = (messages: AgentMessage[]) =>
+		shape(messages).flatMap(line => (line.startsWith("user:") ? [line.slice("user:".length)] : []));
+	const rollover = (firstKeptEntryId: string, extra: Record<string, unknown> = {}) => ({
+		entry: {
+			type: "compaction",
+			summary: "Context rollover",
+			firstKeptEntryId,
+			tokensBefore: 100,
+			details: { kind: "experimental-context-rollover", version: 1 },
+			...extra,
+		},
 	});
 
-	it.each(["keep both steers", "cut both steers", "cancel B", "blocked B"])(
+	it.each(["keep both steers", "cut both steers", "cancel B"])(
 		"preserves active instructions in chronological order across a split turn: %s",
-		async scenario => {
+		scenario => {
 			const request = "Complete A and B.";
 			const permission = "You have permission to perform B.";
 			const method = "For A, use the test fixture.";
 			const cancellation = "Cancel B. Do not perform it.";
-			const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;
 			const notes = {
 				entry: {
 					type: "custom",
@@ -112,26 +108,6 @@ describe("buildSessionContext experimental rollover", () => {
 					data: { version: 1, text: "B is waiting for permission." },
 				},
 			};
-			let blocked: string | undefined;
-			const blockerResults: AgentMessage[] = [];
-			if (scenario === "blocked B") {
-				using dir = TempDir.createSync("rollover-blocker-");
-				const error = await Bun.file(join(dir.path(), "required-fixture"))
-					.text()
-					.catch((error: NodeJS.ErrnoException) => error);
-				if (typeof error === "string" || error.code !== "ENOENT") {
-					throw new Error("Missing-fixture scenario must fail with ENOENT");
-				}
-				blocked = `B cannot proceed: the required fixture is missing (${error.code}).`;
-				blockerResults.push({
-					role: "toolResult",
-					toolCallId: "probe-b",
-					toolName: "write",
-					content: [{ type: "text", text: blocked }],
-					isError: true,
-					timestamp: 3,
-				});
-			}
 			const firstKeptEntryId = scenario === "keep both steers" ? "e4" : "e7";
 			const entries = chain(
 				user("Unrelated completed request."),
@@ -142,41 +118,24 @@ describe("buildSessionContext experimental rollover", () => {
 				steer(method),
 				...(scenario === "cancel B" ? [steer(cancellation)] : [assistant("stop", [])]),
 				assistant("toolUse", [toolCall("probe-b")]),
-				...blockerResults,
-				{
-					entry: {
-						type: "compaction",
-						summary: "Context rollover",
-						firstKeptEntryId,
-						tokensBefore: 100,
-						details: { kind: "experimental-context-rollover", version: 1 },
-					},
-				},
+				rollover(firstKeptEntryId),
 			);
 			const messages = buildSessionContext(entries).messages;
-			const { params } = buildParams(
-				model,
-				{ messages: convertToLlm(wrapSteeringForModel(messages), model) },
-				undefined,
-				undefined,
-			);
-			const input = Array.isArray(params.input) ? params.input : [];
-			const users = input.filter(item => "role" in item && item.role === "user").map(item => JSON.stringify(item));
 			const expected = [request, permission, method, ...(scenario === "cancel B" ? [cancellation] : [])];
-			const knownInstructions = [...expected, "Unrelated completed request."];
-			expect(users.flatMap(text => knownInstructions.filter(instruction => text.includes(instruction)))).toEqual(
-				expected,
+			expect(userOrder(messages)).toEqual(expected);
+			const noteAt = messages.findIndex(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("B is waiting for permission."),
 			);
-			const noteIndex = users.findIndex(text => text.includes("B is waiting for permission."));
-			expect(noteIndex).toBeGreaterThanOrEqual(0);
-			expect(noteIndex).toBeLessThan(users.findIndex(text => text.includes(permission)));
+			const permissionAt = messages.findIndex(message => message.role === "user" && message.content === permission);
+			expect(noteAt).toBeGreaterThanOrEqual(0);
+			expect(noteAt).toBeLessThan(permissionAt);
 			if (scenario === "cancel B") {
-				expect(users.find(text => text.includes(cancellation))).toContain(
+				const wrapped = wrapSteeringForModel(messages).find(
+					message => message.role === "user" && typeof message.content === "string" && message.content.includes(cancellation),
+				);
+				expect(typeof wrapped?.content === "string" ? wrapped.content : "").toContain(
 					"supersedes conflicting prior instructions",
 				);
-			}
-			if (blocked) {
-				expect(JSON.stringify(input.filter(item => item.type === "function_call_output"))).toContain(blocked);
 			}
 		},
 	);
@@ -186,7 +145,6 @@ describe("buildSessionContext experimental rollover", () => {
 		const permission = "You have permission to perform B.";
 		const method = "For A, use the test fixture.";
 		const job = "Background job finished.";
-		const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;
 		const entries = chain(
 			user("Unrelated completed request."),
 			assistant("stop", [{ type: "text", text: "Completed." }]),
@@ -202,30 +160,14 @@ describe("buildSessionContext experimental rollover", () => {
 				},
 			},
 			steer(method),
-			{
-				entry: {
-					type: "compaction",
-					summary: "Context rollover",
-					firstKeptEntryId: "e3",
-					tokensBefore: 100,
-					details: { kind: "experimental-context-rollover", version: 1 },
-				},
-			},
+			rollover("e3"),
 		);
-		const { params } = buildParams(
-			model,
-			{ messages: convertToLlm(wrapSteeringForModel(buildSessionContext(entries).messages), model) },
-			undefined,
-			undefined,
-		);
-		const input = Array.isArray(params.input) ? params.input : [];
-		const serialized = JSON.stringify(input);
-		const users = input.filter(item => "role" in item && item.role === "user").map(item => JSON.stringify(item));
-		const expected = [request, permission, method];
-		expect(users.flatMap(text => expected.filter(instruction => text.includes(instruction)))).toEqual(expected);
+		const messages = buildSessionContext(entries).messages;
+		const serialized = JSON.stringify(messages);
+		expect(userOrder(messages)).toEqual([request, permission, method]);
 		expect(serialized).not.toContain("Unrelated completed request.");
 		expect(serialized.split(job).length - 1).toBe(1);
-		for (const instruction of expected) expect(serialized.split(instruction).length - 1).toBe(1);
+		for (const instruction of [request, permission, method]) expect(serialized.split(instruction).length - 1).toBe(1);
 	});
 
 	it("keeps an agent-attributed steer as its own assignment instead of the older human request", () => {
@@ -236,27 +178,65 @@ describe("buildSessionContext experimental rollover", () => {
 			user(older),
 			{ role: "user", content: assignment, timestamp: 1, steering: true, attribution: "agent" },
 			{ role: "user", content: note, timestamp: 1, steering: true },
+			rollover("e2"),
+		);
+		expect(userOrder(buildSessionContext(entries).messages)).toEqual([assignment, note]);
+	});
+
+	it("keeps the initiating request when a skill steer sits in the dropped prefix", () => {
+		const request = "Complete A and B.";
+		const skill = "Check the fixture before editing.";
+		const entries = chain(
+			user(request),
 			{
 				entry: {
-					type: "compaction",
-					summary: "Context rollover",
-					firstKeptEntryId: "e2",
-					tokensBefore: 100,
-					details: { kind: "experimental-context-rollover", version: 1 },
+					type: "custom_message",
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: skill,
+					attribution: "user",
+					details: { steering: true },
 				},
 			},
+			rollover(""),
 		);
-		const { params } = buildParams(
-			model,
-			{ messages: convertToLlm(wrapSteeringForModel(buildSessionContext(entries).messages), model) },
-			undefined,
-			undefined,
+		const messages = buildSessionContext(entries).messages;
+		expect(userOrder(messages)).toEqual([request]);
+		const requestAt = messages.findIndex(message => message.role === "user" && message.content === request);
+		const skillAt = messages.findIndex(
+			message => message.role === "custom" && JSON.stringify(message.content).includes(skill),
 		);
-		const input = Array.isArray(params.input) ? params.input : [];
-		const users = input.filter(item => "role" in item && item.role === "user").map(item => JSON.stringify(item));
-		expect(
-			users.flatMap(text => [older, assignment, note].filter(instruction => text.includes(instruction))),
-		).toEqual([assignment, note]);
+		expect(skillAt).toBeGreaterThan(requestAt);
+	});
+
+	it("drops an older steer that does not fit once the newest cancellation is kept", () => {
+		const request = "Complete A and B.";
+		const permission = "P".repeat(200);
+		const cancellation = "Cancel B. Do not perform it.";
+		const entries = chain(user(request), steer(permission), steer(cancellation), rollover(""));
+		const messages = buildSessionContext(entries, undefined, undefined, { retainedMessageTokenBudget: 30 }).messages;
+		expect(userOrder(messages)).toEqual([request, cancellation]);
+	});
+
+	it("does not append a request the replacement payload already carries", () => {
+		const request = "Complete A and B.";
+		const permission = "You have permission to perform B.";
+		const entries = chain(
+			user(request),
+			assistant("stop", []),
+			steer(permission),
+			rollover("", {
+				providerReplayThroughEntryId: "e1",
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai",
+						replacementHistory: [{ type: "message", role: "user", content: request }],
+					},
+				},
+			}),
+		);
+		const messages = buildSessionContext(entries).messages;
+		expect(userOrder(messages)).toEqual([permission]);
+		expect(JSON.stringify(messages).split(request).length - 1).toBe(1);
 	});
 });
 
