@@ -78,8 +78,13 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 		await fs.link(real, hardlink);
 
 		const listing = await listAllSessionsForPicker(storage, new Set(), sessionsDir);
-		const paths = await Promise.all((await listing.complete).map(session => fs.realpath(session.path)));
-		expect(paths.sort()).toEqual([await fs.realpath(real), await fs.realpath(hardlink)].sort());
+		// Compare the names the listing returned: realpath(3) on a multiply-linked
+		// inode can name any of its hardlinks on macOS, so resolving here would
+		// reintroduce the instability the listing works around.
+		const names = (await listing.complete).map(session => path.basename(session.path)).sort();
+		expect(names).toHaveLength(2);
+		expect(names[1]).toBe("hard.jsonl");
+		expect(["alias-a.jsonl", "alias-b.jsonl"]).toContain(names[0]);
 	});
 
 	it("does not follow a bucket symlink out of the sessions root", async () => {
