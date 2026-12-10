@@ -239,7 +239,7 @@ describe("print mode with an output schema", () => {
 
 	it("sends no reminder after an extension aborts the turn, and exits 1 though a reminder would yield", async () => {
 		const mock = createMockModel({
-			responses: [{ ...prose("working"), delayMs: 500 }],
+			responses: [prose("working")],
 			handler: () => yieldCall({ answer: "42" }),
 		});
 		const code = await run(mock, {
@@ -263,11 +263,14 @@ describe("print mode with an output schema", () => {
 		expect(stdout.join("")).toBe('"[]"\n');
 	});
 
-	it("decodes a JSON-encoded string when the raw string fails the schema", async () => {
-		const mock = createMockModel({ handler: () => yieldCall('{"a":1}') });
+	it("decodes a JSON string that stays a string after the yield's retries run out", async () => {
+		// The yield tool decodes a string only when the decoded value fits; this one does not (`a` is a
+		// string), so it is recorded as the string once the retries are spent and finalize decodes it.
+		const mock = createMockModel({ handler: () => yieldCall('{"a":"x"}') });
 		const schema = { type: "object", properties: { a: { type: "number" } }, required: ["a"] };
-		expect(await run(mock, { schema })).toBe(0);
-		expect(stdout.join("")).toBe('{"a":1}\n');
+		expect(await run(mock, { schema, schemaMode: "permissive" })).toBe(0);
+		expect(stdout.join("")).toBe('{"a":"x"}\n');
+		expect(stderr.join("")).toContain("does not match --output-schema");
 	});
 
 	it("sends no reminder once --max-time has passed between turns", async () => {
