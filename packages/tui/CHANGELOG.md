@@ -6,6 +6,10 @@
 
 - `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
 
+### Fixed
+
+- Fixed streamed Markdown showing a stray `$` or `$$` after text that only looks like the start of a formula
+
 ## [19.4.11] - 2026-12-10
 
 ### Fixed
