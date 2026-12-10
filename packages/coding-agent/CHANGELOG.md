@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Spotlight's compacted view of a fixed-width table keeps an empty cell in its column instead of shifting later values left, and leaves the table as printed when its columns don't line up ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.11] - 2026-12-10
 
