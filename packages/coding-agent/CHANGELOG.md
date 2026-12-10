@@ -5,6 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- `omp models --json` now reports each model's catalog intelligence score (`int`) and estimated output speed (`tps`), the same numbers the model browser shows; both are `null` when the catalog has not scored the model ([#10916](https://github.com/can1357/oh-my-pi/pull/10916) by [@enieuwy](https://github.com/enieuwy))
 
 ### Changed
 

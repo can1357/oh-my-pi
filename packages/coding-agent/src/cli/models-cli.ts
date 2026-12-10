@@ -5,6 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -68,6 +69,7 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 function toModelJson(model: Model<Api>) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const metrics = catalogMetricsOf(model);
 	return {
 		provider: model.provider,
 		kind: modelKind(model),
@@ -80,6 +82,8 @@ function toModelJson(model: Model<Api>) {
 		thinking: model.thinking ? getSupportedEfforts(model) : null,
 		input: model.input,
 		cost: { ...model.cost, input, output, cacheRead, cacheWrite },
+		int: metrics?.int ?? null,
+		tps: metrics?.tps ?? null,
 		pricingStatus: getModelPricingStatus(model),
 		compat: compatOverridesJson(model.compatConfig),
 	};
