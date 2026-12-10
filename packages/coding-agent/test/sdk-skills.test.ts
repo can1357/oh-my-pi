@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getProjectManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -268,6 +269,29 @@ describe("createAgentSession skills option", () => {
 		await expect(
 			session.getToolByName("read")!.execute("read-deleted", { path: "skill://runtime-managed-skill" }),
 		).rejects.toThrow(/Unknown skill/);
+	});
+
+	it("does not delete a project-managed skill shadowed by an explicit skill path", async () => {
+		const agentDir = useHomeAgentDir();
+		const name = "explicit-shadow";
+		const managedDir = path.join(getProjectManagedSkillsDir(tempDir, agentDir), name);
+		const explicitDir = path.join(tempDir, "explicit-skill");
+		writeSkill(managedDir, name, "managed body");
+		writeSkill(explicitDir, name, "explicit body");
+		const session = await createSession({
+			agentDir,
+			settings: skillsSettings({ "autolearn.enabled": true }),
+			skillPaths: [explicitDir],
+		});
+		const tool = session.getToolByName("manage_skill")!;
+		await expect(tool.execute("unscoped-delete", { action: "delete", name })).rejects.toThrow(
+			/is not a managed skill/,
+		);
+		const managedFile = Bun.file(path.join(managedDir, "SKILL.md"));
+		expect(await managedFile.text()).toContain("managed body");
+		await tool.execute("project-delete", { action: "delete", name, scope: "project" });
+		expect(await managedFile.exists()).toBe(false);
+		expect(session.skills.find(skill => skill.name === name)?.filePath).toBe(path.join(explicitDir, "SKILL.md"));
 	});
 
 	it("learn hot-registers minted managed skills in the active session", async () => {

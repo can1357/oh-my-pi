@@ -5,9 +5,12 @@ import * as path from "node:path";
 import {
 	deleteManagedSkill,
 	getManagedSkillsDir,
+	getProjectManagedSkillsBaseDir,
+	getProjectManagedSkillsDir,
 	listManagedSkills,
 	MANAGED_SKILL_PROVENANCE_KEY,
 	MAX_MANAGED_SKILL_BYTES,
+	type ManagedSkillLocation,
 	type ManagedSkillOrigin,
 	readManagedSkillProvenance,
 	sanitizeSkillName,
@@ -329,5 +332,66 @@ describe("managed-skills primitives", () => {
 		await deleteManagedSkill("gone");
 		expect(await exists(skillFile("gone"))).toBe(false);
 		await expect(deleteManagedSkill("gone")).rejects.toThrow(/does not exist/);
+	});
+
+	describe("project scope", () => {
+		let project: ManagedSkillLocation;
+		let projectSkillFile: (name: string) => string;
+		const origin = { generator: "manage_skill" } as const;
+
+		beforeEach(async () => {
+			const cwd = path.join(tempHome, "work");
+			await fs.mkdir(cwd, { recursive: true });
+			project = { scope: "project", cwd };
+			projectSkillFile = name => path.join(getProjectManagedSkillsDir(cwd), name, "SKILL.md");
+		});
+
+		const bodyOf = async (file: string) => parseFrontmatter(await Bun.file(file).text(), { source: "test" }).body;
+
+		it("keeps the project store independent of the global store across create, update, and delete", async () => {
+			await write("create", "same", "global body", "Global.");
+			// A same-named global skill must not block a project create.
+			await writeManagedSkill(
+				{ action: "create", name: "same", description: "Project.", body: "v1", origin },
+				project,
+			);
+			const updateOrigin = { generator: "learn", sessionId: "project-session" } as const;
+			await writeManagedSkill(
+				{ action: "update", name: "same", description: "Project.", body: "v2", origin: updateOrigin },
+				project,
+			);
+			expect(await bodyOf(projectSkillFile("same"))).toContain("v2");
+			const { frontmatter } = parseFrontmatter(await Bun.file(projectSkillFile("same")).text(), { rawKeys: true });
+			expect(readManagedSkillProvenance(frontmatter)).toMatchObject({
+				generator: "learn",
+				created: expect.any(String),
+				sessions: ["project-session"],
+			});
+			expect(await bodyOf(skillFile("same"))).toContain("global body");
+
+			await deleteManagedSkill("same", project);
+			expect(await Bun.file(projectSkillFile("same")).exists()).toBe(false);
+			expect(await Bun.file(skillFile("same")).exists()).toBe(true);
+
+			// update/delete never fall back to the other store.
+			await expect(
+				writeManagedSkill({ action: "update", name: "same", description: "d", body: "b", origin }, project),
+			).rejects.toThrow(/does not exist in the project scope/);
+			await expect(deleteManagedSkill("same", project)).rejects.toThrow(/does not exist in the project scope/);
+		});
+
+		it("refuses to write when the project-store parent is a symlink", async () => {
+			const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-project-root-"));
+			try {
+				await fs.mkdir(path.dirname(getProjectManagedSkillsBaseDir()), { recursive: true });
+				await fs.symlink(outside, getProjectManagedSkillsBaseDir());
+				await expect(
+					writeManagedSkill({ action: "create", name: "demo", description: "d", body: "b", origin }, project),
+				).rejects.toThrow(/parent is a symlink/);
+				expect(await fs.readdir(outside)).toEqual([]);
+			} finally {
+				await removeWithRetries(outside);
+			}
+		});
 	});
 });

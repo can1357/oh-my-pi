@@ -602,7 +602,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		if (admit(skill, body, frontmatter, namespace) !== undefined) realPathSet.add(resolvedPath);
 	}
 
-	// Managed (auto-learn) skills resolve dead-last with first-wins. Source from
+	// Managed (auto-learn) skills resolve dead-last with first-wins; the provider
+	// lists the project store before the global one, so project wins. Source from
 	// result.all (pre-dedup): capability-level dedup runs BEFORE isSourceEnabled,
 	// so a managed skill can be shadowed by a higher-priority authored skill that
 	// is itself disabled here — managed must stay visible regardless of toggles.
@@ -685,6 +686,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 export interface SkillRediscoveryHost {
 	/** The holder's current skills. */
 	skills: readonly Skill[];
+	/** Discovers the holder's current skills without changing its registry or prompt. */
+	discoverSkills?: () => Promise<readonly Skill[]>;
 	/** Rediscovers the holder's own skills in place and returns them; absent when the list is fixed. */
 	refreshSkills?: () => Promise<readonly Skill[]>;
 	/** Stores a re-pointed fixed list, so later reads and subagents spawned from the holder use it. */
