@@ -428,7 +428,9 @@ describe("GitProtocolHandler", () => {
 	});
 
 	it("rejects git://tree/ and unknown commit revisions cleanly", async () => {
-		await expect(resolve("git://tree/main/README.md")).rejects.toThrow("git://tree/ is not supported.");
+		await expect(resolve("git://tree/main/README.md")).rejects.toThrow(
+			'git://tree/ is not supported. Use read(path="<path>", rev="<rev>") instead.',
+		);
 		await expect(resolve("git://main/nonexistent.ts")).rejects.toThrow(
 			"Git commit 'main/nonexistent.ts' could not be resolved",
 		);
