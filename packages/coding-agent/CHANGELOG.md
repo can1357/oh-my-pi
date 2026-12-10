@@ -12,6 +12,7 @@
 
 ### Changed
 
+- File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
 - `/tan` lines name the tangent instead of its job id
 - Messaging a tangent no longer wakes the main agent with its answer
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
