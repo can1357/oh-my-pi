@@ -256,7 +256,7 @@ function launchSessionStatsDashboard(
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
 	});
-	return launchStatsDashboard(args, async () => judge);
+	return launchStatsDashboard(args, owner.settings, async () => judge);
 }
 
 /** `/jobs [full]` as plain text: one fenced block keeps the tree rails aligned. */

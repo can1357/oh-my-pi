@@ -253,7 +253,7 @@ async function connectWithOAuth(
 				cwd: session.cwd,
 				mcpManager: manager instanceof MCPManager ? manager : undefined,
 				onAuth: info => {
-					page = openAuthorizationPage(info.url);
+					page = openAuthorizationPage(info.url, session);
 				},
 			});
 		} finally {
@@ -289,9 +289,9 @@ async function oauthTarget(
 	});
 }
 
-/** Show an authorization page: a Tern browser block beside omp's pane, else the system browser. */
-async function openAuthorizationPage(url: string): Promise<TernPage | null> {
-	const page = await openTernPage(url, "beside");
+/** Show an authorization page: a Tern browser block beside omp's pane (unless `browser.hostBrowser` is on), else the system browser. */
+async function openAuthorizationPage(url: string, session: ToolSession): Promise<TernPage | null> {
+	const page = await openTernPage(url, "beside", session.settings);
 	if (page) return page;
 	openPath(url);
 	// Over SSH the browser cannot open; OSC 52 still reaches the user's clipboard.

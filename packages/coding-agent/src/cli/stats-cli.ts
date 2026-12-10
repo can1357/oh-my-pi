@@ -8,6 +8,7 @@ import { formatKeyHint } from "../ui/keys/hints";
 import { truncateToWidth } from "../utils/text-width";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { Settings } from "../config/settings";
 import { openStandaloneJudge } from "../judgment/standalone";
 import { openTernPage } from "../tools/browser/tern/user-page";
 import { openPath } from "../utils/open";
@@ -111,11 +112,12 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 		judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
 	});
 	const url = formatStatsDashboardUrl(hostname, port);
+	const settings = await Settings.init({ cwd });
 	console.log(chalk.green(`Dashboard available at: ${url}`));
 
 	// Another process owns a reused dashboard: show it, never stop it.
 	if (reused) {
-		const page = await openTernPage(url, "over");
+		const page = await openTernPage(url, "over", settings);
 		if (!page) {
 			openPath(url);
 			return;
@@ -128,7 +130,7 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	// Close is on before the page first loads, and off again for the system
 	// browser, where closing would leave a dead tab.
 	setStatsCloseHandler(() => void postmortem.quit(0));
-	const page = await openTernPage(url, "over");
+	const page = await openTernPage(url, "over", settings);
 	if (page) {
 		console.log("Showing it in place of this block: close it to stop\n");
 	} else {

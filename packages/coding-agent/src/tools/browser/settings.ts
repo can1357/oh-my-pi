@@ -135,6 +135,20 @@ export const cfgBrowserTern = register({
 	},
 });
 
+export const cfgBrowserHostBrowser = register({
+	id: "browser.hostBrowser",
+	type: "boolean",
+	default: false,
+	env: "PI_BROWSER_HOST_BROWSER",
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Open Sign-in & Dashboard Pages in Host Browser",
+		description:
+			"Open the pages omp shows you (MCP sign-in pages from o2ctl, the stats dashboard) in your host's default browser instead of a Tern browser block beside omp's pane, for example to reuse sessions you are already signed in to. Does not affect browser tabs the agent opens (see Tern Browser and Browser Relay). Set PI_BROWSER_HOST_BROWSER=1 or PI_BROWSER_HOST_BROWSER=0 to override.",
+	},
+});
+
 export const cfgBrowserWebKit = register({
 	id: "browser.webkit",
 	type: "boolean",

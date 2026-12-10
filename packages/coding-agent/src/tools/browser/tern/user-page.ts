@@ -4,11 +4,13 @@
  * `how` docks a browser block by the pane omp runs in (a split beside or below
  * it, or in its place until the page closes), then `release` hands the block
  * to the user: no agent card in other tabs, no page kept live out of sight.
- * Outside a Tern pane, or when Tern cannot open the page, callers fall back to
- * the system browser.
+ * Outside a Tern pane, with `browser.hostBrowser` on, or when Tern cannot open
+ * the page, callers fall back to the system browser.
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { ScopeLike } from "../../../config/registry";
 import { redactUrlForLog } from "../../../utils/redact-url";
+import { cfgBrowserHostBrowser } from "../settings";
 import { resolveTernPane } from "./kind";
 import { TernError, TernSocketClient } from "./wire";
 
@@ -86,9 +88,10 @@ export class TernPage {
  * Open `url` in a Tern browser block docked `how` by the pane omp runs in and
  * hand it to the user; it takes the focus. Null outside a Tern pane or when
  * this Tern cannot open it (no window, the pane in another window, Tern
- * unreachable): open the system browser then.
+ * unreachable), or `browser.hostBrowser` is on in `scope`: open the system browser then.
  */
-export async function openTernPage(url: string, how: TernPagePlacement): Promise<TernPage | null> {
+export async function openTernPage(url: string, how: TernPagePlacement, scope: ScopeLike): Promise<TernPage | null> {
+	if (cfgBrowserHostBrowser.get(scope)) return null;
 	const pane = resolveTernPane();
 	if (!pane) return null;
 	const client = new TernSocketClient({ socketPath: pane.socketPath });
