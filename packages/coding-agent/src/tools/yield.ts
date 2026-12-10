@@ -524,6 +524,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		this.#emptyResultFailures = 0;
 		if (status === "success" && result.details.data !== undefined) this.#schemaValidationFailures = 0;
 		if (status === "success" && Array.isArray(type)) this.#hasIncrementalSections = true;
+		// A complete result supersedes the sections before it: a later data-less finalize needs sections sent after it.
+		else if (status === "success" && !Array.isArray(type) && result.details.data !== undefined)
+			this.#hasIncrementalSections = false;
 		return result;
 	}
 

@@ -12,6 +12,7 @@ Never both; never a bare payload outside `data`.
 
 Omit `type` for the usual single terminal result.
 Pass `type: ["<field>"]` with `data` to submit an incremental, non-terminal section that accumulates.
+Sections sent after a complete result replace it: resend the whole object, or every required section.
 A data-less `type: "result"` finalizes previously submitted sections; it is invalid when none were submitted.
 {% if hasOutputSchema %}
 The terminal `data` MUST be the full object matching the output schema.

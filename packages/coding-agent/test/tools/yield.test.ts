@@ -378,6 +378,16 @@ describe("YieldTool", () => {
 			expect(abortResult.content).toEqual([{ type: "text", text: expect.stringContaining("Task aborted") }]);
 		});
 
+		it("rejects a data-less finalize when a complete result came after the only sections", async () => {
+			const tool = makeTool(FINDINGS_SCHEMA);
+			await tool.execute("call-section", { type: ["findings"], data: "one finding" });
+			await tool.execute("call-complete", { data: { findings: ["complete"] } });
+			await expect(tool.execute("call-finalize", { type: "result" })).rejects.toThrow(/none were submitted/);
+			await tool.execute("call-later-section", { type: ["findings"], data: "later" });
+			const finalize = await tool.execute("call-finalize-later", { type: "result" });
+			expect(finalize.details?.status).toBe("success");
+		});
+
 		it.each(["result", ["result"]])("accepts a data-less finalize %j after incremental sections", async type => {
 			const tool = makeTool(FINDINGS_SCHEMA);
 			await expect(
