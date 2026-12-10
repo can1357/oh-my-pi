@@ -4,6 +4,7 @@
 
 ### Added
 
+- Model lists in the terminal (`/model` hub, `Alt+P` switcher, model browser) show each provider's icon: brand Nerd Font logos under `symbolPreset: nerd`, Unicode symbols under `unicode`; the `/model` hub sidebar shows it for connected providers ([#21207](https://github.com/can1357/oh-my-pi/pull/21207) by [@Xytronix](https://github.com/Xytronix))
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
 - Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 

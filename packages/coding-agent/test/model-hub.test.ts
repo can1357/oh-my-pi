@@ -30,6 +30,7 @@ import { isSeparator } from "../src/ui/overlays/pickers/model-browser-state";
 import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
 import { ModelHubState, resetProviderAutoRefreshGuard } from "../src/ui/overlays/pickers/model-hub-state";
 import { prewarmModelPicker } from "../src/ui/overlays/pickers/model-picker";
+import { providerGlyph } from "../src/ui/styles/provider-glyphs";
 import { fuzzyRank } from "../src/utils/fuzzy";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
@@ -1121,6 +1122,26 @@ describe("ModelHub", () => {
 			expect(screen(hub)).not.toContain("All available models");
 			press(hub, "t"); // typing switches to All models
 			expect(screen(hub)).toContain("All available models");
+		});
+
+		test("sidebar draws the brand icon for connected providers and the locked dot for providers without credentials", async () => {
+			const previous = currentTheme().symbols.preset;
+			initTheme({ symbolPreset: "unicode" });
+			try {
+				const connected = makeModel("openai", "gpt-connected-test");
+				const { hub } = createHub([makeModel("anthropic", "claude-locked-test"), connected], {
+					registry: { getAvailable: () => [connected] },
+				});
+				const icon = (provider: string): string | undefined =>
+					lines(hub)
+						.map(line => new RegExp(`^│[ ❯]+(\\S+) ${provider} `).exec(line)?.[1])
+						.find(match => match !== undefined);
+				const symbols = currentTheme().symbols;
+				expect(icon("openai")).toBe(providerGlyph(symbols, "openai"));
+				expect(icon("anthropic")).toBe(symbols.symbol("status.shadowed"));
+			} finally {
+				await setSymbolPreset(previous);
+			}
 		});
 	});
 
