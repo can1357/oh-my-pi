@@ -339,6 +339,7 @@ export interface EnsureRuntimeInstalledOptions {
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
 	lockSleepMs?: number;
+	timeoutMs?: number;
 }
 
 /** No runtime install plausibly runs this long, so older legacy lock directories are crash orphans. */
@@ -451,16 +452,28 @@ export async function runAsBun(
 	return { exitCode, output, timedOut };
 }
 
-async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
+async function runRuntimeInstall(
+	runtimeDir: string,
+	install: RuntimeInstallSpec,
+	timeoutMs: number = RUNTIME_INSTALL_TIMEOUT_MS,
+): Promise<void> {
 	const { exitCode, output, timedOut } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
 		env: install.env,
-		timeoutMs: RUNTIME_INSTALL_TIMEOUT_MS,
+		timeoutMs,
 	});
 	if (!timedOut && exitCode === 0) return;
 	if (timedOut) {
+		// Invalidate any partially extracted packages so a subsequent call does not treat
+		// an interrupted install (e.g. during a trusted postinstall) as complete.
+		await fsp.rm(path.join(runtimeDir, "node_modules"), {
+			recursive: true,
+			force: true,
+			maxRetries: 3,
+			retryDelay: 50,
+		});
 		const details = output ? `: ${output}` : "";
 		throw new Error(
-			`Timed out installing runtime at ${runtimeDir} with ${process.execPath} install after ${RUNTIME_INSTALL_TIMEOUT_MS}ms${details}`,
+			`Timed out installing runtime at ${runtimeDir} with ${process.execPath} install after ${timeoutMs}ms${details}`,
 		);
 	}
 	throw new Error(
@@ -480,7 +493,7 @@ async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec
  * new install so older processes cannot cross the migration boundary.
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
-	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
+	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250, timeoutMs } = options;
 	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
 	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
 	const probePackages =
@@ -506,7 +519,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 				if (await allInstalled()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir, install);
+				await runRuntimeInstall(runtimeDir, install, timeoutMs);
 				onPhase?.("done");
 				return runtimeDir;
 			}),
