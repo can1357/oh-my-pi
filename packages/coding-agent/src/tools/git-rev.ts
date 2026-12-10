@@ -16,6 +16,7 @@ export interface ResolvedGitRev {
 	commitSha: string;
 	gitTree: GitTreeTarget;
 	scopeFs: SearchScopeStatFs;
+	resolveTreePath(rel: string): Promise<{ rel: string; info: VcsTreeEntryInfo }>;
 }
 /** Resolve `rev` against the session's git repository once, failing cleanly if missing. */
 export async function resolveGitRev(session: ToolSession, rev: string, signal?: AbortSignal): Promise<ResolvedGitRev> {
@@ -37,55 +38,61 @@ export async function resolveGitRev(session: ToolSession, rev: string, signal?: 
 	}
 	const repoRoot = repo.info().repoRoot;
 	const MAX_SYMLINK_HOPS = 40;
+	const resolveTreePath = async (rel: string): Promise<{ rel: string; info: VcsTreeEntryInfo }> => {
+		const normalized = rel.split("/").filter(Boolean).join("/");
+		if (normalized === "") {
+			const info = (await repo.treeEntryInfo(commitSha, "", signal)) ?? undefined;
+			if (!info) {
+				throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: .`);
+			}
+			return { rel: "", info };
+		}
+		const pending = normalized.split("/");
+		const curParts: string[] = [];
+		let hops = 0;
+		let resolvedInfo: VcsTreeEntryInfo | undefined;
+		while (pending.length > 0) {
+			const seg = pending.shift()!;
+			curParts.push(seg);
+			const curPath = curParts.join("/");
+			const info = await repo.treeEntryInfo(commitSha, curPath, signal);
+			if (!info) {
+				throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: ${normalized}`);
+			}
+			if (info.kind === VcsTreeNodeKind.Symlink) {
+				hops += 1;
+				if (hops > MAX_SYMLINK_HOPS) {
+					throw new UrlFsError("ENOENT", `Too many symlink hops at git revision ${trimmed}: ${normalized}`);
+				}
+				const linkBlob = await repo.readTreeBlob(commitSha, curPath, 4096, signal);
+				const targetStr = linkBlob.data.toString("utf8");
+				curParts.pop();
+				const parentAbs = curParts.length > 0 ? path.join(repoRoot, ...curParts) : repoRoot;
+				const joinedAbs = path.isAbsolute(targetStr) ? targetStr : path.resolve(parentAbs, targetStr);
+				const targetRel = toRepoRelPath(repoRoot, joinedAbs);
+				curParts.length = 0;
+				if (targetRel) {
+					pending.unshift(...targetRel.split("/").filter(Boolean));
+				}
+				resolvedInfo = undefined;
+				continue;
+			}
+			resolvedInfo = info;
+		}
+		if (!resolvedInfo) {
+			const rootInfo = (await repo.treeEntryInfo(commitSha, "", signal)) ?? undefined;
+			if (!rootInfo) {
+				throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: .`);
+			}
+			return { rel: "", info: rootInfo };
+		}
+		return { rel: curParts.join("/"), info: resolvedInfo };
+	};
 	const scopeFs: SearchScopeStatFs = {
 		async stat(target: string): Promise<{ type: "file" | "directory" | "other"; size: number }> {
 			const absTarget = path.resolve(cwd, target);
 			const rel = toRepoRelPath(repoRoot, absTarget);
-			let resolvedInfo: VcsTreeEntryInfo | undefined;
-			if (rel === "") {
-				resolvedInfo = (await repo.treeEntryInfo(commitSha, "", signal)) ?? undefined;
-				if (!resolvedInfo) {
-					throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: .`);
-				}
-			} else {
-				const pending = rel.split("/").filter(Boolean);
-				const curParts: string[] = [];
-				let hops = 0;
-				while (pending.length > 0) {
-					const seg = pending.shift()!;
-					curParts.push(seg);
-					const curPath = curParts.join("/");
-					const info = await repo.treeEntryInfo(commitSha, curPath, signal);
-					if (!info) {
-						throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: ${rel || "."}`);
-					}
-					if (info.kind === VcsTreeNodeKind.Symlink) {
-						hops += 1;
-						if (hops > MAX_SYMLINK_HOPS) {
-							throw new UrlFsError("ENOENT", `Too many symlink hops at git revision ${trimmed}: ${rel}`);
-						}
-						const linkBlob = await repo.readTreeBlob(commitSha, curPath, 4096, signal);
-						const targetStr = linkBlob.data.toString("utf8");
-						curParts.pop();
-						const parentAbs = curParts.length > 0 ? path.join(repoRoot, ...curParts) : repoRoot;
-						const joinedAbs = path.isAbsolute(targetStr) ? targetStr : path.resolve(parentAbs, targetStr);
-						const targetRel = toRepoRelPath(repoRoot, joinedAbs);
-						curParts.length = 0;
-						if (targetRel) {
-							pending.unshift(...targetRel.split("/").filter(Boolean));
-						}
-						resolvedInfo = undefined;
-						continue;
-					}
-					resolvedInfo = info;
-				}
-				if (!resolvedInfo) {
-					resolvedInfo = (await repo.treeEntryInfo(commitSha, "", signal)) ?? undefined;
-					if (!resolvedInfo) {
-						throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: .`);
-					}
-				}
-			}
+			const { info: resolvedInfo } = await resolveTreePath(rel);
 			const type =
 				resolvedInfo.kind === VcsTreeNodeKind.Tree
 					? "directory"
@@ -102,6 +109,7 @@ export async function resolveGitRev(session: ToolSession, rev: string, signal?: 
 		commitSha,
 		gitTree: { repoRoot, rev: commitSha },
 		scopeFs,
+		resolveTreePath,
 	};
 }
 
