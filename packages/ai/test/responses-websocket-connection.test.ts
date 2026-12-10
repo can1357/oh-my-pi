@@ -7,6 +7,7 @@ import {
 	type ResponsesWebSocketConnectionOptions,
 	ResponsesWebSocketTransportError,
 } from "../src/providers/responses-websocket-connection";
+import type { RawSseEvent } from "../src/types";
 
 const connections: ResponsesWebSocketConnection[] = [];
 let server: Bun.Server<undefined>;
@@ -375,5 +376,166 @@ describe("Responses physical WebSocket channel", () => {
 		expect(closed).toEqual([rejection]);
 		expect(sent).toHaveLength(0);
 		await expect(socket.connect()).rejects.toBe(rejection);
+	});
+});
+
+describe("outbound raw-frame observer", () => {
+	/** Records each payload the client socket is handed as `handoff <payload>`; with `failure`, the handoff throws it. */
+	function recordHandoffs(events: string[], failure?: Error): void {
+		const wireSend = WebSocket.prototype.send;
+		vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data) {
+			events.push(`handoff ${String(data)}`);
+			if (failure) throw failure;
+			return wireSend.call(this, data);
+		});
+	}
+
+	/** A raw-stream observer recording each outbound frame it is told of as `observer <payload>`, then running `then`. */
+	function outboundObserver(events: string[], then?: () => void): (event: RawSseEvent) => void {
+		return event => {
+			if (!event.raw[0]?.startsWith(": ws →")) return;
+			events.push(`observer ${event.data}`);
+			then?.();
+		};
+	}
+
+	const CREATE = '{"type":"response.create"}';
+	const STEER = '{"type":"response.steer"}';
+
+	// Failure mode: the outbound observer runs between the final admission and the socket handoff, so an observer that
+	// closes the gate (clears memory, aborts) changes the state the admission just checked before the frame leaves.
+	it("hands a payload frame to the socket before telling the observer, which then closes the admission gate", async () => {
+		const events: string[] = [];
+		recordHandoffs(events);
+		const socket = connection();
+		await socket.connect();
+		let open = true;
+		const refusal = new RangeError("admission gate closed");
+		const admit = () => {
+			events.push(`admit ${open ? "open" : "closed"}`);
+			if (!open) throw refusal;
+		};
+		const observer = outboundObserver(events, () => {
+			open = false;
+		});
+		const frames: Record<string, unknown>[] = [];
+		for await (const frame of socket.streamRequest(
+			{ send: { type: "response.create" } },
+			{},
+			undefined,
+			observer,
+			undefined,
+			admit,
+		)) {
+			frames.push(frame);
+		}
+		expect(events).toEqual(["admit open", `handoff ${CREATE}`, `observer ${CREATE}`]);
+		expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
+		// The next request's admission sees the gate the observer closed, and nothing more is sent.
+		const next = socket.streamRequest(
+			{ send: { type: "response.create" } },
+			{},
+			undefined,
+			observer,
+			undefined,
+			admit,
+		);
+		await expect(next.next()).rejects.toBe(refusal);
+		expect(events.at(-1)).toBe("admit closed");
+		expect(sent).toEqual([{ type: "response.create" }]);
+	});
+
+	// Failure mode: a steer control frame is announced to the observer before the socket takes it, so the observer's
+	// effects precede the frame on the wire.
+	it("hands a steer control frame to the socket before telling the observer", async () => {
+		const events: string[] = [];
+		recordHandoffs(events);
+		const created = Promise.withResolvers<void>();
+		onMessage = (serverSocket, frame) => {
+			if (frame.type === "response.create") created.resolve();
+			else serverSocket.send(JSON.stringify({ type: "response.completed", response: { id: "resp_1" } }));
+		};
+		const socket = connection();
+		await socket.connect();
+		const reader = socket.streamRequest(
+			{ send: { type: "response.create" } },
+			{},
+			undefined,
+			outboundObserver(events),
+		);
+		const first = reader.next();
+		await created.promise;
+		socket.sendControl({ type: "response.steer" });
+		expect((await first).value).toEqual({ type: "response.completed", response: { id: "resp_1" } });
+		await reader.return(undefined);
+		expect(events).toEqual([`handoff ${CREATE}`, `observer ${CREATE}`, `handoff ${STEER}`, `observer ${STEER}`]);
+		expect(sent).toEqual([{ type: "response.create" }, { type: "response.steer" }]);
+	});
+
+	// Failure mode: a frame the socket refused synchronously is announced to the observer as sent.
+	it("tells the observer nothing of a frame whose socket handoff throws", async () => {
+		const events: string[] = [];
+		recordHandoffs(events, new Error("socket buffer full"));
+		const socket = connection();
+		await socket.connect();
+		const reader = socket.streamRequest(
+			{ send: { type: "response.create" } },
+			{},
+			undefined,
+			outboundObserver(events),
+		);
+		const outcome = await reader.next().catch((error: unknown) => error);
+		expect(events).toEqual([`handoff ${CREATE}`]);
+		expect(outcome).toMatchObject({ reason: "send", message: "websocket send failed: socket buffer full" });
+		expect(socket.hasActiveRequest()).toBe(false);
+	});
+
+	// Failure mode: moving the notification after the handoff drops it, repeats it, or tells it of a frame the request
+	// did not send.
+	it("tells the observer of each delivered request frame once", async () => {
+		const notified: string[] = [];
+		const observer = outboundObserver(notified);
+		// Each response carries its own id: the channel skips a replayed frame of the previous response.
+		onMessage = (serverSocket, frame) =>
+			serverSocket.send(
+				JSON.stringify({ type: "response.completed", response: { id: `resp_${String(frame.instructions)}` } }),
+			);
+		const socket = connection();
+		await socket.connect();
+		for (const instructions of ["first", "second"]) {
+			const frames: Record<string, unknown>[] = [];
+			for await (const frame of socket.streamRequest(
+				{ send: { type: "response.create", instructions } },
+				{},
+				undefined,
+				observer,
+			)) {
+				frames.push(frame);
+			}
+			expect(frames).toEqual([{ type: "response.completed", response: { id: `resp_${instructions}` } }]);
+		}
+		expect(notified).toEqual([
+			'observer {"type":"response.create","instructions":"first"}',
+			'observer {"type":"response.create","instructions":"second"}',
+		]);
+		expect(sent).toEqual([
+			{ type: "response.create", instructions: "first" },
+			{ type: "response.create", instructions: "second" },
+		]);
+	});
+
+	// Failure mode: an observer that throws on the outbound frame fails the request it observes.
+	it("delivers a request whose outbound observer throws", async () => {
+		const socket = connection();
+		await socket.connect();
+		const frames: Record<string, unknown>[] = [];
+		const observer = (event: RawSseEvent) => {
+			if (event.raw[0]?.startsWith(": ws →")) throw new Error("observer failed");
+		};
+		for await (const frame of socket.streamRequest({ send: { type: "response.create" } }, {}, undefined, observer)) {
+			frames.push(frame);
+		}
+		expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
+		expect(sent).toEqual([{ type: "response.create" }]);
 	});
 });

@@ -1,4 +1,5 @@
-import { expect, it, mock } from "bun:test";
+import { afterEach, describe, expect, it, mock, vi } from "bun:test";
+import * as https from "node:https";
 import {
 	type Api,
 	type FetchImpl,
@@ -11,7 +12,9 @@ import {
 // A namespace import: a head without the test hook still loads this file, and only the drift check fails.
 import * as streamModule from "@oh-my-pi/pi-ai/stream";
 import {
+	admitDispatch,
 	admittedFetch,
+	createDispatchRefusalFence,
 	lastDispatchOrigin,
 	rootDispatchOptions,
 	transportFetch,
@@ -458,4 +461,231 @@ it.each(SEND_ADMITTED_APIS)(
 // per-API test above, whose list no longer matches the routing.
 it("lists exactly the APIs whose streams admit at the send", () => {
 	expect(streamModule.__sendAdmissionForTesting?.apis().toSorted()).toEqual([...SEND_ADMITTED_APIS].sort());
+});
+
+/** Where a request's transport keeps an observer an earlier pass stamped on it beside the admission it retained. */
+const KEPT_OBSERVER_COMPOSITIONS: readonly (readonly [string, boolean])[] = [
+	["beside the request's own admission", true],
+	["as the request's only admission", false],
+];
+
+// Failure mode: an observer an earlier pass stamped on the request's transport is told a refusal when the admission
+// it kept throws after the caller cancelled, though the request's root ended it as that cancellation.
+it.each(KEPT_OBSERVER_COMPOSITIONS)(
+	"tells an observer kept on the transport no refusal when its retained admission, %s, throws after the caller cancelled",
+	async (_composition, owned) => {
+		const model = fixtureModel("kept-observer");
+		const send = mock(async () => chatSse());
+		const controller = new AbortController();
+		const withdrawn = new RangeError("publication withdrawn");
+		const retained = mock(() => {
+			controller.abort(new Error("caller cancelled"));
+			throw withdrawn;
+		});
+		const kept: unknown[] = [];
+		const told: unknown[] = [];
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const outcome = await stream(model, context, {
+			apiKey: TEST_KEY,
+			fetch: transportFetch(model, send, retained, error => kept.push(error)),
+			beforeDispatch: owned ? () => {} : undefined,
+			signal: controller.signal,
+			onDispatchRefusal: error => told.push(error),
+		})
+			.result()
+			.then(
+				message => ({ message, error: undefined }),
+				(error: unknown) => ({ message: undefined, error }),
+			);
+		expect({ kept, told }).toEqual({ kept: [], told: [] });
+		expect(retained).toHaveBeenCalledTimes(1);
+		expect(send).not.toHaveBeenCalled();
+		expect(outcome.error).not.toBe(withdrawn);
+		expect(outcome.message?.stopReason).toBe("aborted");
+	},
+);
+
+// Failure mode: a frame admission run through `admitDispatch` with a request root's admission tells its observer a
+// refusal when the root's admission throws after the caller cancelled, which the root ended as that cancellation.
+it("tells a frame admission's observer no refusal when the root's admission throws after the caller cancelled", () => {
+	const controller = new AbortController();
+	const cancellation = new Error("caller cancelled");
+	const told: unknown[] = [];
+	const kept: unknown[] = [];
+	const root = createDispatchRefusalFence(
+		() => {
+			controller.abort(cancellation);
+			throw new RangeError("publication withdrawn");
+		},
+		controller.signal,
+		error => told.push(error),
+	);
+	let outcome: unknown;
+	try {
+		admitDispatch(root.beforeDispatch, error => kept.push(error));
+	} catch (error) {
+		outcome = error;
+	}
+	expect({ kept, told }).toEqual({ kept: [], told: [] });
+	expect(outcome).toBe(cancellation);
+	expect(root.refusal).toBeUndefined();
+});
+
+// Failure mode: the observer kept on the transport stops hearing a refusal its root accepted, or hears it twice, or
+// hears it converted, so its owner keeps the request's input eligible or records the wrong value.
+it.each(
+	KEPT_OBSERVER_COMPOSITIONS.flatMap(([composition, owned]) =>
+		REFUSALS.map(([value, refusal]) => [composition, value, owned, refusal] as const),
+	),
+)(
+	"tells the observer kept on the transport, %s, and the request's own a refusal the root accepted, %s, once",
+	async (_composition, _value, owned, refusal) => {
+		const model = fixtureModel("kept-observer");
+		const send = mock(async () => chatSse());
+		const kept: unknown[] = [];
+		const told: unknown[] = [];
+		const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+		const outcome = await stream(model, context, {
+			apiKey: TEST_KEY,
+			fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
+			beforeDispatch: owned ? () => {} : undefined,
+			onDispatchRefusal: error => told.push(error),
+		})
+			.result()
+			.then(
+				() => ({ rejected: false, error: undefined }),
+				(error: unknown) => ({ rejected: true, error }),
+			);
+		expect({ kept: kept.length, told: told.length, rejected: outcome.rejected }).toEqual({
+			kept: 1,
+			told: 1,
+			rejected: true,
+		});
+		expect(kept[0]).toBe(refusal);
+		expect(told[0]).toBe(refusal);
+		expect(outcome.error).toBe(refusal);
+		expect(send).not.toHaveBeenCalled();
+	},
+);
+
+// Failure mode: a throwing observer kept on the transport stops the next kept observer or the request's own from
+// hearing the refusal, or replaces the refusal as the request's outcome.
+it("tells every other owner a refusal the root accepted when one kept observer throws", async () => {
+	const model = fixtureModel("kept-observer");
+	const send = mock(async () => chatSse());
+	const refusal = new RangeError("publication withdrawn");
+	const second: unknown[] = [];
+	const told: unknown[] = [];
+	const throwing = transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, () => {
+		throw new Error("observer failed");
+	});
+	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+	const outcome = await stream(model, context, {
+		apiKey: TEST_KEY,
+		fetch: transportFetch(model, throwing, undefined, error => second.push(error)),
+		onDispatchRefusal: error => told.push(error),
+	})
+		.result()
+		.catch((error: unknown) => error);
+	expect({ second, told }).toEqual({ second: [refusal], told: [refusal] });
+	expect(outcome).toBe(refusal);
+	expect(send).not.toHaveBeenCalled();
+});
+
+// Failure mode: a genuine provider failure of a send every admission admitted is told to an observer as a refusal.
+it("tells no observer of a genuine provider failure of an admitted send", async () => {
+	const model = fixtureModel("kept-observer");
+	const send = mock(async () => Response.json({ error: { message: "rejected by test" } }, { status: 400 }));
+	const kept: unknown[] = [];
+	const told: unknown[] = [];
+	const context = { messages: [{ role: "user" as const, content: "hello", timestamp: 1 }] };
+	const result = await stream(model, context, {
+		apiKey: TEST_KEY,
+		fetch: transportFetch(
+			model,
+			send,
+			() => {},
+			error => kept.push(error),
+		),
+		beforeDispatch: () => {},
+		onDispatchRefusal: error => told.push(error),
+	}).result();
+	expect(result.stopReason).toBe("error");
+	expect({ kept, told }).toEqual({ kept: [], told: [] });
+	expect(send).toHaveBeenCalledTimes(1);
+});
+
+// Failure mode: a cancellation that arrives after the root accepted a refusal replaces the refusal or reaches the
+// kept observer in its place.
+it("keeps a refusal the root accepted when the caller cancels right after it", async () => {
+	const model = fixtureModel("kept-observer");
+	const refusal = new RangeError("publication withdrawn");
+	const send = mock(async () => new Response("{}"));
+	const controller = new AbortController();
+	const cancellation = new Error("caller cancelled after the refusal");
+	const kept: unknown[] = [];
+	const told: unknown[] = [];
+	const { root, options } = rootDispatchOptions(
+		{
+			fetch: transportFetch(model, send, refusingAdmission(refusal).beforeDispatch, error => kept.push(error)),
+			onDispatchRefusal: (error: unknown) => {
+				told.push(error);
+				controller.abort(cancellation);
+			},
+		},
+		controller.signal,
+	);
+	const sendThrough = admittedFetch(model, options.fetch ?? send, root?.beforeDispatch, options.onDispatchRefusal);
+	const outcome = await sendThrough(`${model.baseUrl}/responses/compact`, { method: "POST", body: "{}" }).catch(
+		(error: unknown) => error,
+	);
+	expect({ kept, told, aborted: controller.signal.aborted }).toEqual({
+		kept: [refusal],
+		told: [refusal],
+		aborted: true,
+	});
+	expect(outcome).toBe(refusal);
+	expect(root?.outcome(cancellation)).toBe(refusal);
+	expect(send).not.toHaveBeenCalled();
+});
+
+describe("default Anthropic transport", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	// Failure mode: the transport admits a request and then waits for its lazily loaded Cowork fetch, so a state change
+	// scheduled right after the admission (a memory clear, a closed gate) lands before the request leaves.
+	it("hands an admitted request to its lazily loaded transport with no wait after the admission", async () => {
+		const model = modelFixture({
+			id: "claude-cowork",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const events: string[] = [];
+		let state = "as admitted";
+		const handoff = (): never => {
+			events.push(`handoff ${state}`);
+			throw new Error("stub transport: no network");
+		};
+		// The Cowork transport hands the request to node:https, or to Bun's fetch when a proxy applies.
+		const { preconnect } = globalThis.fetch;
+		vi.spyOn(https, "request").mockImplementation(handoff);
+		vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(() => handoff(), { preconnect }));
+		const fetch = transportFetch(model, undefined, () => {
+			events.push("admit");
+			queueMicrotask(() => {
+				state = "changed after admission";
+				events.push("microtask");
+			});
+		});
+		const outcome = await fetch("https://api.anthropic.com/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "{}",
+		}).catch((error: unknown) => error);
+		expect(events).toEqual(["admit", "handoff as admitted", "microtask"]);
+		expect(outcome).toMatchObject({ message: "stub transport: no network" });
+	});
 });

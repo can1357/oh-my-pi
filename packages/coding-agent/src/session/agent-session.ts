@@ -8596,7 +8596,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runQueuedUsageAwarePreflight(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<boolean> {
 		const generation = this.#promptGeneration;
 		try {
-			const allowed = await this.#runUsageAwarePreflight(signal, onRefusal);
+			// A denial the check accepts blocks the queued drain when it is accepted, before anything awaits it.
+			const allowed = await this.#runUsageAwarePreflight(signal, error => {
+				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				onRefusal?.(error);
+			});
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
@@ -8620,10 +8624,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The usage check before a model call. A fail-closed denial that still applies (the check was not cancelled or
-	 * superseded, and the model did not change under it) is recorded through `onRefusal`, the record of the run whose
-	 * call it guards, before it is thrown. A check outside a run (a prompt's, a scheduled continuation's) has no run to
-	 * refuse: its denial only holds that start.
+	 * The usage check before a model call. A fail-closed denial is accepted only while the check still owns its decision:
+	 * it was not cancelled or superseded, and the model it checks is still the session's. An accepted denial is recorded
+	 * through `onRefusal`, the record of the run whose call it guards, at once, and stays the check's outcome whatever
+	 * cancellation follows. A check outside a run (a prompt's, a scheduled continuation's) has no run to refuse: its
+	 * denial only holds that start.
 	 */
 	async #runUsageAwarePreflight(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<boolean> {
 		if (signal?.aborted) return false;
@@ -8636,20 +8641,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			while (true) {
 				const model = this.model;
-				const denial = createDispatchRefusalRecord();
+				const superseded = () => controller.signal.aborted || this.#promptGeneration !== generation;
+				const modelChanged = () => this.model !== model && !modelsAreEqual(this.model, model);
+				const denial = createDispatchRefusalRecord(onRefusal);
 				try {
 					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
 						controller.signal,
 						this.#usageFallbackConfirmer,
-						denial.refuse,
+						error => {
+							// Accepted only while this check still owns its decision.
+							if (superseded() || modelChanged()) return;
+							denial.refuse(error);
+						},
 					);
 					if (fallbackCommitted) return true;
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model === model || modelsAreEqual(this.model, model)) return true;
+					if (superseded()) return false;
+					if (!modelChanged()) return true;
 				} catch (error) {
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
-					if (denial.refusal) onRefusal?.(denial.refusal.error);
+					// A denial accepted first stays the outcome: a later cancellation, supersession or model change does not
+					// replace it.
+					denial.throwIfRefused();
+					if (superseded()) return false;
+					if (modelChanged()) continue;
 					throw error;
 				}
 			}
@@ -11143,19 +11156,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		}
 		laps.lap("mcpMs");
-		// The preparation's own memory record: its refusal reaches the request's record only while it is still current.
-		const memoryRefusal = createDispatchRefusalRecord();
+		// The preparation's own memory record. A refusal is accepted only while this preparation is still current (not
+		// aborted, superseded or disposed); accepted, it reaches the request's record and, for a queued delivery, blocks the
+		// settle drain at once, never later in a catch. An aborted or superseded preparation records nothing.
+		const memoryRefusal = createDispatchRefusalRecord(error => {
+			// A refused queued delivery is restored to its queue; the settle drain must not reclaim it.
+			if (origin === "queued") this.#queuedMessageDrainBlocked = true;
+			onRefusal?.(error);
+		});
+		const refuseMemory = (error: unknown): void => {
+			if (isCurrent()) memoryRefusal.refuse(error);
+		};
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			try {
-				await this.#memory.ensurePublishedMemory(signal, "installed", memoryRefusal.refuse);
+				await this.#memory.ensurePublishedMemory(signal, "installed", refuseMemory);
 			} catch (error) {
-				// An aborted or superseded preparation is cancelled, not refused: only a current one's failure is live.
+				// A refusal accepted first is the preparation's outcome, whatever cancellation came after it; otherwise an
+				// aborted or superseded preparation is cancelled, not refused.
+				memoryRefusal.throwIfRefused();
 				if (!isCurrent()) return cancelled;
-				if (memoryRefusal.refusal) {
-					// A refused queued delivery is restored to its queue; the settle drain must not reclaim it at once.
-					if (origin === "queued") this.#queuedMessageDrainBlocked = true;
-					onRefusal?.(memoryRefusal.refusal.error);
-				}
 				throw error;
 			}
 			laps.lap("memoryMs");

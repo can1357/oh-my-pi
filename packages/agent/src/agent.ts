@@ -63,6 +63,7 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentRunRefusal,
 	AgentState,
 	AgentTool,
 	AgentToolCallingOptions,
@@ -378,6 +379,8 @@ interface LiveSteeredEntry {
 	controller: AbortController | undefined;
 	/** Context preparation committed for the batch, carried by its last adopted entry. Never requeued. */
 	additional?: readonly AgentMessage[];
+	/** The provider accepted it into the in-flight response, so it reached the model: a refused run still records it. */
+	accepted?: true;
 }
 
 interface QueuedMessageClaim {
@@ -1068,8 +1071,9 @@ export class Agent {
 
 	/**
 	 * Register an independently removable hook that runs before queued messages are consumed. A hook that refuses the
-	 * request the queued messages would start records its refusal through `onRefusal` before it throws it: the run
-	 * that dequeues ends as refused (`errorDispatchRefused`). A dequeue before any run has no record to report to.
+	 * request the queued messages would start records its refusal through `onRefusal` before it throws it. A refusal
+	 * recorded before the dequeue is cancelled is accepted at once: the batch the dequeue would take loses automatic
+	 * delivery (before any run exists, too), and the run that dequeues ends as refused (`errorDispatchRefused`).
 	 */
 	addBeforeQueuedMessageDequeueHook(hook: BeforeQueuedMessageDequeueHook): () => void {
 		const registration: BeforeQueuedMessageDequeueHook = (signal, onRefusal) => hook(signal, onRefusal);
@@ -1105,8 +1109,8 @@ export class Agent {
 	/**
 	 * Run the before-dequeue hooks, then take and prepare `queue`'s next batch. Logs at debug how
 	 * long each took: queued input shows nowhere new until its turn's request opens. `record` is the dequeuing run's
-	 * refusal record: a refused run takes no more queued input, and ends at its next dequeue, as refused. A dequeue
-	 * before any run has none.
+	 * refusal authority: a refused run takes no more queued input, and ends at its next dequeue, as refused. A dequeue
+	 * before any run has none; its refusals still withhold the batch they touched.
 	 */
 	async #dequeueAfterHooks(
 		queue: QueuedMessageQueue,
@@ -1117,10 +1121,17 @@ export class Agent {
 		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 		if (signal.aborted || !this.#hasDeliverable(pending)) return [];
 		const laps = new Laps();
-		await this.#runBeforeQueuedMessageDequeueHooks(signal, record?.refuse);
+		// Accepted only while this dequeue is not cancelled. Accepted, the refusal withdraws the automatic delivery of the
+		// batch the dequeue would take, as the queue holds it at that moment, and reaches the run, before any wait.
+		await this.#runBeforeQueuedMessageDequeueHooks(signal, error => {
+			if (signal.aborted) return;
+			this.#withhold(this.#deliverableBatch(queue));
+			record?.refuse(error);
+		});
 		laps.lap("hooksMs");
+		record?.throwIfRefused();
 		if (signal.aborted) return [];
-		const messages = await this.#prepareQueuedMessageBatch(queue, signal, record?.refuse);
+		const messages = await this.#prepareQueuedMessageBatch(queue, signal, record);
 		laps.lap("prepareMs");
 		if (messages.length > 0)
 			logger.debug("Queued messages dequeued", { queue, count: messages.length, ...laps.record() });
@@ -1130,7 +1141,7 @@ export class Agent {
 	async #prepareQueuedMessageBatch(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
-		onRefusal?: (error: unknown) => void,
+		record?: DispatchRefusalRecord,
 	): Promise<AgentMessage[]> {
 		if (this.#queuedMessageClaims[queue]) return [];
 		const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
@@ -1146,11 +1157,23 @@ export class Agent {
 		const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
 		this.#queuedMessageClaims[queue] = claim;
 		const preparationSignal = AbortSignal.any([signal, claim.controller.signal]);
-		// The batch's own record: its refusal reaches the run only while this claim still owns the batch.
-		const preparationRefusal = createDispatchRefusalRecord();
+		// The batch's own record. A refusal is accepted only while this claim still owns the batch and its preparation was
+		// not cancelled first; accepted, it withholds the batch from every later automatic dequeue and reaches the run's
+		// record at once, never later in a catch.
+		const preparationRefusal = createDispatchRefusalRecord(error => {
+			this.#withhold(messages);
+			record?.refuse(error);
+		});
+		const refuse = (error: unknown): void => {
+			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return;
+			preparationRefusal.refuse(error);
+		};
 		this.#emitQueueChanged();
 		try {
-			const preparation = await prepare(messages, preparationSignal, queue, preparationRefusal.refuse);
+			const preparation = await prepare(messages, preparationSignal, queue, refuse);
+			// A refusal accepted first, the batch's or the run's, outlasts whatever came after it.
+			preparationRefusal.throwIfRefused();
+			record?.throwIfRefused();
 			signal.throwIfAborted();
 			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
 			const additional = preparation?.commit();
@@ -1171,13 +1194,11 @@ export class Agent {
 			this.#emitQueueChanged();
 			return additional?.length ? [...messages, ...additional] : messages;
 		} catch (error) {
+			// The recorded decision is restored before cancellation is read; the finally below restores the refused
+			// batch to its queue, withheld since its refusal.
+			preparationRefusal.throwIfRefused();
 			if (signal.aborted) throw error;
 			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			if (preparationRefusal.refusal) {
-				// The finally below restores the refused batch to its queue, withheld from every later dequeue.
-				this.#withhold(messages);
-				onRefusal?.(preparationRefusal.refusal.error);
-			}
 			throw error;
 		} finally {
 			if (this.#queuedMessageClaims[queue] === claim) this.#cancelQueuedMessagePreparation(queue, true);
@@ -1207,16 +1228,14 @@ export class Agent {
 	}
 
 	/**
-	 * Requeue what `controller`'s run dequeued but did not record. A run that ended `refused` withholds that input
-	 * ({@link #withheldMessages}), with the steering that waited for it and any batch still being prepared for it: its
-	 * request touched them, so only a later explicit request may send them.
+	 * Requeue what `controller`'s run dequeued but did not record. A run that ended refused withholds `refusedCohort`, the
+	 * input its refusal touched when it was accepted (the steering that waited for it and any batch being prepared for
+	 * it), with what the run itself still holds undelivered ({@link #withheldMessages}): its request touched them, so only
+	 * a later explicit request may send them. Input queued after the refusal keeps its own eligibility.
 	 */
-	#restoreUndeliveredQueuedMessages(controller: AbortController, refused = false): void {
-		if (refused) {
-			this.#withhold(this.#steeringQueue);
-			this.#withhold(this.#queuedMessageClaims.steering?.messages ?? []);
-			this.#withhold(this.#queuedMessageClaims.followUp?.messages ?? []);
-		}
+	#restoreUndeliveredQueuedMessages(controller: AbortController, refusedCohort?: readonly AgentMessage[]): void {
+		const refused = refusedCohort !== undefined;
+		if (refusedCohort) this.#withhold(refusedCohort);
 		if (this.#queuedMessageDeliveries.size === 0 && this.#liveSteered.length === 0) return;
 		const restored: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		// Live steering was taken before anything the run still holds undelivered.
@@ -1245,6 +1264,29 @@ export class Agent {
 		}
 		if (restored.followUp.length > 0) this.#followUpQueue = [...restored.followUp, ...this.#followUpQueue];
 		this.#emitQueueChanged();
+	}
+
+	#recordMessage(message: AgentMessage): void {
+		this.appendMessage(message);
+		this.#emit({ type: "message_start", message });
+		this.#emit({ type: "message_end", message });
+	}
+
+	/**
+	 * Record the steering `controller`'s refused run had live-steered into a response that accepted it, after that
+	 * response's error message: it reached the model before the refusal, so it was delivered, not touched by the refused
+	 * request. The refused and undelivered steering stays for restoration. Returns what it recorded.
+	 */
+	#recordAcceptedLiveSteering(controller: AbortController): AgentMessage[] {
+		const recorded: AgentMessage[] = [];
+		for (const entry of this.#liveSteered.filter(entry => entry.controller === controller && entry.accepted)) {
+			for (const message of [entry.message, ...(entry.additional ?? [])]) {
+				if (message.role === "user") message.liveSteered = true;
+				this.#recordMessage(message);
+				recorded.push(message);
+			}
+		}
+		return recorded;
 	}
 
 	/** Move steering live steering took out of the queue-delivery records into {@link #liveSteered}. */
@@ -1676,6 +1718,18 @@ export class Agent {
 		}
 	}
 
+	/**
+	 * The queued input a run's refusal touches when it is accepted: the steering that waited for the refused request and
+	 * any batch being prepared for it.
+	 */
+	#refusalCohort(): AgentMessage[] {
+		return [
+			...this.#steeringQueue,
+			...(this.#queuedMessageClaims.steering?.messages ?? []),
+			...(this.#queuedMessageClaims.followUp?.messages ?? []),
+		];
+	}
+
 	/** How many of `queue`'s messages precede its first withheld one ({@link #withheldMessages}): what a dequeue may take. */
 	#deliverableCount(queue: readonly AgentMessage[]): number {
 		if (!this.#anyWithheld) return queue.length;
@@ -1767,6 +1821,12 @@ export class Agent {
 		return queue.slice(0, count);
 	}
 
+	#deliverableBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		return queue === "steering"
+			? this.#dequeueMessages(this.#steeringQueue, this.#steeringMode)
+			: this.#dequeueMessages(this.#followUpQueue, this.#followUpMode);
+	}
+
 	/**
 	 * The next delivery batch of `queue`. With a {@link queuedMessageGate}, the
 	 * gate sees each candidate batch first; what it vetoes leaves the queue and
@@ -1774,10 +1834,10 @@ export class Agent {
 	 * longer holds are released again.
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
-		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		let batch = this.#deliverableBatch(queue);
 		const gate = this.queuedMessageGate;
 		if (!gate || batch.length === 0) return batch;
+		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
 		let claimedEarlier: AgentMessage[] | undefined;
 		let dropped = false;
 		while (batch.length > 0) {
@@ -2184,18 +2244,35 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
-		// The run's request record, created before any of its hooks runs: a model call its `beforeDispatch` admission
-		// refused, or a before-model-call hook, queue hook or queued preparation refused before any stream, ends the run,
-		// and the turn's error message carries that terminal state for every recovery decision after it.
-		// A release after the refusal (new explicit input) takes what the refused run restores, so the run withholds it
-		// only when none came since ({@link #restoreUndeliveredQueuedMessages}).
-		let releasesAtRefusal: number | undefined;
+		// The run's refusal authority, created before any of its hooks runs and shared with each of its model calls: a model
+		// call its `beforeDispatch` admission refused, a live claim's dequeue or preparation, or a before-model-call hook,
+		// queue hook or queued preparation, ends the run, the active call included, and the turn's error message carries
+		// that terminal state for every recovery decision after it. A refusal is accepted only while this run still owns
+		// its work and no cancellation came first; a cancellation after it does not replace it.
+		// What the refusal touched, and how many explicit releases had come, are taken when it is accepted: a release after
+		// it (new explicit input) takes what the refused run restores, and input queued after it keeps its own eligibility
+		// ({@link #restoreUndeliveredQueuedMessages}).
+		let refusalCohort: { releases: number; messages: AgentMessage[] } | undefined;
+		const refusalAbort = new AbortController();
 		const record = createDispatchRefusalRecord(() => {
-			releasesAtRefusal = this.#withheldReleases;
+			refusalCohort = { releases: this.#withheldReleases, messages: this.#refusalCohort() };
+			refusalAbort.abort();
 		});
+		const runRefusal: AgentRunRefusal = {
+			get refusal() {
+				return record.refusal;
+			},
+			refuse: error => {
+				if (loopSignal.aborted || this.#abortController !== loopAbortController) return;
+				record.refuse(error);
+			},
+			outcome: record.outcome,
+			throwIfRefused: record.throwIfRefused,
+			refusalSignal: refusalAbort.signal,
+		};
 		const config: AgentLoopConfig = {
 			model,
-			onDispatchRefusal: record.refuse,
+			runRefusal,
 			reasoning,
 			disableReasoning: this.#state.disableReasoning,
 			temperature: this.#temperature,
@@ -2230,7 +2307,7 @@ export class Agent {
 			syncContextBeforeModelCall: async (context, signal) => {
 				// A refused run makes no further model call: it ends here, as refused.
 				record.throwIfRefused();
-				await this.#runBeforeModelCallHooks(signal, context, record.refuse);
+				await this.#runBeforeModelCallHooks(signal, context, runRefusal.refuse);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
@@ -2306,7 +2383,7 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.#dequeueAfterHooks("steering", signal ?? loopSignal, record);
+				return this.#dequeueAfterHooks("steering", signal ?? loopSignal, runRefusal);
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			hasSteeringMessages: () => {
@@ -2317,10 +2394,15 @@ export class Agent {
 			},
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal, record.refusal !== undefined),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
+			onLiveSteeringAccepted: messages => {
+				for (const entry of this.#liveSteered) {
+					if (entry.controller === loopAbortController && messages.includes(entry.message)) entry.accepted = true;
+				}
+			},
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
-			getFollowUpMessages: async signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal, record),
+			getFollowUpMessages: async signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal, runRefusal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
@@ -2330,8 +2412,6 @@ export class Agent {
 		let partial: AgentMessage | null = null;
 		const completedToolCallIds = new Set<string>();
 		let turnOpen = false;
-		// Whether the run ended refused: what it restores then stays withheld ({@link #restoreUndeliveredQueuedMessages}).
-		let refused = false;
 
 		try {
 			const stream = messages
@@ -2422,10 +2502,10 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
-			const stoppedForAbort = loopSignal.aborted;
-			// A refusal is the request's own terminal state, not a provider failure: it is not classified as one.
-			const dispatchRefused = (!stoppedForAbort && record.refusal !== undefined) || undefined;
-			refused = dispatchRefused === true;
+			// A refusal is the request's own terminal state, not a provider failure: it is not classified as one. Accepted
+			// only before any cancellation, it is read before the signal: a cancellation after it does not replace it.
+			const dispatchRefused = record.refusal !== undefined || undefined;
+			const stoppedForAbort = !dispatchRefused && loopSignal.aborted;
 			const failure = record.outcome(err);
 			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
@@ -2518,9 +2598,7 @@ export class Agent {
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
 				for (const toolResult of bufferedCursorResults) {
-					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					this.#recordMessage(toolResult);
 					toolResults.push(toolResult);
 				}
 				for (const block of errorMsg.content) {
@@ -2544,12 +2622,12 @@ export class Agent {
 						result: { content: toolResult.content, details: toolResult.details },
 						isError: true,
 					});
-					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					this.#recordMessage(toolResult);
 					toolResults.push(toolResult);
 				}
-				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults];
+				// What the refused response had accepted reached the model before the refusal: it stands.
+				const acceptedSteering = dispatchRefused ? this.#recordAcceptedLiveSteering(loopAbortController) : [];
+				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults, ...acceptedSteering];
 				if (bufferedCursorContext !== undefined) {
 					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext));
 				}
@@ -2569,7 +2647,7 @@ export class Agent {
 			this.#isPaused = false;
 			this.#restoreUndeliveredQueuedMessages(
 				loopAbortController,
-				refused && releasesAtRefusal === this.#withheldReleases,
+				refusalCohort?.releases === this.#withheldReleases ? refusalCohort.messages : undefined,
 			);
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;

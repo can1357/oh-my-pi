@@ -14,7 +14,7 @@ import type {
 import type { LiveSteerClaim, LiveSteering, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { createUserMessage } from "./helpers";
+import { createHarmonyMitigationModel, createUserMessage, gate, refuseFirstPreparation } from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
 function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -438,7 +438,6 @@ describe("live steering a refused request touched", () => {
 	it.each(REFUSALS)(
 		"keeps a live steer whose preparation refused with %s out of the response's later claims",
 		async (_, refusal, text) => {
-			let preparations = 0;
 			let reclaimed: LiveSteerClaim | undefined;
 			const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {
 				await live.wait(signal);
@@ -448,11 +447,7 @@ describe("live steering a refused request touched", () => {
 				reclaimed?.accept();
 				return { content: ["first"] };
 			});
-			agent.prepareQueuedMessages = async (_messages, _signal, _queue, onRefusal) => {
-				if (++preparations > 1) return undefined;
-				onRefusal?.(refusal);
-				throw refusal;
-			};
+			refuseFirstPreparation(agent, refusal);
 			await opened;
 			const steer = createUserMessage("use tabs");
 			agent.steer(steer);
@@ -559,4 +554,284 @@ describe("live steering a refused request touched", () => {
 		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
+
+	/** The provider claims the waiting steer, whose preparation refuses, so the claim comes back empty; then it answers. */
+	const answerAfterEmptyClaim =
+		(answer: MockResponse): FirstCall =>
+		async (live, signal) => {
+			await live.wait(signal);
+			if (await live.claim(signal)) throw new Error("a refused preparation was claimed");
+			return answer;
+		};
+
+	const probeSchema = type({});
+	/** A tool that records each run of it in `runs`. */
+	function probeTool(runs: string[]): AgentTool<typeof probeSchema, Record<string, never>> {
+		return {
+			name: "probe",
+			label: "Probe",
+			description: "Records that it ran",
+			parameters: probeSchema,
+			async execute() {
+				runs.push("probe");
+				return { content: [{ type: "text", text: "probed" }], details: {} };
+			},
+		};
+	}
+	const PROBE_CALL: MockResponse = { content: [{ type: "toolCall", id: "probe-1", name: "probe", arguments: {} }] };
+	const PROVIDER_ERROR: MockResponse = { stopReason: "error", errorMessage: "503 service unavailable" };
+
+	// Failure mode: the live claim's preparation records the run's refusal, but the provider's later error event ends the
+	// run as an ordinary provider failure, so recovery or a stop hook acts on the refused request.
+	it.each(REFUSALS)(
+		"ends the call on a live preparation refusal with %s, before the provider's later error event",
+		async (_, refusal, text) => {
+			const { agent, mock, running, opened } = steeredAgent(answerAfterEmptyClaim(PROVIDER_ERROR));
+			refuseFirstPreparation(agent, refusal, {});
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await running;
+
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	// Failure mode: the provider answers with a tool call after the live claim's preparation refused, and the call is
+	// dispatched before the run reads its refusal at the next dequeue.
+	it.each(REFUSALS)(
+		"dispatches no tool call the provider answers after a live preparation refusal with %s",
+		async (_, refusal, text) => {
+			const runs: string[] = [];
+			const { agent, mock, running, opened } = steeredAgent(answerAfterEmptyClaim(PROBE_CALL));
+			agent.setTools([probeTool(runs)]);
+			refuseFirstPreparation(agent, refusal, {});
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await running;
+
+			expect(runs).toEqual([]);
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	// Failure mode: Harmony-leaking output that the provider answers after the live claim's preparation refused is
+	// retried or recovered as a Harmony leak, though the request already ended.
+	it.each(REFUSALS)(
+		"neither retries nor recovers Harmony output answered after a live preparation refusal with %s",
+		async (_, refusal, text) => {
+			const audits: string[] = [];
+			const opened = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				provider: "openai-codex",
+				responses: [
+					(_context, options) => {
+						const live = options?.liveSteering;
+						const signal = options?.signal;
+						if (!options || !live || !signal) throw new Error("live steering was not offered");
+						opened.resolve();
+						return answerAfterEmptyClaim({ content: ["Some prose. analysis to=functions.edit code 大发官网"] })(
+							live,
+							signal,
+							options,
+						);
+					},
+				],
+				handler: { content: ["answered"] },
+			});
+			const agent = new Agent({
+				initialState: { model: createHarmonyMitigationModel() },
+				convertToLlm,
+				streamFn: mock.stream,
+				onHarmonyLeak: event => void audits.push(event.action),
+			});
+			refuseFirstPreparation(agent, refusal, {});
+			const running = agent.prompt("start");
+			await opened.promise;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await running;
+
+			expect(audits).toEqual([]);
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	/** A tool response that finishes while its live claim's preparation still waits for `settlePreparation`. */
+	function preparingToolCall(telemetry?: (settlePreparation: () => Promise<void>) => AgentLoopConfig["telemetry"]) {
+		const runs: string[] = [];
+		const opened = Promise.withResolvers<void>();
+		const preparing = gate();
+		let claiming: Promise<unknown> | undefined;
+		const mock = createMockModel({
+			responses: [
+				async (_context, options) => {
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					opened.resolve();
+					await live.wait(signal);
+					// The claim's preparation is still running when the response ends.
+					claiming = live.claim(signal);
+					await preparing.entered;
+					return PROBE_CALL;
+				},
+			],
+			handler: { content: ["answered"] },
+		});
+		const settlePreparation = async () => {
+			preparing.release();
+			await claiming;
+		};
+		const agent = new Agent({
+			initialState: { model: mock.model, tools: [probeTool(runs)] },
+			convertToLlm,
+			streamFn: mock.stream,
+			telemetry: telemetry?.(settlePreparation),
+		});
+		refuseFirstPreparation(agent, new RangeError("publication withdrawn"), {
+			before: async () => {
+				await preparing.wait();
+			},
+		});
+		return { agent, mock, runs, opened, settlePreparation };
+	}
+
+	// Failure mode: the run's refusal lands while the response is being transformed, and the transformed response's
+	// tool call is dispatched anyway.
+	it("dispatches no tool call once a live preparation refusal lands during the response transform", async () => {
+		const { agent, mock, runs, opened, settlePreparation } = preparingToolCall();
+		// The preparation refuses while the response is transformed.
+		agent.transformAssistantMessage = settlePreparation;
+		const running = agent.prompt("start");
+		await opened.promise;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await running;
+
+		expect(runs).toEqual([]);
+		await expectWithheld(agent, mock, steer, "publication withdrawn");
+		await expectTakenOnce(agent, mock, steer);
+	});
+
+	// Failure mode: the run's refusal lands after the response committed its tool call but before the call is
+	// dispatched (here, while the call's usage telemetry is reported), and the tool runs anyway.
+	it("dispatches no tool call once a live preparation refusal lands after the response committed it", async () => {
+		const { agent, mock, runs, opened } = preparingToolCall(settlePreparation => ({
+			// Reported once the response, its tool call included, is committed, and before that call is dispatched.
+			onChatUsage: settlePreparation,
+		}));
+		const running = agent.prompt("start");
+		await opened.promise;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await running;
+
+		expect(runs).toEqual([]);
+		// The committed call is answered, unexecuted, so the transcript keeps its tool-use pairing.
+		expect(agent.state.messages).toContainEqual(
+			expect.objectContaining({ role: "toolResult", toolCallId: "probe-1", isError: true }),
+		);
+		await expectWithheld(agent, mock, steer, "publication withdrawn");
+		await expectTakenOnce(agent, mock, steer);
+	});
+
+	it("still ends on an ordinary provider error event, its steer drained, when no preparation refused", async () => {
+		const { agent, mock, running, opened } = steeredAgent(async (live, signal) => {
+			await live.wait(signal);
+			(await live.claim(signal))?.reject();
+			return PROVIDER_ERROR;
+		});
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await running;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: "503 service unavailable",
+		});
+		expect(agent.state.messages.at(-1)).not.toHaveProperty("errorDispatchRefused");
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(2);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+	});
+
+	// Failure mode: the run is cancelled after the live claim's preparation recorded its refusal; the cancellation is read
+	// in place of the refusal, so the run ends as cancelled and the steer goes back eligible for the next automatic drain.
+	it.each(REFUSALS)(
+		"keeps a live preparation refusal with %s that was recorded before the run was cancelled",
+		async (_, refusal, text) => {
+			const settle = gate();
+			const { agent, mock, running, opened } = steeredAgent(answerAfterEmptyClaim({ content: ["first"] }));
+			refuseFirstPreparation(agent, refusal, { after: settle.wait });
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await settle.entered;
+			agent.abort();
+			settle.release();
+			await running;
+
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
+
+	it("ends a run cancelled before its live preparation refuses as cancelled, its steer still drained", async () => {
+		const settle = gate();
+		const { agent, mock, running, opened } = steeredAgent(answerAfterEmptyClaim({ content: ["first"] }));
+		refuseFirstPreparation(agent, new RangeError("publication withdrawn"), { before: settle.wait });
+		await opened;
+		const steer = createUserMessage("use tabs");
+		agent.steer(steer);
+		await settle.entered;
+		agent.abort();
+		settle.release();
+		await running;
+
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agent.state.messages.some(message => message.role === "assistant" && message.errorDispatchRefused)).toBe(
+			false,
+		);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(2);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+	});
+
+	// Failure mode: the run is cancelled after its steer frame's admission recorded the refusal; the run reads the
+	// cancellation from its signal's final state, ends as cancelled, and restores the steer eligible again.
+	it.each(REFUSALS)(
+		"keeps a steer admission's refusal with %s that was recorded before the run was cancelled",
+		async (_, refusal, text) => {
+			const recorded = Promise.withResolvers<void>();
+			const settle = Promise.withResolvers<void>();
+			const { agent, mock, running, opened } = steeredAgent(async (live, signal, options) => {
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (!claim) throw new Error("steer was not claimed");
+				options.onDispatchRefusal?.(refusal);
+				recorded.resolve();
+				await settle.promise;
+				claim.reject();
+				throw refusal;
+			});
+			await opened;
+			const steer = createUserMessage("use tabs");
+			agent.steer(steer);
+			await recorded.promise;
+			agent.abort();
+			settle.resolve();
+			await running;
+
+			await expectWithheld(agent, mock, steer, text);
+			await expectTakenOnce(agent, mock, steer);
+		},
+	);
 });

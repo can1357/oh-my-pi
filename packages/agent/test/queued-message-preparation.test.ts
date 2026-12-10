@@ -2,7 +2,13 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createAssistantMessage, createUserMessage as user } from "./helpers";
+import {
+	createAssistantMessage,
+	createUserMessage as user,
+	gate,
+	type RefusalGates,
+	refuseFirstPreparation,
+} from "./helpers";
 
 function userTexts(messages: readonly AgentMessage[]): string[] {
 	return messages.flatMap(message => {
@@ -746,5 +752,317 @@ describe("queued message gate", () => {
 		await expect(running).rejects.toThrow("Cannot continue");
 		expect(released).toEqual([[first]]);
 		expect(mock.calls).toHaveLength(0);
+	});
+});
+
+describe("queued input a refused dequeue or preparation touched", () => {
+	/** Each value a refusal can carry, and the error text a run it ends shows. */
+	const REFUSALS: [string, unknown, string][] = [
+		["an Error", new RangeError("usage denied"), "usage denied"],
+		["a string", "usage denied", "usage denied"],
+		["undefined", undefined, "undefined"],
+	];
+
+	/** A before-dequeue hook that refuses the first dequeue it sees with `refusal`, recorded before it throws; later ones admit. */
+	function refuseFirstDequeue(agent: Agent, refusal: unknown, gates: RefusalGates = {}) {
+		let refused = false;
+		agent.addBeforeQueuedMessageDequeueHook(async (_signal, onRefusal) => {
+			if (refused) return;
+			refused = true;
+			await gates.before?.();
+			onRefusal?.(refusal);
+			await gates.after?.();
+			throw refusal;
+		});
+	}
+
+	const refusedTurns = (agent: Agent) =>
+		agent.state.messages.filter(message => message.role === "assistant" && message.errorDispatchRefused === true);
+
+	/** Settles `run`, returning whether it rejected and with what. */
+	async function outcomeOf(run: Promise<void>): Promise<{ rejected: boolean; reason?: unknown }> {
+		try {
+			await run;
+			return { rejected: false };
+		} catch (reason) {
+			return { rejected: true, reason };
+		}
+	}
+
+	/** A later explicit request releases what the refused request withheld; the next drain delivers `message` once. */
+	async function expectReleasedOnce(agent: Agent, mock: MockModel, message: AgentMessage) {
+		agent.releaseWithheldQueuedMessages();
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock).at(-1)).toContain(userTexts([message])[0]);
+		expect(occurrences(agent, message)).toBe(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	}
+
+	// Failure mode: the hook refuses the run's dequeue of a follow-up before the batch is claimed; the run ends refused,
+	// but the follow-up stays deliverable, so frame rescue or the next wake schedules a run that sends it.
+	it.each(REFUSALS)(
+		"withholds an unclaimed follow-up whose dequeue a hook refused with %s",
+		async (_, refusal, text) => {
+			const { mock, agent } = setup();
+			const followUp = user("queued follow-up");
+			refuseFirstDequeue(agent, refusal);
+			agent.followUp(followUp);
+			await agent.prompt("ordinary");
+
+			expect(refusedTurns(agent)).toHaveLength(1);
+			expect(refusedTurns(agent)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+			expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+			// What frame rescue and the session's queue drain read before they schedule a run.
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			await expectReleasedOnce(agent, mock, followUp);
+		},
+	);
+
+	// Failure mode: a route that starts a run, or drains the queue, without new explicit input takes the follow-up the
+	// refused dequeue left queued.
+	it.each<{ route: string; scheduled?: boolean; wake: (agent: Agent) => Promise<void> }>([
+		{ route: "an IRC wake", wake: agent => agent.prompt(user("peer message")) },
+		{ route: "an idle background delivery", wake: agent => agent.prompt([user("background result")]) },
+		{
+			route: "a queue drain scheduled before the refusal",
+			scheduled: true,
+			wake: agent => agent.waitForIdle().then(() => agent.continue(undefined, { queuedOnly: true })),
+		},
+		{ route: "a continuation", wake: agent => agent.continue(undefined, { queuedOnly: true }) },
+	])("keeps a follow-up whose dequeue a hook refused out of $route", async ({ scheduled, wake }) => {
+		const { mock, agent } = setup();
+		const followUp = user("queued follow-up");
+		let drained: Promise<void> | undefined;
+		refuseFirstDequeue(agent, new RangeError("usage denied"), {
+			before: () => {
+				if (scheduled) drained = wake(agent);
+			},
+		});
+		agent.followUp(followUp);
+		await agent.prompt("ordinary");
+		await (drained ?? wake(agent));
+
+		expect(sent(mock).flat()).not.toContain("queued follow-up");
+		expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+		await expectReleasedOnce(agent, mock, followUp);
+	});
+
+	it("withholds a steering batch whose dequeue a hook refused", async () => {
+		const { mock, agent } = setup();
+		const steer = user("queued steer");
+		refuseFirstDequeue(agent, new RangeError("usage denied"));
+		agent.steer(steer);
+		await agent.prompt("ordinary");
+
+		expect(refusedTurns(agent)).toHaveLength(1);
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.peekSteeringQueue()).toEqual([steer]);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(mock.calls).toHaveLength(0);
+		await expectReleasedOnce(agent, mock, steer);
+	});
+
+	// Failure mode: a dequeue before any run has no run record to report to, so the hook's refusal of the follow-up is
+	// lost and the next automatic drain sends it.
+	it.each(REFUSALS)(
+		"withholds a follow-up whose dequeue before any run a hook refused with %s",
+		async (_, refusal) => {
+			const { mock, agent } = readySetup();
+			const followUp = user("queued follow-up");
+			refuseFirstDequeue(agent, refusal);
+			agent.followUp(followUp);
+			const outcome = await outcomeOf(agent.continue(undefined, { queuedOnly: true }));
+
+			expect(outcome).toEqual({ rejected: true, reason: refusal });
+			expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(mock.calls).toHaveLength(0);
+			await expectReleasedOnce(agent, mock, followUp);
+		},
+	);
+
+	// Failure mode: the refused run withholds whatever steering is queued when it ends, so a steer queued after the
+	// refusal, which no refused request touched, loses its own eligibility.
+	it("keeps the eligibility of a steer queued after a follow-up's refusal, before the run ends", async () => {
+		const { mock, agent } = setup();
+		const followUp = user("queued follow-up");
+		const later = user("later steer");
+		refuseFirstDequeue(agent, new RangeError("usage denied"), { after: () => agent.steer(later) });
+		agent.followUp(followUp);
+		await agent.prompt("ordinary");
+		expect(refusedTurns(agent)).toHaveLength(1);
+
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock).at(-1)).toContain("later steer");
+		expect(sent(mock).flat()).not.toContain("queued follow-up");
+		expect(occurrences(agent, later)).toBe(1);
+		expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+	});
+
+	// Failure mode: the drain is cancelled after the batch's preparation recorded its refusal; the cancellation is read
+	// first, the refusal is dropped, and the batch goes back eligible for the next automatic drain.
+	it.each(REFUSALS)(
+		"withholds a follow-up whose preparation refused with %s before its drain was cancelled",
+		async (_, refusal) => {
+			const { mock, agent } = readySetup();
+			const followUp = user("queued follow-up");
+			const settle = gate();
+			refuseFirstPreparation(agent, refusal, { after: settle.wait });
+			agent.followUp(followUp);
+			const draining = outcomeOf(agent.continue(undefined, { queuedOnly: true }));
+			await settle.entered;
+			agent.abort();
+			settle.release();
+			await draining;
+
+			expect(mock.calls).toHaveLength(0);
+			expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			await agent.continue(undefined, { queuedOnly: true });
+			expect(mock.calls).toHaveLength(0);
+			await expectReleasedOnce(agent, mock, followUp);
+		},
+	);
+
+	it("keeps a follow-up eligible when its drain was cancelled before its preparation refused", async () => {
+		const { mock, agent } = readySetup();
+		const followUp = user("queued follow-up");
+		const entered = gate();
+		refuseFirstPreparation(agent, new RangeError("usage denied"), { before: entered.wait });
+		agent.followUp(followUp);
+		const draining = outcomeOf(agent.continue(undefined, { queuedOnly: true }));
+		await entered.entered;
+		agent.abort();
+		entered.release();
+		await draining;
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.peekFollowUpQueue()).toEqual([followUp]);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(true);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock)).toEqual([["queued follow-up"]]);
+		expect(occurrences(agent, followUp)).toBe(1);
+	});
+
+	// Failure mode: explicit input arrives after the preparation recorded its refusal but before the batch is restored;
+	// the late restoration withholds the batch again, so the explicit request's release is lost.
+	it("lets explicit input that arrives after a preparation's refusal, before its batch is restored, release it once", async () => {
+		const { mock, agent } = readySetup();
+		const followUp = user("queued follow-up");
+		const explicit = user("explicit input");
+		const settle = gate();
+		refuseFirstPreparation(agent, new RangeError("usage denied"), { after: settle.wait });
+		agent.followUp(followUp);
+		const draining = outcomeOf(agent.continue(undefined, { queuedOnly: true }));
+		await settle.entered;
+		// The host's explicit request releases what refused requests withheld and queues its own input.
+		agent.releaseWithheldQueuedMessages();
+		agent.followUp(explicit);
+		settle.release();
+		await draining;
+
+		expect(agent.hasDeliverableQueuedMessages()).toBe(true);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock).at(-1)).toEqual(["queued follow-up", "explicit input"]);
+		expect(occurrences(agent, followUp)).toBe(1);
+		expect(occurrences(agent, explicit)).toBe(1);
+	});
+
+	// Failure mode: the run is cancelled after its before-model-call hook recorded the refusal; the cancellation is read
+	// from the signal's final state and the run ends as cancelled before any model call.
+	it.each(REFUSALS)(
+		"ends a run whose before-model-call hook refused with %s before it was cancelled as refused",
+		async (_, refusal, text) => {
+			const { mock, agent } = setup();
+			const settle = gate();
+			let asked = 0;
+			agent.addBeforeModelCallHook(async (_signal, _context, onRefusal) => {
+				if (++asked > 1) return;
+				onRefusal?.(refusal);
+				await settle.wait();
+				throw refusal;
+			});
+			const running = agent.prompt("ordinary");
+			await settle.entered;
+			agent.abort();
+			settle.release();
+			await running;
+
+			expect(mock.calls).toHaveLength(0);
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: text,
+			});
+			await agent.prompt("next");
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
+
+	it("ends a run cancelled before its before-model-call hook refuses as cancelled", async () => {
+		const { mock, agent } = setup();
+		const entered = gate();
+		let asked = 0;
+		agent.addBeforeModelCallHook(async (_signal, _context, onRefusal) => {
+			if (++asked > 1) return;
+			await entered.wait();
+			const refusal = new RangeError("usage denied");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		const running = agent.prompt("ordinary");
+		await entered.entered;
+		agent.abort();
+		entered.release();
+		await running;
+
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(refusedTurns(agent)).toEqual([]);
+	});
+
+	// Failure mode: the run is cancelled after the hook recorded its refusal of the follow-up's dequeue; the run ends as
+	// cancelled, and the follow-up stays deliverable.
+	it.each(REFUSALS)(
+		"ends a run whose follow-up dequeue a hook refused with %s before it was cancelled as refused, withholding it",
+		async (_, refusal, text) => {
+			const { mock, agent } = setup();
+			const followUp = user("queued follow-up");
+			const settle = gate();
+			refuseFirstDequeue(agent, refusal, { after: settle.wait });
+			agent.followUp(followUp);
+			const running = agent.prompt("ordinary");
+			await settle.entered;
+			agent.abort();
+			settle.release();
+			await running;
+
+			expect(refusedTurns(agent)).toHaveLength(1);
+			expect(refusedTurns(agent)[0]).toMatchObject({ stopReason: "error", errorMessage: text });
+			expect(agent.hasDeliverableQueuedMessages()).toBe(false);
+			await expectReleasedOnce(agent, mock, followUp);
+		},
+	);
+
+	it("keeps a follow-up eligible when its run was cancelled before the hook refused its dequeue", async () => {
+		const { mock, agent } = setup();
+		const followUp = user("queued follow-up");
+		const entered = gate();
+		refuseFirstDequeue(agent, new RangeError("usage denied"), { before: entered.wait });
+		agent.followUp(followUp);
+		const running = agent.prompt("ordinary");
+		await entered.entered;
+		agent.abort();
+		entered.release();
+		await running;
+
+		expect(refusedTurns(agent)).toEqual([]);
+		expect(agent.hasDeliverableQueuedMessages()).toBe(true);
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(sent(mock).at(-1)).toContain("queued follow-up");
+		expect(occurrences(agent, followUp)).toBe(1);
 	});
 });

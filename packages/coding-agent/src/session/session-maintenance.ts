@@ -2140,8 +2140,9 @@ export class SessionMaintenance {
 					model: activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
-					onMemoryRefusal: memoryRefusal.refuse,
+					memoryRefusal,
 				});
+				memoryRefusal.throwIfRefused();
 				if (document === undefined) throw new Error("Handoff generation returned no document");
 				({ summary, details } = handoffSummaryFromDocument(document, preparation));
 				shortSummary = undefined;
@@ -2250,10 +2251,11 @@ export class SessionMaintenance {
 			};
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
-		} catch (error) {
+		} catch (caught) {
+			const error = memoryRefusal.outcome(caught);
 			manualCompactionError = error;
 			const err = toError(error);
-			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
+			if (!memoryRefusal.refusal && error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
 			if (
 				methodAttempted &&
 				!compactionCommitted &&
@@ -2290,10 +2292,12 @@ export class SessionMaintenance {
 		} finally {
 			if (ownsCompactionController) {
 				if (manualCompactionStarted) {
+					// A memory refusal recorded before the cancellation is reported as that refusal, not as an abort.
 					await this.#emitManualCompactionEnd(
 						manualCompactionResult,
 						manualCompactionError,
 						compactionSignal.aborted,
+						memoryRefusal,
 					);
 				}
 				if (this.#compactionAbortController === compactionAbortController) {
@@ -2336,17 +2340,19 @@ export class SessionMaintenance {
 		result: CompactionResult | undefined,
 		error: unknown,
 		signalAborted: boolean,
+		memoryRefusal: DispatchRefusalRecord,
 	): Promise<void> {
 		if (result) return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
+		error = memoryRefusal.outcome(error);
 		const errorMessage =
 			error instanceof Error ? error.message : error === undefined ? "Compaction failed" : String(error);
-		if (error instanceof ManualCompactionNoOpError) {
+		if (!memoryRefusal.refusal && error instanceof ManualCompactionNoOpError) {
 			return this.#emitLifecycleEvent(
 				{ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage },
 				false,
 			);
 		}
-		const aborted = signalAborted || error instanceof CompactionCancelledError;
+		const aborted = !memoryRefusal.refusal && (signalAborted || error instanceof CompactionCancelledError);
 		return this.#emitLifecycleEvent({ type: "manual_compaction_end", aborted, errorMessage }, false);
 	}
 
@@ -3189,8 +3195,9 @@ export class SessionMaintenance {
 				signal,
 				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
 				onAttempt,
-				onMemoryRefusal: memoryRefusal.refuse,
+				memoryRefusal,
 			});
+			memoryRefusal.throwIfRefused();
 			if (!document) return clear();
 			const { summary, details } = handoffSummaryFromDocument(document, preparation);
 			armed = {
@@ -7027,8 +7034,9 @@ export class SessionMaintenance {
 					model,
 					autoTriggered: true,
 					signal: autoCompactionSignal,
-					onMemoryRefusal: memoryRefusal.refuse,
+					memoryRefusal,
 				});
+				memoryRefusal.throwIfRefused();
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
 						{
@@ -7362,9 +7370,10 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
-							if (autoCompactionSignal.aborted) throw error;
 							// A memory refusal ends the compaction: no retry, candidate model or later method can send it.
+							// Read before cancellation, so a cancellation after it does not replace it.
 							memoryRefusal.throwIfRefused();
+							if (autoCompactionSignal.aborted) throw error;
 
 							const message = error instanceof Error ? error.message : String(error);
 							const id = AIError.classify(
@@ -7608,8 +7617,10 @@ export class SessionMaintenance {
 					compactionCommitted = true;
 				},
 			});
-		} catch (error) {
-			if (autoCompactionSignal.aborted) {
+		} catch (caught) {
+			const error = memoryRefusal.outcome(caught);
+			// A memory refusal recorded before the cancellation is reported as that refusal, not as an abort.
+			if (autoCompactionSignal.aborted && !memoryRefusal.refusal) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",

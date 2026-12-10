@@ -951,8 +951,18 @@ export async function requestOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
+	let beforeDispatch = opts?.beforeDispatch;
+	let onDispatchRefusal = opts?.onDispatchRefusal;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
+		// Bedrock signs each request asynchronously: the admission goes into the transport beneath the signer, so it
+		// runs at the signed send and not again above it.
+		({
+			model,
+			apiKey,
+			fetch: fetchImpl,
+		} = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal, beforeDispatch, onDispatchRefusal));
+		beforeDispatch = undefined;
+		onDispatchRefusal = undefined;
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1068,7 +1078,7 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const send = admittedFetch(model, fetchImpl, opts?.beforeDispatch, opts?.onDispatchRefusal);
+	const send = admittedFetch(model, fetchImpl, beforeDispatch, onDispatchRefusal);
 	const response = await send(endpoint, {
 		method: "POST",
 		headers,

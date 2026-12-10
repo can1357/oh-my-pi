@@ -54,6 +54,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { withEnvValues as withEnv } from "./helpers/uagent2";
 
 const { isRecord } = piUtils;
 const TEST_INSTALLATION_ID = "00000000-0000-4000-8000-000000000001";
@@ -272,27 +273,6 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 		undefined,
 		{ fetch },
 	);
-}
-
-async function withEnv<T>(
-	env: Record<string, string | undefined>,
-	run: () => Promise<T>,
-	reset: () => void = () => {},
-): Promise<T> {
-	const previous = Object.keys(env).map(key => [key, Bun.env[key]] as const);
-	const apply = (entries: Iterable<readonly [string, string | undefined]>) => {
-		for (const [key, value] of entries) {
-			if (value === undefined) delete Bun.env[key];
-			else Bun.env[key] = value;
-		}
-		reset();
-	};
-	apply(Object.entries(env));
-	try {
-		return await run();
-	} finally {
-		apply(previous);
-	}
 }
 
 function assistantMsg(content: AssistantMessage["content"], extra: Partial<AssistantMessage> = {}): AssistantMessage {

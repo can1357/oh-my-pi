@@ -2,6 +2,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { type AwsBedrockProviderOptions, resolveAwsBearerToken } from "../registry/aws";
 import type { FetchImpl, Model } from "../types";
 import { resolveAwsRegion } from "../utils/aws-profile";
+import { withoutDispatchAdmission } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { signRequest } from "./aws-sigv4";
 import type { OpenAIResponsesOptions } from "./openai-responses";
@@ -25,6 +26,9 @@ async function requestBody(input: string | URL | Request, init?: RequestInit): P
 
 function createSignedFetch(options: BedrockMantleOptions, region: string): FetchImpl {
 	const baseFetch = options.fetch ?? (globalThis.fetch as FetchImpl);
+	// The credential lookup is the request's prerequisite, not its payload: an admission installed in the transport
+	// beneath this signer runs at the signed send alone.
+	const credentialFetch = withoutDispatchAdmission(baseFetch);
 	const signedFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const url = new URL(input instanceof Request ? input.url : input.toString());
 		const method = init?.method ?? (input instanceof Request ? input.method : "POST");
@@ -36,7 +40,7 @@ function createSignedFetch(options: BedrockMantleOptions, region: string): Fetch
 			profile: options.providerOptions?.profile,
 			region,
 			signal: options.signal,
-			fetch: baseFetch,
+			fetch: credentialFetch,
 		});
 		const signed = await signRequest({
 			method,

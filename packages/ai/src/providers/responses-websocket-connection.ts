@@ -107,18 +107,13 @@ function timeoutMessage(
 	return `${reason} (last event: ${lastEvent}; last progress: ${lastProgress})`;
 }
 
-function notifyFrame(
-	observer: ((event: RawSseEvent) => void) | undefined,
-	frame: Record<string, unknown>,
-	payload: string,
-	direction: "←" | "→",
-): void {
-	if (!observer) return;
+/** The SSE-shaped event a raw-stream observer is told for one WebSocket frame. */
+function frameEvent(frame: Record<string, unknown>, payload: string, direction: "←" | "→"): RawSseEvent {
 	const type = typeof frame.type === "string" ? frame.type : null;
 	const raw = [`: ws ${direction} ${type ?? "(untyped)"}`];
 	if (type) raw.push(`event: ${type}`);
 	raw.push(`data: ${payload}`);
-	notifyRawSseEvent(observer, { event: type, data: payload, raw });
+	return { event: type, data: payload, raw };
 }
 
 /** One physical socket, one reader, and no generation replay or provider policy. */
@@ -133,6 +128,8 @@ export class ResponsesWebSocketConnection {
 	#closedError?: ResponsesWebSocketTransportError;
 	#activeRequest = false;
 	#streamObserver?: (event: RawSseEvent) => void;
+	/** Notices of frames received while a frame is handed to the socket, told after that frame's own notice. */
+	#heldNotices?: RawSseEvent[];
 	#heartbeatInterval?: NodeJS.Timeout;
 	#removePongListener?: () => void;
 	#handshakeHeaders?: Headers;
@@ -369,17 +366,23 @@ export class ResponsesWebSocketConnection {
 			const payload = typeof data === "string" ? data : "";
 			const raw = [`: ws ← (parse-error: ${reason})`];
 			if (payload) raw.push(`data: ${payload}`);
-			notifyRawSseEvent(this.#streamObserver, { event: "parse_error", data: payload, raw });
+			this.#notice({ event: "parse_error", data: payload, raw });
 			this.#push(new ResponsesWebSocketTransportError("protocol", "stream", String(error), { cause: error }));
 			return;
 		}
-		notifyFrame(this.#streamObserver, parsed, text, "←");
+		if (this.#streamObserver) this.#notice(frameEvent(parsed, text, "←"));
 		const control = this.#options.controlFrames?.consume(parsed);
 		if (control instanceof Error) {
 			if (this.#activeRequest) this.#push(control);
 			return;
 		}
 		if (!control) this.#push(parsed);
+	}
+
+	/** Tells the raw-stream observer of a frame, or holds the notice while a frame is handed to the socket. */
+	#notice(event: RawSseEvent): void {
+		if (this.#heldNotices) this.#heldNotices.push(event);
+		else notifyRawSseEvent(this.#streamObserver, event);
 	}
 
 	async *streamRequest(
@@ -512,15 +515,20 @@ export class ResponsesWebSocketConnection {
 
 	sendControl(frame: Record<string, unknown>): void {
 		const payload = JSON.stringify(frame);
-		notifyFrame(this.#streamObserver, frame, payload, "→");
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable", {
 				cause: this.#closedError?.cause,
 			});
 		}
+		// A socket may deliver frames from inside `send`: their notices wait, so the observer hears this frame first.
+		const outerNotices = this.#heldNotices;
+		const held: RawSseEvent[] | undefined = this.#streamObserver ? [] : undefined;
+		this.#heldNotices = held;
+		let handedOff = false;
 		try {
 			socket.send(payload);
+			handedOff = true;
 		} catch (error) {
 			throw new ResponsesWebSocketTransportError(
 				"send",
@@ -528,6 +536,12 @@ export class ResponsesWebSocketConnection {
 				`websocket send failed: ${error instanceof Error ? error.message : String(error)}`,
 				{ cause: error },
 			);
+		} finally {
+			this.#heldNotices = outerNotices;
+			// Told after the handoff, and only of a frame the socket took: the observer is caller code, and nothing it
+			// does may come between the send's admission and the frame leaving.
+			if (handedOff && this.#streamObserver) this.#notice(frameEvent(frame, payload, "→"));
+			if (held) for (const event of held) this.#notice(event);
 		}
 	}
 

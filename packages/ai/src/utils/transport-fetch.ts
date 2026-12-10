@@ -5,11 +5,6 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
 let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
-const lazyCoworkFetch: FetchImpl = async (input, init) => {
-	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
-	const fn = await coworkFetchPromise;
-	return fn(input, init);
-};
 import type { Api, FetchImpl, Model, StreamOptions } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -26,8 +21,12 @@ const WRAPPED_ADMISSION = Symbol("omp.wrappedAdmission");
  */
 const REQUEST_ROOT = Symbol("omp.requestRoot");
 
-/** Runs one admission of a logical request through the request's root, as the root runs the request's own. */
-type RootAdmission = (admission: () => void) => void;
+/**
+ * Runs one admission of a logical request through the request's root, as the root runs the request's own. `accepted`
+ * hears the refusal the root records for that admission, or the one it recorded before and throws again, and never a
+ * throw the root ends as the caller's cancellation. The observer's own failure is only logged.
+ */
+type RootAdmission = (admission: () => void, accepted?: (error: unknown) => void) => void;
 
 type Admission = (() => void) & { [WRAPPED_ADMISSION]?: Admission; [REQUEST_ROOT]?: RootAdmission };
 
@@ -35,6 +34,8 @@ type Admission = (() => void) & { [WRAPPED_ADMISSION]?: Admission; [REQUEST_ROOT
 interface TransportStamp {
 	/** Whether the transport runs an admission at its sends. */
 	readonly admits: boolean;
+	/** The same transport with no admission and no refusal observer, for traffic that is not a model payload. */
+	withoutDispatchAdmission(): TransportFetch;
 	/**
 	 * The same transport with one more admission and refusal observer. Its admissions run through `root`: by default
 	 * the root `beforeDispatch` is the admission of, else the root the transport already reported to.
@@ -89,21 +90,28 @@ function tellRefusal(onRefusal: ((error: unknown) => void) | undefined, error: u
 
 /**
  * Runs a caller's synchronous admission. A refusal is reported to `onRefusal`, whose own failure is only logged, and
- * rethrown: the caller's refusal is always the outcome.
+ * rethrown: the caller's refusal is always the outcome. A request root's admission runs through its root, so
+ * `onRefusal` hears only a refusal the root accepted, never a throw the root ends as the caller's cancellation.
  */
 export function admitDispatch(admit: () => void, onRefusal?: (error: unknown) => void): void {
-	admitThrough(undefined, admit, onRefusal);
+	admitThrough(rootOf(admit), admit, onRefusal);
 }
 
-/** {@link admitDispatch} of an admission of a request with a root, run through `root` as the root runs its own. */
+/**
+ * {@link admitDispatch} of an admission of a request with a root, run through `root` as the root runs its own. The root
+ * decides what a throw is: `onRefusal` hears a refusal the root records or throws again, never a cancellation.
+ */
 function admitThrough(
 	root: RootAdmission | undefined,
 	admit: () => void,
 	onRefusal: ((error: unknown) => void) | undefined,
 ): void {
+	if (root) {
+		root(admit, onRefusal);
+		return;
+	}
 	try {
-		if (root) root(admit);
-		else admit();
+		admit();
 	} catch (error) {
 		tellRefusal(onRefusal, error);
 		throw error;
@@ -181,8 +189,9 @@ export interface DispatchRefusalFence extends DispatchRefusalRecord {
  * A transport rebuilt with that admission ({@link transportFetch}) runs every admission it retained from an earlier
  * pass through the root as well, before `admit` or after it: their refusal is the request's, recorded and told as
  * `admit`'s is, a throw once `signal` aborted is that cancellation, and after a refusal none of them is called again.
- * A root over another root's admission (a lower owner's fence over its owner's) runs them through that root too, as
- * `admit` reports its own refusal to it.
+ * The refusal observers that transport kept hear the refusal the root recorded, each time the root throws it, and
+ * never that cancellation. A root over another root's admission (a lower owner's fence over its owner's) runs them
+ * through that root too, as `admit` reports its own refusal to it.
  */
 export function createDispatchRefusalFence(
 	admit: () => void,
@@ -195,22 +204,32 @@ export function createDispatchRefusalFence(
 		onRefusal?.(error);
 	});
 	const outer = rootOf(admit);
-	const run = (admission: () => void, through: RootAdmission | undefined): void => {
-		record.throwIfRefused();
+	const run = (
+		admission: () => void,
+		through: RootAdmission | undefined,
+		accepted: ((error: unknown) => void) | undefined,
+	): void => {
+		const recorded = record.refusal;
+		if (recorded) {
+			tellRefusal(accepted, recorded.error);
+			throw recorded.error;
+		}
 		try {
 			if (through) through(admission);
 			else admission();
 		} catch (error) {
+			// Cancellation that came first wins: nothing is recorded, and no observer hears of it.
 			if (signal?.aborted) throw signal.reason;
 			record.refuse(error);
+			tellRefusal(accepted, error);
 			throw error;
 		}
 	};
-	const beforeDispatch: Admission = () => run(admit, undefined);
+	const beforeDispatch: Admission = () => run(admit, undefined, undefined);
 	beforeDispatch[WRAPPED_ADMISSION] = admit;
-	beforeDispatch[REQUEST_ROOT] = admission => {
-		if (admission === beforeDispatch) beforeDispatch();
-		else run(admission, outer);
+	beforeDispatch[REQUEST_ROOT] = (admission, accepted) => {
+		if (admission === beforeDispatch) run(admit, undefined, accepted);
+		else run(admission, outer, accepted);
 	};
 	// Built on first read, which every root that reads it does before its first admission: a root that never reads it
 	// keeps no listener on the caller's signal.
@@ -258,7 +277,8 @@ export function rootDispatchOptions<
 /**
  * The fetch a request that bypasses `stream` (remote and native compaction) sends through with its admission. A
  * transport built by {@link transportFetch} is rebuilt with it, so it runs at each POST; any other fetch, a plain
- * caller fetch or a provider's signed one, is called as it is, the admission running right before each call.
+ * caller fetch, is called as it is, the admission running right before each call. A provider fetch that works
+ * asynchronously before its send (Bedrock's request signing) takes the admission in the transport beneath it instead.
  */
 export function admittedFetch(
 	model: Model<Api> | undefined,
@@ -276,6 +296,16 @@ export function admittedFetch(
 }
 
 /**
+ * The transport {@link transportFetch} built `fetchImpl` from, without its admissions or refusal observers: for a
+ * request's prerequisite traffic (a credential lookup, a token exchange), which is not a model payload, so it neither
+ * spends nor is refused by an admission of the payload. A fetch that admits nothing is returned as it is.
+ */
+export function withoutDispatchAdmission(fetchImpl: FetchImpl): FetchImpl {
+	const stamp = transportStamp(fetchImpl);
+	return stamp?.admits ? stamp.withoutDispatchAdmission() : fetchImpl;
+}
+
+/**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
  * proxy, and `PI_REQ_DEBUG` request/response recording — then
@@ -285,12 +315,13 @@ export function admittedFetch(
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs once for every other POST attempt (a
  * model payload send), including retries and resends, immediately before the
- * send: after the awaited `PI_REQ_DEBUG` recording and before dispatch
- * bookkeeping. A thrown refusal prevents that attempt. Other methods (result
- * polls, generation lookups) carry no payload and are not admitted.
- * `onDispatchRefusal` observes only that refusal, before it is rethrown; a
- * caller with a retrying transport can stop its request without wrapping the
- * admission callback or changing its identity.
+ * send: after the awaited `PI_REQ_DEBUG` recording and the first-use load of
+ * the default Anthropic transport, and before dispatch bookkeeping; nothing
+ * awaits between it and the send. A thrown refusal prevents that attempt.
+ * Other methods (result polls, generation lookups) carry no payload and are
+ * not admitted. `onDispatchRefusal` observes only that refusal, before it is
+ * rethrown; a caller with a retrying transport can stop its request without
+ * wrapping the admission callback or changing its identity.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes
  * that supply no callback or its own. `streamSimple` re-enters `stream`, and
@@ -306,8 +337,8 @@ export function admittedFetch(
  * makes the rebuilt fetch report to that root: every admission it runs, those an
  * earlier pass stamped on it included, runs through the root at each send, so
  * a refusal by any of them is the request's refusal, which ends its retries,
- * and a throw once the caller cancelled is that cancellation. A later pass with
- * a plain callback keeps the root.
+ * and a throw once the caller cancelled is that cancellation, which no
+ * refusal observer hears. A later pass with a plain callback keeps the root.
  */
 export function transportFetch(
 	model: Model<Api>,
@@ -319,12 +350,14 @@ export function transportFetch(
 	if (fetchImpl && stamp) {
 		return beforeDispatch || onDispatchRefusal ? stamp.rebuild(beforeDispatch, onDispatchRefusal) : fetchImpl;
 	}
-	const base =
-		fetchImpl ??
-		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
+	// With no fetch of its own, an Anthropic Messages request goes out through the Cowork transport, loaded on first use.
+	const cowork = !fetchImpl && model.provider === "anthropic" && model.api === "anthropic-messages";
+	const base: FetchImpl | undefined = fetchImpl ?? (cowork ? undefined : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
-	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
+	const proxyFallback = cowork ? "standard" : undefined;
+	// The same transport without admissions, built once on first use for traffic that is not a model payload.
+	let unheld: TransportFetch | undefined;
 
 	const build = (
 		admissions: readonly Admission[],
@@ -343,16 +376,27 @@ export function transportFetch(
 			// Recording the request awaits a file write, so admission waits for it and decides the send itself.
 			const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 			if (session) signal?.throwIfAborted();
+			let send = base;
+			if (!send) {
+				// Loaded before admission, so nothing awaits between the admission and the send.
+				coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+				send = await coworkFetchPromise;
+				signal?.throwIfAborted();
+			}
 			if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 				for (const admit of admissions) admitThrough(root, admit, onRefusal);
 				recordDispatchOrigin(model, input);
 			}
-			if (!session) return base(input, init);
-			return session.wrapResponse(await base(input, init));
+			if (!session) return send(input, init);
+			return session.wrapResponse(await send(input, init));
 		};
-		if (base.preconnect) fetch.preconnect = base.preconnect;
+		if (base?.preconnect) fetch.preconnect = base.preconnect;
 		fetch[TRANSPORT_FETCH] = {
 			admits: admissions.length > 0,
+			withoutDispatchAdmission: () => {
+				unheld ??= build([], undefined, undefined);
+				return unheld;
+			},
 			rebuild: (extra, reportRefusal, nextRoot = rootOf(extra) ?? root) => {
 				let next = admissions;
 				if (extra) {

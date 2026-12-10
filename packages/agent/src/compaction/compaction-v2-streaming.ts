@@ -302,16 +302,28 @@ export async function requestCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
 	// One root for every attempt: a refusal by the caller's admission, or by one its fetch retained, ends the request,
-	// unretried and never replaced by a later error, and no later attempt calls an admission. The rooted fetch carries
-	// those retained admissions to the root even beneath Bedrock's request signing.
+	// unretried and never replaced by a later error, and no later attempt calls an admission.
 	const { root, options: rooted } = rootDispatchOptions(options, signal);
 	let fetchImpl: FetchImpl = rooted?.fetch ?? globalThis.fetch;
+	let beforeDispatch = rooted?.beforeDispatch;
+	let onDispatchRefusal = rooted?.onDispatchRefusal;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
+		// Bedrock signs each request asynchronously: the root's admission, with every admission the fetch retained,
+		// goes into the transport beneath the signer, so it runs at the signed send and not again above it.
 		({
 			model,
 			apiKey,
 			fetch: fetchImpl,
-		} = await prepareBedrockCompactionRequest(model, apiKey, rooted?.fetch, signal));
+		} = await prepareBedrockCompactionRequest(
+			model,
+			apiKey,
+			rooted?.fetch,
+			signal,
+			beforeDispatch,
+			onDispatchRefusal,
+		));
+		beforeDispatch = undefined;
+		onDispatchRefusal = undefined;
 	}
 	const endpoint = getCompactionV2Endpoint(model);
 	if (!endpoint) {
@@ -349,8 +361,8 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
-				beforeDispatch: rooted?.beforeDispatch,
-				onDispatchRefusal: rooted?.onDispatchRefusal,
+				beforeDispatch,
+				onDispatchRefusal,
 			});
 		} catch (err) {
 			root?.throwIfRefused();

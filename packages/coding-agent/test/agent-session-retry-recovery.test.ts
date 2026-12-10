@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import { type ApiKey, type AssistantRetryRecovery, streamSimple, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKey,
+	type AssistantRetryRecovery,
+	type SimpleStreamOptions,
+	streamSimple,
+	unregisterCustomApis,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -13,6 +19,7 @@ import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-a
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { refuseFirstPreparation } from "../../agent/test/helpers/queued-message-preparation";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
 
@@ -794,6 +801,91 @@ describe("AgentSession retry recovery", () => {
 			expect(stops).toHaveLength(2);
 			expect(mock.calls).toHaveLength(2);
 			expect(JSON.stringify(mock.calls[1].context.messages)).toContain(continuation);
+		});
+
+		/**
+		 * A first response that claims the steer queued while it streams; the steer's preparation refuses, so the claim
+		 * comes back empty, and the response then ends with `answer`. `opened` resolves once the response runs.
+		 */
+		function claimThenAnswer(answer: MockResponse) {
+			const opened = Promise.withResolvers<void>();
+			const respond = async (_context: unknown, options?: SimpleStreamOptions): Promise<MockResponse> => {
+				const { liveSteering: live, signal } = options ?? {};
+				if (!live || !signal) throw new Error("live steering was not offered");
+				opened.resolve();
+				await live.wait(signal);
+				if (await live.claim(signal)) throw new Error("a refused preparation was claimed");
+				return answer;
+			};
+			return { opened: opened.promise, respond };
+		}
+
+		// Failure mode: a steer's live preparation records the run's refusal, the provider then reports a transient error
+		// event, and recovery retries the refused request as a provider failure.
+		it.each([
+			["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
+			["a string", "publication withdrawn", "publication withdrawn"],
+			["undefined", undefined, "undefined"],
+		])(
+			"ends a turn whose live steer preparation refused with %s on that refusal, not the provider's later error",
+			async (_, refusal, errorMessage) => {
+				const first = claimThenAnswer({ stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR });
+				const { session, agent, mock } = start({
+					retry: { "features.unexpectedStopDetection": "none" },
+					mock: { responses: [first.respond], handler: { content: ["answered"] } },
+				});
+				const retries = collectRetries(session);
+				refuseFirstPreparation(agent, refusal);
+				const prompting = session.prompt("Start.");
+				await first.opened;
+				await session.steer("use tabs");
+				await prompting;
+				await session.waitForIdle();
+
+				expect(retries).toEqual([]);
+				expect(mock.calls).toHaveLength(1);
+				expect(agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorDispatchRefused: true,
+					errorMessage,
+				});
+			},
+		);
+
+		// Failure mode: the provider's error event after the live preparation's refusal ends the turn as an ordinary
+		// failure, so a session_stop hook's continuation sends a hidden turn of the refused request.
+		it("keeps a session_stop hook from continuing a turn a live steer preparation refused", async () => {
+			const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+			const continuation = "STOP-HOOK-CONTINUATION";
+			const stops: unknown[] = [];
+			const extensionRunner = await harness.extensions(pi => {
+				pi.on("session_stop", event => {
+					stops.push(event.last_assistant_message);
+					return stops.length > 1 ? undefined : { continue: true, additionalContext: continuation };
+				});
+			}, sessionManager);
+			const first = claimThenAnswer({ stopReason: "error", errorMessage: "provider failure" });
+			const { session, agent, mock } = start({
+				sessionManager,
+				extensionRunner,
+				retry: { "retry.enabled": false },
+				mock: { responses: [first.respond], handler: { content: ["Continued after the stop hook."] } },
+			});
+			refuseFirstPreparation(agent, new RangeError("publication withdrawn"));
+			const prompting = session.prompt("Start.");
+			await first.opened;
+			await session.steer("use tabs");
+			await prompting;
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(1);
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: "publication withdrawn",
+			});
 		});
 	});
 });

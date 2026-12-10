@@ -6,7 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { type Context, streamSimple } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
-import { shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -232,14 +232,18 @@ function expectMemoryRefusal(outcome: unknown, advised: AgentSession): void {
 
 /**
  * The local backend's memory render fails while `failing` holds, as a broken repair does, with `reason`; `refused`
- * counts those.
+ * counts those. `onRefused` runs after counting the failed repair and before throwing it.
  */
-function failingRepair(reason = "memory repair unavailable"): { failing: boolean; refused: number } {
+function failingRepair(
+	reason = "memory repair unavailable",
+	onRefused?: () => void,
+): { failing: boolean; refused: number } {
 	const repair = { failing: false, refused: 0 };
 	const build = localBackend.buildDeveloperInstructions;
 	vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
 		if (!repair.failing) return build.apply(localBackend, args);
 		repair.refused++;
+		onRefused?.();
 		throw new Error(reason);
 	});
 	return repair;
@@ -2072,6 +2076,271 @@ describe("advisor memory context", () => {
 			const sent = [...requests.slice(2), ...wire];
 			expect(sent.length).toBeGreaterThan(0);
 			for (const request of sent) expect(request).not.toContain("CLEARED-COMPACTION-MEMORY");
+		},
+		30_000,
+	);
+
+	// Failure mode: the compaction is cancelled after memory recorded its refusal, and its outward result reads the
+	// cancellation from the signal's final state: the refused compaction is reported as aborted. A cancellation before
+	// the refusal still reports aborted.
+	it.each<{ lane: "automatic" | "manual"; order: string; first: "refusal" | "cancellation"; refusal?: unknown }>(
+		(["automatic", "manual"] as const).flatMap(lane => [
+			{
+				lane,
+				order: "refused with an Error, then cancelled",
+				first: "refusal" as const,
+				refusal: new RangeError("x"),
+			},
+			{ lane, order: "refused with a string, then cancelled", first: "refusal" as const, refusal: "memory changed" },
+			{ lane, order: "refused with undefined, then cancelled", first: "refusal" as const, refusal: undefined },
+			{ lane, order: "cancelled, then failing its repair", first: "cancellation" as const },
+		]),
+	)(
+		"reports a $lane compaction $order by the event that came first, trying nothing else",
+		async ({ lane, first, refusal }) => {
+			tempDir = TempDir.createSync("pi-memory-compaction-refusal-order-");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair(undefined, () => {
+				// The compaction is cancelled before its memory check can refuse it.
+				if (first === "cancellation") live.session?.abortCompaction();
+			});
+			if (first === "refusal") {
+				vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+					onRefusal?.(refusal);
+					// The compaction is cancelled once its refusal is recorded, before its owner reads it.
+					live.session?.abortCompaction();
+					return refusal as publication.MemoryPublicationError;
+				});
+			}
+			let clearOnSend = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
+				},
+			});
+			const wire: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (_input, init) => {
+					wire.push(requestBodyText(init) ?? "");
+					return Response.json({ summary: "Remote summary." });
+				}),
+			);
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-COMPACTION-ORDER-MEMORY");
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 20_000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					...(lane === "automatic"
+						? { "compaction.methodOrder": ["soft", "handoff"] }
+						: {
+								"compaction.methodOrder": ["remote", "soft"],
+								"compaction.remoteEndpoint": "https://memory-compaction.invalid/summary",
+							}),
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			if (lane === "manual") {
+				const remoteModel = getBundledModel("anthropic", "claude-haiku-4-5");
+				if (!remoteModel) throw new Error("Expected the remote compaction model fixture");
+				await advised.setModel(remoteModel);
+			}
+			const ends: { type: string; aborted: boolean }[] = [];
+			const notices: string[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+					ends.push({ type: event.type, aborted: event.aborted });
+				}
+				if (event.type === "notice") notices.push(event.message);
+			});
+			await advised.prompt("First turn to compact.");
+			if (lane === "automatic") {
+				clearOnSend = true;
+				await advised.prompt("A turn past the threshold.");
+				await advised.waitForIdle();
+			} else {
+				await advised.prompt("A retained second turn.");
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				await advised.compact().catch(() => undefined);
+			}
+
+			const endType = lane === "automatic" ? "auto_compaction_end" : "manual_compaction_end";
+			expect(ends.filter(end => end.type === endType)).toEqual([
+				{ type: endType, aborted: first === "cancellation" },
+			]);
+			expect(repair.refused).toBe(1);
+			expect(requests).toHaveLength(2);
+			expect(wire).toHaveLength(0);
+			expect(notices.filter(notice => notice.includes("trying the next preferred method"))).toEqual([]);
+		},
+		30_000,
+	);
+
+	// Failure mode: memory records the handoff's refusal, then the compaction is cancelled before the handoff resumes;
+	// the handoff reads the cancellation first and throws it in place of the refusal, so the refused compaction is
+	// reported as aborted and its original value is lost. A cancellation before the refusal still reports aborted, and
+	// a handoff that fails on its own keeps its ordinary outcome.
+	it.each<{
+		lane: "automatic" | "manual";
+		order: string;
+		first: "refusal" | "cancellation" | "failure";
+		refusal?: unknown;
+	}>(
+		(["automatic", "manual"] as const).flatMap(lane => [
+			{
+				lane,
+				order: "refused with an Error, then cancelled",
+				first: "refusal" as const,
+				refusal: new RangeError("memory changed during the handoff"),
+			},
+			{
+				lane,
+				order: "refused with a string, then cancelled",
+				first: "refusal" as const,
+				refusal: "memory changed during the handoff",
+			},
+			{ lane, order: "refused with undefined, then cancelled", first: "refusal" as const, refusal: undefined },
+			{ lane, order: "cancelled, then failing its repair", first: "cancellation" as const },
+			{ lane, order: "producing an invalid document", first: "failure" as const },
+		]),
+	)(
+		"reports a $lane handoff $order by the event that came first",
+		async ({ lane, first, refusal }) => {
+			tempDir = TempDir.createSync("pi-memory-handoff-refusal-order-");
+			const live: { session?: AgentSession } = {};
+			const repair = failingRepair(undefined, () => {
+				// The compaction is cancelled before the handoff's memory check can refuse it.
+				if (first === "cancellation") live.session?.abortCompaction();
+			});
+			if (first === "refusal") {
+				vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+					onRefusal?.(refusal);
+					// The compaction is cancelled once memory recorded the refusal, before the handoff resumes.
+					live.session?.abortCompaction();
+					return refusal as publication.MemoryPublicationError;
+				});
+			}
+			let triggerOnSend = false;
+			let invalidHandoff = false;
+			/** Leaves memory stale with its repair failing, or, for the failure row, the handoff's answer invalid. */
+			const prepareHandoff = async (advised: AgentSession) => {
+				if (first === "failure") {
+					invalidHandoff = true;
+					return;
+				}
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+			};
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					if (invalidHandoff) return { content: ["Not a handoff document."] };
+					const advised = live.session;
+					if (!triggerOnSend || !advised) return undefined;
+					triggerOnSend = false;
+					await prepareHandoff(advised);
+					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-HANDOFF-ORDER-MEMORY");
+			// The handoff is the first method each lane selects.
+			const { session: advised } = await startAdvised("local", {
+				inMemory: true,
+				overrides: {
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 20_000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.handoffSaveToDisk": false,
+					"compaction.methodOrder": ["handoff", "soft"],
+				},
+			});
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			const ends: { type: string; aborted: boolean; errorMessage?: string }[] = [];
+			const notices: string[] = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+					ends.push({ type: event.type, aborted: event.aborted, errorMessage: event.errorMessage });
+				}
+				if (event.type === "notice") notices.push(event.message);
+			});
+			await advised.prompt("First turn to compact.");
+			let outcome: { rejected: boolean; reason?: unknown } | undefined;
+			if (lane === "automatic") {
+				// The turn past the threshold starts the automatic handoff once it ends.
+				triggerOnSend = true;
+				await advised.prompt("A turn past the threshold.");
+				await advised.waitForIdle();
+			} else {
+				await advised.prompt("A retained second turn.");
+				await prepareHandoff(advised);
+				outcome = await advised.compact(undefined, { mode: "handoff" }).then(
+					() => ({ rejected: false }),
+					reason => ({ rejected: true, reason }),
+				);
+			}
+
+			const endType = lane === "automatic" ? "auto_compaction_end" : "manual_compaction_end";
+			const laneEnds = ends.filter(end => end.type === endType);
+			if (first === "refusal") {
+				if (lane === "manual") {
+					expect(outcome?.rejected).toBe(true);
+					expect(outcome?.reason).toBe(refusal);
+				}
+				const errorMessage =
+					lane === "automatic"
+						? `Auto-compaction failed: ${refusal instanceof Error ? refusal.message : "compaction failed"}`
+						: refusal instanceof Error
+							? refusal.message
+							: refusal === undefined
+								? "Compaction failed"
+								: String(refusal);
+				expect(laneEnds).toEqual([{ type: endType, aborted: false, errorMessage }]);
+			} else if (first === "cancellation") {
+				if (lane === "manual") {
+					expect(outcome?.rejected).toBe(true);
+					expect(outcome?.reason).toBeInstanceOf(CompactionCancelledError);
+				}
+				expect(laneEnds).toMatchObject([{ type: endType, aborted: true }]);
+			} else if (lane === "manual") {
+				expect(outcome).toMatchObject({
+					rejected: true,
+					reason: { message: "Handoff generation produced an invalid document" },
+				});
+				expect(laneEnds).toEqual([
+					{ type: endType, aborted: false, errorMessage: "Handoff generation produced an invalid document" },
+				]);
+			} else {
+				// A handoff that failed on its own advances to the next method, which ends on its own (the fixture's
+				// summary model has no credentials), still not as a cancellation.
+				expect(laneEnds).toMatchObject([
+					{
+						type: endType,
+						aborted: false,
+						errorMessage: "Auto-handoff returned no document; trying the next preferred compaction method.",
+					},
+					{ type: endType, aborted: false },
+				]);
+			}
+			if (first !== "failure") {
+				expect(repair.refused).toBe(1);
+				// No handoff request, and no fallback method's either: only the two turns were sent.
+				expect(requests).toHaveLength(2);
+				expect(notices.filter(notice => notice.includes("trying the next preferred"))).toEqual([]);
+			}
 		},
 		30_000,
 	);

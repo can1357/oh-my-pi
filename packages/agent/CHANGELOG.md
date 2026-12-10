@@ -5,11 +5,15 @@
 ### Added
 
 - Before-model-call hooks, queued-message dequeue hooks and `prepareQueuedMessages` receive an `onRefusal` callback: a refusal recorded through it before the throw ends the run as refused (`errorDispatchRefused`). `Agent.hasDeliverableQueuedMessages()` and `releaseWithheldQueuedMessages()` report and release the input a refused request withheld ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- `AgentLoopConfig.runRefusal` and `AgentRunRefusal` let loop hosts share the run's refusal with its active model call. `onLiveSteeringAccepted` reports steering already accepted by the provider ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
 - A history-summary, remote or native compaction request whose `beforeDispatch` admission refuses it ends the compaction: no credential retry, history-summary replan, later window or protocol fallback sends it again, and an agent turn refused this way ends with `errorDispatchRefused` set instead of being read as a provider failure. A refused optional short summary is skipped like any failed one, and the compaction result stands. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Input queued or live-steered into a request whose admission refused it stays queued, but no queue drain, settlement or scheduled continuation sends it again until new explicit input releases it ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- A refusal during queued-message preparation stops the active model call before later provider results or tool calls are processed; steering accepted before the refusal stays recorded ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Bedrock Mantle compaction checks admission after credential resolution and signing, once per inference attempt and not for credential traffic ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+- Input a dequeue hook refuses stays queued for later explicit input even if it was not claimed yet; cancellation after the refusal cannot release it for automatic delivery ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.10] - 2026-12-09
 

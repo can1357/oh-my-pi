@@ -4,7 +4,7 @@
  * A live steer a refused request touched stays in that queue: no automatic drain delivers it, and a later explicit
  * request takes it once.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	type Context,
 	type LiveSteering,
@@ -21,8 +21,14 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import {
+	hold,
+	recordedUserMessages,
+	requestsCarrying as countRequestsCarrying,
+} from "./helpers/queued-message-fixtures";
 
 interface QueueSnapshot {
 	steering: readonly string[];
@@ -42,21 +48,6 @@ function create(responses: MockHandler[], followUpMode: "all" | "one-at-a-time" 
 		updates.push({ steering: [...event.steering], followUp: [...event.followUp], liveSteered: event.liveSteered });
 	});
 	return { target: session, updates };
-}
-
-/** One-shot gate: `wait()` (or the mock `response`) signals `reached`, then blocks until `release()`. */
-function hold() {
-	const reached = Promise.withResolvers<void>();
-	const gate = Promise.withResolvers<void>();
-	const wait = () => {
-		reached.resolve();
-		return gate.promise;
-	};
-	const response = async (): Promise<MockResponse> => {
-		await wait();
-		return { content: ["held"] };
-	};
-	return { reached: reached.promise, release: () => gate.resolve(), wait, response };
 }
 
 /** Run `fn` at the first turn's yield boundary, while the session is still streaming. */
@@ -495,5 +486,185 @@ describe("AgentSession live steering a refused request touched", () => {
 		expect(provider.calls).toHaveLength(2);
 		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
 		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+
+	// Failure mode: the response accepted a first steer, then its admission refused the next steer frame; the refused
+	// run restores the accepted steer with the refused one, withheld, so the next explicit request sends it again
+	// although it already reached the model.
+	it("records a steer the response accepted before its admission refused the next one, withholding only that one", async () => {
+		registerMockApi(SOURCE);
+		const opened = Promise.withResolvers<void>();
+		const accepted = Promise.withResolvers<void>();
+		const provider = createMockModel({
+			responses: [
+				async (_context, options) => {
+					const { liveSteering: live, signal, beforeDispatch } = options ?? {};
+					if (!live || !signal || !beforeDispatch)
+						throw new Error("live steering was not offered under an admission");
+					opened.resolve();
+					await live.wait(signal);
+					const first = await live.claim(signal);
+					if (!first) throw new Error("first steer was not claimed");
+					beforeDispatch();
+					first.accept();
+					accepted.resolve();
+					await live.wait(signal);
+					const second = await live.claim(signal);
+					if (!second) throw new Error("second steer was not claimed");
+					try {
+						beforeDispatch();
+					} catch (error) {
+						second.reject();
+						throw error;
+					}
+					second.accept();
+					return { content: ["steered"] };
+				},
+			],
+			handler: { content: ["answered"] },
+		});
+		// The request and the first steer frame are admitted; the second steer frame is refused, later ones admitted.
+		const admit = refusingAdmission(new RangeError("publication withdrawn"), 3).beforeDispatch;
+		const { session: target } = createTestSession({
+			agent: {
+				convertToLlm,
+				streamFn: (_model, context, options) =>
+					streamSimple(provider, context, { ...options, beforeDispatch: admit }),
+			},
+		});
+		const running = target.prompt("start");
+		await opened.promise;
+		await target.steer("use tabs");
+		await accepted.promise;
+		await target.steer("also lint");
+		await running;
+		await target.waitForIdle();
+
+		const recordedSteers = (text: string) => recordedUserMessages(target.agent.state.messages, text);
+		expect(refusedTurns(target)).toHaveLength(1);
+		expect(provider.calls).toHaveLength(1);
+		expect(recordedSteers("use tabs")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject({ steering: ["also lint"], followUp: [], liveSteered: 0 });
+
+		await target.prompt("next");
+		await target.waitForIdle();
+		expect(provider.calls).toHaveLength(2);
+		expect(sentCount(provider.calls[1], "also lint")).toBe(1);
+		expect(sentCount(provider.calls[1], "use tabs")).toBe(1);
+		expect(recordedSteers("use tabs")).toBe(1);
+		expect(recordedSteers("also lint")).toBe(1);
+		expect(target.getQueuedMessages()).toMatchObject(EMPTY);
+	});
+});
+
+describe("AgentSession queued preparation refused around an interrupt", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** How many requests carried `text` in a user message. */
+	const requestsCarrying = (calls: MockCall[], text: string) =>
+		countRequestsCarrying(
+			calls.map(call => call.context),
+			text,
+			true,
+		);
+	/** How many times the transcript recorded the user message `text`: each delivery records it once. */
+	const deliveries = (target: AgentSession, text: string) => recordedUserMessages(target.agent.state.messages, text);
+
+	const QUEUED = "queued follow-up";
+
+	/**
+	 * A session whose first response waits until released, with `QUEUED` queued behind it as a follow-up. The memory
+	 * preparation of that follow-up runs `refuse` in place of the real memory check; every other preparation runs it.
+	 */
+	async function queuedBehindHeldTurn(
+		refuse: (onRefusal: ((error: unknown) => void) | undefined) => Promise<never>,
+	): Promise<{ target: AgentSession; calls: MockCall[]; running: Promise<unknown> }> {
+		const held = hold();
+		const { session: target, mock } = createTestSession({
+			responses: [held.response],
+			mock: { handler: { content: ["answered"] } },
+			agent: { convertToLlm },
+		});
+		let refusing = false;
+		const ensure = SessionMemory.prototype.ensurePublishedMemory;
+		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementation(function (
+			this: SessionMemory,
+			signal,
+			prompt,
+			onRefusal,
+		) {
+			if (!refusing) return ensure.call(this, signal, prompt, onRefusal);
+			refusing = false;
+			return refuse(onRefusal);
+		});
+		const running = target.prompt("start");
+		await held.reached;
+		await target.followUp(QUEUED);
+		refusing = true;
+		held.release();
+		return { target, calls: mock.calls, running };
+	}
+
+	// Failure mode: the session is interrupted after the follow-up's memory preparation recorded its refusal; the
+	// preparation reads the interrupt first, drops the refusal, and the post-abort drain sends the follow-up although no
+	// new input asked for it.
+	it.each([
+		["an Error", new RangeError("publication withdrawn"), "publication withdrawn"],
+		["a string", "publication withdrawn", "publication withdrawn"],
+		["undefined", undefined, "undefined"],
+	])(
+		"keeps a follow-up whose memory preparation refused with %s before an interrupt out of the post-abort drain",
+		async (_, refusal, errorMessage) => {
+			const settle = hold();
+			const { target, calls, running } = await queuedBehindHeldTurn(async onRefusal => {
+				onRefusal?.(refusal);
+				await settle.wait();
+				throw refusal;
+			});
+			await settle.reached;
+			const aborting = target.abort();
+			settle.release();
+			await aborting;
+			await running;
+			await target.waitForIdle();
+
+			expect(requestsCarrying(calls, QUEUED)).toBe(0);
+			expect(calls).toHaveLength(1);
+			expect(target.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage,
+			});
+			expect(target.getQueuedMessages()).toMatchObject({ followUp: [QUEUED] });
+			await target.prompt("next");
+			await target.waitForIdle();
+			expect(deliveries(target, QUEUED)).toBe(1);
+		},
+	);
+
+	it("delivers a follow-up whose memory preparation refused only after an interrupt as ordinary input", async () => {
+		const settle = hold();
+		const { target, running } = await queuedBehindHeldTurn(async onRefusal => {
+			await settle.wait();
+			const refusal = new RangeError("publication withdrawn");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		await settle.reached;
+		const aborting = target.abort();
+		settle.release();
+		await aborting;
+		await running;
+		await target.waitForIdle();
+
+		expect(
+			target.agent.state.messages.filter(message => message.role === "assistant" && message.errorDispatchRefused),
+		).toEqual([]);
+		await target.prompt("next");
+		await target.waitForIdle();
+		expect(deliveries(target, QUEUED)).toBe(1);
 	});
 });
