@@ -1371,6 +1371,21 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
+ * omp update sets HOMEBREW_NO_ASK=1 in the brew child's environment. Homebrew 7.0.17 reads that variable to turn off
+ * its confirmation prompt on upgrade and reinstall. Homebrew 5.1.0 has no HOMEBREW_NO_ASK: it asks only when HOMEBREW_ASK
+ * is set, so the overlay does nothing there. The flag is not passed in argv: 5.1.0 defines `--ask` but no `--yes` for
+ * upgrade and reinstall, and its option parser rejects unknown options. Homebrew 7.0.12 prompts only when the plan
+ * includes dependencies or dependants. `reinstall` asks under that condition, and `upgrade` asks when the plan includes
+ * packages beyond the named formula. A TTY is necessary but not sufficient. The #12489 diagnosis stays tentative, and
+ * whether the brew prompt hangs it is unverified.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return { ...base, HOMEBREW_NO_ASK: "1" };
+}
+
+/**
  * Build the attended mise update command.
  *
  * `--before 0s` overrides global and per-tool release-age settings for this
@@ -1711,7 +1726,7 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const exitCode = await runInstaller(["brew", ...args]);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
 	if (exitCode !== 0) {
 		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}

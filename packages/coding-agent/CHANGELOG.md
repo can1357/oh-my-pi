@@ -726,6 +726,7 @@
 - Reopening a named browser tab reports its current URL and title, and `browser.targets()` lists each Chrome tab only once across relays.
 - `omp browser-relay install --profile <dir>` installs into the requested profile even if the extension is already installed in another profile ([#21456](https://github.com/can1357/oh-my-pi/issues/21456)).
 - Nerd Font symbols are restored after startup in Tern and after the icon handshake in Glyph Protocol terminals such as Rio.
+- `omp update` on a Homebrew install tells brew not to ask for confirmation when it upgrades the formula ([#12489](https://github.com/can1357/oh-my-pi/issues/12489), [#20423](https://github.com/can1357/oh-my-pi/pull/20423) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Stale hashline edits show where anchored lines moved or changed and reject edits aimed at an old line number that now points to unrelated text ([#17874](https://github.com/can1357/oh-my-pi/issues/17874)).
 - Local multilingual Whisper detects the spoken language when `stt.language` is unset instead of defaulting to English ([#17409](https://github.com/can1357/oh-my-pi/issues/17409)).
 - Approving a plan with too little context to compact now runs it on the intended execution model. Manual compaction and compact-first model switching report “Nothing to compact” as a warning rather than a failure ([#21409](https://github.com/can1357/oh-my-pi/issues/21409)).

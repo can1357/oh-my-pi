@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
 import { fixedNpmRegistry } from "../../src/cli/npm-registry";
+import * as updateCli from "../../src/cli/update-cli";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
@@ -304,5 +305,16 @@ describe("getLatestRelease configured registry", () => {
 		await expect(getLatestRelease({ channel: "canary", registries: feed })).rejects.toThrow(
 			"No canary release has been published",
 		);
+	});
+});
+
+describe("update-cli package manager commands", () => {
+	it("tells brew not to ask for confirmation on the upgrade and reinstall child", () => {
+		expect(updateCli.buildHomebrewUpdateEnv({ PATH: "/bin" })).toEqual({ PATH: "/bin", HOMEBREW_NO_ASK: "1" });
+	});
+
+	it("never passes --yes in brew argv, which brew 5.1.x rejects", () => {
+		expect(updateCli.buildHomebrewUpdateArgs(false)).not.toContain("--yes");
+		expect(updateCli.buildHomebrewUpdateArgs(true)).not.toContain("--yes");
 	});
 });
