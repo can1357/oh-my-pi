@@ -176,6 +176,12 @@ export interface EquivalentPathOptions {
 	 * missing suffix, so a symlinked parent canonicalizes the same before and after the path appears.
 	 */
 	throughMissing?: boolean;
+	/**
+	 * With `throughMissing`, a memo shared across calls, keyed by resolved input path. Every resolved
+	 * path and missing-path ancestor lands in it, so a bulk scan resolves each shared directory once.
+	 * Valid only while the paths it holds do not change: create one per scan.
+	 */
+	cache?: Map<string, string>;
 }
 
 /**
@@ -192,26 +198,35 @@ export function stripWindowsExtendedLengthPrefix(inputPath: string): string {
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(stripWindowsExtendedLengthPrefix(inputPath));
-	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
-	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
+	if (options?.throughMissing) return resolveThroughMissing(resolvedPath, options.cache);
 	try {
-		return expandWindowsLongPath(fs.realpathSync(resolvedPath));
+		return canonicalPath(resolvedPath);
 	} catch {
-		if (!options?.throughMissing) return resolvedPath;
+		return resolvedPath;
 	}
-	const missing: string[] = [];
-	let current = resolvedPath;
-	for (;;) {
-		const parent = path.dirname(current);
-		if (parent === current) return resolvedPath;
-		missing.unshift(path.basename(current));
-		current = parent;
-		try {
-			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
-		} catch {
-			// Keep walking: a higher ancestor may exist.
-		}
+}
+
+/** `realpathSync` plus Windows 8.3 expansion, which `realpathSync` leaves in place; throws on a missing path. */
+function canonicalPath(resolvedPath: string): string {
+	return expandWindowsLongPath(fs.realpathSync(resolvedPath));
+}
+
+/** Resolve a missing path through its deepest existing ancestor, keeping the missing suffix. */
+function resolveThroughMissing(resolvedPath: string, cache: Map<string, string> | undefined): string {
+	let result = cache?.get(resolvedPath);
+	if (result !== undefined) return result;
+	try {
+		result = canonicalPath(resolvedPath);
+	} catch {
+		const parent = path.dirname(resolvedPath);
+		// Only an existing path can be expanded, so the missing leaf joins after its ancestor's expansion.
+		result =
+			parent === resolvedPath
+				? resolvedPath
+				: path.join(resolveThroughMissing(parent, cache), path.basename(resolvedPath));
 	}
+	cache?.set(resolvedPath, result);
+	return result;
 }
 
 function comparablePath(inputPath: string, options?: EquivalentPathOptions): string {
@@ -561,6 +576,18 @@ let dirs = new DirResolver({
 	agentDirOverride: resolveActiveAgentDirOverride(),
 	profile: activeProfile,
 });
+/** The agent dir this process resolves without an override: under `bun test`, the developer's own. */
+const DEFAULT_AGENT_DIR = path.join(getProfileConfigRoot(activeProfile), "agent");
+
+/**
+ * True in a `bun test` process still on the developer's real agent dir: no test chose another
+ * ({@link setAgentDir}), or one restored it, which re-exports the real dir as `PI_CODING_AGENT_DIR`.
+ * Writers of persistent agent state (history and transcript indexes, the custom-session registry)
+ * skip their default stores then, so suites never leave rows or markers in the user's own state.
+ */
+export function isTestOnRealAgentDir(): boolean {
+	return isBunTestRuntime() && dirs.agentDir === DEFAULT_AGENT_DIR;
+}
 /**
  * Snapshot of `PI_CODING_AGENT_DIR` from before the first named-profile
  * activation. Reset paths restore this value (or its absence) instead of

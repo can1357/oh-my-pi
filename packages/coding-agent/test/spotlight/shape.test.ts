@@ -1158,4 +1158,124 @@ describe("spotlight shaping", () => {
 			expect(out.text).not.toContain("9007199254740992");
 		}
 	});
+
+	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
+		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
+		const state = newShapeState();
+		const first = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:raw",
+				raw: true,
+				text: lines.join("\n"),
+				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: item => (item.includes("row 42") ? 1 : 0.05) },
+		);
+		expect(first.steps).toEqual(["window"]);
+		expect(first.text).toContain(lines[42]);
+		expect(first.text).not.toContain("chars: line");
+		expect(first.text.length).toBeLessThan(lines.join("\n").length / 4);
+
+		// A narrow `:raw` retry bringing back hidden lines (≤12k chars) comes back whole.
+		const retryLines = lines.slice(60, 75);
+		const retry = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:61-75:raw",
+				raw: true,
+				text: retryLines.join("\n"),
+				read: { path: "src/wide.ts", lines: retryLines, shown: retryLines, firstLine: 61, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(retry.text).toBe(retryLines.join("\n"));
+		expect(retry.steps).toEqual(["none"]);
+	});
+
+	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {
+		const doc = Array.from(
+			{ length: 120 },
+			(_, i) => `- Rule ${i + 1}: validate header token_${i} before writing cache entry ${i * 7}.`,
+		).join("\n");
+		for (const target of ["skill://native-app-design", "AGENTS.md"]) {
+			const state = newShapeState();
+			const input: ShapeInput = { tool: "read", path: target, text: doc, cwd: "/nonexistent" };
+			const first = await shape(input, { state, rank: 0.2 });
+			expect(first.text).toBe(doc);
+			expect(first.steps).toEqual(["none"]);
+			expect(first.stats.wholeReads).toBe(1);
+
+			const second = await shape(input, { state, rank: 0.2 });
+			expect(second.steps).toContain("seen");
+			expect(second.text).toContain("↺ :");
+			expect(second.outTokens).toBeLessThan(first.outTokens / 4);
+		}
+	});
+
+	it("folds long ordinary Markdown reads past ~6k chars via docs while keeping shorter ones whole", async () => {
+		const section = (title: string, n: number) => [
+			`# ${title}`,
+			...Array.from(
+				{ length: n },
+				(_, i) => `Detail line ${i} for ${title}: check shard ${i % 5} latency and backoff.`,
+			),
+		];
+		const longDoc = [...section("Overview", 45), ...section("Retry Policy", 45), ...section("Appendix", 45)];
+		const input = readOf("docs/design.md", longDoc, { header: true });
+		expect(input.text.length).toBeGreaterThan(6_000);
+		const out = await shape(input, {
+			ctx: { intent: "Retry Policy" },
+			rank: item => (item.includes("Retry Policy") ? 1 : 0.05),
+		});
+		expect(out.steps).toContain("docs");
+		expect(out.text).toContain("# Overview");
+		expect(out.text).toContain("# Retry Policy");
+		expect(out.text).toContain("# Appendix");
+		expect(out.text.length).toBeLessThan(input.text.length / 2);
+	});
+
+	it("uses the tighter ~2.6k search valve for grep and bash rg/find without cutting diffs", async () => {
+		const hits = Array.from(
+			{ length: 42 },
+			(_, i) => `src/engine/pass_${i % 6}.ts:${100 + i * 11}:    const match_${i} = resolveTarget(ctx, token_${i});`,
+		).join("\n");
+		expect(hits.length).toBeGreaterThan(2_600);
+		expect(hits.length).toBeLessThan(3_900);
+
+		const grepOut = await shape({ tool: "grep", path: "src", text: hits, cwd: "/nonexistent" }, { rank: 0.1 });
+		expect(grepOut.steps).toContain("window");
+		expect(grepOut.text.length).toBeLessThan(hits.length);
+
+		const rgOut = await shape(bash('rg -n "resolveTarget" src', hits), { rank: 0.1 });
+		expect(rgOut.steps).toContain("window");
+		expect(rgOut.text.length).toBeLessThan(hits.length);
+
+		// A regular non-search bash output of the same ~3.2k size still waits for 3.9k.
+		const plainBash = await shape(bash("./status.sh", hits), { rank: 0.1 });
+		expect(plainBash.steps).toEqual(["none"]);
+		expect(plainBash.text).toBe(hits);
+	});
+
+	it("keeps a clean outlined ranged source read up to ~9k chars intact without double-cutting with window", async () => {
+		// 24 functions of 12 body lines each (~288 lines): outlined skeleton + opened body is ~4.5k chars (>3k, <9k).
+		const lines: string[] = [];
+		for (let k = 0; k < 24; k++) {
+			lines.push(`export function processBatchItem${k}(ctx: Context, record: RecordRow): Result {`);
+			for (let j = 0; j < 11; j++) {
+				lines.push(`  const step_${j} = ctx.computeOffset(record.id, ${k}, ${j}); // compute stage ${j}`);
+			}
+			lines.push("  return ctx.finish();", "}", "");
+		}
+		const input = readOf("src/batch.ts", lines, { firstLine: 101, header: true, selected: true });
+		const out = await shape(input, {
+			ctx: { said: "Inspect processBatchItem5 for offset skew." },
+			rank: item => (item.includes("processBatchItem5") ? 1 : 0.1),
+		});
+		expect(out.steps).toEqual(["outline"]);
+		expect(out.text).toContain("export function processBatchItem0");
+		expect(out.text).toContain("export function processBatchItem23");
+	});
 });
