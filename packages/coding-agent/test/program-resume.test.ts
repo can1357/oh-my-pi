@@ -356,7 +356,7 @@ describe("--resume-prefix report limits", () => {
 		["entry count", ["wrapper", ...Array.from({ length: 61 }, () => "x")], "/tmp/s.jsonl"],
 		["bytes", ["wrapper", "y".repeat(900)], `/tmp/${"a".repeat(700)}.jsonl`],
 	])("clears the record when the prefixed command is over the %s limit", (_label, prefixWords, longSession) => {
-		const state = { sessionFile: undefined as string | undefined };
+		const state: { sessionFile: string | undefined } = { sessionFile: undefined };
 		initProgramResume({
 			sessionFile: () => state.sessionFile,
 			cwd: () => "/tmp/work-a",
