@@ -1,6 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ToolChoice } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	createMockModel,
+	type MockHandler,
+	type MockModel,
+	type MockResponse,
+	registerMockApi,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
@@ -283,15 +289,19 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
-	/** Run a schema session whose first model turn starts background jobs, then answers with `first`. */
+	/**
+	 * Run a schema session whose first model turn starts background jobs, then answers with `first`; later
+	 * turns answer with `later`.
+	 */
 	async function runWithJobs(
 		start: (session: AgentSession) => void,
-		options: { first?: MockResponse; printWake?: boolean } = {},
+		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean } = {},
 	): Promise<{ code: number; mock: MockModel }> {
 		let call = 0;
+		const later = options.later ?? prose("noted");
 		const mock = createMockModel({
-			handler: () => {
-				if (call++ > 0) return prose("noted");
+			handler: (context, streamOptions) => {
+				if (call++ > 0) return typeof later === "function" ? later(context, streamOptions) : later;
 				start(session);
 				return options.first ?? yieldCall({ answer: "first" });
 			},
@@ -306,20 +316,33 @@ describe("print mode with an output schema", () => {
 		return { code, mock };
 	}
 
-	it("asks for a fresh yield when a background result arrives after one", async () => {
-		const { code, mock } = await runWithJobs(session => {
-			const done = Promise.withResolvers<string>();
-			session.asyncJobManager!.register("bash", "holding", () => done.promise, { ownerId: "Main" });
-			// The job finishes only once the yield is recorded, so its result arrives after it.
-			const off = session.subscribe(event => {
-				if (event.type !== "turn_end") return;
-				off();
-				done.resolve("h-done");
-			});
+	/** A holding job that finishes once the first turn, and so its yield, is over. */
+	const finishAfterFirstTurn = (session: AgentSession): void => {
+		const done = Promise.withResolvers<string>();
+		session.asyncJobManager!.register("bash", "holding", () => done.promise, { ownerId: "Main" });
+		const off = session.subscribe(event => {
+			if (event.type !== "turn_end") return;
+			off();
+			done.resolve("h-done");
 		});
+	};
+
+	it("asks for a fresh yield when a background result arrives after one", async () => {
+		const { code, mock } = await runWithJobs(finishAfterFirstTurn);
 		expect(code).toBe(4);
 		expect(stdout.join("")).toBe("");
 		expect(mock.calls.length).toBeGreaterThan(2);
+	});
+
+	it("prints the replacement, not the superseded result, when it comes in sections", async () => {
+		vi.spyOn(toolChoice, "buildNamedToolChoice").mockReturnValue(FORCED_YIELD);
+		const { code } = await runWithJobs(finishAfterFirstTurn, {
+			first: yieldCall({ answer: "stale" }),
+			later: (_context, streamOptions) =>
+				streamOptions?.toolChoice ? yieldSection("answer", "fresh") : prose("noted"),
+		});
+		expect(code).toBe(0);
+		expect(stdout.join("")).toBe('{"answer":"fresh"}\n');
 	});
 
 	it("sends no reminder to a run still waiting on background jobs when async.printWake is off", async () => {
