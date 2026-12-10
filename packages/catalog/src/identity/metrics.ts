@@ -37,6 +37,11 @@ interface ScoredEntry extends CatalogMetrics {
 	identity: ModelIdentity;
 }
 
+interface ExactEntry {
+	metrics: CatalogMetrics;
+	identity: ModelIdentity;
+}
+
 /** Trailing tokens Bedrock-style ids append without changing the model: `-v1:0`, `-v2`, `:0`, `-20251001`, `-2026-04-23`. */
 const STRIPPABLE_SUFFIX_PATTERN = /(?:-v\d+(?::\d+)?|:\d+|-\d{2,})$/;
 /** Dated snapshot suffixes on a canonical key: `-1017`, `-20250805`, `-2025-08-05`. */
@@ -55,6 +60,22 @@ function identitiesAgree(left: ModelIdentity, right: ModelIdentity): boolean {
 	if (left.revision !== undefined && right.revision !== undefined && left.revision !== right.revision) return false;
 	if (left.effort !== undefined && right.effort !== undefined && left.effort !== right.effort) return false;
 	return (left.thinkingVariant ?? false) === (right.thinkingVariant ?? false);
+}
+
+/** Whether two rows sharing an id were classified alike; a provider-scoped override can make one id name two models. */
+function sameIdentity(left: ModelIdentity, right: ModelIdentity): boolean {
+	return (
+		left.class === right.class &&
+		left.family === right.family &&
+		left.revision === right.revision &&
+		left.effort === right.effort &&
+		(left.thinkingVariant ?? false) === (right.thinkingVariant ?? false)
+	);
+}
+
+/** Whether an exact-id hit may score `query`: only two classified identities that disagree rule it out. */
+function exactHitAgrees(query: ModelIdentity, scored: ModelIdentity): boolean {
+	return query.class === "unknown" || scored.class === "unknown" || identitiesAgree(query, scored);
 }
 
 /** The catalog metrics a model carries, or undefined when it reports none. A zero speed is "unmeasured", not a score. */
@@ -112,7 +133,8 @@ interface ResolvedMetricsTagged {
  * scored row.
  */
 export class CatalogMetricsIndex {
-	#exact = new Map<string, CatalogMetrics>();
+	/** Lowercased id → one entry per distinct identity among the rows carrying that id. */
+	#exact = new Map<string, ExactEntry[]>();
 	#canonical = new Map<string, ScoredEntry>();
 	#scoredClasses = new Set<string>();
 	/** Bare canonical key → canonical key of its sole dated snapshot; null once a second snapshot appears. */
@@ -135,8 +157,11 @@ export class CatalogMetricsIndex {
 			const metrics = catalogMetricsOf(model);
 			if (!metrics) continue;
 			const exactKey = model.id.toLowerCase();
-			const existing = this.#exact.get(exactKey);
-			this.#exact.set(exactKey, existing ? { ...metrics, ...existing } : metrics);
+			const entries = this.#exact.get(exactKey);
+			const same = entries?.find(entry => sameIdentity(entry.identity, model.identity));
+			if (same) same.metrics = { ...metrics, ...same.metrics };
+			else if (entries) entries.push({ metrics, identity: model.identity });
+			else this.#exact.set(exactKey, [{ metrics, identity: model.identity }]);
 
 			const canonical = canonicalKey(model.id);
 			const scored = this.#canonical.get(canonical);
@@ -189,12 +214,24 @@ export class CatalogMetricsIndex {
 	}
 
 	#resolveDirect(model: Model<Api>): CatalogMetrics | undefined {
-		const exact = this.#exact.get(model.id.toLowerCase());
+		const exact = this.#resolveExact(model);
 		if (exact) return exact;
 		const identity = model.identity;
 		if (!this.#scoredClasses.has(identity.class)) return undefined;
 		const wire = this.#resolveId(model.id, identity, false);
 		return wire ?? (identity.logicalId ? this.#resolveId(identity.logicalId, identity, false) : undefined);
+	}
+
+	/** The exact-id entry for `model`: its own identity first, else one that does not contradict it. */
+	#resolveExact(model: Model<Api>): CatalogMetrics | undefined {
+		const entries = this.#exact.get(model.id.toLowerCase());
+		if (!entries) return undefined;
+		let fallback: ExactEntry | undefined;
+		for (const entry of entries) {
+			if (sameIdentity(entry.identity, model.identity)) return entry.metrics;
+			fallback ??= exactHitAgrees(model.identity, entry.identity) ? entry : undefined;
+		}
+		return fallback?.metrics;
 	}
 
 	/** Scored entry under `key`, or under the sole dated snapshot `key` aliases when `viaSnapshot`. */

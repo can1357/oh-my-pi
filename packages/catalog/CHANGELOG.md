@@ -16,6 +16,7 @@
 - Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - OpenRouter and Kilo `:tee` models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Google Vertex AI `-maas` open models now show the intelligence score of the model they serve ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
+- A model id that two providers classify as different models no longer shows the other provider's score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 
 ## [19.4.10] - 2026-12-09
 
