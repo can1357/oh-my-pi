@@ -202,15 +202,15 @@
 
 ### Added
 
-- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4
+- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
 
 ### Changed
 
-- A strict structured subagent's `yield` now aborts with the schema error once its schema retries are used up, instead of delivering data that fails the schema; `permissive` mode still accepts it.
+- A strict structured subagent whose `yield` still fails the schema after its retries now ends as a `schema_violation` instead of delivering the data; `permissive` mode still accepts it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Fixed
 
-- A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it.
+- A subagent's recorded `yield` is no longer discarded when a `cmd &` job's result arrives; only a job that holds the run supersedes it ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi)).
 - Fixed images and charts in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`); `/debug` terminal info shows the cell size images are laid out in ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 
 ## [19.4.10] - 2026-12-09
