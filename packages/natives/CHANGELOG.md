@@ -42,6 +42,7 @@
 - Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks.
 - Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks ([#22473](https://github.com/can1357/oh-my-pi/pull/22473) by [@asuffield](https://github.com/asuffield)).
 - Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks.
+- Separated `VcsDiffOptions.maxBytes` (rendered patch cap) from `maxInputBytes` (pre-render blob guard), added `skipLargeFiles`, and fixed reftable `numstat`/`hasDiff` fallbacks ([#22473](https://github.com/can1357/oh-my-pi/pull/22473) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 
