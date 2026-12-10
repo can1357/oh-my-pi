@@ -41,7 +41,6 @@ const JEV_IMAGE: ImageContent = {
 
 function makeSession(opts: { typesafe?: boolean; vision?: boolean; cwd?: string } = {}): ToolSession {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		modelRoles: { judge: opts.typesafe ? "typesafe/jev-preview" : "p/smol" },
 		"retry.fallbackChains": { judge: ["p/smol"] },

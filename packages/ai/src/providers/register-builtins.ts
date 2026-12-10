@@ -114,14 +114,15 @@ interface StreamLimits {
 }
 
 /**
- * Gemini Interactions turns may run up to Google's 3600 s deadline, and a
- * signature-only thought step can be the only event for minutes (Google's SSE
- * keep-alive comments are not events), so both watchdogs default to that
- * deadline. Env and caller overrides still win.
+ * Gemini Interactions: a signature-only thought step can be the only event for
+ * minutes, but a stream Google answered and then held open on keep-alive
+ * comments alone (which are not events) has gone on for Google's whole 3600 s
+ * deadline. Both watchdogs fail a stream silent for 5 minutes as a retryable
+ * stall. Env and caller overrides still win.
  */
 const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
-	defaultFirstEventTimeoutMs: 3_600_000,
-	defaultIdleTimeoutMs: 3_600_000,
+	defaultFirstEventTimeoutMs: 300_000,
+	defaultIdleTimeoutMs: 300_000,
 };
 
 const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {

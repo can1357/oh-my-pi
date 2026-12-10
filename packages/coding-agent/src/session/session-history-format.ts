@@ -290,7 +290,7 @@ function boundedFencedToolContext(
 	// A pathological run can make Markdown fences larger than the whole budget.
 	// Use indented code in that case: constant wrapper cost and no delimiter collision.
 	if (longestFence * 2 > EXPANDED_TOOL_IO_MAX_BYTES / 2) {
-		const marker = "[…content elided to fit advisor context…]";
+		const marker = "[…content elided…]";
 		const truncated = truncateMiddle(text, {
 			maxBytes: EXPANDED_TOOL_IO_MAX_BYTES - Buffer.byteLength(marker) - 2,
 			maxLines,
@@ -376,7 +376,7 @@ function toolCallLine(
 			const resultText = expandedToolResultText(visibleResultText);
 			if (resultText) {
 				const bounded = boundedFencedToolContext(resultText, "text");
-				// The cut lines were part of the result the main thread received, so the label says only
+				// The cut lines were part of the result the agent received, so the label says only
 				// that this view cut them. The tool's own limits (summary, meta.limits) are not checked
 				// here, so no completeness is claimed; a tool-side truncation (meta.truncation) is named
 				// independently of this view's cap, so a small tool-truncated result is not mislabelled.
@@ -386,10 +386,10 @@ function toolCallLine(
 					result.details.meta.truncation !== undefined;
 				const label = toolTruncated
 					? bounded.truncated
-						? "Tool result (shortened here for advisor view only; the tool itself truncated its output):"
+						? "Tool result (shortened here; the tool itself truncated its output):"
 						: "Tool result (the tool itself truncated its output):"
 					: bounded.truncated
-						? "Tool result (shortened here for advisor view only; the omitted lines were part of the result the main thread received):"
+						? "Tool result (shortened here; the omitted lines were part of the result the agent received):"
 						: "Tool result:";
 				sections.push(`${label}\n${bounded.content}`);
 			}

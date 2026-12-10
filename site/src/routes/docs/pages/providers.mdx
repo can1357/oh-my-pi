@@ -52,7 +52,7 @@ Sign in with your Google Account to run Gemini models from Google on your Google
 **Sign in**
 
 1. Run `/login`, choose **Google (Google AI Ultra plan or Gemini API key)**, then **Sign in with Google (AI Ultra)**. `/login google-ai-ultra` goes there directly; from a shell, run `omp login google-ai-ultra`.
-2. In the browser, pick the Google Account with the plan and approve access. If Google lists permissions separately, keep the Gemini one checked: without it you stay signed in, but the plan is off.
+2. In the browser, pick the Google Account with the plan and approve access. If the account doesn't have Google AI Ultra, the same page lets you upgrade.
 3. omp waits up to 10 minutes, which leaves time to upgrade your plan at Google. Once signed in, it notes that requests follow the Gemini API Unpaid Services Terms.
 4. Select a plan model with `/model google-ai-ultra/gemini-4-neon`, or start with `omp --model google-ai-ultra/gemini-4-neon`.
 
@@ -76,8 +76,6 @@ Costs omp shows for plan requests are what the same tokens would cost with a Gem
 **Monthly allowance**
 
 The allowance renews on a rolling monthly cycle. Input, output, and thinking tokens count against it, cached input at a lower rate, so larger reasoning models use it faster than Flash-Lite. Short per-minute limits also apply; omp waits those out and retries on its own.
-
-`/usage` and `omp usage` show how much of the allowance is left and when it resets.
 
 When the allowance runs out, omp stops sending requests to every plan model on that account and says:
 

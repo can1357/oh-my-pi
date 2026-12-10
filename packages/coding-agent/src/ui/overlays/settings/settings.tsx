@@ -226,11 +226,7 @@ function matchChoices(choices: MenuChoice[], query: string): MenuChoice[] {
 
 /** Text as a page row carries it: no styles, one line, trimmed. */
 function prefsLine(text: string): string {
-	return text
-		.replace(/\x1b\[[0-9;:]*m/g, "")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+	return Bun.stripANSI(text).replace(/\s+/g, " ").trim();
 }
 
 function searchText(item: Item): string {

@@ -57,7 +57,13 @@ import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown"
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
-import { type CompactMode, findCompactMode } from "../../session/compact-modes";
+import {
+	type CompactMode,
+	findCompactMode,
+	formatShakeSummary,
+	type ShakeMode,
+	type ShakeResult,
+} from "../../session/compaction";
 import {
 	currentRuntimeIdentity,
 	formatRuntimeIdentity,
@@ -73,7 +79,6 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
-import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -104,6 +109,7 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
@@ -1607,8 +1613,9 @@ export class CommandController {
 			}
 		}
 
+		let saved: boolean;
 		try {
-			await this.ctx.sessionManager.flush();
+			saved = await this.#saveForFork();
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
 			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
@@ -1616,7 +1623,7 @@ export class CommandController {
 		}
 
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!sessionFile) {
+		if (!saved || !sessionFile) {
 			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
 			return;
 		}
@@ -1694,6 +1701,17 @@ export class CommandController {
 	}
 
 	/**
+	 * Write the session file a fork opened in another terminal reads as its omp starts. The file is
+	 * otherwise created only by the first reply, so a fork during the first turn would find none.
+	 * Resolves false when the session is not persisted at all (`--no-session`).
+	 */
+	async #saveForFork(): Promise<boolean> {
+		await this.ctx.sessionManager.ensureOnDisk();
+		await this.ctx.session.flushToDisk();
+		return this.ctx.sessionManager.isSessionOnDisk();
+	}
+
+	/**
 	 * `/fork` inside Tern pane `tern`: ask Tern to run `omp --fork` of this session in a new pane beside
 	 * this one, or for `window` in a new tab after this one's, which keeps the original session (a Tern
 	 * from before fork tabs opens a pane). Resolves undefined once the fork is Tern's, else why Tern did
@@ -1702,7 +1720,6 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -1714,8 +1731,7 @@ export class CommandController {
 				return message;
 			}
 			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
-			// The new pane's omp reads the session file as it starts.
-			await this.ctx.session.flushToDisk();
+			if (!(await this.#saveForFork())) return "the current session is not persisted";
 			try {
 				forked = await client.fork(
 					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
@@ -2276,7 +2292,11 @@ export class CommandController {
 
 		const dropped =
 			result.toolResultsDropped +
+			(result.toolResultsCompacted ?? 0) +
 			result.blocksDropped +
+			(result.blocksCompacted ?? 0) +
+			(result.proseDropped ?? 0) +
+			(result.proseCompacted ?? 0) +
 			(result.imagesDropped ?? 0) +
 			(result.thinkingBlocksDropped ?? 0) +
 			(result.interruptedThinkingNotesDropped ?? 0);
@@ -2455,11 +2475,8 @@ function resolveProviderUsageTotal(reports: UsageReport[]): number {
 }
 
 function formatWindowSuffix(label: string, windowLabel: string, uiTheme: Theme): string {
-	const normalizedLabel = label.toLowerCase();
-	const normalizedWindow = windowLabel.toLowerCase();
-	if (normalizedWindow === "quota window") return "";
-	if (normalizedLabel.includes(normalizedWindow)) return "";
-	return uiTheme.fg("dim", `(${windowLabel})`);
+	const shown = shownWindowLabel(label, windowLabel);
+	return shown ? uiTheme.fg("dim", `(${shown})`) : "";
 }
 
 /** ` (org · plan)` suffix for providers whose orgName is an organization. */

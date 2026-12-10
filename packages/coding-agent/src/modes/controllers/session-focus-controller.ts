@@ -236,6 +236,7 @@ export class SessionFocusController {
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
 		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
+		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			// Ahead of the view's own subscription: a start records its row before the view draws it.
@@ -367,6 +368,7 @@ export class SessionFocusController {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
 			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+			else this.ctx.eventController.restoreAdvisorWait();
 		}
 		if (!target.isCompacting) {
 			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
@@ -405,6 +407,7 @@ export class SessionFocusController {
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);
+			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
 				if (generation !== this.#attachGeneration) return;
 				await this.ctx.eventController.handleEvent(event);
