@@ -260,6 +260,9 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=loud")).rejects.toThrow(
 			"history:// detail takes",
 		);
+		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=tool:none")).rejects.toThrow(
+			"kinds user, assistant, thinking, call, result",
+		);
 	});
 
 	it("history query options don't opt into thinking implicitly", async () => {
@@ -485,6 +488,23 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://current")).rejects.toThrow(
 			"experimentalContextManagement",
 		);
+	});
+
+	it("narrows current-branch history with the query options of history://<id>", async () => {
+		const read = (route: string) =>
+			InternalUrlRouter.instance().resolve(route, {
+				experimentalContextManagement: true,
+				getSessionBranch: currentBranchFixture,
+			});
+		for (const route of ["history://current/full?turns=-1", "history://current?turns=-1"]) {
+			const latest = await read(route);
+			expect(latest.content).toContain("latest raw request survives");
+			expect(latest.content).not.toContain("oldest raw request survives");
+		}
+		// Turns compacted away stay readable.
+		const first = await read("history://current/full?turns=1&budget=4000");
+		expect(first.content).toContain("oldest raw request survives");
+		expect(first.content).not.toContain("middle raw request survives");
 	});
 
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
