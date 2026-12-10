@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Returning from a subagent draws only new messages when main’s history grew. If a reply, retry, or tool completion was mid-update, unchanged transcript rows stay mounted while the affected rows are repaired.
 - Idle compaction is now on by default (`compaction.idleEnabled`): sessions over 200K tokens are compacted with Spotlight, or shake without Spotlight access, before your first prompt after the prompt cache goes cold. Turn it off in Settings → Context → Idle Compaction.
 - File autocomplete (`@` mentions and path completion) no longer offers OS metadata files such as `.DS_Store`, `._*` AppleDouble sidecars, `Thumbs.db`, and `desktop.ini`
 - The default edit mode is now `sloppy`: edits start with `@@:open path`. Pair `@@:find` with `@@:rep` for one match, `@@:repn` for all matches, or `@@:before` / `@@:after` for insertion. Bodies use raw source text; escape a literal header row with a leading backslash.

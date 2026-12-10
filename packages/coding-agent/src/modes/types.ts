@@ -304,6 +304,8 @@ export interface ExecRunPresentation {
 export interface PresentAssistantOptions {
 	/** Destinations of relative links (default: the viewed session's resolved targets). */
 	readonly linkTargets?: ReadonlyMap<string, string>;
+	/** Provenance of a synthetic reply carried by a recorded tool result. */
+	readonly resultReplyKey?: string;
 	/** Index in the full reply of the segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
@@ -323,6 +325,8 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/** During focus repair only: an unambiguous final result this call will receive in the authoritative replay. */
+	readonly replayResult?: ToolCallResult;
 }
 
 /**
@@ -425,6 +429,14 @@ export interface RenderInitialMessagesOptions {
 	 * holding the old reading position.
 	 */
 	renew?: boolean;
+	/**
+	 * A focus change ({@link InteractiveModeContext.focusAgentSession} and back): the view's events
+	 * wait behind the rebuild, so it yields to input even while the session streams. Leaving the
+	 * view {@link InteractiveModeContext.parkView} took parks its blocks. A valid cursor catches up
+	 * the appended entries; an unsafe boundary matches individual blocks against the authoritative
+	 * replay. Both paths restore any current live reply.
+	 */
+	focus?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
@@ -830,7 +842,7 @@ export interface InteractiveModeContext {
 	 */
 	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
-	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
+	presentReadGroup(options?: { readonly before?: TranscriptBlock; readonly firstReadId?: string }): PendingTool;
 	/**
 	 * Show a user `!`/`$` run, drawn as the extension transcript presenters ask: in the transcript,
 	 * or with `deferred` (a run started while the agent streams) in the `pendingShell` slot until
@@ -997,6 +1009,13 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	/**
+	 * Before a focus change leaves the main session's shown view: take it (blocks, live tool maps,
+	 * controller anchors) for the next focus replay to park (see
+	 * {@link RenderInitialMessagesOptions.focus}). If live anchors cannot be resumed, reconcile
+	 * individual parked blocks against durable history instead.
+	 */
+	parkView(): void;
 	/**
 	 * In-place transcript rewind: drop the blocks at/after `message` when
 	 * none of their rows reached terminal scrollback. Returns

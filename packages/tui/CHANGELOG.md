@@ -5,6 +5,7 @@
 ### Added
 
 - `Host.presentNow()` presents pending changes at once instead of at the frame timer, so they show before synchronous work that would hold the timer back.
+- Set `SurfaceTemplate.coverInline` to show another view in Tern without discarding the inline transcript underneath.
 
 ### Fixed
 
