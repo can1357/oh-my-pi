@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
-import type { KeyboardScreenModes, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
-import { ALT_LEAVE, CURSOR_SHOW } from "@oh-my-pi/pi-tui/driver/output/ansi";
-import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
+import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
+import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
 
 import { terminalCapabilities } from "../helpers/Utui1";
@@ -40,6 +43,8 @@ class FakeInput implements TerminalInput {
 		this.log.push("stop");
 		this.#port.write("<restore>");
 	}
+	drainInput?: (flush: () => Promise<void>) => Promise<void>;
+	restoreSequence?: () => string;
 
 	onInput(listener: (event: InputEvent) => void): () => void {
 		this.#input = listener;
@@ -80,8 +85,10 @@ class FakeInput implements TerminalInput {
 	setProgress(): void {}
 	setCursorShape(): void {}
 
-	keyboardScreenModes(): KeyboardScreenModes {
-		return { enterAlt: "<kbd-in>", leaveAltBefore: "<kbd-out>", leaveAltAfter: "<kbd-after>" };
+	switchScreen(alternate: boolean): ScreenSwitch {
+		return alternate
+			? { before: "<alt-before>", after: "<alt-after>" }
+			: { before: "<main-before>", after: "<main-after>" };
 	}
 
 	async queryCursor(): Promise<{ row: number; col: number } | null> {
@@ -140,13 +147,13 @@ describe("createTerminalDriver", () => {
 		expect(input.log).toEqual(["start", "stop"]);
 	});
 
-	it("wraps alternate-screen switches in the input half's keyboard bytes", async () => {
+	it("wraps alternate-screen switches in the input half's per-screen bytes", async () => {
 		const { driver, output } = await setup();
 
 		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
 		driver.present({ viewport: ["live"], cursor: null });
-		expect(output()).toContain("\x1b[?1049h<kbd-in>");
-		expect(output()).toContain("<kbd-out>\x1b[?1049l<kbd-after>");
+		expect(output()).toContain("<alt-before>\x1b[?1049h<alt-after>");
+		expect(output()).toContain("<main-before>\x1b[?1049l<main-after>");
 	});
 
 	it("delivers an input event only to listeners subscribed before it and still subscribed at their turn", async () => {
@@ -257,16 +264,37 @@ describe("createTerminalDriver terminal quirks", () => {
 
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
+		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
+			tmux: [{ multiplexer: "tmux" }, {}],
+			herdr: [{ multiplexer: "herdr" }, {}],
+			// herdr-core keeps history server-side; ED3 + replay would erase it (#21099).
+			herdrDesktop: [{}, { HC_TERMINAL_ID: "t7" }],
+			tmuxInsideHerdrDesktop: [{ multiplexer: "tmux" }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopConpty: [{ conpty: true }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopInOrca: [{ multiplexer: "orca" }, { HC_TERMINAL_ID: "t7" }],
+			// WSL counts as ConPTY, but there the core's Linux pty owns the history.
+			...(process.platform === "linux"
+				? { herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }] }
+				: {}),
+		};
 		const replays: Record<string, boolean | undefined> = {};
-		for (const multiplexer of ["tmux", "herdr"] as const) {
-			const { driver } = await setup({ multiplexer }, {}, { PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
+		for (const [name, [identity, env]] of Object.entries(cases)) {
+			const { driver } = await setup(identity, {}, { ...env, PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
 				driver.onReplay(() => {});
 			});
 
-			replays[multiplexer] = driver.replaysOnResize?.();
+			replays[name] = driver.replaysOnResize?.();
 			await driver.stop();
 		}
-		expect(replays).toEqual({ tmux: true, herdr: false });
+		expect(replays).toEqual({
+			tmux: true,
+			herdr: false,
+			herdrDesktop: false,
+			tmuxInsideHerdrDesktop: true,
+			herdrDesktopConpty: true,
+			herdrDesktopInOrca: false,
+			...(process.platform === "linux" ? { herdrDesktopWsl: false } : {}),
+		});
 	});
 
 	it("hands the terminal back once when it goes away, and reports why", async () => {
@@ -355,5 +383,125 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(inline.delivered()).not.toContain(ALT_LEAVE);
 		inline.drain();
 		await inlineStopping;
+	});
+
+	it("completes stop() and runs terminal.stop() when drainInput resolves while sink.flush() never resolves", async () => {
+		vi.useFakeTimers();
+		try {
+			const gate = Promise.withResolvers<void>();
+			let queued = "";
+			let synced = false;
+			let dropped = false;
+			let delivered = "";
+			const busySink: StreamSink = {
+				write: data => {
+					if (synced || dropped) delivered += data;
+					else queued += data;
+				},
+				flush: () => gate.promise,
+				pending: () => queued.length,
+				onDrain: callback => void gate.promise.then(callback),
+				dropQueued: () => {
+					if (queued.length > 0) {
+						queued = "";
+						dropped = true;
+						return "dropped";
+					}
+					return "flushed";
+				},
+				syncWrites: policy => {
+					synced = true;
+					if (policy === "drop" && queued.length > 0) {
+						queued = "";
+						return "dropped";
+					}
+					if (policy === "flush") delivered += queued;
+					queued = "";
+					return "flushed";
+				},
+				asyncWrites: () => {
+					synced = false;
+				},
+			};
+
+			const { driver, input } = await setup({}, busySink, {}, (_driver, fakeInput) => {
+				fakeInput.drainInput = async flush => {
+					void flush();
+				};
+				fakeInput.restoreSequence = () => "<input-restore>";
+			});
+
+			driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+			driver.present({ viewport: ["inline"], cursor: null });
+			const stopping = driver.stop();
+			for (let i = 0; i < 18; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			await stopping;
+			expect(input.log).toContain("stop");
+			expect(delivered).toContain(ALT_LEAVE);
+			expect(delivered).toContain(`${AUTOWRAP_ON}${CURSOR_SHOW}`);
+			expect(delivered).toContain("<input-restore>");
+			gate.resolve();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
+		const outPath = path.join(dir, "restore.bin");
+		const appendFd = fs.openSync(outPath, "a");
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+			const { driver } = await setup({}, sink);
+
+			driver.writeRaw("F".repeat(100 * 1024));
+			expect(sink.pending()).toBeGreaterThan(0);
+			const stopping = driver.stop();
+			driver.restoreNow();
+
+			await sink.flush();
+			await stopping;
+
+			const text = await Bun.file(outPath).text();
+			expect(text).toContain(STREAM_RESET);
+			expect(text).toContain(CURSOR_SHOW);
+			expect(text).toContain("<restore>");
+		} finally {
+			fs.closeSync(appendFd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not re-emit <input-restore> in handBack when restoreNow() interrupts stop() during drainInput", async () => {
+		const drainGate = Promise.withResolvers<void>();
+		let delivered = "";
+		const sink: StreamSink = {
+			write: data => {
+				delivered += data;
+			},
+			flush: async () => {},
+			pending: () => 0,
+			onDrain: () => {},
+			syncWrites: () => "flushed",
+			asyncWrites: () => {},
+		};
+
+		const { driver, input } = await setup({}, sink, {}, (_driver, fakeInput) => {
+			fakeInput.drainInput = async () => drainGate.promise;
+			fakeInput.restoreSequence = () => "<input-restore>";
+		});
+
+		driver.present({ viewport: ["inline"], cursor: null });
+		const stopping = driver.stop();
+		driver.restoreNow();
+		drainGate.resolve();
+		await stopping;
+
+		expect(input.log).toContain("stop");
+		expect(delivered.split("<restore>").length - 1).toBe(1);
+		expect(delivered).not.toContain("<input-restore>");
 	});
 });

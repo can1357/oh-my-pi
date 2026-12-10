@@ -73,7 +73,11 @@ function setup(
 		collabGuest: { agentRegistry: agents, hubRemote: undefined },
 		focusAgentSession: options.focusAgent ?? (async () => {}),
 		session: {},
-		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => options.sessionFile ?? null },
+		sessionManager: {
+			getCwd: () => TEST_CWD,
+			getSessionId: () => "test-session",
+			getSessionFile: () => options.sessionFile ?? null,
+		},
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);
 	return {
@@ -153,7 +157,7 @@ describe("SelectorController.showAgentHub", () => {
 	});
 
 	it("requireContent opens the hub after persisted subagents load", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-require-content-");
+		using tempDir = TempDir.createSync("omp-agent-hub-require-content-");
 		const sessionFile = await persistWorker(tempDir);
 		const agents = new AgentRegistry();
 		const { controller, overlays } = setup(agents, { sessionFile });
@@ -175,7 +179,7 @@ describe("SelectorController.showAgentHub", () => {
 	});
 
 	it("the explicit hub opens before persisted subagents load", async () => {
-		using tempDir = TempDir.createSync("@omp-agent-hub-explicit-");
+		using tempDir = TempDir.createSync("omp-agent-hub-explicit-");
 		const sessionFile = await persistWorker(tempDir);
 		const agents = new AgentRegistry();
 		const { controller, overlays } = setup(agents, { sessionFile });

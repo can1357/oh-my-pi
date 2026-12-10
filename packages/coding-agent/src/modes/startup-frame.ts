@@ -46,7 +46,7 @@ export class ComposerLease {
 
 	/**
 	 * The interactive mode owns the frame from now on. The emergency keys stay live until its own key
-	 * handlers are installed ({@link AppFrame.releaseStartupKeys}): a stalled startup still exits.
+	 * handlers are installed ({@link AppFrame.releaseStartupInput}): a stalled startup still exits.
 	 */
 	adopt(): void {
 		if (this.#adopted) return;
