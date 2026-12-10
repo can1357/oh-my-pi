@@ -77,7 +77,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -2234,8 +2234,6 @@ describe("AgentSession retry fallback", () => {
 
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
 			const dir = path.join(h.tempDir.path(), "omit-restart");
-			// Keep the transcript registration out of the real custom-session-files registry.
-			setAgentDir(path.join(dir, "agent"));
 			const omits: string[] = [];
 			const first: FallbackRun = h.fallback({
 				chains: [MINI],
@@ -3602,8 +3600,6 @@ describe("AgentSession retry fallback", () => {
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
 		const dir = path.join(h.tempDir.path(), "fork");
-		// Keep the fork's transcript registration out of the real custom-session-files registry.
-		setAgentDir(path.join(dir, "agent"));
 		const { session, sessionManager } = h.fallback({
 			chains: [MINI],
 			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=60000" }] },
