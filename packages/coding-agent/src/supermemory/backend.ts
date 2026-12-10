@@ -146,7 +146,8 @@ export const supermemoryBackend: MemoryBackend = {
 				query,
 				count: results.length,
 				items: results.map(item => ({
-					id: item.id,
+					// A chunk id is not a memory id: `memory://` and `memory_edit` cannot address it.
+					...(item.kind === "memory" ? { id: item.id } : {}),
 					content: item.content,
 					timestamp: item.updatedAt,
 					score: item.similarity,

@@ -273,6 +273,17 @@ describe("supermemoryBackend", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("exposes memory ids but no chunk ids through the structured search", async () => {
+		serve([200, { results: [{ id: "m1", memory: "uses bun" }, { id: "c1", chunk: "doc excerpt" }] }]);
+		const session = makeSession();
+		await start(session);
+		const result = await supermemoryBackend.search!({ session } as never, "bun");
+		expect(result.items).toEqual([
+			expect.objectContaining({ id: "m1", content: "uses bun" }),
+			{ content: "doc excerpt", timestamp: undefined, score: undefined },
+		]);
+	});
+
 	it("sends the recall limit as is, including 1", async () => {
 		const requests = serve([200, { results: [{ id: "m1", memory: "uses bun" }] }]);
 		const session = makeSession({ settings: { "supermemory.recallLimit": 1 } });
@@ -1226,6 +1237,8 @@ describe("supermemoryBackend", () => {
 		third.addTurn("three");
 		await third.endTurn();
 		const contents = create.mock.calls.map(call => call[1]?.content ?? "").join("\n");
+		// A graceful close keeps the completed abandoned run; crash filtering would drop it too.
+		expect(contents).toContain("reply to abandoned");
 		expect(contents).toContain("reply to three");
 		expect(contents).not.toContain("off-period");
 	});
@@ -1570,7 +1583,9 @@ describe("supermemoryBackend", () => {
 		// The 1,000-character query cut lands inside the token, past the redactor's minimum length.
 		const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
 		await supermemoryBackend.beforeAgentStartPrompt!(session as never, `${"q".repeat(980)}${secret}`, undefined);
-		const sent = search.mock.calls[0]?.[1]?.query ?? "";
+		expect(search).toHaveBeenCalledTimes(1);
+		const sent = search.mock.calls[0]![1].query;
+		expect(sent).toStartWith("q".repeat(980));
 		expect(sent).not.toContain("ghp_abcdefghijklmnop");
 	});
 
@@ -1875,11 +1890,19 @@ describe("supermemoryBackend", () => {
 			context: `ctx ${secret} sm-synthetic-key`,
 		});
 		await supermemoryBackend.search!(memory, `find ${secret}`);
-		const doc = create.mock.calls[0]?.[1];
-		const sent = `${doc?.content} ${JSON.stringify(doc?.metadata)} ${search.mock.calls[0]?.[1]?.query}`;
-		expect(sent).not.toContain(secret);
-		expect(sent).not.toContain("sm-synthetic-key");
-		expect(sent).toContain("[REDACTED]");
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(search).toHaveBeenCalledTimes(1);
+		const doc = create.mock.calls[0]![1];
+		for (const [field, preserved] of [
+			[doc.content, "token"],
+			[JSON.stringify(doc.metadata), "ctx"],
+			[search.mock.calls[0]![1].query, "find"],
+		] as const) {
+			expect(field).toContain(preserved);
+			expect(field).toContain("[REDACTED]");
+			expect(field).not.toContain(secret);
+			expect(field).not.toContain("sm-synthetic-key");
+		}
 	});
 
 	it("a branched copy of a transcript ignores the source's retention cursor", async () => {
