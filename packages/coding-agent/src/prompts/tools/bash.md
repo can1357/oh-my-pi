@@ -12,6 +12,7 @@ Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% if hasLaunch %}
 Long-lived services:
 - Use `name` for a supervised server, `ready` to await startup. No command `timeout`; pty defaults true.
+- Named service commands run in the external shell, not the embedded engine; in-process builtins such as `o2ctl` are unavailable there. Run `o2ctl services` in a separate ordinary embedded bash call.
 - ready needs log regex or port (both if given); host defaults localhost, ready.timeout 30s.
 - `notify` (regex) sends each matching output line as a follow-up while the service runs.
 {% if canManageServices %}
