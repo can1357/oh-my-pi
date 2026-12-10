@@ -16,6 +16,7 @@ import TurndownService, { gfm, parseHtmlFragment, type TurndownNode } from "@oh-
 import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
 import { decodeClipboardImage, decodeRichTextClipboardHtml } from "../atoms/clipboard";
 import { richTextToPlainCopy } from "../atoms/format";
+import { isBlankImage } from "./image-resize";
 
 /** One piece of a paste into a destination that only handles text and media. */
 export type HtmlPastePart = string | ImageContent;
@@ -90,6 +91,34 @@ export function htmlToPaste(html: string): HtmlPasteParts | undefined {
 		if (text) parts.push(text);
 	});
 	return parts.some(part => typeof part !== "string" || part.trim()) ? parts : undefined;
+}
+
+/**
+ * `parts` without their blank images (see {@link isBlankImage}): the stand-in a page shows while a
+ * picture loads, copied in its place, carries nothing to attach. The text around each joins up.
+ */
+export async function withoutBlankImages(
+	parts: readonly HtmlPastePart[],
+): Promise<{ parts: HtmlPastePart[]; blank: number }> {
+	const blank = await Promise.all(parts.map(part => typeof part !== "string" && isBlankImage(part)));
+	const kept: HtmlPastePart[] = [];
+	let dropped = 0;
+	parts.forEach((part, index) => {
+		if (blank[index]) {
+			dropped++;
+			return;
+		}
+		const last = kept[kept.length - 1];
+		if (typeof part === "string" && typeof last === "string") kept[kept.length - 1] = last + part;
+		else kept.push(part);
+	});
+	if (dropped === 0) return { parts: kept, blank: 0 };
+	// One dropped at either end leaves behind the blank lines that set it apart.
+	const first = kept[0];
+	if (typeof first === "string") kept[0] = first.trimStart();
+	const final = kept[kept.length - 1];
+	if (typeof final === "string") kept[kept.length - 1] = final.trimEnd();
+	return { parts: kept, blank: dropped };
 }
 
 /**

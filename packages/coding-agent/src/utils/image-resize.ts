@@ -174,6 +174,84 @@ export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined
 	return { width, height, pixels };
 }
 
+/** Base64 length past which {@link isBlankImage} skips decoding: one colour compresses far smaller in every web format. */
+const BLANK_IMAGE_MAX_BASE64 = 64 * 1024;
+/** Pixel count past which {@link isBlankImage} skips decoding, bounding its RGBA buffer. */
+const BLANK_IMAGE_MAX_PIXELS = 4_000_000;
+/** Levels a channel may span across a blank image: a lossy codec shades one flat colour by a few. */
+const BLANK_IMAGE_SPREAD = 8;
+
+/**
+ * Whether `image` decodes to one colour, or to nothing visible: what a web page shows while the
+ * picture it stands for loads (a chat app's grey box, a 1×1 spacer). An animation is never blank,
+ * its later frames unseen, and neither is an image that does not decode.
+ */
+export async function isBlankImage(image: ImageContent): Promise<boolean> {
+	if (image.data.length > BLANK_IMAGE_MAX_BASE64) return false;
+	const bytes = Buffer.from(image.data, "base64");
+	const metadata = parseImageMetadata(bytes);
+	if (!metadata?.width || !metadata.height || metadata.width * metadata.height > BLANK_IMAGE_MAX_PIXELS) return false;
+	if (isAnimated(bytes)) return false;
+	let decoded: RgbaPixels | undefined;
+	try {
+		decoded = await readRgba(new Bun.Image(bytes));
+	} catch {
+		return false;
+	}
+	if (!decoded) return false;
+	const { pixels } = decoded;
+	const low = pixels.slice(0, 4);
+	const high = pixels.slice(0, 4);
+	let varied = false;
+	let visible = false;
+	for (let i = 0; i < pixels.length && !(varied && visible); i++) {
+		const channel = i & 3;
+		const value = pixels[i];
+		if (value < low[channel]) low[channel] = value;
+		else if (value > high[channel]) high[channel] = value;
+		varied ||= high[channel] - low[channel] > BLANK_IMAGE_SPREAD;
+		visible ||= channel === 3 && value !== 0;
+	}
+	return !(varied && visible);
+}
+
+/** Whether `bytes` hold more than one frame: an APNG, an animated WebP, or a GIF with several images. */
+function isAnimated(bytes: Uint8Array): boolean {
+	const tag = (offset: number, length = 4) => String.fromCharCode(...bytes.subarray(offset, offset + length));
+	if (readPngHeaderDimensions(bytes)) {
+		// An APNG declares its animation (`acTL`) before its first image data.
+		for (let offset = 8; offset + 8 <= bytes.length; offset += 12 + readUint32BE(bytes, offset)) {
+			const type = tag(offset + 4);
+			if (type === "acTL") return true;
+			if (type === "IDAT") return false;
+		}
+		return false;
+	}
+	if (tag(0) === "RIFF" && tag(8) === "WEBP") return tag(12) === "VP8X" && (bytes[20] & 0x02) !== 0;
+	if (tag(0, 6) !== "GIF87a" && tag(0, 6) !== "GIF89a") return false;
+	// Walk the GIF's blocks, counting image descriptors; a block no decoder reads ends the walk unsure.
+	let offset = 13;
+	if (bytes[10] & 0x80) offset += 3 << ((bytes[10] & 7) + 1);
+	let frames = 0;
+	while (offset < bytes.length) {
+		const block = bytes[offset];
+		if (block === 0x3b) break;
+		if (block === 0x2c) {
+			if (++frames > 1) return true;
+			const packed = bytes[offset + 9];
+			offset += 11 + (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
+		} else if (block === 0x21) {
+			offset += 2;
+		} else {
+			return true;
+		}
+		// Data sub-blocks, up to an empty one.
+		while (offset < bytes.length && bytes[offset] !== 0) offset += bytes[offset] + 1;
+		offset++;
+	}
+	return false;
+}
+
 /**
  * `input` scaled to fit a `side`×`side` square without distorting it, centered on
  * transparency, as PNG (avatars and logos): a 300×100 banner becomes 64×21 in the

@@ -6,6 +6,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -751,7 +752,9 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	});
 
 	it("reads an HTML clipboard paste only for a dialog the composer owner owns", async () => {
-		const html = `<p>see</p><img src="data:image/png;base64,${TINY_PNG}">`;
+		// Two colours: an HTML paste leaves a one-colour image out as a page's placeholder.
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const html = `<p>see</p><img src="data:image/png;base64,${picture}">`;
 		for (const owns of [true, false]) {
 			const t = ownedDialog(node => ({ node, owns: () => owns }));
 			new InputController(t.ctx).setupKeyHandlers();
@@ -769,6 +772,20 @@ describe("InputController image paste into an image-accepting prompt", () => {
 			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
 		}
+	});
+
+	it("leaves a page's one-colour placeholder image out of an HTML paste, pasting its text alone", async () => {
+		const placeholder = encodeRawPng(new Uint8Array(12).fill(128), 2, 2, 3).toString("base64");
+		const t = ownedDialog(node => ({ node, owns: () => true }));
+		new InputController(t.ctx).setupKeyHandlers();
+		const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.shell.paste)]);
+		osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
+		const html = `<p>see</p><img src="data:image/png;base64,${placeholder}">`;
+		osc(t, ["type=read:status=OK"], DATA("text/html", base64(html)), ["type=read:status=DONE"]);
+		await settled;
+		expect(t.attachImage).not.toHaveBeenCalled();
+		expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Left out 1 blank placeholder image");
 	});
 
 	it("attaches a clipboard image to the main editor only when the composer owns the focused dialog", async () => {

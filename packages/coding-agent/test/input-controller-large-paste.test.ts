@@ -4,15 +4,17 @@
  * block, save it to a `local://` file, or paste it inline. Below the threshold (or when disabled)
  * the paste is staged as a text-attachment chip.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { createInputContext, nextCall } from "./helpers/tcodingagen16";
 
 function createContext(options: { threshold?: number; choice?: string; artifactsDir?: string; wired?: boolean } = {}) {
 	const showHookSelector = vi.fn(async (_title: string, _options: unknown, _dialog?: unknown) => options.choice);
@@ -129,5 +131,63 @@ describe("InputController.presentLargePasteMenu file attachment", () => {
 		expect(t.insertTextAttachment).not.toHaveBeenCalled();
 		expect(await saved("paste-1.md")).toBe("previous");
 		expect(await saved("paste-2.md")).toBe("line one\nline two");
+	});
+});
+
+describe("InputController rich paste over the large-paste threshold", () => {
+	let dir: string | undefined;
+	let settingsState: SettingsTestState | undefined;
+
+	beforeEach(async () => {
+		// The pasted image is prepared against the global settings.
+		settingsState = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(async () => {
+		restoreSettingsTestState(settingsState);
+		settingsState = undefined;
+		if (dir) await removeWithRetries(dir);
+		dir = undefined;
+	});
+
+	it("asks once and saves all of its text to the file, the image marked in place and attached after it", async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rich-paste-test-"));
+		const t = createContext({ threshold: 50, choice: "Attach as local file", artifactsDir: dir, wired: true });
+		const attachImage = vi.spyOn(t.editor, "attachImage");
+		const picture = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+		const head = lines(60);
+		const tail = "after one\nafter two";
+		const html =
+			`<div style="white-space: pre-wrap">${head}\n<img src="data:image/png;base64,${picture}">\n${tail}</div>`.replaceAll(
+				"\n",
+				"<br>",
+			);
+		const base64 = (value: string) => Buffer.from(value).toString("base64");
+		// An enhanced (OSC 5522) paste offering HTML next to plain text, then the HTML read.
+		const packets: [string, string?][] = [
+			["type=read:status=OK"],
+			[`type=read:status=DATA:mime=${base64(".")}`, base64("text/plain text/html")],
+			["type=read:status=DONE"],
+			["type=read:status=OK"],
+			[`type=read:status=DATA:mime=${base64("text/html")}`, base64(html)],
+			["type=read:status=DONE"],
+		];
+		const settled = Promise.all([nextCall(attachImage), nextCall(t.fn.showStatus)]);
+		for (const [metadata, payload] of packets)
+			t.input.dispatch(t.ctx, {
+				type: "osc",
+				raw: `\x1b]5522;${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
+			});
+		await settled;
+		await t.editor.whenAttached();
+
+		expect(t.showHookSelector).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe(`${head}\n[image 1]\n${tail}`);
+		expect(t.editor.richText()).toEqual([
+			"local://paste-1.md ",
+			expect.objectContaining({ type: "image", n: 1 }),
+			" ",
+		]);
 	});
 });
