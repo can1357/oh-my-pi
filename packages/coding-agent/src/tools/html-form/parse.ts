@@ -1,3 +1,4 @@
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Comment, type Document, Element, type Node, parseHTML, Text } from "@oh-my-pi/pi-utils/dom";
 
 /** Inline emphasis a span keeps from `<code>`, `<strong>`/`<b>`, `<em>`/`<i>` and `<mark>`. */
@@ -70,6 +71,9 @@ export interface SwipeCard {
 	/** What swiping right and left mean: the card's `yes`/`no`, else its deck's, else `Yes`/`No`. */
 	yes: string;
 	no: string;
+	/** Optional button text from the card's owning deck. */
+	yesIcon?: string;
+	noIcon?: string;
 }
 
 /** A renderable unit of a section, in document order. */
@@ -241,6 +245,16 @@ function sideLabel(element: Element, name: "yes" | "no"): string | undefined {
 	return element.getAttribute(name)?.replace(/\s+/g, " ").trim() || undefined;
 }
 
+/** A round button takes short, single-line display text. Cap combining sequences as well as visible width. */
+function deckIcon(deck: Element, name: "yes-icon" | "no-icon"): string | undefined {
+	const text = deck.getAttribute(name)?.trim();
+	if (!text || text.length > 32 || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(text)) return undefined;
+	// A blank cell still has width. Require a visible base without stripping joiners or marks from the icon.
+	if (!/[^\s\p{M}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text)) return undefined;
+	const width = visibleWidth(text);
+	return width > 0 && width <= 4 ? text : undefined;
+}
+
 /** A placeholder paints as one hint row: its line breaks collapse to single spaces. */
 function placeholderAttr(control: Element): string {
 	return (control.getAttribute("placeholder") ?? "").replace(/[^\S\n]*\r?\n\s*/g, " ");
@@ -392,19 +406,20 @@ class FormBuilder {
 	/** A `<booldeck>` deck: each `<card>` in it becomes a {@link SwipeCard}; anything else inside is dropped. */
 	#deck(deck: Element): void {
 		this.#flush(false);
-		const yes = sideLabel(deck, "yes") ?? "Yes";
-		const no = sideLabel(deck, "no") ?? "No";
 		const outer = this.#section;
 		this.#inCard = true;
 		for (const card of deck.querySelectorAll("card")) {
 			this.#section = { title: [], blocks: [], fieldset: false };
 			this.#children(card, undefined);
 			this.#flush(false);
+			const owner = card.closest("booldeck") ?? deck;
 			this.#cards.push({
 				name: card.getAttribute("name") ?? "",
 				blocks: this.#section.blocks,
-				yes: sideLabel(card, "yes") ?? yes,
-				no: sideLabel(card, "no") ?? no,
+				yes: sideLabel(card, "yes") ?? sideLabel(owner, "yes") ?? "Yes",
+				no: sideLabel(card, "no") ?? sideLabel(owner, "no") ?? "No",
+				yesIcon: deckIcon(owner, "yes-icon"),
+				noIcon: deckIcon(owner, "no-icon"),
 			});
 		}
 		this.#inCard = false;

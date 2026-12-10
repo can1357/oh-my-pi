@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Tern's `<booldeck>` Yes and No buttons show `✓` and `✕` by default and accept custom symbols through `yes-icon` and `no-icon` ([#22343](https://github.com/can1357/oh-my-pi/issues/22343))
 - `/move` in a session with no messages yet moves without a word: no "Moved to" line and no notice in the transcript, as if the session had started there
 - `omp mv` moves a folder to another filesystem (e.g. from `/tmp` to a separate volume) by copying it there and deleting the original, instead of refusing
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))
