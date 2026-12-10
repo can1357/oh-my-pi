@@ -137,6 +137,7 @@ describe("frontierModels", () => {
 		expect(keys("relay/deepseek-v4-pro-20260423-thinking", "deepseek/deepseek-v4-pro")).toEqual(["deepseek-v4-pro"]);
 		expect(keys("openrouter/openai/gpt-5.5:batch", "openai/gpt-5.5")).toEqual(["gpt-5-5"]);
 		expect(keys("openrouter/qwen/qwen4-35b-a3b:tee", "openrouter/qwen/qwen4-35b-a3b")).toEqual(["qwen4-35b-a3b"]);
+		expect(keys("chutes/Qwen/Qwen3.8-27B-TEE", "openrouter/qwen/qwen3.8-27b")).toEqual(["qwen3-8-27b"]);
 		expect(
 			keys(
 				"google-vertex/deepseek-ai/deepseek-v4.1-flash-1017-maas",
