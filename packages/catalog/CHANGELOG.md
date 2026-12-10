@@ -8,7 +8,7 @@
 
 ### Added
 
-- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames when `snapcompact.toolResults` is on.
+- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.10] - 2026-12-09
 
