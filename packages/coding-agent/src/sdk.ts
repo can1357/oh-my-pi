@@ -3935,7 +3935,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (usageFallbackReason) {
 					const target = formatModelSelectorValue(
 						formatModelStringWithRouting(selectedModel),
-						effectiveThinkingLevel,
+						autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
 				}
@@ -5717,8 +5717,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
 			if (model) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (!autoThinking) {
-				// Do not write the `auto` selector before the first turn resolves; auto
-				// classification persists its concrete effort once a real user turn runs.
+				// Auto is recorded after ModelControls applies its floor and session ceiling.
 				sessionManager.appendThinkingLevelChange(effectiveThinkingLevel);
 			}
 			if (persistInitialServiceTier || Object.keys(initialServiceTierByFamily).length > 0) {
@@ -6082,6 +6081,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		if (!hasExistingSession && autoThinking) {
+			// A first classification equal to the provisional effort writes no change entry.
+			// Preserve the launch selector now so resume does not revert to the global default.
+			sessionManager.appendThinkingLevelChange(session.thinkingLevel, AUTO_THINKING);
+		}
 		session.captureInitialToolSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();

@@ -6,6 +6,7 @@ import { type Api, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -43,7 +44,7 @@ import {
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgProvidersAutoThinkingMinEffort, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -52,7 +53,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const RUNTIME = "runtime-provider/runtime-model";
@@ -793,6 +794,63 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				options.modelId === "runtime-model" ? usage(primary) : usage(others, 2),
 			);
 	}
+
+	test("reports auto in a startup usage fallback notice when its floor raises the model default", async () => {
+		mockUsage("depleted");
+		const settings = usageSettings("confirm", `${RUNTIME},${RUNTIME_FALLBACK}`);
+		cfgProvidersAutoThinkingMinEffort.set(settings, "high");
+		const { session, modelFallbackMessage } = await deferred("task", {
+			settings,
+			thinkingLevel: "auto",
+			extensions: [
+				pi =>
+					pi.registerProvider("runtime-provider", {
+						baseUrl: "https://runtime.example.com/v1",
+						apiKey: "RUNTIME_KEY",
+						api: "openai-completions",
+						models: [
+							inlineModel("runtime-model"),
+							{
+								...inlineModel("runtime-fallback-model", true),
+								thinking: { mode: "effort", efforts: [Effort.Low, Effort.High], defaultLevel: Effort.Low },
+							},
+						],
+					}),
+			],
+			modelPatternFallbackRole: "subagent:usage-aware",
+			hasUI: false,
+		});
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(modelFallbackMessage).toContain(`-> ${RUNTIME_FALLBACK}:auto`);
+	});
+
+	test("resumes an explicit auto launch when its first classification equals the floored provisional level", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const settings = Settings.isolated({
+			defaultThinkingLevel: "low",
+			"providers.autoThinkingMinEffort": "high",
+		});
+		const model: Model = { ...sonnet(), thinking: { ...sonnet().thinking!, defaultLevel: Effort.Low } };
+		const access = authed(["anthropic"]);
+		const { session } = await start({ ...access, model, settings, sessionManager, thinkingLevel: "auto" });
+		expect(session.thinkingLevel).toBe(Effort.High);
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		await session.prompt("Implement a parser fix");
+		expect(session.agent.state.thinkingLevel).toBe(Effort.High);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage("done"));
+		await sessionManager.flush();
+		const sessionFile = session.sessionFile;
+		if (!sessionFile) throw new Error("Expected a persistent session");
+		const { session: resumed } = await start({
+			...access,
+			settings,
+			sessionManager: await SessionManager.open(sessionFile),
+		});
+		expect(resumed.configuredThinkingLevel()).toBe("auto");
+		expect(resumed.thinkingLevel).toBe(Effort.High);
+	});
 
 	test.each([
 		["depleted", "runtime-model"],

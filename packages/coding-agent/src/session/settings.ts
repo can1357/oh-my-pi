@@ -1246,6 +1246,20 @@ export const cfgProvidersAutoThinkingMaxEffort = register({
 	},
 });
 
+export const cfgProvidersAutoThinkingMinEffort = register({
+	id: "providers.autoThinkingMinEffort",
+	type: "enum",
+	values: ["low", "medium", "high", "xhigh"] as const,
+	default: "low",
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Auto Thinking Floor",
+		description: "Lowest effort auto may use, subject to model support and session ceilings.",
+		condition: "autoThinkingActive",
+	},
+});
+
 export const cfgFeaturesUnexpectedStopDetection = register({
 	id: "features.unexpectedStopDetection",
 	type: "enum",
