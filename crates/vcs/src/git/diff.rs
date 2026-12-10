@@ -61,7 +61,7 @@ impl GitRepo {
 			if let Some(context) = options.context {
 				args.push(format!("--unified={context}"));
 			}
-			push_cli_diff_scope(&mut args, options);
+			push_cli_diff_scope(self, &mut args, options)?;
 			let limit = options.max_bytes.unwrap_or(cli::OUTPUT_LIMIT_BYTES);
 			let output = cli::run_sync_capped(self.root(), &args, cli::COMMAND_TIMEOUT, limit)?
 				.into_checked(&args)?;
@@ -99,7 +99,7 @@ impl GitRepo {
 	pub fn changed_files(&self, options: &DiffOptions) -> Result<Vec<String>> {
 		if self.is_reftable() {
 			let mut args = vec!["diff".to_owned(), "--name-only".to_owned(), "-z".to_owned()];
-			push_cli_diff_scope(&mut args, options);
+			push_cli_diff_scope(self, &mut args, options)?;
 			let output =
 				cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
 			return Ok(output
@@ -126,7 +126,7 @@ impl GitRepo {
 				"--no-ext-diff".to_owned(),
 				"--no-textconv".to_owned(),
 			];
-			push_cli_diff_scope(&mut args, options);
+			push_cli_diff_scope(self, &mut args, options)?;
 			let output =
 				cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
 			if cli::is_truncated(&output.stdout) {
@@ -139,7 +139,15 @@ impl GitRepo {
 		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
-		let rendered = render_changes(&repo, &changes, 0, false, None, None, false)?;
+		let rendered = render_changes(
+			&repo,
+			&changes,
+			0,
+			false,
+			options.max_bytes,
+			options.max_input_bytes,
+			options.skip_large_files,
+		)?;
 		Ok(changes
 			.into_iter()
 			.zip(rendered)
@@ -316,13 +324,24 @@ impl GitRepo {
 }
 
 /// The revisions (or `--cached`) and pathspecs of a CLI diff over `options`.
-fn push_cli_diff_scope(args: &mut Vec<String>, options: &DiffOptions) {
+fn push_cli_diff_scope(
+	repo: &GitRepo,
+	args: &mut Vec<String>,
+	options: &DiffOptions,
+) -> Result<()> {
 	if let Some(base) = &options.base {
 		args.push("--end-of-options".to_owned());
 		args.push(base.clone());
 		if let Some(head) = &options.head {
 			args.push(head.clone());
 		}
+	} else if let Some(head) = &options.head
+		&& !options.cached
+	{
+		let empty_tree = gix::ObjectId::empty_tree(repo.gix_objects()?.object_hash()).to_string();
+		args.push("--end-of-options".to_owned());
+		args.push(empty_tree);
+		args.push(head.clone());
 	} else if options.cached {
 		args.push("--cached".to_owned());
 	}
@@ -330,6 +349,7 @@ fn push_cli_diff_scope(args: &mut Vec<String>, options: &DiffOptions) {
 	// ambiguous.
 	args.push("--".to_owned());
 	args.extend(options.files.iter().map(|file| literal_pathspec(file)));
+	Ok(())
 }
 
 fn parse_blob_id(id: Option<&str>) -> Result<Option<gix::ObjectId>> {
@@ -367,6 +387,12 @@ fn collect_changes(repo: &gix::Repository, options: &DiffOptions) -> Result<Vec<
 			return tree_changes(repo, Some(&old), Some(&new), &options.files);
 		}
 		return base_worktree_changes(repo, old.id, &options.files);
+	}
+	if let Some(head) = options.head.as_deref()
+		&& !options.cached
+	{
+		let new = revision_tree(repo, head)?;
+		return tree_changes(repo, None, Some(&new), &options.files);
 	}
 	if options.cached {
 		return cached_changes(repo, &options.files);
