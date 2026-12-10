@@ -76,6 +76,7 @@ const PYTHON_RESERVED_PRELUDE_EXPORTS: Record<string, true> = {
 	budget: true,
 	completion: true,
 	env: true,
+	functions: true,
 	judge: true,
 	judge_batch: true,
 	log: true,

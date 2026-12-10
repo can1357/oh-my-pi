@@ -40,6 +40,7 @@ import {
 	type RoleAssignments,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
+import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
 	ModelHubOptions,
@@ -312,6 +313,10 @@ export class ModelHubState {
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
+	/** The scope's rows on the current kind tab, before the query: what the frontier chart plots. */
+	#listedItems: ModelBrowserItem[] = [];
+	/** The frontier chart over `#listedItems`, rebuilt when they or the role assignments change. */
+	#frontier: { items: readonly ModelBrowserItem[]; roles: RoleAssignments; chart: FrontierChart } | undefined;
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
 	/** The rows view `#rolesRows` holds, and the one an assignment returns to: Roles or Task models. */
@@ -545,6 +550,25 @@ export class ModelHubState {
 	isBrowserView(entry: SidebarEntry): boolean {
 		if (this.#assigning !== null) return true;
 		return entry.kind === "recent" || entry.kind === "all" || (entry.kind === "provider" && !entry.locked);
+	}
+
+	/** The frontier chart over the listed models: one point per model with an Int score and a price. */
+	frontierChart(): FrontierChart {
+		const items = this.#listedItems;
+		const roles = this.#roles;
+		if (this.#frontier?.items !== items || this.#frontier.roles !== roles)
+			this.#frontier = { items, roles, chart: frontierChart(items, this.source, roles) };
+		return this.#frontier.chart;
+	}
+
+	/** A click on a frontier point: select the first of its model's routes the list shows (the query may hide some). */
+	selectFrontierPoint(pointId: string): void {
+		batch(() => {
+			if (this.#assignmentPending || this.#strip || !this.isBrowserView(this.activeEntry())) return;
+			const routes = this.frontierChart().routes.get(pointId) ?? [];
+			if (routes.some(route => this.browser.routePickerItem(route, false))) this.#focus = "list";
+			this.#bump();
+		});
 	}
 
 	visibleRoleIds(): string[] {
@@ -1096,11 +1120,11 @@ export class ModelHubState {
 
 	#applyModelKind(): void {
 		const kind = this.#modelKindTab;
-		this.browser.setItems(
+		this.#listedItems =
 			kind === "all"
 				? [...this.#candidateItems]
-				: this.#candidateItems.filter(item => modelKind(item.model) === kind),
-		);
+				: this.#candidateItems.filter(item => modelKind(item.model) === kind);
+		this.browser.setItems(this.#listedItems);
 	}
 
 	/** The rows of the showing rows view: the Roles tab's roles, or the per-call task models. */

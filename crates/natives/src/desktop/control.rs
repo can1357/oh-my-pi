@@ -41,9 +41,9 @@ pub(crate) use macos::{
 pub(crate) const DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 
 /// How long the user leaves the keyboard and pointer alone before a takeover
-/// brings its target in front of them (X11 and macOS), and leaves an app alone
-/// before a read of it shows what they left there (macOS).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// brings its target in front of them (X11, macOS and Windows), and leaves an
+/// app alone before a read of it shows what they left there (macOS).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) const USER_QUIET: Duration = Duration::from_secs(5);
 
 /// The refusal of a takeover whose user was still active shortly before the
@@ -296,6 +296,7 @@ thread_local! {
 	static CLEANUP: Cell<bool> = const { Cell::new(false) };
 	static FOCUS_RETURN: Cell<Option<DesktopFocusReturn>> = const { Cell::new(None) };
 	static TEXT_UNCONFIRMED: RefCell<Option<String>> = const { RefCell::new(None) };
+	static DRAG_NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
 	/// Whether an operation on this thread holds the input lease ([`InputLease`]).
 	static INPUT_HELD: Cell<bool> = const { Cell::new(false) };
 }
@@ -330,6 +331,20 @@ pub(crate) fn report_text_unconfirmed(reason: String) {
 /// thread, leaving none for the next.
 pub(crate) fn take_text_unconfirmed() -> Option<String> {
 	TEXT_UNCONFIRMED.take()
+}
+
+/// Records what the current drag found about its outcome that the caller
+/// should read: a value it was left at or set to that the drag alone does not
+/// show.
+#[cfg(target_os = "macos")]
+pub(crate) fn report_drag_note(note: String) {
+	DRAG_NOTE.set(Some(note));
+}
+
+/// Takes the drag note of the operation running on this thread, leaving none
+/// for the next.
+pub(crate) fn take_drag_note() -> Option<String> {
+	DRAG_NOTE.take()
 }
 
 pub(crate) struct OperationScope {
@@ -413,6 +428,14 @@ pub(crate) fn time_left() -> Option<Duration> {
 				.saturating_duration_since(Instant::now())
 				.saturating_sub(DEADLINE_MARGIN)
 		})
+}
+
+/// The operation's absolute cutoff, leaving time for its reply.
+#[cfg(target_os = "windows")]
+pub(crate) fn reply_deadline() -> Option<Instant> {
+	CURRENT
+		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))
+		.and_then(|deadline| deadline.checked_sub(DEADLINE_MARGIN))
 }
 
 /// [`check`] for a step that would send new input from inside [`cleanup`],

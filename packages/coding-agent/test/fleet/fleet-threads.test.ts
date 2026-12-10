@@ -23,7 +23,7 @@ import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
 import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
-import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
+import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetView, Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
@@ -131,12 +131,14 @@ function jobManager(initial: AsyncJob[] = []) {
 
 function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, ObservableSession> } = {}) {
 	const items = signal<readonly TrayItem[]>([]);
+	const fleetJobs = signal<readonly TrayJob[]>([]);
 	const rows: FleetRow[] = [];
 	const acts: [string, string][] = [];
 	const sessions = overrides.sessions ?? new Map<string, ObservableSession>();
 	const observerListeners = new Set<() => void>();
 	const threads = new FleetThreads({
 		items,
+		fleetJobs,
 		observers: {
 			getSession: id => sessions.get(id),
 			onChange: listener => {
@@ -145,9 +147,11 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 			},
 		},
 		jobs: () => undefined,
+		transcript: () => undefined,
 		toolCalls: () => [],
 		receipts: () => true,
 		record: row => rows.push(row),
+		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
 		now: () => 10_000,
 		...overrides,
@@ -155,7 +159,7 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 	const observed = () => {
 		for (const listener of observerListeners) listener();
 	};
-	return { threads, items, rows, acts, observed };
+	return { threads, items, fleetJobs, rows, acts, observed };
 }
 
 describe("unfolded agents", () => {
@@ -339,10 +343,55 @@ describe("mention marks", () => {
 
 	it("mark whole-word names of known agents and jobs, never Main or a short id", () => {
 		expect(fleetMarks("UxDialogs is editing; bg_4 failed. Main and Ux wait.", known)).toEqual([
-			{ t: "UxDialogs", href: "agent://UxDialogs", status: "running" },
-			{ t: "bg_4", href: "job://bg_4", status: "failed" },
+			{ t: "UxDialogs", from: 0, to: 9, href: "agent://UxDialogs", status: "running" },
+			{ t: "bg_4", from: 22, to: 26, href: "job://bg_4", status: "failed" },
 		]);
 		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
+	});
+
+	it("leave a job id that reads as a word unmarked, and mark one with a digit or a dash", () => {
+		const jobs = new Map([
+			["test", { kind: "job" as const, status: "done" as const }],
+			["test-1", { kind: "job" as const, status: "running" as const }],
+			["bun-test", { kind: "job" as const, status: "running" as const }],
+		]);
+		expect(fleetMarks("The test passes; test-1 and bun-test still run.", jobs)).toEqual([
+			{ t: "test-1", from: 17, to: 23, href: "job://test-1", status: "running" },
+			{ t: "bun-test", from: 28, to: 36, href: "job://bun-test", status: "running" },
+		]);
+	});
+
+	it("range each whole-word mention so a longer word holding the id stays prose", () => {
+		const agents = new Map([["run", { kind: "agent" as const, status: "done" as const }]]);
+		expect(fleetMarks("Still running; run finished, nothing left running.", agents)).toEqual([
+			{ t: "run", from: 15, to: 18, href: "agent://run", status: "done" },
+		]);
+	});
+
+	it("leave mentions in code, paths, URLs and links unmarked", () => {
+		const agents = new Map([["run", { kind: "agent" as const, status: "done" as const }]]);
+		const text = "`run`, npm/run, https://x.dev/run/, [run](agent://run) and\n```sh\nrun\n```\nrun ends.";
+		expect(fleetMarks(text, agents)).toEqual([
+			{
+				t: "run",
+				from: text.lastIndexOf("run ends"),
+				to: text.lastIndexOf("run ends") + 3,
+				href: "agent://run",
+				status: "done",
+			},
+		]);
+	});
+
+	it("mark a nested id once, as the longer id, and skip ranges another mark holds", () => {
+		const agents = new Map([
+			["Parent", { kind: "agent" as const, status: "running" as const }],
+			["Parent.Child", { kind: "agent" as const, status: "done" as const }],
+		]);
+		expect(fleetMarks("Parent.Child reported to Parent.", agents)).toEqual([
+			{ t: "Parent.Child", from: 0, to: 12, href: "agent://Parent.Child", status: "done" },
+			{ t: "Parent", from: 25, to: 31, href: "agent://Parent", status: "running" },
+		]);
+		expect(fleetMarks("see Parent.Child", agents, [{ t: "Parent.Child", from: 4, to: 16 }])).toBeUndefined();
 	});
 
 	it("follow the item's state, and keep a card that went at how its run ended", () => {
@@ -351,7 +400,7 @@ describe("mention marks", () => {
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {
 			const marks = computed(() => threads.marks("UxSettings finished the page"));
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "running" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
 			sessions.set("UxSettings", {
 				id: "UxSettings",
 				kind: "subagent",
@@ -361,7 +410,47 @@ describe("mention marks", () => {
 			});
 			// Its result reached the parent: the card goes, the chip reads done.
 			items.set([]);
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "done" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "done" }]);
+			dispose();
+		});
+	});
+
+	it("re-ask the tray when the shown transcript changes, where a thread unfolds", () => {
+		const transcript = signal(0);
+		let unfolds = false;
+		const { threads, items } = fleet({
+			transcript,
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(ref => canOpenThread(ref) || unfolds)),
+		});
+		items.set([agentItem("UxSettings", "running")]);
+		createRoot(dispose => {
+			const marks = computed(() => threads.marks("UxSettings finished the page"));
+			expect(marks()).toBeUndefined();
+			// The view swapped to a transcript holding its card.
+			unfolds = true;
+			transcript.set(1);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
+			dispose();
+		});
+	});
+
+	it("mark an item only while the tray can open its mention, re-asked as the job manager changes", () => {
+		const jobs = jobManager([job("bench-1", "running")]);
+		// The tray opens a job's mention while the job manager holds it (its sheet lists it).
+		const { threads, fleetJobs } = fleet({
+			jobs: () => jobs.manager,
+			openableMentions: refs => new Set([...refs].filter(ref => jobs.manager.getJob(ref))),
+		});
+		fleetJobs.set([{ ref: "bench-1", status: "running" }]);
+		createRoot(dispose => {
+			const marks = computed(() => threads.marks("bench-1 reports a regression"));
+			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "running" }]);
+			jobs.set([job("bench-1", "completed", { endTime: 2_000 })]);
+			fleetJobs.set([{ ref: "bench-1", status: "done" }]);
+			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "done" }]);
+			// Retention evicted it: its jobs sheet would say "no such job".
+			jobs.set([]);
+			expect(marks()).toBeUndefined();
 			dispose();
 		});
 	});
