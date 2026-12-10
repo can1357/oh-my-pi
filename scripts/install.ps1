@@ -15,7 +15,7 @@
 # -Ref takes any tag/commit/branch with -Source; binary installs take a release
 # tag (v<version>). Prebuilt binaries come from the build service
 # ($env:PI_BUILD_URL, default https://build.stencil.so) and are checked against
-# its sha256 before install.
+# the sha256 in the release's signed manifest (its signature verified) before install.
 #
 # -Uninstall removes omp: the binary this script installs (and the user PATH
 # entry it added), or the bun/npm global package. It keeps omp's state
@@ -279,6 +279,95 @@ function Install-ViaBun {
     Write-Host "Run 'omp' to get started!"
 }
 
+# Stencil Labs, Inc.'s release signing key (RSA modulus and exponent); the same
+# key omp pins (STENCIL_RELEASE_KEYS in packages/coding-agent/src/cli/build-manifest.ts).
+$StencilReleaseKeyModulus = "2TicY6aI2WCeyXRkWzQiGpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWbvVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0nKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9NeEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkSKM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1K94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6QDpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQc6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97"
+$StencilReleaseKeyExponent = "AQAB"
+
+# Lowest version a latest install accepts, so a compromised build service cannot
+# hand fresh installs an older (validly signed) release. Set by hand to the first
+# release with a signed manifest when that release ships (a placeholder until
+# then: nothing older is signed); after that scripts/release.ts raises it to the
+# newest release of an earlier minor line whenever it cuts a stable one.
+$OmpVersionFloor = "19.3.0"
+
+# The body of $Uri, read into memory and refused once it exceeds $Limit bytes,
+# so a hostile server cannot stream an unbounded file before the signature check.
+function Get-CappedBytes {
+    param([string]$Uri, [int]$Limit)
+    $Request = [System.Net.WebRequest]::Create($Uri)
+    $Request.Timeout = 60000
+    $Response = $Request.GetResponse()
+    try {
+        $Stream = $Response.GetResponseStream()
+        $Body = New-Object System.IO.MemoryStream
+        $Chunk = New-Object byte[] 8192
+        while (($Read = $Stream.Read($Chunk, 0, $Chunk.Length)) -gt 0) {
+            $Body.Write($Chunk, 0, $Read)
+            if ($Body.Length -gt $Limit) { throw "$Uri is larger than $Limit bytes" }
+        }
+        return , $Body.ToArray()
+    } finally {
+        $Response.Close()
+    }
+}
+
+# The sha256 the signed manifest of omp $Version lists for $FileName on
+# $Target, after checking the manifest's signature against the pinned key.
+# A non-empty $Channel must match the manifest's. Throws on any mismatch.
+function Get-SignedSha256 {
+    param([string]$Version, [string]$FileName, [string]$Target, [string]$Channel)
+    $Base = "$BuildUrl/web/omp/$Version"
+    $Manifest = Get-CappedBytes -Uri "$Base/omp-build-manifest.txt" -Limit 65536
+    $Signature = Get-CappedBytes -Uri "$Base/omp-build-manifest.txt.sig" -Limit 1024
+
+    $Context = [System.Text.Encoding]::UTF8.GetBytes("stencil.build-manifest.v1`n")
+    $Message = New-Object byte[] ($Context.Length + $Manifest.Length)
+    [System.Array]::Copy($Context, 0, $Message, 0, $Context.Length)
+    [System.Array]::Copy($Manifest, 0, $Message, $Context.Length, $Manifest.Length)
+    $KeyParameters = New-Object System.Security.Cryptography.RSAParameters
+    $KeyParameters.Modulus = [System.Convert]::FromBase64String($StencilReleaseKeyModulus)
+    $KeyParameters.Exponent = [System.Convert]::FromBase64String($StencilReleaseKeyExponent)
+    $Rsa = [System.Security.Cryptography.RSA]::Create()
+    try {
+        $Rsa.ImportParameters($KeyParameters)
+        $Valid = $Rsa.VerifyData(
+            $Message,
+            $Signature,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    } finally {
+        $Rsa.Dispose()
+    }
+    if (-not $Valid) { throw "The signed manifest of omp $Version does not verify with the release key" }
+
+    # One `key value...` line each, LF-terminated (packages/coding-agent/src/cli/build-manifest.ts);
+    # unknown keys are later additions and are skipped.
+    $Fields = @{}
+    $Sha256 = $null
+    foreach ($Line in [System.Text.Encoding]::ASCII.GetString($Manifest).Split("`n")) {
+        $Parts = $Line.Split(" ")
+        $Key = $Parts[0]
+        if ($Key -cin @("product", "version", "channel", "source")) {
+            if ($Fields.ContainsKey($Key)) { throw "The signed manifest of omp $Version has $Key twice" }
+            $Fields[$Key] = $Parts[1]
+        } elseif ($Key -ceq "file" -and $Parts.Count -eq 5 -and $Parts[3] -ceq $Target -and $Parts[4] -ceq $FileName) {
+            if ($Sha256) { throw "The signed manifest of omp $Version lists $FileName twice" }
+            $Sha256 = $Parts[1]
+        }
+    }
+    if ($Fields["product"] -cne "omp" -or $Fields["version"] -cne $Version) {
+        throw "The signed manifest is not for omp $Version"
+    }
+    if ($Channel -and $Fields["channel"] -cne $Channel) {
+        throw "The signed manifest of omp $Version is for the $($Fields["channel"]) channel, not $Channel"
+    }
+    if ("$Sha256" -cnotmatch '^[0-9a-f]{64}$') {
+        throw "The signed manifest of omp $Version lists no $FileName for $Target"
+    }
+    return $Sha256
+}
+
 function Install-Binary {
     if ($Ref) {
         if ($Ref -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') {
@@ -297,14 +386,28 @@ function Install-Binary {
         throw "Failed to resolve an omp build for $BuildTarget from ${ApiUrl}: $_"
     }
 
-    $Version = $Answer.build.version
-    $BinaryName = $Answer.file.name
-    $ExpectedSha256 = "$($Answer.file.sha256)".ToLowerInvariant()
+    $Version = "$($Answer.build.version)"
+    $BinaryName = "$($Answer.file.name)"
     $DownloadUrl = $Answer.download
-    if (-not $Version -or -not $BinaryName -or -not $DownloadUrl -or $ExpectedSha256 -notmatch '^[0-9a-f]{64}$') {
+    $ExpectedBinaryName = if ($BuildTarget -eq "windows-arm64") { "omp-windows-arm64.exe" } else { "omp-windows-x64.exe" }
+    if ($Version -cnotmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$' -or $BinaryName -cne $ExpectedBinaryName -or -not $DownloadUrl) {
         throw "Unexpected answer from $ApiUrl"
     }
-    Write-Host "Using version: $Version"
+    if ($Ref -and $Version -cne $RequestedVersion) {
+        throw "$ApiUrl answered version $Version, not $RequestedVersion"
+    }
+    if (-not $Ref -and [version]($Version -replace '[-+].*$', '') -lt [version]$OmpVersionFloor) {
+        throw "$ApiUrl answered $Version, older than this installer accepts ($OmpVersionFloor); refusing it"
+    }
+    # The build service is not trusted with the checksum: it comes from the
+    # release's signed manifest. Latest installs only accept a stable build.
+    $RequiredChannel = if ($Ref) { "" } else { "stable" }
+    try {
+        $ExpectedSha256 = Get-SignedSha256 -Version $Version -FileName $BinaryName -Target $BuildTarget -Channel $RequiredChannel
+    } catch {
+        throw "omp $Version has no valid release signature for $BinaryName ($BuildTarget); refusing to install it: $_"
+    }
+    Write-Host "Using version: $Version (signature verified)"
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 

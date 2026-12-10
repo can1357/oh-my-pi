@@ -19,7 +19,8 @@ set -e
 #                  $HOME/$PI_CONFIG_DIR) without asking
 #
 # Prebuilt binaries come from the build service (PI_BUILD_URL, default
-# https://build.stencil.so) and are checked against its sha256 before install.
+# https://build.stencil.so) and are checked against the sha256 in the release's
+# signed manifest (openssl verifies the signature) before install.
 
 REPO="can1357/oh-my-pi"
 PACKAGE="@oh-my-pi/pi-coding-agent"
@@ -256,6 +257,83 @@ json_file_object() {
     sed -n 's/.*"file"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p'
 }
 
+# Stencil Labs, Inc.'s release signing key; the same key omp pins
+# (STENCIL_RELEASE_KEYS in packages/coding-agent/src/cli/build-manifest.ts).
+STENCIL_RELEASE_KEY='-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2TicY6aI2WCeyXRkWzQi
+GpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWb
+vVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0
+nKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9N
+eEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkS
+KM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1
+K94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6Q
+DpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQ
+c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
+-----END PUBLIC KEY-----'
+
+# Lowest version a latest install accepts, so a compromised build service cannot
+# hand fresh installs an older (validly signed) release. Set by hand to the first
+# release with a signed manifest when that release ships (a placeholder until
+# then: nothing older is signed); after that scripts/release.ts raises it to the
+# newest release of an earlier minor line whenever it cuts a stable one.
+OMP_VERSION_FLOOR="19.3.0"
+
+# Whether version $1 is at least $2, comparing major.minor.patch numerically.
+version_at_least() {
+    old_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086 # split on dots on purpose
+    set -- ${1%%[-+]*} ${2%%[-+]*}
+    IFS=$old_ifs
+    [ "$1" -gt "$4" ] && return 0
+    [ "$1" -lt "$4" ] && return 1
+    [ "$2" -gt "$5" ] && return 0
+    [ "$2" -lt "$5" ] && return 1
+    [ "$3" -ge "$6" ]
+}
+
+# The sha256 the signed manifest of omp $1 lists for file $2 on target $3,
+# with channel $4 required when non-empty. Downloads the manifest and its
+# signature into directory $5 and checks the signature with openssl against
+# STENCIL_RELEASE_KEY; prints nothing (and fails) when anything does not match.
+signed_sha256() {
+    base="${BUILD_URL}/web/omp/$1"
+    # `head` caps what lands on disk even when the server sends no length; a
+    # failed or oversized download leaves nothing the signature check accepts.
+    curl -fsSL --connect-timeout 10 --max-time 60 "${base}/omp-build-manifest.txt" | head -c 65537 > "$5/manifest"
+    curl -fsSL --connect-timeout 10 --max-time 60 "${base}/omp-build-manifest.txt.sig" | head -c 1025 > "$5/signature"
+    [ "$(wc -c < "$5/manifest")" -le 65536 ] && [ "$(wc -c < "$5/signature")" -le 1024 ] || return 1
+    printf '%s\n' "$STENCIL_RELEASE_KEY" > "$5/key.pem"
+    { printf 'stencil.build-manifest.v1\n'; cat "$5/manifest"; } > "$5/message"
+    openssl dgst -sha256 -verify "$5/key.pem" -signature "$5/signature" "$5/message" >/dev/null 2>&1 || return 1
+    # One `key value…` line each, LF-terminated (packages/coding-agent/src/cli/build-manifest.ts);
+    # unknown keys are later additions and are skipped.
+    product="" version="" channel="" sha="" seen=""
+    # shellcheck disable=SC2034 # `file` lines carry the size in $b; the download check uses the hash
+    while IFS=' ' read -r key a b c d rest; do
+        case "$key" in
+            product | version | channel | source)
+                case "$seen " in *" $key "*) return 1 ;; esac
+                seen="$seen $key"
+                ;;
+        esac
+        case "$key" in
+            product) product=$a ;;
+            version) version=$a ;;
+            channel) channel=$a ;;
+            file)
+                if [ "$c" = "$3" ] && [ "$d" = "$2" ] && [ -z "$rest" ]; then
+                    [ -z "$sha" ] || return 1
+                    sha=$a
+                fi
+                ;;
+        esac
+    done < "$5/manifest"
+    [ "$product" = "omp" ] && [ "$version" = "$1" ] || return 1
+    [ -z "$4" ] || [ "$channel" = "$4" ] || return 1
+    printf '%s\n' "$sha"
+}
+
 # Hex sha256 of file "$1".
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -269,6 +347,10 @@ sha256_of() {
 install_binary() {
     if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
         echo "sha256sum or shasum is required to verify the downloaded binary"
+        exit 1
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "openssl is required to verify the release signature; install it, or use --source to install with bun"
         exit 1
     fi
 
@@ -295,6 +377,10 @@ install_binary() {
     fi
 
     TARGET="${PLATFORM}-${TARGET_ARCH}"
+    case "$PLATFORM" in
+        macos) EXPECTED_BINARY="omp-darwin-${ARCH}" ;;
+        *)     EXPECTED_BINARY="omp-${PLATFORM}-${ARCH}" ;;
+    esac
     if [ -n "$REF" ]; then
         if ! printf '%s\n' "$REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "Binary installs take a release tag (v<version>) for --ref, got: $REF"
@@ -316,21 +402,40 @@ install_binary() {
     VERSION=$(printf '%s\n' "$BUILD_JSON" | json_string version)
     FILE_JSON=$(printf '%s\n' "$BUILD_JSON" | json_file_object)
     BINARY=$(printf '%s\n' "$FILE_JSON" | json_string name)
-    EXPECTED_SHA256=$(printf '%s\n' "$FILE_JSON" | json_string sha256)
     # Go's JSON encoder writes `&` in the presigned URL as \u0026.
     DOWNLOAD_URL=$(printf '%s\n' "$BUILD_JSON" | json_string download | sed 's/\\u0026/\&/g')
-    if [ -z "$VERSION" ] || [ -z "$BINARY" ] || [ -z "$DOWNLOAD_URL" ] ||
-        ! printf '%s\n' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+    if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' ||
+        [ "$BINARY" != "$EXPECTED_BINARY" ] || [ -z "$DOWNLOAD_URL" ]; then
         echo "Unexpected answer from ${API_URL}"
         exit 1
     fi
-    echo "Using version: $VERSION"
+    if [ -n "$REF" ] && [ "$VERSION" != "${REF#v}" ]; then
+        echo "${API_URL} answered version ${VERSION}, not ${REF#v}"
+        exit 1
+    fi
+    if [ -z "$REF" ] && ! version_at_least "$VERSION" "$OMP_VERSION_FLOOR"; then
+        echo "${API_URL} answered ${VERSION}, older than this installer accepts (${OMP_VERSION_FLOOR}); refusing it"
+        exit 1
+    fi
+
+    # The build service is not trusted with the checksum: it comes from the
+    # release's signed manifest. Latest installs only accept a stable build.
+    VERIFY_DIR=$(mktemp -d)
+    DOWNLOAD_PATH=""
+    trap 'rm -rf "$VERIFY_DIR"; [ -z "$DOWNLOAD_PATH" ] || rm -f "$DOWNLOAD_PATH"' EXIT
+    REQUIRED_CHANNEL=""
+    [ -n "$REF" ] || REQUIRED_CHANNEL="stable"
+    EXPECTED_SHA256=$(signed_sha256 "$VERSION" "$BINARY" "$TARGET" "$REQUIRED_CHANNEL" "$VERIFY_DIR" || true)
+    if ! printf '%s\n' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "omp ${VERSION} has no valid release signature for ${BINARY} (${TARGET}); refusing to install it"
+        exit 1
+    fi
+    echo "Using version: $VERSION (signature verified)"
 
     mkdir -p "$INSTALL_DIR"
     # Download next to the destination and move it into place only once the
     # checksum matches, so a bad download never replaces a working omp.
     DOWNLOAD_PATH="${INSTALL_DIR}/.omp.download.$$"
-    trap 'rm -f "$DOWNLOAD_PATH"' EXIT
     echo "Downloading ${BINARY}..."
     curl -fsSL --connect-timeout 10 --speed-limit 1024 --speed-time 30 "$DOWNLOAD_URL" -o "$DOWNLOAD_PATH"
     ACTUAL_SHA256="$(sha256_of "$DOWNLOAD_PATH")"
