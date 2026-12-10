@@ -5,17 +5,27 @@ import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 
 const PNG = "iVBORw0KGgo=";
 /** A page's stand-in for an image it has not loaded: one flat grey as lossy WebP, a few levels uneven once decoded. */
-const GREY_WEBP = Buffer.from(
-	await new Bun.Image(
-		encodeRawPng(new Uint8Array(121 * 81 * 3).map((_, i) => (i % 3 === 2 ? 72 : 60)), 121, 81, 3),
-	)
-		.webp({ quality: 75 })
-		.bytes(),
-).toString("base64");
+const GREY_WEBP = await new Bun.Image(
+	encodeRawPng(
+		new Uint8Array(121 * 81 * 3).map((_, i) => (i % 3 === 2 ? 72 : 60)),
+		121,
+		81,
+		3,
+	),
+)
+	.webp({ quality: 75 })
+	.toBase64();
 /** The 1×1 transparent GIF lazy-loading pages show until a picture loads. */
 const SPACER_GIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 /** 2×1, black then white. */
 const TWO_COLOR_PNG = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+/** 4×4 grey at level 128 crossed by a line at 136: faint, but drawn. */
+const FAINT_PNG = encodeRawPng(
+	new Uint8Array(4 * 4 * 3).map((_, i) => (i >= 24 && i < 36 ? 136 : 128)),
+	4,
+	4,
+	3,
+).toString("base64");
 /** A 1×1 GIF of two frames, black then white: its decoded first frame alone is one colour. */
 const BLINK_GIF = Buffer.concat([
 	Buffer.from("GIF89a"),
@@ -77,10 +87,18 @@ describe("withoutBlankImages", () => {
 		["a lossy grey placeholder", image("image/webp", GREY_WEBP), false],
 		["a transparent spacer", image("image/gif", SPACER_GIF), false],
 		["a two-colour picture", image("image/png", TWO_COLOR_PNG), true],
+		["a faint line on grey", image("image/png", FAINT_PNG), true],
 		["an animation whose first frame is one colour", image("image/gif", BLINK_GIF), true],
 	])("%s: kept %p", async (_name, picture, kept) => {
 		expect(await withoutBlankImages(["before\n", picture, "\nafter"])).toEqual(
 			kept ? { parts: ["before\n", picture, "\nafter"], blank: 0 } : { parts: ["before\n\nafter"], blank: 1 },
 		);
+	});
+
+	it("drops only the line breaks a leading placeholder leaves, keeping the indent after them", async () => {
+		expect(await withoutBlankImages([image("image/webp", GREY_WEBP), "\n\n    indented()\n  next"])).toEqual({
+			parts: ["    indented()\n  next"],
+			blank: 1,
+		});
 	});
 });

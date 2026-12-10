@@ -3240,6 +3240,11 @@ export class InputController {
 			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
 			const { parts, blank } =
 				parsed.richText === undefined ? await withoutBlankImages(parsed) : { parts: parsed, blank: 0 };
+			// Esc or Ctrl+C while the images were checked cancels the paste before any of it lands.
+			if (hold.signal.aborted) {
+				this.ctx.showStatus("Paste cancelled");
+				return;
+			}
 			if (blank > 0) this.ctx.showStatus(`Left out ${blank} blank placeholder image${blank === 1 ? "" : "s"}`);
 			const images = parts.filter((part): part is ImageContent => typeof part !== "string");
 			if (images.length === 0) {
@@ -3252,9 +3257,7 @@ export class InputController {
 				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
 				const lineCount = text.split("\n").length;
 				if (collapsesPaste(text) && this.#largePasteOpensMenu(lineCount)) {
-					// The menu takes the keys that follow.
-					hold.release();
-					await this.#pasteLargeRichText(text, lineCount, images);
+					await this.#pasteLargeRichText(text, lineCount, images, hold);
 					return;
 				}
 			}
@@ -3273,24 +3276,29 @@ export class InputController {
 	/**
 	 * A rich paste whose text reaches the large-paste menu: one decision covers all of it, each
 	 * image marked `[image N]` where it stood (a saved file keeps the order), and the images follow
-	 * as chips in that order. A pasted secret is protected first, as in a text paste.
+	 * in the composer as chips, in that order. Composer input waits until they are in the draft, as
+	 * for a protected paste, while the menu (after a pasted secret's prompt) takes keys.
 	 */
-	async #pasteLargeRichText(text: string, lineCount: number, images: readonly ImageContent[]): Promise<void> {
-		const decide = async (content: RichText) => {
-			await this.presentLargePasteMenu(content, lineCount);
-			await this.#pasteImageIntoFocus(sink =>
-				Promise.all(images.map(image => sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`))),
-			);
-		};
-		const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
-		if (spans.length === 0) {
-			await decide(text);
-			return;
-		}
+	async #pasteLargeRichText(
+		text: string,
+		lineCount: number,
+		images: readonly ImageContent[],
+		hold: PasteHold,
+	): Promise<void> {
 		await this.#duringProtectedPaste(async () => {
+			hold.release();
 			const sessionId = this.ctx.session.sessionId;
-			const rich = await this.#namePastedSecrets(text, spans);
-			if (this.ctx.session.sessionId === sessionId) await decide(rich);
+			const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
+			const content = spans.length > 0 ? await this.#namePastedSecrets(text, spans) : text;
+			if (this.ctx.session.sessionId !== sessionId) return;
+			await this.presentLargePasteMenu(content, lineCount);
+			// The composer that took the text, not whatever holds focus once the menu closes.
+			await this.#trackImagePaste(chips => {
+				const sink = this.#editorImageSink(chips);
+				return Promise.all(
+					images.map(image => sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`)),
+				);
+			});
 		});
 	}
 
