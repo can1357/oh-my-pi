@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { amdTokenLabModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { listFetch, spec, withTempDir } from "./helpers/ucatalog2";
@@ -94,6 +94,15 @@ describe("AMD Token Lab provider support", () => {
 			contextWindow: 1048576,
 			maxTokens: null,
 		});
+	});
+
+	// A zero rate card with no declared status reads as an unknown price, which cheapest-model
+	// selection skips; the provider rule declares these rows free, discovered ids included.
+	test("seeded and newly discovered models are priced as free, not unknown", async () => {
+		expect(getModelPricingStatus(getBundledModel("amd-tokenlab", "DeepSeek-V4.1-Flash"))).toBe("free");
+		const { models } = await discover([row("Future-Model")]);
+		const discovered = models.find(model => model.id === "Future-Model");
+		expect(discovered && getModelPricingStatus(discovered)).toBe("free");
 	});
 
 	// `architecture.input_modalities` decides image input; the seed fills in only when the row omits it.

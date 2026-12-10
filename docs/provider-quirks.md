@@ -2414,7 +2414,7 @@ AMD Token Lab is the AMD AI Developer Program's free inference service: OpenAI-c
 - The roster also lists aux-router rows (`Clef`, `d3`, `d3-flash`) whose only output modality is `decision`; the discovery filter drops rows that write no text.
 - Reasoning streams back on the message `reasoning` field; DeepSeek tool-call turns replayed with `reasoning_content` are accepted.
 - Every served model takes `reasoning_effort` and `none` disables reasoning (`reasoning_tokens: 0`), so thinking-off sends `none` (`reasoning-disable-mode "none-effort"`). Qwen3.8 27B accepts only `none`, `low`, `medium`, and `xhigh` (`high` answers 400) and is pinned to `reasoning_effort` rather than Qwen's `enable_thinking`. DeepSeek keeps the lineage's low/high/max ladder; Gemma 4 and MiniCPM get low/medium/high.
-- All rows are priced at 0.
+- All rows are priced at 0 and declared free (`pricing-status "free"` at the provider root, so ids discovery adds later are free too); cheapest-model selection, such as the image-description fallback, treats them as priced rather than unknown.
 
 ### Auth & usage
 

@@ -73,6 +73,10 @@ provider "amd-tokenlab" {
 		}
 	}
 
+	// Every served model is free, including ids discovery adds later: a zero
+	// rate card is a real price, not an unknown one, so these rows can win
+	// cheapest-model selection (e.g. the image-description fallback).
+	pricing-status "free"
 	thinking-mode "effort"
 
 	// Every served model takes OpenAI `reasoning_effort`, and `none` turns
