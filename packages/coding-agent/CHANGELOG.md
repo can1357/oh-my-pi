@@ -20,6 +20,8 @@
 - Enable `providers.webSearchProviderChoice` to let the model select a configured search engine for each `web_search` call. If the selected engine fails, the call reports the failure instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix)).
 - Inspect the shared context given to newly spawned subagents by expanding it above their assignments.
 - Follow running `/tan` tangents in live Tern cards without interrupting the main conversation. Cards show current activity, then the full report with duration, token usage, and cost. Click a card header to message the tangent directly; its reply appears in a separate card without waking the main agent.
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Changed
 

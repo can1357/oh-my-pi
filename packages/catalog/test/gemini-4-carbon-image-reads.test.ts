@@ -5,9 +5,9 @@ import { getBundledModel } from "../src/models";
 describe("Gemini 4 Carbon snapcompact-image-reads", () => {
 	test("opts Google AI Ultra Gemini 4 Carbon in without opting sibling models or unmeasured hosts in", () => {
 		expect(resolveCatalogPolicy(getBundledModel("google-ai-ultra", "gemini-4-carbon")).snapcompactImageReads).toBe(
-			true,
+			"catalog-endpoint",
 		);
-		// Sibling models, prefixed ids carrying "carbon", and unmeasured routes stay opted out.
+		// Sibling models, prefixed Carbon ids, and unmeasured routes stay opted out.
 		for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"] as const) {
 			expect(resolveCatalogPolicy(getBundledModel("google-ai-ultra", id)).snapcompactImageReads).toBeUndefined();
 		}
@@ -15,7 +15,7 @@ describe("Gemini 4 Carbon snapcompact-image-reads", () => {
 			resolveCatalogPolicy({
 				api: "google-interactions",
 				provider: "google-ai-ultra",
-				id: "acme-carbon/gemini-4-neon",
+				id: "acme/gemini-4-carbon",
 			}).snapcompactImageReads,
 		).toBeUndefined();
 		expect(
