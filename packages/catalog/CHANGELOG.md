@@ -26,6 +26,7 @@
 - DeepSeek's `deepseek-flash` now shows the intelligence score of the DeepSeek-V4.1-Flash-1017 model it serves in the model picker and frontier chart.
 - DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart.
 - Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score.
+- Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score.
 
 ## [19.4.10] - 2026-12-09
 
