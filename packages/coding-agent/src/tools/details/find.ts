@@ -92,5 +92,7 @@ export interface FindToolDetails {
 	cwd: string;
 	/** Display form of the searched directory or file when narrower than cwd. */
 	scopePath?: string;
+	/** Git revision searched via `rev` parameter, when searching historical tree objects. */
+	rev?: string;
 	meta?: OutputMeta;
 }

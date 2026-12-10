@@ -8,11 +8,12 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { FindToolDetails } from "../details/find";
-import { earlierCalls, OBSERVED_BY } from "../earlier-calls";
+import { earlierCalls, fileOrder, OBSERVED_BY } from "../earlier-calls";
 import { ToolError } from "../tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sessionResolveContext } from "../../internal-urls/context";
 import { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+import { rejectNonLocalPathsForRev, resolveGitRev } from "../git-rev";
 import {
 	type JudgeDeps,
 	judgeGateOpen,
@@ -44,6 +45,7 @@ const findSchema = type({
 	query: "string",
 	grep_keywords: "string[]",
 	"path?": "string",
+	"rev?": "string",
 });
 
 export type FindToolInput = typeof findSchema.infer;
@@ -81,13 +83,27 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly approval = searchPathTier;
 	/** `always-ask-cached` keys: the tree (or file) it searches, as `grep` reports one. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const root = (args as { path?: string } | null | undefined)?.path;
-		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
+		const a = args as { path?: string; rev?: unknown } | null | undefined;
+		const root = a?.path;
+		const forGitRev = typeof a?.rev === "string" && a.rev.trim().length > 0;
+		return searchApprovalCacheTargets(
+			root ? [root] : [],
+			this.session.cwd,
+			entry => entry,
+			undefined,
+			undefined,
+			forGitRev,
+		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const a = args as { query?: unknown; path?: unknown } | null | undefined;
+		const a = args as { query?: unknown; path?: unknown; rev?: unknown } | null | undefined;
 		const root = typeof a?.path === "string" ? [a.path] : [];
-		return searchApprovalDetails(this.session.cwd, root, { label: "Query", value: a?.query });
+		return searchApprovalDetails(
+			this.session.cwd,
+			root,
+			{ label: "Query", value: a?.query },
+			typeof a?.rev === "string" ? a.rev : undefined,
+		);
 	};
 	readonly loadMode = "essential";
 	readonly label = "Find";
@@ -105,19 +121,28 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier =
+			params.rev !== undefined
+				? earlierCalls(context, signal, fileOrder("read", []))
+				: earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");
 		const cwd = this.session.cwd;
 		const rawScopeInput = params.path === undefined ? "" : normalizePathLikeInput(params.path);
+		const gitRev = params.rev !== undefined ? await resolveGitRev(this.session, params.rev, signal) : undefined;
+		if (gitRev && rawScopeInput) {
+			rejectNonLocalPathsForRev([rawScopeInput]);
+		}
 		// Host paths stay native; internal URLs (`local://`, `omp://`, …) are
 		// listed, scanned, and read in place through the URL filesystem.
-		const filesystem = new InternalUrlFilesystem({
-			context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
-			tier: resolveToolTier(this, params),
-		});
-		const root = await resolveSearchRoot(filesystem, rawScopeInput, cwd);
+		const filesystem = gitRev
+			? undefined
+			: new InternalUrlFilesystem({
+					context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
+					tier: resolveToolTier(this, params),
+				});
+		const root = await resolveSearchRoot(gitRev ? gitRev.scopeFs : filesystem!, rawScopeInput, cwd);
 		const scopePath =
 			root.path === path.resolve(cwd)
 				? undefined
@@ -152,6 +177,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			result = await runCascade({
 				root,
 				filesystem,
+				gitRev,
 				query,
 				extraKeywords: params.grep_keywords,
 				judge,
@@ -216,6 +242,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			elapsedMs,
 			cwd,
 			scopePath,
+			...(gitRev ? { rev: gitRev.rev } : {}),
 		};
 		const where = scopePath === undefined ? "" : ` in ${scopePath}`;
 		const out: string[] = [];

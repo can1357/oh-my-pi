@@ -1,1 +1,2 @@
 git:// overview (HEAD, working tree, branches, tags, commits); git://status (working-tree buckets); git://log[/<rev>|<a..b>] (?limit=&path=&grep=); git://diff[/staged|/unstaged|<base>|<a..b>|<a…b>] and git://commit/<rev> (?stat=1&path=, patches >64 KiB spill to local://<N>.log); git://branch/<name>; git://tag/<name>; git://show/<rev>:<path> (file or dir at a revision, path from repo root).
+To browse, read, or search files at a git revision, pass `rev` to `grep`, `glob`, `ast_grep`, or `find`.
