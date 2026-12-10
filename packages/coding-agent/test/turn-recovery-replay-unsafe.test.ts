@@ -154,6 +154,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
+		compactForTargetModel: async () => false,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,

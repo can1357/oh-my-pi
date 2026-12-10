@@ -921,6 +921,19 @@ export const cfgRetryModelFallback = register({
 	},
 });
 
+export const cfgRetryCompactBeforeFallback = register({
+	id: "retry.compactBeforeFallback",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Compact Before Smaller Fallback",
+		description:
+			"Compact before retrying on a smaller model or restoring a smaller primary, and switch only if the conversation fits. Requires Auto-Compact.",
+	},
+});
+
 export const cfgRetryFallbackOn = register({
 	id: "retry.fallbackOn",
 	type: "enum",

@@ -66,6 +66,8 @@ export interface ActiveRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+	/** A smaller primary already got a compaction attempt on this fallback. */
+	revertCompactionAttempted?: boolean;
 }
 
 /** Model a session's produced work is attributed to. */
