@@ -6,8 +6,13 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
-const gitInitHelp = await $`git init -h`.quiet().nothrow().text();
-const supportsReftable = gitInitHelp.includes("--ref-format");
+// The help-text grep false-positives: git 2.44 lists --ref-format but rejects `reftable`
+// (reftable arrived in 2.45). Probe the operation itself instead.
+const reftableProbeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reftable-probe-"));
+const supportsReftable =
+	(await $`git init --ref-format=reftable --initial-branch=main`.cwd(reftableProbeDir).quiet().nothrow()).exitCode ===
+	0;
+await removeWithRetries(reftableProbeDir).catch(() => {});
 
 describe.skipIf(!supportsReftable)("git reftable support", () => {
 	let sharedRepoDir: string;
