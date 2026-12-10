@@ -15,7 +15,7 @@
     },
     "packages/agent": {
       "name": "@oh-my-pi/pi-agent-core",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/pi-ai": "catalog:",
         "@oh-my-pi/pi-catalog": "catalog:",
@@ -34,7 +34,7 @@
     },
     "packages/ai": {
       "name": "@oh-my-pi/pi-ai",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-catalog": "catalog:",
@@ -68,7 +68,7 @@
     },
     "packages/catalog": {
       "name": "@oh-my-pi/pi-catalog",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-utils": "catalog:",
@@ -81,7 +81,7 @@
     },
     "packages/coding-agent": {
       "name": "@oh-my-pi/pi-coding-agent",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "bin": {
         "omp": "src/cli.ts",
       },
@@ -160,7 +160,7 @@
     },
     "packages/mnemopi": {
       "name": "@oh-my-pi/pi-mnemopi",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "bin": {
         "mnemopi": "src/cli.ts",
       },
@@ -186,7 +186,7 @@
     },
     "packages/natives": {
       "name": "@oh-my-pi/pi-natives",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "devDependencies": {
         "@napi-rs/cli": "catalog:",
         "@types/bun": "catalog:",
@@ -200,7 +200,7 @@
     },
     "packages/omptype": {
       "name": "@oh-my-pi/omptype",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "devDependencies": {
         "@sinclair/typebox": "^0.34.0",
         "@types/bun": "catalog:",
@@ -208,7 +208,7 @@
     },
     "packages/snapcompact": {
       "name": "@oh-my-pi/snapcompact",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-ai": "catalog:",
@@ -223,7 +223,7 @@
     },
     "packages/stats": {
       "name": "@oh-my-pi/omp-stats",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "bin": {
         "omp-stats": "./src/index.ts",
       },
@@ -243,7 +243,7 @@
     },
     "packages/tui": {
       "name": "@oh-my-pi/pi-tui",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/pi-natives": "catalog:",
         "@oh-my-pi/pi-utils": "catalog:",
@@ -275,7 +275,7 @@
     },
     "packages/utils": {
       "name": "@oh-my-pi/pi-utils",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "dependencies": {
         "@oh-my-pi/omptype": "catalog:",
         "@oh-my-pi/pi-natives": "catalog:",
@@ -286,7 +286,7 @@
     },
     "packages/wire": {
       "name": "@oh-my-pi/pi-wire",
-      "version": "19.4.11-canary.1",
+      "version": "19.4.11",
       "devDependencies": {
         "@types/bun": "catalog:",
       },
@@ -316,18 +316,18 @@
     "@babel/traverse": "^8.1.3",
     "@babel/types": "^8.1.3",
     "@napi-rs/cli": "3.11.1",
-    "@oh-my-pi/omp-stats": "19.4.11-canary.1",
-    "@oh-my-pi/omptype": "19.4.11-canary.1",
-    "@oh-my-pi/pi-agent-core": "19.4.11-canary.1",
-    "@oh-my-pi/pi-ai": "19.4.11-canary.1",
-    "@oh-my-pi/pi-catalog": "19.4.11-canary.1",
-    "@oh-my-pi/pi-coding-agent": "19.4.11-canary.1",
-    "@oh-my-pi/pi-mnemopi": "19.4.11-canary.1",
-    "@oh-my-pi/pi-natives": "19.4.11-canary.1",
-    "@oh-my-pi/pi-tui": "19.4.11-canary.1",
-    "@oh-my-pi/pi-utils": "19.4.11-canary.1",
-    "@oh-my-pi/pi-wire": "19.4.11-canary.1",
-    "@oh-my-pi/snapcompact": "19.4.11-canary.1",
+    "@oh-my-pi/omp-stats": "19.4.11",
+    "@oh-my-pi/omptype": "19.4.11",
+    "@oh-my-pi/pi-agent-core": "19.4.11",
+    "@oh-my-pi/pi-ai": "19.4.11",
+    "@oh-my-pi/pi-catalog": "19.4.11",
+    "@oh-my-pi/pi-coding-agent": "19.4.11",
+    "@oh-my-pi/pi-mnemopi": "19.4.11",
+    "@oh-my-pi/pi-natives": "19.4.11",
+    "@oh-my-pi/pi-tui": "19.4.11",
+    "@oh-my-pi/pi-utils": "19.4.11",
+    "@oh-my-pi/pi-wire": "19.4.11",
+    "@oh-my-pi/snapcompact": "19.4.11",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/context-async-hooks": "3.1.1",
     "@opentelemetry/exporter-logs-otlp-proto": "^0.301.2",
