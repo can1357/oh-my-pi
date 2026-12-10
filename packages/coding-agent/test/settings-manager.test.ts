@@ -38,7 +38,6 @@ import {
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
-	cfgProvidersWebSearchExclude,
 	cfgRetryFallbackChains,
 	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
@@ -284,7 +283,7 @@ const migrationCases: MigrationCase[] = [
 		{ providers: { webSearchOrder: ["exa"] }, "providers.webSearchOrder": ["gemini"] },
 		{ modelRoles: { web: webExaCandidates[0] }, "retry.fallbackChains": { web: webExaCandidates.slice(1) } },
 	],
-	// Legacy defaults are dropped without materializing kind roles; the live `webSearchExclude` keeps its explicit `[]`.
+	// Legacy defaults are dropped without materializing kind roles.
 	[
 		{
 			providers: {
@@ -304,7 +303,7 @@ const migrationCases: MigrationCase[] = [
 			stt: { modelName: "parakeet" },
 		},
 		{ modelRoles: {}, "retry.fallbackChains": {} },
-		{ modelRoles: undefined, retry: undefined, providers: { webSearchExclude: [] }, stt: undefined },
+		{ modelRoles: undefined, retry: undefined, providers: undefined, stt: undefined },
 	],
 ];
 
@@ -1271,8 +1270,12 @@ describe("Settings", () => {
 					"web/tavily",
 				]),
 			),
-			// Live: only filters web_search at query time, never materializes a chain.
-			["providers.webSearchExclude", ["xai", "public"], {}, {}],
+			chainCase(
+				"providers.webSearchExclude",
+				["xai", "public"],
+				"web",
+				MODEL_PRIO.web.filter(selector => selector !== "web/public"),
+			),
 			["providers.webSearchGeminiModel", "gemini-custom", {}, {}],
 			chainCase(
 				"providers.imageOrder",
@@ -1315,10 +1318,7 @@ describe("Settings", () => {
 				expect(saved.modelRoles ?? {}).toEqual(expectedRoles);
 				expect((saved.retry as Record<string, unknown> | undefined)?.fallbackChains ?? {}).toEqual(expectedChains);
 				expect(Object.hasOwn(saved, legacyPath)).toBe(false);
-				// `webSearchExclude` also stays a live setting (normalized to the nested form).
-				const keptNested = legacyPath === "providers.webSearchExclude";
-				expect((saved[root] as Record<string, unknown> | undefined)?.[key]).toEqual(keptNested ? value : undefined);
-				if (keptNested) expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(value as string[]);
+				expect(Object.hasOwn((saved[root] as Record<string, unknown> | undefined) ?? {}, key)).toBe(false);
 			}
 		});
 
@@ -1379,36 +1379,6 @@ describe("Settings", () => {
 				memory: "local/lfm2-1.2b,custom/memory",
 			});
 			expect(cfgRetryFallbackChains.get(settings)).toEqual(chains);
-		});
-
-		it.each([
-			["project settings.json", {}],
-			["a runtime override", { overrides: { "providers.webSearchExclude": ["brave"] } }],
-		] as const)("keeps the global web role when %s sets only webSearchExclude", async (source, options) => {
-			await writeSettings({ modelRoles: { web: "web/kagi" }, retry: { fallbackChains: { web: [] } } });
-			if (source === "project settings.json") {
-				await Bun.write(projectSettingsJson(), JSON.stringify({ providers: { webSearchExclude: ["brave"] } }));
-			}
-
-			const settings = await init(options);
-
-			expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(["brave"]);
-			expect(cfgModelRoles.get(settings)).toEqual({ web: "web/kagi" });
-			expect(cfgRetryFallbackChains.get(settings)).toEqual({ web: [] });
-		});
-
-		it.each([
-			["project settings.json", {}],
-			["a runtime override", { overrides: { "providers.webSearchExclude": [] } }],
-		] as const)("lets %s clear an inherited webSearchExclude with []", async (source, options) => {
-			await writeSettings({ providers: { webSearchExclude: ["brave"] } });
-			if (source === "project settings.json") {
-				await Bun.write(projectSettingsJson(), JSON.stringify({ providers: { webSearchExclude: [] } }));
-			}
-
-			const settings = await init(options);
-
-			expect(cfgProvidersWebSearchExclude.get(settings)).toEqual([]);
 		});
 	});
 
