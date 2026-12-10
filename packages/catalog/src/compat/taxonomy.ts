@@ -506,14 +506,14 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 }
 
 /**
- * Strips a declared reference-only trailing marker (`:tee`, `-tee`, `-maas`)
- * from a wire identifier, returning the id of the model it serves. Only for
- * lookups that already treat the marked row as that model (bundled metadata,
- * catalog metrics, the frontier chart); canonical coalescing keeps it apart.
+ * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves, so the
+ * frontier chart plots that route as the model. Reference-only markers outside
+ * that set (`-search`) name a distinct model and stay on their own point.
  */
-export function referenceMarkerPlain(wireModel: string): string | undefined {
+export function frontierMarkerPlain(wireModel: string): string | undefined {
 	const lower = wireModel.toLowerCase();
-	for (const marker of rules.taxonomy.discovery.referenceOnlyTrailingMarkers) {
+	for (const marker of rules.taxonomy.discovery.frontierTrailingMarkers) {
 		const split = wireModel.length - marker.length - 1;
 		if (split <= 0 || !lower.endsWith(marker)) continue;
 		const separator = wireModel[split];
