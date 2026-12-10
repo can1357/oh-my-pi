@@ -16,6 +16,9 @@
 
 ### Changed
 
+- Prompt-cache warming now refreshes only where the provider's endpoint has a known cheap refresh: first-party Anthropic pre-warms (`max_tokens: 0`) and Amazon Bedrock Converse replays under a one-token cap. OpenRouter (which bills a cancelled replay in full), gateways and proxies, Factory Droid, and Bedrock's Anthropic Messages routes now let the entry expire, and an Anthropic endpoint that rejects the pre-warm stops warming instead of replaying.
+- A model with no declared prompt-cache lifetime is now assumed to keep entries for 5 minutes: the `cache` status marker shows when they expire, and a cold resume compacts once that has passed.
+- Anthropic cache keepalive (`providers.anthropic.cacheKeepalive`) is now on by default for Claude subscriptions. While it renews the cache, the `cache` marker shows it warm, omp sends no refreshes of its own, and returning to the session does not compact a cache it kept alive.
 - Compaction labels now name the method that ran, use your emoji or Nerd Font symbols, and mark a cold resume with a snowflake (`[cold]` in ASCII).
 - Removed the “Carry Foreign Reasoning to Claude” setting. Tool results no longer include notes taken from another model’s reasoning.
 - Archived reasoning stays out of Claude's history and archive tools, and out of recorded-session display snapshots built by tool-run SDK profilers. The saved transcript and native reasoning replay are unchanged.

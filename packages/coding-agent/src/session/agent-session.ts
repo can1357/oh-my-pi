@@ -577,6 +577,7 @@ import {
 	observedPromptCacheTier,
 	type PromptCacheChange,
 	type PromptCacheEntry,
+	promptCacheTtlMs,
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
@@ -7489,8 +7490,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * What the next request finds in the prompt cache at `nowMs`. Undefined
-	 * without a warmer (side sessions), a reply that used the cache, or a
-	 * declared lifetime for the entry's tier on a provider that expires entries.
+	 * without a warmer (side sessions) or a reply that used the cache.
 	 * `nextTokens` is the next request's context size when the caller already
 	 * counted it (the status line); otherwise it is counted here.
 	 */
@@ -7546,7 +7546,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tier =
 			observedPromptCacheTier(reply.usage) ?? requestedTier ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return undefined;
-		const seconds = model.promptCache?.[tier];
 		const current = this.model;
 		let change: ObservedPromptCacheEntry["change"];
 		if (current?.provider !== model.provider || current.id !== model.id) {
@@ -7563,7 +7562,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model,
 			tier,
 			touchedAt: Math.max(reply.timestamp, observed.warmedAt),
-			ttlMs: seconds === undefined ? undefined : seconds * 1000,
+			ttlMs: promptCacheTtlMs(model, tier),
 			change,
 			refreshMissed: observed.refreshMissed,
 			promptTokens: promptTokensOf(reply.usage),

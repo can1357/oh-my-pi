@@ -8,6 +8,7 @@
 
 ### Added
 
+- `claudeCacheKeepaliveHeldUntil(sessionId, requestId)` reports until when a live Anthropic cache keepalive record for that request holds its prompt cache.
 - Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
 
 ### Fixed
