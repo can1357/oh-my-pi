@@ -5,7 +5,7 @@
  * family, blended list price, intelligence and speed, and the roles each model holds.
  */
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { billingVariantPlain, referenceMarkerPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { billingVariantPlain, frontierMarkerPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	bareModelId,
 	buildModelProviderPriorityRank,
@@ -136,8 +136,8 @@ function modelStem(item: ModelBrowserItem): { stem: string; variant: boolean } {
 	// Bedrock's `deepseek.r1` names the model after the vendor: `deepseek-r1`, as everyone else writes it.
 	if (vendor && !REGIONS[vendor] && !stem.startsWith(vendor) && !/^[a-z]{3}/.test(stem)) stem = `${vendor}-${stem}`;
 	stem = stem.replace(VERSION_TAIL, "");
-	// Reference-only markers (`:tee`, `-TEE`, `-maas`) name a route of the model the catalog already scores the row as.
-	stem = referenceMarkerPlain(stem) ?? stem;
+	// Frontier-fold markers (`:tee`, `-TEE`, `-maas`) name a route of the model the catalog already scores the row as.
+	stem = frontierMarkerPlain(stem) ?? stem;
 	stem = stem.replace(COLON_TAG, "").replace(/:/g, "-");
 	for (;;) {
 		let plain = stem.replace(SNAPSHOT_TAIL, "");
