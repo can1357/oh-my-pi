@@ -5,12 +5,6 @@
 ### Fixed
 
 - Google AI Ultra sessions now keep up to 200 images per request and full 80-frame snapcompact archives at their measured 1,089-token per-image billing rate ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz))
-- DeepSeek's `deepseek-flash` now shows the intelligence score of the DeepSeek-V4.1-Flash-1017 model it serves in the model picker and frontier chart.
-- DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart.
-- Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score.
-- Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score.
-- OpenRouter and Kilo `:tee` models now show the intelligence score of the model they serve.
-- Google Vertex AI `-maas` open models now show the intelligence score of the model they serve.
 - DeepSeek's `deepseek-flash` and its retired `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names now show the intelligence score of the DeepSeek-V4.1-Flash-1017 model they serve in the model picker and frontier chart ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Verda's `deepseek-4-1-flash-1017` now shows its DeepSeek-V4.1-Flash-1017 intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
 - Kimi Code's `k3.1-pro` now shows the Kimi K3.1 Pro intelligence score ([#22431](https://github.com/can1357/oh-my-pi/pull/22431) by [@wolfiesch](https://github.com/wolfiesch)).
