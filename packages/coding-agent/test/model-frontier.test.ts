@@ -136,6 +136,13 @@ describe("frontierModels", () => {
 		expect(keys("amazon-bedrock/us.deepseek.r1-v1:0", "deepinfra/deepseek-ai/deepseek-r1")).toEqual(["deepseek-r1"]);
 		expect(keys("relay/deepseek-v4-pro-20260423-thinking", "deepseek/deepseek-v4-pro")).toEqual(["deepseek-v4-pro"]);
 		expect(keys("openrouter/openai/gpt-5.5:batch", "openai/gpt-5.5")).toEqual(["gpt-5-5"]);
+		expect(keys("openrouter/qwen/qwen4-35b-a3b:tee", "openrouter/qwen/qwen4-35b-a3b")).toEqual(["qwen4-35b-a3b"]);
+		expect(
+			keys(
+				"google-vertex/deepseek-ai/deepseek-v4.1-flash-1017-maas",
+				"deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+			),
+		).toEqual(["deepseek-v4-1-flash"]);
 		// The taxonomy reads `kimi-k2-thinking` as K2's thinking variant on some hosts only: it folds on every host.
 		expect(keys("openrouter/moonshotai/kimi-k2-thinking", "moonshot/kimi-k2-thinking")).toEqual(["kimi-k2"]);
 		// Snapshots fold, version-numbered siblings do not.
