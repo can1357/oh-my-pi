@@ -1,11 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * History-collapse points: compaction, handoff and branch summaries. Each is
- * a collapsible `section` headed by its label with the summary under it; a
- * text terminal draws a slim labeled rule with the expansion hint and,
- * expanded, the summary in a filled box below it.
+ * History-collapse points: compaction, handoff and branch summaries, and the
+ * shared context a subagent was spawned with. Each is a collapsible `section`
+ * headed by its label with the summary under it; a text terminal draws a slim
+ * labeled rule with the expansion hint and, expanded, the summary in a filled
+ * box below it.
  *
- * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch`
+ * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch` / `omp.task.context`
  * (`src/ui/styles/messages/summary.ts`).
  */
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
@@ -170,6 +171,23 @@ export function HandoffSummaryBlock(props: {
 			term={{ glyph: "icon.context", label: "handed-off", detail }}
 		>
 			<md text={detail} />
+		</SummaryDivider>
+	);
+}
+
+/**
+ * The shared `context` of the `task` call that spawned a subagent, opening the
+ * subagent's view: only its system prompt carries it, so its transcript can't.
+ */
+export function SharedContextBlock(props: { context: string; expanded: Reactive<boolean> }): JSXNode {
+	return (
+		<SummaryDivider
+			role="omp.task.context"
+			head={[{ t: "Shared context", s: "muted" }]}
+			expanded={props.expanded}
+			term={{ glyph: "icon.context", label: "shared context", detail: props.context }}
+		>
+			<md text={props.context} />
 		</SummaryDivider>
 	);
 }

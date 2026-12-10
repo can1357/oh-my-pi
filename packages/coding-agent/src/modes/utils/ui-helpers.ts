@@ -18,6 +18,7 @@ import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import { listSessionRecaps } from "../../session/session-index";
+import { extractSessionInit } from "../../session/session-manager";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
 	assistantMessageLinkTargets,
@@ -50,6 +51,7 @@ import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
+import { SharedContextBlock } from "../../ui/transcript/messages/summaries";
 import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -472,6 +474,13 @@ export class UiHelpers {
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const entries = ctx.viewSession.sessionManager.getEntries();
+		// A subagent's view opens with its spawn's shared context; a replica shows history only.
+		const sharedContext = replica ? undefined : extractSessionInit(entries)?.context;
+		if (sharedContext) {
+			ctx.present(() =>
+				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
+			);
+		}
 		const toolStarts = toolExecutionStartTimes(entries);
 		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
 		const settledJobs = jobResults(entries);

@@ -446,6 +446,11 @@ export interface PersistedSessionInit {
 	systemPrompt: string[];
 	/** Initial task/user message */
 	task: string;
+	/**
+	 * Shared `context` of the `task` call that spawned it. Only the system prompt carries it, so the
+	 * agent's view shows it above the transcript. Absent when the spawn had none, or on older files.
+	 */
+	context?: string;
 	/** Tools available to the agent */
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */

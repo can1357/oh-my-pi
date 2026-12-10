@@ -1,4 +1,7 @@
-/** History-collapse summaries (`omp.compaction`, `omp.handoff`, `omp.branch`): a centered ruled label, the detail when expanded. */
+/**
+ * History-collapse summaries (`omp.compaction`, `omp.handoff`, `omp.branch`) and a subagent's shared context
+ * (`omp.task.context`): a centered ruled label, the detail when expanded.
+ */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -38,4 +41,6 @@ function paintSummary(node: UiNode, cx: PaintContext): Block {
 	return { rows };
 }
 
-for (const role of ["omp.compaction", "omp.handoff", "omp.branch"]) defineRolePainter("section", role, paintSummary);
+for (const role of ["omp.compaction", "omp.handoff", "omp.branch", "omp.task.context"]) {
+	defineRolePainter("section", role, paintSummary);
+}
