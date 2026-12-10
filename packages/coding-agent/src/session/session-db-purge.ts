@@ -1,8 +1,7 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getHistoryDbPath, getStatsDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { getHistoryDbPath, getStatsDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-id";
 /**
  * Purge the SQLite rows a deleted session leaves behind (`history.db` prompts,
@@ -165,10 +164,17 @@ export interface PurgeDeletedSessionRowsOptions {
 	historyDbPath?: string;
 	/** Override the resolved `stats.db` path (tests). */
 	statsDbPath?: string;
+	/**
+	 * The `history.db` journaling the session's idle recaps when that is not
+	 * the process agent dir's (`SessionManager.setRecapJournalPath`); the
+	 * session's rows there are purged too.
+	 */
+	recapJournalPath?: string;
 }
 
 /**
- * Purge `history.db` / `stats.db` rows for the session at `sessionPath`.
+ * Purge `history.db` / `stats.db` rows for the session at `sessionPath`, and
+ * its rows in `options.recapJournalPath` when the session journals there.
  * Resolves the session id from `options.sessionId`, else `options.content`,
  * else a live transcript read. Callers that have already unlinked the
  * transcript must pass `sessionId` or `content` — a read of a deleted file
@@ -177,21 +183,26 @@ export interface PurgeDeletedSessionRowsOptions {
  *
  * Under the test runner the stores resolve to the real user files, so the
  * default paths are skipped there unless the test isolated the agent dir
- * (`PI_CODING_AGENT_DIR`) or passed explicit `historyDbPath`/`statsDbPath` —
- * exactly like the session-index writer guard.
+ * ({@link isTestOnRealAgentDir}) or passed explicit `historyDbPath`/`statsDbPath` —
+ * exactly like the session-index writer guard. A named `recapJournalPath` is
+ * never a default path, so it is purged there too.
  */
 export function purgeDeletedSessionRows(sessionPath: string, options?: PurgeDeletedSessionRowsOptions): void {
-	const testDefaultPaths =
-		isBunTestRuntime() && !process.env.PI_CODING_AGENT_DIR && !options?.historyDbPath && !options?.statsDbPath;
-	if (testDefaultPaths) return;
+	const testDefaultPaths = isTestOnRealAgentDir() && !options?.historyDbPath && !options?.statsDbPath;
+	const recapJournalPath = options?.recapJournalPath;
+	if (testDefaultPaths && recapJournalPath === undefined) return;
 	const sessionId = options?.sessionId ?? (options?.content ? sessionIdFromContent(options.content) : undefined);
 	const resolvedId = sessionId ?? readSessionHeaderIdSync(sessionPath);
-	const historyDbPath = options?.historyDbPath ?? getHistoryDbPath();
-	try {
-		if (resolvedId !== undefined && fs.existsSync(historyDbPath)) {
-			deleteHistoryRowsForSessions(historyDbPath, [resolvedId]);
-		}
-	} catch {}
+	const historyDbPaths = testDefaultPaths ? [] : [options?.historyDbPath ?? getHistoryDbPath()];
+	if (recapJournalPath !== undefined) historyDbPaths.push(recapJournalPath);
+	for (const historyDbPath of historyDbPaths) {
+		try {
+			if (resolvedId !== undefined && fs.existsSync(historyDbPath)) {
+				deleteHistoryRowsForSessions(historyDbPath, [resolvedId]);
+			}
+		} catch {}
+	}
+	if (testDefaultPaths) return;
 	try {
 		const statsDbPath = options?.statsDbPath ?? getStatsDbPath();
 		if (fs.existsSync(statsDbPath)) {

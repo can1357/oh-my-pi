@@ -1,0 +1,209 @@
+---
+group: Tools & capabilities
+slug: code-intelligence
+title: Code intelligence & debugging
+lede: Give omp the language servers and debuggers your project already uses, so it renames safely, sees type errors, and inspects a running program.
+---
+
+omp can talk to two kinds of developer tooling:
+
+- **Language servers** (LSP) tell omp what a symbol means: where it is defined, what refers to it, which errors a file has, and which fixes are valid. Use them for renames, impact analysis, and diagnostics.
+- **Debug adapters** (DAP) let omp run or attach to a real program, stop it, and look at live values. Use them when the answer depends on runtime state.
+
+Both are on by default and need no omp configuration in the common case. omp does not install the servers or debuggers for you: it uses the ones it finds in your project or on your `PATH`.
+
+## Get a language server working
+
+1. Install the language server for your language, in the project or globally. Examples: `typescript-language-server`, `rust-analyzer`, `gopls`, `pyright`, `clangd`.
+2. Start omp in the folder that holds the project marker, such as `package.json`, `Cargo.toml`, or `go.mod`.
+3. Ask for what you need:
+
+```text
+Rename issueToken to mintToken across the project. Show me the affected files first.
+```
+
+Run `/session` to check what omp found. The **LSP Servers** section lists each server with its file types and one of these states:
+
+| State | Meaning |
+|---|---|
+| `available` | Found. It starts the first time omp needs it. |
+| `connecting` | Starting. |
+| `ready` | Running. |
+| `error` | Failed to start. The reason follows the state. |
+
+## What language servers add
+
+| Ask omp to | What happens |
+|---|---|
+| Show a definition, type, or implementation | omp asks the server instead of guessing from text. |
+| Find every reference before a change | You get a project-wide impact list. |
+| Rename a symbol | The server computes the edit. Same-named but unrelated code is left alone; imports and re-exports are updated. |
+| Move or rename a file | The file moves and the imports that point at it are rewritten. |
+| Explain why a file fails to compile | omp reads the server's diagnostics for a file, a glob, or the whole workspace. |
+| Apply a quick fix | omp lists the server's code actions and applies the one you choose, such as adding a missing import. |
+| Search symbols | By file or across the workspace. |
+
+Language servers also work in the background while omp edits:
+
+- After omp writes a file, it receives that file's diagnostics, so it notices a type error it just introduced.
+- With `lsp.formatOnWrite` on, files are formatted by their server after each write.
+
+Language servers do not see dynamic string lookups, comments, or code outside the workspace. After a wide change, have omp run your compiler and tests as well.
+
+### How servers are found
+
+omp ships definitions for more than 50 servers, covering TypeScript and JavaScript, Python, Rust, Go, C and C++, Java, Kotlin, C#, Swift, Ruby, PHP, Elixir, Zig, Lua, Dart, Terraform, YAML, JSON, HTML, CSS, and others, plus linters such as `eslint`, `biome`, and `ruff`. A server is used when both are true:
+
+1. One of its project markers is directly inside the folder where omp started. Parent folders are not searched.
+2. Its executable is in a project-local bin folder (for example `node_modules/.bin` or a Python virtual environment) or on your `PATH`. Project-local wins.
+
+Servers start on first use, and omp instances in the same project keep them warm for each other.
+
+### Change or add a server
+
+Put overrides in `.omp/lsp.json` in the project, or in `~/.omp/agent/lsp.json` for all projects. YAML works too (`lsp.yaml`). Entries merge with the built-in definitions by server name, so you only write what changes.
+
+```json
+{
+  "servers": {
+    "eslint": { "disabled": true },
+    "gopls": {
+      "settings": { "gopls": { "staticcheck": true } }
+    },
+    "my-language-server": {
+      "command": "my-language-server",
+      "args": ["--stdio"],
+      "fileTypes": [".xyz"],
+      "rootMarkers": [".xyz-project"]
+    }
+  }
+}
+```
+
+A new server needs `command`, `fileTypes`, and `rootMarkers`. An object such as `settings` replaces the built-in value as a whole, so include everything you want to keep. After changing the file or installing a server, ask omp to reload its language servers, or start a new session.
+
+## Debug a running program
+
+Use the debugger when reading the code is not enough: a value changes unexpectedly, a branch is taken for one input only, a process hangs, or threads interfere.
+
+```text
+Debug etl/transform.py with sample.csv. Break on line 58 when i == 3,
+show the locals and the running total, and explain where the bad value comes from.
+```
+
+omp picks the adapter from the file type and project markers, launches the program, and drives it. Debug activity appears in the transcript as debug cards with the adapter, status, stop reason, current frame, and source location.
+
+### What omp can do in a debug session
+
+| Area | Actions |
+|---|---|
+| Start | Launch a program with arguments, or attach to a process ID or a host and port |
+| Breakpoints | Set and remove line and function breakpoints (with conditions), instruction breakpoints, and data breakpoints |
+| Control | Continue, pause, step over, step in, step out, terminate |
+| Inspect | Threads, stack trace, scopes, variables, program output, loaded modules and sources |
+| Evaluate | Run an expression in the stopped frame |
+| Low level | Disassemble, read and write memory |
+
+One debug session can be active at a time. A stopped program is really paused: it holds its locks and stops serving requests until omp continues or ends it. Evaluating an expression can call code and change state, so say "inspect without evaluating" when that matters.
+
+Give omp a path, not a shell command. Ask it to build first if the target needs building:
+
+```text
+Build the server, then launch build/server with --config test/fixtures/dev.toml.
+Stop in parseConfig and show the arguments.
+```
+
+```text
+Attach lldb-dap to PID 48120. Pause it, list all threads, and tell me which one is blocking shutdown.
+```
+
+### Install a debug adapter
+
+The adapter is a separate program you install. omp knows how to start these:
+
+| Languages | Adapter name | You need |
+|---|---|---|
+| C, C++, Rust | `gdb` | A `gdb` with DAP support on `PATH` |
+| C, C++, Objective-C, Swift, Rust, Zig | `lldb-dap` | `lldb-dap` on `PATH` |
+| C, C++, Rust, Zig | `codelldb` | `codelldb` on `PATH` |
+| Python | `debugpy` | `python` on `PATH` with the `debugpy` package installed |
+| Go | `dlv` | `go install github.com/go-delve/delve/cmd/dlv@latest` |
+| Ruby | `rdbg` | `gem install debug` |
+| JavaScript, TypeScript | `js-debug-adapter` | The vscode-js-debug server; see below |
+| C#, F# | `netcoredbg` | `netcoredbg` on `PATH` |
+| Kotlin | `kotlin-debug-adapter` | `kotlin-debug-adapter` on `PATH` |
+| PHP | `php-debug-adapter` | `php-debug-adapter` on `PATH` |
+| Bash | `bash-debug-adapter` | `bash-debug-adapter` on `PATH` |
+| Dart, Flutter | `dart-debug-adapter`, `flutter-debug-adapter` | The Dart SDK (`dart` on `PATH`) |
+| Elixir | `elixir-ls-debugger` | `elixir-ls-debugger` on `PATH` |
+
+Name the adapter in your request to override the automatic choice. For a native executable with no file extension, omp tries `gdb`, then `lldb-dap`. Go can debug a package folder; other adapters need a file.
+
+**JavaScript and TypeScript.** `js-debug-adapter` is not an npm package. Download a `js-debug-dap` archive from the [vscode-js-debug releases](https://github.com/microsoft/vscode-js-debug/releases) and extract it so that this file exists:
+
+```text
+~/.local/opt/js-debug/src/dapDebugServer.js
+```
+
+A Neovim Mason install of `js-debug-adapter` is found too. For any other location, set `JS_DEBUG_DAP_SERVER` to the path of `dapDebugServer.js` before starting omp.
+
+### Change or add an adapter
+
+Put overrides in `.omp/dap.json` in the project, or in `~/.omp/agent/dap.json` for all projects. Entries merge with the built-in adapters by name. This uses the project's virtual environment for Python:
+
+```json
+{
+  "adapters": {
+    "debugpy": {
+      "command": ".venv/bin/python",
+      "launchDefaults": { "justMyCode": true }
+    }
+  }
+}
+```
+
+`launchDefaults` and `attachDefaults` hold adapter-specific options that a prompt cannot express, such as source-map settings or a main class. A new adapter needs at least a `command`, plus `fileTypes` and `rootMarkers` if omp should select it automatically.
+
+> **Note:** `/debug` and `omp debug` are something else: they collect diagnostics about omp itself. See [Troubleshooting](/docs/troubleshooting).
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `lsp.enabled` | `true` | Turns language-server support on or off: lookups, diagnostics, and formatting. |
+| `lsp.lazy` | `true` | Starts a server on first use instead of at session start. |
+| `lsp.shared` | `true` | Lets omp instances in one project reuse warm servers. |
+| `lsp.diagnosticsOnWrite` | `true` | Returns diagnostics after omp writes a file. |
+| `lsp.diagnosticsOnEdit` | `false` | Also returns diagnostics after each targeted edit. |
+| `lsp.diagnosticsDeduplicate` | `true` | Hides diagnostics omp has already seen for a file. |
+| `lsp.formatOnWrite` | `false` | Formats files with their server after writing. |
+| `lsp.requestTimeout` | `10` | Seconds to wait for a server's answer. Raise it for servers that start slowly. |
+| `debug.enabled` | `true` | Gives omp the debugger. |
+
+Change these in `/settings` under **Files → LSP** and **Tools → Available Tools**, or in a config file. See [Settings](/docs/settings). To turn language servers off for one run:
+
+```sh
+omp --no-lsp
+```
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| No server is listed in `/session` | Start omp in the folder that contains the project marker; parent folders are not searched. Check that the server runs from your shell, for example `command -v rust-analyzer`. |
+| A server stays `available` | That is normal. It starts when omp first needs it. Set `lsp.lazy` to `false` to start servers with the session. |
+| A server shows `error` | Run its command in your shell to see why it fails, then ask omp to reload language servers. |
+| Diagnostics arrive late or not at all on a large project | The server is still indexing. Raise `lsp.requestTimeout`. |
+| The wrong Python or JavaScript server is used | Several are installed. Disable the ones you do not want in `.omp/lsp.json`. |
+| A rename misses string keys or comments | Language servers rename code symbols only. Ask omp to search for the remaining text. |
+| **adapter 'debugpy' is not available: python not found in PATH** | Put `python` on `PATH`, or set the adapter's `command` in `.omp/dap.json`. |
+| **adapter '…' is not available: configured command '…' did not resolve** | The `command` in your `dap.json` does not exist. Fix the path. |
+| A breakpoint is never hit | Check that the path and line belong to the code that is actually running. Rebuild with debug symbols; check source maps for generated JavaScript. |
+| omp cannot start a second debug session | Only one can be active. Ask omp to terminate the current one first. |
+
+## Related
+
+- [Editing code](/docs/editing): targeted edits and codemods that do not need a language server
+- [Files & shell](/docs/files): text and semantic search
+- [Settings](/docs/settings): where config files live and how they merge
+- [Built-in tools](/docs/tools): turn the `lsp` and `debug` tools on or off

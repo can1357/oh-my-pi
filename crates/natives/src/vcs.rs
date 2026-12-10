@@ -857,10 +857,30 @@ pub struct VcsGitRepo {
 	inner: Arc<omp_vcs::git::GitRepo>,
 }
 
+/// Git discovery options.
+#[napi(object)]
+pub struct VcsGitDiscoverOptions {
+	/// Stop at a git directory (a bare repository, or a `.git` directory) the
+	/// walk reaches, as git does, instead of climbing to an enclosing checkout.
+	/// The repository found that way has no work tree: use it only for
+	/// operations that need none, such as `worktreeAdd`.
+	pub git_dirs: Option<bool>,
+}
+
 /// Discover the Git checkout containing a directory.
 #[napi]
-pub fn vcs_git_discover(env: Env, dir: String) -> Result<Option<VcsGitRepo>> {
-	omp_vcs::git::GitRepo::discover(Path::new(&dir))
+pub fn vcs_git_discover(
+	env: Env,
+	dir: String,
+	options: Option<VcsGitDiscoverOptions>,
+) -> Result<Option<VcsGitRepo>> {
+	let dir = Path::new(&dir);
+	let discovered = if options.and_then(|options| options.git_dirs) == Some(true) {
+		omp_vcs::git::GitRepo::discover_with_git_dirs(dir)
+	} else {
+		omp_vcs::git::GitRepo::discover(dir)
+	};
+	discovered
 		.map(|v| v.map(|inner| VcsGitRepo { inner: Arc::new(inner) }))
 		.map_err(|err| rich_error(env, err))
 }

@@ -45,7 +45,7 @@ describe("MCP catalog-change after connect", () => {
 
 	beforeEach(() => {
 		resetSettingsForTest();
-		tmp = TempDir.createSync("@omp-mcp-catalog-");
+		tmp = TempDir.createSync("omp-mcp-catalog-");
 		workDir = tmp.path();
 		gate = tmp.join("release-catalog");
 		manager = new MCPManager(workDir);

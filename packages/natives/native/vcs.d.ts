@@ -1,6 +1,7 @@
 import type {
 	VcsCloneOptions,
 	VcsDiscardCheck,
+	VcsGitDiscoverOptions,
 	VcsGitRepo,
 	VcsGitRepoInfo,
 	VcsHunkSelection,
@@ -47,7 +48,7 @@ export declare function isVcsError(error: unknown): error is VcsError;
 export declare function isEmptyCherryPick(error: unknown): error is VcsError & { code: "EmptyCherryPick" };
 
 /** Discover the git repository containing `dir`; `null` outside any checkout. */
-export declare function git(dir: string): VcsGitRepo | null;
+export declare function git(dir: string, options?: VcsGitDiscoverOptions): VcsGitRepo | null;
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export declare function repo(dir: string): VcsRepo | null;
 /** Like {@link repo}, but equal-root jj+git ties prefer Jujutsu for display. Git-safe automation must keep using {@link repo}. */
@@ -57,7 +58,7 @@ export declare function repoForDisplay(dir: string): VcsRepo | null;
 export declare function require(dir: string, ...features: VcsFeature[]): VcsRepo;
 
 /** Like {@link git}, but throws a `NotARepository` {@link VcsError}. */
-export declare function requireGit(dir: string): VcsGitRepo;
+export declare function requireGit(dir: string, options?: VcsGitDiscoverOptions): VcsGitRepo;
 
 /** Repository metadata only (cheap fs walk) — for synchronous render paths. */
 export declare function gitInfo(dir: string): VcsGitRepoInfo | null;

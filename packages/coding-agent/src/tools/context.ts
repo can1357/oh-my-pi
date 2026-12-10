@@ -22,6 +22,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
+		 * Called when a tool's approval dialog opens: the calling run's deadline pauses, since the user's
+		 * time is not the run's, until the returned release runs as the approval settles.
+		 */
+		awaitingApproval?(): () => void;
+		/**
 		 * Called when a tool waits on a user's verdict that the calling run must return in its own
 		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until
 		 * the returned release runs. Absent when nothing would background the run.

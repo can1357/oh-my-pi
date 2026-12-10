@@ -68,6 +68,7 @@ import {
 	APPROVAL_ROOT_DELIMITERS,
 	approvalRootCandidates,
 	searchApprovalCacheTargets,
+	searchApprovalDetails,
 } from "./search-approval-targets";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath, splitPathAndSel } from "./details/read";
@@ -615,6 +616,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			undefined,
 			skipCandidate,
 		);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
+			label: "Pattern",
+			value: a?.pattern,
+		});
 	};
 	readonly label = "Grep";
 	readonly loadMode = "discoverable";

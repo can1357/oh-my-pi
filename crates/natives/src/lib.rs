@@ -30,6 +30,7 @@ pub mod audio;
 pub mod block;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod bundled_libc;
+pub mod chromium;
 pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
@@ -89,7 +90,6 @@ pub mod text;
 pub mod tokens;
 pub mod transcripts;
 pub mod tts;
-pub mod tty_writer;
 pub(crate) mod utils;
 pub mod vectors;
 pub mod workspace;
