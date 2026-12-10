@@ -5,7 +5,7 @@
  * family, blended list price, intelligence and speed, and the roles each model holds.
  */
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { billingVariantPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { billingVariantPlain, referenceMarkerPlain, routingVariantPlain } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	bareModelId,
 	buildModelProviderPriorityRank,
@@ -104,10 +104,10 @@ const REGIONS: Readonly<Record<string, true>> = {
 	ca: true,
 	"us-gov": true,
 };
-/** Version tails that do not change the model: Bedrock's `-v1:0`, Vertex's `@default` / `@20250514` and `-maas`, Chutes' `-TEE`. */
-const VERSION_TAIL = /(?:-v\d+:\d+|-maas|-tee|@[\w.-]+)$/;
-/** Colon tags naming a route of the same model: `:0`, `:cloud`, OpenRouter's `:batch`, `:nitro`, `:tee`. */
-const COLON_TAG = /:(?:\d+|cloud|latest|batch|exacto|nitro|floor|online|extended|beta|thinking|tee)$/;
+/** Version tails that do not change the model: Bedrock's `-v1:0`, Vertex's `@default` / `@20250514`. */
+const VERSION_TAIL = /(?:-v\d+:\d+|@[\w.-]+)$/;
+/** Colon tags naming a route of the same model: `:0`, `:cloud`, OpenRouter's `:batch`, `:nitro`. */
+const COLON_TAG = /:(?:\d+|cloud|latest|batch|exacto|nitro|floor|online|extended|beta|thinking)$/;
 /** Snapshot tails: `-20251101`, `-2025-11-01`, `-0731`, `-05-20`, `-latest`, a bare `-v1` after a version number. */
 const SNAPSHOT_TAIL = /(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{4}|\d{2}-\d{2}|latest)|(?<=\d)-v\d+)$/;
 /** Reasoning-mode tails the taxonomy left on the id: one model with its thinking on or off. */
@@ -135,7 +135,10 @@ function modelStem(item: ModelBrowserItem): { stem: string; variant: boolean } {
 	}
 	// Bedrock's `deepseek.r1` names the model after the vendor: `deepseek-r1`, as everyone else writes it.
 	if (vendor && !REGIONS[vendor] && !stem.startsWith(vendor) && !/^[a-z]{3}/.test(stem)) stem = `${vendor}-${stem}`;
-	stem = stem.replace(VERSION_TAIL, "").replace(COLON_TAG, "").replace(/:/g, "-");
+	stem = stem.replace(VERSION_TAIL, "");
+	// Reference-only markers (`:tee`, `-TEE`, `-maas`) name a route of the model the catalog already scores the row as.
+	stem = referenceMarkerPlain(stem) ?? stem;
+	stem = stem.replace(COLON_TAG, "").replace(/:/g, "-");
 	for (;;) {
 		let plain = stem.replace(SNAPSHOT_TAIL, "");
 		if (plain === stem) {
