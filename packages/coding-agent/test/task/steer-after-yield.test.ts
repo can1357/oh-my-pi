@@ -62,19 +62,26 @@ afterEach(async () => {
 	await removeWithRetries(root);
 });
 
-it("settles on the steered yield even when message preparation outlasts the earlier yield", async () => {
+async function runSteered(
+	outputSchema: object,
+	completeResult: (label: string) => unknown,
+	steeredArguments: Record<string, unknown>[],
+) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const yields: string[] = [];
 	let steeringStarted = false;
+	let steeredCalls = 0;
 	const mock = createMockModel({
 		handler: context => {
 			if (!(context.tools ?? []).some(tool => tool.name === "yield")) return { content: ["label"] };
 			const lastUser = JSON.stringify(context.messages.findLast(message => message.role === "user")?.content);
 			let data = "initial";
+			let args: Record<string, unknown> | undefined;
 			if (lastUser.includes(STEER)) {
 				data = "steered";
+				args = steeredCalls++ < steeredArguments.length ? steeredArguments[steeredCalls - 1] : undefined;
 			} else if (lastUser.includes("continue")) {
 				data = "pre-steer";
 				// The parent steers while the worker is already emitting its final yield.
@@ -82,10 +89,12 @@ it("settles on the steered yield even when message preparation outlasts the earl
 				void AgentRegistry.global().get(AGENT_ID)?.session?.steer(STEER, undefined, { attribution: "agent" });
 			}
 			yields.push(data);
+			if (data === "steered" && steeredArguments.length > 0 && args === undefined) return { content: ["done"] };
+			const toolArguments = args ?? { type: "result", data: completeResult(data) };
 			return {
 				// Provider latency keeps the steered answer in flight past the pre-steer yield's run end.
 				delayMs: data === "steered" ? 200 : 0,
-				content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }],
+				content: [{ type: "toolCall", name: "yield", arguments: toolArguments }],
 			};
 		},
 	});
@@ -102,7 +111,7 @@ it("settles on the steered yield even when message preparation outlasts the earl
 			index: 0,
 			id: AGENT_ID,
 			// A structured result: the worker finishes through `yield`, the path the steer races.
-			outputSchema: {},
+			outputSchema,
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
@@ -139,20 +148,35 @@ it("settles on the steered yield even when message preparation outlasts the earl
 		unsubscribe();
 
 		const ref = AgentRegistry.global().get(AGENT_ID);
-		expect({
+		return {
 			exitCode: result.exitCode,
 			output: result.output,
 			status: ref?.status,
 			streaming: ref?.session?.isStreaming,
 			yields,
-		}).toEqual({
-			exitCode: 0,
-			output: '"steered"',
-			status: "idle",
-			streaming: false,
-			yields: ["initial", "pre-steer", "steered"],
-		});
+		};
 	} finally {
 		authStorage.close();
 	}
+}
+
+it("settles on the steered yield even when message preparation outlasts the earlier yield", async () => {
+	expect(await runSteered({}, label => label, [])).toEqual({
+		exitCode: 0,
+		output: '"steered"',
+		status: "idle",
+		streaming: false,
+		yields: ["initial", "pre-steer", "steered"],
+	});
+}, 30_000);
+
+it("replaces a complete pre-steer result with the sections sent after the steer", async () => {
+	const schema = {
+		type: "object",
+		properties: { notes: { type: "string" } },
+		required: ["notes"],
+	};
+	const outcome = await runSteered(schema, notes => ({ notes }), [{ type: ["notes"], data: "post-steer notes" }]);
+	expect(outcome).toMatchObject({ exitCode: 0, status: "idle" });
+	expect(JSON.parse(outcome.output)).toEqual({ notes: "post-steer notes" });
 }, 30_000);
