@@ -63,6 +63,8 @@ export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+	/** A smaller primary already got a compaction attempt on this fallback. */
+	revertCompactionAttempted?: boolean;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */
