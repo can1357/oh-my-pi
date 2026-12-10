@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [19.4.11] - 2026-12-10
+
+### Breaking Changes
+
+- `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+
+### Fixed
+
+- Canary builds now clean up native addon caches left by older releases, as release builds do
+
 ## [19.4.10] - 2026-12-09
 
 ### Breaking Changes
@@ -2543,17 +2553,4 @@
 - Changed default glob pattern behavior to always use recursive matching for simple patterns instead of requiring explicit `**/` prefix
 - Updated `fileType` filter documentation to clarify that symlinks match file/dir filters based on their target type
 
-## [12.4.0] - 2026-02-14
-
-### Added
-
-- Exported `sanitizeText` function to strip ANSI codes, remove binary garbage, and normalize line endings in text output
-
-## [12.1.0] - 2026-02-13
-
-### Added
-
-- Added `cache` option to `glob()`, `grep()`, and `fuzzyFind()` to enable shared filesystem scan caching
-- Added `invalidateFsScanCache()` function to manually invalidate filesystem scan cache entries
-
-Older entries are archived in [packages/natives/CHANGELOG.md@0343ba7ee817](https://github.com/can1357/oh-my-pi/blob/0343ba7ee817276c054e554ddf062702e64af4fe/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@9aaa2a220882](https://github.com/can1357/oh-my-pi/blob/9aaa2a220882a7d1f7edfb7f4ab3f4ffc90e7028/packages/natives/CHANGELOG.md).
