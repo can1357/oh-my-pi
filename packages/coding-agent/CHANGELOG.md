@@ -9,6 +9,7 @@
 ### Fixed
 
 - On macOS, importing Antigravity CLI sessions while `agy` is not running keeps their titles and hides subagents, workflow agents, and side questions as agy does, instead of reading none of agy's conversation index ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- Sections a subagent `yield`s after a complete result (once a steer, a message or a background result reopened the run) now replace that result instead of being dropped, and a data-less finalize no longer folds in sections sent before it ([#22458](https://github.com/can1357/oh-my-pi/pull/22458) by [@Dangerboi](https://github.com/Dangerboi))
 
 ## [19.4.11] - 2026-12-10
 
