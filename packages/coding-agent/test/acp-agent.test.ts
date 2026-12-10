@@ -1593,6 +1593,7 @@ describe("ACP agent", () => {
 
 			await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
 				code: -32603,
+				message: `Internal error: Provider request failed${errorMessage ? `: ${errorMessage}` : ""}`,
 				...(errorStatus === undefined ? {} : { data: { httpStatus: errorStatus } }),
 			});
 			expectAcpNotifications(harness.updates);
