@@ -1227,7 +1227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
 	getToolCommandEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
-	/** The subagent's final reminder treats an accepted incremental yield as terminal. Home-thread only. */
+	/** The final yield reminder's turn treats an accepted incremental yield as terminal. Home-thread only. */
 	forcedFinalYield = false;
 	editStore?: EditStore;
 
@@ -15335,6 +15335,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
+		// The final reminder pinned `toolChoice` to `yield`: a section must end the run, or the pin repeats.
+		if (this.forcedFinalYield) return true;
 		const details = event.result?.details;
 		if (!details || typeof details !== "object") return true;
 		const record = details as Record<string, unknown>;

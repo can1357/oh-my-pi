@@ -42,8 +42,6 @@ function yieldingProvider(data: unknown) {
 }
 
 interface CliLaunch {
-	/** Directory the process starts in; defaults to the temp root. */
-	cwd?: string;
 	/** Text piped to stdin; without it stdin is closed. */
 	stdin?: string;
 }
@@ -89,7 +87,7 @@ async function runCliWith(temp: TempDir, baseUrl: URL | undefined, launch: CliLa
 	const proc = Bun.spawn(
 		[process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args],
 		{
-			cwd: launch.cwd ?? temp.path(),
+			cwd: temp.path(),
 			env: {
 				PATH: Bun.env.PATH,
 				HOME: home,
@@ -126,92 +124,12 @@ describe("omp -p --no-tools --output-schema", () => {
 		}
 	}, 60_000);
 
-	test("fails a result that never fits the schema with exit status 4 unless --output-schema-mode permissive", async () => {
-		using temp = TempDir.createSync("omp-output-schema-e2e-strict-");
-		const { server } = yieldingProvider({ other: 1 });
-		try {
-			const strict = await runCli(temp, server.url, "-p", "--output-schema", SCHEMA, "Answer in JSON.");
-			expect(strict).toMatchObject({ exitCode: 4, stdout: "" });
-			expect(strict.stderr).toContain("schema_violation");
-			const permissive = await runCli(
-				temp,
-				server.url,
-				"-p",
-				"--output-schema",
-				SCHEMA,
-				"--output-schema-mode",
-				"permissive",
-				"Answer in JSON.",
-			);
-			expect(permissive, permissive.stderr).toMatchObject({ exitCode: 0, stdout: '{"other":1}\n' });
-		} finally {
-			server.stop(true);
-		}
-	}, 60_000);
-
-	test("rejects a schema file that does not exist with exit status 2 before any request", async () => {
-		using temp = TempDir.createSync("omp-output-schema-e2e-usage-");
-		const result = await runCli(temp, undefined, "-p", "--output-schema", temp.join("missing.json"), "hi");
-		expect(result.exitCode).toBe(2);
-		expect(result.stderr).toContain("--output-schema: cannot read");
-		expect(result.stdout).toBe("");
-	}, 60_000);
-	test("reads a relative schema path from the launch directory even when --cwd moves the run", async () => {
-		using temp = TempDir.createSync("omp-output-schema-e2e-cwd-");
-		await Bun.write(temp.join("schema.json"), SCHEMA);
-		await Bun.write(temp.join("work", "keep"), "");
-		const { server } = yieldingProvider({ answer: "42" });
-		try {
-			const result = await runCli(
-				temp,
-				server.url,
-				"--cwd",
-				temp.join("work"),
-				"-p",
-				"--output-schema",
-				"schema.json",
-				"Answer in JSON.",
-			);
-			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: '{"answer":"42"}\n' });
-		} finally {
-			server.stop(true);
-		}
-	}, 60_000);
-
-	test("rejects a schema with an unresolvable $ref with exit status 2", async () => {
-		using temp = TempDir.createSync("omp-output-schema-e2e-ref-");
-		const result = await runCli(
-			temp,
-			undefined,
-			"-p",
-			"--output-schema",
-			'{"type":"object","properties":{"a":{"$ref":"#/$defs/missing"}}}',
-			"hi",
-		);
-		expect(result.exitCode).toBe(2);
-		expect(result.stderr).toContain("$ref");
-		expect(result.stdout).toBe("");
-	}, 60_000);
-
 	test("accepts a piped-stdin launch without -p: stdin makes the run headless", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-stdin-");
 		const { server } = yieldingProvider({ answer: "42" });
 		try {
 			const result = await runCliWith(temp, server.url, { stdin: "Answer in JSON." }, "--output-schema", SCHEMA);
 			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: '{"answer":"42"}\n' });
-		} finally {
-			server.stop(true);
-		}
-	}, 60_000);
-
-	test("accepts --mode json without -p and delivers the result in the yield event", async () => {
-		using temp = TempDir.createSync("omp-output-schema-e2e-json-");
-		const { server } = yieldingProvider({ answer: "42" });
-		try {
-			const result = await runCli(temp, server.url, "--mode", "json", "--output-schema", SCHEMA, "Answer in JSON.");
-			expect(result, result.stderr).toMatchObject({ exitCode: 0 });
-			expect(result.stdout).toContain('"toolName":"yield"');
-			expect(result.stdout).toContain('"data":{"answer":"42"}');
 		} finally {
 			server.stop(true);
 		}

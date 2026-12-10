@@ -35,18 +35,6 @@ export interface OutputValidator {
 	isKnownSection(label: string): boolean;
 }
 
-/** Whether a dereferenced schema still holds a `$ref` the yield tool cannot resolve (`const`/`default`/`enum`/`examples` values are data). */
-export function hasUnresolvedRefs(schema: unknown): boolean {
-	if (Array.isArray(schema)) return schema.some(hasUnresolvedRefs);
-	if (!isRecord(schema)) return false;
-	if (typeof schema.$ref === "string") return true;
-	for (const key in schema) {
-		if (key === "const" || key === "default" || key === "enum" || key === "examples") continue;
-		if (hasUnresolvedRefs(schema[key])) return true;
-	}
-	return false;
-}
-
 export interface BuildOutputValidatorResult {
 	/** Present for constraining schemas only. */
 	validator?: OutputValidator;

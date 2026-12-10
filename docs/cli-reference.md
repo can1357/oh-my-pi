@@ -153,8 +153,8 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
 | `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
-| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema). A value starting with `{` is inline JSON; anything else is a file path. Adds the `yield` tool, also under `--no-tools`. See [structured output](#structured-output---output-schema). |
-| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails the run when the result cannot be made to fit the schema; `permissive` accepts a result that still fails it after the yield tool's retries and warns on stderr. |
+| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema). |
+| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails a result that still violates the schema after the `yield` tool's retries; `permissive` accepts it with a warning on stderr. |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
@@ -266,68 +266,32 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
 #### Structured output (`--output-schema`)
 
-`--output-schema <json|path>` turns a headless run into a function that returns
-JSON shaped by your schema. The model must finish with the `yield` tool, and its
-`data` is checked against the schema (JTD or JSON Schema). A schema the `yield`
-tool cannot enforce, such as one with an unresolvable `$ref`, is a usage error.
-A value that starts with `{` is read as inline JSON; any other value is a path
-to a schema file. The flag works with `-p`, piped stdin, and `--mode text` or
-`--mode json`; interactive, `rpc`, `rpc-ui`, and `acp` launches are refused with
-a usage error. `--no-tools` still applies: the run keeps the tools named in
-`--tools` (none without it) plus `yield`; `--extension` stays rejected with it.
-While the `yield` tool is required, `todo` is not offered unless prewalk claims
-it: an explicit `--prewalk` or `prewalk.enabled` on a new session, or
-`prewalk.auto` once its first plan nudge fires mid-run. Naming `todo` in
-`--tools` does not add it; only prewalk claiming it does. A relative schema
-path is read from the directory you launched omp in, even with `--cwd`.
+`--output-schema <json|path>` makes a headless run (`-p`, piped stdin, or
+`--mode text|json`) end with the `yield` tool, whose `data` is checked against the
+schema. Interactive, `rpc`, `rpc-ui` and `acp` launches are refused. Under
+`--no-tools` the run keeps the tools named in `--tools` plus `yield`. `task`
+subagents the run starts default to the same schema and mode.
 
 ```sh
 omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
-omp -p --output-schema '{"properties":{"ok":{"type":"boolean"}}}' --output-schema-mode permissive "Is the build green?"
 ```
 
-- In text mode stdout carries only the assembled result as JSON and a newline.
-  The assistant's prose is not printed; diagnostics go to stderr.
-- `--mode json` adds no event and the stream is otherwise unchanged. The result
-  is the `data` of the last `tool_execution_end` event with `toolName: "yield"`,
-  `isError: false` and `details.status: "success"`, and it counts only when the
-  exit status is `0`. A result submitted in parts (`type` labels) ends at the
-  closing yield, the one whose `type` is not a list: if it carries `data`, that
-  `data` is the whole result and replaces the sections; only a closing yield
-  without `data` merges the sections by label. A section sent on the
-  forced last reminder also closes the result. Text mode assembles
-  it for you. Yields of `task` subagents are not emitted as `yield` events.
-- The yield tool asks the model to correct a result that fails the schema up to
-  three times. After that `strict` mode aborts the `yield` with the schema error
-  and the run fails (exit `4`). `permissive` mode accepts the data instead
-  (`schemaOverridden` in the event's `details`) and warns on stderr, so the
-  printed JSON can still violate the schema. The yield tool checks each section
-  alone and the assembled result only when the run finishes, so a successful
-  `yield` event is not proof of a valid result: trust it only at exit `0`.
-- Each prompt of the run (the piped or `@file` message and every positional
-  message) starts fresh: only the last prompt's result is printed. The result of a
-  job that holds the run, arriving after a `yield`, invalidates it, and the
-  model must yield again; a `cmd &` job's result does not.
-- A model that stops without calling `yield` gets up to three reminders; the
-  last one forces the tool where the provider supports it, and a section
-  submitted then ends the run. A reminder starts only once the run has ended:
-  with `async.printWake` on (the default) omp first waits for jobs that hold the
-  run (ordinary backgrounded calls and subagents; `cmd &`/`nohup` jobs never
-  do); with it off, a run still waiting on jobs gets no reminder and exits `4`.
-  A provider error, the `--max-cost` cap, `--max-time`, or a signal ends the run
-  without further reminders.
-- The schema and the mode (`strict` unless you pass `--output-schema-mode`) are
-  also the defaults of the `task` subagents the run starts.
-
-Exit status:
+- Text mode prints only the result as JSON and a newline on stdout.
+- `--mode json` adds no event. The result is the `data` of the last
+  `tool_execution_end` with `toolName: "yield"`, `isError: false` and
+  `details.status: "success"`, valid only at exit status `0`. A closing yield
+  without `data` stands for the sections sent before it, merged by their `type`
+  labels.
+- A model that stops without calling `yield` gets up to three reminders; the last
+  one forces the tool.
 
 | Status | Meaning |
 | ------ | ------- |
-| `0` | A result was printed (a permissive override still exits `0`, with a stderr warning). |
-| `1` | `--max-time` expired, or the turn failed (provider error, aborted turn), even after a `yield`. |
-| `2` | Usage error, including an unreadable or invalid schema and a non-headless launch. |
+| `0` | A result was printed (in `permissive` mode it may still violate the schema; stderr says so). |
+| `1` | `--max-time` or a turn failure, as for any print run. |
+| `2` | Usage error, including an unreadable or invalid schema. |
 | `3` | `--max-cost` stopped the run. |
-| `4` | The run ended without a valid result: no `yield` after the reminders, a `yield` that reported an error or was aborted by `strict`, a result that fails the schema in `strict` mode, a `yield` superseded by a holding job's result and never replaced, or a run still waiting on jobs with `async.printWake` off. |
+| `4` | The run ended without a valid result: no `yield`, a `yield` with an error, a result that fails the schema in `strict` mode, or a `yield` a later background result superseded and the model never replaced. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

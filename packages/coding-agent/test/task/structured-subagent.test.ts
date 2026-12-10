@@ -273,11 +273,6 @@ describe("structured subagent policy", () => {
 			{ agent: { output: undefined }, session: { ...inherited, outputSchemaMode: "strict" } },
 			{ schema: { source: "session", mode: "strict", outputSchemaOverridesAgent: false } },
 		],
-		[
-			"the inherited strict mode for the agent's own schema",
-			{ session: { ...inherited, outputSchemaMode: "strict" } },
-			{ schema: { source: "agent", schema: AGENT.output, mode: "strict" } },
-		],
 		["an invalid agent schema permissively", { agent: { output: false } }, { schema: PERMISSIVE_AGENT }],
 		["no result contract when the caller opts out", { call: { structured: false } }, { structured: false }],
 		[

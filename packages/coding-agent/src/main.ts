@@ -28,7 +28,6 @@ import {
 	reportInvalidFlagValues,
 	reportUnrecognizedFlags,
 	validateGoalLaunch,
-	validateOutputSchemaLaunch,
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
@@ -1506,7 +1505,7 @@ export async function buildSessionOptions(
 	activeSettings: Settings,
 	warn: (warning: string) => void = writeStartupWarning,
 	hydrateModelCaches: HydrateStartupModelCaches = modelRegistry.createStartupModelCacheHydrator(),
-	/** The `--output-schema` value, resolved by the caller before session resolution. */
+	/** The `--output-schema` declaration, read by the caller before session resolution. */
 	outputSchema?: unknown,
 ): Promise<CreateAgentSessionOptions> {
 	const options: CreateAgentSessionOptions = {
@@ -1737,7 +1736,6 @@ export async function buildSessionOptions(
 		options.toolNames = parsed.tools;
 	}
 	if (outputSchema !== undefined) {
-		// The run ends on a schema-validated `yield`; `--no-tools` then leaves exactly that tool.
 		options.outputSchema = outputSchema;
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
@@ -1793,8 +1791,6 @@ export async function runRootCommand(
 		// Non-prepaint commands still need a default theme; an existing Composer already initialized one.
 		logger.time("initTheme:initial", ensureTheme);
 
-		// A relative `--output-schema` path means the directory the user launched from, not the one `--cwd` or the home auto-chdir moves to.
-		const launchDir = getProjectDir();
 		try {
 			await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
 		} catch (error: unknown) {
@@ -1873,12 +1869,7 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
-		validateOutputSchemaLaunch(parsedArgs, isInteractive, isProtocolMode);
-		// Also before session resolution: a bad schema must not leave a forked/imported transcript behind.
-		const resolvedOutputSchema =
-			parsedArgs.outputSchema === undefined
-				? undefined
-				: await resolveOutputSchema(parsedArgs.outputSchema, launchDir);
+		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
@@ -2197,7 +2188,7 @@ export async function runRootCommand(
 				settingsInstance,
 				startupWarning,
 				hydrateLaunchModelCaches,
-				resolvedOutputSchema,
+				outputSchema,
 			);
 			return Object.assign(options, {
 				authStorage,
