@@ -194,6 +194,32 @@ pub struct VcsShowResult {
 	pub data:      Buffer,
 	pub truncated: bool,
 }
+/// Entry kind inside a git tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum VcsTreeNodeKind {
+	#[napi(value = "blob")]
+	Blob,
+	#[napi(value = "tree")]
+	Tree,
+	#[napi(value = "symlink")]
+	Symlink,
+	#[napi(value = "submodule")]
+	Submodule,
+}
+/// Metadata for a single entry inside a git tree.
+#[napi(object)]
+pub struct VcsTreeEntryInfo {
+	pub kind: VcsTreeNodeKind,
+	pub size: f64,
+}
+/// Immediate child entry of a git tree directory.
+#[napi(object)]
+pub struct VcsTreeDirEntry {
+	pub name: String,
+	pub kind: VcsTreeNodeKind,
+	pub mode: u32,
+}
 /// One same-path change between blobs already stored in the object database.
 #[napi(object)]
 pub struct VcsBlobChange {
@@ -427,6 +453,26 @@ impl From<VcsLogOptions> for core::LogOptions {
 impl From<core::TreeEntry> for VcsTreeEntry {
 	fn from(v: core::TreeEntry) -> Self {
 		Self { path: v.path, mode: format!("{:06o}", v.mode) }
+	}
+}
+impl From<core::TreeNodeKind> for VcsTreeNodeKind {
+	fn from(v: core::TreeNodeKind) -> Self {
+		match v {
+			core::TreeNodeKind::Blob => Self::Blob,
+			core::TreeNodeKind::Tree => Self::Tree,
+			core::TreeNodeKind::Symlink => Self::Symlink,
+			core::TreeNodeKind::Submodule => Self::Submodule,
+		}
+	}
+}
+impl From<core::TreeEntryInfo> for VcsTreeEntryInfo {
+	fn from(v: core::TreeEntryInfo) -> Self {
+		Self { kind: v.kind.into(), size: v.size as f64 }
+	}
+}
+impl From<core::TreeDirEntry> for VcsTreeDirEntry {
+	fn from(v: core::TreeDirEntry) -> Self {
+		Self { name: v.name, kind: v.kind.into(), mode: v.mode }
 	}
 }
 impl From<core::NumstatEntry> for VcsNumstatEntry {
@@ -1204,6 +1250,50 @@ impl VcsGitRepo {
 	) -> Promise<VcsShowResult> {
 		blocking("vcs.showBlob", self.inner.clone(), signal, move |r| {
 			r.show_blob(&spec, max_bytes.map(|v| v as usize))
+				.map(Into::into)
+		})
+	}
+
+	/// Inspect a single entry in the tree at `rev` without reading blob bytes.
+	#[napi]
+	pub fn tree_entry_info(
+		&self,
+		rev: String,
+		path: String,
+		signal: Option<Unknown>,
+	) -> Promise<Option<VcsTreeEntryInfo>> {
+		blocking("vcs.treeEntryInfo", self.inner.clone(), signal, move |r| {
+			Ok(r.tree_entry_info(&rev, &path)?.map(Into::into))
+		})
+	}
+
+	/// List immediate children of a directory inside the tree at `rev`, sorted
+	/// by name.
+	#[napi]
+	pub fn read_tree_dir(
+		&self,
+		rev: String,
+		dir_path: String,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsTreeDirEntry>> {
+		blocking("vcs.readTreeDir", self.inner.clone(), signal, move |r| {
+			r.read_tree_dir(&rev, &dir_path)
+				.map(|v| v.into_iter().map(Into::into).collect())
+		})
+	}
+
+	/// Read a blob or symlink target inside the tree at `rev`, optionally capped
+	/// at `maxBytes`.
+	#[napi]
+	pub fn read_tree_blob(
+		&self,
+		rev: String,
+		path: String,
+		max_bytes: Option<f64>,
+		signal: Option<Unknown>,
+	) -> Promise<VcsShowResult> {
+		blocking("vcs.readTreeBlob", self.inner.clone(), signal, move |r| {
+			r.read_tree_blob(&rev, &path, max_bytes.map(|v| v as usize))
 				.map(Into::into)
 		})
 	}
