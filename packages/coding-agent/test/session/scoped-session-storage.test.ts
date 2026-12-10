@@ -14,7 +14,12 @@ import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import {
+	getRecentSessions,
+	listSessions,
+	listSessionsForPicker,
+	resolveResumableSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
@@ -70,6 +75,9 @@ interface SqlGate {
 	release: PromiseWithResolvers<void>;
 }
 
+/** What a gate holds: a metadata read or a key read after it read its rows, or a publish before it runs. */
+type GateKind = IndexObservation["kind"] | "publish";
+
 const SCHEMA =
 	"CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT)";
 
@@ -81,9 +89,15 @@ async function fixture() {
 	const observations: IndexObservation[] = [];
 	const statements: string[] = [];
 	const publishedBodies: string[] = [];
-	let hold: SqlGate | undefined;
-	let holdKeys: SqlGate | undefined;
-	let holdPublish: SqlGate | undefined;
+	const gates = new Map<GateKind, SqlGate>();
+	/** Take the gate armed for `kind`, once: its release, after it reports the query started. */
+	const take = (kind: GateKind): Promise<void> | undefined => {
+		const gate = gates.get(kind);
+		if (!gate) return undefined;
+		gates.delete(kind);
+		gate.started.resolve();
+		return gate.release.promise;
+	};
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
 		async unsafe(query, values) {
@@ -91,28 +105,19 @@ async function fixture() {
 			// SQLite binds a publish's body second in each INSERT and first in the size-checked UPDATE.
 			if (query.startsWith("INSERT INTO omp_session_files")) publishedBodies.push(String(values?.[1]));
 			else if (query.startsWith("UPDATE omp_session_files SET content")) publishedBodies.push(String(values?.[0]));
-			if (holdPublish && query.startsWith("INSERT INTO omp_session_files")) {
-				const gate = holdPublish;
-				holdPublish = undefined;
-				gate.started.resolve();
-				await gate.release.promise;
-			}
+			const publish = query.startsWith("INSERT INTO omp_session_files") ? take("publish") : undefined;
+			if (publish) await publish;
 			const result = await raw.unsafe(query, values);
 			if (query.startsWith("SELECT path")) {
 				const rows = result as Array<{ path: string; byte_len?: number }>;
+				const kind = query.startsWith("SELECT path,") ? "metadata" : "keys";
 				observations.push({
-					kind: query.startsWith("SELECT path,") ? "metadata" : "keys",
+					kind,
 					paths: rows.map(row => row.path),
 					representedContentBytes: rows.reduce((sum, row) => sum + Number(row.byte_len ?? 0), 0),
 				});
-				const metadata = query.startsWith("SELECT path,");
-				const gate = metadata ? hold : holdKeys;
-				if (gate) {
-					if (metadata) hold = undefined;
-					else holdKeys = undefined;
-					gate.started.resolve();
-					await gate.release.promise;
-				}
+				const read = take(kind);
+				if (read) await read;
 			}
 			return result;
 		},
@@ -145,21 +150,32 @@ async function fixture() {
 				`CREATE TRIGGER reject_session_publish BEFORE INSERT ON omp_session_files BEGIN SELECT RAISE(ABORT, '${message}'); END`,
 			);
 		},
-		holdNextIndexRead() {
+		/** Hold the next query of `kind` until the test releases the returned gate. */
+		holdNext(kind: GateKind): SqlGate {
 			const gate = newGate();
-			hold = gate;
+			gates.set(kind, gate);
 			return gate;
 		},
-		holdNextKeyRead() {
-			const gate = newGate();
-			holdKeys = gate;
-			return gate;
-		},
-		holdNextPublish() {
-			const gate = newGate();
-			holdPublish = gate;
-			return gate;
-		},
+	};
+}
+
+async function rowContent(raw: SQL, file: string): Promise<string | undefined> {
+	const rows = (await raw.unsafe("SELECT content FROM omp_session_files WHERE path = ?", [file])) as Array<{
+		content: string;
+	}>;
+	return rows[0]?.content;
+}
+
+/** Save the process cwd and project dir; the returned function restores both. */
+function saveProjectDir(): () => void {
+	const originalCwd = process.cwd();
+	const originalProject = getProjectDir();
+	return () => {
+		try {
+			setProjectDir(originalProject);
+		} finally {
+			process.chdir(originalCwd);
+		}
 	};
 }
 
@@ -171,7 +187,7 @@ describe("scoped session storage", () => {
 		const storage = await db.open(scopedMetadata);
 		await storage.load({ type: "path", path: file });
 		await db.rejectPublishes("real SQL publish rejection");
-		const gate = db.holdNextPublish();
+		const gate = db.holdNext("publish");
 		storage.writeTextSync(file, "rejected replacement\n");
 		try {
 			await gate.started.promise;
@@ -199,8 +215,11 @@ describe("scoped session storage", () => {
 	it("retains captured source and branch bodies across a held directory load and snapshot restore", async () => {
 		const db = await fixture();
 		const storage = await db.open();
-		const manager = SessionManager.create(dirs.cwd, path.join(dirs.dir, "queued"), storage);
-		const gate = db.holdNextKeyRead();
+		const directory = path.join(dirs.dir, "queued");
+		const manager = SessionManager.create(dirs.cwd, directory, storage);
+		const gate = db.holdNext("keys");
+		// A directory load (a listing, say) is in flight; the gate holds its key read.
+		const loading = storage.load({ type: "directory", path: directory });
 		try {
 			manager.appendMessage(assistant([{ type: "text", text: "queued source body" }]));
 			await gate.started.promise;
@@ -210,6 +229,7 @@ describe("scoped session storage", () => {
 			manager.restoreState(snapshot);
 			expect(await db.raw.unsafe("SELECT path FROM omp_session_files")).toHaveLength(0);
 			gate.release.resolve();
+			await loading;
 			await manager.flush();
 			const rows = (await db.raw.unsafe("SELECT path, content FROM omp_session_files")) as Array<{
 				path: string;
@@ -270,12 +290,7 @@ describe("scoped session storage", () => {
 				expect(() => storage.statSync(foreign)).toThrow(SessionIndexScopeError);
 				manager.appendMessage({ role: "user", content: "SDK appended turn", timestamp: 2 });
 				await manager.flush();
-				const rows = (await db.raw.unsafe("SELECT content FROM omp_session_files WHERE path = ?", [
-					local,
-				])) as Array<{
-					content: string;
-				}>;
-				expect(rows[0].content).toContain("SDK appended turn");
+				expect(await rowContent(db.raw, local)).toContain("SDK appended turn");
 			} finally {
 				await session.dispose();
 			}
@@ -377,8 +392,7 @@ describe("scoped session storage", () => {
 
 	it("reloads cwd-dependent directory completeness after chdir without changing raw relative keys", async () => {
 		const db = await fixture();
-		const originalCwd = process.cwd();
-		const originalProject = getProjectDir();
+		const restoreProjectDir = saveProjectDir();
 		const directory = dirs.cwd;
 		const child = path.join(directory, "child");
 		await fs.mkdir(child);
@@ -398,18 +412,13 @@ describe("scoped session storage", () => {
 			expect(storage.listFilesSync(child, "*.jsonl")).toEqual([relative]);
 			expect(await storage.readText(parentRelative)).toBe(`body:${parentRelative}\n`);
 		} finally {
-			try {
-				setProjectDir(originalProject);
-			} finally {
-				process.chdir(originalCwd);
-			}
+			restoreProjectDir();
 		}
 	});
 
 	it("does not certify a directory from another cwd while its real metadata read is held", async () => {
 		const db = await fixture();
-		const originalCwd = process.cwd();
-		const originalProject = getProjectDir();
+		const restoreProjectDir = saveProjectDir();
 		const directory = dirs.cwd;
 		const child = path.join(directory, "child");
 		await fs.mkdir(child);
@@ -427,7 +436,7 @@ describe("scoped session storage", () => {
 			await storage.load({ type: "directory", path: directory });
 			await db.seed(alias, "fresh aliased session\n");
 			setProjectDir(child);
-			const gate = db.holdNextIndexRead();
+			const gate = db.holdNext("metadata");
 			const refresh = storage.refresh({ type: "directory", path: directory });
 			await gate.started.promise;
 			setProjectDir(directory);
@@ -436,11 +445,7 @@ describe("scoped session storage", () => {
 			expect(storage.listFilesSync(directory, "*.jsonl").sort()).toEqual([anchor, alias].sort());
 			expect(storage.statSync(alias).size).toBe(Buffer.byteLength("fresh aliased session\n"));
 		} finally {
-			try {
-				setProjectDir(originalProject);
-			} finally {
-				process.chdir(originalCwd);
-			}
+			restoreProjectDir();
 		}
 	});
 
@@ -451,7 +456,7 @@ describe("scoped session storage", () => {
 		const storage = await db.open();
 		await storage.load({ type: "path", path: file });
 		await db.rejectPublishes("real SQL publish rejection");
-		const gate = db.holdNextPublish();
+		const gate = db.holdNext("publish");
 		storage.writeTextSync(file, "rejected replacement\n");
 		type ExistsOutcome =
 			| { state: "pending" }
@@ -495,14 +500,14 @@ describe("scoped session storage", () => {
 			const manager = await SessionManager.open(file, directory, storage, { suppressBreadcrumb: true });
 			try {
 				await db.rejectPublishes("real SQL publish rejection");
-				const publishGate = db.holdNextPublish();
+				const publishGate = db.holdNext("publish");
 				storage.writeTextSync(file, sessionBody(localId, "rejected replacement"));
 				await publishGate.started.promise;
 				const failedPublish = storage.confirmWrites(file).then(
 					() => undefined,
 					(error: unknown) => error,
 				);
-				const readGate = db.holdNextIndexRead();
+				const readGate = db.holdNext("metadata");
 				const read = operation === "refresh" ? storage.refresh() : storage.load();
 				publishGate.release.resolve();
 				await readGate.started.promise;
@@ -513,10 +518,7 @@ describe("scoped session storage", () => {
 				expect(await storage.readText(file)).toBe(original);
 				expect(storage.statSync(file).size).toBe(Buffer.byteLength(original));
 				await expect(manager.flush()).rejects.toBe(failure);
-				const rows = (await db.raw.unsafe("SELECT content FROM omp_session_files WHERE path = ?", [
-					file,
-				])) as Array<{ content: string }>;
-				expect(rows[0].content).toBe(original);
+				expect(await rowContent(db.raw, file)).toBe(original);
 			} finally {
 				await manager.close().catch(() => {});
 			}
@@ -532,11 +534,11 @@ describe("scoped session storage", () => {
 		const storage = await db.open();
 		await storage.load({ type: "path", path: file });
 		await db.rejectPublishes("unrelated SQL publish rejection");
-		const publishGate = db.holdNextPublish();
+		const publishGate = db.holdNext("publish");
 		storage.writeTextSync(file, "rejected body\n");
 		await publishGate.started.promise;
 		const failedPublish = storage.confirmWrites(file).catch((error: unknown) => error);
-		const readGate = db.holdNextIndexRead();
+		const readGate = db.holdNext("metadata");
 		const load = storage.load({ type: "directory", path: path.dirname(readable) });
 		await readGate.started.promise;
 		readGate.release.resolve();
@@ -559,11 +561,11 @@ describe("scoped session storage", () => {
 			const storage = await db.open();
 			await storage.load({ type: "path", path: file });
 			await db.rejectPublishes("scoped SQL publish rejection");
-			const publishGate = db.holdNextPublish();
+			const publishGate = db.holdNext("publish");
 			const writer = storage.openWriter(file);
 			const failedPublish = writer.append("rejected append\n").catch((error: unknown) => error);
 			await publishGate.started.promise;
-			const readGate = db.holdNextIndexRead();
+			const readGate = db.holdNext("metadata");
 			const scope: SessionStorageScope = { type, path: type === "path" ? file : directory };
 			const read = type === "path" ? storage.refresh(scope) : storage.load(scope);
 			publishGate.release.resolve();
@@ -587,7 +589,7 @@ describe("scoped session storage", () => {
 		await storage.load({ type: "path", path: file });
 		await db.seed(file, "peer version\n", 100);
 		await db.rejectPublishes("publish rejected during read");
-		const readGate = db.holdNextIndexRead();
+		const readGate = db.holdNext("metadata");
 		const refresh = storage.refresh({ type: "path", path: file });
 		await readGate.started.promise;
 		storage.writeTextSync(file, "rejected replacement\n");
@@ -608,10 +610,10 @@ describe("scoped session storage", () => {
 		await storage.load({ type: "path", path: file });
 		await db.seed(file, "peer version\n", 100);
 		await db.rejectPublishes("publish rejected after read");
-		const readGate = db.holdNextIndexRead();
+		const readGate = db.holdNext("metadata");
 		const refresh = storage.refresh({ type: "path", path: file });
 		await readGate.started.promise;
-		const publishGate = db.holdNextPublish();
+		const publishGate = db.holdNext("publish");
 		storage.writeTextSync(file, "rejected replacement\n");
 		await publishGate.started.promise;
 		const failed = storage.confirmWrites(file).catch((error: unknown) => error);
@@ -635,14 +637,14 @@ describe("scoped session storage", () => {
 		await storage.load({ type: "path", path: file });
 		await db.seed(file, "peer version\n", 100);
 		await db.rejectPublishes("racing publish rejected");
-		const readGate = db.holdNextIndexRead();
+		const readGate = db.holdNext("metadata");
 		const refresh = storage.refresh({ type: "path", path: file });
 		await readGate.started.promise;
 		let publish = true;
 		const atomic = storage.writeTextAtomic(file, "atomic body\n", { commitGuard: () => publish });
 		// A synchronous write lands while the atomic write waits on its queue: the atomic body
 		// is indexed behind it and publishes only after it settles.
-		const publishGate = db.holdNextPublish();
+		const publishGate = db.holdNext("publish");
 		storage.writeTextSync(file, "racing body\n");
 		const racing = storage.confirmWrites(file).catch((error: unknown) => error);
 		await publishGate.started.promise;
@@ -666,7 +668,7 @@ describe("scoped session storage", () => {
 			const file = path.join(dirs.dir, "tokens", "session.jsonl");
 			const storage = await db.open(scopedMetadata);
 			// The scoped store queues these writes behind the path's held metadata read.
-			const gate = db.holdNextIndexRead();
+			const gate = db.holdNext("metadata");
 			storage.writeTextSync(file, "é", { expectedSize: null });
 			let conflict: unknown;
 			try {
@@ -684,8 +686,7 @@ describe("scoped session storage", () => {
 
 	it("completes a queued write of a relative key after chdir moves it out of the loading directory", async () => {
 		const db = await fixture();
-		const originalCwd = process.cwd();
-		const originalProject = getProjectDir();
+		const restoreProjectDir = saveProjectDir();
 		const directory = dirs.cwd;
 		const elsewhere = path.join(dirs.dir, "elsewhere");
 		await fs.mkdir(elsewhere);
@@ -693,7 +694,7 @@ describe("scoped session storage", () => {
 		try {
 			setProjectDir(directory);
 			const storage = await db.open();
-			const gate = db.holdNextKeyRead();
+			const gate = db.holdNext("keys");
 			const load = storage.load({ type: "directory", path: directory });
 			await gate.started.promise;
 			storage.writeTextSync(relative, "relative body\n");
@@ -704,16 +705,9 @@ describe("scoped session storage", () => {
 			await storage.confirmWrites(relative);
 			await storage.drain();
 			expect(await storage.readText(relative)).toBe("relative body\n");
-			const rows = (await db.raw.unsafe("SELECT content FROM omp_session_files WHERE path = ?", [
-				relative,
-			])) as Array<{ content: string }>;
-			expect(rows.map(row => row.content)).toEqual(["relative body\n"]);
+			expect(await rowContent(db.raw, relative)).toBe("relative body\n");
 		} finally {
-			try {
-				setProjectDir(originalProject);
-			} finally {
-				process.chdir(originalCwd);
-			}
+			restoreProjectDir();
 		}
 	});
 
@@ -728,6 +722,41 @@ describe("scoped session storage", () => {
 		await db.seed(file, "read after repair\n");
 		await storage.load();
 		expect(await storage.readText(file)).toBe("read after repair\n");
+	});
+
+	it.each<{
+		name: string;
+		list: (storage: SqlSessionStorage, directory: string, sibling: string) => Promise<unknown>;
+		/** Load the current directory before the failure, so only the sibling directory's read can fail. */
+		currentLoaded?: boolean;
+	}>([
+		{
+			name: "listSessions",
+			list: (storage, directory) => listSessions(directory, storage),
+		},
+		{
+			name: "listSessionsForPicker",
+			list: (storage, directory) => listSessionsForPicker(directory, storage, new Set()),
+		},
+		{
+			name: "listSessionsForPicker with only its sibling directory unloaded",
+			list: (storage, directory, sibling) => listSessionsForPicker(directory, storage, new Set(), [sibling]),
+			currentLoaded: true,
+		},
+		{
+			name: "getRecentSessions",
+			list: (storage, directory) => getRecentSessions(directory, 4, storage),
+		},
+	])("$name rejects with a failed metadata read instead of listing nothing", async ({ list, currentLoaded }) => {
+		const db = await fixture();
+		const directory = path.join(dirs.dir, "listing", "current");
+		const sibling = path.join(dirs.dir, "listing", "sibling");
+		await db.seed(path.join(directory, "stored.jsonl"), sessionBody(localId, "stored current session"));
+		await db.seed(path.join(sibling, "stored.jsonl"), sessionBody(peerId, "stored sibling session"));
+		const storage = await db.open();
+		if (currentLoaded) await storage.load({ type: "directory", path: directory });
+		await db.raw.unsafe("DROP TABLE omp_session_files");
+		await expect(list(storage, directory, sibling)).rejects.toThrow("no such table");
 	});
 
 	it("loads recursive literal directory boundaries without authorizing siblings or treating path punctuation as a glob", async () => {
@@ -764,7 +793,7 @@ describe("scoped session storage", () => {
 		await storage.load({ type: "directory", path: beta });
 		await db.raw.unsafe("DELETE FROM omp_session_files WHERE path = ?", [vanished]);
 		await db.seed(peerCreated, "peer created\n");
-		const gate = db.holdNextIndexRead();
+		const gate = db.holdNext("metadata");
 		const refresh = storage.refresh({ type: "directory", path: alpha });
 		await gate.started.promise;
 		storage.writeTextSync(changed, "newer committed local content\n");
@@ -789,7 +818,7 @@ describe("scoped session storage", () => {
 		const file = path.join(dirs.dir, "freshness", "session.jsonl");
 		await db.seed(file, "old\n");
 		const storage = await db.open();
-		const gate = db.holdNextIndexRead();
+		const gate = db.holdNext("metadata");
 		const scope = { type: "path", path: file } as const;
 		const first = storage.load(scope);
 		await gate.started.promise;
@@ -867,13 +896,6 @@ describe("scoped session storage", () => {
 });
 
 describe("session manager on scoped storage", () => {
-	async function rowContent(raw: SQL, file: string): Promise<string | undefined> {
-		const rows = (await raw.unsafe("SELECT content FROM omp_session_files WHERE path = ?", [file])) as Array<{
-			content: string;
-		}>;
-		return rows[0]?.content;
-	}
-
 	it("appends a loaded session through its writer while a broader load is held", async () => {
 		const db = await fixture();
 		const directory = path.join(dirs.dir, "outer", "active");
@@ -885,7 +907,7 @@ describe("session manager on scoped storage", () => {
 			await manager.prepareStorage();
 			manager.appendMessage({ role: "user", content: "turn before the broader load", timestamp: 2 });
 			await manager.flush();
-			const held = db.holdNextKeyRead();
+			const held = db.holdNext("keys");
 			const broader = storage.load({ type: "directory", path: path.dirname(directory) });
 			await held.started.promise;
 			const published = db.publishedBodies.length;
@@ -917,19 +939,22 @@ describe("session manager on scoped storage", () => {
 	it("persists two same-tick appends while the session's directory load is held", async () => {
 		const db = await fixture();
 		const storage = await db.open();
-		const manager = SessionManager.create(dirs.cwd, path.join(dirs.dir, "same-tick"), storage);
+		const directory = path.join(dirs.dir, "same-tick");
+		const manager = SessionManager.create(dirs.cwd, directory, storage);
 		try {
 			await manager.ensureOnDisk();
-			const held = db.holdNextKeyRead();
+			const held = db.holdNext("keys");
+			// A directory load (a listing, say) is in flight; the gate holds its key read.
+			const loading = storage.load({ type: "directory", path: directory });
 			manager.appendMessage({ role: "user", content: "first same-tick turn", timestamp: 2 });
 			manager.appendMessage({ role: "user", content: "second same-tick turn", timestamp: 3 });
-			// The appends start loading the session's directory; the gate holds that read.
 			await held.started.promise;
 			await manager.flush();
 			const content = await rowContent(db.raw, manager.getSessionFile()!);
 			expect(content).toContain("first same-tick turn");
 			expect(content).toContain("second same-tick turn");
 			held.release.resolve();
+			await loading;
 		} finally {
 			await manager.close();
 		}
@@ -977,6 +1002,38 @@ describe("session manager on scoped storage", () => {
 			});
 			await db.raw.unsafe(SCHEMA);
 			await manager.newSession();
+			expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(elsewhere, undefined, storage));
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("keeps the session, its pending cwd fallback and its write failure when loading a fork's directory fails", async () => {
+		const db = await fixture();
+		const storage = await db.open();
+		const directory = path.join(dirs.dir, "before-fallback");
+		const elsewhere = path.join(dirs.dir, "elsewhere");
+		await fs.mkdir(elsewhere);
+		const manager = SessionManager.create(dirs.cwd, directory, storage);
+		try {
+			manager.setCwdWithoutRelocation(elsewhere);
+			// The store refuses the session's first publish, which latches the manager's write failure.
+			await db.rejectPublishes("refused session publish");
+			manager.appendMessage(assistant([{ type: "text", text: "turn the store refused" }]));
+			const failure = await manager.flush().catch((error: unknown) => error);
+			expect(failure).toMatchObject({ message: expect.stringContaining("refused session publish") });
+			const before = { file: manager.getSessionFile(), id: manager.getSessionId() };
+			// Only the fork's directory read can fail: the current file's metadata is loaded.
+			await storage.load({ type: "path", path: before.file! });
+			await db.raw.unsafe("DROP TABLE omp_session_files");
+			await expect(manager.fork()).rejects.toThrow("no such table");
+			expect({ dir: manager.getSessionDir(), file: manager.getSessionFile(), id: manager.getSessionId() }).toEqual({
+				dir: directory,
+				...before,
+			});
+			await expect(manager.flush()).rejects.toBe(failure);
+			await db.raw.unsafe(SCHEMA);
+			await manager.fork();
 			expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(elsewhere, undefined, storage));
 		} finally {
 			await manager.close();

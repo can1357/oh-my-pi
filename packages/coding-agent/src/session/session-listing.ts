@@ -926,6 +926,9 @@ async function scanSessionDir(
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+	if (preparing) await preparing;
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
 		return await collectSessionsFromFiles(files, storage, withStatus);
@@ -1041,6 +1044,11 @@ export async function listSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
 ): Promise<PickerListing> {
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	if (storage.prepare) {
+		const preparing = [sessionDir, ...siblingDirs].map(dir => storage.prepare!({ type: "directory", path: dir }));
+		if (preparing.some(Boolean)) await Promise.all(preparing);
+	}
 	let files: string[];
 	try {
 		files = await listSessionDirFiles(sessionDir, storage, siblingDirs);
@@ -1820,13 +1828,15 @@ async function newestSessionFiles(
 	// bucket, so a symlinked bucket is skipped rather than followed; a
 	// pattern within one directory has no bucket level to bound.
 	const slash = pattern.lastIndexOf("/");
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	if (!(storage instanceof FileSessionStorage)) {
+		const preparing = storage.prepare?.({ type: "directory", path: root });
+		if (preparing) await preparing;
+	}
 	let files: string[];
 	try {
-		if (!(storage instanceof FileSessionStorage)) {
-			const preparing = storage.prepare?.({ type: "directory", path: root });
-			if (preparing) await preparing;
-			files = storage.listFilesSync(root, pattern);
-		} else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
+		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
+		else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
 		else {
 			files = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
 				path.join(root, name),

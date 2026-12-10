@@ -1896,17 +1896,17 @@ export class SessionManager {
 	 */
 	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
+		if (!confirmed) return;
 		// Scoped metadata can defer the publish past a session switch: the
 		// outcome then belongs to the session that queued it, not this one.
-		const owner = this.#storage.prepare && { id: this.#sessionId, file: this.#sessionFile };
-		if (!confirmed) return;
+		const switched = this.#storage.prepare && this.#sessionSwitchCheck();
 		void confirmed
 			.then(() => {
-				if (owner && (owner.id !== this.#sessionId || owner.file !== this.#sessionFile)) return;
+				if (switched?.()) return;
 				onConfirm?.();
 			})
 			.catch(err => {
-				if (owner && (owner.id !== this.#sessionId || owner.file !== this.#sessionFile)) {
+				if (switched?.()) {
 					this.#noteDiskFailure(err);
 					return;
 				}
@@ -1921,6 +1921,13 @@ export class SessionManager {
 				}
 				this.#noteDiskFailure(err);
 			});
+	}
+
+	/** A check, for work that outlives an await, that the manager has since left the session it holds now. */
+	#sessionSwitchCheck(): () => boolean {
+		const id = this.#sessionId;
+		const file = this.#sessionFile;
+		return () => id !== this.#sessionId || file !== this.#sessionFile;
 	}
 
 	#titleSlotLine(): string {
@@ -1998,13 +2005,9 @@ export class SessionManager {
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
 		if (!targetPath) return;
-		// A synchronous producer still captures its body now; the indexed path
-		// queue publishes it once that path's opt-in scoped metadata loads. The
-		// directory is only loaded ahead; its failure surfaces to the next reader
-		// that needs it.
-		const directory = this.#storage.prepare?.({ type: "directory", path: path.dirname(targetPath) });
-		if (directory) void directory.catch(() => {});
 
+		// A synchronous producer still captures its body now; the indexed path
+		// queue publishes it once that path's opt-in scoped metadata loads.
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
 			let body = this.#serializeBody();
@@ -2322,19 +2325,14 @@ export class SessionManager {
 			this.#rewriteSynchronously();
 			return;
 		}
-		if (this.#storage.prepare) {
-			// Opt-in scoped metadata: a writer opens only on a loaded session path.
-			// Until it loads, rewrite the captured body; the indexed path queue
-			// publishes it once loaded. The directory is only loaded ahead, queued
-			// first; its failure surfaces to the next reader that needs it.
-			const directory = this.#storage.prepare({ type: "directory", path: path.dirname(this.#sessionFile!) });
-			if (directory) void directory.catch(() => {});
-			const preparing = this.#storage.prepare({ type: "path", path: this.#sessionFile! });
-			if (preparing) {
-				void preparing.catch(err => this.#noteDiskFailure(err));
-				this.#rewriteSynchronously();
-				return;
-			}
+		// Opt-in scoped metadata: a writer opens only on a loaded session path.
+		// Until it loads, rewrite the captured body; the indexed path queue
+		// publishes it once loaded.
+		const preparing = this.#storage.prepare?.({ type: "path", path: this.#sessionFile! });
+		if (preparing) {
+			void preparing.catch(err => this.#noteDiskFailure(err));
+			this.#rewriteSynchronously();
+			return;
 		}
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
 		// file, or another live process owns it → rewrite the whole file
@@ -2417,13 +2415,12 @@ export class SessionManager {
 	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#storage.prepare) {
-			const ownerFile = this.#sessionFile;
-			const ownerId = this.#sessionId;
-			const preparing = this.#storage.prepare({ type: "path", path: ownerFile });
+			const switched = this.#sessionSwitchCheck();
+			const preparing = this.#storage.prepare({ type: "path", path: this.#sessionFile });
 			if (preparing) {
 				await preparing;
 				// The session may have switched while its metadata loaded.
-				if (ownerFile !== this.#sessionFile || ownerId !== this.#sessionId) return;
+				if (switched()) return;
 			}
 		}
 		if (this.#diskFailure) {
@@ -3121,22 +3118,30 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
-		// An opt-in scoped store loads the directory #resetToNewSession will use. The fallback
-		// bucket is derived once, here, and the reset adopts it only after the load succeeded.
-		let fallbackSessionDir: string | undefined;
-		if (this.#persist && this.#storage.prepare) {
-			const cwd = this.#cwd;
-			if (this.#fallbackRuntimeOnly) fallbackSessionDir = computeDefaultSessionDir(cwd, this.#storage);
-			const directory = options?.sessionDir
-				? path.resolve(options.sessionDir)
-				: (fallbackSessionDir ?? this.#sessionDir);
-			const preparing = this.#storage.prepare({ type: "directory", path: directory });
-			if (preparing) await preparing;
-			if (this.#cwd !== cwd) fallbackSessionDir = undefined;
-		}
+		const loading = this.#loadNewSessionDir(options?.sessionDir);
+		const fallbackSessionDir = loading ? await loading : undefined;
 		const sessionFile = this.#resetToNewSession(options, undefined, origin, fallbackSessionDir);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
+	}
+
+	/**
+	 * Before a new session file is minted, load on an opt-in scoped store the
+	 * directory it goes in: `sessionDir`, else the cwd's fallback bucket when one
+	 * is pending, else the current directory. Nothing has changed yet, so a failed
+	 * load leaves the session, its pending cwd fallback and a latched disk failure
+	 * as they were. Resolves to the fallback bucket, derived once here, for
+	 * {@link #reconcileSessionDirForFallback} to adopt after the load, or to
+	 * undefined when none is pending or the cwd changed during the load.
+	 * Undefined for every other store, so its callers await nothing.
+	 */
+	#loadNewSessionDir(sessionDir?: string): Promise<string | undefined> | undefined {
+		if (!this.#persist || !this.#storage.prepare) return undefined;
+		const cwd = this.#cwd;
+		const fallbackSessionDir = this.#fallbackRuntimeOnly ? computeDefaultSessionDir(cwd, this.#storage) : undefined;
+		const directory = sessionDir ? path.resolve(sessionDir) : (fallbackSessionDir ?? this.#sessionDir);
+		const preparing = this.#storage.prepare({ type: "directory", path: directory });
+		return Promise.resolve(preparing).then(() => (this.#cwd === cwd ? fallbackSessionDir : undefined));
 	}
 
 	/**
@@ -3231,10 +3236,10 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		const loading = this.#loadNewSessionDir();
+		const fallbackSessionDir = loading ? await loading : undefined;
 		this.#clearDiskError();
-		this.#reconcileSessionDirForFallback();
-		const preparing = this.#storage.prepare?.({ type: "directory", path: this.#sessionDir });
-		if (preparing) await preparing;
+		this.#reconcileSessionDirForFallback(fallbackSessionDir);
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();

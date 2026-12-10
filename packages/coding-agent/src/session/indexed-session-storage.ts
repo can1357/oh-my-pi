@@ -166,7 +166,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	#allLoaded = false;
 	readonly #loadedPaths = new Set<string>();
 	readonly #loadedDirectories = new Map<string, { path: string; cwd: string }>();
-	readonly #loads = new Map<string, { scope: SessionStorageScope; promise: Promise<void> }>();
+	readonly #loads = new Set<{ scope: SessionStorageScope; promise: Promise<void> }>();
 	#indexReadTail: Promise<void> = RESOLVED;
 	/**
 	 * For each scoped metadata read in flight (#readIndex), the paths whose
@@ -204,22 +204,18 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (!this.#scopedMetadata) return this.#allLoaded ? RESOLVED : this.refresh();
 		const requested = this.#normalizeScope(scope);
 		if (this.#scopeLoaded(requested)) return RESOLVED;
-		for (const pending of this.#loads.values()) {
+		for (const pending of this.#loads) {
 			// A directory's membership follows the cwd, so the directory may no longer
 			// cover this path once it settles. A path joining it would then queue its
-			// read behind a write that already waits for it; read the key now instead.
+			// read behind a write that already waits for it. Queue the path's own read
+			// instead; it reads nothing when the directory load covered the path.
 			if (requested.type === "path" && pending.scope.type === "directory") continue;
 			if (this.#scopeCovers(pending.scope, requested)) return pending.promise.then(() => this.load(requested));
 		}
-		const key = JSON.stringify(requested);
-		const promise = this.#queueIndexRead(requested);
-		this.#loads.set(key, { scope: requested, promise });
-		void promise
-			.finally(() => {
-				if (this.#loads.get(key)?.promise === promise) this.#loads.delete(key);
-			})
-			.catch(() => {});
-		return promise;
+		const load = { scope: requested, promise: this.#queueIndexRead(requested, true) };
+		this.#loads.add(load);
+		void load.promise.finally(() => this.#loads.delete(load)).catch(() => {});
+		return load.promise;
 	}
 
 	/**
@@ -236,12 +232,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.drain();
 		const rows = await this.#backend.loadIndex();
 		this.#index.clear();
-		for (const row of rows) {
-			const title = row.titleUpdatedAt
-				? { title: row.title, source: row.titleSource, updatedAt: row.titleUpdatedAt }
-				: null;
-			this.#setIndex(row.path, row.size, row.mtimeMs, title);
-		}
+		for (const row of rows) this.#index.set(row.path, this.#rowEntry(row));
 		this.#allLoaded = true;
 	}
 
@@ -275,7 +266,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (!this.#scopeLoaded(scope)) throw new SessionIndexScopeError(scope);
 	}
 
-	#queueIndexRead(scope: SessionStorageScope): Promise<void> {
+	/** `skipIfLoaded` (load, not refresh): read nothing when a read queued ahead of this one loaded `scope`. */
+	#queueIndexRead(scope: SessionStorageScope, skipIfLoaded = false): Promise<void> {
 		// Capture predecessors before a synchronous write installs the tail that
 		// waits for this readiness read; waiting on later tails would deadlock.
 		const operations = [...this.#pathTails]
@@ -283,6 +275,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			.map(([, operation]) => operation);
 		const pending = this.#indexReadTail.then(async () => {
 			await Promise.all(operations);
+			if (skipIfLoaded && this.#scopeLoaded(scope)) return;
 			await this.#readIndex(scope);
 		});
 		this.#indexReadTail = pending.then(

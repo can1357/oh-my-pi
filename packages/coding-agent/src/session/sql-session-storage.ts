@@ -87,6 +87,16 @@ interface DialectQueries {
 	rename: string;
 	/** Size/title projection shared by whole-index and scoped metadata reads. */
 	loadIndex: string;
+	/** `loadIndex` for one path. */
+	loadIndexByPath: string;
+	/** `loadIndex` for `count` paths. */
+	loadIndexByPaths: (count: number) => string;
+	/**
+	 * Every key, in the table order of the whole `loadIndex` read: SQLite's covering
+	 * path index and PostgreSQL's index-only scan would otherwise change alias and
+	 * ancestor selection.
+	 */
+	loadKeys: string;
 	/** Read the full content for the async `readText` surface. */
 	readFull: string;
 	/** Read bounded byte windows from the head and tail of the content. */
@@ -133,8 +143,10 @@ function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapte
 
 function buildQueries(adapter: SqlSessionStorageAdapter, table: string): DialectQueries {
 	const placeholder = adapter === "postgres" ? (n: number): string => `$${n}` : (_n: number): string => "?";
+	const placeholders = (count: number) => Array.from({ length: count }, (_, i) => placeholder(i + 1)).join(", ");
 
 	if (adapter === "mysql") {
+		const loadIndex = `SELECT path, mtime_ms, length(content) AS byte_len, title, title_source, title_updated_at FROM ${table}`;
 		return {
 			createTable:
 				`CREATE TABLE IF NOT EXISTS ${table} (` +
@@ -163,7 +175,10 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 			updateTitle: `UPDATE ${table} SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?`,
 			delete: `DELETE FROM ${table} WHERE path = ?`,
 			rename: `UPDATE ${table} SET path = ?, mtime_ms = ? WHERE path = ?`,
-			loadIndex: `SELECT path, mtime_ms, length(content) AS byte_len, title, title_source, title_updated_at FROM ${table}`,
+			loadIndex,
+			loadIndexByPath: `${loadIndex} WHERE path = ${placeholder(1)}`,
+			loadIndexByPaths: count => `${loadIndex} WHERE path IN (${placeholders(count)})`,
+			loadKeys: `SELECT path FROM ${table} ORDER BY path`,
 			readFull: `SELECT content AS content FROM ${table} WHERE path = ?`,
 			readSlices:
 				`SELECT substring(cast(content AS binary), 1, ?) AS head, ` +
@@ -176,6 +191,7 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 	const mtimeType = adapter === "postgres" ? "BIGINT" : "INTEGER";
 	const tableQualifier = `${table}.content`;
 	const byteLengthExpr = adapter === "postgres" ? "octet_length(content)" : "length(cast(content AS blob))";
+	const loadIndex = `SELECT path, mtime_ms, ${byteLengthExpr} AS byte_len, title, title_source, title_updated_at FROM ${table}`;
 	const readSlices =
 		adapter === "postgres"
 			? `SELECT substring(convert_to(content, 'UTF8') from 1 for ${placeholder(1)}) AS head, ` +
@@ -220,7 +236,10 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 		updateTitle: `UPDATE ${table} SET title = ${placeholder(1)}, title_source = ${placeholder(2)}, title_updated_at = ${placeholder(3)}, mtime_ms = ${placeholder(4)} WHERE path = ${placeholder(5)}`,
 		delete: `DELETE FROM ${table} WHERE path = ${placeholder(1)}`,
 		rename: `UPDATE ${table} SET path = ${placeholder(1)}, mtime_ms = ${placeholder(2)} WHERE path = ${placeholder(3)} RETURNING path`,
-		loadIndex: `SELECT path, mtime_ms, ${byteLengthExpr} AS byte_len, title, title_source, title_updated_at FROM ${table}`,
+		loadIndex,
+		loadIndexByPath: `${loadIndex} WHERE path = ${placeholder(1)}`,
+		loadIndexByPaths: count => `${loadIndex} WHERE path IN (${placeholders(count)})`,
+		loadKeys: `SELECT path FROM ${table}${adapter === "postgres" ? " ORDER BY ctid" : " NOT INDEXED"}`,
 		readFull: `SELECT content AS content FROM ${table} WHERE path = ${placeholder(1)}`,
 		readSlices,
 	};
@@ -350,25 +369,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
-		const postgres = this.#adapter === "postgres";
 		if (scope.type === "path") {
-			const query = `${this.#q.loadIndex} WHERE path = ${postgres ? "$1" : "?"}`;
-			return indexEntries((await this.#client.unsafe(query, [scope.path])) as IndexRow[]);
+			return indexEntries((await this.#client.unsafe(this.#q.loadIndexByPath, [scope.path])) as IndexRow[]);
 		}
 		const cwd = process.cwd();
 		// Raw keys may be relative or contain dot segments, so a literal prefix
 		// match would miss legacy aliases: read every key identifier, then fetch
-		// metadata only for the covered ones. Keep the table order of the whole
-		// metadata read: SQLite's covering path index and PostgreSQL's index-only
-		// scan would otherwise change alias and ancestor selection.
-		const order = this.#adapter === "sqlite" ? " NOT INDEXED" : postgres ? " ORDER BY ctid" : " ORDER BY path";
-		const candidates = (await this.#client.unsafe(`SELECT path FROM ${this.#table}${order}`)) as PathRow[];
+		// metadata only for the covered ones.
+		const candidates = (await this.#client.unsafe(this.#q.loadKeys)) as PathRow[];
 		const paths = candidates.filter(row => sessionScopeContains(scope, row.path, cwd)).map(row => row.path);
 		const byPath = new Map<string, SessionStorageIndexEntry>();
 		for (let offset = 0; offset < paths.length; offset += INDEX_PATH_BATCH_SIZE) {
 			const batch = paths.slice(offset, offset + INDEX_PATH_BATCH_SIZE);
-			const list = batch.map((_, index) => (postgres ? `$${index + 1}` : "?")).join(", ");
-			const query = `${this.#q.loadIndex} WHERE path IN (${list})`;
+			const query = this.#q.loadIndexByPaths(batch.length);
 			for (const entry of indexEntries((await this.#client.unsafe(query, batch)) as IndexRow[])) {
 				byPath.set(entry.path, entry);
 			}

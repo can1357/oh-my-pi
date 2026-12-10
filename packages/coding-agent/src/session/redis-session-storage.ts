@@ -111,6 +111,26 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
 	}
 }
 
+/** The index entry of a key of `size` bytes from its raw stored mtime and title fields. */
+function redisIndexEntry(
+	path: string,
+	size: number,
+	rawMtime: unknown,
+	rawTitle: unknown,
+	fallbackMtimeMs: number,
+): SessionStorageIndexEntry {
+	const mtimeMs = typeof rawMtime === "string" ? Number(rawMtime) : Number.NaN;
+	const title = decodeTitleMeta(typeof rawTitle === "string" ? rawTitle : undefined);
+	return {
+		path,
+		size,
+		mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
+		title: title?.title,
+		titleSource: title?.source,
+		titleUpdatedAt: title?.updatedAt,
+	};
+}
+
 /**
  * Redis-backed implementation of {@link SessionStorage}. Each session JSONL
  * file maps to a Redis STRING key, with per-key metadata (mtime) tracked in a
@@ -159,58 +179,40 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
-		const pattern = `${literalGlob(filePrefix)}*`;
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
 		const titles: Record<string, string> = titleRaw ?? {};
 		const seen = new Set<string>();
-		let cursor = "0";
-		do {
-			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
-			cursor = next;
+		for await (const batch of this.#scanFileKeys()) {
 			for (const key of batch) seen.add(key);
-		} while (cursor !== "0");
+		}
 
-		const fallbackMtimeMs = this.#scopedMetadata ? (this.#scopedFallbackMtimeMs ??= Date.now()) : Date.now();
+		const fallbackMtimeMs = this.#fallbackMtimeMs();
 		return Promise.all(
 			Array.from(seen, async key => {
 				const path = key.slice(filePrefix.length);
 				const size = await this.#client.strlen(key);
-				const rawMtime = meta[path];
-				const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
-				const title = decodeTitleMeta(titles[path]);
-				return {
-					path,
-					size,
-					mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs,
-					title: title?.title,
-					titleSource: title?.source,
-					titleUpdatedAt: title?.updatedAt,
-				};
+				return redisIndexEntry(path, size, meta[path], titles[path], fallbackMtimeMs);
 			}),
 		);
 	}
 
 	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
-		const fallbackMtimeMs = (this.#scopedFallbackMtimeMs ??= Date.now());
+		const fallbackMtimeMs = this.#fallbackMtimeMs();
 		if (scope.type === "path") {
 			const row = await this.#readIndexPath(scope.path, fallbackMtimeMs);
 			return row ? [row] : [];
 		}
 		const cwd = process.cwd();
 		const filePrefix = this.#fileKey("");
-		const pattern = `${literalGlob(filePrefix)}*`;
 		const seen = new Set<string>();
 		const rows: SessionStorageIndexEntry[] = [];
 		// Raw keys may be relative or contain dot segments, so a literal prefix
 		// match would miss legacy aliases: scan every owned key identifier, then
 		// read metadata only for the covered ones. MATCH does not bound Redis's
 		// keyspace traversal.
-		let cursor = "0";
-		do {
-			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
-			cursor = next;
+		for await (const batch of this.#scanFileKeys()) {
 			const paths: string[] = [];
 			for (const key of batch) {
 				const file = key.slice(filePrefix.length);
@@ -221,8 +223,27 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			for (const row of await Promise.all(paths.map(file => this.#readIndexPath(file, fallbackMtimeMs)))) {
 				if (row) rows.push(row);
 			}
-		} while (cursor !== "0");
+		}
 		return rows;
+	}
+
+	/**
+	 * The file keys under this prefix, one SCAN page per step. Lazy: the next
+	 * page is read only once the caller asks for it.
+	 */
+	async *#scanFileKeys(): AsyncGenerator<string[]> {
+		const pattern = `${literalGlob(this.#fileKey(""))}*`;
+		let cursor = "0";
+		do {
+			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+			cursor = next;
+			yield batch;
+		} while (cursor !== "0");
+	}
+
+	/** The mtime of a key without a stored one (see {@link #scopedFallbackMtimeMs}). */
+	#fallbackMtimeMs(): number {
+		return this.#scopedMetadata ? (this.#scopedFallbackMtimeMs ??= Date.now()) : Date.now();
 	}
 
 	/** One key's size and metadata, read atomically; undefined when the key does not exist. */
@@ -236,16 +257,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			path,
 		]);
 		if (!Array.isArray(result) || result.length === 0) return undefined;
-		const mtimeMs = typeof result[1] === "string" ? Number(result[1]) : Number.NaN;
-		const title = decodeTitleMeta(typeof result[2] === "string" ? result[2] : undefined);
-		return {
-			path,
-			size: Number(result[0]),
-			mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
-			title: title?.title,
-			titleSource: title?.source,
-			titleUpdatedAt: title?.updatedAt,
-		};
+		return redisIndexEntry(path, Number(result[0]), result[1], result[2], fallbackMtimeMs);
 	}
 
 	readFull(path: string): Promise<string | null> {
