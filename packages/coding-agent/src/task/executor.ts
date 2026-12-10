@@ -3457,8 +3457,8 @@ async function driveSessionToResult(
 				}
 				if (!asyncPendingNoticeSent) {
 					asyncPendingNoticeSent = true;
-					// Only jobs that can wake the run are waited on: passive (`cmd &`), watched and acknowledged
-					// jobs never do, so the notice must not promise a wait on them.
+					// Only jobs that can wake the run are waited on: passive (observe-only), watched, acknowledged
+					// and `/tan` jobs never do, so the notice must not promise a wait on them.
 					const holding = new Set(session.wakeSources?.jobs);
 					const running = (session.getAsyncJobSnapshot()?.running ?? []).filter(job => holding.has(job.id));
 					if (running.length > 0) {
