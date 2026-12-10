@@ -3457,7 +3457,10 @@ async function driveSessionToResult(
 				}
 				if (!asyncPendingNoticeSent) {
 					asyncPendingNoticeSent = true;
-					const running = session.getAsyncJobSnapshot()?.running ?? [];
+					// Only jobs that can wake the run are waited on: passive (`cmd &`), watched and acknowledged
+					// jobs never do, so the notice must not promise a wait on them.
+					const holding = new Set(session.wakeSources?.jobs);
+					const running = (session.getAsyncJobSnapshot()?.running ?? []).filter(job => holding.has(job.id));
 					if (running.length > 0) {
 						const notice = prompt.render(subagentAsyncPendingTemplate, {
 							count: running.length,
