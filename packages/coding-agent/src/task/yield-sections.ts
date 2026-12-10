@@ -126,7 +126,8 @@ export function assembleYieldResult(
 		};
 	}
 
-	const terminal = yieldItems.findLast((item, index) => index > completeIndex && !isIncrementalYieldType(item.type));
+	// No complete result and no sections: report the last terminal yield as missing its data.
+	const terminal = yieldItems.findLast(item => !isIncrementalYieldType(item.type));
 	if (!terminal) return undefined;
 	return {
 		data: terminal.data,
