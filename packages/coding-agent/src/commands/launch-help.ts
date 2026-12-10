@@ -174,7 +174,7 @@ export const launchHelp = {
 		"output-schema-mode": Flags.string({
 			options: ["strict", "permissive"],
 			description:
-				"With --output-schema: strict (default) fails the run when the result cannot be made to fit the schema (exit 4); permissive accepts a result that still fails it and warns",
+				"With --output-schema: strict (default) fails a result that violates the schema (exit 4); permissive accepts data the yield tool let through after its retries, and warns",
 		}),
 		"warn-cost": Flags.string({
 			description: "Warn once when the session's spend, subagents included, reaches this many USD",

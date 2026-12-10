@@ -50,8 +50,9 @@ export interface YieldReminderLoop {
 	budgetStop?: { requested(): boolean; wait(): Promise<void> };
 	/**
 	 * Sends one reminder and waits for its turn. `final` is the last reminder: `options` pin `toolChoice`
-	 * to `yield`, and the ladder arms `session.forcedFinalYield` around `send` (a sender may disarm it while
-	 * nothing is dispatching, as the executor does between dropped attempts). A throw ends the ladder.
+	 * to `yield`, and the ladder arms `session.forcedFinalYield` for `send` and clears it after. A sender
+	 * clears it earlier while nothing it sent is running: the executor between dropped attempts, print mode
+	 * once the reminder's own turn is over. A throw ends the ladder.
 	 */
 	send(reminder: string, options: PromptOptions, final: boolean): Promise<void>;
 }
