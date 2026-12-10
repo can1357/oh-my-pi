@@ -35,6 +35,7 @@ test("a streaming ask draws its svg on a terminal with images, redrawing it as i
 	// Each picture row names the blob it shows.
 	const images: PaintImages = {
 		cell: () => ({ w: 8, h: 16 }),
+		rasterCell: () => ({ w: 8, h: 16 }),
 		rows: (source, request) => ({
 			rows: Array.from({ length: Math.ceil(source.heightPx / 16) }, () => `IMG ${source.key}`),
 			columns: request.maxColumns ?? 10,

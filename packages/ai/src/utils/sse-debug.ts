@@ -3,6 +3,13 @@ import type { RawSseEvent } from "../types";
 
 type RawSseObserver = (event: RawSseEvent) => void;
 
+/** A provider-owned copy of `event` for `onSseEvent` observers, which keep it after the reader moves on. */
+export function rawSseEvent(event: ServerSentEvent): RawSseEvent {
+	const raw: RawSseEvent = { event: event.event, data: event.data, raw: [...event.raw] };
+	if (event.comment !== undefined) raw.comment = event.comment;
+	return raw;
+}
+
 export function notifyRawSseEvent(observer: RawSseObserver | undefined, event: ServerSentEvent | RawSseEvent): void {
 	if (!observer) return;
 	try {

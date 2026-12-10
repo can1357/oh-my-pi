@@ -11,6 +11,7 @@ import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "..
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
@@ -44,6 +45,7 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import { stepSummariesFromUsage } from "../../step-summary/step-summarizer";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
@@ -60,6 +62,7 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
+	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
 } from "../settings";
 import { buildSkillCommandPrompt, invokeSkillCommandFromText, isKnownSkillCommand } from "../skill-command";
@@ -307,6 +310,17 @@ export class UiHelpers {
 		this.#lastStatus = undefined;
 	}
 
+	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
+		const keyed = this.#keyedStatuses.get(key);
+		if (!keyed) return "missing";
+		this.#keyedStatuses.delete(key);
+		const transcript = this.ctx.shell.transcript;
+		if (!transcript.blocks().includes(keyed)) return "missing";
+		if (transcript.retired(keyed)) return "retired";
+		transcript.remove(keyed);
+		return "removed";
+	}
+
 	/** Remove the last collapsible status while nothing came after it in the transcript. */
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;
@@ -484,6 +498,17 @@ export class UiHelpers {
 		let pendingReadUsageCallIds: string[] | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
 		let turnStartedAt: number | undefined;
+		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
+		// a rewind left off the branch stays hidden.
+		const { viewSession } = ctx;
+		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
+			? stepSummariesFromUsage(
+					viewSession.sessionManager.getBranch(),
+					viewSession.sessionManager.getEntries(),
+					text => obfuscator?.deobfuscate(text) ?? text,
+				)
+			: undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
@@ -513,7 +538,10 @@ export class UiHelpers {
 				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
 				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				const summary = timestamp === undefined ? undefined : stepSummaries?.get(timestamp);
+				ctx.present(() =>
+					usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed, summary }),
+				);
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;
@@ -757,7 +785,23 @@ export class UiHelpers {
 				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
-					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+					const asyncDetails = message.details as
+						| { async?: { jobId?: unknown; jobIds?: unknown }; progress?: unknown }
+						| undefined;
+					const jobIds = new Set<string>();
+					if (typeof asyncDetails?.async?.jobId === "string") jobIds.add(asyncDetails.async.jobId);
+					if (Array.isArray(asyncDetails?.async?.jobIds)) {
+						for (const id of asyncDetails.async.jobIds) {
+							if (typeof id === "string") jobIds.add(id);
+						}
+					}
+					if (Array.isArray(asyncDetails?.progress)) {
+						for (const entry of asyncDetails.progress) {
+							if (entry && typeof entry === "object" && "jobId" in entry && typeof entry.jobId === "string") {
+								jobIds.add(entry.jobId);
+							}
+						}
+					}
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
 					const frame =
 						activeToolExecutionUpdates.find(event => event.toolCallId === message.toolCallId)?.partialResult ??
@@ -766,7 +810,7 @@ export class UiHelpers {
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
 						parksAsBackground(message.toolName, message.details, native) &&
-						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
+						(frame !== undefined || runningAsyncJobs.some(job => jobIds.has(job.id)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
 					const partial = isBackground && !followsViewportOnly(message.toolName, native);
 					// A background job call's persisted result is only its "still running"

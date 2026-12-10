@@ -86,7 +86,6 @@ async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: s
 			modelRegistry,
 			settings: quietWorkerSettings({
 				"task.agentPrewalkAuto": { task: `${targetSelector}:${routeOnly ? "medium" : "high"}` },
-				"async.enabled": false,
 				modelRoles: { default: sourceSelector, judge: "typesafe/jev-1.14.0" },
 			}),
 			enableLsp: false,

@@ -538,6 +538,7 @@ export class InputController {
 						{
 							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
 						},
+						{ kind: "user" },
 					);
 					if (session.sessionId !== sessionId) return [];
 					if (choice === PASTED_SECRET_PLAIN) {
@@ -549,6 +550,8 @@ export class InputController {
 							? await this.ctx.showHookInput(
 									"Name to save for @s:<name>, or Esc / blank for session-only",
 									span.suggestedName ?? "e.g. stripe-api-key",
+									undefined,
+									{ kind: "user" },
 								)
 							: undefined;
 					if (session.sessionId !== sessionId) return [];
@@ -716,8 +719,9 @@ export class InputController {
 			attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")),
 		);
 		// A `/skill:<name>` of a known skill shows as a chip linking to its SKILL.md; a `^provider/id`
-		// mention of a taggable model as a model chip.
+		// mention of a taggable model as a model chip; an agent or session URL under its name.
 		composer.setRichTextParser({
+			mentionHost: this.ctx.session.mentionHost,
 			resolveSkill: name => this.ctx.skillCommands.get(getSkillSlashCommandName({ name }))?.filePath,
 			resolveModel: selector => this.ctx.session.resolveModelMention(selector),
 			resolveSecret: id => {
@@ -1160,7 +1164,10 @@ export class InputController {
 				aborted = true;
 			}
 			if (viewSession.isRetrying) {
-				safeAbort("retry", () => viewSession.abortRetry());
+				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
+				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
+				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
+				else cancelRetry();
 				aborted = true;
 			}
 			if (aborted) return;
@@ -2470,7 +2477,7 @@ export class InputController {
 			return;
 		}
 		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
-		if (this.ctx.viewSession.requests?.live) {
+		if (this.ctx.viewSession.requests.live) {
 			this.restartRequest();
 			return;
 		}
@@ -3299,7 +3306,8 @@ export class InputController {
 			},
 			finish: () => {
 				const text = pasted.join(" ");
-				if (text && this.#focusedPromptPasteTarget() === target) this.ctx.shell.paste(text);
+				// Typed, not pasted again: the prompt would take a refused path for a path paste, forever.
+				if (text && this.#focusedPromptPasteTarget() === target) target.insertText(text);
 			},
 		};
 	}
@@ -3594,6 +3602,7 @@ export class InputController {
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
 				},
+				{ kind: "user" },
 			);
 		} catch (error) {
 			logger.warn("large-paste menu failed", { error: error instanceof Error ? error.message : String(error) });
@@ -3694,8 +3703,13 @@ export class InputController {
 			},
 			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
-				const manager = this.ctx.viewSession.sessionManager;
-				return { cwd: manager.getCwd(), sessionId: manager.getSessionId(), sessionFile: manager.getSessionFile() };
+				const { sessionManager: manager, activeRepoRoot } = this.ctx.viewSession;
+				return {
+					cwd: manager.getCwd(),
+					sessionId: manager.getSessionId(),
+					sessionFile: manager.getSessionFile(),
+					activeRepoRoot,
+				};
 			},
 			keybindings: this.ctx.keybindings,
 			copyCurrentLine: () => this.handleCopyCurrentLine(),
