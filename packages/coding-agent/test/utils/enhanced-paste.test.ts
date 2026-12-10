@@ -51,7 +51,6 @@ function harness(
 		handled.push(controller.handleInput(packet("type=read:status=DONE")));
 		return handled;
 	};
-	/** Feeds the reply to the read `id`, the way Tern tags it: OK, DATA… and DONE all carry the `id`. */
 	const reply = (id: string, data: Array<[mime: string, payload?: string]>) => {
 		controller.handleInput(packet(`type=read:status=OK:id=${id}`));
 		for (const [mime, payload] of data)
@@ -141,8 +140,6 @@ describe("EnhancedPasteController", () => {
 			vi.useRealTimers();
 		});
 
-		// Ctrl+V twice, key repeat or a slow link: the second listing arrives before the first read's reply.
-		// The reply has no `pw`, and a terminal refuses a read without one with EPERM.
 		it("waits its turn and is read after the first paste", () => {
 			const { controller, writes, pasted, exchange, reply } = harness();
 			controller.enable();
@@ -158,7 +155,6 @@ describe("EnhancedPasteController", () => {
 			expect(writes).toHaveLength(3);
 		});
 
-		// The paste notification's `pw` is optional, so a paste event can look just like a reply's OK.
 		it("waits its turn without a password once the terminal is known to tag its replies", () => {
 			const { controller, writes, pasted, exchange, reply } = harness();
 			exchange("", [[textMime]]);
@@ -207,7 +203,6 @@ describe("EnhancedPasteController", () => {
 			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw2")]);
 		});
 
-		// The first read of a session: nothing has been tagged yet, so the second paste event's OK could be the reply's.
 		it("keeps the first read going when a passwordless paste event arrives before its tagged reply", () => {
 			const { controller, writes, pasted, exchange, reply } = harness();
 			exchange("", [[textMime]]);
@@ -223,7 +218,7 @@ describe("EnhancedPasteController", () => {
 			expect(pasted).toEqual(["text:one", "text:two"]);
 		});
 
-		// Kitty never echoes the `id`: every reply of the session is untagged.
+		// Kitty never echoes the `id`.
 		it("reports an empty reply at once on a terminal that never tags its replies", () => {
 			const { controller, writes, pasted, exchange } = harness();
 			listText(exchange, "pw1");
@@ -270,7 +265,6 @@ describe("EnhancedPasteController", () => {
 			expect(pasted).toEqual(["text:one", "status:Enhanced paste failed: EIO", "text:two"]);
 			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw2")]);
 
-			// The failed listing is gone: its late DATA and DONE start nothing.
 			controller.handleInput(packet(`type=read:status=DATA:mime=${textMime}`));
 			controller.handleInput(packet("type=read:status=DONE"));
 			expect(writes).toHaveLength(2);
@@ -323,14 +317,12 @@ describe("EnhancedPasteController", () => {
 			vi.advanceTimersByTime(1);
 			expect(pasted).toEqual(["status:Clipboard paste timed out"]);
 
-			// The late answer of the abandoned read is not mistaken for anything.
 			reply("omp-1", [[textMime, b64("late")]]);
 			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw2")]);
 			reply("omp-2", [[textMime, b64("two")]]);
 			expect(pasted).toEqual(["status:Clipboard paste timed out", "text:two"]);
 		});
 
-		// A terminal that does not echo the `id` sends the late reply of the abandoned read untagged.
 		it("does not paste the late untagged reply of an abandoned read as the next paste", () => {
 			vi.useFakeTimers();
 			const { controller, writes, pasted, exchange } = harness({ readTimeoutMs: 40 });
@@ -434,7 +426,6 @@ describe("EnhancedPasteController", () => {
 			expect(writes.at(-1)).toBe(readFor("omp-2", "pw3"));
 		});
 
-		// A handler may sit on a prompt: the clipboard read of the paste after it must not wait for the answer.
 		it("is read while the handler of the paste before it is still working", () => {
 			const htmlGate = Promise.withResolvers<void>();
 			const { writes, pasted, exchange, reply } = harness({ acceptsHtml: true, htmlGate: htmlGate.promise });

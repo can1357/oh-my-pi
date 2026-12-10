@@ -6,9 +6,8 @@ const OSC_TERMINATOR_ST = "\x1b\\";
 const OSC_TERMINATOR_BEL = "\x07";
 const PASTE_EVENT_NAME_BASE64 = Buffer.from("Paste event", "utf8").toString("base64");
 
-/** A read that stays silent this long is abandoned, so the paste after it can go on. Every reply packet restarts it. */
+/** Silence that abandons a read. Every reply packet restarts it. */
 export const PASTE_READ_TIMEOUT_MS = 10_000;
-/** Paste events kept waiting behind a read; one more drops the oldest. */
 export const MAX_QUEUED_PASTES = 4;
 
 const IMAGE_MIME_PRIORITY = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
@@ -34,31 +33,19 @@ interface PasteListingState {
 
 interface PasteReadState {
 	phase: "reading";
-	/** Sent as `id` on the read: a terminal that echoes it tags every reply packet with it. */
 	id: string;
 	kind: PasteReadKind;
 	mimeType: string;
 	chunks: string[];
 	/** An image read's bytes, handed over (`pasteImage`) before they arrive: settled at DONE. */
 	image?: PromiseWithResolvers<ImageContent | null>;
-	/**
-	 * The passwordless OK of a terminal not known to tag its replies, still open: the reply's, or a paste
-	 * event's. Its packets are kept aside. Reply data shows it was the reply's, a DONE after listed types
-	 * shows it was a paste event, which then waits its turn.
-	 */
+	/** Passwordless OK that may be the reply's or a paste event's, held until the packets after it say which. */
 	tentative?: PasteListingState;
-	/**
-	 * Paste events closed meanwhile on a terminal not known to tag its replies. An empty reply that lists
-	 * its own type looks like one, so they wait: a tagged reply or a reply with data shows them real,
-	 * the read ending without data drops them.
-	 */
+	/** Paste events closed during the read, kept until a tagged reply or reply data proves them real. */
 	aside?: PasteListingState[];
 }
 
-/**
- * A read given up on a terminal not known to tag its replies: the reply may still arrive, untagged, and
- * would be taken for the next read's. Nothing is read until it is over (DONE, an error or silence).
- */
+/** A read given up on a terminal that may still send its untagged reply: waited out so it is not taken for the next read's. */
 interface PasteAbandonedState {
 	phase: "abandoned";
 	id: string;
@@ -141,35 +128,18 @@ function choosePasteMime(
 }
 
 export interface EnhancedPasteOptions {
-	/** Silence that ends a read or an open listing (default `PASTE_READ_TIMEOUT_MS`). */
 	readTimeoutMs?: number;
 }
 
 /**
- * Reads pastes from a terminal speaking OSC 5522. A paste event (OK, DATA..., DONE) lists the types on
- * offer, and a read answers with the data. One read is in flight at a time and later events wait. Only
- * the reads are sequenced: a handler that is still working never holds a read back.
- *
- * The read carries an `id`. Tern echoes it on every packet of the reply, OK, DATA, DONE and errors alike
- * (checked against Tern 0.9.42), and a paste event never has one. So:
- * - a packet with an `id` is the reply to the read with that `id`, and with any other `id` it is the late
- *   reply to a read already given up, which is ignored;
- * - once a reply has come back tagged, a packet without an `id` belongs to a paste event, `pw` or not.
- * - until then the terminal may not echo the `id`, and the reply's OK is told from a paste event's by its
- *   missing `pw`. A passwordless OK in that window may be either: its packets are kept aside (`tentative`).
- *   A DONE after listed types closes a paste event, a DONE with none is the reply's (an empty read), and
- *   reply data shows the OK was the reply's. An empty reply that lists its own type is taken for a paste
- *   event, and the read timeout ends it. A read of such a terminal that gives up is waited out (see
- *   `PasteAbandonedState`) rather than skipped.
- * Each listing is written in one piece, so only one is open at a time.
+ * Reads OSC 5522 pastes one at a time. Tern echoes the read's `id` on every reply packet and a paste
+ * event never has one. A terminal that does not echo it is told apart by the reply's missing `pw`.
  */
 export class EnhancedPasteController {
 	#state: PasteState | undefined;
-	/** A paste event listing while the controller is busy with another paste. */
 	#incoming: PasteListingState | undefined;
 	#queued: PasteListingState[] = [];
 	#nextReadId = 1;
-	/** Whether the terminal has tagged a reply with the read's `id`: its untagged packets are paste events. */
 	#echoesReadId = false;
 	#readTimer: Timer | undefined;
 	#incomingTimer: Timer | undefined;
@@ -198,7 +168,6 @@ export class EnhancedPasteController {
 		this.#queued.length = 0;
 	}
 
-	/** Forget a listing that never got its DONE. */
 	#dropIncoming(): void {
 		clearTimeout(this.#incomingTimer);
 		this.#incomingTimer = undefined;
@@ -218,7 +187,6 @@ export class EnhancedPasteController {
 		this.#incomingTimer.unref?.();
 	}
 
-	/** (Re)start the wait for the next reply packet of the read in flight, or of the one being waited out. */
 	#restartReadTimer(state: PasteReadState | PasteAbandonedState): void {
 		clearTimeout(this.#readTimer);
 		this.#readTimer = setTimeout(() => {
@@ -229,7 +197,6 @@ export class EnhancedPasteController {
 		this.#readTimer.unref?.();
 	}
 
-	/** Stop waiting for the read in flight; an image already handed over gets none. */
 	#endRead(): void {
 		clearTimeout(this.#readTimer);
 		this.#readTimer = undefined;
@@ -241,7 +208,6 @@ export class EnhancedPasteController {
 		}
 	}
 
-	/** A read with no reply for too long: the next paste goes on, once a late untagged reply cannot be taken for its own. */
 	#giveUp(reading: PasteReadState): void {
 		this.#endRead();
 		this.#handlers.showStatus("Clipboard paste timed out");
@@ -254,7 +220,6 @@ export class EnhancedPasteController {
 		this.#restartReadTimer(abandoned);
 	}
 
-	/** The abandoned read is over: read the next paste. */
 	#release(): void {
 		this.#endRead();
 		this.#readQueued();
@@ -267,10 +232,6 @@ export class EnhancedPasteController {
 		return true;
 	}
 
-	/**
-	 * What a reply packet tagged `id` belongs to: the read in flight (`true`), or nothing (`false`). It
-	 * proves the terminal tags its replies, and ends the wait for an abandoned read it answers.
-	 */
 	#matchTagged(id: string): boolean {
 		const issued = /^omp-(\d+)$/.exec(id);
 		if (issued && Number(issued[1]) < this.#nextReadId) this.#learnEcho();
@@ -284,13 +245,11 @@ export class EnhancedPasteController {
 		return true;
 	}
 
-	/** A reply carried the `id` of a read this controller sent: the terminal tags its replies. */
 	#learnEcho(): void {
 		if (this.#echoesReadId) return;
 		this.#echoesReadId = true;
 		const state = this.#state;
 		if (state?.phase !== "reading") return;
-		// What was kept aside was paste events, not the reply.
 		this.#flushAside(state);
 		if (!state.tentative) return;
 		const listing = state.tentative;
@@ -303,7 +262,6 @@ export class EnhancedPasteController {
 		state.aside = undefined;
 	}
 
-	/** Where a DATA or DONE packet belongs: the read in flight, the listing being received, or nowhere. */
 	#route(id: string | undefined): "reply" | "incoming" | "state" | "abandoned" | undefined {
 		if (id !== undefined) return this.#matchTagged(id) ? "reply" : undefined;
 		if (this.#incoming) return "incoming";
@@ -334,7 +292,6 @@ export class EnhancedPasteController {
 	}
 
 	#handleOk(packet: Osc5522Packet): void {
-		// An OK with an `id` opens the reply to a read (ours or one given up): nothing to start.
 		const id = packet.metadata.get("id") || undefined;
 		if (id !== undefined) {
 			if (this.#matchTagged(id) && this.#state?.phase === "reading") this.#restartReadTimer(this.#state);
@@ -350,14 +307,13 @@ export class EnhancedPasteController {
 		};
 		const state = this.#state;
 		if (state?.phase === "reading" || state?.phase === "abandoned") {
-			// Not known to tag its replies, a terminal's passwordless OK may be the reply's.
+			// Without id echo, a passwordless OK may be the reply's.
 			if (!pw && !this.#echoesReadId) {
 				if (state.phase === "reading") state.tentative = listing;
 				this.#restartReadTimer(state);
 			} else this.#startIncoming(listing);
 			return;
 		}
-		// A listing still open while nothing is in flight never got its DONE.
 		this.#dropIncoming();
 		this.#state = listing;
 	}
@@ -385,7 +341,6 @@ export class EnhancedPasteController {
 			this.#addToListing(state.tentative, mimeType, packet.payload);
 			return;
 		}
-		// Data of the read: the OK kept aside was its reply's.
 		if (packet.payload) state.tentative = undefined;
 		if (state.mimeType === mimeType && packet.payload) {
 			state.chunks.push(packet.payload);
@@ -399,7 +354,7 @@ export class EnhancedPasteController {
 		// separated list (see `fulfill_read_request` in
 		// kovidgoyal/kitty:kitty/clipboard.py). The 5522-mode ancillary
 		// spec instead encodes each type as its own DATA packet with an
-		// empty payload. Support both - fall through to the per-packet
+		// empty payload. Support both — fall through to the per-packet
 		// form when the dot sentinel has no payload, or when the packet
 		// already names a concrete MIME type.
 		if (mimeType === MIME_LISTING_TARGET) {
@@ -434,7 +389,6 @@ export class EnhancedPasteController {
 			this.#release();
 			return;
 		}
-		// A DONE that closes a paste event listed meanwhile does not end the read.
 		const closed = state.tentative;
 		state.tentative = undefined;
 		if (closed && closed.mimes.length > 0 && state.chunks.length === 0) {
@@ -450,13 +404,12 @@ export class EnhancedPasteController {
 		try {
 			pending = this.#deliver(state);
 		} finally {
-			// The next read goes ahead of a handler that is still working (a prompt may wait on the user).
+			// The next read goes ahead of a handler that may wait on the user.
 			this.#readQueued();
 		}
 		await pending;
 	}
 
-	/** An error ends the read, or the paste event, it answers and nothing else: the pastes waiting go on. */
 	#handleError(packet: Osc5522Packet, status: string): void {
 		const target = this.#route(packet.metadata.get("id") || undefined);
 		if (target === "abandoned") {
@@ -486,7 +439,6 @@ export class EnhancedPasteController {
 		this.#queued.push(listing);
 	}
 
-	/** Start the next waiting paste once nothing is in flight. */
 	#readQueued(): void {
 		while (!this.#state) {
 			const next = this.#queued.shift();
