@@ -78,6 +78,8 @@ impl GitRepo {
 			options.context.unwrap_or(3),
 			options.binary,
 			options.max_bytes,
+			options.max_input_bytes,
+			options.skip_large_files,
 		)?;
 		// Reuse the first patch's allocation; single-file requests need no
 		// joining copy. Reserve the remaining bytes once for multi-file patches.
@@ -116,9 +118,28 @@ impl GitRepo {
 
 	/// Return per-file line counts, with no counts for binary files.
 	pub fn numstat(&self, options: &DiffOptions) -> Result<Vec<NumstatEntry>> {
+		if self.is_reftable() {
+			let mut args = vec![
+				"diff".to_owned(),
+				"--numstat".to_owned(),
+				"-z".to_owned(),
+				"--no-ext-diff".to_owned(),
+				"--no-textconv".to_owned(),
+			];
+			push_cli_diff_scope(&mut args, options);
+			let output =
+				cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
+			if cli::is_truncated(&output.stdout) {
+				return Err(Error::OutputTooLarge {
+					operation: "numstat",
+					limit:     cli::OUTPUT_LIMIT_BYTES,
+				});
+			}
+			return Ok(parse_numstat_z(&output.stdout));
+		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
-		let rendered = render_changes(&repo, &changes, 0, false, None)?;
+		let rendered = render_changes(&repo, &changes, 0, false, None, None, false)?;
 		Ok(changes
 			.into_iter()
 			.zip(rendered)
@@ -132,6 +153,9 @@ impl GitRepo {
 
 	/// Return whether the selected comparison contains at least one change.
 	pub fn has_diff(&self, options: &DiffOptions) -> Result<bool> {
+		if self.is_reftable() {
+			return Ok(!self.changed_files(options)?.is_empty());
+		}
 		let repo = self.gix()?;
 		Ok(!collect_changes(&repo, options)?.is_empty())
 	}
@@ -278,7 +302,7 @@ impl GitRepo {
 			None
 		};
 		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[])?;
-		for rendered in render_changes(&repo, &changes, 3, false, None)? {
+		for rendered in render_changes(&repo, &changes, 3, false, None, None, false)? {
 			text.push_str(&rendered.text);
 		}
 
@@ -794,12 +818,53 @@ fn map_hunk_error(err: std::io::Error, budget: Option<RenderBudget>) -> Error {
 	}
 }
 
+fn parse_numstat_count(raw: &str) -> Option<u32> {
+	if raw == "-" {
+		return None;
+	}
+	raw.parse::<u32>().ok()
+}
+
+fn parse_numstat_z(stdout: &str) -> Vec<NumstatEntry> {
+	let mut entries = Vec::new();
+	let mut parts = stdout.split('\0');
+	while let Some(record) = parts.next() {
+		if record.is_empty() {
+			continue;
+		}
+		let Some((added_str, rest)) = record.split_once('\t') else {
+			continue;
+		};
+		let Some((removed_str, path_part)) = rest.split_once('\t') else {
+			continue;
+		};
+		let path = if path_part.is_empty() {
+			// Rename/copy under `-z` emits `<added>\t<removed>\t\0<old>\0<new>\0`.
+			let _old = parts.next();
+			let Some(new_path) = parts.next().filter(|p| !p.is_empty()) else {
+				break;
+			};
+			new_path.to_owned()
+		} else {
+			path_part.to_owned()
+		};
+		entries.push(NumstatEntry {
+			path,
+			added: parse_numstat_count(added_str),
+			removed: parse_numstat_count(removed_str),
+		});
+	}
+	entries
+}
+
 fn render_changes(
 	repo: &gix::Repository,
 	changes: &[FileChange],
 	context: u32,
 	binary_patch: bool,
 	max_bytes: Option<usize>,
+	max_input_bytes: Option<usize>,
+	skip_large_files: bool,
 ) -> Result<Vec<Rendered>> {
 	let roots = if changes.iter().any(|change| change.worktree_new) {
 		gix::diff::blob::pipeline::WorktreeRoots {
@@ -815,14 +880,39 @@ fn render_changes(
 	let mut out = Vec::with_capacity(changes.len());
 	let mut total = 0usize;
 	for change in changes {
-		// Rendering loads both sides of a change into memory, so a single file
-		// larger than what is left of the cap would breach it before the
-		// post-render check below could see the output. Refuse it up front from
-		// object headers and file metadata, which cost no content reads.
-		if let Some(limit) = max_bytes
-			&& total.saturating_add(change_input_bytes(repo, change)) > limit
-		{
-			return Err(Error::OutputTooLarge { operation: "diffText", limit });
+		if let Some(input_limit) = max_input_bytes {
+			let input_bytes = change_input_bytes(repo, change);
+			if skip_large_files {
+				if input_bytes > input_limit {
+					let mut text = String::new();
+					push_diff_header(&mut text, &change.old_path, &change.new_path);
+					let limit_label =
+						if input_limit >= 1024 * 1024 && input_limit.is_multiple_of(1024 * 1024) {
+							format!("{} MiB", input_limit / (1024 * 1024))
+						} else {
+							format!("{input_limit} B")
+						};
+					let display_path = if change.new_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+						format!("\"{}\"", change.new_path.escape_default())
+					} else {
+						change.new_path.clone()
+					};
+					let _ = writeln!(
+						text,
+						"File {display_path} exceeds input diff limit ({limit_label}); skipped"
+					);
+					total += text.len();
+					if let Some(limit) = max_bytes
+						&& total > limit
+					{
+						return Err(Error::OutputTooLarge { operation: "diffText", limit });
+					}
+					out.push(Rendered { text, added: None, removed: None });
+					continue;
+				}
+			} else if total.saturating_add(input_bytes) > input_limit {
+				return Err(Error::OutputTooLarge { operation: "diffText", limit: input_limit });
+			}
 		}
 		let budget = max_bytes.map(|limit| RenderBudget { limit, already: total });
 		let rendered = render_change(repo, &mut cache, change, context, binary_patch, budget)?;
@@ -1914,6 +2004,19 @@ mod tests {
 		assert!(!commit.truncated);
 		assert!(text.contains("diff --git a/feature.txt b/feature.txt"), "{text}");
 		assert!(text.contains("+feature"), "{text}");
+
+		assert!(
+			repo
+				.has_diff(&DiffOptions::default())
+				.expect("reftable has_diff")
+		);
+		let stats = repo
+			.numstat(&DiffOptions::default())
+			.expect("reftable numstat");
+		assert_eq!(stats.len(), 1);
+		assert_eq!(stats[0].path, "tracked.txt");
+		assert_eq!(stats[0].added, Some(1));
+		assert_eq!(stats[0].removed, Some(1));
 	}
 
 	#[test]
@@ -2281,30 +2384,101 @@ mod tests {
 		);
 	}
 
-	// The cap bounds memory, not just output: rendering loads both sides of a
-	// change, so one file larger than the cap must be refused from its object
-	// header even when its rendered diff would be a few lines.
+	// `max_bytes` caps rendered patch output only, while `max_input_bytes`
+	// guards memory before reading blobs (failing when `skip_large_files` is
+	// false, or skipping oversized files while continuing when true).
 	#[test]
-	fn max_bytes_refuses_a_change_whose_inputs_exceed_the_cap_before_rendering() {
+	fn max_input_bytes_guards_inputs_while_max_bytes_caps_output() {
 		let dir = fixture();
 		let body = "0123456789abcdef\n".repeat(256);
 		fs::write(dir.path().join("big.txt"), &body).expect("write big");
-		git(dir.path(), &["add", "big.txt"]);
+		fs::write(dir.path().join("small.txt"), "one\n").expect("write small");
+		git(dir.path(), &["add", "big.txt", "small.txt"]);
 		git(dir.path(), &["commit", "-qm", "big"]);
 		fs::write(dir.path().join("big.txt"), format!("{body}tail\n")).expect("modify big");
+		fs::write(dir.path().join("small.txt"), "one\ntwo\n").expect("modify small");
 		let repo = GitRepo::discover(dir.path())
 			.expect("discover")
 			.expect("repository");
 		let rendered = repo.diff_text(&DiffOptions::default()).expect("diff");
-		assert!(rendered.len() < 1024, "one-line change renders small: {}", rendered.len());
+		assert!(rendered.len() < 1024, "one-line changes render small: {}", rendered.len());
 
-		let capped = DiffOptions { max_bytes: Some(1024), ..DiffOptions::default() };
-		let err = repo.diff_text(&capped).unwrap_err();
-		assert!(matches!(err, Error::OutputTooLarge { limit: 1024, .. }), "{err:?}");
+		// (a) max_bytes alone succeeds on a >4 KiB file with a 1-line edit.
+		let output_capped = DiffOptions { max_bytes: Some(1024), ..DiffOptions::default() };
+		assert_eq!(
+			repo
+				.diff_text(&output_capped)
+				.expect("max_bytes alone succeeds"),
+			rendered
+		);
 
-		let roomy =
-			DiffOptions { max_bytes: Some(2 * body.len() + rendered.len()), ..DiffOptions::default() };
-		assert_eq!(repo.diff_text(&roomy).expect("diff within cap"), rendered);
+		// (b) max_input_bytes with skip_large_files: false returns
+		// OutputTooLarge.
+		let input_capped = DiffOptions {
+			max_input_bytes: Some(1024),
+			skip_large_files: false,
+			..DiffOptions::default()
+		};
+		let err = repo.diff_text(&input_capped).unwrap_err();
+		assert!(
+			matches!(err, Error::OutputTooLarge { operation: "diffText", limit: 1024 }),
+			"{err:?}"
+		);
+
+		// (c) max_input_bytes with skip_large_files: true skips big.txt while
+		// rendering small.txt.
+		let skip_oversized = DiffOptions {
+			max_input_bytes: Some(1024),
+			skip_large_files: true,
+			..DiffOptions::default()
+		};
+		let skipped = repo
+			.diff_text(&skip_oversized)
+			.expect("skip oversized file");
+		assert!(
+			skipped.contains("File big.txt exceeds input diff limit (1024 B); skipped"),
+			"{skipped}"
+		);
+		assert!(skipped.contains("+two"), "{skipped}");
+		assert!(!skipped.contains("+tail"), "{skipped}");
+	}
+
+	#[test]
+	fn max_input_bytes_bounds_combined_rendered_output_plus_next_file_inputs() {
+		let dir = fixture();
+		let first_body = "aaaa\n".repeat(40);
+		let second_body = "bbbb\n".repeat(40);
+		fs::write(dir.path().join("a.txt"), &first_body).expect("write a");
+		fs::write(dir.path().join("b.txt"), &second_body).expect("write b");
+		git(dir.path(), &["add", "a.txt", "b.txt"]);
+		git(dir.path(), &["commit", "-qm", "two files"]);
+		// Modify a.txt enough that its rendered patch is ~250 bytes, and
+		// b.txt with a 1-line edit whose two input blobs total ~405 bytes.
+		fs::write(dir.path().join("a.txt"), "cccc\n".repeat(40)).expect("modify a");
+		fs::write(dir.path().join("b.txt"), format!("{second_body}tail\n")).expect("modify b");
+		let repo = GitRepo::discover(dir.path())
+			.expect("discover")
+			.expect("repository");
+		let a_patch = repo
+			.diff_text(&DiffOptions { files: vec!["a.txt".to_owned()], ..DiffOptions::default() })
+			.expect("a patch");
+		let b_inputs = second_body.len() * 2 + "tail\n".len();
+		// Budget exceeds each side individually, but is smaller than a_patch +
+		// b_inputs.
+		let budget = a_patch.len().max(b_inputs) + 32;
+		assert!(budget < a_patch.len() + b_inputs);
+		let err = repo
+			.diff_text(&DiffOptions {
+				max_bytes: Some(budget),
+				max_input_bytes: Some(budget),
+				skip_large_files: false,
+				..DiffOptions::default()
+			})
+			.unwrap_err();
+		assert!(
+			matches!(err, Error::OutputTooLarge { operation: "diffText", limit } if limit == budget),
+			"{err:?}"
+		);
 	}
 
 	// Regression for the P1 gap: the byte cap used to be checked only after a
@@ -2534,5 +2708,26 @@ mod tests {
 			repo.diff_text(&DiffOptions::default()).expect("diff"),
 			git(dir.path(), &["diff", "--no-ext-diff"])
 		);
+	}
+
+	#[test]
+	fn parse_numstat_z_handles_text_binary_renames_tabs_and_truncation() {
+		let input = concat!(
+			"10\t2\tsrc/main.rs\0",
+			"-\t-\tassets/logo.png\0",
+			"5\t3\t\0old/name.rs\0new/name.rs\0",
+			"1\t0\tdir/with\ttab.txt\0",
+			"4\t1\t\0truncated/old.rs\0",
+		);
+		assert_eq!(parse_numstat_z(input), vec![
+			NumstatEntry { path: "src/main.rs".to_owned(), added: Some(10), removed: Some(2) },
+			NumstatEntry { path: "assets/logo.png".to_owned(), added: None, removed: None },
+			NumstatEntry { path: "new/name.rs".to_owned(), added: Some(5), removed: Some(3) },
+			NumstatEntry {
+				path:    "dir/with\ttab.txt".to_owned(),
+				added:   Some(1),
+				removed: Some(0),
+			},
+		]);
 	}
 }

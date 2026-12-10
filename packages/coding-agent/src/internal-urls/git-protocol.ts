@@ -402,7 +402,17 @@ async function resolveDiff(
 
 	const notes: string[] = [];
 	try {
-		const patch = (await repo.diffText({ ...options, maxBytes: MAX_COMMIT_PATCH_BYTES }, signal)).trimEnd();
+		const patch = (
+			await repo.diffText(
+				{
+					...options,
+					maxBytes: MAX_COMMIT_PATCH_BYTES,
+					maxInputBytes: 256 * 1024 * 1024,
+					skipLargeFiles: true,
+				},
+				signal,
+			)
+		).trimEnd();
 		if (patch) lines.push("", "## Patch", "```diff", patch, "```");
 	} catch (err) {
 		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;

@@ -195,17 +195,27 @@ pub struct VcsWorktreeContent {
 #[napi(object)]
 #[derive(Default)]
 pub struct VcsDiffOptions {
-	pub cached:    Option<bool>,
-	pub base:      Option<String>,
-	pub head:      Option<String>,
-	pub files:     Option<Vec<String>>,
-	pub context:   Option<u32>,
-	pub binary:    Option<bool>,
+	pub cached:           Option<bool>,
+	pub base:             Option<String>,
+	pub head:             Option<String>,
+	pub files:            Option<Vec<String>>,
+	pub context:          Option<u32>,
+	pub binary:           Option<bool>,
 	/// Fail with an `OutputTooLarge` `VcsError` once the rendered patch exceeds
 	/// this many bytes, instead of buffering an arbitrarily large string.
 	/// Carried as a double so a budget past 2^32 reaches the renderer intact
 	/// (a `u32` field would wrap it); values beyond `usize` saturate.
-	pub max_bytes: Option<f64>,
+	pub max_bytes:        Option<f64>,
+	/// Pre-render input blob memory guard in bytes on the in-process `gix`
+	/// renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+	/// is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
+	/// Ignored on reftable repos, where `git diff` runs in a subprocess and
+	/// `maxBytes` caps captured stdout.
+	pub max_input_bytes:  Option<f64>,
+	/// When `true`, individual files whose input blobs exceed `maxInputBytes`
+	/// emit a skip notice instead of failing the diff (in-process `gix`
+	/// renderer only).
+	pub skip_large_files: Option<bool>,
 }
 /// Status query options.
 #[napi(object)]
@@ -402,13 +412,15 @@ impl From<VcsBlobChange> for core::BlobChange {
 impl From<VcsDiffOptions> for core::DiffOptions {
 	fn from(v: VcsDiffOptions) -> Self {
 		Self {
-			cached:    v.cached.unwrap_or(false),
-			base:      v.base,
-			head:      v.head,
-			files:     v.files.unwrap_or_default(),
-			context:   v.context,
-			binary:    v.binary.unwrap_or(false),
-			max_bytes: v.max_bytes.map(|v| v as usize),
+			cached:           v.cached.unwrap_or(false),
+			base:             v.base,
+			head:             v.head,
+			files:            v.files.unwrap_or_default(),
+			context:          v.context,
+			binary:           v.binary.unwrap_or(false),
+			max_bytes:        v.max_bytes.map(|v| v as usize),
+			max_input_bytes:  v.max_input_bytes.map(|v| v as usize),
+			skip_large_files: v.skip_large_files.unwrap_or(false),
 		}
 	}
 }
