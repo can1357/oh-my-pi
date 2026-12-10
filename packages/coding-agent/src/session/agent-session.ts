@@ -2630,7 +2630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(previous, next) =>
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
-		this.#evalSpeculation = config.evalSpeculation;
+		this.#evalSpeculation = config.evalSpeculation?.store;
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
@@ -3428,9 +3428,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				registry.awaits.onChange(() => this.#notifyWakeState()),
 			);
 		}
-		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
-			this.#evalSpeculation?.observeEvent({ type: "message_update", message, assistantMessageEvent });
-		});
+		if (config.evalSpeculation) {
+			const { store, host } = config.evalSpeculation;
+			const authorize = (toolCall: ToolCall, args: Readonly<Record<string, unknown>>): boolean => {
+				const tool = this.agent.state.tools.find(tool => tool.name === toolCall.name);
+				return tool !== undefined && host.authorizeLaunch({ tool, toolCall, args }).allowed;
+			};
+			this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
+				store.observeEvent({ type: "message_update", message, assistantMessageEvent }, authorize);
+			});
+		}
 		// Tool-result hook owns synchronous post-tool actions that must affect the current loop.
 		this.agent.afterToolCall = ctx => this.#afterToolCall(ctx);
 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep

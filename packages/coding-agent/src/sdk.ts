@@ -5956,7 +5956,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session = new AgentSession({
 			cacheWarmer,
 			costGate: options.costGate,
-			evalSpeculation,
+			evalSpeculation: { store: evalSpeculation, host: speculativeToolExecution.host },
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
 			advisorMemoryPrompt,
