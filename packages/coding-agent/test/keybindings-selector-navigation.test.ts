@@ -198,7 +198,8 @@ describe("selector navigation keybindings", () => {
 
 	it("uses rendered tree order for Home and End across branches", () => {
 		const roots = [node("root", [node("active-branch"), node("inactive-branch")])];
-		expect(mountTree(roots, "active-branch").press(END, HOME)).toEqual(["inactive-branch", "root"]);
+		// Side branches list before the line they left goes on: the active branch is last.
+		expect(mountTree(roots, "active-branch").press(END, HOME)).toEqual(["active-branch", "root"]);
 	});
 
 	it("leaves branch navigation unbound by default and follows configured bindings", () => {
@@ -231,7 +232,7 @@ describe("selector navigation keybindings", () => {
 			[node("root", [node("a", [node("a1"), node("a2")]), node("b")])],
 			"a1",
 			Array(5).fill(SHIFT_LEFT),
-			["a", "b", "a2", "a1", "a"],
+			["a2", "a", "b", "a1", "a2"],
 		],
 		[
 			"continues across nested fork depths",
@@ -243,7 +244,7 @@ describe("selector navigation keybindings", () => {
 			],
 			"inner-leaf",
 			[SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_LEFT],
-			["inner-sibling", "outer-sibling", "inner-sibling"],
+			["outer-sibling", "outer-active", "outer-sibling"],
 		],
 	])("branch navigation %s", (_name, roots, leaf, keys, expected) => {
 		setKeybindings(BRANCH_KEYBINDINGS);
