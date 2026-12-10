@@ -46,6 +46,17 @@ describe("--output-schema value resolution", () => {
 	});
 });
 
+describe("a missing value for an --output-schema flag", () => {
+	it.each([
+		[["--output-schema"], "--output-schema requires"],
+		[["--output-schema", "--print"], "--output-schema requires"],
+		[["--output-schema-mode"], "--output-schema-mode requires"],
+		[["--output-schema-mode", "--print"], "--output-schema-mode requires"],
+	])("is reported as an invalid flag value for %p", (argv, message) => {
+		expect(parseArgs(argv).invalidFlagValues).toEqual([expect.stringContaining(message)]);
+	});
+});
+
 describe("--output-schema session options", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
