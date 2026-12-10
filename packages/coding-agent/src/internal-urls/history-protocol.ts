@@ -106,26 +106,19 @@ const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
-/** The query options of `history://<id>`, which `history://current` takes too. */
-const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
-
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
  * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
  * (`-1`, `3,5`) work as in `archive.transcript`.
- * @throws {Error} when a parameter is malformed, unknown or repeated.
+ * @throws {Error} when a parameter is malformed.
  */
 function historyViewOptions(
 	url: InternalUrl,
 	title: string,
 	reader?: Model,
 ): TranscriptViewOptions & { detail: HistoryDetail } {
-	const options = [...url.searchParams.keys()];
-	if (options.some((option, i) => !HISTORY_QUERY_OPTIONS.includes(option) || options.indexOf(option) !== i)) {
-		throw new Error(`history:// takes ?detail=, ?budget= and ?turns=, each at most once; got "${url.search}"`);
-	}
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
