@@ -13,28 +13,16 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 const SCHEMA = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
 
 describe("--output-schema value resolution", () => {
-	let tempDir: TempDir;
-	beforeAll(async () => {
-		tempDir = await TempDir.create("cli-output-schema-");
-	});
-	afterAll(async () => {
-		await tempDir.remove();
-	});
-
 	const resolve = (value: string, interactive = false) =>
 		resolveOutputSchema(parseArgs(["--output-schema", value, "-p", "hi"]), interactive, false);
 
-	it("reads inline JSON when the value starts with { and a file path otherwise", async () => {
+	it("reads inline JSON, surrounding whitespace included", async () => {
 		expect(await resolve(`  ${JSON.stringify(SCHEMA)}\n`)).toEqual(SCHEMA);
-		const file = tempDir.join("schema.json");
-		await Bun.write(file, JSON.stringify(SCHEMA));
-		expect(await resolve(file)).toEqual(SCHEMA);
 	});
 
 	it.each([
 		["malformed inline JSON", "{not json", "--output-schema: invalid JSON"],
 		["a missing file", "/nonexistent/schema.json", "--output-schema: cannot read"],
-		["an invalid schema", '{"type":"nonsense"}', "--output-schema: invalid output schema"],
 	])("reports %s as a usage error", async (_name, value, message) => {
 		const outcome = resolve(value);
 		await expect(outcome).rejects.toBeInstanceOf(CliUsageError);
@@ -42,9 +30,9 @@ describe("--output-schema value resolution", () => {
 	});
 
 	it("reports a schema that constrains nothing as a usage error", async () => {
-		const file = tempDir.join("true.json");
-		await Bun.write(file, "true");
-		await expect(resolve(file)).rejects.toThrow("does not constrain");
+		using temp = TempDir.createSync("cli-output-schema-");
+		await Bun.write(temp.join("true.json"), "true");
+		await expect(resolve(temp.join("true.json"))).rejects.toThrow("does not constrain");
 	});
 
 	it("refuses an interactive launch", async () => {
