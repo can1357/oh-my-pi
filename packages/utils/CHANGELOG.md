@@ -34,6 +34,15 @@
 
 ### Fixed
 
+- `PI_CONFIG_DIR` now accepts an absolute path (used as-is, e.g. `$XDG_CONFIG_HOME/omp`) and `~`-prefixed paths (expanded via the shared `expandTilde`, including `~user/`, while a bare `~name` stays literal); relative values still resolve against home. The uninstaller `--purge` and the native crash reporter honor the same root ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
+
+### Breaking Changes
+
+- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine: `{% if %}`, `{% for %}`, `{{ value | filter }}`; `prompt.registerHelper`, partials and `{{{ }}}` are gone, a value that is `undefined` throws unless the render is lenient, and interpolated values are no longer reformatted.
+
+### Fixed
+
+- Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
 - `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
 

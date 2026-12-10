@@ -10,9 +10,9 @@
  *
  * Priority: 55 (tool-specific provider)
  */
-import * as os from "node:os";
 import * as path from "node:path";
 import { isRecord, logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 import { JSONC } from "bun";
 import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
@@ -89,8 +89,7 @@ async function substituteConfigVars(text: string, configPath: string): Promise<s
 			continue;
 		}
 
-		let filePath = token.slice("{file:".length, -1);
-		if (filePath.startsWith("~/")) filePath = path.join(os.homedir(), filePath.slice(2));
+		const filePath = expandTildeSlash(token.slice("{file:".length, -1));
 		const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(configDir, filePath);
 
 		const fileContent = await readFile(resolved);

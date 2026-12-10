@@ -5,9 +5,9 @@
  * for both the shared gateway and local kernel spawning.
  */
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { expandTildeSlash } from "@oh-my-pi/pi-utils/path";
 import type { Settings } from "../../config/settings";
 import { evalEnvPassthrough } from "../settings";
 import { systemPythonCandidates } from "./venv";
@@ -257,12 +257,7 @@ export function resolveExplicitPythonRuntime(
 	cwd: string,
 	baseEnv: Record<string, string | undefined>,
 ): PythonRuntime {
-	const expanded =
-		interpreter === "~"
-			? os.homedir()
-			: interpreter.startsWith("~/")
-				? path.join(os.homedir(), interpreter.slice(2))
-				: interpreter;
+	const expanded = expandTildeSlash(interpreter, undefined, { bare: true });
 	// Join (rather than resolve) onto an absolute cwd so the result stays anchored to
 	// exactly the cwd given — `path.resolve` would graft the process drive onto a
 	// rooted-but-driveless Windows cwd such as `\work`.

@@ -27,6 +27,15 @@ describe("getConfigDirs user base", () => {
 		__resetDirsFromEnvForTests();
 		expect(getConfigDirs(subdir, { project: false })[0]).toEqual({ path: expected, level: "user" });
 	});
+
+	test("getConfigDirs uses an absolute PI_CONFIG_DIR as-is", () => {
+		const abs = path.join(os.tmpdir(), "omp-config-abs");
+		for (const key of ENV_KEYS) restoreEnvValue(key, undefined);
+		restoreEnvValue("PI_CONFIG_DIR", abs);
+		__resetDirsFromEnvForTests();
+		const result = getConfigDirs("commands", { project: false });
+		expect(result[0]).toEqual({ path: path.join(abs, "agent", "commands"), level: "user" });
+	});
 });
 
 describe("CLAUDE_CONFIG_DIR", () => {

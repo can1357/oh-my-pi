@@ -68,6 +68,21 @@ function drive(cwd: string, ...steps: string[]) {
 	}
 }
 
+describe("resolveMovePath", () => {
+	// ~, ~/sub, relative, and absolute shapes are pinned in the it.each table above.
+	it("keeps a literal backslash path cwd-relative on POSIX", () => {
+		// `~\scratch` is a literal filename on POSIX, not a home reference:
+		// the scoped tilde helper must not treat the backslash as a separator.
+		const expected =
+			process.platform === "win32"
+				? path.resolve("C:\\work", "~\\scratch")
+				: path.resolve("/anywhere", "~\\scratch");
+		expect(resolveMovePath("~\\scratch", process.platform === "win32" ? "C:\\work" : "/anywhere")).toBe(expected);
+	});
+});
+// resolveExistingDirectory's three outcomes (existing dir, missing, file)
+// are pinned in the test at the top of this file.
+
 describe("MoveOverlay", () => {
 	it("routes native selection, buttons and activation inside the mounted /move extension layer", async () => {
 		await using ui = await nativeShell();
