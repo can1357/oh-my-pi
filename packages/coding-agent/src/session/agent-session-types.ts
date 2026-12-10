@@ -165,6 +165,17 @@ export interface Prewalk {
 	thinkingLevel?: ConfiguredThinkingLevel;
 }
 
+/** Options for arming a prewalk handoff programmatically. */
+export interface ArmPrewalkOptions {
+	/**
+	 * Skip injecting `prewalk-plan.md` because a user-approved plan is already active; still
+	 * enforces the `todo` + first edit/write handoff gate and continuation nudges.
+	 */
+	skipPlanNudge?: boolean;
+	/** Replace any existing pending prewalk arm instead of returning `false`. */
+	replace?: boolean;
+}
+
 /**
  * PlanYolo starts in read-only plan mode, auto-approves the proposal, then
  * switches to a target model for implementation.

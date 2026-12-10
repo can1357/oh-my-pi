@@ -45,6 +45,7 @@ import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { planModeLabel, type PlanModeStyle } from "../plan-mode/state";
 import { formatKeyHint } from "../ui/keys/hints";
 
 /**
@@ -127,6 +128,20 @@ async function changeModel(
 function modelAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
 	const model = runtime.ctx.viewSession.model;
 	return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
+}
+
+function planModeAutocompleteDescription(runtime: TuiSlashCommandRuntime, style: PlanModeStyle): string {
+	const targetLabel = planModeLabel(style);
+	if (!cfgPlanEnabled.get(runtime.ctx.settings)) return `${targetLabel}: disabled in settings`;
+	if (runtime.ctx.planModeEnabled) {
+		const planFile = runtime.ctx.planModePlanFilePath;
+		const fileSuffix = planFile ? ` (${path.basename(planFile)})` : "";
+		const activeStyle = runtime.ctx.planModeStyle ?? "spec";
+		if (activeStyle === style) return `${targetLabel}: on${fileSuffix}`;
+		return `${targetLabel}: switch from ${planModeLabel(activeStyle)}${fileSuffix}`;
+	}
+	if (runtime.ctx.goalModeEnabled) return `${targetLabel}: blocked by goal mode`;
+	return `${targetLabel}: off`;
 }
 
 /** TUI handler for a mode command that takes its whole draft as the mode's prompt. */
@@ -302,16 +317,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
 		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
-			if (runtime.ctx.planModeEnabled) {
-				const planFile = runtime.ctx.planModePlanFilePath;
-				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
-			}
-			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
-			return "Plan: off";
-		},
+		getTuiAutocompleteDescription: runtime => planModeAutocompleteDescription(runtime, "spec"),
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
+	},
+	{
+		name: "design",
+		icon: "plan",
+		description: "Toggle design mode (concise architecture review contract, then prewalk into execution)",
+		inlineHint: "[prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => planModeAutocompleteDescription(runtime, "design"),
+		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleDesignModeCommand(prompt, input)),
 	},
 	{
 		name: "plan-review",

@@ -87,6 +87,8 @@ After a handoff, `/prewalk restart` immediately returns the session to `from` an
 
 If prewalk is already armed, `/prewalk` leaves the existing target in place. `/prewalk restart` also preserves a matching arm; if its existing target differs from the requested `into`, restart is rejected before changing the active model. To choose a different target at startup, use `--prewalk-into`.
 
+Choosing **Approve and prewalk** in the plan-review dialog also arms prewalk from the active session, skipping the deep-plan nudge and replacing any pending arm.
+
 ## Auto-prewalk
 
 `prewalk.enabled` and `/prewalk` unconditionally arm a one-shot handoff. Auto-prewalk asks OMP's native judge, per task, whether prewalk is worthwhile, and arms the same handoff from the active model when it is. It is a prewalk-suitability check, not a difficulty rating or a general model router: under `on` it never picks a different planning model, and under `escalate` the only other model it plans on is the one `prewalk.from` names.

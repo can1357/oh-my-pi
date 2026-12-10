@@ -854,7 +854,13 @@ export class InputController {
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
-			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
+			[
+				"app.plan.toggle",
+				() =>
+					void (this.ctx.planModeEnabled && this.ctx.planModeStyle === "design"
+						? this.ctx.handleDesignModeCommand()
+						: this.ctx.handlePlanModeCommand()),
+			],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],

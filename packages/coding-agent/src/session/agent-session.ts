@@ -264,6 +264,7 @@ import interruptedThinkingTemplate from "../prompts/system/interrupted-thinking.
 import restoredSubagentsTemplate from "../prompts/system/restored-subagents.md" with { type: "text" };
 import manualContinuePrompt from "../prompts/system/manual-continue.md" with { type: "text" };
 import planModeActivePrompt from "../prompts/system/plan-mode-active.md" with { type: "text" };
+import planModeDesignActivePrompt from "../prompts/system/plan-mode-design-active.md" with { type: "text" };
 import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" with { type: "text" };
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
@@ -380,6 +381,7 @@ import {
 import type {
 	AgentSessionConfig,
 	AgentSessionDisposeOptions,
+	ArmPrewalkOptions,
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
@@ -2554,10 +2556,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Arm prewalk outside the normal startup path so an explicit slash command starts immediately.
+	 * Arm prewalk outside the normal startup path so an explicit slash command or plan approval starts immediately;
+	 * `options` controls plan-nudge suppression and whether an active arm is replaced.
 	 */
-	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
-		return this.#prewalk.arm(target, thinkingLevel);
+	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: ArmPrewalkOptions): boolean {
+		return this.#prewalk.arm(target, thinkingLevel, options);
 	}
 
 	/** Whether prewalk claims `todo` regardless of `todo.enabled`; read by the tool registry (`ToolSession.prewalkOwnsTodo`). */
@@ -3339,7 +3342,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
-			transformContext: (messages, signal) => this.#transformContext(messages, signal),
+			transformContext: async (messages, signal) => {
+				const transformed = await this.#transformContext(messages, signal);
+				if (!this.#planModeState?.enabled) return transformed;
+				const activeStyle = this.#planModeState.style ?? "spec";
+				return transformed.filter(
+					message =>
+						!(
+							message.role === "custom" &&
+							message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE &&
+							((message.details as { style?: string } | undefined)?.style ?? "spec") !== activeStyle
+						),
+				);
+			},
 			convertToLlm: config.convertToLlm ?? ((messages, model) => convertToLlm(messages, model, this.#obfuscator)),
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
@@ -9578,6 +9593,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setPlanModeState(state: PlanModeState | undefined): void {
+		const prev = this.#planModeState;
+		if (prev?.enabled && state?.enabled && (prev.style ?? "spec") !== (state.style ?? "spec")) {
+			this.#dropModeContext(PLAN_MODE_CONTEXT_MESSAGE_TYPE, "plan-mode-style-change");
+		}
 		this.#planModeState = state;
 		if (state?.enabled) {
 			this.#planReferenceSent = false;
@@ -9918,7 +9937,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const planExists = fs.existsSync(resolvedPlanPath);
 		// Capability gates, not the visible surface: mounted tool commands stay callable.
 		const capableToolNames = this.getEnabledToolNames();
-		const content = prompt.render(planModeActivePrompt, {
+		const template = state.style === "design" ? planModeDesignActivePrompt : planModeActivePrompt;
+		const content = prompt.render(template, {
 			planFilePath: displayPlanPath,
 			planExists,
 			askToolName: "ask",
@@ -9938,6 +9958,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "custom",
 			customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 			content,
+			details: { style: state.style ?? "spec" },
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -16560,6 +16581,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			if (switchingToDifferentSession) {
+				await this.#prewalk.clearForSessionSwitch();
+			}
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

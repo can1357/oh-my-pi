@@ -108,6 +108,10 @@ export type PlanOption =
 	| { readonly kind: "approve"; readonly choice: PlanReviewOverlayChoice }
 	| { readonly kind: "save" };
 
+function optionKey(entry: PlanOption): string {
+	return entry.kind === "approve" ? `approve:${entry.choice.id}` : entry.kind;
+}
+
 /** A note picked by section and position. */
 export interface NoteRef {
 	readonly sectionIndex: number;
@@ -807,11 +811,16 @@ export class PlanReviewModel {
 		this.touch();
 	}
 
-	/** New approval choices; the cursor leaves a now-disabled row. */
+	/** New approval choices; preserves the selected option identity across list changes, or leaves a now-disabled row. */
 	setChoices(choices: readonly PlanReviewOverlayChoice[]): void {
+		const prevEntries = this.entries();
+		const prevEntry = this.selected >= 0 ? prevEntries[this.selected] : undefined;
+		const prevKey = prevEntry ? optionKey(prevEntry) : undefined;
 		this.choices = choices;
-		this.selected = this.#coerce(this.selected);
-		if (this.hovered !== undefined && this.isDisabled(this.hovered)) this.hovered = undefined;
+		const nextEntries = this.entries();
+		const found = prevKey !== undefined ? nextEntries.findIndex(entry => optionKey(entry) === prevKey) : -1;
+		this.selected = this.#coerce(found >= 0 ? found : this.selected);
+		this.hovered = undefined;
 		this.touch();
 	}
 

@@ -15,6 +15,7 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const handler = () => vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handlers = {
 		handlePlanModeCommand: handler(),
+		handleDesignModeCommand: handler(),
 		handleVibeModeCommand: handler(),
 		handleGoalModeCommand: handler(),
 		handleGuidedGoalCommand: handler(),

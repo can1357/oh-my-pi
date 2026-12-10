@@ -28,7 +28,12 @@ import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autos
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	SILENT_ABORT_MARKER,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -1757,6 +1762,151 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(ctx.getPendingPlanReview()?.reviewId).toBe(first?.reviewId);
 			expect(recorder.events.filter(event => event.type === "plan_review_resolved")).toEqual([]);
 			expect(ctx.resolvePlanReview(first!.reviewId, "refine", { feedback: "revise" })).toBe(true);
+		});
+	});
+
+	describe("/design mode and Approve and prewalk", () => {
+		async function enterDesignMode(roles: Record<string, string> = {}, content?: string): Promise<void> {
+			for (const role in roles) session.settings.setModelRole(role, roles[role]);
+			await writePlan(content);
+			await mode.handleDesignModeCommand();
+		}
+
+		it("enters design mode, renders design context, switches in place with /plan, and journals planStyle", async () => {
+			await enterDesignMode({ default: SONNET, plan: OPUS });
+			expect(mode.planModeEnabled).toBe(true);
+			expect(mode.planModeStyle).toBe("design");
+			expect(session.getPlanModeState()?.style).toBe("design");
+			expect(session.model?.id).toBe(OPUS_ID);
+
+			const designEntry = session.sessionManager
+				.getEntries()
+				.findLast(entry => entry.type === "mode_change" && entry.mode === "plan");
+			expect(designEntry?.type === "mode_change" ? designEntry.data?.planStyle : undefined).toBe("design");
+
+			// Calling /plan while in /design switches style in place without exiting plan mode.
+			await mode.handlePlanModeCommand();
+			expect(mode.planModeEnabled).toBe(true);
+			expect(mode.planModeStyle).toBe("spec");
+			expect(session.getPlanModeState()?.style).toBe("spec");
+		});
+
+		it("drops stale plan-mode-context when switching in place from /plan to /design", async () => {
+			await enterPlanMode({ default: SONNET, plan: OPUS });
+			session.agent.replaceMessages([
+				...session.agent.state.messages,
+				{
+					role: "custom",
+					customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+					content: "stale plan context",
+					display: false,
+					timestamp: Date.now(),
+				},
+			]);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "custom" && message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+				),
+			).toBe(true);
+
+			await mode.handleDesignModeCommand();
+
+			expect(mode.planModeEnabled).toBe(true);
+			expect(mode.planModeStyle).toBe("design");
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "custom" && message.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+				),
+			).toBe(false);
+		});
+
+		it("restores planModeStyle === 'design' when reconciling a resumed design-mode session", async () => {
+			session.sessionManager.appendModelChange(SONNET);
+			session.sessionManager.appendModeChange("plan", {
+				planFilePath: PLAN,
+				planStyle: "design",
+			});
+			session.sessionManager.appendMessage({ role: "user", content: "prior design turn", timestamp: Date.now() });
+
+			await mode.init();
+
+			expect(mode.planModeEnabled).toBe(true);
+			expect(mode.planModeStyle).toBe("design");
+			expect(session.getPlanModeState()?.style).toBe("design");
+		});
+
+		it("orders Approve and prewalk first in /design and omits it when sliding to the active plan model", async () => {
+			await enterDesignMode({ default: SONNET, slow: OPUS, plan: OPUS });
+			contextUsage(undefined);
+			stubPrompt();
+
+			let initialOrder: string[] = [];
+			let sameModelOrder: string[] = [];
+			const recorder = planReviewRecorder("design-order", (event, ctx) => {
+				initialOrder = event.options.map(option => option.id);
+				// Remote prewalk on a tier matching @plan (slow=OPUS) must be rejected.
+				expect(ctx.resolvePlanReview(event.reviewId, "prewalk", { role: "slow" })).toBe(false);
+				// Sliding to slow (OPUS) drops prewalk from the choices.
+				pressKey(mode.shell, "right");
+				sameModelOrder = ctx.getPendingPlanReview()?.options.map(option => option.id) ?? [];
+				pressKey(mode.shell, "left");
+				expect(ctx.resolvePlanReview(event.reviewId, "prewalk", { role: "default" })).toBe(true);
+			});
+			await loadExtensions(recorder.extension);
+
+			const clear = stubClear();
+			await approve();
+			const resolved = await recorder.resolved;
+
+			expect(initialOrder).toEqual(["prewalk", "keep", "compact", "execute", "refine", "save"]);
+			expect(sameModelOrder).toEqual(["keep", "compact", "execute", "refine", "save"]);
+			expect(resolved).toMatchObject({ choice: "prewalk", by: "extension" });
+			expect(clear).not.toHaveBeenCalled();
+			// Stays on warm @plan model (OPUS) with Prewalk armed toward default (SONNET).
+			expect(mode.planModeEnabled).toBe(false);
+			expect(mode.planModeStyle).toBeUndefined();
+			expect(session.model?.id).toBe(OPUS_ID);
+			expect(session.getPrewalkState()?.target.id).toBe(SONNET_ID);
+		});
+
+		it("adds Approve and prewalk to /plan after keep without changing /plan's default order", async () => {
+			await enterPlanMode({ default: SONNET, slow: OPUS, plan: OPUS });
+			contextUsage(undefined);
+			stubPrompt();
+
+			let planOrder: string[] = [];
+			const recorder = planReviewRecorder("plan-order", (event, ctx) => {
+				planOrder = event.options.map(option => option.id);
+				expect(ctx.resolvePlanReview(event.reviewId, "prewalk")).toBe(true);
+			});
+			await loadExtensions(recorder.extension);
+
+			await approve();
+
+			expect(planOrder).toEqual(["execute", "compact", "keep", "prewalk", "refine", "save"]);
+			expect(session.model?.id).toBe(OPUS_ID);
+			expect(session.getPrewalkState()?.target.id).toBe(SONNET_ID);
+		});
+
+		it("offers same-model prewalk when pre-plan thinkingLevel was unset and @plan has an explicit effort", async () => {
+			session.setThinkingLevel(undefined);
+			await enterDesignMode({ default: SONNET, plan: `${SONNET}:high` });
+			contextUsage(undefined);
+			stubPrompt();
+
+			let initialOptions: PlanReviewRequestedEvent["options"] = [];
+			const recorder = planReviewRecorder("same-model-unset-effort", (event, ctx) => {
+				initialOptions = event.options;
+				expect(ctx.resolvePlanReview(event.reviewId, "prewalk")).toBe(true);
+			});
+			await loadExtensions(recorder.extension);
+
+			await approve();
+
+			expect(initialOptions.map(option => option.id)).toContain("prewalk");
+			expect(session.model?.id).toBe(SONNET_ID);
+			expect(session.getPrewalkState()?.target.id).toBe(SONNET_ID);
+			expect(session.getPrewalkState()?.thinkingLevel).toBe(ThinkingLevel.Inherit);
 		});
 	});
 

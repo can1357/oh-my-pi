@@ -28,6 +28,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import type { PlanModeStyle } from "../../plan-mode/state";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
@@ -105,6 +106,7 @@ interface ActiveMeter {
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
 	plan?: boolean;
+	planStyle?: PlanModeStyle;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
@@ -798,6 +800,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
 			...(modes.plan ? { plan: true } : {}),
+			...(modes.plan && modes.planStyle ? { planStyle: modes.planStyle } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {
