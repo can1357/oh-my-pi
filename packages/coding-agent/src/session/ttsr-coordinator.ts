@@ -470,8 +470,13 @@ export class TtsrCoordinator {
 		return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : null;
 	}
 
-	#addPendingInjections(rules: Rule[], context: TtsrMatchContext): void {
+	#addPendingInjections(rules: Rule[], context: TtsrMatchContext, interrupting: boolean): void {
 		const seen = new Set(this.#pendingInjections.map(rule => rule.name));
+		// A deferred notice leaves a rule bucketed on a tool call of this message to that call's
+		// result; an interrupt drops the buckets, so its reminder must carry every match.
+		if (!interrupting) {
+			for (const bucket of this.#perToolInjections.values()) for (const rule of bucket) seen.add(rule.name);
+		}
 		for (const rule of rules) {
 			if (seen.has(rule.name) || this.#deferredReservations.has(rule.name)) continue;
 			this.#pendingInjections.push(rule);
@@ -509,17 +514,19 @@ export class TtsrCoordinator {
 	#addPerToolInjections(toolCallId: string, rules: Rule[]): void {
 		const bucket = this.#perToolInjections.get(toolCallId) ?? [];
 		const seen = new Set(bucket.map(rule => rule.name));
-		const claimedElsewhere = new Set<string>();
+		// Claimed by another call's bucket or by the prose path (pending, or queued for delivery).
+		const claimedElsewhere = new Set([
+			...this.#pendingInjections.map(rule => rule.name),
+			...this.#deferredReservations.keys(),
+		]);
 		for (const [otherId, otherBucket] of this.#perToolInjections) {
 			if (otherId === toolCallId) continue;
 			for (const rule of otherBucket) claimedElsewhere.add(rule.name);
 		}
-		const newlyAdded: string[] = [];
 		for (const rule of rules) {
 			if (seen.has(rule.name) || claimedElsewhere.has(rule.name)) continue;
 			bucket.push(rule);
 			seen.add(rule.name);
-			newlyAdded.push(rule.name);
 		}
 		if (bucket.length === 0) return;
 		this.#perToolInjections.set(toolCallId, bucket);
@@ -775,7 +782,7 @@ export class TtsrCoordinator {
 			this.#emitTriggerOnce(matchContext, matches);
 			return false;
 		}
-		this.#addPendingInjections(matches, matchContext);
+		this.#addPendingInjections(matches, matchContext, shouldInterrupt);
 		if (!shouldInterrupt) return false;
 
 		this.#abortPending = true;
