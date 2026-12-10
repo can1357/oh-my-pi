@@ -168,6 +168,7 @@
 - Approve and compact context now runs the plan on the model picked under "continue with" when no `plan` role model was in use during planning ([#22392](https://github.com/can1357/oh-my-pi/issues/22392))
 - RPC `select` prompts raised for tool approvals now carry `approval: true`, so headless hosts can render them as permission requests instead of plain questions ([#22046](https://github.com/can1357/oh-my-pi/issues/22046))
 - RPC `select` prompts raised for tool approvals now carry `approval: true`, so headless hosts can render them as permission requests instead of plain questions ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22406](https://github.com/can1357/oh-my-pi/pull/22406) by [@sachinsingh018](https://github.com/sachinsingh018))
+- Hindsight now keeps the last turns when a session ends while its memory write is still in flight: the final snapshot is saved and replayed on the next start instead of being dropped. In `full-session` mode it updates the session's one document, and a newer snapshot replaces an older one still waiting to be sent; in `last-turn` mode it is stored as its own document for the session and the turns it covers ([#22024](https://github.com/can1357/oh-my-pi/issues/22024)).
 
 ## [19.4.10] - 2026-12-09
 
