@@ -5,43 +5,7 @@
 ### Added
 
 - Import Antigravity CLI (`agy`) conversations with `omp --from-agy` or `/resume @agy`: prompts, replies, thinking, tool calls with their results, images, agy's compactions, and the agy model and effort carry over ([#22386](https://github.com/can1357/oh-my-pi/pull/22386), with [#21005](https://github.com/can1357/oh-my-pi/pull/21005) by [@wtfsayo](https://github.com/wtfsayo))
-- Added `/perf [days]`: a report of the CPU sampling `dev.perfSampling` records, with the top CPU eaters per thread and the worst event-loop stalls; Tern shows busy meters, an inclusive-vs-self scatter of the hottest functions and a stall-duration histogram
-- Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
-- Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
-- `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
-- `tab.goto` resolves a relative address against the page currently shown
-- Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
-- Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
-- `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
-- `generate_image` works with an Antigravity CLI login, after the API-key image providers
-- ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
-- Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
-- Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
-- Added `omp mv --virtual`: relocates a project's OMP sessions, prompt history, and recaps for a directory you already moved, without touching the directory; sessions join any the destination already has
-- Added `display.stepSummaries`: a one-line plain-English caption above each tool-calling step's usage metrics (shown in the settings panel with `display.showTokenUsage`), generated locally for read-only steps and otherwise by the `tiny` model role, which may be another provider unless `models.offline` is on; a local `tiny` model is tried alone and never falls back to an online one. The request carries the user's request, clipped tool output, and thinking; at most two run at once, a provider capped by `providers.maxInFlightRequests` is skipped so captions never hold a slot the conversation needs, and turning the setting off cancels requests in flight ([#17456](https://github.com/can1357/oh-my-pi/pull/17456) by [@wolfiesch](https://github.com/wolfiesch))
-
-### Changed
-
-- Bash keeps Python output unbuffered only for the Python program a command starts (`python3`, `uv run`, `pytest` and other Python scripts): other programs, and the processes that program starts, no longer inherit `PYTHONUNBUFFERED`; `unset PYTHONUNBUFFERED` turns it off
-- Large Spotlight rankings send zstd-compressed JSON when smaller; requests over 32 MiB are rejected before upload
-- Spotlight ranks long tool outputs and `omp spot` inputs in one request without clipping long lines; `find` can rank filenames outside the judge’s 128-file shortlist.
-- Bash no longer accepts `async`: run a command directly, or use `cmd &` to return immediately. `notify` watches output without backgrounding the command. Ordinary long bash and eval calls now share a 60-second foreground window; the `async.enabled`, `bash.autoBackground.*`, and `eval.autoBackground.*` settings are gone.
-- In an interactive session, unregistered shell children survive turns but stop at session end, even with `nohup`. Non-interactive sessions never reap those processes or expose `o2ctl services`. External programs can outlive the host; work still running inside the embedded shell ends with it. The `bash.reapBackground` setting is gone.
-- Tool args and JSON results (eval, MCP, yield) keep long arrays short: scalars pack ten to a row, booleans draw as a `■`/`□` strip, more than 50 rows show as index ranges, and containers past the shown depth fold to a one-line preview instead of `…`
-- Selector waits without an explicit `timeout` now fail fast when the selector still matches nothing, and their errors name the covering element and suggest `observe`/`ariaSnapshot` or `scrollIntoView`
-- Browser tool guidance now describes `observe`'s returned object and warns that `extract` can find nothing on search results and listings, that `waitForUrl` should match a short distinctive part, that `waitForText` matches case-insensitively as a substring of rendered text, and that `evaluate` should take a function instead of a code string
-- A `tab.goto` timeout on a page that never finished loading now points to `waitUntil: "domcontentloaded"` instead of only reporting the page address
-- Extension widgets and `onTerminalInput` listeners now reset when `/new`, `/resume`, `ctx.newSession` or `ctx.switchSession` moves to a different conversation; register them again in a `session_switch` handler. Forks and branches keep them ([#22277](https://github.com/can1357/oh-my-pi/pull/22277) by [@asuffield](https://github.com/asuffield))
-- Spotlight groups repeated lines into one range, keeps changed values visible, and shows the full passage on a narrow retry, even when switching between `read` and `bash`.
-- `/modelpreset` opens on the preset in use and filters as you type ([#22210](https://github.com/can1357/oh-my-pi/issues/22210))
-- `/annotate` on a local file pastes `path:line — note` lines instead of the whole file ([#22158](https://github.com/can1357/oh-my-pi/issues/22158))
-- `/session` counts calls whose provider reported no token counts ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))
-- The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
-- Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
-- After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
-- `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
-- Prewalk asks for its plan after the planning model's first turn instead of with the task, so `/prewalk`, `/prewalk restart` and auto-prewalk no longer demand a plan before any code was read
-- The connection line counts SSE keep-alive comments as pings, so a stream that is connected but quiet reads `ping Ns ago`
+- Added `display.stepSummaries`: a one-line plain-English caption above each tool-calling step's usage metrics, written by the `tiny` model role from the step's text and tool calls and results ([#17456](https://github.com/can1357/oh-my-pi/pull/17456) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 
