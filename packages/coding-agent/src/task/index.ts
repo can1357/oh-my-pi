@@ -26,7 +26,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { resolveEffectiveAgentModelSelection } from "../config/model-resolver";
+import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -180,7 +180,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 	const renderedAgents = filteredAgents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
-		model: configuredAgentModel(
+		...configuredAgentModels(
 			agent,
 			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
 			options.settings,
@@ -217,25 +217,27 @@ function renderDescription(options: TaskDescriptionOptions): string {
 }
 
 /**
- * The model an agent runs on when the call passes no `model`, as its override or frontmatter
- * configures it, with a role alias expanded (`@slow` names a model, not the role's usual one).
- * Static config only, so the description stays prompt-cache stable. Undefined when the agent
- * follows the caller's model.
+ * The model candidates an agent's override or frontmatter configures, in the order the spawn
+ * tries them, with role aliases expanded (`@slow` names models, not the role's usual one).
+ * `modelRole` is set only when the whole selector is one role alias. Static config only, so
+ * the description stays prompt-cache stable; which candidate is available is decided at spawn.
+ * Empty when the agent follows the caller's model.
  */
-function configuredAgentModel(
+function configuredAgentModels(
 	agent: AgentDefinition,
 	override: string | string[] | undefined,
 	settings: Settings,
-): string | undefined {
+): { models?: string[]; modelRole?: string } {
 	const { source, patterns } = resolveEffectiveAgentModelSelection({
 		settingsOverride: override,
 		agentModel: agent.model,
 		settings,
 	});
-	const [first] = patterns;
-	if (source === undefined || !first) return undefined;
-	const selector = Array.isArray(source) ? source[0] : source;
-	return selector?.startsWith("@") && selector !== first ? `${selector} = ${first}` : first;
+	if (source === undefined || patterns.length === 0) return {};
+	const selectors = normalizeModelPatternList(source);
+	const [selector] = selectors;
+	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
+	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
 }
 /**
  * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
