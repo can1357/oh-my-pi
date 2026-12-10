@@ -325,7 +325,7 @@ interface CdpMessage {
 		args?: Array<{ value?: unknown }>;
 	};
 	result?: { sessionId?: string; targetId?: string };
-	error?: { message: string };
+	error?: { code?: number; message: string };
 }
 
 interface RelayClient {
