@@ -26,7 +26,6 @@
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection ([#22475](https://github.com/can1357/oh-my-pi/pull/22475) by [@asuffield](https://github.com/asuffield)).
 - Added `VcsGitRepo.logCommits` for structured commit history queries with range, path, and message filters.
 - Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree inspection.
-- Added `VcsGitRepo.logCommits`, `treeEntryInfo`, `readTreeDir`, and `readTreeBlob` for in-process git tree and history inspection.
 - Added `GitTreeFileSystem` (`gitTree` option) to `grep`, `glob`, and `astGrep` for searching historical git revisions in-process.
 
 ### Changed
