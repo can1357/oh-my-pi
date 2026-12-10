@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession, SessionBusyError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
@@ -99,6 +100,22 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
 		expect(await session.sessionManager.saveArtifact("fork output")).not.toBe(artifactId);
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
+	});
+
+	it("forks at a notice row, keeping the conversation through it", async () => {
+		const { session, forkAt } = await createSeededSession();
+		const manager = session.sessionManager;
+		manager.branch(forkAt);
+		const notice = manager.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true);
+		manager.appendMessage({ role: "user", content: "after notice", timestamp: Date.now() });
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		const sourceFile = session.sessionFile;
+
+		expect(await session.fork(notice)).toBe(true);
+
+		expect(session.sessionFile).not.toBe(sourceFile);
+		expect(session.sessionManager.getBranch().findLast(isTranscriptEntry)?.id).toBe(notice);
+		expect(session.messages.at(-1)).toMatchObject({ role: "custom", customType: "async-result" });
 	});
 
 	it("leaves the session file and live messages untouched when session_before_branch vetoes", async () => {

@@ -8,6 +8,8 @@ import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
 	buildArgumentCompletions,
+	buildCompactArgumentCompletions,
+	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
@@ -90,14 +92,17 @@ function materializeTuiBuiltinSlashCommand(
 ): TuiBuiltinSlashCommand {
 	const materialized: TuiBuiltinSlashCommand = { ...cmd };
 	const { subcommands, inlineHint } = cmd;
-	// `/mcp` and `/effort` narrow their declarative lists to live session
-	// state so the dropdown never offers a value the handler would reject.
+	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
+	// session state so the dropdown never offers a value the session cannot use.
 	if (subcommands && runtime && cmd.name === "mcp") {
 		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands && runtime && cmd.name === "effort") {
 		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
 		materialized.getInlineHint = buildEffortInlineHint(runtime);
+	} else if (subcommands && runtime && cmd.name === "compact") {
+		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
 	} else if (subcommands) {
 		const options = { optional: cmd.subcommandOptional };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
@@ -159,7 +164,12 @@ export async function executeBuiltinSlashCommand(
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(
+				runtime.ctx.composer,
+				runtime.input?.richText ?? parsed.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
 		} else {
 			clearSubmittedText(runtime);
 		}

@@ -290,7 +290,7 @@ describe("status line usage refresh", () => {
 
 		/** agent.db where the host records which saved resets it has warned about. */
 		function openStorage(): Promise<AgentStorage> {
-			noticeDir ??= TempDir.createSync("@omp-reset-notice-");
+			noticeDir ??= TempDir.createSync("omp-reset-notice-");
 			return AgentStorage.open(path.join(noticeDir.path(), "agent.db"));
 		}
 
@@ -451,6 +451,35 @@ describe("status line usage refresh", () => {
 		orgId = "org-max";
 		await refresh(line);
 		expect(calls).toBe(2);
+	});
+
+	it("fetches the new model's usage when the model switches while a fetch is in flight", async () => {
+		const first = Promise.withResolvers<unknown>();
+		let calls = 0;
+		const model = { id: "model-a", provider: "anthropic", contextWindow: 200_000, input: ["text"] };
+		const line = statusLine(
+			session(
+				() => {
+					calls++;
+					return calls === 1 ? first.promise : Promise.resolve([claudeReport(77)]);
+				},
+				"anthropic",
+				{ state: { messages: [], model }, model },
+			),
+			USAGE_ONLY,
+		);
+		await refresh(line);
+		expect(calls).toBe(1);
+		// The usage key changes while the first model's fetch is still pending.
+		model.id = "model-b";
+		await refresh(line);
+		expect(calls).toBe(1);
+		first.resolve([claudeReport(10)]);
+		await flushStatus();
+		// No time passes beyond the fetch delay: the superseded fetch must not start the new key's TTL.
+		await refresh(line);
+		expect(calls).toBe(2);
+		expect(lineText(line, 120)).toContain("5h 77%");
 	});
 
 	describe("reset fireworks", () => {

@@ -13,7 +13,10 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory/extension-dashboard";
+import type {
+	ExtensionDashboardRuntime,
+	ExtensionToggleBlocks,
+} from "../../../extensibility/inventory/extension-dashboard";
 import { applyFilter } from "../../../extensibility/inventory/state-manager";
 import { type Extension, isShadowedExtension } from "../../../extensibility/inventory/types";
 import { type DashboardLayout, dashboardLayout } from "../../styles/panels/extensions";
@@ -82,6 +85,8 @@ export class ExtensionDashboardModel {
 	#refresh = 0;
 	#unsubscribers: (() => void)[] = [];
 	#rev = 0;
+	/** Items the panel's global writes cannot switch, and why. */
+	#blocks: ExtensionToggleBlocks;
 
 	private constructor(
 		readonly runtime: ExtensionDashboardRuntime,
@@ -90,6 +95,7 @@ export class ExtensionDashboardModel {
 		readonly options: ExtensionDashboardOptions,
 		extensions: Extension[],
 	) {
+		this.#blocks = runtime.getToggleBlocks();
 		this.expandKey = options.expandKey ?? "ctrl+o";
 		this.expandGlyph = keyGlyph(this.expandKey);
 		this.extensions = extensions;
@@ -111,6 +117,7 @@ export class ExtensionDashboardModel {
 				},
 				onToggle: (id, enabled) => this.#toggleExtension(id, enabled),
 				onMasterToggle: id => this.#toggleProvider(id),
+				blockedReason: ext => this.#blockedReason(ext),
 				masterSwitchProvider: null,
 				mcpSource: runtime.mcpSource,
 				toolSource,
@@ -228,17 +235,16 @@ export class ExtensionDashboardModel {
 			void this.#toggleMcp(id, enabled);
 			return;
 		}
-		const disabled = this.runtime.getDisabledExtensions().slice();
-		const at = disabled.indexOf(id);
-		if (enabled && at !== -1) {
-			disabled.splice(at, 1);
-			this.runtime.setDisabledExtensions(disabled);
-		} else if (!enabled && at === -1) {
-			disabled.push(id);
-			this.runtime.setDisabledExtensions(disabled);
-		}
-		this.#applyDisabled(disabled);
+		this.runtime.setExtensionDisabled(id, !enabled);
+		this.#blocks = this.runtime.getToggleBlocks();
+		this.#applyDisabled(this.runtime.getDisabledExtensions());
 		void this.#reload();
+	}
+
+	#blockedReason(ext: Extension): string | undefined {
+		// MCP servers switch in mcp.json; only a legacy `mcp:<name>` entry in the list pins them.
+		if (ext.kind === "mcp" && !this.runtime.getDisabledExtensions().includes(ext.id)) return undefined;
+		return this.#blocks.all ?? this.#blocks.ids.get(ext.id);
 	}
 
 	async #toggleMcp(id: string, enabled: boolean): Promise<void> {
@@ -259,12 +265,9 @@ export class ExtensionDashboardModel {
 			logger.warn("Failed to apply MCP toggle to live manager", { name, enabled, error: String(error) });
 		}
 		// A legacy `mcp:<name>` disable flag must not outlive a re-enable.
-		const stored = this.runtime.getDisabledExtensions().slice();
-		const at = stored.indexOf(id);
-		if (enabled && at !== -1) {
-			stored.splice(at, 1);
-			this.runtime.setDisabledExtensions(stored);
-			this.#applyDisabled(stored);
+		if (enabled && this.runtime.getDisabledExtensions().includes(id)) {
+			this.runtime.setExtensionDisabled(id, false);
+			this.#applyDisabled(this.runtime.getDisabledExtensions());
 		}
 		await this.#reload();
 	}
@@ -287,6 +290,7 @@ export class ExtensionDashboardModel {
 		const current = this.tabs[this.activeTab]?.id;
 		const extensions = await this.runtime.loadExtensions(this.runtime.getDisabledExtensions());
 		if (token !== this.#refresh) return;
+		this.#blocks = this.runtime.getToggleBlocks();
 		const providerId = current ?? "all";
 		this.tabs = providerTabs(extensions, this.runtime.getProviders());
 		this.extensions = extensions;

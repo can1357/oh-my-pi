@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
+import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
 describe("/shake dispatch", () => {
@@ -27,7 +27,7 @@ describe("/shake dispatch", () => {
 		expect(a.shake).toHaveBeenCalledWith(mode);
 		const t = tui();
 		expect(await t.run(input)).toBe(true);
-		expect(t.composer.setText).toHaveBeenCalledWith("");
+		expect(t.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(t.handleShakeCommand).toHaveBeenCalledWith(mode);
 	});
 

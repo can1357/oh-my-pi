@@ -278,3 +278,17 @@ export function resolveOpenAIImageSize(aspectRatio?: string, imageSize?: string)
 			return undefined;
 	}
 }
+
+export const PROVIDER_IMAGE_OMISSION_TEXT = "[image omitted: provider image limit]";
+const COUNTED_IMAGE_OMISSION_RE = /^\[(\d+) images? omitted: provider image limit\]$/;
+
+export function formatProviderImageOmission(count: number): string {
+	return `[${count} image${count === 1 ? "" : "s"} omitted: provider image limit]`;
+}
+
+export function parseProviderImageOmission(text: string): number | undefined {
+	const match = COUNTED_IMAGE_OMISSION_RE.exec(text);
+	if (!match) return undefined;
+	const count = Number(match[1]);
+	return Number.isSafeInteger(count) && count > 0 ? count : undefined;
+}

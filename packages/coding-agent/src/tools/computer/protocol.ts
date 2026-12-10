@@ -8,6 +8,7 @@ import coveredCaptureNote from "../../prompts/tools/computer-covered-capture.md"
 import coveredTreeNote from "../../prompts/tools/computer-covered-tree.md" with { type: "text" };
 import screenLockedCaptureNote from "../../prompts/tools/computer-screen-locked-capture.md" with { type: "text" };
 import secureInputTemplate from "../../prompts/tools/computer-secure-input.md" with { type: "text" };
+import secureInputHeldTemplate from "../../prompts/tools/computer-secure-input-held.md" with { type: "text" };
 import screenStateTemplate from "../../prompts/tools/computer-screen-state.md" with { type: "text" };
 
 export { COMPUTER_WORKER_ARG } from "../../cli/worker-selectors";
@@ -93,6 +94,11 @@ export type ComputerWorkerInbound =
 export function secureInputNotice(capabilities: DesktopCapabilities | undefined): string | undefined {
 	if (!capabilities?.secureInput || capabilities.screenLocked) return undefined;
 	return prompt.render(secureInputTemplate, { secureInputApp: capabilities.secureInputApp });
+}
+
+/** The one line a run carries instead of the full note while secure input stays on with the same holder. */
+export function secureInputReminder(capabilities: DesktopCapabilities): string {
+	return prompt.render(secureInputHeldTemplate, { secureInputApp: capabilities.secureInputApp });
 }
 
 /** Successful computer run output returned to the host supervisor. */

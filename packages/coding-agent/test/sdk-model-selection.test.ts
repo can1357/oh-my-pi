@@ -540,7 +540,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			};
 		});
 		const { session } = await deferred(RUNTIME, {
-			settings: Settings.isolated({ "async.enabled": false }),
+			settings: Settings.isolated(),
 			toolNames: ["task"],
 			inheritedSessionAgents: [modelAgent],
 		});
@@ -550,6 +550,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			agent: "m1",
 			task: "Inspect the target with the tagged model.",
 		});
+		await session.asyncJobManager?.waitForAll();
 		expect(dispatched[0]?.modelOverride).toEqual([RUNTIME]);
 	});
 
