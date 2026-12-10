@@ -2472,13 +2472,14 @@ export class AcpAgent implements Agent {
 				if (lastAssistant.errorFromAgentLoop) {
 					return "end_turn";
 				}
+				const failure = lastAssistant.errorInternal ? "Agent run failed" : "Provider request failed";
 				return RequestError.internalError(
 					{
 						provider: lastAssistant.provider,
 						model: lastAssistant.model,
 						httpStatus: lastAssistant.errorStatus,
 					},
-					lastAssistant.errorInternal ? "Agent run failed" : "Provider request failed",
+					errorMessage ? `${failure}: ${stripRawHttpRequestDiagnostics(errorMessage)}` : failure,
 				);
 			}
 			default:
