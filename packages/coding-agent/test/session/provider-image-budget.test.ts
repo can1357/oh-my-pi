@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -57,6 +58,9 @@ const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
 const CURSOR_GPT_MODEL = getBundledModel("cursor", "gpt-5.5");
 const DEEPSEEK_MODEL = getBundledModel("deepseek", "deepseek-flash");
+const MINIMAX_M4_MODEL = getBundledModel("minimax", "MiniMax-M4");
+const MINIMAX_CN_M4_MODEL = getBundledModel("minimax-cn", "MiniMax-M4");
+const GOOGLE_AI_ULTRA_MODEL = getBundledModel("google-ai-ultra", "gemini-4-neon");
 const OPENROUTER_MUSE_MODEL = testModel(
 	"openrouter",
 	"openrouter",
@@ -261,6 +265,9 @@ describe("provider context image budgets", () => {
 		["an Anthropic proxy", ANTHROPIC_PROXY_MODEL, 90],
 		["the official Codex backend", CODEX_MODEL, 2000],
 		["a Codex proxy", rebase(CODEX_MODEL, "https://codex-proxy.example/backend-api"), 200],
+		["the official Google AI Ultra endpoint", GOOGLE_AI_ULTRA_MODEL, 200],
+		["a Google AI Ultra proxy", rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta"), 5],
+		["Google AI Ultra on another wire", { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" }, 5],
 		["xAI", XAI_MODEL, 60],
 		["xAI OAuth", XAI_OAUTH_MODEL, 60],
 		["Claude on Cursor", CURSOR_CLAUDE_MODEL, 20],
@@ -268,6 +275,9 @@ describe("provider context image budgets", () => {
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
+		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
+		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
+		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
@@ -282,6 +292,30 @@ describe("provider context image budgets", () => {
 		const clamped = clampProviderContextImageBytes(context, DEEPSEEK_MODEL);
 		expect(imageData(clamped)).toEqual([fourteenMegabytes, fourteenMegabytes]);
 		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+	});
+	it("drops the oldest images over Google AI Ultra's 120 MB inline-image budget on its official endpoint only", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const clamped = clampProviderContextImageBytes(context, GOOGLE_AI_ULTRA_MODEL);
+		expect(imageData(clamped)).toEqual([fiftyMegabytes, fiftyMegabytes]);
+		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+		const proxy = rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta");
+		expect(clampProviderContextImageBytes(context, proxy)).toBe(context);
+		const otherWire = { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" } as const;
+		expect(clampProviderContextImageBytes(context, otherWire)).toBe(context);
+	});
+	it("drops the oldest images over MiniMax's 120 MB inline-image / 128 MB body budget on official endpoints only", () => {
+		const fiftyMegabytes = "A".repeat(50_000_000);
+		const context = ctx(seq(3, i => user([text(`image-${i}`), image(fiftyMegabytes)], i)));
+		const clamped = clampProviderContextImageBytes(context, MINIMAX_M4_MODEL);
+		expect(imageData(clamped)).toEqual([fiftyMegabytes, fiftyMegabytes]);
+		expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+
+		const cnAlias = rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic");
+		expect(imageData(clampProviderContextImageBytes(context, cnAlias))).toEqual([fiftyMegabytes, fiftyMegabytes]);
+
+		const proxied = rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic");
+		expect(clampProviderContextImageBytes(context, proxied)).toBe(context);
 	});
 
 	it.each([
@@ -855,5 +889,40 @@ describe("provider context image budgets", () => {
 		expect(Array.isArray(summary) && summary.map(block => block.type)).toEqual(["text", "text", "image", "text"]);
 		expect(textData(capped)).toContainEqual(expect.stringContaining("2 archived image frames could not be included"));
 		expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
+	});
+
+	it("keeps antigravity-cli live conversation resumable when provider image-count clamping drops older screenshots", () => {
+		const agyModel = testModel(
+			"antigravity-acp",
+			"antigravity-cli",
+			"gemini-4-neon",
+			"https://antigravity.google",
+			1_000_000,
+		);
+		const messages: Message[] = [user([text("debug ui")], 0)];
+		for (let i = 0; i < 5; i++) {
+			const id = `agy_${i}`;
+			messages.push(
+				assistant([{ type: "toolCall", id, name: "read", arguments: { path: `shot-${i}.png` } }], {
+					stopReason: "toolUse",
+				}),
+				toolResult(i + 1, [text(`Read shot-${i}.png`), image(`PNG_${i}`)], { toolCallId: id, toolName: "read" }),
+			);
+		}
+		messages.push(
+			assistant([{ type: "toolCall", id: "agy_5", name: "read", arguments: { path: "shot-5.png" } }], {
+				stopReason: "toolUse",
+			}),
+		);
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "agy_5" };
+		const sixth = toolResult(6, [text("Read shot-5.png"), image("PNG_5")], { toolCallId: "agy_5", toolName: "read" });
+
+		const clamped = clampProviderContextImages(ctx([...messages, sixth]), agyModel);
+		expect(imageData(clamped)).toEqual(["PNG_1", "PNG_2", "PNG_3", "PNG_4", "PNG_5"]);
+		expect(planTurn(clamped.messages, ledger)).toEqual({
+			kind: "resume",
+			toolResult: sixth,
+			input: [],
+		});
 	});
 });

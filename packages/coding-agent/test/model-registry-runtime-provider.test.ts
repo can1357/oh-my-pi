@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -226,6 +226,25 @@ describe("ModelRegistry runtime provider registration", () => {
 		await registry.refreshRuntimeProviders("online");
 		expect(registry.find("my-gateway", "mismatched")).toBeUndefined();
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
+	});
+
+	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
+		const served = ["old-model"];
+		register("ttl-gateway", runtime({ fetchDynamicModels: async () => served.map(id => spec(id)) }));
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			await registry.refreshRuntimeProviders();
+			served.push("new-model");
+			await registry.refreshRuntimeProviders();
+			expect(registry.find("ttl-gateway", "new-model")).toBeUndefined();
+
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			await registry.refreshRuntimeProviders();
+			expect(registry.find("ttl-gateway", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	test("runtime reroutes and saved transport overrides rebuild OpenAI's inferred computer capability", async () => {
@@ -974,7 +993,7 @@ describe("ModelRegistry runtime provider registration", () => {
 				authHeader: true,
 				fetchDynamicModels: async (apiKey?: string) => (apiKey ? [gatedModel] : []),
 			});
-			// Unauthenticated refresh stores an authoritative empty cache entry with the 24h TTL.
+			// Unauthenticated refresh stores a fresh, authoritative empty cache entry.
 			await registry.refreshRuntimeProviders();
 			expect(registry.find(provider, "gated-model")).toBeUndefined();
 
