@@ -165,6 +165,40 @@ async fn unseen_reply_too_long_to_reveal_asks_for_raw_when_a_display_cut_a_line(
 }
 
 #[tokio::test]
+async fn unseen_reply_shows_the_rows_around_the_anchor_and_counts_them_as_read() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = numbered_lines(30);
+	workspace.write("a.txt", &text);
+	let tag = workspace.snapshot("a.txt", &text, Some(&[1, 2, 3]));
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&json!({ "input": format!("[a.txt#{tag}]\nPUT 20.=20:\n+X\n") }), &writer)
+		.await
+		.expect_err("line 20 was never displayed")
+		.to_string();
+	for row in [" 18:line 18", "*20:line 20", " 22:line 22"] {
+		assert!(error.contains(row), "{row}: {error}");
+	}
+	assert!(!error.contains("17:line 17"), "{error}");
+	assert!(error.contains(&format!("resend the edit unchanged under [a.txt#{tag}]")), "{error}");
+	assert!(writer.requests.lock().is_empty());
+
+	// The edit meant line 21: the reply showed it, so the corrected resend
+	// applies under the same tag without a read.
+	workspace
+		.apply_json(&json!({ "input": format!("[a.txt#{tag}]\nPUT 21.=21:\n+X\n") }), &writer)
+		.await
+		.expect("line 21 was displayed");
+	assert!(
+		workspace
+			.read("a.txt")
+			.unwrap()
+			.contains("line 20\nX\nline 22\n")
+	);
+}
+
+#[tokio::test]
 async fn tag_from_a_mismatch_reply_covers_only_the_rows_it_displayed() {
 	let mut workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.config.enforce_seen_lines = true;
@@ -564,7 +598,7 @@ const UNTAGGED_TEXT: &str = "alpha\nbeta\ngamma\n";
 #[tokio::test]
 async fn untagged_sections_get_the_current_tag_like_an_unknown_one() {
 	let current = omp_edit::store::file_hash(UNTAGGED_TEXT);
-	for header in ["a.txt#AUTO", "a.txt#????", "a.txt#", "a.txt#PLACEHOLDER", "a.txt"] {
+	for header in ["a.txt#AUTO", "a.txt#????", "a.txt#", "a.txt#*", "a.txt#PLACEHOLDER", "a.txt"] {
 		let workspace = common::Workspace::new(EditMode::Hashline);
 		workspace.write("a.txt", UNTAGGED_TEXT);
 		let writer = common::DiskWriter::default();
@@ -640,6 +674,12 @@ async fn header_only_input_gets_the_current_tag() {
 			)),
 			"{header}: {error}"
 		);
+		// The reply names the op forms, so the resend needs no lookup of the
+		// syntax.
+		for form in ["`PUT N.=M:`", "`PUT <N:`", "`PUT >N:`", "`+`-prefixed body rows", "`CUT N.=M`"]
+		{
+			assert!(error.contains(form), "{header}: {form}: {error}");
+		}
 		assert!(writer.requests.lock().is_empty(), "{header}");
 	}
 }
