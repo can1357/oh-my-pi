@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.11] - 2026-12-10
+
 ### Fixed
 
 - Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
