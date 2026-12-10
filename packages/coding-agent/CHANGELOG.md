@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Bash jobs started with `&` and a finite `timeout` now deliver their results in RPC and in print mode with `--wait-async` or `async.printWake` enabled ([#22422](https://github.com/can1357/oh-my-pi/issues/22422)).
 - `/tree` (entry list and Branches graph), `/rewind` and `/resume` no longer grow one lane or nesting level per rewind: side branches close before the line they left continues at its own depth, and graphs or `/rewind` branch columns wider than the sheet show the ones around the selection with the rest behind `…`
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)
 - `/extensions` no longer copies a project's `disabledExtensions` into the global config when an item is toggled; an item another config layer disables or re-enables shows why its switch is blocked instead of silently doing nothing ([#22389](https://github.com/can1357/oh-my-pi/pull/22389) by [@H4vC](https://github.com/H4vC))

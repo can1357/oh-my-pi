@@ -253,7 +253,7 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		const holdsRun = launch.lifecycle === "interactive" && (launch.strictScope || launch.timeout.kind === "finite");
+		const holdsRun = launch.timeout.kind === "finite" || (launch.lifecycle === "interactive" && launch.strictScope);
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
