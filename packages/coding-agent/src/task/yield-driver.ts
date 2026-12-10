@@ -42,7 +42,7 @@ export function supersedesYield(message: AgentMessage | undefined): boolean {
 
 /**
  * Whether the session's last turn was a deliberate stop (Esc, an extension's `ctx.abort()`, a parent's
- * kill). A reminder or notice would restart the run it ended and let a later yield hide the stop. The
+ * kill). A reminder would restart the run it ended and let a later yield hide the stop. The
  * session's own pauses and a budget stop abort without the user-interrupt flag, so they do not count.
  */
 export function endedByDeliberateStop(session: Pick<AgentSession, "getLastAssistantMessage">): boolean {
@@ -85,10 +85,7 @@ export async function remindUntilYield(loop: YieldReminderLoop): Promise<void> {
 			if (loop.yielded() || loop.stopped()) break;
 		}
 		// A terminal model error (rate-limit cap, auth failure) would meet the same wall again.
-		const last = session.getLastAssistantMessage();
-		if (last?.stopReason === "error") break;
-		// A deliberate stop is the outcome; see endedByDeliberateStop.
-		if (endedByDeliberateStop(session)) break;
+		if (session.getLastAssistantMessage()?.stopReason === "error") break;
 		// A run still open once its loop stopped is a scheduling pause: something can wake it. The
 		// caller waits for the run to end before a reminder counts against it.
 		if (!budgetStop && session.isRunActive) break;
