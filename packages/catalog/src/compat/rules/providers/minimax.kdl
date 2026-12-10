@@ -1,9 +1,39 @@
 // Provider-wire compat for "minimax".
 
 provider "minimax" priority=1 {
-	default-model "MiniMax-M3"
+	default-model "MiniMax-M4"
 	env "MINIMAX_API_KEY"
+
+	// MiniMax-M4 (2026-12-03): seeded ahead of models.dev so the bundled
+	// catalog carries official PAYG pricing ($0.80/$3.10, $0.05 cache read,
+	// $0 automatic prefix cache write), 1M context, 262,144 max output, and
+	// native image input. Dedupes behind upstream rows once catalogued.
+	// https://platform.minimax.io/docs/pricing/overview
+	seed api="anthropic-messages" base-url="https://api.minimax.io/anthropic" bundle="always" {
+		model "MiniMax-M4" name="MiniMax-M4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.8 output=3.1 cache-read=0.05 cache-write=0
+			limits context=1000000 max-tokens=262144
+		}
+	}
 
 	// Replaces the provider-id regex in both OpenAI baselines.
 	reasoning-deltas-may-be-cumulative #true
+	// Documented Anthropic-compatible API limits and ignored features
+	// (https://platform.minimax.io/docs/api-reference/text-anthropic-api):
+	// `context_management` is ignored, `tool_choice` supports only `auto`
+	// (forced choices downgrade to `auto`, `none` omits tools and tool_choice),
+	// images cap at 10 MB / 200 per request, and request bodies cap at 128 MB
+	// (reserve 8 MB for text, tools, and JSON framing, matching anthropic.kdl).
+	supports-context-management #false
+	max-image-payload-bytes 10485760
+	catalog-endpoint-budgets #true
+	on-api "anthropic-messages" {
+		inline-image-byte-budget 120000000
+		request-body-byte-limit 128000000
+		official-image-count-budget 200
+		supports-forced-tool-choice #false
+		supports-none-tool-choice #false
+	}
 }

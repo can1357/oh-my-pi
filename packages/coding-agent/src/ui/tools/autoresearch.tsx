@@ -247,10 +247,11 @@ export const runExperimentPresenter: ToolPresenter<RunExperimentArgs, RunDetails
 				t: replaceTabs(args?.command ?? "bash autoresearch.sh"),
 			}),
 		),
-	result(result): ToolView | undefined {
+	result(result, state): ToolView | undefined {
 		const details = result.details;
 		const text = resultText(result);
 		if (details?.phase === "running") {
+			if (!state.isPartial || state.cancelled) return textView(text);
 			const elapsed = details.elapsed ?? "";
 			return {
 				tone: "warning",
