@@ -529,37 +529,40 @@ describe("TTSR stream buffers", () => {
 		expect(coordinator.afterToolCall({ toolCall } as AfterToolCallContext)).toBeUndefined();
 	});
 
-	it("releases a tool call's claim when a length stop abandons the call", async () => {
-		const { host, followUp } = makeHost();
-		const manager = new TtsrManager({
-			enabled: true,
-			contextMode: "discard",
-			interruptMode: "never",
-			repeatMode: "after-gap",
-			repeatGap: 1,
+	// A `length` stop abandons its calls; a `toolUse` call the loop skips never reaches afterToolCall.
+	for (const stopReason of ["length", "toolUse"] as const) {
+		it(`releases the claim of a tool call that never delivered its reminder (${stopReason})`, async () => {
+			const { host, followUp } = makeHost();
+			const manager = new TtsrManager({
+				enabled: true,
+				contextMode: "discard",
+				interruptMode: "never",
+				repeatMode: "after-gap",
+				repeatGap: 1,
+			});
+			expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
+			const coordinator = new TtsrCoordinator(host, manager);
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: "call-1",
+				name: "bash",
+				arguments: { command: `echo ${CONDITION}` },
+			};
+			const undelivered = assistantMessage([toolCall]);
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(
+				update(undelivered, { type: "toolcall_end", contentIndex: 0, partial: undelivered as never, toolCall }),
+			);
+			coordinator.onAssistantMessageEnd({ ...undelivered, stopReason } as AssistantMessage);
+
+			const next = assistantMessage();
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(textDelta(next, CONDITION));
+			coordinator.onAssistantMessageEnd({ ...next, stopReason: "stop" } as AssistantMessage);
+
+			expect(followUp).toHaveBeenCalledTimes(1);
 		});
-		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:bash"] })).toBe(true);
-		const coordinator = new TtsrCoordinator(host, manager);
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-1",
-			name: "bash",
-			arguments: { command: `echo ${CONDITION}` },
-		};
-		const truncated = assistantMessage([toolCall]);
-		coordinator.onAssistantMessageStart();
-		await coordinator.checkMessageUpdate(
-			update(truncated, { type: "toolcall_end", contentIndex: 0, partial: truncated as never, toolCall }),
-		);
-		coordinator.onAssistantMessageEnd({ ...truncated, stopReason: "length" } as AssistantMessage);
-
-		const next = assistantMessage();
-		coordinator.onAssistantMessageStart();
-		await coordinator.checkMessageUpdate(textDelta(next, CONDITION));
-		coordinator.onAssistantMessageEnd({ ...next, stopReason: "stop" } as AssistantMessage);
-
-		expect(followUp).toHaveBeenCalledTimes(1);
-	});
+	}
 });
 
 /**
