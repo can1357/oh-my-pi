@@ -43,8 +43,6 @@ interface AsyncSessionOptions {
 	dispose?: () => Promise<void>;
 	/** The run is held open by this live child agent instead of a background job. */
 	childAgent?: string;
-	/** The job's result states whether the job holds the run (`false` for a `cmd &` job). */
-	holdsRun?: boolean;
 }
 
 /**
@@ -85,9 +83,6 @@ function createAsyncSession(
 				content: "<system-notice>Background job job-1 has completed.\nexit 1: build FAILED</system-notice>",
 				display: true,
 				attribution: "agent",
-				...(options.holdsRun === undefined
-					? {}
-					: { details: { jobs: [{ id: "job-1", holdsRun: options.holdsRun }] } }),
 				timestamp: Date.now(),
 			},
 		} as AgentSessionEvent);
@@ -219,40 +214,6 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(harness.prompts).toHaveLength(2);
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("Build failed; job-1 delivered its result.");
-	});
-
-	it("still supersedes a yield with the result of a job that holds the run", async () => {
-		const harness = createAsyncSession(
-			({ promptIndex, harness: h }) => {
-				if (promptIndex === 1) h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
-				if (promptIndex > 2) h.emitTerminalYield({ report: "FRESH: build failed, see job-1" });
-			},
-			{ holdsRun: true },
-		);
-
-		const result = await runChild(harness, "quiescence-holding-result");
-
-		expect(harness.prompts).toHaveLength(3);
-		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("FRESH: build failed");
-		expect(result.output).not.toContain("STALE");
-	});
-
-	it("keeps a yield when the only result delivered is a passive job's", async () => {
-		const harness = createAsyncSession(
-			({ promptIndex, harness: h }) => {
-				if (promptIndex === 1) h.emitTerminalYield({ report: "FIRST: build started" });
-				// The async-pending notice and any reminder: the model has nothing more to add.
-			},
-			{ holdsRun: false },
-		);
-
-		const result = await runChild(harness, "quiescence-passive-result");
-
-		// The result landed after the yield but never held the run: no reminder demands a fresh one.
-		expect(harness.prompts).toHaveLength(2);
-		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("FIRST: build started");
 	});
 
 	it("fails the run when the model never refreshes the superseded yield", async () => {

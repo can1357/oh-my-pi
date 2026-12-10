@@ -11,9 +11,10 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { Args, Mode, OutputSchemaMode } from "./args";
+import type { Args, Mode } from "./args";
 import { PREPAINT_MODES, parsePrepaintMode } from "./prepaint";
 import { CliUsageError } from "./usage-error";
 
@@ -61,7 +62,6 @@ const STRING_FIELDS = {
 	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
 	"--session-id": "sessionId",
 	"--export": "export",
-	/** Inline JSON (a value starting with `{`) or a file path; the run must end in a `yield` matching it. */
 	"--output-schema": "outputSchema",
 } as const;
 
@@ -182,7 +182,7 @@ const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
 // Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
 
-const OUTPUT_SCHEMA_MODES: readonly OutputSchemaMode[] = ["strict", "permissive"];
+const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
 const MAX_TIME_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600 };

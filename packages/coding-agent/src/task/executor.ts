@@ -92,7 +92,13 @@ import {
 	createAgentSession,
 	discoverAuthStorage,
 } from "../sdk";
-import { type AgentSession, type AgentSessionEvent, type Prewalk, type PromptOptions } from "../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	type Prewalk,
+	PromptDroppedError,
+	type PromptOptions,
+} from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
@@ -143,13 +149,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
-import {
-	dispatchPrompt as dispatchPromptWithRetry,
-	endsRunOnYield,
-	PromptDispatchError,
-	remindUntilYield,
-	supersedesYield,
-} from "./yield-driver";
+import { endsRunOnYield, remindUntilYield, supersedesYield } from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -884,24 +884,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 
 	if (hasYield) {
 		const lastYield = yieldItems[yieldItems.length - 1];
-		if (lastYield?.status === "aborted" && lastYield.schemaViolation) {
-			// A strict yield gave up on the schema: a violation, not a report the model chose to abort with.
-			const { validator } = buildOutputValidator(outputSchema);
-			const failure = { message: lastYield.error ?? "schema violation", missingRequired: [] as string[] };
-			if (!Array.isArray(lastYield.type) && validator) {
-				const validation = validator.validate(lastYield.data);
-				if (!validation.success) {
-					Object.assign(failure, summarizeValidationFailure(validation, lastYield.data, validator.requiredFields));
-				}
-			}
-			if (includeStructuredOutput) {
-				structuredOutput = { source, mode, status: "invalid", data: lastYield.data, error: failure.message };
-			}
-			const outcome = buildSchemaViolationOutcome(failure, lastYield.data);
-			rawOutput = outcome.rawOutput;
-			stderr = outcome.stderr;
-			exitCode = outcome.exitCode;
-		} else if (lastYield?.status === "aborted") {
+		if (lastYield?.status === "aborted") {
 			abortedViaYield = true;
 			exitCode = 0;
 			stderr = lastYield.error || "Subagent aborted task";
@@ -2257,10 +2240,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
-			// A forced final yield ends the run. Once the reminder ladder has
-			// pinned `toolChoice` to `yield`, an incremental section satisfies
-			// the pin without terminating the run, so re-prompting loops
-			// forever: take the section as the final report it was asked for.
 			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
@@ -2353,13 +2332,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
-				// An async result of a job that holds the run, injected after a
-				// recorded yield, supersedes that yield: its payload predates the job
-				// outcome the model is now being shown. Un-latch so the quiescence
-				// barrier's reminder ladder demands a fresh yield. A delivery made only
-				// of passive jobs (`cmd &`) never wakes the run and is just noted.
-				// Guarded on the run signal: once the run is completing, late
-				// injections must not destabilize the settled classification.
+				// An async-result follow-up injected after a recorded yield
+				// supersedes that yield: its payload predates the job outcome the
+				// model is now being shown. Un-latch so the quiescence barrier's
+				// reminder ladder demands a fresh yield. Guarded on the run signal:
+				// once the run is completing, late injections must not destabilize
+				// the settled classification.
 				// Workpool items are final once accepted (`yield` refuses a resubmission),
 				// so there is no fresh yield to demand.
 				if (
@@ -3085,6 +3063,8 @@ function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield
 	return typeof assembled.data === "string" ? assembled.data : JSON.stringify(assembled.data, null, 2);
 }
 
+const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
+const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
 
 /** `id (label), …`: the running jobs a notice names. */
@@ -3110,6 +3090,8 @@ function pendingJobsPolicy(
 	return parentId === undefined || isolated ? undefined : { mode, parentId };
 }
 
+class PromptDispatchError extends Error {}
+
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
 	return err instanceof PromptDispatchError || err instanceof CostCapError;
@@ -3119,7 +3101,7 @@ function endsRun(err: unknown): boolean {
  * Drive one assignment through a live session: send the prompt (with `restore`,
  * go on with the turn the previous process left unfinished instead:
  * {@link AgentSession.restoreInterruptedTurn}), wait for idle,
- * remind the agent to `yield` (up to `MAX_YIELD_REMINDERS` times), then
+ * remind the agent to `yield` ({@link remindUntilYield}), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
  * come back as a real report. Without a `yield` tool (`structured: false`) an
@@ -3186,19 +3168,46 @@ async function driveSessionToResult(
 		}
 	};
 	const awaitAbortable = <T>(promise: Promise<T>): Promise<T> => raceAbort(promise, abortSignal, checkAbort);
-	const dispatchPrompt = (
+	/**
+	 * Send a headless prompt, retrying pre-provider drops (`PromptDroppedError`).
+	 * Local slash commands are disabled so an assignment always reaches the
+	 * model. `forceFinalYield` arms the monitor's forced-final latch only while
+	 * an attempt dispatches, so another turn's incremental `yield` during drop
+	 * recovery stays incremental.
+	 */
+	const dispatchPrompt = async (
 		text: string,
 		promptOptions: PromptOptions,
 		label: string,
-		options: { forceFinalYield?: boolean } = {},
-	): Promise<void> =>
-		dispatchPromptWithRetry(
-			{ session, signal: abortSignal, costCapRefusal, checkAbort, awaitAbortable },
-			text,
-			promptOptions,
-			label,
-			options,
-		);
+		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
+	): Promise<void> => {
+		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
+			if (forceFinalYield) session.forcedFinalYield = true;
+			try {
+				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
+				return;
+			} catch (err) {
+				if (!(err instanceof PromptDroppedError)) throw err;
+			}
+			const refusal = costCapRefusal();
+			if (refusal) throw new CostCapError(refusal);
+			if (forceFinalYield) session.forcedFinalYield = false;
+			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
+				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
+			}
+			const deadline = AbortSignal.timeout(PROMPT_DISPATCH_IDLE_TIMEOUT_MS);
+			try {
+				await untilAborted(AbortSignal.any([abortSignal, deadline]), () => session.waitForIdle());
+			} catch (err) {
+				checkAbort();
+				if (deadline.aborted) {
+					throw new PromptDispatchError(`${label} dropped before provider dispatch; session did not become idle`);
+				}
+				throw err;
+			}
+			await untilAborted(abortSignal, () => Bun.sleep(250 * 2 ** (attempt - 1)));
+		}
+	};
 
 	/**
 	 * Send one turn's prompt and wait for idle. A budget stop or a yield
@@ -3248,28 +3257,26 @@ async function driveSessionToResult(
 				structured,
 				yielded: () => monitor.yieldCalled(),
 				stopped: () => abortSignal.aborted,
-				// A budget stop collapses the reminder ladder to a single forced
-				// final yield: wait for the stop's session abort to settle, then
-				// prompt once with the wrap-up reminder + named tool choice.
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
-				// Forced for this prompt's turn only: the quiescence barrier's later
-				// notice turn may legitimately submit more sections.
 				send: async (reminder, promptOptions, final) => {
-					await dispatchPrompt(reminder, promptOptions, "yield reminder", { forceFinalYield: final });
-					await awaitAbortable(session.waitForIdle());
-				},
-				onError: err => {
-					if (endsRun(err)) throw err;
-					if (abortSignal.aborted || err instanceof ToolAbortError) {
-						// Benign control-flow exit — user cancel (^C) or compaction aborting
-						// pending operations both surface here as ToolAbortError. The outer
-						// catch and finally already mark the run aborted; logging at ERROR
-						// would spam operator dashboards with non-failures.
-						logger.debug("Subagent prompt aborted");
-					} else {
-						logger.error("Subagent prompt failed", {
-							error: err instanceof Error ? err.message : String(err),
-						});
+					try {
+						// Armed for this prompt's turn only — the quiescence barrier's
+						// later notice turn may legitimately submit more sections.
+						await dispatchPrompt(reminder, promptOptions, "yield reminder", { forceFinalYield: final });
+						await awaitAbortable(session.waitForIdle());
+					} catch (err) {
+						if (endsRun(err)) throw err;
+						if (abortSignal.aborted || err instanceof ToolAbortError) {
+							// Benign control-flow exit — user cancel (^C) or compaction aborting
+							// pending operations both surface here as ToolAbortError. The outer
+							// catch and finally already mark the run aborted; logging at ERROR
+							// would spam operator dashboards with non-failures.
+							logger.debug("Subagent prompt aborted");
+						} else {
+							logger.error("Subagent prompt failed", {
+								error: err instanceof Error ? err.message : String(err),
+							});
+						}
 					}
 				},
 			});
