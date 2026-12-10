@@ -775,6 +775,9 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				...(sessionManager.getAssistantCacheStatistics
+					? { agentCache: sessionManager.getAssistantCacheStatistics() }
+					: {}),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
 				premiumRequests: stats.premiumRequests,

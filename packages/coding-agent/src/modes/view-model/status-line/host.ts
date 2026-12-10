@@ -126,6 +126,7 @@ export interface StatusLineSession {
 			/** Portion of `cost` carried by completed subagent task results. */
 			subagentCost?: number;
 		};
+		getAssistantCacheStatistics?(): { input: number; cacheRead: number; cacheWrite: number };
 	};
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
