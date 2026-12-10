@@ -157,6 +157,8 @@ const PARSE_DEPS: ParseDeps = {
 const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
 	"--preset": "--preset requires a preset name.",
+	"--output-schema": "--output-schema requires a JSON Schema or a file path.",
+	"--output-schema-mode": "--output-schema-mode requires a value (strict or permissive).",
 };
 
 const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {
