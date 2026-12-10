@@ -34,6 +34,7 @@ import {
 	shakeCompactFooter,
 	shakePlaceholder,
 } from "@oh-my-pi/pi-utils/shake-text";
+import { spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
@@ -122,8 +123,8 @@ export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
 
 /** Rough token cost of a placeholder line; floors tool-result regions and feeds the savings gate. */
 const PLACEHOLDER_TOKEN_ESTIMATE = 16;
-/** Estimated token cost of a single collapsed-call summary entry inside an assistant turn. */
-const COLLAPSED_EXCHANGE_OVERHEAD_TOKENS = 10;
+/** Lower bound for a paired exchange worth considering for collapse. */
+const MIN_COLLAPSIBLE_EXCHANGE_TOKENS = 18;
 /** Default minimum tokens for an oversized string argument on a `toolCall` block. */
 const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
 /** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
@@ -180,8 +181,8 @@ export interface ToolCallArgShakeRegion extends ShakeRegionBase {
 
 /**
  * A paired `(toolCall, toolResult)` exchange that can be collapsed atomically
- * out of LLM context under tight budgets (removing the `toolCall` from
- * `assistantEntry` with a compact note and stamping `collapsedAt` on `entry`).
+ * out of LLM context under tight budgets by removing the `toolCall` and
+ * stamping `collapsedAt` on the `toolResult`.
  */
 export interface ToolExchangeCollapseRegion extends ShakeRegionBase {
 	kind: "toolExchange";
@@ -798,7 +799,7 @@ function scanBranchRegions(
 					const callTokens = tokenizer.countTokens(`${owner.call.name}(${callJson})`) + 14;
 					const resultTokens = estimateShakeEntryTokens(entry, tokenizer);
 					const combinedTokens = callTokens + resultTokens;
-					if (combinedTokens > COLLAPSED_EXCHANGE_OVERHEAD_TOKENS + 8) {
+					if (combinedTokens > MIN_COLLAPSIBLE_EXCHANGE_TOKENS) {
 						regions.push({
 							kind: "toolExchange",
 							entry: entry as SessionMessageEntry,
@@ -1074,6 +1075,7 @@ export function planProgressiveShake(
 	// supersedes them cleanly without double-counting tokens or mutating collapsed calls.
 	const decisionsByToolCallId = new Map<string, ShakeRegion[]>();
 	const collapsedToolCallIds = new Set<string>();
+	let recoveryNote: { content: string; tokens: number } | undefined;
 	let currentTokens = scan.totalTokens;
 	let stageReached: 0 | 1 | 2 | 3 | 4 = 0;
 
@@ -1191,7 +1193,14 @@ export function planProgressiveShake(
 			const d = decisions.get(part);
 			if (d) priorSaved += d.saved;
 		}
-		const totalSaved = Math.max(0, region.tokens - COLLAPSED_EXCHANGE_OVERHEAD_TOKENS);
+		// One recovery notice per pass, not one per collapsed exchange.
+		const first = collapsedToolCallIds.size === 0;
+		if (first && recoveryNote === undefined && options.artifactId) {
+			const content = `Older tool exchanges were removed during compaction. Recovery artifact: ${spillUrl(options.artifactId)}`;
+			recoveryNote = { content, tokens: tokenizer.countTokens(content) };
+		}
+		const note = first ? recoveryNote : undefined;
+		const totalSaved = region.tokens - (note?.tokens ?? 0);
 		if (totalSaved <= priorSaved) return false;
 		for (const part of priorParts) {
 			const d = decisions.get(part);
@@ -1204,8 +1213,8 @@ export function planProgressiveShake(
 		collapsedToolCallIds.add(region.toolCallId);
 		decisions.set(region, {
 			level: "collapse",
-			replacement: "",
-			replacementTokens: COLLAPSED_EXCHANGE_OVERHEAD_TOKENS,
+			replacement: note?.content ?? "",
+			replacementTokens: note?.tokens ?? 0,
 			saved: totalSaved,
 		});
 		currentTokens = Math.max(0, currentTokens - totalSaved);
@@ -1383,8 +1392,8 @@ export function planProgressiveShake(
 		let replacementTokens: number;
 
 		if (decision.level === "collapse") {
-			replacement = shakePlaceholder(region.tokens, regionNumber, options.artifactId);
-			replacementTokens = COLLAPSED_EXCHANGE_OVERHEAD_TOKENS;
+			replacement = decision.replacement;
+			replacementTokens = decision.replacementTokens;
 		} else if (decision.level === "compact") {
 			const compacted = compactShakeText(region.originalText, {
 				footer: omitted => shakeCompactFooter(omitted, region.tokens, regionNumber, options.artifactId),
@@ -1501,9 +1510,8 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
  *   on full elision (`level === "elide"`).
  * - `toolCallArg`: replaces the oversized string argument in `toolCall.arguments`
  *   while keeping `id`, `name`, and short metadata keys (e.g. `path`) intact.
- * - `toolExchange`: removes the paired `toolCall` from `assistantEntry` and
- *   stamps `collapsedAt` on `toolResult` (prefer {@link applyShakeRegions} to
- *   aggregate multiple collapsed calls on one assistant turn into a single note).
+ * - `toolExchange`: removes the paired `toolCall`, stamps `collapsedAt` on its
+ *   result, and saves a nonempty `replacement` as a separate recovery notice.
  * - `block` / `prose`: splices `replacement` over `[start, end)` of the target
  *   text block and updates `elidedOutputTokens` on assistant messages.
  * - `thinking`: removes the turn's thinking blocks, ignoring `replacement`. It
@@ -1540,7 +1548,7 @@ export function applyShakeRegion(
 		return;
 	}
 	if (region.kind === "toolExchange") {
-		applyCollapsedExchanges([{ region, replacement, replacementTokens, regionNumber: 1 }]);
+		applyCollapsedExchanges([{ region, replacement }]);
 		return;
 	}
 	if (region.kind === "thinking") {
@@ -1561,54 +1569,33 @@ export function applyShakeRegion(
 	invalidateMessageCache(message);
 }
 
-function applyCollapsedExchanges(
-	exchanges: Array<{
-		region: ToolExchangeCollapseRegion;
-		replacement: string;
-		replacementTokens: number;
-		regionNumber?: number;
-	}>,
-): void {
-	const byAssistant = new Map<
-		SessionMessageEntry,
-		Array<{ region: ToolExchangeCollapseRegion; replacement: string; regionNumber?: number }>
-	>();
-	for (const item of exchanges) {
-		const list = byAssistant.get(item.region.assistantEntry);
-		if (list) list.push(item);
-		else byAssistant.set(item.region.assistantEntry, [item]);
+interface CollapsedExchange {
+	region: ToolExchangeCollapseRegion;
+	replacement: string;
+}
+
+function applyCollapsedExchanges(exchanges: CollapsedExchange[]): void {
+	const byAssistant = new Map<AssistantMessage, { ids: Set<string>; removedTokens: number }>();
+	const now = Date.now();
+	for (const { region, replacement } of exchanges) {
+		const assistant = region.assistantEntry.message;
+		const result = region.entry.message;
+		if (assistant.role !== "assistant" || result.role !== "toolResult") continue;
+		let group = byAssistant.get(assistant);
+		if (!group) {
+			group = { ids: new Set(), removedTokens: 0 };
+			byAssistant.set(assistant, group);
+		}
+		group.ids.add(region.toolCallId);
+		group.removedTokens += region.callTokens;
+		if (replacement) (assistant.shakeRecoveryNotes ??= []).push(replacement);
+		result.collapsedAt = now;
+		invalidateMessageCache(result);
 	}
 
-	const now = Date.now();
-	for (const [assistantEntry, group] of byAssistant) {
-		const assistant = assistantEntry.message as AssistantMessage;
-		const dropIds = new Set(group.map(item => item.region.toolCallId));
-		const keptContent = assistant.content.filter(block => !(block.type === "toolCall" && dropIds.has(block.id)));
-
-		// Summarize collapsed calls in one compact line, preserving tool counts and artifact recovery pointer.
-		const counts = new Map<string, number>();
-		let callTokensRemoved = 0;
-		for (const item of group) {
-			counts.set(item.region.toolName, (counts.get(item.region.toolName) ?? 0) + 1);
-			callTokensRemoved += item.region.callTokens;
-			const tr = item.region.entry.message as ToolResultMessage;
-			tr.collapsedAt = now;
-			invalidateMessageCache(tr as AgentMessage);
-		}
-		const toolSummary = [...counts.entries()].map(([name, n]) => (n > 1 ? `${name}×${n}` : name)).join(", ");
-		// Extract artifact URL from first placeholder if present (`— recover: local://N.log`).
-		const recoverMatch = /— recover: ([^\s]+)/.exec(group[0].replacement);
-		const recoverNote = recoverMatch ? ` — recover: ${recoverMatch[1]}` : "";
-		const note = `[collapsed ${group.length} tool ${group.length === 1 ? "call" : "calls"} (${toolSummary})${recoverNote}]`;
-
-		const lastBlock = keptContent.at(-1);
-		if (lastBlock?.type === "text") {
-			lastBlock.text = lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note;
-		} else {
-			keptContent.push({ type: "text", text: note });
-		}
-		assistant.content = keptContent;
-		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, callTokensRemoved - 10);
+	for (const [assistant, { ids, removedTokens }] of byAssistant) {
+		assistant.content = assistant.content.filter(block => block.type !== "toolCall" || !ids.has(block.id));
+		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + removedTokens;
 		invalidateMessageCache(assistant);
 	}
 }
@@ -1616,9 +1603,8 @@ function applyCollapsedExchanges(
 /**
  * Apply many regions at once. Block and prose regions are applied
  * highest-start-first so that splicing one region never shifts the offsets of
- * another in the same text block; paired tool exchanges on one assistant turn
- * collapse into a single summary line. Thinking goes last: removing it shifts
- * the content indexes other regions address.
+ * another in the same text block. Exchanges collapse after text and argument
+ * edits so their block indexes stay valid. Thinking goes last for the same reason.
  */
 export function applyShakeRegions(
 	items: Array<{
@@ -1626,32 +1612,21 @@ export function applyShakeRegions(
 		replacement: string;
 		replacementTokens: number;
 		level?: ShakeActionLevel;
-		regionNumber?: number;
 	}>,
 ): void {
-	const exchanges: Array<{
-		region: ToolExchangeCollapseRegion;
-		replacement: string;
-		replacementTokens: number;
-		regionNumber?: number;
-	}> = [];
+	const exchanges: CollapsedExchange[] = [];
 	const others: typeof items = [];
 	const thinking: ThinkingShakeRegion[] = [];
 	for (const item of items) {
 		if (item.region.kind === "thinking") {
 			thinking.push(item.region);
 		} else if (item.region.kind === "toolExchange") {
-			exchanges.push({
-				region: item.region,
-				replacement: item.replacement,
-				replacementTokens: item.replacementTokens,
-				regionNumber: item.regionNumber,
-			});
+			exchanges.push({ region: item.region, replacement: item.replacement });
 		} else {
 			others.push(item);
 		}
 	}
-	const ordered = [...others].sort((a, b) => {
+	const ordered = others.sort((a, b) => {
 		const aStart = a.region.kind === "block" || a.region.kind === "prose" ? a.region.start : -1;
 		const bStart = b.region.kind === "block" || b.region.kind === "prose" ? b.region.start : -1;
 		return bStart - aStart;

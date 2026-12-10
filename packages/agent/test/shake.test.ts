@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { convertMessageToLlm } from "../src/compaction/messages";
+import { convertMessageToLlm, defaultConvertToLlm } from "../src/compaction/messages";
 import { createAssistantMessage } from "./helpers";
 import { messageEntry, toolResult } from "./helpers/uagent2";
 
@@ -327,9 +327,10 @@ describe("planProgressiveShake", () => {
 			const id = `c-${i}`;
 			entries.push(
 				messageEntry(
-					createAssistantMessage([
-						{ type: "toolCall", id, name: "bash", arguments: { command: `run-step-${i}` } },
-					]),
+					createAssistantMessage(
+						[{ type: "toolCall", id, name: "bash", arguments: { command: `run-step-${i}` } }],
+						"toolUse",
+					),
 				),
 			);
 			entries.push(messageEntry(toolResult("bash", multilineOutput(`step-${i}`, 40), { toolCallId: id })));
@@ -343,28 +344,26 @@ describe("planProgressiveShake", () => {
 			]),
 		);
 		const criticalTokens = tokenizer.countMessage(entries[0].message) + tokenizer.countMessage(entries[1].message);
-		// Tight target fits the critical turn verbatim + collapsed 1-line stubs, but NOT 11 uncollapsed pairs.
+		// Tight enough to force pair removal even after low-relevance tool output is elided.
 		const targetTokens = criticalTokens + 150;
 		const plan = planProgressiveShake(entries, tokenizer, cfg({ targetTokens }), { scores, artifactId: "8" });
 
-		expect(plan.items.some(i => i.region.kind === "toolExchange" && i.level === "collapse")).toBe(true);
-		// Critical turn #0 stays 100% untouched.
-		expect(plan.items.some(i => i.region.entry === entries[1])).toBe(false);
-
+		const collapsedIds = new Set(
+			plan.items.flatMap(({ region }) => (region.kind === "toolExchange" ? [region.toolCallId] : [])),
+		);
+		expect(collapsedIds.has("c-0")).toBe(false);
+		expect(collapsedIds.size).toBeGreaterThan(1);
 		applyShakeRegions(plan.items);
-		// Every collapsed toolResult drops out of convertMessageToLlm and counts as 0 tokens,
-		// and its paired toolCall block was removed from the assistant message.
-		const collapsedItems = plan.items.filter(i => i.region.kind === "toolExchange");
-		expect(collapsedItems.length).toBeGreaterThan(0);
-		for (const item of collapsedItems) {
-			const region = item.region;
-			if (region.kind !== "toolExchange") continue;
-			const tr = region.entry.message;
-			expect(convertMessageToLlm(tr)).toBeUndefined();
-			expect(tokenizer.countMessage(tr)).toBe(0);
-			const asst = region.assistantEntry.message as AssistantMessage;
-			expect(asst.content.some(b => b.type === "toolCall" && b.id === region.toolCallId)).toBe(false);
-			expect(asst.content.some(b => b.type === "text" && b.text.includes("[collapsed "))).toBe(true);
-		}
+		const replay = defaultConvertToLlm(entries.map(entry => entry.message));
+		expect(replay.filter(message => message.role === "developer")).toEqual([
+			expect.objectContaining({ attribution: "agent", content: expect.stringContaining("local://8.log") }),
+		]);
+		const assistants = replay.filter(message => message.role === "assistant");
+		const results = replay.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : []));
+		expect(results).toContain("c-0");
+		expect(assistants.map(message => message.content)).toEqual(
+			results.map(id => [{ type: "toolCall", id, name: "bash", arguments: { command: `run-step-${id.slice(2)}` } }]),
+		);
+		for (const id of collapsedIds) expect(results).not.toContain(id);
 	});
 });

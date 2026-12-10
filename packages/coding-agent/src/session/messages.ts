@@ -61,7 +61,7 @@ import {
 	invalidateMessageCache,
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
-import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { convertAssistantToLlm, convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -1328,11 +1328,16 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			const source = interruptedNext || userInterrupted ? stripDemotedThinkingForLlm(m) : m;
 			// An empty interrupted response still carries the controls its request
 			// sent (e.g. an Anthropic `tool_removal`); later requests replay them from it.
-			if (userInterrupted && !interruptedNext && source.content.length === 0 && m.requestControls === undefined) {
+			if (
+				userInterrupted &&
+				!interruptedNext &&
+				source.content.length === 0 &&
+				m.requestControls === undefined &&
+				source.shakeRecoveryNotes === undefined
+			) {
 				return [];
 			}
-			const converted = convertMessageToLlm(source);
-			return converted ? [converted] : [];
+			return convertAssistantToLlm(source);
 		}
 		case "user": {
 			if (!m.richText) {

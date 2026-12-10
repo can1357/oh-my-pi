@@ -1562,6 +1562,8 @@ export interface AssistantMessage {
 	 * them to keep the turn's reasoning without recharging the removed text.
 	 */
 	elidedOutputTokens?: number;
+	/** Artifact recovery notices from collapsed tool exchanges, replayed separately as developer messages. */
+	shakeRecoveryNotes?: string[];
 	stopReason: StopReason;
 	stopDetails?: StopDetails | null;
 	errorMessage?: string;

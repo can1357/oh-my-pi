@@ -9,6 +9,7 @@ import type {
 	ImageContent,
 	Model,
 	ProviderSessionState,
+	ToolCall,
 	ToolResultMessage,
 	Usage,
 	UserMessage,
@@ -237,6 +238,56 @@ describe("AgentSession shake", () => {
 			const text = toolResult!.content.map(block => (block.type === "text" ? block.text : "")).join("");
 			expect(text).toContain(`local://${result.artifactId}.log`);
 			expect(text).toContain("shaken");
+		});
+
+		it("replays one developer recovery notice after reloading a pass that drops multiple exchanges", async () => {
+			const droppedCall: ToolCall = { type: "toolCall", id: "drop", name: "bash", arguments: { command: "build" } };
+			const keptCall: ToolCall = { type: "toolCall", id: "keep", name: "read", arguments: { path: "notes.md" } };
+			sessionManager.appendMessage(userText("Build and check the notes"));
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: "working" }, droppedCall, keptCall], { stopReason: "toolUse" }),
+			);
+			for (const { call, text } of [
+				{ call: droppedCall, text: "earlier build output ".repeat(200) },
+				{ call: keptCall, text: "Keep this note" },
+			]) {
+				sessionManager.appendMessage({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			}
+			seedToolResult("later build output ".repeat(200));
+
+			const result = await session.shake("elide", {
+				config: { protectTokens: 0, minSavings: 0, fenceMinTokens: 50, protectedTools: ["read"], targetTokens: 1 },
+			});
+			expect(result.toolResultsDropped).toBe(2);
+			if (!result.artifactId) throw new Error("Expected shake artifact");
+			const url = `local://${result.artifactId}.log`;
+			const artifactPath = await sessionManager.getArtifactPath(result.artifactId);
+			if (!artifactPath) throw new Error(`Missing recovery artifact: ${url}`);
+			const artifact = await Bun.file(artifactPath).text();
+			expect(artifact).toContain("earlier build output");
+			expect(artifact).toContain("later build output");
+			await withPersisted(persisted => {
+				const replay = convertToLlm(persisted.buildSessionContext().messages, SONNET);
+				// The protected sibling call and its result stay adjacent in replay.
+				const assistantIndex = replay.findIndex(message => message.role === "assistant");
+				expect(replay.slice(assistantIndex, assistantIndex + 2)).toMatchObject([
+					{ role: "assistant", content: [{ type: "text", text: "working" }, keptCall] },
+					{ role: "toolResult", toolCallId: keptCall.id, content: [{ type: "text", text: "Keep this note" }] },
+				]);
+				expect(replay.filter(message => message.role === "developer")).toEqual([
+					expect.objectContaining({ attribution: "agent", content: expect.stringContaining(url) }),
+				]);
+				expect(replay.filter(message => message.role === "assistant").at(-1)?.content).toEqual([
+					{ type: "text", text: "working" },
+				]);
+			});
 		});
 
 		it("continues artifact-less when ordinary shake cannot allocate an artifact", async () => {

@@ -568,8 +568,11 @@ export class Tokenizer {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
-		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+		const recoveryTokens = message.shakeRecoveryNotes ? this.countTokens(message.shakeRecoveryNotes) : 0;
+		const assistantTokens = hasOpaqueThinkingSignature(message)
+			? this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn)
+			: this.#counter.count(message, plan);
+		return assistantTokens + recoveryTokens;
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */

@@ -1,4 +1,5 @@
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -293,8 +294,19 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
-		case "assistant":
-			return message;
+		case "assistant": {
+			if (
+				message.content.length === 0 &&
+				message.elidedOutputTokens !== undefined &&
+				message.providerPayload === undefined &&
+				message.requestControls === undefined
+			) {
+				return undefined;
+			}
+			if (message.shakeRecoveryNotes === undefined) return message;
+			const { shakeRecoveryNotes: _notes, ...assistant } = message;
+			return assistant;
+		}
 		case "toolResult": {
 			const toolResult = message as ToolResultMessage;
 			if (toolResult.collapsedAt !== undefined) return undefined;
@@ -309,6 +321,23 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 }
 
+/** Project shake notices before their assistant turn, without interrupting any retained tool-call/result pairs. */
+export function convertAssistantToLlm(message: AssistantMessage): Message[] {
+	const assistant = convertMessageToLlm(message);
+	const messages: Message[] = [];
+	for (const content of message.shakeRecoveryNotes ?? []) {
+		messages.push({
+			role: "developer",
+			content,
+			attribution: "agent",
+			synthetic: true,
+			timestamp: message.timestamp,
+		});
+	}
+	if (assistant) messages.push(assistant);
+	return messages;
+}
+
 /**
  * Default compaction-domain transformer.
  *
@@ -317,7 +346,16 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
  * core LLM roles and the compaction messages owned by this package.
  */
 export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
-	return messages.map(convertMessageToLlm).filter(message => message !== undefined);
+	const result: Message[] = [];
+	for (const message of messages) {
+		if (message.role === "assistant" && message.shakeRecoveryNotes !== undefined) {
+			result.push(...convertAssistantToLlm(message));
+		} else {
+			const converted = convertMessageToLlm(message);
+			if (converted !== undefined) result.push(converted);
+		}
+	}
+	return result;
 }
 
 /**
