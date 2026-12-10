@@ -876,31 +876,6 @@ describe("YieldTool", () => {
 			);
 		});
 
-		it("aborts with the schema error instead of overriding after the retries in strict mode", async () => {
-			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "strict" });
-			for (const hint of ["2 retry attempt(s) remain", "1 retry attempt(s) remain", "this is the final retry"]) {
-				const submission = tool.execute("call-short", { data: { token: "ab" } } as never);
-				await expect(submission).rejects.toThrow(hint);
-				await expect(submission).rejects.toThrow("before the run is aborted");
-				await expect(submission).rejects.not.toThrow("dropped");
-			}
-			const aborted = await tool.execute("call-abort", { data: { token: "ab" } } as never);
-			expect(aborted.details).toMatchObject({ data: { token: "ab" }, status: "aborted", schemaViolation: true });
-			expect(aborted.details?.schemaOverridden).toBeUndefined();
-			expect(aborted.details?.error).toContain("Output does not match schema after 4 attempt(s)");
-			expect(aborted.content).toEqual([{ type: "text", text: `Task aborted: ${aborted.details?.error}` }]);
-		});
-
-		it("overrides after the retries in permissive mode and says so in the retry hint", async () => {
-			const tool = makeTool(TOKEN_SCHEMA, { outputSchemaMode: "permissive" });
-			await expectRetryLadder(
-				() => tool.execute("call-short", { data: { token: "ab" } } as never),
-				"before the schema constraint is dropped",
-			);
-			const override = await tool.execute("call-override", { data: { token: "ab" } } as never);
-			expect(override.details).toMatchObject({ data: { token: "ab" }, status: "success", schemaOverridden: true });
-		});
-
 		it("inlines $defs/$ref output schemas and still validates the original at runtime", async () => {
 			const tool = makeTool({
 				$defs: {
@@ -962,19 +937,5 @@ describe("YieldTool", () => {
 			expect(overridden.details).toMatchObject({ data, status: "success", schemaOverridden: true });
 			expect(overridden.content).toEqual(OVERRIDDEN_CONTENT);
 		});
-	});
-});
-
-describe("assembleYieldResult with an aborted item that carries data", () => {
-	const gaveUp = { status: "aborted" as const, data: { x: 1 }, error: "schema", schemaViolation: true };
-
-	it("never takes the aborted item as the closing result", () => {
-		expect(assembleYieldResult([gaveUp])).toBeUndefined();
-		const withSection = assembleYieldResult([{ status: "success", type: ["a"], data: "1" }, gaveUp]);
-		expect(withSection?.data).toEqual({ a: "1" });
-	});
-
-	it("keeps an earlier terminal result over a later aborted one", () => {
-		expect(assembleYieldResult([{ status: "success", data: { ok: true } }, gaveUp])?.data).toEqual({ ok: true });
 	});
 });

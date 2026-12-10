@@ -71,12 +71,11 @@ export function assembleYieldResult(
 
 	// Terminal = the last non-incremental yield (untyped, or string-typed like
 	// `type: "result"`). Array-typed yields are incremental sections and never
-	// terminate on their own. An aborted item is never a result, even when it
-	// carries data (a strict give-up keeps the offending payload).
+	// terminate on their own.
 	let terminalItem: YieldItem | undefined;
 	for (let index = yieldItems.length - 1; index >= 0; index--) {
 		const item = yieldItems[index];
-		if (item && item.status !== "aborted" && !isIncrementalYieldType(item.type)) {
+		if (item && !isIncrementalYieldType(item.type)) {
 			terminalItem = item;
 			break;
 		}

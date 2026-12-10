@@ -5,7 +5,13 @@
  */
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { TSchema } from "@oh-my-pi/pi-ai/types";
-import type { JsonSchemaValidationResult } from "@oh-my-pi/pi-ai/utils/schema";
+import {
+	dereferenceJsonSchema,
+	isValidJsonSchema,
+	type JsonSchemaValidationResult,
+	sanitizeSchemaForStrictMode,
+	tryEnforceStrictSchema,
+} from "@oh-my-pi/pi-ai/utils/schema";
 import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
@@ -16,13 +22,6 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
-import {
-	buildYieldDataParameters,
-	buildYieldParameters,
-	finishYieldParameters,
-	looseRecordSchema,
-	sanitizeYieldSchema,
-} from "./yield-parameters";
 
 const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure as {"error":"message"}.';
 
@@ -43,11 +42,6 @@ export interface YieldDetails {
 	 * subagent's acceptance and the parent's view of the result in lockstep.
 	 */
 	schemaOverridden?: boolean;
-	/**
-	 * Set on the aborted result a strict run gets once its schema retries are spent: `data` is the
-	 * offending payload and `error` the schema failure. Distinct from the model's own `yield {error}`.
-	 */
-	schemaViolation?: boolean;
 }
 
 function formatSchema(schema: unknown): string {
@@ -59,6 +53,45 @@ function formatSchema(schema: unknown): string {
 		return "[unserializable schema]";
 	}
 }
+
+function looseRecordSchema(description: string): Record<string, unknown> {
+	return {
+		type: "object",
+		additionalProperties: true,
+		description,
+	};
+}
+
+function hasUnresolvedRefs(schema: unknown): boolean {
+	if (schema == null) return false;
+	if (Array.isArray(schema)) {
+		for (const item of schema) {
+			if (hasUnresolvedRefs(item)) return true;
+		}
+		return false;
+	}
+	if (typeof schema !== "object") return false;
+	const record = schema as Record<string, unknown>;
+	if (typeof record.$ref === "string") return true;
+	for (const key in record) {
+		if (key === "const" || key === "default" || key === "enum" || key === "examples") continue;
+		if (hasUnresolvedRefs(record[key])) return true;
+	}
+	return false;
+}
+
+const yieldTypeSchema: Record<string, unknown> = {
+	anyOf: [
+		{ type: "string" },
+		{
+			type: "array",
+			minItems: 1,
+			items: { type: "string" },
+		},
+	],
+	description:
+		"Optional result type. A non-empty string array labels an incremental section; a string is terminal and, without data, finalizes the submitted sections.",
+};
 
 function isYieldType(value: unknown): value is string | string[] {
 	return (
@@ -182,6 +215,46 @@ function renderDataErrorConflictMessage(
 	});
 }
 
+/**
+ * Expand a plain-object `data` schema into a strict union that ALSO accepts each
+ * top-level section value (and array element) on its own. Agents that yield
+ * incrementally (`type: ["findings"]`, `type: ["confidence"]`, …) submit one
+ * section per call, so `data` is a single finding object or a lone verdict value
+ * — never the full output object. Without this, strict-mode providers constrain
+ * `data` to the whole schema and reject/—under constrained decoding—forbid the
+ * partial. Every branch is a typed sub-schema, so strict representability holds;
+ * the full-output object stays the first (terminal) branch. The assembled whole
+ * is still validated against the full schema at finalization. Non-object / loose
+ * schemas are returned unchanged.
+ */
+function withSectionVariants(dataSchema: Record<string, unknown>): Record<string, unknown> {
+	if (dataSchema.type !== "object") return dataSchema;
+	const props = dataSchema.properties;
+	if (props === null || typeof props !== "object") return dataSchema;
+	const propRecord = props as Record<string, unknown>;
+	const { description, ...fullWithoutDescription } = dataSchema;
+	const branches: unknown[] = [];
+	const seen = new Set<string>();
+	const add = (schema: unknown): void => {
+		if (schema === null || typeof schema !== "object") return;
+		const key = JSON.stringify(schema);
+		if (seen.has(key)) return;
+		seen.add(key);
+		branches.push(schema);
+	};
+	add(fullWithoutDescription);
+	for (const name in propRecord) {
+		const prop = propRecord[name];
+		add(prop);
+		if (prop !== null && typeof prop === "object") {
+			const propObj = prop as Record<string, unknown>;
+			if (propObj.type === "array") add(propObj.items);
+		}
+	}
+	if (branches.length <= 1) return dataSchema;
+	return description !== undefined ? { description, anyOf: branches } : { anyOf: branches };
+}
+
 function wrapWorkPoolYieldParameters(items: readonly WorkPoolYieldItem[]): Record<string, unknown> {
 	return {
 		type: "object",
@@ -228,12 +301,31 @@ function assertSupportedRootFields(parameters: TSchema, args: Record<string, unk
 	);
 }
 
+function buildYieldParameters(dataSchema: Record<string, unknown>): Record<string, unknown> {
+	// `data` xor `error`, and "omitted data requires a `type`", are enforced in
+	// `execute()` at runtime, NOT in this schema: a top-level combinator
+	// (`allOf`/`anyOf`/`oneOf`/...) makes OpenAI/Codex Responses reject the whole
+	// tool with `invalid_function_parameters`, so the parameters stay a plain
+	// object with optional properties (strict enforcement makes them nullable).
+	return {
+		type: "object",
+		additionalProperties: false,
+		description: "submit data or error",
+		properties: {
+			type: yieldTypeSchema,
+			data: dataSchema,
+			error: { type: "string", description: "Failure reason; mutually exclusive with data" },
+		},
+		required: [],
+	};
+}
+
 /**
- * Max consecutive schema-validation failures before the yield tool gives up on the schema: in
- * strict mode it aborts the run with the schema error; otherwise it overrides validation and lets
- * non-conforming data through. The override is a safety net for schemas the JTD→JSON-Schema
- * converter cannot fully express; it should not be reached during normal model retries. Three
- * matches the existing "3 reminders" pattern elsewhere in the agent runtime.
+ * Max consecutive schema-validation failures before the yield tool overrides validation
+ * and lets non-conforming data through. The override is a safety net for schemas the
+ * JTD→JSON-Schema converter cannot fully express; it should not be reached during normal
+ * model retries. Three matches the existing "3 reminders" pattern elsewhere in the agent
+ * runtime.
  */
 const MAX_SCHEMA_RETRIES = 3;
 
@@ -315,26 +407,41 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				: `Structured output matching the schema:\n${schemaHint}`;
 			let sanitizedSchema: Record<string, unknown> | undefined;
 			if (!schemaError && normalizedSchema !== undefined) {
-				const sanitized = sanitizeYieldSchema(normalizedSchema);
-				if (sanitized.strict && validator) {
-					normalizeData = value => validator.normalize(value);
-					normalizeSection = (label, value) => validator.normalizeSection(label, value);
+				const strictProbe = tryEnforceStrictSchema(normalizedSchema);
+				if (strictProbe.strict) {
+					if (validator) {
+						normalizeData = value => validator.normalize(value);
+						normalizeSection = (label, value) => validator.normalizeSection(label, value);
+					}
+					sanitizedSchema = sanitizeSchemaForStrictMode(normalizedSchema);
+				} else {
+					sanitizedSchema = normalizedSchema;
+					this.#schemaStrict = false;
 				}
-				if (!sanitized.strict) this.#schemaStrict = false;
-				sanitizedSchema = sanitized.schema;
 			} else if (!schemaError && normalized === true) {
 				sanitizedSchema = {};
 				this.#schemaStrict = false;
 			}
 
+			let dataSchema: Record<string, unknown>;
 			if (sanitizedSchema !== undefined) {
-				parameters = buildYieldDataParameters(sanitizedSchema, schemaDescription);
+				const resolved = dereferenceJsonSchema({
+					...sanitizedSchema,
+					description: schemaDescription,
+				}) as Record<string, unknown>;
+				if (hasUnresolvedRefs(resolved)) {
+					throw new Error("schema contains unresolved $ref after dereferencing");
+				}
+				dataSchema = withSectionVariants(resolved);
 			} else {
 				this.#schemaStrict = false;
-				parameters = finishYieldParameters(
-					looseRecordSchema(schemaError ? schemaDescription : "Structured JSON output (no schema specified)"),
+				dataSchema = looseRecordSchema(
+					schemaError ? schemaDescription : "Structured JSON output (no schema specified)",
 				);
 			}
+			parameters = buildYieldParameters(dataSchema);
+			JSON.stringify(parameters);
+			if (!isValidJsonSchema(parameters)) throw new Error("yield parameters schema is invalid");
 		} catch (err) {
 			const errorMsg = err instanceof Error ? err.message : String(err);
 			parameters = buildYieldParameters(
@@ -566,16 +673,14 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				}
 			}
 			if (sectionFailure && !sectionFailure.success) {
-				const strict = this.#session.outputSchemaMode === "strict";
-				const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
 				if (this.#schemaValidationFailures < MAX_SCHEMA_RETRIES) {
 					this.#schemaValidationFailures++;
 					const remaining = MAX_SCHEMA_RETRIES - this.#schemaValidationFailures;
-					const consequence = strict ? "the run is aborted" : "the schema constraint is dropped";
 					const retryHint =
 						remaining > 0
-							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before ${consequence}.`
-							: ` Call yield again with the corrected shape — this is the final retry before ${consequence}.`;
+							? ` Call yield again with the corrected shape — ${remaining} retry attempt(s) remain before the schema constraint is dropped.`
+							: " Call yield again with the corrected shape — this is the final retry before the schema constraint is dropped.";
+					const scope = isIncremental ? `Section ${formatYieldLabels(yieldType as string[])}` : "Output";
 					// A whole array sent for an array field whose elements each fit.
 					const elementsHint =
 						isIncremental &&
@@ -603,14 +708,6 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					throw new Error(
 						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
 					);
-				}
-				if (strict) {
-					// A strict run never delivers data that fails its schema: end it with the violation.
-					const error = `${scope} does not match schema after ${this.#schemaValidationFailures + 1} attempt(s): ${formatAllValidationIssues(sectionFailure.issues)}.`;
-					return {
-						content: [{ type: "text", text: `Task aborted: ${error}` }],
-						details: { data, status: "aborted", error, type: yieldType, schemaViolation: true },
-					};
 				}
 				schemaValidationFailureCount = this.#schemaValidationFailures + 1;
 				schemaValidationOverridden = true;
@@ -713,7 +810,6 @@ subprocessToolRegistry.register<YieldDetails>("yield", {
 			type: isYieldType(record.type) ? record.type : undefined,
 			complete: record.complete === true ? true : undefined,
 			schemaOverridden: record.schemaOverridden === true ? true : undefined,
-			schemaViolation: record.schemaViolation === true ? true : undefined,
 		};
 	},
 	shouldTerminate: event => {

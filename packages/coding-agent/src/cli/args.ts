@@ -6,6 +6,7 @@ import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -24,9 +25,6 @@ import {
 import { CliUsageError } from "./usage-error";
 
 export type Mode = "text" | "json" | "rpc" | "acp" | "rpc-ui";
-
-/** How a headless `--output-schema` run treats a result that still fails the schema. */
-export type OutputSchemaMode = "strict" | "permissive";
 
 export interface Args extends TableFlagFields {
 	profile?: string;
@@ -56,8 +54,8 @@ export interface Args extends TableFlagFields {
 	/** `--motion <full|reduced|none>`: ephemeral `tui.motion` override — one switch over every animation. */
 	motion?: MotionMode;
 	approvalMode?: ApprovalMode;
-	/** `--output-schema-mode`: `strict` (the default with `--output-schema`) fails a result that violates the schema; `permissive` accepts it with a warning. */
-	outputSchemaMode?: OutputSchemaMode;
+	/** `--output-schema-mode`; with `--output-schema` the session defaults to `strict`. */
+	outputSchemaMode?: StructuredSubagentSchemaMode;
 	messages: string[];
 	fileArgs: string[];
 	/** Extension-registered flags this parse recognized — name to value. */
@@ -90,24 +88,6 @@ export function validateGoalLaunch(args: Args, interactive: boolean): void {
 	}
 	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex || args.fromAgy) {
 		throw new CliUsageError("--goal requires a fresh session (no resume, continue, fork, or import).");
-	}
-}
-
-/**
- * Reject an `--output-schema` launch that is not a headless text/json run: the result is delivered on
- * stdout by print mode, which interactive, rpc, rpc-ui and acp sessions do not run.
- */
-export function validateOutputSchemaLaunch(args: Args, interactive: boolean, protocolMode: boolean): void {
-	if (args.outputSchema === undefined) {
-		if (args.outputSchemaMode !== undefined) {
-			throw new CliUsageError("--output-schema-mode requires --output-schema.");
-		}
-		return;
-	}
-	if (interactive || protocolMode) {
-		throw new CliUsageError(
-			"--output-schema requires a headless run (--print or --mode text|json), not an interactive terminal or --mode rpc, rpc-ui or acp.",
-		);
 	}
 }
 
