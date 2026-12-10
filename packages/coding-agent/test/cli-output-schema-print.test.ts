@@ -122,6 +122,27 @@ describe("omp -p --no-tools --output-schema", () => {
 		}
 	}, 60_000);
 
+	test("reads a relative schema path from the --cwd directory, like --system-prompt", async () => {
+		using temp = TempDir.createSync("omp-output-schema-e2e-cwd-");
+		await Bun.write(temp.join("work", "schema.json"), SCHEMA);
+		const { server } = yieldingProvider({ answer: "42" });
+		try {
+			const result = await runCli(
+				temp,
+				{ baseUrl: server.url },
+				"--cwd",
+				temp.join("work"),
+				"-p",
+				"--output-schema",
+				"schema.json",
+				"Answer in JSON.",
+			);
+			expect(result, result.stderr).toMatchObject({ exitCode: 0, stdout: '{"answer":"42"}\n' });
+		} finally {
+			server.stop(true);
+		}
+	}, 60_000);
+
 	test("accepts a piped-stdin launch without -p: stdin makes the run headless", async () => {
 		using temp = TempDir.createSync("omp-output-schema-e2e-stdin-");
 		const { server } = yieldingProvider({ answer: "42" });
