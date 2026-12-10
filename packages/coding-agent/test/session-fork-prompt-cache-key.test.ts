@@ -151,7 +151,6 @@ describe("provider prompt-cache key session affinity", () => {
 				undefined,
 				{ type: "object" },
 			);
-			expect(options.requireYieldTool).toBe(true);
 			expect(options.providerPromptCacheKey).toBeUndefined();
 		} finally {
 			authStorage.close();

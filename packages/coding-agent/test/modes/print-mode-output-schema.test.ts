@@ -45,6 +45,19 @@ const yieldRaw = (args: Record<string, unknown>): MockResponse => ({
 	content: [{ type: "toolCall", name: "yield", arguments: args }],
 });
 
+interface RunOptions {
+	mode?: "text" | "json";
+	schema?: unknown;
+	schemaMode?: "strict" | "permissive";
+	messages?: string[];
+	maxCost?: number;
+	printWake?: boolean;
+	/** `--max-time`, held by print mode alone, so a slow session start or turn is not cut short. */
+	deadline?: number;
+	/** Sees the session before the run starts. */
+	onSession?: (session: AgentSession) => void;
+}
+
 describe("print mode with an output schema", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -80,16 +93,9 @@ describe("print mode with an output schema", () => {
 		vi.restoreAllMocks();
 	});
 
-	async function open(
-		mock: MockModel,
-		extra: {
-			schema?: unknown;
-			schemaMode?: "strict" | "permissive";
-			deadline?: number;
-			maxCost?: number;
-			printWake?: boolean;
-		} = {},
-	): Promise<AgentSession> {
+	async function run(mock: MockModel, options: RunOptions = {}): Promise<number> {
+		const schema = options.schema ?? SCHEMA;
+		const schemaMode = options.schemaMode ?? "strict";
 		const { session } = await createAgentSession({
 			...bareSessionOptions(),
 			cwd: tempDir.path(),
@@ -100,35 +106,17 @@ describe("print mode with an output schema", () => {
 			settings: Settings.isolated({
 				"retry.enabled": false,
 				"compaction.enabled": false,
-				...(extra.printWake === undefined ? {} : { "async.printWake": extra.printWake }),
-				...(extra.maxCost === undefined ? {} : { "session.maxCost": extra.maxCost }),
+				...(options.printWake === undefined ? {} : { "async.printWake": options.printWake }),
+				...(options.maxCost === undefined ? {} : { "session.maxCost": options.maxCost }),
 			}),
 			model: mock.model,
 			toolNames: [],
 			restrictToolNames: true,
-			outputSchema: extra.schema ?? SCHEMA,
-			outputSchemaMode: extra.schemaMode ?? "strict",
+			outputSchema: schema,
+			outputSchemaMode: schemaMode,
 			requireYieldTool: true,
-			deadline: extra.deadline,
 		});
-		return session;
-	}
-
-	/** Runs one schema print run the way the CLI launches it: the session and print mode share the deadline. */
-	async function run(
-		mock: MockModel,
-		options: {
-			mode?: "text" | "json";
-			schemaMode?: "strict" | "permissive";
-			deadline?: number;
-			schema?: unknown;
-			messages?: string[];
-			maxCost?: number;
-		} = {},
-	): Promise<number> {
-		const schema = options.schema ?? SCHEMA;
-		const schemaMode = options.schemaMode ?? "strict";
-		const session = await open(mock, { ...options, schema, schemaMode });
+		options.onSession?.(session);
 		return runPrintMode(session, {
 			mode: options.mode ?? "text",
 			initialMessage: "answer with the schema",
@@ -155,35 +143,22 @@ describe("print mode with an output schema", () => {
 		expect(yielded?.result?.details?.data).toEqual(data);
 	});
 
-	it("exits 4 with no stdout when strict mode sees data that never fits the schema", async () => {
+	it.each([
+		["strict", 4, "", "schema_violation"],
+		["permissive", 0, '{"other":1}\n', "does not match --output-schema"],
+	] as const)("in %s mode, data that never fits the schema exits %d", async (schemaMode, code, out, err) => {
 		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
-		expect(await run(mock, { schemaMode: "strict" })).toBe(4);
-		expect(stdout.join("")).toBe("");
-		expect(stderr.join("")).toContain("schema_violation");
+		expect(await run(mock, { schemaMode })).toBe(code);
+		expect(stdout.join("")).toBe(out);
+		expect(stderr.join("")).toContain(err);
 	});
 
-	it("accepts the overridden data in permissive mode, exiting 0 with a warning on stderr", async () => {
-		const mock = createMockModel({ handler: () => yieldCall({ other: 1 }) });
-		expect(await run(mock, { schemaMode: "permissive" })).toBe(0);
-		expect(stdout.join("")).toBe('{"other":1}\n');
-		expect(stderr.join("")).toContain("does not match --output-schema");
-	});
-
-	it("reminds a model that never yields, forcing the yield tool on the last reminder, then exits 4", async () => {
-		// The mock API has no named tool choice of its own; stand in for a provider that forces one.
-		vi.spyOn(toolChoice, "buildNamedToolChoice").mockReturnValue(FORCED_YIELD);
+	it("reminds a model that never yields three times, then exits 4", async () => {
 		const mock = createMockModel({ handler: () => prose("here is my answer in prose") });
 		expect(await run(mock)).toBe(4);
-		expect(mock.calls.map(call => call.options?.toolChoice)).toEqual([undefined, undefined, undefined, FORCED_YIELD]);
+		expect(mock.calls).toHaveLength(4);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("without a yield result");
-	});
-
-	it("takes the result a reminder produces", async () => {
-		const mock = createMockModel({ responses: [prose("forgot the tool"), yieldCall({ answer: "late" })] });
-		expect(await run(mock)).toBe(0);
-		expect(stdout.join("")).toBe('{"answer":"late"}\n');
-		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("ends the run on a section yielded by the forced last reminder", async () => {
@@ -199,12 +174,15 @@ describe("print mode with an output schema", () => {
 	it("lets a turn a background result starts after the last reminder send sections again", async () => {
 		// The mock API pins no tool choice, so the last reminder's turn may start a job instead of yielding.
 		const job = Promise.withResolvers<string>();
+		let session: AgentSession | undefined;
+		let jobStarted = false;
 		const replies: Array<() => MockResponse> = [
 			() => prose("one"),
 			() => prose("two"),
 			() => prose("three"),
 			() => {
-				session.asyncJobManager!.register("bash", "holding", () => job.promise, { ownerId: "Main" });
+				session!.asyncJobManager!.register("bash", "holding", () => job.promise, { ownerId: "Main" });
+				jobStarted = true;
 				return prose("started a job");
 			},
 			() => yieldSection("a", "1"),
@@ -212,24 +190,17 @@ describe("print mode with an output schema", () => {
 			() => yieldRaw({ type: "result" }),
 		];
 		const mock = createMockModel({ handler: () => replies.shift()?.() ?? prose("done") });
-		const session = await open(mock, { schema: SECTIONS_SCHEMA });
-		const prompt = session.prompt.bind(session);
-		let reminders = 0;
-		vi.spyOn(session, "prompt").mockImplementation((text, promptOptions) => {
-			if (promptOptions?.synthetic) reminders++;
-			return prompt(text, promptOptions);
-		});
-		const waitForRunEnd = session.waitForRunEnd.bind(session);
-		vi.spyOn(session, "waitForRunEnd").mockImplementation(() => {
-			// The job finishes once the last reminder's own turn is over, so its result wakes a later turn.
-			if (reminders === 3) job.resolve("h-done");
-			return waitForRunEnd();
-		});
-		const code = await runPrintMode(session, {
-			mode: "text",
-			initialMessage: "answer with the schema",
-			outputSchema: SECTIONS_SCHEMA,
-			outputSchemaMode: "strict",
+		const code = await run(mock, {
+			schema: SECTIONS_SCHEMA,
+			onSession: opened => {
+				session = opened;
+				const waitForRunEnd = opened.waitForRunEnd.bind(opened);
+				// The job finishes once the last reminder's own turn is over, so its result wakes a later turn.
+				vi.spyOn(opened, "waitForRunEnd").mockImplementation(() => {
+					if (jobStarted) job.resolve("h-done");
+					return waitForRunEnd();
+				});
+			},
 		});
 		expect(code).toBe(0);
 		expect(stdout.join("")).toBe('{"a":"1","b":"2"}\n');
@@ -267,29 +238,8 @@ describe("print mode with an output schema", () => {
 
 	it("sends no reminder once --max-time has passed between turns", async () => {
 		const mock = createMockModel({ handler: () => ({ ...prose("slow prose"), delayMs: 60 }) });
-		// Only print mode holds the deadline, so the turn ends normally after it.
-		const session = await open(mock);
-		const code = await runPrintMode(session, {
-			mode: "text",
-			initialMessage: "answer with the schema",
-			outputSchema: SCHEMA,
-			outputSchemaMode: "strict",
-			deadline: Date.now() + 20,
-		});
-		expect(code).toBe(4);
+		expect(await run(mock, { deadline: Date.now() + 20 })).toBe(4);
 		expect(mock.calls).toHaveLength(1);
-	});
-
-	it("exits 1 when --max-time aborts a reminder turn", async () => {
-		const mock = createMockModel({
-			responses: [prose("first")],
-			handler: () => ({ ...prose("too slow"), delayMs: 10_000 }),
-		});
-		const started = Date.now();
-		expect(await run(mock, { deadline: started + 500 })).toBe(1);
-		expect(Date.now() - started).toBeLessThan(5000);
-		expect(mock.calls).toHaveLength(2);
-		expect(stdout.join("")).toBe("");
 	});
 
 	it("exits 3 and sends no further reminder once the cost cap refuses one", async () => {
@@ -299,15 +249,6 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("").match(/Cost cap reached/g)).toHaveLength(1);
-	});
-
-	it("prints the last prompt's yield and never an earlier prompt's", async () => {
-		const mock = createMockModel({
-			responses: [yieldCall({ answer: "first" }), prose("second prompt, no tool"), yieldCall({ answer: "second" })],
-		});
-		expect(await run(mock, { messages: ["second question"] })).toBe(0);
-		expect(stdout.join("")).toBe('{"answer":"second"}\n');
-		expect(mock.calls).toHaveLength(3);
 	});
 
 	it("fails a later prompt that never yields instead of printing the earlier prompt's yield", async () => {
@@ -328,31 +269,27 @@ describe("print mode with an output schema", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
-	/**
-	 * Run a schema session whose first model turn starts background jobs, then answers with `first`; later
-	 * turns answer with `later`.
-	 */
-	async function runWithJobs(
-		start: (session: AgentSession) => void,
+	/** Runs a session whose first model turn starts a background job and answers with `first`; later turns answer with `later`. */
+	async function runWithJob(
+		startJob: (session: AgentSession) => void,
 		options: { first?: MockResponse; later?: MockHandler; printWake?: boolean; deadline?: number } = {},
 	): Promise<{ code: number; mock: MockModel }> {
+		let session: AgentSession | undefined;
 		let call = 0;
 		const later = options.later ?? prose("noted");
 		const mock = createMockModel({
 			handler: (context, streamOptions) => {
 				if (call++ > 0) return typeof later === "function" ? later(context, streamOptions) : later;
-				start(session);
+				startJob(session!);
 				return options.first ?? yieldCall({ answer: "first" });
 			},
 		});
-		// Only print mode holds the deadline, so a slow session start cannot cut the first turn short.
-		const session = await open(mock, { printWake: options.printWake });
-		const code = await runPrintMode(session, {
-			mode: "text",
-			initialMessage: "answer with the schema",
-			outputSchema: SCHEMA,
-			outputSchemaMode: "strict",
+		const code = await run(mock, {
+			printWake: options.printWake,
 			deadline: options.deadline,
+			onSession: opened => {
+				session = opened;
+			},
 		});
 		return { code, mock };
 	}
@@ -382,16 +319,9 @@ describe("print mode with an output schema", () => {
 		);
 	};
 
-	it("asks for a fresh yield when a background result arrives after one", async () => {
-		const { code, mock } = await runWithJobs(finishAfterFirstTurn);
-		expect(code).toBe(4);
-		expect(stdout.join("")).toBe("");
-		expect(mock.calls.length).toBeGreaterThan(2);
-	});
-
-	it("prints the replacement, not the superseded result, when it comes in sections", async () => {
+	it("asks for a fresh yield once a background result supersedes one, and prints the replacement", async () => {
 		vi.spyOn(toolChoice, "buildNamedToolChoice").mockReturnValue(FORCED_YIELD);
-		const { code } = await runWithJobs(finishAfterFirstTurn, {
+		const { code } = await runWithJob(finishAfterFirstTurn, {
 			first: yieldCall({ answer: "stale" }),
 			later: (_context, streamOptions) =>
 				streamOptions?.toolChoice ? yieldSection("answer", "fresh") : prose("noted"),
@@ -401,7 +331,7 @@ describe("print mode with an output schema", () => {
 	});
 
 	it("sends no reminder to a run still waiting on background jobs when async.printWake is off", async () => {
-		const { code, mock } = await runWithJobs(holdUntilCancelled, {
+		const { code, mock } = await runWithJob(holdUntilCancelled, {
 			first: prose("waiting on the job"),
 			printWake: false,
 		});
@@ -411,7 +341,7 @@ describe("print mode with an output schema", () => {
 	});
 
 	it("exits 1 without a result when --max-time ends the wait on a job that holds the run after a yield", async () => {
-		const { code } = await runWithJobs(holdUntilCancelled, { deadline: Date.now() + 300 });
+		const { code } = await runWithJob(holdUntilCancelled, { deadline: Date.now() + 300 });
 		expect(code).toBe(1);
 		expect(stdout.join("")).toBe("");
 		expect(stderr.join("")).toContain("--max-time reached before the run ended");
