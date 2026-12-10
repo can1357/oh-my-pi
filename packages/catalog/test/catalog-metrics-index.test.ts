@@ -46,6 +46,7 @@ describe("CatalogMetricsIndex", () => {
 	describe("provider aliases of a scored model", () => {
 		const served = new CatalogMetricsIndex([
 			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
 		]);
 
 		test.each([
@@ -54,6 +55,8 @@ describe("CatalogMetricsIndex", () => {
 			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 32.4],
 			["another host's V4 Flash", "opencode-go", "deepseek-v4-flash", undefined],
 			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
+			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
+			["Kimi Code global's bare K3.1 Pro id", "kimi-code-global", "k3.1-pro", 46.6],
 			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
 		] as const)("%s", (_label, provider, id, int) => {
 			expect(served.resolve(model(provider, id))?.int).toBe(int);
