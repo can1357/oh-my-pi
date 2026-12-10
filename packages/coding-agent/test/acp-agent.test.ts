@@ -1033,6 +1033,29 @@ describe("ACP agent", () => {
 		expect([configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([MODEL_A, "medium"]);
 	});
 
+	it("does not journal a pre-plan selection for a plan switch that never ran", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		session.thinkingLevel = ThinkingLevel.Low;
+		await promptText(harness, sessionId, "start");
+
+		// Plan mid-turn defers the switch; the effort changes and the session closes before it lands.
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "medium" });
+		await harness.agent.closeSession({ sessionId });
+		session.isStreaming = false;
+		idle.resolve();
+
+		// The fake reopens with no effort of its own; a stale snapshot would put back `low`.
+		const loaded = await loadSession(harness, sessionId);
+		expect([configValue(loaded, "mode"), configValue(loaded, "thinking")]).toEqual(["default", "off"]);
+	});
+
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
 		const { harness, session, writePlan } = await openPlanSession(
 			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },

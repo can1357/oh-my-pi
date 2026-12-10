@@ -103,6 +103,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
+import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -4567,27 +4568,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (sessionContext.mode === "plan") {
 			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			const prePlanModelIdentity = sessionContext.modeData?.prePlanModelIdentity;
-			const previousModel =
-				typeof prePlanModelIdentity === "string"
-					? resolveExactModelIdentity(prePlanModelIdentity, this.session.modelRegistry)
-					: undefined;
-			const prePlanThinkingLevel = parseConfiguredThinkingLevel(
-				typeof sessionContext.modeData?.prePlanThinkingLevel === "string"
-					? sessionContext.modeData.prePlanThinkingLevel
-					: undefined,
-			);
+			const prePlan = readPrePlanJournalData(sessionContext.modeData);
+			const previousModel = prePlan
+				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
+				: undefined;
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
-				previousModelState:
-					typeof prePlanModelIdentity === "string"
-						? {
-								...(previousModel ? { model: previousModel } : {}),
-								identity: prePlanModelIdentity,
-								thinkingLevel: prePlanThinkingLevel,
-							}
-						: undefined,
+				previousModelState: prePlan
+					? {
+							...(previousModel ? { model: previousModel } : {}),
+							identity: prePlan.identity,
+							thinkingLevel: prePlan.thinkingLevel,
+						}
+					: undefined,
 			});
 		}
 	}
@@ -4668,12 +4662,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
-			...(identity
-				? {
-						prePlanModelIdentity: identity,
-						...(previous?.thinkingLevel !== undefined ? { prePlanThinkingLevel: previous.thinkingLevel } : {}),
-					}
-				: {}),
+			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
 		};
 	}
 
