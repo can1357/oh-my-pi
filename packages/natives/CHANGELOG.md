@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+
 ### Fixed
 
 - Canary builds now clean up native addon caches left by older releases, as release builds do
