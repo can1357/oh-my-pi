@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { describe, expect, it, vi } from "bun:test";
+import * as ai from "@oh-my-pi/pi-ai";
 import {
 	Effort,
 	type ModelUsageHealth,
@@ -29,6 +30,7 @@ import {
 	account,
 	applied,
 	bundled,
+	emptyUsage,
 	errorStream,
 	type FallbackRun,
 	type FallbackSetup,
@@ -303,6 +305,13 @@ const COMPACTING = {
 	"compaction.thresholdTokens": -1,
 	"contextPromotion.enabled": true,
 };
+const PRE_SWAP_COMPACTION = {
+	...COMPACTING,
+	"retry.compactBeforeFallback": true,
+	"compaction.keepRecentTokens": 20_000,
+	"compaction.autoContinue": true,
+	"provider.appendOnlyContext": "off",
+};
 /** ~15k estimated tokens: over a 4000 window (80% => 3200), far under a 1M one. */
 const BIG_TEXT = "lorem ipsum ".repeat(5000);
 const CODEX = "openai-codex/gpt-5.6-sol";
@@ -346,6 +355,20 @@ async function useWindowedRegistry(h: RetryFallbackHarness): Promise<(selector: 
 		if (!model) throw new Error(`Expected override model ${selector}`);
 		return model;
 	};
+}
+
+/** Stub only the text completion; use real preparation, compaction and replay. */
+function summarizeForFallback(summary: string) {
+	return vi.spyOn(ai, "completeSimple").mockImplementation(async model => ({
+		role: "assistant",
+		content: [{ type: "text", text: summary }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: emptyUsage(),
+		stopReason: "stop",
+		timestamp: Date.now(),
+	}));
 }
 
 /** Report `depletedId` as depleted and every other model healthy; returns the model ids checked. */
@@ -2935,6 +2958,39 @@ describe("AgentSession retry fallback", () => {
 		expect(requested.filter(selector => selector === MINI)).toHaveLength(1);
 	});
 
+	it.each([true, false])(
+		"compacts before restoring a smaller primary, without retrying compaction when fit is %p",
+		async fits => {
+			const windowed = await useWindowedRegistry(h);
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(GPT4O), windowed(MINI)]);
+			const summary = fits ? "Retained decisions from the larger fallback" : "oversized summary ".repeat(2400);
+			summarizeForFallback(summary);
+			const { session, requested, contexts, events } = h.fallback({
+				model: windowed(MINI),
+				chains: [GPT4O],
+				settings: { ...PRE_SWAP_COMPACTION, ...COOLDOWN_REVERT },
+				agent: { convertToLlm },
+				respond: { [MINI]: [RATE_LIMITED], [GPT4O]: [{ content: [BIG_TEXT] }] },
+			});
+			const modelsAtCommit: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end" && event.result) modelsAtCommit.push(sel(session.model!));
+			});
+			const advance = frozenClock();
+			await turn(session, "Route to the larger fallback and grow the conversation");
+			await turn(session, "Close the large turn before the cooldown expires");
+			advance(60_000);
+			await session.followUp("Continue once the primary's cooldown expires");
+			await session.waitForIdle();
+			await turn(session, "Send one more prompt after attempting the revert");
+
+			expect(modelsAtCommit).toEqual([GPT4O]);
+			expect(events("auto_compaction_start")).toHaveLength(1);
+			expect(requested).toEqual([MINI, GPT4O, GPT4O, fits ? MINI : GPT4O, fits ? MINI : GPT4O]);
+			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain(summary.slice(0, 46));
+		},
+	);
+
 	it.each([false, true])(
 		"disableModelFallback=%p gates context promotion, usage-aware fallback and retry fallback",
 		async disableModelFallback => {
@@ -3022,6 +3078,78 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual(expected);
 		expect(sel(session.model!)).toBe(expected.at(-1)!);
 	});
+
+	it("compacts for the smaller fallback with a healthy summarizer before retrying a usage limit", async () => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O), bundled(FLASH)]);
+		h.registry.suppressSelector(GPT4O, Date.now() + 60_000);
+		const summary = "Retained decisions for the smaller fallback";
+		const complete = summarizeForFallback(summary);
+		const { session, requested, contexts, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			roles: { default: SONNET, smol: GPT4O },
+			agent: { convertToLlm },
+			settings: {
+				...PRE_SWAP_COMPACTION,
+				"compaction.methodOrder": ["handoff", "soft"],
+				"retry.fallbackOn": "usage-limit",
+			},
+			respond: { [SONNET]: [{ content: [`archive me: ${BIG_TEXT}`] }, { throw: "HTTP 402 Payment Required" }] },
+		});
+		await turn(session, "Build a turn too large to keep verbatim on the fallback");
+		await turn(session, "Retry a usage limit on the smaller window");
+
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(new Set(complete.mock.calls.map(([model]) => sel(model)))).toEqual(new Set([FLASH]));
+		expect(JSON.stringify(complete.mock.calls[0]?.[1].messages)).toContain("archive me:");
+		const retryHistory = JSON.stringify(contexts.at(-1)?.messages);
+		expect(retryHistory).toContain(summary);
+		expect(retryHistory).not.toContain("archive me:");
+		expect(retryHistory).toContain("Retry a usage limit on the smaller window");
+		expect(events("auto_compaction_end")).toEqual([
+			expect.objectContaining({ action: "context-full", result: expect.objectContaining({ summary }) }),
+		]);
+	});
+
+	it.each([true, false])(
+		"does not send an oversized retry after compaction, with a fitting later candidate: %p",
+		async hasLaterCandidate => {
+			const windowed = await useWindowedRegistry(h);
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O)]);
+			const summary = "still too large ".repeat(1800);
+			summarizeForFallback(summary);
+			const { session, requested, contexts, events } = h.fallback({
+				model: windowed(SONNET),
+				chains: hasLaterCandidate ? [MINI, GPT4O] : [MINI],
+				agent: { convertToLlm },
+				settings: { ...PRE_SWAP_COMPACTION, "retry.maxRetries": 2, "retry.baseDelayMs": 1 },
+				respond: (model, { attempt }) => {
+					if (sel(model) !== SONNET) return { content: ["recovered"] };
+					return attempt === 0 ? { content: [BIG_TEXT] } : { throw: OVERLOADED_503 };
+				},
+			});
+			await turn(session, "Build a large turn");
+			await turn(session, "Trigger retry fallback");
+
+			expect(events("auto_compaction_start")).toHaveLength(1);
+			expect(events("auto_compaction_end")).toEqual([
+				expect.objectContaining({
+					result: expect.objectContaining({ summary: expect.stringContaining(summary.trim()) }),
+				}),
+			]);
+			expect(requested).toEqual(hasLaterCandidate ? [SONNET, SONNET, GPT4O] : [SONNET, SONNET, SONNET, SONNET]);
+			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain("still too large");
+			if (!hasLaterCandidate) {
+				expect(events("auto_retry_end")).toEqual([
+					expect.objectContaining({
+						success: false,
+						finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
+					}),
+				]);
+			}
+		},
+	);
 
 	it("names the fallback skipped for context fit when the provider's wait ends the saga (#21531)", async () => {
 		// The only candidate cannot hold the live prompt, so it is never sent. The saga must say so,

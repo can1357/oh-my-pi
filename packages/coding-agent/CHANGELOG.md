@@ -5,6 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Enable `retry.compactBeforeFallback` to compact before switching to a smaller-window fallback or returning to a smaller primary ([#13841](https://github.com/can1357/oh-my-pi/pull/13841) by [@urwrstkn8mare](https://github.com/urwrstkn8mare))
 
 ### Changed
 
