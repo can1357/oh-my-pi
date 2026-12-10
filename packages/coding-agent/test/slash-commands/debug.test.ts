@@ -7,6 +7,6 @@ describe("/debug slash command", () => {
 		expect(await h.run("/debug")).toBe(true);
 		expect(h.showDebugSelector).toHaveBeenCalledTimes(1);
 		expect(h.showStatus).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });

@@ -7,22 +7,23 @@
  */
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import type { EditStore } from "@oh-my-pi/pi-natives";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { EditStore } from "@oh-my-pi/pi-natives";
 import { countNewlines, formatAge, formatBytes, isProbablyBinary, readImageMetadata } from "@oh-my-pi/pi-utils";
-import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "../tools/hashline-format";
+import { splitMentionNamespace } from "../autocomplete/mentions/parse";
 import { normalizeToLF } from "../edit/normalize";
 import type { FileMentionMessage } from "../session/messages";
+import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "../tools/hashline-format";
+import { resolveReadPath } from "../tools/path-utils";
 import {
 	DEFAULT_MAX_BYTES,
 	formatHeadTruncationNotice,
 	truncateHead,
 	truncateHeadBytes,
 } from "../tools/streaming-output";
-import { resolveReadPath } from "../tools/path-utils";
 import { formatDimensionNote, resizeImage } from "./image-resize";
-import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
+import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { createVideoPreviewImage, isVideoPath } from "./video-preview";
 
 /** Regex to match @filepath patterns in text */
@@ -40,14 +41,6 @@ const MAX_AUTO_READ_IMAGE_BYTES = 25 * 1024 * 1024; // 25MB
 function isMentionBoundary(text: string, index: number): boolean {
 	if (index === 0) return true;
 	return MENTION_BOUNDARY_REGEX.test(text[index - 1]);
-}
-
-function sanitizeMentionPath(rawPath: string): string | null {
-	let cleaned = rawPath.trim();
-	cleaned = cleaned.replace(LEADING_PUNCTUATION_REGEX, "");
-	cleaned = cleaned.replace(TRAILING_PUNCTUATION_REGEX, "");
-	cleaned = cleaned.trim();
-	return cleaned.length > 0 ? cleaned : null;
 }
 
 async function resolveMentionPath(
@@ -172,23 +165,24 @@ async function buildDirectoryListing(absolutePath: string): Promise<{ output: st
 
 /** Extract all @filepath mentions from text */
 export function extractFileMentions(text: string): string[] {
-	const matches = [...text.matchAll(FILE_MENTION_REGEX)];
-	const mentions: string[] = [];
+	const mentions = new Set<string>();
 
-	for (const match of matches) {
+	for (const match of text.matchAll(FILE_MENTION_REGEX)) {
 		const index = match.index ?? 0;
 		if (!isMentionBoundary(text, index)) continue;
 
 		const rawPath = match[1] ?? match[2] ?? match[3];
 		if (!rawPath) continue;
 
-		const cleaned = match[1] !== undefined || match[2] !== undefined ? rawPath.trim() : sanitizeMentionPath(rawPath);
-		if (!cleaned) continue;
-
-		mentions.push(cleaned);
+		const quoted = match[1] !== undefined || match[2] !== undefined;
+		const body = quoted ? rawPath.trim() : rawPath.replace(LEADING_PUNCTUATION_REGEX, "");
+		// Check before stripping trailing punctuation, which would turn a bare `@s:` into `@s`.
+		if (splitMentionNamespace(body).namespace === "s") continue;
+		const cleaned = quoted ? body : body.replace(TRAILING_PUNCTUATION_REGEX, "").trim();
+		if (cleaned) mentions.add(cleaned);
 	}
 
-	return [...new Set(mentions)];
+	return [...mentions];
 }
 
 /**

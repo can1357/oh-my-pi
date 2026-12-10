@@ -81,7 +81,7 @@ Spills are ordinary `local://` files: writable, listed, and completed like any o
 
 ### Agent output IDs (`agent://`)
 
-`AgentOutputManager` allocates IDs from the requested name, used verbatim the first time and suffixed (`-2`, `-3`, …) only when repeated. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; the advisor transcript stem and pinned-HUD toggle sentinel are reserved.
+`AgentOutputManager` allocates IDs from the requested name, cleaned to `A-Za-z0-9_-` (a name that cleans to nothing gets a generated one), used as is the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`). The advisor transcript stem and pinned-HUD toggle sentinel are reserved, and for an ID without a parent prefix so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
 
 ## Persistence dataflow
 
@@ -91,7 +91,7 @@ Before a session entry is written — incremental append (`#appendToSessionFile`
 
 Key behaviors:
 
-1. **Large string truncation**: ordinary strings exceeding 500,000 characters are cut and suffixed with `"[Session persistence truncated large content]"`. Signed blocks, signature fields, redacted/encrypted reasoning, Anthropic server-tool history, and Anthropic compaction carriers are preserved verbatim for valid provider replay.
+1. **Large string truncation**: ordinary strings exceeding 500,000 characters are cut and suffixed with `"[Session persistence truncated large content]"`. Signed blocks, signature fields, redacted/encrypted reasoning, Anthropic server-tool history, Anthropic compaction carriers, and OpenAI remote-compaction items under `preserveData.openaiRemoteCompaction` are preserved verbatim for valid provider replay. The OpenAI exemption covers `compactionItem` and `replacementHistory` items of type `compaction` or `compaction_summary` with non-empty `encrypted_content`, not ordinary compaction summaries or tool-result objects with the same shape.
 2. **Duplicate/transient field stripping**: `jsonlEvents` is removed. OpenAI Responses thinking signatures already covered by the native provider payload are omitted from the persisted copy, as is MCP `structuredContent` whose rendered output was spilled to an artifact. In-memory entries remain intact.
 3. **Image externalization to blobs**:
    - image blocks in `content`, image payloads in `images[]`, snapcompact `frames[]`, and `image_generation_call.result` are externalized when not already blob refs and base64 length is at least threshold (`BLOB_EXTERNALIZE_THRESHOLD = 1024`),
