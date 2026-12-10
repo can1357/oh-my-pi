@@ -1,4 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
+import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -24,6 +25,7 @@ import {
 import { factoryTurn, prompt } from "./helpers/tai6";
 
 const DROID_IDENTITY = "You are Droid, an AI software engineering agent built by Factory.";
+const OMP_SYSTEM_PROMPT = path.resolve(import.meta.dir, "../../coding-agent/src/prompts/system/system-prompt.md");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** GLM-5.2 is the one model whose EU inference limits are narrower than global. */
@@ -187,6 +189,34 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		expect(result.errorMessage).toContain("/login");
 		expect(fetch).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		["/o/v1/chat/completions", kimiK3, completionsChunks("OK", "kimi-k3")],
+		["/o/v1/responses", gptTerra, responsesChunks("OK")],
+		["/a/v1/messages", sonnet5, anthropicChunks("OK")],
+		["/g/v1/generate", gemini, geminiChunks("OK")],
+	] as const)(
+		"posts %s without OMP's identity sentence from the coding-agent prompt, keeping the caller's separators",
+		async (_path, model, chunks) => {
+			const [identity] = (await Bun.file(OMP_SYSTEM_PROMPT).text()).split("\n");
+			const { request } = await factoryTurn(
+				model(),
+				[...chunks],
+				{},
+				{
+					systemPrompt: [
+						`${identity}\n\n# Engineering\nCorrectness first.`,
+						`Before. ${identity}\n\n# Tone\nConcise.`,
+					],
+					...prompt("hello"),
+				},
+			);
+			const body = JSON.stringify(request.body);
+			expect(body).not.toContain(JSON.stringify(identity).slice(1, -1));
+			expect(body).toContain(JSON.stringify("# Engineering\nCorrectness first.").slice(1, -1));
+			expect(body).toContain(JSON.stringify("Before. \n\n# Tone\nConcise.").slice(1, -1));
+		},
+	);
 
 	it.each([
 		["/o/v1/chat/completions", kimiK3, completionsChunks("OK", "kimi-k3")],

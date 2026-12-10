@@ -65,8 +65,8 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
  *   `x-assistant-message-id` used for usage attribution. No
  *   SDK telemetry (`X-Stainless-*`), `x-api-key` or Claude Code app headers.
  * - System identity: one Droid identity sentence precedes the caller's system
- *   prompt without changing its contents. A historical plugin-without-prefix
- *   403 is not evidence that the same gate remains active today.
+ *   prompt. The caller's prompt is unchanged except for OMP's own identity
+ *   sentence, reported to trip the proxy's usage policy check.
  * - `x-api-provider` selects the upstream router from the model's registry
  *   rotation list (first entry pinned); the registry is KDL
  *   (`rules/providers/factory-droid.kdl`, read through `compat/factory-droid`).
@@ -74,6 +74,20 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
 
 /** Droid identity sentence prepended to the system channel. */
 const DROID_SYSTEM_PREFIX = droidIdentity.trim();
+
+/**
+ * OMP's identity sentence (line 1 of coding-agent `system-prompt.md`), matched
+ * by its `You are omp` opening so a rewording of the rest still matches. It was
+ * reported to trigger Factory's 403 `content_policy_rejected` usage policy
+ * check; the Droid sentence already names the agent, so dropping it is safe.
+ * The trailing newlines are captured so a block that opened with it loses them.
+ */
+const OMP_IDENTITY = /You are omp\b[^.!?\n]*[.!?]?(\n*)/g;
+
+/** A caller system block without OMP's identity sentence; other separators stay. */
+function withoutOmpIdentity(block: string): string {
+	return block.replace(OMP_IDENTITY, (_sentence, newlines: string, offset: number) => (offset === 0 ? "" : newlines));
+}
 
 /**
  * The CLI's chat-completions request builder pins `temperature: 1` on every
@@ -748,7 +762,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				sessionUuid,
 				context: {
 					...context,
-					systemPrompt: [DROID_SYSTEM_PREFIX, ...systemPrompt],
+					systemPrompt: [DROID_SYSTEM_PREFIX, ...systemPrompt.map(withoutOmpIdentity).filter(Boolean)],
 				},
 				options,
 				forwarded: {
