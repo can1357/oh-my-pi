@@ -4865,9 +4865,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const content = await this.#mergeConflicts.check();
 			if (!content || this.#isDisposed) return;
+			// An aside queued while idle starts a provider turn of its own: the
+			// detached scan may finish after its originating turn, so join that
+			// run when it is still going and otherwise fold the notice into the
+			// transcript without starting an autonomous turn.
 			await this.sendCustomMessage(
 				{ customType: MERGE_CONFLICTS_NOTICE_TYPE, content, display: false, attribution: "agent" },
-				{ deliverAs: "aside" },
+				this.isStreaming ? { deliverAs: "aside" } : { deliverAs: "nextTurn" },
 			);
 		} catch (error) {
 			logger.debug("merge conflict notice failed", { error: String(error) });
