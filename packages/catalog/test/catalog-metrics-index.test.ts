@@ -47,6 +47,8 @@ describe("CatalogMetricsIndex", () => {
 		const served = new CatalogMetricsIndex([
 			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
 			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
+			// Other hosts' `deepseek-v4-flash` is still V4 Flash and must not shadow DeepSeek's own row.
+			model("fireworks", "deepseek-v4-flash", { tps: 159.3 }),
 		]);
 
 		test.each([
