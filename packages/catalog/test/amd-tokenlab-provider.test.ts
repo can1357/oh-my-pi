@@ -4,10 +4,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { amdTokenLabModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { listFetch, spec, withTempDir } from "./helpers/ucatalog2";
 
 const BASE_URL = "https://api.tokenlab.amd.com/v1";
+const PROXY_URL = "https://proxy.example.com/v1";
 
 /** A served row as the seed declares it: reasoning-capable, before any rule applies. */
 const served = (id: string) =>
@@ -108,4 +110,34 @@ describe("AMD Token Lab provider support", () => {
 		expect(models.find(model => model.id === id)?.input).toEqual(input);
 	});
 
+	test("the model cache follows the endpoint, and the default endpoint keeps the plain id", () => {
+		expect(resolveModelCacheProviderId("amd-tokenlab")).toBe("amd-tokenlab");
+		expect(resolveModelCacheProviderId("amd-tokenlab", { baseUrl: `${BASE_URL}/` })).toBe("amd-tokenlab");
+		const proxy = resolveModelCacheProviderId("amd-tokenlab", { baseUrl: PROXY_URL });
+		expect(proxy).not.toBe("amd-tokenlab");
+		expect(resolveModelCacheProviderId("amd-tokenlab", { baseUrl: "https://other.example.com/v1" })).not.toBe(proxy);
+	});
+
+	test("a fresh roster cached for the default endpoint never serves another endpoint", async () => {
+		await withTempDir(async dir => {
+			const cacheDbPath = path.join(dir, "shared.db");
+			const hosted = listFetch([row("DeepSeek-V4.1-Flash")]);
+			await resolveProviderModels(
+				{ ...amdTokenLabModelManagerOptions({ apiKey: "tl-key", fetch: hosted.fetch }), cacheDbPath },
+				"online",
+			);
+
+			// Within the hosted roster's TTL, a base-URL override must still run its own discovery.
+			const proxy = listFetch([row("Qwen3.8-27B")]);
+			const { models } = await resolveProviderModels(
+				{
+					...amdTokenLabModelManagerOptions({ apiKey: "tl-key", baseUrl: PROXY_URL, fetch: proxy.fetch }),
+					cacheDbPath,
+				},
+				"online-if-uncached",
+			);
+			expect(proxy.calls).toMatchObject([{ url: `${PROXY_URL}/models` }]);
+			expect(models.map(model => model.id)).toEqual(["Qwen3.8-27B"]);
+		});
+	});
 });

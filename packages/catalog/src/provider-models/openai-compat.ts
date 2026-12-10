@@ -5678,6 +5678,7 @@ export function amdTokenLabModelManagerOptions(config?: ProviderConfig): ModelMa
 		providerId: "amd-tokenlab",
 		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("amd-tokenlab")!,
 		config,
+		cacheProviderId: resolveModelCacheProviderId("amd-tokenlab", { baseUrl: config?.baseUrl }),
 		dynamicModelsAuthoritative: true,
 		// `architecture.input_modalities` is the deployment's whole truth for image input.
 		dynamicInputAuthoritative: true,
