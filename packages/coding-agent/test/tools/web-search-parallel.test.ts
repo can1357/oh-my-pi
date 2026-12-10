@@ -13,7 +13,7 @@ const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
 afterAll(() => anonymous.close());
 
-const endpoint = "https://api.parallel.ai/v1beta/search";
+const endpoint = "https://api.parallel.ai/v1/search";
 const article = {
 	title: "Parallel result",
 	url: "https://example.com/article",
@@ -27,7 +27,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", excerpts: { max_chars_per_result: 10_000 } };
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -83,8 +83,9 @@ describe("Parallel REST", () => {
 		});
 		expect(f.request()).toMatchObject({
 			url: endpoint,
-			headers: { "x-api-key": "parallel-key", "parallel-beta": "search-extract-2025-10-10" },
+			headers: { "x-api-key": "parallel-key" },
 		});
+		expect(new Headers(f.request().headers).has("parallel-beta")).toBe(false);
 	});
 
 	const policies = [
@@ -115,7 +116,7 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				source_policy: policy,
+				advanced_settings: { source_policy: policy },
 			});
 		},
 	);
@@ -162,7 +163,7 @@ describe("anonymous Parallel MCP", () => {
 			fetch: f.fetch,
 		});
 		expect(f.request()).toEqual({
-			url: "https://search.parallel.ai/mcp",
+			url: "https://mcp.parallel.ai/mcp",
 			headers: {
 				"Content-Type": "application/json",
 				Accept: "application/json, text/event-stream",

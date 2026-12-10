@@ -290,7 +290,7 @@ function boundedFencedToolContext(
 	// A pathological run can make Markdown fences larger than the whole budget.
 	// Use indented code in that case: constant wrapper cost and no delimiter collision.
 	if (longestFence * 2 > EXPANDED_TOOL_IO_MAX_BYTES / 2) {
-		const marker = "[…content elided to fit advisor context…]";
+		const marker = "[…content elided…]";
 		const truncated = truncateMiddle(text, {
 			maxBytes: EXPANDED_TOOL_IO_MAX_BYTES - Buffer.byteLength(marker) - 2,
 			maxLines,
@@ -376,7 +376,7 @@ function toolCallLine(
 			const resultText = expandedToolResultText(visibleResultText);
 			if (resultText) {
 				const bounded = boundedFencedToolContext(resultText, "text");
-				// The cut lines were part of the result the main thread received, so the label says only
+				// The cut lines were part of the result the agent received, so the label says only
 				// that this view cut them. The tool's own limits (summary, meta.limits) are not checked
 				// here, so no completeness is claimed; a tool-side truncation (meta.truncation) is named
 				// independently of this view's cap, so a small tool-truncated result is not mislabelled.
@@ -386,10 +386,10 @@ function toolCallLine(
 					result.details.meta.truncation !== undefined;
 				const label = toolTruncated
 					? bounded.truncated
-						? "Tool result (shortened here for advisor view only; the tool itself truncated its output):"
+						? "Tool result (shortened here; the tool itself truncated its output):"
 						: "Tool result (the tool itself truncated its output):"
 					: bounded.truncated
-						? "Tool result (shortened here for advisor view only; the omitted lines were part of the result the main thread received):"
+						? "Tool result (shortened here; the omitted lines were part of the result the agent received):"
 						: "Tool result:";
 				sections.push(`${label}\n${bounded.content}`);
 			}
@@ -453,7 +453,7 @@ const CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES: Record<string, true> = {
  * Notices persisted before they carried `{ index, path }` details hold only the text rendered
  * from `prompts/system/image-attachment.md`; these recover both fields from it.
  */
-const LEGACY_IMAGE_ATTACHMENT_INDEX = /`\[Image #(\d+)\]`/;
+const LEGACY_IMAGE_ATTACHMENT_INDEX = /`(?:\[Image #(\d+)\]|\$\$IMG(\d+)\$\$)`/;
 const LEGACY_IMAGE_ATTACHMENT_PATH = /^Source path: `(.+)`$/m;
 
 /** One-liner for custom/hook messages: `[irc] A → B: body…`. */
@@ -483,8 +483,8 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 			const text = contentToText(msg.content);
 			const path = str("path") || LEGACY_IMAGE_ATTACHMENT_PATH.exec(text)?.[1];
 			if (!path) return `[${msg.customType}] ${oneLine(text)}`;
-			const index =
-				typeof details.index === "number" ? details.index : (LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text)?.[1] ?? "?");
+			const indexMatch = LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text);
+			const index = typeof details.index === "number" ? details.index : (indexMatch?.[1] ?? indexMatch?.[2] ?? "?");
 			return `[image-attachment] Image #${index}: ${path}`;
 		}
 		case "skill-prompt": {

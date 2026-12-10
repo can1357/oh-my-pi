@@ -649,6 +649,27 @@ describe("runGcCommand cold-session archive", () => {
 		expect(await exists(path.join(archiveDir(), "parent.jsonl.gz"))).toBe(false);
 	});
 
+	test("keeps a session tree in place while its own or a nested session's lease is held", async () => {
+		const free = await writeSession("free", "complete", { ageDays: 90 });
+		const owned = await writeSession("owned", "complete", { ageDays: 90 });
+		const parent = await writeSession("parent", "complete", { ageDays: 90 });
+		const child = await writeJsonl(
+			path.join(parent.slice(0, -".jsonl".length), "child.jsonl"),
+			[header("child"), { type: "message", message: STATUS_TAIL.complete }],
+			90,
+		);
+
+		const [dryRun, applied] = await withLease("owned", owned, () =>
+			withLease("child", child, async () => [await archiveGc({ apply: false }), await archiveGc()]),
+		);
+
+		expect(dryRun.archive).toMatchObject({ wouldArchive: 1, skippedActive: 2 });
+		expect(applied.archive).toMatchObject({ archived: 1, skippedActive: 2, errors: [] });
+		expect(await exists(free)).toBe(false);
+		for (const kept of [owned, parent, child]) expect(await exists(kept)).toBe(true);
+		expect((await fs.readdir(archiveDir())).sort()).toEqual(["free.jsonl.gz"]);
+	});
+
 	test("keeps the source journal when compression encounters a read error", async () => {
 		const session = await writeSession("compression-error", "complete", { ageDays: 90 });
 		const original = await Bun.file(session).bytes();

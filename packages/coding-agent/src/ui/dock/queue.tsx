@@ -14,7 +14,8 @@
  *   hint `└ ⌥↑ to edit`; every row cut to one line.
  */
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import type { RichText } from "@oh-my-pi/pi-wire";
+import { richTextToSpans } from "../../atoms";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
@@ -23,7 +24,7 @@ import { formatTooltipKey } from "../keys/hints";
 export interface QueuedMessageGroup {
 	/** Which queue the messages wait in; picks the heading and the native icon. */
 	readonly kind: "steering" | "follow-up";
-	readonly messages: readonly string[];
+	readonly messages: readonly RichText[];
 }
 
 /** The heading of each kind of group. */
@@ -42,17 +43,13 @@ export class QueueModel {
 	onEdit: (() => void) | undefined;
 }
 
-/** A message on one line (`↵` for its line breaks). */
-export function queuedLine(message: string): string {
-	return replaceTabs(message).replace(/\s*\r?\n\s*/g, " ↵ ");
-}
-
 /** See the module docs. */
 export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 	const model = props.model;
 	return () => {
 		const groups = model.groups().filter(group => group.messages.length > 0);
 		if (groups.length === 0) return undefined;
+		const lines = { singleLine: true };
 		const key = model.dequeueKey();
 		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
 		const title = `Edit  ${formatTooltipKey(key)}`;
@@ -61,6 +58,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		for (const group of groups) {
 			const label = QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
+				const spans = richTextToSpans(message, lines);
 				const lead = first && count > 1;
 				first = false;
 				pills.push(
@@ -70,7 +68,15 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 							name={group.kind === "steering" ? "send" : "clock"}
 							role={`omp.queue.icon.${group.kind}`}
 						/>
-						<text key="text" text={queuedLine(message)} wrap="none" truncate="end" grow={1} />
+						<text
+							key="text"
+							{...(spans.some(span => span.s || span.href)
+								? { spans }
+								: { text: spans.map(span => span.t).join("") })}
+							wrap="none"
+							truncate="end"
+							grow={1}
+						/>
 						{lead && (
 							<badge
 								key="count"

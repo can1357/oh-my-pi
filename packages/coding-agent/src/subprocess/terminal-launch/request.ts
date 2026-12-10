@@ -1,4 +1,9 @@
-import type { MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import {
+	classifyMultiplexer,
+	type Env,
+	isHerdrDesktopTerminal,
+	type MultiplexerId,
+} from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { terminalLaunchCapabilities } from "./providers";
 import type {
 	TerminalLaunchMultiplexer,
@@ -19,6 +24,18 @@ function supportedProvidersMessage(placement: TerminalLaunchPlacement): string {
 	return providers.length > 0
 		? `Supported ${placement} launch providers: ${providers.join(", ")}.`
 		: `No supported ${placement} launch providers are configured.`;
+}
+
+/**
+ * The multiplexer that places terminal launches from `env`: the classified one (pass it when
+ * already known), else Herdr in a Herdr desktop (herdr-core) terminal, which renders as a direct
+ * terminal but launches through `hc`.
+ */
+export function detectTerminalLaunchMultiplexer(
+	env: Env,
+	classified: MultiplexerId | null = classifyMultiplexer(env),
+): MultiplexerId | null {
+	return classified ?? (isHerdrDesktopTerminal(env) ? "herdr" : null);
 }
 
 /** Resolve the provider's support and user-facing placement metadata. */
