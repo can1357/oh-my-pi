@@ -1,7 +1,7 @@
 /**
  * Lossless compaction of data dumps: JSON (including pretty JSON cut mid-value) and Python reprs as `key: value`
- * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width padding collapsed. Every transform applies only
- * where it makes the text shorter.
+ * lines and `(N rows) a|b|c` tables, CSV quotes stripped, fixed-width columns as `|`-delimited cells. Every transform
+ * applies only where it makes the text shorter.
  */
 
 /** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
@@ -381,6 +381,35 @@ function alignedBlock(lines: readonly string[]): LineBlock | undefined {
 	return run;
 }
 
+/**
+ * The rows of a fixed-width block as `|`-delimited cells, or undefined when it has no column boundary. A boundary is a
+ * run of 2+ offsets blank on every row between printed text, so each row gets one separator per boundary and an empty
+ * cell stays in its column (`02||bb|cc`).
+ */
+function alignedCells(block: readonly string[]): string[] | undefined {
+	let width = 0;
+	for (const line of block) width = Math.max(width, line.length);
+	const blank = new Uint8Array(width).fill(1);
+	for (const line of block) for (let c = 0; c < line.length; c++) if (line[c] !== " ") blank[c] = 0;
+	const boundaries: [number, number][] = [];
+	for (let c = 0; c < width; c++) {
+		if (!blank[c]) continue;
+		const start = c;
+		while (c < width && blank[c]) c++;
+		if (start > 0 && c < width && c - start >= 2) boundaries.push([start, c]);
+	}
+	if (!boundaries.length) return undefined;
+	return block.map(line => {
+		let row = "";
+		let from = 0;
+		for (const [start, end] of boundaries) {
+			row += `${line.slice(from, start).trim()}|`;
+			from = end;
+		}
+		return row + line.slice(from).trim();
+	});
+}
+
 /** numpy array body: ≥ 5 lines of only digits, brackets, dots and padding. */
 function numarrayBlock(lines: readonly string[]): LineBlock | undefined {
 	const run = longestRun(
@@ -400,7 +429,8 @@ const csvFields = (line: string, delim: string) =>
 
 /**
  * The lossless view of an output: truncated JSON salvaged, JSON/reprs densified, CSV quotes stripped, fixed-width
- * padding to `|` (when it saves ≥ 20% of the block and > 100 chars), numeric-array padding to one space (> 100 chars).
+ * columns to `|`-delimited cells (when it saves ≥ 20% of the block and > 100 chars), numeric-array padding to one space
+ * (> 100 chars).
  */
 export function losslessView(output: string): string {
 	const lines = densify(salvageTruncated(output), false).text.split("\n");
@@ -415,10 +445,10 @@ export function losslessView(output: string): string {
 	const aligned = alignedBlock(lines);
 	if (aligned && (!csv || aligned.start >= csv.end || csv.start >= aligned.end)) {
 		const block = lines.slice(aligned.start, aligned.end);
-		const collapsed = block.map(l => l.trimEnd().replace(/ {2,}/g, "|"));
+		const cells = alignedCells(block);
 		const before = block.join("\n").length;
-		const saved = before - collapsed.join("\n").length;
-		if (saved >= 0.2 * before && saved > 100) collapsed.forEach((l, k) => (lines[aligned.start + k] = l));
+		const saved = cells ? before - cells.join("\n").length : 0;
+		if (cells && saved >= 0.2 * before && saved > 100) cells.forEach((l, k) => (lines[aligned.start + k] = l));
 	}
 	const num = numarrayBlock(lines);
 	if (num) {

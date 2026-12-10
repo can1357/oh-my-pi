@@ -1158,4 +1158,19 @@ describe("spotlight shaping", () => {
 			expect(out.text).not.toContain("9007199254740992");
 		}
 	});
+
+	it("keeps an empty cell in its column when a fixed-width table becomes delimited rows", async () => {
+		// 42 rows of four 2-character cells at offsets 0, 24, 48, 72; row 02 leaves its second cell blank.
+		const row = (cells: string[]) => cells.map((c, k) => (k < cells.length - 1 ? c.padEnd(24) : c)).join("");
+		const table = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return row([id, i === 1 ? "" : "aa", "bb", "cc"]);
+		});
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("01|aa|bb|cc");
+		expect(shown).toContain("02||bb|cc");
+		expect(shown).toContain("42|aa|bb|cc");
+	});
 });
