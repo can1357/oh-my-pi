@@ -16,8 +16,8 @@
  * - A launcher that wraps omp passes `--resume-prefix '<json argv array>'`; the report then
  *   starts with those words and leaves the flag out. Only the launcher writes omp's argv, so
  *   no source check is needed. `/restart` keeps the flag, so the replacement reports it too.
- *   Because the report omits the flag, the launcher must pass it on every launch, including
- *   the one the terminal replays from the report (`tern-kata agent … -- omp --resume-prefix '<json>' …`).
+ *   The terminal replays `<prefix…> omp --restore <file> …` without the flag, so the wrapper
+ *   adds `--resume-prefix` itself each time it starts omp, the replayed start included.
  * - SIGHUP, SIGTERM, terminal loss, and crashes do NOT send `clear=1`.
  * - Resuming from a stop (`SIGCONT`) re-emits a fresh report with the current
  *   timestamp.
