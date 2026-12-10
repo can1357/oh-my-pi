@@ -1059,11 +1059,13 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 
 		/** Makes writing the marker file fail with "disk full". */
 		function failMarkerWrite() {
-			const write = Bun.write;
-			vi.spyOn(Bun, "write").mockImplementation(((destination: Parameters<typeof Bun.write>[0], data: never) => {
-				if (String(destination).endsWith("omp-post-checkout-owed")) return Promise.reject(new Error("disk full"));
+			const write = Bun.write.bind(Bun);
+			vi.spyOn(Bun, "write").mockImplementation(async (destination, data) => {
+				// Every write on the checkout path takes a string path and string content.
+				if (typeof destination !== "string" || typeof data !== "string") throw new Error("unexpected Bun.write");
+				if (destination.endsWith("omp-post-checkout-owed")) throw new Error("disk full");
 				return write(destination, data);
-			}) as typeof Bun.write);
+			});
 		}
 
 		/** A PR branch that carries its own `.githooks/post-checkout`, pushed to origin. */
@@ -1275,10 +1277,11 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			const controller = new AbortController();
 			const mkdir = fs.mkdir;
 			// `ensureCheckoutWorktree` creates the worktrees directory right before the native add starts.
-			vi.spyOn(fs, "mkdir").mockImplementation((async (...args: Parameters<typeof fs.mkdir>) => {
-				if (String(args[0]) === fixture.worktreesDir) controller.abort();
-				return mkdir(...args);
-			}) as typeof fs.mkdir);
+			vi.spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
+				if (String(directory) === fixture.worktreesDir) controller.abort();
+				await mkdir(directory, options);
+				return undefined;
+			});
 			vi.spyOn(github, "json").mockResolvedValueOnce(prView(317));
 			const settings = Settings.isolated({ "github.enabled": true, "github.prCheckoutHooks": true });
 			const aborted = new GithubTool(createSession(fixture.repoRoot, settings)).execute(
