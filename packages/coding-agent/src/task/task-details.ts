@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { HandedOffJob } from "../session/agent-session-types";
+import type { ContextForkAnchor } from "../session/session-manager";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -74,6 +75,9 @@ export interface StructuredSubagentOutput {
 /** Display cap for a normalized one-line label (roster line, registry `displayName`, prompt field). */
 export const LABEL_MAX = 80;
 
+/** Anchor in the parent session tree a context-inheriting subagent forks from. */
+export type TaskInheritContext = ContextForkAnchor;
+
 /** Single task item. Fields are optional defensively: args stream in token by token. */
 export interface TaskItem {
 	/** Stable agent name; becomes the registry/IRC id. Default = generated AdjectiveNoun. */
@@ -98,6 +102,8 @@ export interface TaskItem {
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
+	/** Fork parent transcript & prompt cache from this anchor instead of starting blank. */
+	inheritContext?: TaskInheritContext;
 }
 
 /**
@@ -133,6 +139,8 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/** Fork parent transcript & prompt cache from this anchor (flat form; per-item in batch form). */
+	inheritContext?: TaskInheritContext;
 }
 
 /**

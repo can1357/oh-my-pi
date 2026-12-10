@@ -10053,11 +10053,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
 		const branch = this.sessionManager.getBranchView();
+		const inheritedThroughEntryId = this.sessionManager.getHeader()?.inheritedThroughEntryId;
+		const inheritedIds = inheritedThroughEntryId
+			? new Set(this.sessionManager.getBranch(inheritedThroughEntryId).map(e => e.id))
+			: undefined;
 		// /clear cancels checkpoints as well as clearing messages, including on resume.
 		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
 		for (let i = start; i < branch.length; i++) {
 			const entry = branch[i]!;
 			if (entry.type === "message") messageCount++;
+			if (inheritedIds?.has(entry.id)) continue;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
 				pending = {
@@ -15766,16 +15771,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// The rewound turn's reply is the exploration branch's newest, so this records its prompt.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
+		const exploredLeafId = this.sessionManager.getLeafId();
+		const summaryDetails = {
+			startedAt: checkpointState.startedAt,
+			...(exploredLeafId ? { exploredLeafId } : {}),
+		};
 		this.#bash.withBranchTransition(() => {
 			try {
-				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
-					startedAt: checkpointState.startedAt,
-				});
+				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, summaryDetails);
 			} catch (error) {
 				logger.warn("Rewind branch checkpoint missing, falling back to root", {
 					error: error instanceof Error ? error.message : String(error),
 				});
-				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
+				this.sessionManager.branchWithSummary(null, report, summaryDetails);
 			}
 		});
 		// The cut branch may hold the live preset's entry: record it where the session now continues.

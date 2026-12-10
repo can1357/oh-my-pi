@@ -43,7 +43,14 @@ import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
-import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
+import type {
+	AgentProgress,
+	SingleResult,
+	TaskInheritContext,
+	TaskItem,
+	TaskParams,
+	TaskToolDetails,
+} from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
@@ -68,7 +75,7 @@ import {
 import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
-import type { SubagentToolResult, WakeJobUpdate } from "./executor";
+import type { ParentContextFork, SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import {
 	cfgTaskAgentModelOverrides,
@@ -134,7 +141,7 @@ export { discoverAgents, getAgent } from "./discovery";
 export { AgentOutputManager } from "./output-manager";
 export * from "./read-only-policy";
 export type { AgentDefinition, SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "./types";
-export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "./task-details";
+export type { AgentProgress, SingleResult, TaskInheritContext, TaskParams, TaskToolDetails } from "./task-details";
 export * from "./result-summary";
 export {
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -311,6 +318,14 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
+const TASK_INHERIT_CONTEXT_ANCHORS: readonly TaskInheritContext[] = ["current", "plan", "checkpoint"];
+
+/** Reject an out-of-range `inheritContext` anchor on internal/stale-transcript calls that bypass the wire schema. */
+function validateInheritContext(value: TaskInheritContext | undefined, label: string): string | undefined {
+	if (value === undefined || TASK_INHERIT_CONTEXT_ANCHORS.includes(value)) return undefined;
+	return `${label} has an invalid \`inheritContext\` value ${JSON.stringify(value)}. Use "current", "plan", or "checkpoint".`;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -365,6 +380,8 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
+			const inheritContextError = validateInheritContext(item.inheritContext, label);
+			if (inheritContextError) return inheritContextError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
 		}
@@ -390,6 +407,7 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
+		validateInheritContext(params.inheritContext, "The call") ??
 		validateModel(params, "The call", settings)
 	);
 }
@@ -422,6 +440,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("model" in params) item.model = params.model;
+	if ("inheritContext" in params) item.inheritContext = params.inheritContext;
 	return [item];
 }
 
@@ -450,6 +469,9 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
 		spawn.isolated = params.isolated;
+	}
+	if (item.inheritContext !== undefined) {
+		spawn.inheritContext = item.inheritContext;
 	}
 	return spawn;
 }
@@ -1030,6 +1052,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		parentContextFork?: ParentContextFork;
 	}): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
@@ -1049,6 +1072,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
+					spawn.parentContextFork,
 				),
 			{ agentId, detached: spawn.detached },
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
@@ -1086,6 +1110,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number,
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
+		if (spawn.inheritContext !== undefined) return undefined;
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
@@ -1209,10 +1234,38 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const resolvedAgents = normalizedSpawnParams.map(spawn => spawn.agent ?? defaultAgent);
 		// Resolve every item before choosing an execution path. No executor or
 		// job manager may observe a batch unless every effective policy is valid.
+		const parentContextForks = new Map<TaskInheritContext, ParentContextFork>();
+		const snapshotErrors = new Map<TaskInheritContext, string>();
+		const distinctAnchors = Array.from(
+			new Set(
+				normalizedSpawnParams
+					.map(spawn => spawn.inheritContext)
+					.filter((anchor): anchor is TaskInheritContext => anchor !== undefined),
+			),
+		);
+		await Promise.all(
+			distinctAnchors.map(async anchor => {
+				const snapshot = await this.session.getParentContextForkSnapshot?.(anchor);
+				if (!snapshot) {
+					snapshotErrors.set(anchor, "inheritContext requires an active parent session.");
+				} else if ("error" in snapshot) {
+					snapshotErrors.set(anchor, snapshot.error);
+				} else {
+					parentContextForks.set(anchor, snapshot);
+				}
+			}),
+		);
 		const preflights = await Promise.all(
 			normalizedSpawnParams.map(async spawn => {
 				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn) };
+					const policy = await this.#resolveSpawnPreflight(spawn);
+					if (spawn.inheritContext) {
+						const snapshotError = snapshotErrors.get(spawn.inheritContext);
+						if (snapshotError) {
+							return { error: snapshotError };
+						}
+					}
+					return { policy };
 				} catch (error) {
 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 				}
@@ -1280,6 +1333,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				defaultAgent,
 				signal,
 				onUpdate,
+				parentContextForks,
 			);
 			return appendAdvisory(result, advisory);
 		}
@@ -1398,6 +1452,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
+					parentContextForks,
 				});
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
@@ -1515,6 +1570,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				preAllocatedId: spawn.agentId,
 				run: spawn.run,
 			})),
+			parentContextForks,
 			onItemProgress: onUpdate
 				? (index, progress) => {
 						const spawn = spawns.find(candidate => candidate.index === index);
@@ -1610,8 +1666,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
+		parentContextForks?: Map<TaskInheritContext, ParentContextFork>;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const {
+			manager,
+			toolCallId,
+			spawnParams,
+			agentId,
+			run,
+			progress,
+			ircEnabled,
+			buildDetails,
+			onUpdate,
+			parentContextForks,
+		} = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1693,6 +1761,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: progress.index,
 					agentId,
 					detached: true,
+					parentContextFork: spawnParams.inheritContext
+						? parentContextForks?.get(spawnParams.inheritContext)
+						: undefined,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1842,6 +1913,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		defaultAgent: string,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		parentContextForks?: Map<TaskInheritContext, ParentContextFork>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		if (spawns.length === 1) {
 			const spawn = spawns[0]!;
@@ -1853,6 +1925,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
+					parentContextFork: spawn.item.inheritContext
+						? parentContextForks?.get(spawn.item.inheritContext)
+						: undefined,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -1886,6 +1961,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						emitCombined();
 					}
 				: undefined,
+			parentContextForks,
 		});
 
 		const merged = mergeSyncPayloads(spawns, payloads);
@@ -1917,8 +1993,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		spawns: SyncSpawnRef[];
 		signal?: AbortSignal;
 		onItemProgress?: (index: number, progress: AgentProgress) => void;
+		parentContextForks?: Map<TaskInheritContext, ParentContextFork>;
 	}): Promise<(AgentToolResult<TaskToolDetails> | undefined)[]> {
-		const { toolCallId, params, defaultAgent, spawns, signal, onItemProgress } = args;
+		const { toolCallId, params, defaultAgent, spawns, signal, onItemProgress, parentContextForks } = args;
 		const { results } = await mapWithConcurrencyLimitAllSettled(
 			spawns,
 			spawns.length,
@@ -1931,6 +2008,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
+						parentContextFork: spawn.item.inheritContext
+							? parentContextForks?.get(spawn.item.inheritContext)
+							: undefined,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -1985,6 +2065,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		onWakeJob?: (update: WakeJobUpdate) => void,
+		parentContextFork?: ParentContextFork,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -2002,6 +2083,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...this.#resultParams(params),
 				...this.#effortParams(params),
 				solutionSpace: params.solutionSpace,
+				...(params.inheritContext ? { inheritContext: params.inheritContext } : {}),
+				...(parentContextFork ? { parentContextFork } : {}),
 				...(params.tools?.length
 					? {
 							customTools: createEvalCustomTools(

@@ -29,11 +29,11 @@ BLOCKING agents return inline.
   - First step carries `# Target` files/non-goals{% if batchEnabled %} beyond `context`{% endif %}.
   - Each step: one `# Change` stage.
   - Last step adds `# Acceptance` observable result.
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Children start blank unless `inheritContext` is set;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
   - Independent work → separate tasks.
 {% else %}
 - `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Children start blank unless `inheritContext` is set;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
 {% endif %}
 - `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.
@@ -77,6 +77,7 @@ BLOCKING agents return inline.
 - `isolated`: worktree; changes retained, not applied.
 {% endif %}
 {% endif %}
+- `inheritContext`: `"current"`|`"plan"`|`"checkpoint"`{% if batchEnabled %}; per `tasks[]` item{% endif %} — fork parent transcript at that anchor (reusing the prompt cache when model and tool prefix match) instead of starting blank (`"current"` = current leaf, `"plan"` = approved plan entry, `"checkpoint"` = last pre-rewind explored leaf).
 
 Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
 Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
